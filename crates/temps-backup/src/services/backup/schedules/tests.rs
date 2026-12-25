@@ -926,6 +926,79 @@ async fn nv1_scoped_caller_cannot_delete_an_instance_wide_schedule() {
     );
 }
 
+/// A schedule becomes instance-wide while a scoped caller's delete waits for
+/// it: the delete is refused and the schedule survives.
+#[tokio::test]
+async fn a_schedule_made_instance_wide_during_a_scoped_delete_survives() {
+    use super::super::s3_sources::tests::{backend_pid, wait_until_blocked_by};
+    use sea_orm::ActiveValue::Set;
+
+    let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+        Ok(test_db) => test_db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker not available, skipping test: {error}");
+            return;
+        }
+        Err(error) => panic!("test database setup failed: {error}"),
+    };
+    let db = test_db.db.clone();
+    let source = temps_entities::s3_sources::ActiveModel {
+        name: Set("race-target".to_string()),
+        bucket_name: Set("race-bucket".to_string()),
+        bucket_path: Set("/".to_string()),
+        access_key_id: Set(String::new()),
+        secret_key: Set(String::new()),
+        region: Set("us-east-1".to_string()),
+        force_path_style: Set(Some(true)),
+        is_default: Set(true),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .expect("insert S3 source");
+    let mut scoped = make_test_schedule(1, source.id).into_active_model();
+    scoped.target_all_services = Set(false);
+    scoped.include_control_plane = Set(false);
+    scoped
+        .insert(db.as_ref())
+        .await
+        .expect("insert the schedule");
+
+    let promotion = db.begin().await.expect("promotion transaction");
+    let promotion_pid = backend_pid(&promotion).await;
+    temps_entities::backup_schedules::Entity::update_many()
+        .col_expr(
+            temps_entities::backup_schedules::Column::TargetAllServices,
+            sea_orm::sea_query::Expr::value(true),
+        )
+        .filter(temps_entities::backup_schedules::Column::Id.eq(1))
+        .exec(&promotion)
+        .await
+        .expect("promote the schedule");
+    let service = make_scope_test_service(db.clone());
+    let delete = tokio::spawn(async move {
+        service
+            .delete_backup_schedule(1, BackupScheduleAuthority::Scoped)
+            .await
+    });
+    wait_until_blocked_by(db.as_ref(), promotion_pid).await;
+    promotion.commit().await.expect("the promotion commits");
+
+    let result = delete.await.expect("delete task");
+    assert!(
+        matches!(result, Err(BackupError::Forbidden { .. })),
+        "got {result:?}"
+    );
+    assert!(
+        temps_entities::backup_schedules::Entity::find_by_id(1)
+            .one(db.as_ref())
+            .await
+            .expect("read the schedule")
+            .is_some(),
+        "the instance-wide schedule must survive"
+    );
+}
+
 /// When `find_by_id` returns no row (empty result), the service must return
 /// `BackupError::NotFound` without attempting an UPDATE.
 #[tokio::test]

@@ -756,46 +756,74 @@ impl GitProviderManager {
     }
 
     /// Deactivate a git provider
+    ///
+    /// Returns the provider as it is now, or `None` when it already was
+    /// deactivated and nothing changed.
     pub async fn deactivate_provider(
         &self,
         provider_id: i32,
-    ) -> Result<(), GitProviderManagerError> {
+    ) -> Result<Option<git_providers::Model>, GitProviderManagerError> {
         // Check if provider exists
         let provider = self.get_provider(provider_id).await?;
 
         if !provider.is_active {
-            return Ok(()); // Already deactivated
+            return Ok(None); // Already deactivated
         }
 
         // Deactivate the provider
-        let mut active_model: git_providers::ActiveModel = provider.into();
-        active_model.is_active = Set(false);
-        active_model.updated_at = Set(chrono::Utc::now());
-        active_model.update(self.db.as_ref()).await?;
+        let changed = self.set_provider_active(provider_id, false).await?;
 
         // Remove from cache
         self.providers_cache.write().await.remove(&provider_id);
 
-        Ok(())
+        Ok(changed)
     }
 
     /// Activate a git provider
-    pub async fn activate_provider(&self, provider_id: i32) -> Result<(), GitProviderManagerError> {
+    ///
+    /// Returns the provider as it is now, or `None` when it already was active
+    /// and nothing changed.
+    pub async fn activate_provider(
+        &self,
+        provider_id: i32,
+    ) -> Result<Option<git_providers::Model>, GitProviderManagerError> {
         // Check if provider exists
         let provider = self.get_provider(provider_id).await?;
 
         if provider.is_active {
-            return Ok(()); // Already activated
+            return Ok(None); // Already activated
         }
 
         self.ensure_git_is_accepted().await?;
         // Activate the provider
-        let mut active_model: git_providers::ActiveModel = provider.into();
-        active_model.is_active = Set(true);
-        active_model.updated_at = Set(chrono::Utc::now());
-        active_model.update(self.db.as_ref()).await?;
+        self.set_provider_active(provider_id, true).await
+    }
 
-        Ok(())
+    /// Switch a provider on or off. Decided by the write itself: of two
+    /// requests asking for the same, only the one that switched it gets the
+    /// provider back.
+    async fn set_provider_active(
+        &self,
+        provider_id: i32,
+        active: bool,
+    ) -> Result<Option<git_providers::Model>, GitProviderManagerError> {
+        let changed = git_providers::Entity::update_many()
+            .set(git_providers::ActiveModel {
+                is_active: Set(active),
+                updated_at: Set(chrono::Utc::now()),
+                ..Default::default()
+            })
+            .filter(git_providers::Column::Id.eq(provider_id))
+            .filter(git_providers::Column::IsActive.eq(!active))
+            .exec_with_returning(self.db.as_ref())
+            .await?
+            .into_iter()
+            .next();
+        if changed.is_none() {
+            // Switched by another request, or deleted: that is not a success.
+            self.get_provider(provider_id).await?;
+        }
+        Ok(changed)
     }
 
     /// Permanently delete a git provider (hard delete).
@@ -806,7 +834,12 @@ impl GitProviderManager {
     /// providers permanently undeletable whenever the connection belonged to
     /// another user, had no owner, or was deactivated: the error named a
     /// connection the caller had no way to find or remove.
-    pub async fn delete_provider(&self, provider_id: i32) -> Result<(), GitProviderManagerError> {
+    ///
+    /// Returns what was deleted.
+    pub async fn delete_provider(
+        &self,
+        provider_id: i32,
+    ) -> Result<DeletedGitProvider, GitProviderManagerError> {
         self.delete_provider_safely(provider_id).await
     }
 
@@ -894,7 +927,7 @@ impl GitProviderManager {
     pub async fn delete_provider_safely(
         &self,
         provider_id: i32,
-    ) -> Result<(), GitProviderManagerError> {
+    ) -> Result<DeletedGitProvider, GitProviderManagerError> {
         let deletion_check = self.check_provider_deletion_safety(provider_id).await?;
 
         if !deletion_check.can_delete {
@@ -903,30 +936,48 @@ impl GitProviderManager {
             ));
         }
 
-        // Get provider info for logging
-        let provider = self.get_provider(provider_id).await?;
+        // The provider stays locked until it is gone, and each delete returns
+        // the rows it removed, so the result is what this request deleted.
+        let txn = self.db.begin().await?;
+        git_providers::Entity::find_by_id(provider_id)
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+            .ok_or_else(|| {
+                GitProviderManagerError::ProviderNotFound(format!(
+                    "git provider {provider_id} was already deleted"
+                ))
+            })?;
 
-        // Get all connections to delete them along with the provider
-        let connections = self.get_all_provider_connections(provider_id).await?;
-
-        // Delete all repositories associated with these connections
-        for connection in &connections {
-            repositories::Entity::delete_many()
-                .filter(repositories::Column::GitProviderConnectionId.eq(Some(connection.id)))
-                .exec(self.db.as_ref())
-                .await?;
-        }
-
-        // Delete all connections for this provider
-        git_provider_connections::Entity::delete_many()
+        // Delete the repositories of this provider's connections, then the
+        // connections, then the provider
+        repositories::Entity::delete_many()
+            .filter(
+                repositories::Column::GitProviderConnectionId.in_subquery(
+                    git_provider_connections::Entity::find()
+                        .select_only()
+                        .column(git_provider_connections::Column::Id)
+                        .filter(git_provider_connections::Column::ProviderId.eq(provider_id))
+                        .into_query(),
+                ),
+            )
+            .exec(&txn)
+            .await?;
+        let connections = git_provider_connections::Entity::delete_many()
             .filter(git_provider_connections::Column::ProviderId.eq(provider_id))
-            .exec(self.db.as_ref())
+            .exec_with_returning(&txn)
             .await?;
-
-        // Delete the provider
-        git_providers::Entity::delete_by_id(provider_id)
-            .exec(self.db.as_ref())
-            .await?;
+        let provider = git_providers::Entity::delete_by_id(provider_id)
+            .exec_with_returning(&txn)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                GitProviderManagerError::ProviderNotFound(format!(
+                    "git provider {provider_id} was already deleted"
+                ))
+            })?;
+        txn.commit().await?;
 
         // Remove from cache
         self.providers_cache.write().await.remove(&provider_id);
@@ -938,7 +989,10 @@ impl GitProviderManager {
             connections.len()
         );
 
-        Ok(())
+        Ok(DeletedGitProvider {
+            provider,
+            connections,
+        })
     }
 }
 
@@ -1482,6 +1536,33 @@ mod tests {
         assert!(
             matches!(config, AuthMethod::PersonalAccessToken { token } if token == "new-token"),
             "the concurrent rotation's token survives"
+        );
+    }
+
+    /// Deleted between the read and the write that switches it: not a success.
+    #[tokio::test]
+    async fn activating_a_provider_deleted_in_the_meantime_is_not_found() {
+        use sea_orm::{DatabaseBackend, MockDatabase};
+
+        let mut provider = github_provider_fixture();
+        provider.is_active = false;
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![provider], vec![], vec![]])
+            .into_connection();
+        let db = Arc::new(db);
+        let manager = GitProviderManager::new(
+            db.clone(),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "git-provider-test",
+            )),
+            Arc::new(MockJobQueue),
+            create_test_config_service(db),
+            Arc::new(temps_core::NoopAuditLogger),
+        );
+        let error = manager.activate_provider(7).await.unwrap_err();
+        assert!(
+            matches!(error, GitProviderManagerError::ProviderNotFound(_)),
+            "{error:?}"
         );
     }
 }

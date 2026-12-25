@@ -6,6 +6,10 @@ use super::audit::{
     GitProviderCredentialAudit, GitPullRequestOpenedAudit, GitRepositoryCreatedAudit,
 };
 use super::compose_preview_problem::ComposePreviewProblemResponse;
+use super::connection_audit::{
+    audit_context, callback_context, credential_fields, record_connection_change,
+    record_provider_change, stored_tokens,
+};
 use super::repositories::{
     check_commit_exists, get_branches_by_repository_id, get_repository_branch,
     get_repository_branches, get_repository_tags, get_tags_by_repository_id,
@@ -37,6 +41,7 @@ use temps_auth::{
     permission_check, permission_guard, project_access_guard, project_scope_guard,
     require_sensitive_action, Permission, RequireAuth,
 };
+use temps_core::detached_write::run_to_completion;
 use temps_core::secret_string::SecretString;
 use temps_core::telemetry::OperationFailureCode;
 use temps_core::RequestMetadata;
@@ -880,38 +885,6 @@ pub(crate) async fn connection_responses(
         .collect())
 }
 
-/// Run `work` on connection `connection_id` in a task of its own and wait for
-/// it: a client that disconnects must not stop it between changing who may use
-/// the connection and recording that in the audit log.
-async fn run_to_completion<T: Send + 'static>(
-    operation: &'static str,
-    connection_id: i32,
-    work: impl std::future::Future<Output = Result<T, Problem>> + Send + 'static,
-) -> Result<T, Problem> {
-    tokio::spawn(async move {
-        let result = work.await;
-        // Logged here: once the client is gone nobody else sees it.
-        if let Err(problem) = &result {
-            tracing::warn!(
-                connection_id,
-                operation,
-                status = problem.status_code.as_u16(),
-                "A git connection change failed"
-            );
-        }
-        result
-    })
-    .await
-    .map_err(|error| {
-        tracing::error!(connection_id, operation, error = %error, "A git connection change stopped unexpectedly");
-        problem_new(StatusCode::INTERNAL_SERVER_ERROR)
-            .with_title("Operation Did Not Complete")
-            .with_detail(format!(
-                "The request to {operation} git connection {connection_id} stopped unexpectedly: {error}"
-            ))
-    })?
-}
-
 /// Record that `auth` changed who may use a connection. Nothing is recorded
 /// when the scope stayed the same.
 async fn audit_scope_change(
@@ -1150,6 +1123,8 @@ impl From<crate::services::git_provider_manager::ProviderDeletionCheck>
 pub async fn create_git_provider(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<AppState>>,
+    Extension(metadata): Extension<RequestMetadata>,
+    ai_call: Option<Extension<temps_core::ai_tool_call::AiToolCall>>,
     Json(request): Json<CreateProviderRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_check!(auth, Permission::GitProvidersCreate);
@@ -1175,24 +1150,39 @@ pub async fn create_git_provider(
 
     let provider_label = provider_type.to_string();
     let (flow, connects_later) = git_auth_flow(&auth_method);
-    let result = state
-        .git_provider_manager
-        .create_provider(
-            request.name,
-            provider_type,
-            auth_method,
-            request.base_url,
-            request.api_url,
-            request.webhook_secret,
-            request.is_default,
+    let credentials_set = credential_fields(&auth_method, request.webhook_secret.is_some());
+    let provider = run_to_completion("create a git provider", async move {
+        let result = state
+            .git_provider_manager
+            .create_provider(
+                request.name,
+                provider_type,
+                auth_method,
+                request.base_url,
+                request.api_url,
+                request.webhook_secret,
+                request.is_default,
+            )
+            .await;
+        // OAuth and app providers are only connected once the callback or the
+        // app installation completes, which report the outcome themselves.
+        if !(connects_later && result.is_ok()) {
+            report_git_provider_result(&state, Some(&provider_label), flow, &result);
+        }
+        let provider = result?;
+        record_git_provider_credentials(
+            &state,
+            &auth,
+            &metadata,
+            ai_call.is_some(),
+            "GIT_PROVIDER_CREATED",
+            &provider,
+            credentials_set,
         )
         .await;
-    // OAuth and app providers are only connected once the callback or the
-    // app installation completes, which report the outcome themselves.
-    if !(connects_later && result.is_ok()) {
-        report_git_provider_result(&state, Some(&provider_label), flow, &result);
-    }
-    let provider = result?;
+        Ok(provider)
+    })
+    .await?;
 
     Ok((
         StatusCode::CREATED,
@@ -1427,7 +1417,8 @@ pub async fn update_connection(
                 is_admin: auth.is_instance_admin(),
             };
             let (state, auth) = (state.clone(), auth.clone());
-            run_to_completion("change who may use", connection_id, async move {
+            let operation = format!("change who may use git connection {connection_id}");
+            run_to_completion(operation, async move {
                 let (updated, previous_scope) = state
                     .git_provider_manager
                     .set_connection_scope(changer, connection_id, scope)
@@ -2840,6 +2831,7 @@ pub async fn start_git_provider_oauth(
 )]
 pub async fn handle_git_provider_oauth_callback(
     State(state): State<Arc<AppState>>,
+    metadata: Option<Extension<RequestMetadata>>,
     Path(provider_id): Path<i32>,
     Query(params): Query<std::collections::HashMap<String, String>>,
     headers: axum::http::HeaderMap,
@@ -2897,23 +2889,42 @@ pub async fn handle_git_provider_oauth_callback(
             format!("{}://{}/api", scheme, host)
         });
 
-    let result = state
-        .git_provider_manager
-        .handle_oauth_callback(provider_id, code, oauth_state, state_user_id, host)
-        .await;
-    if state.telemetry.is_enabled() {
-        let provider_label = state
+    let context = callback_context(
+        state_user_id,
+        metadata.as_ref().map(|Extension(metadata)| metadata),
+    );
+    let operation = format!("connect git provider {provider_id}");
+    let connection = run_to_completion(operation, async move {
+        let result = state
             .git_provider_manager
-            .get_provider(provider_id)
-            .await
-            .ok()
-            // Re-validate the stored column through the typed enum so only a
-            // fixed label can be reported.
-            .and_then(|provider| GitProviderType::try_from(provider.provider_type.as_str()).ok())
-            .map(|provider_type| provider_type.to_string());
-        report_git_provider_result(&state, provider_label.as_deref(), "oauth", &result);
-    }
-    let connection = result?;
+            .handle_oauth_callback(provider_id, code, oauth_state, state_user_id, host)
+            .await;
+        if state.telemetry.is_enabled() {
+            let provider_label = state
+                .git_provider_manager
+                .get_provider(provider_id)
+                .await
+                .ok()
+                // Re-validate the stored column through the typed enum so only a
+                // fixed label can be reported.
+                .and_then(|provider| {
+                    GitProviderType::try_from(provider.provider_type.as_str()).ok()
+                })
+                .map(|provider_type| provider_type.to_string());
+            report_git_provider_result(&state, provider_label.as_deref(), "oauth", &result);
+        }
+        let connection = result?;
+        record_connection_change(
+            &state,
+            context,
+            "GIT_CONNECTION_CREATED",
+            &connection,
+            stored_tokens(&connection),
+        )
+        .await;
+        Ok(connection)
+    })
+    .await?;
 
     // Redirect to success page or dashboard
     let redirect_url = format!(
@@ -3352,6 +3363,8 @@ pub async fn create_gitlab_pat_provider(
 pub async fn create_gitlab_oauth_provider(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<AppState>>,
+    Extension(metadata): Extension<RequestMetadata>,
+    ai_call: Option<Extension<temps_core::ai_tool_call::AiToolCall>>,
     Json(request): Json<CreateGitLabOAuthRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_check!(auth, Permission::GitProvidersCreate);
@@ -3359,16 +3372,30 @@ pub async fn create_gitlab_oauth_provider(
     // SSRF guard: the OAuth token exchange later POSTs to {base_url}/oauth/token.
     reject_ssrf_url("base_url", request.base_url.as_ref()).await?;
 
-    let provider = state
-        .git_provider_manager
-        .create_gitlab_oauth_provider(
-            request.name.clone(),
-            request.client_id,
-            request.client_secret.into_exposed(),
-            request.redirect_uri,
-            request.base_url,
+    let provider = run_to_completion("create a GitLab OAuth provider", async move {
+        let provider = state
+            .git_provider_manager
+            .create_gitlab_oauth_provider(
+                request.name.clone(),
+                request.client_id,
+                request.client_secret.into_exposed(),
+                request.redirect_uri,
+                request.base_url,
+            )
+            .await?;
+        record_git_provider_credentials(
+            &state,
+            &auth,
+            &metadata,
+            ai_call.is_some(),
+            "GIT_PROVIDER_CREATED",
+            &provider,
+            vec!["client_secret"],
         )
-        .await?;
+        .await;
+        Ok(provider)
+    })
+    .await?;
 
     Ok((
         StatusCode::CREATED,
@@ -4496,14 +4523,27 @@ pub async fn get_provider_connections(
 pub async fn deactivate_provider(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<AppState>>,
+    Extension(metadata): Extension<RequestMetadata>,
     Path(provider_id): Path<i32>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_check!(auth, Permission::GitProvidersWrite);
 
-    state
-        .git_provider_manager
-        .deactivate_provider(provider_id)
-        .await?;
+    let context = audit_context(auth.user_id(), &metadata);
+    run_to_completion(
+        format!("deactivate git provider {provider_id}"),
+        async move {
+            let changed = state
+                .git_provider_manager
+                .deactivate_provider(provider_id)
+                .await?;
+            if let Some(provider) = changed {
+                record_provider_change(&state, context, "GIT_PROVIDER_DEACTIVATED", &provider, &[])
+                    .await;
+            }
+            Ok(())
+        },
+    )
+    .await?;
     Ok(StatusCode::OK)
 }
 
@@ -4528,14 +4568,23 @@ pub async fn deactivate_provider(
 pub async fn activate_provider(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<AppState>>,
+    Extension(metadata): Extension<RequestMetadata>,
     Path(provider_id): Path<i32>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_check!(auth, Permission::GitProvidersWrite);
 
-    state
-        .git_provider_manager
-        .activate_provider(provider_id)
-        .await?;
+    let context = audit_context(auth.user_id(), &metadata);
+    run_to_completion(format!("activate git provider {provider_id}"), async move {
+        let changed = state
+            .git_provider_manager
+            .activate_provider(provider_id)
+            .await?;
+        if let Some(provider) = changed {
+            record_provider_change(&state, context, "GIT_PROVIDER_ACTIVATED", &provider, &[]).await;
+        }
+        Ok(())
+    })
+    .await?;
     Ok(StatusCode::OK)
 }
 
@@ -4561,6 +4610,7 @@ pub async fn activate_provider(
 pub async fn delete_git_provider(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<AppState>>,
+    Extension(metadata): Extension<RequestMetadata>,
     Path(provider_id): Path<i32>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_check!(auth, Permission::GitProvidersDelete);
@@ -4571,10 +4621,23 @@ pub async fn delete_git_provider(
     )
     .await?;
 
-    state
-        .git_provider_manager
-        .delete_provider(provider_id)
-        .await?;
+    let context = audit_context(auth.user_id(), &metadata);
+    run_to_completion(format!("delete git provider {provider_id}"), async move {
+        let deleted = state
+            .git_provider_manager
+            .delete_provider(provider_id)
+            .await?;
+        record_provider_change(
+            &state,
+            context,
+            "GIT_PROVIDER_DELETED",
+            &deleted.provider,
+            &deleted.connections,
+        )
+        .await;
+        Ok(())
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -4629,14 +4692,28 @@ pub async fn check_provider_deletion_safety(
 pub async fn delete_provider_safely(
     State(state): State<Arc<AppState>>,
     RequireAuth(auth): RequireAuth,
+    Extension(metadata): Extension<RequestMetadata>,
     Path(provider_id): Path<i32>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_check!(auth, Permission::GitProvidersDelete);
 
-    state
-        .git_provider_manager
-        .delete_provider_safely(provider_id)
-        .await?;
+    let context = audit_context(auth.user_id(), &metadata);
+    run_to_completion(format!("delete git provider {provider_id}"), async move {
+        let deleted = state
+            .git_provider_manager
+            .delete_provider_safely(provider_id)
+            .await?;
+        record_provider_change(
+            &state,
+            context,
+            "GIT_PROVIDER_DELETED",
+            &deleted.provider,
+            &deleted.connections,
+        )
+        .await;
+        Ok(())
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -4662,14 +4739,33 @@ pub async fn delete_provider_safely(
 pub async fn deactivate_connection(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<AppState>>,
+    Extension(metadata): Extension<RequestMetadata>,
     Path(connection_id): Path<i32>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_check!(auth, Permission::GitConnectionsWrite);
 
-    state
-        .git_provider_manager
-        .deactivate_connection(connection_id)
-        .await?;
+    let context = audit_context(auth.user_id(), &metadata);
+    run_to_completion(
+        format!("deactivate git connection {connection_id}"),
+        async move {
+            let changed = state
+                .git_provider_manager
+                .deactivate_connection(connection_id)
+                .await?;
+            if let Some(connection) = changed {
+                record_connection_change(
+                    &state,
+                    context,
+                    "GIT_CONNECTION_DEACTIVATED",
+                    &connection,
+                    Vec::new(),
+                )
+                .await;
+            }
+            Ok(())
+        },
+    )
+    .await?;
     Ok(StatusCode::OK)
 }
 
@@ -4695,14 +4791,33 @@ pub async fn deactivate_connection(
 pub async fn activate_connection(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<AppState>>,
+    Extension(metadata): Extension<RequestMetadata>,
     Path(connection_id): Path<i32>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_check!(auth, Permission::GitConnectionsWrite);
 
-    state
-        .git_provider_manager
-        .activate_connection(connection_id)
-        .await?;
+    let context = audit_context(auth.user_id(), &metadata);
+    run_to_completion(
+        format!("activate git connection {connection_id}"),
+        async move {
+            let changed = state
+                .git_provider_manager
+                .activate_connection(connection_id)
+                .await?;
+            if let Some(connection) = changed {
+                record_connection_change(
+                    &state,
+                    context,
+                    "GIT_CONNECTION_ACTIVATED",
+                    &connection,
+                    Vec::new(),
+                )
+                .await;
+            }
+            Ok(())
+        },
+    )
+    .await?;
     Ok(StatusCode::OK)
 }
 
@@ -4728,6 +4843,7 @@ pub async fn activate_connection(
 pub async fn delete_connection(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<AppState>>,
+    Extension(metadata): Extension<RequestMetadata>,
     Path(connection_id): Path<i32>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_check!(auth, Permission::GitConnectionsDelete);
@@ -4738,10 +4854,26 @@ pub async fn delete_connection(
     )
     .await?;
 
-    state
-        .git_provider_manager
-        .delete_connection(connection_id)
-        .await?;
+    let context = audit_context(auth.user_id(), &metadata);
+    run_to_completion(
+        format!("delete git connection {connection_id}"),
+        async move {
+            let connection = state
+                .git_provider_manager
+                .delete_connection(connection_id)
+                .await?;
+            record_connection_change(
+                &state,
+                context,
+                "GIT_CONNECTION_DELETED",
+                &connection,
+                Vec::new(),
+            )
+            .await;
+            Ok(())
+        },
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -4798,24 +4930,46 @@ pub async fn update_connection_token(
 ) -> Result<impl IntoResponse, Problem> {
     permission_check!(auth, Permission::GitConnectionsWrite);
 
-    run_to_completion("replace the token of", connection_id, async move {
+    let mut credentials_set = vec!["access_token"];
+    if request.refresh_token.is_some() {
+        credentials_set.push("refresh_token");
+    }
+    // Checked here, not on the task below: asking the provider is slow, and a
+    // request that was given up on meanwhile must not store its token over one
+    // entered since.
+    let checked = state
+        .git_provider_manager
+        .check_replacement_token(
+            auth.user_id(),
+            connection_id,
+            request.access_token.into_exposed(),
+            request.refresh_token.map(SecretString::into_exposed),
+        )
+        .await?;
+
+    let operation = format!("replace the token of git connection {connection_id}");
+    run_to_completion(operation, async move {
         let replacement = state
             .git_provider_manager
-            .update_connection_token(
-                auth.user_id(),
-                connection_id,
-                request.access_token.into_exposed(),
-                request.refresh_token.map(SecretString::into_exposed),
-            )
+            .store_replacement_token(checked)
             .await?;
+        let connection = &replacement.connection;
+        record_connection_change(
+            &state,
+            audit_context(auth.user_id(), &metadata),
+            "GIT_CONNECTION_TOKEN_UPDATED",
+            connection,
+            credentials_set,
+        )
+        .await;
         audit_scope_change(
             &state,
             &auth,
             &metadata,
             connection_id,
-            &replacement.account_name,
+            &connection.account_name,
             replacement.previous_scope,
-            replacement.scope,
+            connection.scope,
         )
         .await;
         Ok(())

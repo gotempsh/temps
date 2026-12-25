@@ -65,9 +65,19 @@ impl GitProviderManager {
         }
 
         // Re-fetch so callers see the updated health_status/last_health_check_at
-        // instead of the pre-probe defaults.
-        let connection = self.get_connection(connection.id).await?;
-        Ok(connection)
+        // instead of the pre-probe defaults. The connection exists by now, so
+        // a failed read must not report that it was not created.
+        match self.get_connection(connection.id).await {
+            Ok(connection) => Ok(connection),
+            Err(e) => {
+                tracing::warn!(
+                    connection_id = connection.id,
+                    error = %e,
+                    "Could not read the connection back after its health probe"
+                );
+                Ok(connection)
+            }
+        }
     }
 
     /// Get connections for a user
@@ -206,15 +216,18 @@ impl GitProviderManager {
     }
 
     /// Deactivate a git provider connection
+    ///
+    /// Returns the connection as it is now, or `None` when it already was
+    /// deactivated and nothing changed.
     pub async fn deactivate_connection(
         &self,
         connection_id: i32,
-    ) -> Result<(), GitProviderManagerError> {
+    ) -> Result<Option<git_provider_connections::Model>, GitProviderManagerError> {
         // Check if connection exists
         let connection = self.get_connection(connection_id).await?;
 
         if !connection.is_active {
-            return Ok(()); // Already deactivated
+            return Ok(None); // Already deactivated
         }
 
         // Check if connection is in use by any projects
@@ -233,24 +246,22 @@ impl GitProviderManager {
         }
 
         // Deactivate the connection
-        let mut active_model: git_provider_connections::ActiveModel = connection.into();
-        active_model.is_active = Set(false);
-        active_model.updated_at = Set(chrono::Utc::now());
-        active_model.update(self.db.as_ref()).await?;
-
-        Ok(())
+        self.set_connection_active(connection_id, false).await
     }
 
     /// Activate a git provider connection
+    ///
+    /// Returns the connection as it is now, or `None` when it already was
+    /// active and nothing changed.
     pub async fn activate_connection(
         &self,
         connection_id: i32,
-    ) -> Result<(), GitProviderManagerError> {
+    ) -> Result<Option<git_provider_connections::Model>, GitProviderManagerError> {
         // Check if connection exists
         let connection = self.get_connection(connection_id).await?;
 
         if connection.is_active {
-            return Ok(()); // Already activated
+            return Ok(None); // Already activated
         }
 
         // Check if the provider is active
@@ -264,19 +275,42 @@ impl GitProviderManager {
 
         self.ensure_git_is_accepted().await?;
         // Activate the connection
-        let mut active_model: git_provider_connections::ActiveModel = connection.into();
-        active_model.is_active = Set(true);
-        active_model.updated_at = Set(chrono::Utc::now());
-        active_model.update(self.db.as_ref()).await?;
-
-        Ok(())
+        self.set_connection_active(connection_id, true).await
     }
 
-    /// Permanently delete a git provider connection (hard delete)
+    /// Switch a connection on or off. Decided by the write itself: of two
+    /// requests asking for the same, only the one that switched it gets the
+    /// connection back.
+    async fn set_connection_active(
+        &self,
+        connection_id: i32,
+        active: bool,
+    ) -> Result<Option<git_provider_connections::Model>, GitProviderManagerError> {
+        let changed = git_provider_connections::Entity::update_many()
+            .set(git_provider_connections::ActiveModel {
+                is_active: Set(active),
+                updated_at: Set(chrono::Utc::now()),
+                ..Default::default()
+            })
+            .filter(git_provider_connections::Column::Id.eq(connection_id))
+            .filter(git_provider_connections::Column::IsActive.eq(!active))
+            .exec_with_returning(self.db.as_ref())
+            .await?
+            .into_iter()
+            .next();
+        if changed.is_none() {
+            // Switched by another request, or deleted: that is not a success.
+            self.get_connection(connection_id).await?;
+        }
+        Ok(changed)
+    }
+
+    /// Permanently delete a git provider connection (hard delete) and return
+    /// what it was.
     pub async fn delete_connection(
         &self,
         connection_id: i32,
-    ) -> Result<(), GitProviderManagerError> {
+    ) -> Result<git_provider_connections::Model, GitProviderManagerError> {
         // Check if connection exists
         self.get_connection(connection_id).await?;
 
@@ -312,17 +346,111 @@ impl GitProviderManager {
             )));
         }
 
+        // Together, or a failed delete would leave the connection without its
+        // repositories.
+        let txn = self.db.begin().await?;
         // Delete repositories associated with this connection
         repositories::Entity::delete_many()
             .filter(repositories::Column::GitProviderConnectionId.eq(Some(connection_id)))
-            .exec(self.db.as_ref())
+            .exec(&txn)
             .await?;
 
         // Delete the connection
-        git_provider_connections::Entity::delete_by_id(connection_id)
-            .exec(self.db.as_ref())
-            .await?;
+        // Another request can have deleted it first: that one reports it.
+        let deleted = git_provider_connections::Entity::delete_by_id(connection_id)
+            .exec_with_returning(&txn)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                GitProviderManagerError::ConnectionNotFound(format!(
+                    "git connection {connection_id} was already deleted"
+                ))
+            })?;
+        txn.commit().await?;
+        Ok(deleted)
+    }
+}
 
-        Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::git_provider_manager::test_support::*;
+    use sea_orm::{ConnectionTrait, DatabaseBackend, MockDatabase};
+    use temps_test_utils::TestDatabase;
+
+    fn manager(db: Arc<DatabaseConnection>) -> GitProviderManager {
+        GitProviderManager::new(
+            db.clone(),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "git-connection-test",
+            )),
+            Arc::new(MockJobQueue),
+            create_test_config_service(db),
+            Arc::new(temps_core::NoopAuditLogger),
+        )
+    }
+
+    /// The connection row and its repositories go together: when the
+    /// connection cannot be deleted, its repositories stay.
+    #[tokio::test]
+    async fn a_connection_that_cannot_be_deleted_keeps_its_repositories() {
+        let database = match TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                println!("Docker not available, skipping test: {error}");
+                return;
+            }
+            Err(error) => panic!("test database setup failed: {error}"),
+        };
+        let db = database.connection_arc();
+        db.execute_unprepared(
+            "INSERT INTO git_providers (id, name, provider_type, auth_method, auth_config, is_active, is_default, created_at, updated_at)
+                VALUES (7101, 'Example GitLab', 'gitlab', 'pat', '{}', true, false, now(), now());
+             INSERT INTO git_provider_connections (id, provider_id, account_name, account_type, is_active, is_expired, created_at, updated_at)
+                VALUES (7201, 7101, 'example-account', 'User', true, false, now(), now());
+             INSERT INTO repositories (git_provider_connection_id, owner, name, full_name, private, fork, created_at, updated_at, pushed_at, size, stargazers_count, watchers_count, default_branch, open_issues_count, topics, repo_object)
+                VALUES (7201, 'example-account', 'site', 'example-account/site', false, false, now(), now(), now(), 0, 0, 0, 'main', 0, '[]', '{}');
+             CREATE FUNCTION refuse_delete() RETURNS trigger LANGUAGE plpgsql AS
+                $$ BEGIN RAISE EXCEPTION 'the connection cannot be deleted'; END $$;
+             CREATE TRIGGER refuse_delete BEFORE DELETE ON git_provider_connections
+                FOR EACH ROW EXECUTE FUNCTION refuse_delete();",
+        )
+        .await
+        .unwrap();
+
+        let error = manager(db.clone())
+            .delete_connection(7201)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, GitProviderManagerError::DatabaseError(_)),
+            "{error:?}"
+        );
+        let kept = repositories::Entity::find().count(db.as_ref()).await;
+        assert_eq!(kept.unwrap(), 1);
+    }
+
+    /// Deleted between the read and the write that switches it: not a success.
+    #[tokio::test]
+    async fn activating_a_connection_deleted_in_the_meantime_is_not_found() {
+        let mut connection = connection_fixture(11, Some(5));
+        connection.is_active = false;
+        // Read with its provider, then neither updated nor found again.
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![connection]])
+            .append_query_results([vec![github_provider_fixture()]])
+            .append_query_results([Vec::<git_provider_connections::Model>::new(), vec![]])
+            .into_connection();
+        let error = manager(Arc::new(db))
+            .activate_connection(11)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, GitProviderManagerError::ConnectionNotFound(_)),
+            "{error:?}"
+        );
     }
 }
