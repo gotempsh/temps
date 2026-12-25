@@ -77,7 +77,7 @@ pub struct DataKeyArgs {
     /// The keys are tried again every minute. Remove the flag once they open.
     ///
     /// A flag only, with no environment variable: it is for one start, not a
-    /// setting to leave behind.
+    /// setting to leave behind. A self-update does not pass it on.
     #[arg(long)]
     pub start_with_unopened_data_keys: bool,
 }
@@ -192,7 +192,9 @@ impl ServerKeys {
 
     fn refusal(&self, error: &DataKeyError) -> anyhow::Error {
         let server = self.server;
-        let fix = if self.chosen.name() == temps_core::key_provider::LOCAL_KEY_PROVIDER {
+        let is_the_key_file = self.chosen.name() == temps_core::key_provider::LOCAL_KEY_PROVIDER
+            || matches!(error, DataKeyError::OtherInstallationKey { .. });
+        let fix = if is_the_key_file {
             "Put the original encryption_key file back, or point TEMPS_DATA_DIR at the data \
              directory that has it. A control plane backup carries the key: restore it with \
              `temps backup restore`."
@@ -415,10 +417,13 @@ mod tests {
     async fn a_key_file_of_another_installation_stops_the_server_unless_told_otherwise() {
         let database = match temps_test_utils::TestDatabase::with_migrations().await {
             Ok(database) => database,
-            Err(error) => {
-                eprintln!("skipping: no test database ({error})");
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&format!("{error:#}")) =>
+            {
+                eprintln!("skipping: no test database ({error:#})");
                 return;
             }
+            Err(error) => panic!("could not migrate a test database: {error:#}"),
         };
         let db = database.connection_arc();
         let audit = Recorded::default();

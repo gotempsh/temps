@@ -45,7 +45,7 @@ It checks, in order:
 | Multi-node networking | Workers, the control-plane overlay and managed-service DNS (only relevant with worker nodes) |
 | Connectivity | Outbound HTTPS to GitHub, Docker Hub and Let's Encrypt |
 
-Without `TEMPS_DATABASE_URL` (or `--database-url`), the database and application checks are skipped. Each check times out after 5 seconds. `temps doctor` always exits with status 0, so read the `FAIL` and `WARN` lines rather than relying on the exit code. `temps doctor mesh` checks the WireGuard mesh and does exit non-zero when a check fails. `temps doctor docker-pools` checks only Docker's address pools; see [Docker runs out of networks](#docker-address-pools).
+Without `TEMPS_DATABASE_URL` (or `--database-url`), the database and application checks are skipped. Each check times out after 5 seconds, except the key provider's, which gives the provider 30 seconds for each answer. `temps doctor` always exits with status 0, so read the `FAIL` and `WARN` lines rather than relying on the exit code. `temps doctor mesh` checks the WireGuard mesh and does exit non-zero when a check fails. `temps doctor docker-pools` checks only Docker's address pools; see [Docker runs out of networks](#docker-address-pools).
 
 ---
 

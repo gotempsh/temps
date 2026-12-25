@@ -678,3 +678,52 @@ async fn a_probe_needs_both_directions_and_stores_nothing() {
         "{error}"
     );
 }
+
+/// The provider opens the data keys, whichever key file is there. The values it
+/// does not protect yet would be unreadable.
+#[tokio::test]
+async fn the_key_file_of_another_installation_is_noticed_behind_a_provider() {
+    let Some(database) = migrated().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let (_, provider, _) = with_example(&db).await;
+    let foreign = DataKeys::new(db.clone(), service(OTHER_KEY), provider.clone());
+    let error = foreign.open(Unopened::Refuse).await.unwrap_err();
+    assert!(
+        matches!(&error, DataKeyError::OtherInstallationKey { key_ref } if key_ref.is_local()),
+        "{error}"
+    );
+    assert!(error.is_unopened_key());
+    foreign
+        .open(Unopened::Report)
+        .await
+        .expect("an administrator can start it anyway");
+
+    // Not when the keys were wrapped again with that file's key, and not when
+    // no key file opens them any more.
+    let resealed = service(OTHER_KEY).local_key_provider();
+    let derivation = encryption_data_keys::Entity::find()
+        .one(db.as_ref())
+        .await
+        .expect("the keys are read")
+        .expect("the derivation key is stored");
+    encryption_data_key_wraps::Entity::insert(encryption_data_key_wraps::ActiveModel {
+        data_key_id: Set(derivation.id),
+        key_ref: Set(resealed.key_ref().to_string()),
+        wrapped_key: Set("AAAA".to_string()),
+        created_at: Set(chrono::Utc::now()),
+    })
+    .exec_without_returning(db.as_ref())
+    .await
+    .expect("the wrap is stored");
+    foreign.open(Unopened::Refuse).await.expect("it is known");
+    database
+        .execute_sql("DELETE FROM encryption_data_key_wraps WHERE key_ref LIKE 'local:%'")
+        .await
+        .expect("the wraps are removed");
+    DataKeys::new(db.clone(), service(KEY), provider)
+        .open(Unopened::Refuse)
+        .await
+        .expect("no key file is needed");
+}

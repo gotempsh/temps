@@ -12,6 +12,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use temps_core::key_provider::KeyProviderError;
+use temps_core::retry::RetryConfig;
 use tokio::time::Instant;
 use tracing::{info, warn};
 
@@ -23,6 +24,8 @@ pub const KEY_PROVIDER_STARTUP_WAIT: Duration = Duration::from_secs(120);
 
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
 const LONGEST_PAUSE: Duration = Duration::from_secs(30);
+/// What the last attempt has at least. With less left, none is made.
+const LAST_ATTEMPT: Duration = Duration::from_secs(5);
 
 /// The provider stayed away.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -66,37 +69,71 @@ impl FromKeyProvider for KeyProviderFileError {
     }
 }
 
-/// One start's patience, shared by everything it asks the provider for.
+/// One start's patience, shared by everything it asks the provider for. What
+/// happens in between, such as migrations, does not use it up.
 #[derive(Debug)]
 pub struct KeyProviderWait {
     limit: Duration,
-    deadline: Option<Instant>,
+    left: Duration,
+    /// Its pauses. How long to go on is up to `left` and not to a number of
+    /// attempts.
+    backoff: RetryConfig,
 }
 
 impl KeyProviderWait {
     pub fn new(limit: Duration) -> Self {
         Self {
             limit,
-            deadline: None,
+            left: limit,
+            backoff: RetryConfig::new(u32::MAX)
+                .with_base_delay(FIRST_PAUSE)
+                .with_max_delay(LONGEST_PAUSE),
         }
     }
 
-    /// Run `call` until it succeeds, fails for good, or the time is up. The
-    /// time starts with the first failure.
+    /// Run `call` until it succeeds, fails for good, or the time is up. An
+    /// attempt still running then is given up.
     pub async fn run<T, E, F>(
         &mut self,
         provider: &str,
-        mut call: impl FnMut() -> F,
+        call: impl FnMut() -> F,
     ) -> Result<T, WaitError<E>>
     where
         E: FromKeyProvider,
         F: Future<Output = Result<T, E>>,
     {
-        let mut pause = FIRST_PAUSE;
+        let started = Instant::now();
+        let result = self.run_until(started + self.left, provider, call).await;
+        self.left = self.left.saturating_sub(started.elapsed());
+        result.map_err(|error| match error {
+            Stopped::Failed(error) => WaitError::Failed(error),
+            Stopped::Away { attempts, last } => WaitError::Away(KeyProviderAway {
+                provider: provider.to_string(),
+                waited_seconds: (self.limit - self.left).as_secs(),
+                attempts,
+                last,
+            }),
+        })
+    }
+
+    async fn run_until<T, E, F>(
+        &self,
+        deadline: Instant,
+        provider: &str,
+        mut call: impl FnMut() -> F,
+    ) -> Result<T, Stopped<E>>
+    where
+        E: FromKeyProvider,
+        F: Future<Output = Result<T, E>>,
+    {
         let mut attempts = 0;
+        let mut last = "it did not answer in time".to_string();
         loop {
             attempts += 1;
-            let error = match call().await {
+            let Ok(answer) = tokio::time::timeout_at(deadline, call()).await else {
+                return Err(Stopped::Away { attempts, last });
+            };
+            let error = match answer {
                 Ok(value) => {
                     if attempts > 1 {
                         info!(
@@ -109,21 +146,17 @@ impl KeyProviderWait {
                 Err(error) => error,
             };
             let Some(KeyProviderError::Unavailable { reason, .. }) = error.provider_error() else {
-                return Err(WaitError::Failed(error));
+                return Err(Stopped::Failed(error));
             };
-            let deadline = *self
-                .deadline
-                .get_or_insert_with(|| Instant::now() + self.limit);
+            last.clone_from(reason);
             let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(WaitError::Away(KeyProviderAway {
-                    provider: provider.to_string(),
-                    waited_seconds: self.limit.as_secs(),
-                    attempts,
-                    last: reason.clone(),
-                }));
+            if left <= LAST_ATTEMPT {
+                return Err(Stopped::Away { attempts, last });
             }
-            let next = pause.min(left);
+            let next = self
+                .backoff
+                .compute_delay(attempts - 1)
+                .min(left - LAST_ATTEMPT);
             warn!(
                 key_provider = provider,
                 attempt = attempts,
@@ -133,9 +166,13 @@ impl KeyProviderWait {
                 "Waiting for the key provider, which holds the key that opens the data keys"
             );
             tokio::time::sleep(next).await;
-            pause = (pause * 2).min(LONGEST_PAUSE);
         }
     }
+}
+
+enum Stopped<E> {
+    Failed(E),
+    Away { attempts: u32, last: String },
 }
 
 #[cfg(test)]
@@ -188,15 +225,16 @@ mod tests {
             .run("example", || async { Err::<(), _>(away()) })
             .await
             .unwrap_err();
-        assert_eq!(start.elapsed(), KEY_PROVIDER_STARTUP_WAIT);
+        // With less than five seconds left, no attempt is started.
+        assert_eq!(start.elapsed(), KEY_PROVIDER_STARTUP_WAIT - LAST_ATTEMPT);
         let WaitError::Away(gone) = &error else {
             panic!("{error}");
         };
-        assert_eq!((gone.waited_seconds, gone.attempts), (120, 9));
+        assert_eq!((gone.waited_seconds, gone.attempts), (115, 9));
         let message = error.to_string();
         for part in [
             "'example'",
-            "120 seconds",
+            "115 seconds",
             "connection refused",
             "temps doctor",
         ] {
@@ -230,7 +268,44 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(matches!(error, WaitError::Away(_)), "{error}");
+            // Migrations in between take the time they need.
+            tokio::time::sleep(Duration::from_secs(600)).await;
         }
+        assert_eq!(
+            start.elapsed(),
+            KEY_PROVIDER_STARTUP_WAIT - LAST_ATTEMPT + Duration::from_secs(1200)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_after_the_limit_comes_too_late() {
+        // Each attempt gives up on its own after 30 seconds, as a provider's do.
+        let start = Instant::now();
+        let error = KeyProviderWait::new(KEY_PROVIDER_STARTUP_WAIT)
+            .run("example", || async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Err::<(), _>(away())
+            })
+            .await
+            .unwrap_err();
         assert_eq!(start.elapsed(), KEY_PROVIDER_STARTUP_WAIT);
+        assert!(
+            matches!(&error, WaitError::Away(gone) if gone.attempts == 4 && gone.last == "connection refused"),
+            "{error}"
+        );
+
+        let start = Instant::now();
+        let error = KeyProviderWait::new(KEY_PROVIDER_STARTUP_WAIT)
+            .run("example", || async {
+                tokio::time::sleep(KEY_PROVIDER_STARTUP_WAIT * 2).await;
+                Ok::<_, KeyProviderFileError>(())
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(start.elapsed(), KEY_PROVIDER_STARTUP_WAIT);
+        assert!(
+            error.to_string().contains("did not answer in time"),
+            "{error}"
+        );
     }
 }

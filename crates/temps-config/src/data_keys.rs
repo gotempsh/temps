@@ -25,7 +25,7 @@ use std::time::Duration;
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, EntityTrait,
-    QueryFilter, QueryOrder, Set, Statement, TransactionTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set, Statement, TransactionTrait,
 };
 use temps_core::data_keys::{DataKey, KeyId, KeyPurpose};
 use temps_core::key_provider::{
@@ -103,6 +103,12 @@ pub enum DataKeyError {
          file to start with the installation key, as before"
     )]
     NotMoved { key_ref: KeyRef },
+
+    #[error(
+        "this server's encryption key ({key_ref}) is not the one this installation uses, so \
+         stored values encrypted with that one cannot be read"
+    )]
+    OtherInstallationKey { key_ref: KeyRef },
 }
 
 fn database(operation: &'static str) -> impl Fn(DbErr) -> DataKeyError {
@@ -119,7 +125,8 @@ impl DataKeyError {
             | Self::NoInstallationId
             | Self::DifferentKey { .. }
             | Self::NotProtected { .. }
-            | Self::NotMoved { .. } => None,
+            | Self::NotMoved { .. }
+            | Self::OtherInstallationKey { .. } => None,
         }
     }
 
@@ -127,7 +134,10 @@ impl DataKeyError {
     /// with.
     pub fn is_unopened_key(&self) -> bool {
         match self {
-            Self::Unwrap { .. } | Self::DifferentKey { .. } | Self::NotProtected { .. } => true,
+            Self::Unwrap { .. }
+            | Self::DifferentKey { .. }
+            | Self::NotProtected { .. }
+            | Self::OtherInstallationKey { .. } => true,
             Self::Database { .. }
             | Self::Create { .. }
             | Self::NoInstallationId
@@ -313,6 +323,7 @@ pub async fn open_data_keys(
         return Ok(OpenedKeys::default());
     };
     let (result, mut failures) = open_missing(provider, encryption, &stored).await;
+    failures.extend(check_installation_key(db, encryption, provider).await?);
     if unopened == Unopened::Refuse && !failures.is_empty() {
         // One that waiting does not solve is the one to report.
         let permanent = failures
@@ -323,6 +334,36 @@ pub async fn open_data_keys(
     }
     report(&failures);
     Ok(result)
+}
+
+/// The failure when this process has another installation's key file. A named
+/// provider opens the data keys without it, but not the values it sealed.
+///
+/// The keys are wrapped by the installation key too, which says which one it
+/// was. Without such a wrap nothing needs the file any more.
+async fn check_installation_key(
+    db: &DatabaseConnection,
+    encryption: &EncryptionService,
+    provider: &dyn KeyProvider,
+) -> Result<Option<DataKeyError>, DataKeyError> {
+    let own = encryption.local_key_provider().key_ref().clone();
+    if &own == provider.key_ref() {
+        // Opening the keys was the check.
+        return Ok(None);
+    }
+    let known: Vec<String> = encryption_data_key_wraps::Entity::find()
+        .select_only()
+        .column(encryption_data_key_wraps::Column::KeyRef)
+        .distinct()
+        .filter(encryption_data_key_wraps::Column::KeyRef.starts_with("local:"))
+        .into_tuple()
+        .all(db)
+        .await
+        .map_err(database("reading the wraps of"))?;
+    Ok(
+        (!known.is_empty() && !known.iter().any(|key_ref| key_ref == own.as_str()))
+            .then_some(DataKeyError::OtherInstallationKey { key_ref: own }),
+    )
 }
 
 fn is_temporary(failure: &DataKeyError) -> bool {

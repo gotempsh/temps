@@ -119,9 +119,10 @@ and only the first is tried again:
 
 | At start | What happens |
 |---|---|
-| The provider is unavailable | The server tries again for two minutes, with growing pauses, and logs each attempt. Then it exits with code 69, which no other failed start has |
+| The provider is unavailable | The server tries again for up to two minutes, with growing pauses, and logs each attempt. An answer after that is not used. Then it exits with code 69, which no other failed start has |
 | The provider refuses, or answers with something else | It stops at once |
 | A stored key does not open with the installation key (another server's `encryption_key` file) | It stops at once |
+| A provider opens the data keys, but the `encryption_key` file is another server's | It stops at once, until nothing is wrapped by a key file any more |
 
 It never uses another key instead. The message names the provider or the file and
 the next step, and `temps doctor` makes the same checks without starting
@@ -131,7 +132,8 @@ anything.
 server anyway. What the closed keys protect stays unreadable, and derived names
 and signatures come from the installation key the server has. The start is logged
 as an error and written to the audit log. It is a flag and not a stored setting:
-it is needed exactly when the stored settings may be unreadable.
+it is needed exactly when the stored settings may be unreadable. It is for one
+start: a self-update does not pass it on to the process that takes over.
 
 A running server is not stopped by any of this. It looks for new keys every
 minute, keeps the ones it has open when that fails, and opens the missing ones
