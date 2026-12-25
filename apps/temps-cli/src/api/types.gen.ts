@@ -13786,7 +13786,9 @@ export type DeploymentApiAccessResponse = {
      */
     available_features: Array<DeploymentApiFeatureInfo>;
     /**
-     * `false` while nobody has chosen, which means full access.
+     * `false` for a project without a stored choice, which has full access:
+     * one from before the choice existed, or created while full access was
+     * the default for new projects.
      */
     chosen: boolean;
     /**
@@ -97558,7 +97560,7 @@ export type GetDeploymentApiAccessErrors = {
 
 export type GetDeploymentApiAccessResponses = {
     /**
-     * The project's choice, or full access when none was made
+     * The project's choice, the default it was created with, or full access when neither is stored
      */
     200: DeploymentApiAccessResponse;
 };
