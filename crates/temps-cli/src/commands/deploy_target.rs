@@ -8,6 +8,12 @@
 //! list of environments, so nothing it names can be looked up. A numeric ID
 //! needs no lookup: when the API refuses one (403), the ID is used as given
 //! and the deploy request itself says whether the token may use it.
+//!
+//! `--project` and `--environment` take a name first, and a name can be all
+//! digits. So their value is used as an ID unseen only when the token's scope
+//! refused the lookup: such a token reaches one project, or one environment,
+//! so the ID is that one or the API refuses it. For any other refusal,
+//! `--environment-id` says which environment is meant.
 
 use serde::Deserialize;
 
@@ -29,19 +35,20 @@ pub(crate) struct EnvironmentResponse {
 const SCOPE_DENIED: &str = "API Key Scope Denied";
 
 /// What a refused lookup by name has to say besides the refusal.
-const PASS_IDS: &str = "Pass the numeric IDs with --project and --environment instead: an API key limited to one project or environment may not look them up by name";
+const PASS_IDS: &str = "Pass the numeric IDs with --project and --environment-id instead: an API key limited to one project or environment may not look them up by name";
 
 /// Longest part of an answer's explanation that is shown.
 const REASON_CHARS: usize = 400;
 
+#[derive(Deserialize)]
+struct Problem {
+    title: Option<String>,
+    detail: String,
+}
+
 /// Why the API refused a request: a Problem's `detail`, or the start of a
 /// body that is not one.
 pub(crate) fn refusal_reason(body: &str) -> String {
-    #[derive(Deserialize)]
-    struct Problem {
-        title: Option<String>,
-        detail: String,
-    }
     match serde_json::from_str::<Problem>(body) {
         Ok(problem) => {
             let detail: String = problem.detail.chars().take(REASON_CHARS).collect();
@@ -64,6 +71,16 @@ fn numeric_id(value: &str) -> Option<i32> {
 struct Refused {
     status: reqwest::StatusCode,
     body: String,
+}
+
+impl Refused {
+    /// Whether the token's scope refused the request, not a permission it
+    /// lacks.
+    fn by_scope(&self) -> bool {
+        self.status == reqwest::StatusCode::FORBIDDEN
+            && serde_json::from_str::<Problem>(&self.body)
+                .is_ok_and(|problem| problem.title.as_deref() == Some(SCOPE_DENIED))
+    }
 }
 
 /// `GET path`: the parsed resource, or the status and body of any other
@@ -109,10 +126,14 @@ pub(crate) async fn find_project(
 
     // Try as project ID if slug lookup failed
     if let Some(id) = numeric_id(project) {
+        let confined = refused.by_scope();
         let by_id = format!("/projects/{id}");
         refused = match read(client, api_url, api_token, &by_id, "project").await? {
             Ok(found) => return Ok(found),
-            Err(refused) if refused.status == reqwest::StatusCode::FORBIDDEN => {
+            Err(refused)
+                if refused.status == reqwest::StatusCode::FORBIDDEN
+                    && (confined || refused.by_scope()) =>
+            {
                 return Ok(ProjectResponse {
                     id,
                     slug: project.to_string(),
@@ -125,7 +146,7 @@ pub(crate) async fn find_project(
     let Refused { status, body } = refused;
     Err(match status {
         reqwest::StatusCode::NOT_FOUND => anyhow::anyhow!("Project '{project}' not found"),
-        reqwest::StatusCode::FORBIDDEN => anyhow::anyhow!(
+        reqwest::StatusCode::FORBIDDEN if numeric_id(project).is_none() => anyhow::anyhow!(
             "Could not look up project '{project}' by name: {}. {PASS_IDS}",
             refusal_reason(&body)
         ),
@@ -136,15 +157,27 @@ pub(crate) async fn find_project(
     })
 }
 
-/// The environment of the project `--environment` names: a name, or a
-/// numeric ID.
+/// How to print the environment that was asked for.
+pub(crate) fn environment_label(environment: &str, environment_id: Option<i32>) -> String {
+    environment_id.map_or_else(|| environment.to_string(), |id| format!("environment {id}"))
+}
+
+/// The environment of the project `--environment-id` names, or else
+/// `--environment`: a name, or a numeric ID.
 pub(crate) async fn find_environment(
     client: &reqwest::Client,
     api_url: &str,
     api_token: &str,
     project_id: i32,
     environment: &str,
+    environment_id: Option<i32>,
 ) -> anyhow::Result<EnvironmentResponse> {
+    if let Some(id) = environment_id {
+        return Ok(EnvironmentResponse {
+            id,
+            name: environment_label(environment, Some(id)),
+        });
+    }
     let list = format!("/projects/{project_id}/environments");
     let id = numeric_id(environment);
     match read::<Vec<EnvironmentResponse>>(client, api_url, api_token, &list, "environments")
@@ -161,18 +194,19 @@ pub(crate) async fn find_environment(
                     anyhow::anyhow!("Environment '{environment}' not found in project {project_id}")
                 })
         }
-        Err(Refused { status, body }) => match (status, id) {
-            (reqwest::StatusCode::FORBIDDEN, Some(id)) => Ok(EnvironmentResponse {
+        Err(refused) => match id {
+            Some(id) if refused.by_scope() => Ok(EnvironmentResponse {
                 id,
                 name: environment.to_string(),
             }),
-            (reqwest::StatusCode::FORBIDDEN, None) => Err(anyhow::anyhow!(
+            _ if refused.status == reqwest::StatusCode::FORBIDDEN => Err(anyhow::anyhow!(
                 "Could not look up environment '{environment}' by name: {}. {PASS_IDS}",
-                refusal_reason(&body)
+                refusal_reason(&refused.body)
             )),
             _ => Err(anyhow::anyhow!(
-                "Failed to fetch environments for project {project_id} (status {status}): {}",
-                refusal_reason(&body)
+                "Failed to fetch environments for project {project_id} (status {}): {}",
+                refused.status,
+                refusal_reason(&refused.body)
             )),
         },
     }
@@ -243,7 +277,7 @@ mod tests {
         let client = reqwest::Client::new();
         let project = find_project(&client, &api, "tk", "7").await.expect("ID 7");
         assert_eq!((project.id, project.slug.as_str()), (7, "7"));
-        let environment = find_environment(&client, &api, "tk", 7, "9")
+        let environment = find_environment(&client, &api, "tk", 7, "9", None)
             .await
             .expect("ID 9");
         assert_eq!((environment.id, environment.name.as_str()), (9, "9"));
@@ -256,7 +290,7 @@ mod tests {
         let project = find_project(&client, &api, "tk", "web")
             .await
             .expect_err("a slug cannot be looked up");
-        let environment = find_environment(&client, &api, "tk", 7, "production")
+        let environment = find_environment(&client, &api, "tk", 7, "production", None)
             .await
             .expect_err("a name cannot be looked up");
         for (error, name) in [(project, "project 'web'"), (environment, "'production'")] {
@@ -265,7 +299,7 @@ mod tests {
             assert!(
                 message.contains("the API key's scope does not allow it")
                     && message.contains("confined to project 7 environment 9")
-                    && message.contains("numeric IDs with --project and --environment"),
+                    && message.contains("numeric IDs with --project and --environment-id"),
                 "{message}"
             );
             assert!(!message.contains("not found"), "{message}");
@@ -282,7 +316,7 @@ mod tests {
         }
         // A name wins over an ID with the same digits.
         for (named, id) in [("staging", 9), ("8", 8), ("9", 10)] {
-            let environment = find_environment(&client, &api, "tk", 7, named)
+            let environment = find_environment(&client, &api, "tk", 7, named, None)
                 .await
                 .expect(named);
             assert_eq!(environment.id, id, "{named}");
@@ -297,7 +331,7 @@ mod tests {
                 "Project '12' not found",
             ),
             (
-                find_environment(&client, &api, "tk", 7, "11")
+                find_environment(&client, &api, "tk", 7, "11", None)
                     .await
                     .map(|_| ()),
                 "Environment '11' not found in project 7",
@@ -318,7 +352,7 @@ mod tests {
             .await
             .expect_err("a 401 is not an ID to use as given")
             .to_string();
-        let environment = find_environment(&client, &api, "tk", 7, "9")
+        let environment = find_environment(&client, &api, "tk", 7, "9", None)
             .await
             .expect_err("a 401 is not an ID to use as given")
             .to_string();
@@ -329,5 +363,38 @@ mod tests {
             );
             assert!(!message.contains("not found"), "{message}");
         }
+    }
+
+    /// A key that only lacks a permission can reach every environment, and
+    /// one of them can be named "9" with another ID: nothing is guessed.
+    #[tokio::test]
+    async fn digits_are_no_id_when_a_permission_is_what_is_missing() {
+        let api = serve(axum::Router::new().fallback(|| async {
+            let problem = serde_json::json!({
+                "title": "Insufficient Permissions",
+                "detail": "This operation requires environments:read",
+            });
+            (StatusCode::FORBIDDEN, axum::Json(problem))
+        }))
+        .await;
+        let client = reqwest::Client::new();
+        let project = find_project(&client, &api, "tk", "7")
+            .await
+            .expect_err("the ID could be a slug")
+            .to_string();
+        assert!(
+            project.contains("requires environments:read") && !project.contains("not found"),
+            "{project}"
+        );
+        let environment = find_environment(&client, &api, "tk", 7, "9", None)
+            .await
+            .expect_err("the ID could be a name")
+            .to_string();
+        assert!(environment.contains("--environment-id"), "{environment}");
+        // Said to be an ID, it is one.
+        let environment = find_environment(&client, &api, "tk", 7, "production", Some(9))
+            .await
+            .expect("--environment-id 9");
+        assert_eq!(environment.id, 9);
     }
 }

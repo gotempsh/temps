@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use tracing::info;
 
 use super::api_url::management_api_url;
-use super::deploy_target::{find_environment, find_project};
+use super::deploy_target::{environment_label, find_environment, find_project};
 use super::deploy_wait::{
     latest_deployment_id, wait_for_deployment, wait_for_triggered_deployment, OutcomeUnknown,
     EXIT_OUTCOME_UNKNOWN, LIST_ADVICE,
@@ -48,6 +48,11 @@ struct DeployImageArgs {
     /// Environment name or ID (default: production)
     #[arg(short, long, default_value = "production")]
     environment: String,
+
+    /// Environment ID, instead of --environment. An API key limited to one
+    /// environment cannot look its name up
+    #[arg(long, conflicts_with = "environment", value_parser = clap::value_parser!(i32).range(1..))]
+    environment_id: Option<i32>,
 
     /// Temps API URL
     #[arg(long, env = "TEMPS_API_URL")]
@@ -84,6 +89,11 @@ struct DeployStaticArgs {
     #[arg(short, long, default_value = "production")]
     environment: String,
 
+    /// Environment ID, instead of --environment. An API key limited to one
+    /// environment cannot look its name up
+    #[arg(long, conflicts_with = "environment", value_parser = clap::value_parser!(i32).range(1..))]
+    environment_id: Option<i32>,
+
     /// Temps API URL
     #[arg(long, env = "TEMPS_API_URL")]
     api_url: String,
@@ -114,6 +124,11 @@ struct DeployGitArgs {
     /// Environment name or ID (default: production)
     #[arg(short, long, default_value = "production")]
     environment: String,
+
+    /// Environment ID, instead of --environment. An API key limited to one
+    /// environment cannot look its name up
+    #[arg(long, conflicts_with = "environment", value_parser = clap::value_parser!(i32).range(1..))]
+    environment_id: Option<i32>,
 
     /// Git commit SHA to deploy (e.g., "a1b2c3d" or full 40-char hash)
     #[arg(short, long, group = "git_ref")]
@@ -227,7 +242,7 @@ impl DeployCommand {
             println!(
                 "  {} {}",
                 "Environment:".bright_white(),
-                args.environment.bright_white()
+                environment_label(&args.environment, args.environment_id).bright_white()
             );
             println!();
 
@@ -250,6 +265,7 @@ impl DeployCommand {
                 &args.api_token,
                 project.id,
                 &args.environment,
+                args.environment_id,
             )
             .await?;
             println!(
@@ -397,7 +413,7 @@ impl DeployCommand {
             println!(
                 "  {} {}",
                 "Environment:".bright_white(),
-                args.environment.bright_white()
+                environment_label(&args.environment, args.environment_id).bright_white()
             );
             println!();
 
@@ -428,6 +444,7 @@ impl DeployCommand {
                 &args.api_token,
                 project.id,
                 &args.environment,
+                args.environment_id,
             )
             .await?;
             println!(
@@ -641,7 +658,7 @@ impl DeployCommand {
             println!(
                 "  {} {}",
                 "Environment:".bright_white(),
-                args.environment.bright_white()
+                environment_label(&args.environment, args.environment_id).bright_white()
             );
             println!();
 
@@ -664,6 +681,7 @@ impl DeployCommand {
                 &args.api_token,
                 project.id,
                 &args.environment,
+                args.environment_id,
             )
             .await?;
             println!(
@@ -902,10 +920,10 @@ mod tests {
         };
         let api = api.to_str().expect("API address");
         let source = match std::env::var_os(GIT) {
-            Some(_) => ["git", "--branch", "main"],
-            None => ["image", "--image", "shop:1"],
+            Some(_) => ["git", "--branch", "main", "--environment"],
+            None => ["image", "--image", "shop:1", "--environment-id"],
         };
-        let target = ["--project", "7", "--environment", "9", "--api-url", api];
+        let target = ["9", "--project", "7", "--api-url", api];
         let wait = ["--api-token", "tk_test", "--wait", "--timeout", "20"];
         let cli = TestCli::parse_from(["deploy"].iter().chain(&source).chain(&target).chain(&wait));
         if let Err(error) = cli.deploy.execute() {
@@ -934,7 +952,13 @@ mod tests {
                 "/api/projects/7/trigger-pipeline",
                 post(|| async { axum::Json(serde_json::json!({"message": "Pipeline triggered"})) }),
             )
-            .fallback(|| async { StatusCode::FORBIDDEN });
+            .fallback(|| async {
+                let refused = serde_json::json!({
+                    "title": "API Key Scope Denied",
+                    "detail": "This API key is confined to project 7 environment 9",
+                });
+                (StatusCode::FORBIDDEN, axum::Json(refused))
+            });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind a local port");
@@ -981,6 +1005,10 @@ mod tests {
         )
         .await;
         assert_eq!(code, Some(0), "{printed}");
+        assert!(
+            printed.contains("environment 9") && !printed.contains("production"),
+            "{printed}"
+        );
 
         let (code, printed) = run(
             StatusCode::OK,
@@ -1024,5 +1052,27 @@ mod tests {
             printed.contains("The pipeline was triggered") && printed.contains(LIST_ADVICE),
             "{printed}"
         );
+    }
+
+    /// The default of `--environment` does not count as naming one, and an
+    /// environment is named one way.
+    #[test]
+    fn an_environment_is_named_or_given_by_id() {
+        let parse = |environment: &[&str]| {
+            let image = ["deploy", "image", "--image", "shop:1", "--project", "7"];
+            let api = ["--api-url", "http://localhost", "--api-token", "tk_test"];
+            TestCli::try_parse_from(image.iter().chain(&api).chain(environment)).is_ok()
+        };
+        assert!(parse(&[]));
+        assert!(parse(&["--environment", "9"]));
+        assert!(parse(&["--environment-id", "9"]));
+        assert!(!parse(&["--environment-id", "0"]));
+        assert!(!parse(&["--environment-id", "production"]));
+        assert!(!parse(&[
+            "--environment",
+            "staging",
+            "--environment-id",
+            "9"
+        ]));
     }
 }

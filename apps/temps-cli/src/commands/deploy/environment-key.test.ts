@@ -143,7 +143,7 @@ describe('lookups that are not refused behave as before', () => {
     const byId = await run([...image, '-p', '7', '--environment', '9'], confined(visible))
     expect(deploys(byId)).toEqual(['POST /projects/7/environments/9/deploy/image'])
     const unknown = await run([...image, '-p', '7', '--environment', '10'], confined(visible))
-    expect(unknown.stderr).toContain('Environment "10" not found in project "7". Available: staging')
+    expect(unknown.stderr).toContain('Environment "10" not found in project "web". Available: staging')
     expect(deploys(unknown)).toEqual([])
   })
 
@@ -151,6 +151,45 @@ describe('lookups that are not refused behave as before', () => {
     const result = await run([...image, '-p', '7', '--environment-id', '9abc'])
     expect(result.error?.message).toContain('--environment-id must be a whole number')
     expect(deploys(result)).toEqual([])
+  })
+})
+
+describe('an --environment that is all digits', () => {
+  test('is not taken for an ID by a key that only lacks the permission to list', async () => {
+    // Its project can have an environment named "9" with another ID.
+    const refused = problem(403, 'Insufficient Permissions', 'This operation requires environments:read')
+    const routes = confined({ 'GET /projects/7/environments': refused })
+    const named = await run([...image, '-p', '7', '--environment', '9'], routes)
+    expect(named.stdout + named.stderr).toContain('--environment-id')
+    expect(deploys(named)).toEqual([])
+    expect(named.exitCode).toBe(1)
+    const byId = await run([...image, '-p', '7', '--environment-id', '9'], routes)
+    expect(deploys(byId)).toEqual(['POST /projects/7/environments/9/deploy/image'])
+  })
+})
+
+describe('where to follow a deployment in the background', () => {
+  const args = [...image, '-p', '7', '--environment-id', '9', '--no-wait']
+
+  test('is a command the key can run, by the ID it named the project by', async () => {
+    const started = await run(args)
+    expect(started.stdout).toContain('temps deployments status --project 7 --deployment-id 42')
+    const status = await run(['deployments', 'status', '--project', '7', '--deployment-id', '42', '--json'])
+    expect(status.error).toBeUndefined()
+    expect(status.requests).toEqual(['GET /projects/7/deployments/42'])
+  })
+
+  test('names the project by its slug when the key may read it', async () => {
+    const started = await run(args, confined({ 'GET /projects/7': { id: 7, slug: 'web', name: 'web' } }))
+    expect(started.stdout).toContain('temps deployments status --project web --deployment-id 42')
+  })
+
+  test('deployments status says a refusal is one', async () => {
+    const status = await run(
+      ['deployments', 'status', '--project', '7', '--deployment-id', '42'],
+      confined({ 'GET /projects/7/deployments/42': outOfScope }),
+    )
+    expect(status.error?.message).toContain('Could not read deployment #42: This API key is confined')
   })
 })
 

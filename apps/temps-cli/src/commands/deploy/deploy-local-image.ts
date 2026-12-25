@@ -514,7 +514,7 @@ export async function deployLocalImage(options: DeployLocalImageOptions): Promis
   // ─── Step 1: Resolve project and environment ─────────────────────────────
   const target = await resolveDeployTarget(options, 'deploy:local-image')
   if (!target) return
-  const { projectId, projectName, environmentId, environmentName } = target
+  const { projectId, projectName, projectSlug, environmentId, environmentName } = target
 
   info(`Environment: ${colors.bold(environmentName)}`)
 
@@ -654,14 +654,14 @@ export async function deployLocalImage(options: DeployLocalImageOptions): Promis
       projectId,
       deploymentId: deployment.id,
       timeoutSecs: timeoutSecondsValue,
-      projectName,
+      projectName: projectSlug,
     })
 
     markDeploymentResult(result)
   } else {
     newline()
     info('Deployment running in background')
-    info(`Check status with: temps deployments list --project ${projectName}`)
+    info(`Check status with: temps deployments status --project ${projectName} --deployment-id ${deployment.id}`)
     newline()
     success('Local image deployment initiated successfully!')
     newline()

@@ -67,7 +67,7 @@ export async function deployStatic(options: DeployStaticOptions): Promise<void> 
   // Resolve project
   const target = await resolveDeployTarget(options, 'deploy:static')
   if (!target) return
-  const { projectId, projectName, environmentId, environmentName } = target
+  const { projectId, projectName, projectSlug, environmentId, environmentName } = target
 
   // Show deployment preview
   const fileSize = isDirectory
@@ -222,7 +222,7 @@ export async function deployStatic(options: DeployStaticOptions): Promise<void> 
         projectId,
         deploymentId: deployment.id,
         timeoutSecs: parseInt(options.timeout || '300', 10),
-        projectName,
+        projectName: projectSlug,
         staticFiles: true,
       })
 
@@ -230,7 +230,7 @@ export async function deployStatic(options: DeployStaticOptions): Promise<void> 
     } else {
       newline()
       info('Deployment running in background')
-      info(`Check status with: temps deployments list --project ${projectName}`)
+      info(`Check status with: temps deployments status --project ${projectName} --deployment-id ${deployment.id}`)
       newline()
       success('Static deployment initiated successfully!')
       newline()

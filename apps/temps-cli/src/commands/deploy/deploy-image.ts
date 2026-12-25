@@ -90,7 +90,7 @@ export async function deployImage(options: DeployImageOptions): Promise<void> {
   // Resolve project
   const target = await resolveDeployTarget(options, 'deploy:image')
   if (!target) return
-  const { projectId, projectName, environmentId, environmentName } = target
+  const { projectId, projectName, projectSlug, environmentId, environmentName } = target
 
   // Show deployment preview
   newline()
@@ -171,14 +171,14 @@ export async function deployImage(options: DeployImageOptions): Promise<void> {
         projectId,
         deploymentId: deployment.id,
         timeoutSecs: parseInt(options.timeout || '300', 10),
-        projectName,
+        projectName: projectSlug,
       })
 
       markDeploymentResult(result)
     } else {
       newline()
       info('Deployment running in background')
-      info(`Check status with: temps deployments list --project ${projectName}`)
+      info(`Check status with: temps deployments status --project ${projectName} --deployment-id ${deployment.id}`)
       newline()
       success('Docker image deployment initiated successfully!')
       newline()

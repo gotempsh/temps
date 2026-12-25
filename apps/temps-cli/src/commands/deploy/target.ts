@@ -11,6 +11,11 @@
  * needs no lookup: when the server refuses one (HTTP 403), the ID is used as
  * given and the deploy request itself, which names the project and the
  * environment together, says whether the key may use them.
+ *
+ * `--environment` takes a name first, and a name can be all digits. Its value
+ * is used as an ID unseen only for a key whose scope refused the list: such a
+ * key reaches one environment, so the ID is that one or the server refuses
+ * it. For any other refusal, `--environment-id` says which one is meant.
  */
 
 import { client, getErrorMessage } from '../../lib/api-client.js'
@@ -32,8 +37,10 @@ export interface DeployTargetOptions {
 
 export interface DeployTarget {
   projectId: number
-  /** The project as it was named: a slug, or the numeric ID. */
+  /** The project's slug, or the numeric ID it was named by when the key may not read it. */
   projectName: string
+  /** The project's slug, which links to it need, when the key may read it. */
+  projectSlug?: string
   environmentId: number
   environmentName: string
 }
@@ -45,10 +52,14 @@ const SCOPE_DENIED = 'API Key Scope Denied'
 const PASS_IDS =
   "Pass numeric IDs instead: the project's with --project and the environment's with --environment-id. An API key limited to one project or environment may not look them up by name."
 
+/** Whether a 403 is about what the API key is limited to, not its permissions. */
+function scopeRefused(error: unknown): boolean {
+  return !!error && typeof error === 'object' && 'title' in error && error.title === SCOPE_DENIED
+}
+
 /** Why a lookup answered HTTP 403, as the end of "Could not look up ...". */
 export function refusal(error: unknown): string {
-  const title = error && typeof error === 'object' && 'title' in error ? error.title : undefined
-  const who = title === SCOPE_DENIED ? "the API key's scope does not allow it" : 'the server refused it'
+  const who = scopeRefused(error) ? "the API key's scope does not allow it" : 'the server refused it'
   return `${who} (${getErrorMessage(error)})`
 }
 
@@ -81,8 +92,8 @@ export function normalizeEnvironmentsResponse(envData: unknown): EnvironmentResp
   return []
 }
 
-/** The project's ID, or `null` once the reason it has none was printed. */
-async function resolveProjectId(projectName: string): Promise<number | null> {
+/** The project, or `null` once the reason there is none was printed. */
+async function resolveProject(projectName: string): Promise<{ id: number; slug?: string } | null> {
   startSpinner('Fetching project details...')
   const id = numericId(projectName)
   try {
@@ -95,7 +106,7 @@ async function resolveProjectId(projectName: string): Promise<number | null> {
       if (response?.status === 403) {
         if (id !== undefined) {
           succeedSpinner(`Using project ID ${id}: this API key may not read the project's details`)
-          return id
+          return { id }
         }
         failSpinner(`Could not look up project "${projectName}" by name: ${refusal(error)}`)
         info(PASS_IDS)
@@ -115,7 +126,7 @@ async function resolveProjectId(projectName: string): Promise<number | null> {
       return null
     }
     succeedSpinner(`Found project: ${project.name || project.slug}`)
-    return project.id
+    return { id: project.id, slug: project.slug }
   } catch (err) {
     failSpinner('Failed to fetch project')
     throw err
@@ -151,7 +162,7 @@ async function resolveEnvironment(
       failure(`Could not list the environments of project "${projectName}": ${getErrorMessage(error)}`)
       return null
     }
-    if (namedId !== undefined) {
+    if (namedId !== undefined && scopeRefused(error)) {
       return { environmentId: namedId, environmentName: `Environment #${namedId}` }
     }
     failure(`Could not look up environment "${named ?? 'production'}" by name: ${refusal(error)}`)
@@ -212,13 +223,13 @@ export async function resolveDeployTarget(options: DeployTargetOptions, command:
     return null
   }
 
-  const projectName = resolved.slug
   if (resolved.source !== 'flag') {
-    info(`Using project ${colors.bold(projectName)} (from ${resolved.source})`)
+    info(`Using project ${colors.bold(resolved.slug)} (from ${resolved.source})`)
   }
 
-  const projectId = await resolveProjectId(projectName)
-  if (projectId === null) return null
-  const environment = await resolveEnvironment(options, projectId, projectName)
-  return environment && { projectId, projectName, ...environment }
+  const project = await resolveProject(resolved.slug)
+  if (!project) return null
+  const projectName = project.slug ?? resolved.slug
+  const environment = await resolveEnvironment(options, project.id, projectName)
+  return environment && { projectId: project.id, projectName, projectSlug: project.slug, ...environment }
 }
