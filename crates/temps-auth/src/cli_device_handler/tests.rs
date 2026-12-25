@@ -74,8 +74,13 @@ async fn api_key_bypasses_step_up_for_device_session_approval() {
     // DefaultSensitiveActionAuthorizer for the full rationale. This test
     // verifies that an API key is allowed through (not blocked with
     // FORBIDDEN) so that automation workflows are not silently broken when
-    // new gated endpoints are added.
-    let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+    // new gated endpoints are added. `require_mfa_for_sensitive_actions` is
+    // off, as on an instance that never saved settings.
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([Vec::<temps_entities::settings::Model>::new()])
+            .into_connection(),
+    );
     let authorizer = crate::DefaultSensitiveActionAuthorizer::new(db);
     let auth = crate::AuthContext::new_api_key(
         test_user(),

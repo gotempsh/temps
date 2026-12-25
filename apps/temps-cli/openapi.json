@@ -7285,6 +7285,11 @@
             "description": "When `true`, every person needs a second factor to sign in, whatever\ntheir role. One who has none sets it up while signing in, with a\npassword or through single sign-on, before a session is issued. A\nsession that began without a second factor stops working, and its\nowner signs in again. API keys, deployment tokens and existing CLI\nlogins are not sign-ins and keep working; a new one approved in the\nbrowser needs the second factor too. Defaults to off.\n\n`require_mfa_for_admins` stays the stricter rule for administrators:\nwith both on, an administrator without a second factor cannot set one\nup with a password alone.",
             "type": "boolean"
           },
+          "require_mfa_for_sensitive_actions": {
+            "default": false,
+            "description": "When `true`, sensitive actions (creating an API key, giving a role,\ndeleting an environment, ...) need a second factor from everybody: a\nuser without one sets it up first, and an API key or CLI token cannot\ndo the ones that hand out access, except that an API key can still\nrotate itself. When `false` (the default), only users who have a second\nfactor are asked for it.",
+            "type": "boolean"
+          },
           "screenshots": {
             "$ref": "#/components/schemas/ScreenshotSettings",
             "default": {
@@ -7324,6 +7329,17 @@
             "description": "Serve profile (`full` or `control-plane`) the console last started\nwith. A standalone `temps proxy` reads it before it starts or stops a\nlocal container; `None` (never recorded) restricts nothing.\nSelf-recorded like `console_version`: never in or through the API.",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "session_idle_minutes": {
+            "default": null,
+            "description": "End a console session nobody used for this many minutes. `None` (the\ndefault) ends sessions only after `session_lifetime_hours`. Applies to\nexisting sessions at once. What an open page loads by itself does not\ncount as use. A session can end up to two minutes late. Values outside\n[`SESSION_IDLE_MINUTES_MIN`]..=[`SESSION_IDLE_MINUTES_MAX`] are refused\nby the settings API and clamped on read.",
+            "format": "int32",
+            "maximum": 10080,
+            "minimum": 5,
+            "type": [
+              "integer",
               "null"
             ]
           },
@@ -7605,7 +7621,11 @@
             "type": "boolean"
           },
           "require_mfa_for_all_users": {
-            "description": "When enabled, everybody needs a second factor to sign in. Whoever has\nnone sets it up while signing in, and sessions that began without one\nstop working. API keys and existing CLI logins are not affected; a new\none approved in the browser needs one too.",
+            "description": "When enabled, everybody needs a second factor to sign in. Whoever has\nnone sets it up while signing in; with `require_mfa_for_admins` on too,\nan administrator can do that only through single sign-on. Sessions that began without one\nstop working. API keys and existing CLI logins are not affected; a new\none approved in the browser needs one too.",
+            "type": "boolean"
+          },
+          "require_mfa_for_sensitive_actions": {
+            "description": "When enabled, sensitive actions need a second factor from everybody:\na user without one sets it up first, and API keys and CLI tokens\ncannot do the ones that hand out access, except that an API key can\nstill rotate itself.",
             "type": "boolean"
           },
           "revision": {
@@ -7621,6 +7641,16 @@
           "self_update": {
             "$ref": "#/components/schemas/SelfUpdateSettings",
             "description": "Whether admins may apply a release from the console. This is the\ndatabase-backed toggle only — a server started with\n`--disable-self-update` refuses regardless of what this says, which\n`GET /settings/update` reports as the authoritative answer."
+          },
+          "session_idle_minutes": {
+            "description": "Minutes a console session may go unused before it ends (5 to 10080),\nor null for no limit. Applies to existing sessions at once. Use is\nrecorded every 30 seconds, and what a page loads within a minute of\nthe last input counts, so a session can end up to two minutes late.",
+            "format": "int32",
+            "maximum": 10080,
+            "minimum": 5,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "session_lifetime_hours": {
             "description": "How long a console session lasts after sign-in, in hours (1 to 2160,\ndefault 168). Applies to sessions issued after a change.",
@@ -7699,6 +7729,7 @@
           "require_mfa_for_admins",
           "require_mfa_for_all_users",
           "session_lifetime_hours",
+          "require_mfa_for_sensitive_actions",
           "on_demand_tls",
           "cluster_dns",
           "build_limits",
@@ -106411,6 +106442,12 @@
             "format": "int32",
             "type": "integer"
           },
+          "last_seen_at": {
+            "description": "When somebody last used the session, to the minute. What an open page\nloads by itself does not count. For a session issued before this was\nrecorded and not used since, the time of the update that added it.",
+            "example": "2026-01-15T12:05:00Z",
+            "format": "date-time",
+            "type": "string"
+          },
           "sso_provider_id": {
             "description": "The single sign-on provider the session was opened through, if any.",
             "format": "int32",
@@ -106429,6 +106466,7 @@
         "required": [
           "id",
           "expires_at",
+          "last_seen_at",
           "current"
         ],
         "type": "object"
@@ -114862,6 +114900,9 @@
           },
           "409": {
             "description": "Env-overridden or would lock out caller"
+          },
+          "428": {
+            "description": "This installation asks for the second factor before the rules change; nothing was saved"
           }
         },
         "security": [
@@ -132722,6 +132763,26 @@
         "operationId": "list_schedule_run_jobs",
         "parameters": [
           {
+            "description": "Page number (1-based, defaults to 1).",
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Items per page (defaults to 50, clamped to 200 if > 200).",
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          {
             "in": "path",
             "name": "id",
             "required": true,
@@ -142583,6 +142644,16 @@
           "409": {
             "description": "Service name, container, or volumes are already owned by another service or an active restore"
           },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow this image for a managed service; nothing was changed"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -143299,6 +143370,16 @@
           },
           "409": {
             "description": "A major upgrade is in progress, or duplicate service names prevent safe resource control"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow this image for a managed service; nothing was changed"
           },
           "500": {
             "description": "Internal server error"
@@ -146967,6 +147048,16 @@
           "409": {
             "description": "A major upgrade is already in progress, or duplicate service names prevent safe resource control"
           },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow this image for a managed service; nothing was changed"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -148556,6 +148647,16 @@
           "412": {
             "description": "No default S3 source configured"
           },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow this image for a managed service; nothing was changed"
+          },
           "500": {
             "description": "Internal error"
           }
@@ -149597,6 +149698,16 @@
           "404": {
             "description": "Connection not found"
           },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow source code from git; nothing was created or changed"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -150237,6 +150348,16 @@
           "404": {
             "description": "Connection not found"
           },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow source code from git, so a connection that is off cannot be turned on"
+          },
           "429": {
             "description": "Git provider rate limit exceeded"
           },
@@ -150371,6 +150492,16 @@
           "401": {
             "description": "Unauthorized"
           },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow source code from git; nothing was created or changed"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -150418,6 +150549,16 @@
           },
           "403": {
             "description": "Forbidden"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow source code from git; nothing was created or changed"
           },
           "500": {
             "description": "Internal server error"
@@ -150467,6 +150608,16 @@
           "403": {
             "description": "Forbidden"
           },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow source code from git; nothing was created or changed"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -150514,6 +150665,16 @@
           },
           "403": {
             "description": "Forbidden"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow source code from git; nothing was created or changed"
           },
           "500": {
             "description": "Internal server error"
@@ -150596,6 +150757,16 @@
           "401": {
             "description": "Unauthorized"
           },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow source code from git; nothing was created or changed"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -150641,6 +150812,16 @@
           "401": {
             "description": "Unauthorized"
           },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow source code from git; nothing was created or changed"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -150685,6 +150866,16 @@
           },
           "401": {
             "description": "Unauthorized"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow source code from git; nothing was created or changed"
           },
           "500": {
             "description": "Internal server error"
@@ -150813,6 +151004,16 @@
           },
           "404": {
             "description": "Provider not found"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow source code from git; nothing was created or changed"
           },
           "500": {
             "description": "Internal server error"
@@ -151100,6 +151301,16 @@
           },
           "404": {
             "description": "Provider not found"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow source code from git; nothing was created or changed"
           },
           "500": {
             "description": "Internal server error"
@@ -171699,6 +171910,16 @@
           },
           "409": {
             "description": "The idempotency key was used for a different request"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow the source of one of the services; nothing was created"
           }
         },
         "security": [
@@ -172321,6 +172542,16 @@
           "409": {
             "description": "Expected project slug, or a managed service name, is already in use, or approvals were turned on after the request was checked (`error_code` `APPROVAL_NOW_REQUIRED`: send it again to have it approved); no project was created"
           },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow projects from this source, or the image of a service it asks for; nothing was created"
+          },
           "428": {
             "description": "The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"
           },
@@ -172490,6 +172721,16 @@
           },
           "409": {
             "description": "Approvals were turned on after the request was checked (`error_code` `APPROVAL_NOW_REQUIRED`): send it again to have it approved; no project was created. Or the repository name is taken at the Git provider"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow projects from this source, or the image of a service it asks for; nothing was created"
           },
           "428": {
             "description": "The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"
@@ -173462,6 +173703,16 @@
           },
           "409": {
             "description": "The project changed after the pipeline was held (`error_code` `APPROVED_CHANGE_STALE`); nothing was queued, make the request again"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow this image or this way to deploy"
           },
           "500": {
             "description": "Internal server error"
@@ -185003,6 +185254,9 @@
           "409": {
             "description": "Token with this name already exists"
           },
+          "428": {
+            "description": "This installation asks for the second factor before a token is created; nothing was created"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -185187,6 +185441,9 @@
           },
           "409": {
             "description": "Token with this name already exists"
+          },
+          "428": {
+            "description": "This installation asks for the second factor before a token can do more or last longer; nothing was changed"
           },
           "500": {
             "description": "Internal server error"
@@ -186259,6 +186516,16 @@
           "409": {
             "description": "`APPROVED_CHANGE_STALE`: what an approved request would run changed since it was held, or `APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again"
           },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow this image or this way to deploy"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -186371,6 +186638,16 @@
           },
           "409": {
             "description": "The deployment's image is no longer on this server and it records no commit to rebuild it from, `APPROVED_CHANGE_STALE`: what an approved request would run changed since it was held, or `APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow this image or this way to deploy"
           },
           "500": {
             "description": "Internal server error"
@@ -191646,6 +191923,16 @@
           "409": {
             "description": "Claiming a local daemon image needs a local Docker daemon, which this process has none of, or `APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again"
           },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow this image or this way to deploy"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -191749,6 +192036,16 @@
           },
           "413": {
             "description": "Image tarball too large"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow this image or this way to deploy"
           },
           "500": {
             "description": "Internal server error"
@@ -191902,6 +192199,16 @@
           },
           "409": {
             "description": "Deployment method unavailable in stateless mode, or the upload_request_id belongs to another kind of upload"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow this image or this way to deploy"
           }
         },
         "security": [
@@ -220198,6 +220505,9 @@
           "409": {
             "description": "`expected_revision` is stale (the settings changed since they were read), the settings kept changing while a save without one was applied, the public ingress hostname is in use, or the save changes the external URL and approvals were turned on after it was checked (`APPROVAL_NOW_REQUIRED`); nothing was saved"
           },
+          "428": {
+            "description": "Loosening a sign-in rule needs the second factor on this installation; nothing was saved"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -221424,6 +221734,9 @@
           "403": {
             "description": "Insufficient permissions"
           },
+          "428": {
+            "description": "This installation asks for the second factor before a machine can be let in; nothing was created"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -221545,6 +221858,9 @@
           },
           "403": {
             "description": "Insufficient permissions"
+          },
+          "428": {
+            "description": "This installation asks for the second factor before a machine can be let in; nothing was created"
           },
           "500": {
             "description": "Internal server error"
@@ -227559,6 +227875,16 @@
           "409": {
             "description": "The idempotency key was used for a different request"
           },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow the source of one of the services; nothing was created"
+          },
           "428": {
             "description": "A reserved slug requires a recently MFA-verified session"
           }
@@ -228189,6 +228515,9 @@
           },
           "409": {
             "description": "An account already uses that email address, or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again"
+          },
+          "428": {
+            "description": "This installation asks for the second factor before creating a user"
           },
           "500": {
             "description": "Internal server error"
@@ -228872,6 +229201,9 @@
           "409": {
             "description": "Another account already uses that email address, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again"
           },
+          "428": {
+            "description": "This installation asks for the second factor before changing somebody's email address (`STEP_UP_REQUIRED`)"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -228924,7 +229256,7 @@
             "description": "User not found"
           },
           "409": {
-            "description": "User is deleted, has no MFA enrolled, or is the only administrator who can sign in, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again"
+            "description": "User is deleted, has no MFA enrolled, or is the only administrator who has MFA while require_mfa_for_all_users and require_mfa_for_admins are on, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again"
           },
           "428": {
             "description": "Recent identity verification (step-up) required"
@@ -229041,6 +229373,9 @@
           },
           "409": {
             "description": "The user's original email now belongs to another account, or cannot be recovered, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again"
+          },
+          "428": {
+            "description": "This installation asks for the second factor before restoring a user (`STEP_UP_REQUIRED`)"
           },
           "500": {
             "description": "Internal server error"
@@ -229743,7 +230078,14 @@
             "description": "Unauthorized"
           },
           "422": {
-            "description": "Requested node does not exist, is not allowed to run sandboxes, is not active, or no node is eligible; or the user already has the maximum number of sandboxes an administrator allows"
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Requested node does not exist, is not allowed to run sandboxes, is not active, or no node is eligible; or the user already has the maximum number of sandboxes an administrator allows; or a plugin does not allow the image or the snapshot"
           },
           "500": {
             "description": "Internal server error"
@@ -232444,6 +232786,7 @@
     },
     "/v1/sandboxes/{id}/runtime-environment": {
       "post": {
+        "description": "Needs `sandboxes:runtime_environment` (or `secrets:read`) on top of running\ncommands in the sandbox, and a role on its project that includes it.",
         "operationId": "sandbox_issue_runtime_environment",
         "parameters": [
           {
@@ -232470,7 +232813,7 @@
             "description": "Sandbox has no attached project"
           },
           "403": {
-            "description": "Plaintext secret access is not permitted"
+            "description": "Neither sandboxes:runtime_environment nor secrets:read is held, or the caller's role on the project does not include it"
           },
           "404": {
             "description": "Sandbox or project environment not found"

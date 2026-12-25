@@ -370,6 +370,10 @@ impl PostgresContainerLifecycle for PostgresLifecycleAdapter {
         Ok(self.load_postgres_config(service_id).await?.docker_image)
     }
 
+    async fn check_target_image(&self, image: &str) -> Result<(), temps_core::WorkloadSourceError> {
+        self.manager.ask_about_image("postgres", image).await
+    }
+
     async fn imported_container(&self, service_id: i32) -> Result<Option<String>, String> {
         if self.load_service_row(service_id).await?.node_id.is_some() {
             return Ok(None);

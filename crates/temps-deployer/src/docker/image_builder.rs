@@ -115,20 +115,52 @@ fn append_root_owned_entry<W: Write>(
     }
 }
 
+/// Makes BuildKit store what a later build can reuse in the image itself.
+const INLINE_CACHE_ARG: &str = "BUILDKIT_INLINE_CACHE";
+
 pub(super) fn docker_build_args(
     request: &BuildRequest,
     use_buildkit: bool,
 ) -> HashMap<String, String> {
-    let mut args = request.build_args.clone();
+    merged_build_args(
+        &request.build_args,
+        &request.build_args_buildkit,
+        use_buildkit,
+    )
+}
+
+fn merged_build_args(
+    build_args: &HashMap<String, String>,
+    buildkit_args: &HashMap<String, String>,
+    use_buildkit: bool,
+) -> HashMap<String, String> {
+    let mut args = build_args.clone();
     if use_buildkit {
-        args.extend(request.build_args_buildkit.clone());
+        args.extend(buildkit_args.clone());
         // Make images usable as cache_from seeds on another builder. Inline
         // metadata travels with the image; cache mounts remain local.
-        args.entry("BUILDKIT_INLINE_CACHE".to_string())
+        args.entry(INLINE_CACHE_ARG.to_string())
             .or_insert_with(|| "1".to_string());
     }
     args.retain(|_, value| !value.is_empty());
     args
+}
+
+/// Every set of arguments Docker may be given for a build with `build_args`
+/// and `buildkit_args`. Which one it is depends on the machine that builds:
+/// with BuildKit (the first), without it, or on a worker without it, which
+/// is sent both maps as one.
+pub fn possible_build_args(
+    build_args: &HashMap<String, String>,
+    buildkit_args: &HashMap<String, String>,
+) -> [HashMap<String, String>; 3] {
+    let mut as_one = build_args.clone();
+    as_one.extend(buildkit_args.clone());
+    [
+        merged_build_args(build_args, buildkit_args, true),
+        merged_build_args(build_args, buildkit_args, false),
+        merged_build_args(&as_one, &HashMap::new(), false),
+    ]
 }
 
 /// Label every image Temps builds carries, whoever asked for the build.

@@ -11,6 +11,7 @@
 //! is written to the build log in words the reader can act on, and a build
 //! in another access boundary is never named.
 
+use super::other_deployments::describe_refused_image;
 use super::*;
 use crate::services::identical_builds::{
     identify, Admission, AdmissionEvent, AdmissionObserver, BuildInputs, BuildTicket, BuilderKind,
@@ -109,10 +110,7 @@ pub(crate) fn describe_event(event: &AdmissionEvent) -> String {
         AdmissionEvent::ReuseUnavailable {
             deployment_id,
             reason,
-        } => format!(
-            "The image of an identical build (deployment #{deployment_id}) cannot be reused: \
-             {reason}. This deployment does not depend on it"
-        ),
+        } => describe_refused_image(*deployment_id, reason),
     }
 }
 
@@ -581,6 +579,58 @@ mod tests {
             "{line}"
         );
         assert!(line.contains("reuse its image"), "{line}");
+    }
+
+    /// Every line that can name a deployment, so that a reworded line which
+    /// the redaction no longer matches fails here.
+    #[test]
+    fn a_reader_confined_to_one_environment_sees_no_other_deployment() {
+        let view = |same_project| leader(Some(41), same_project, true);
+        let reused = |same_project| ReusedBuild {
+            build_id: 1,
+            deployment_id: 41,
+            same_project,
+            image: SharedImage {
+                image_tag: "app:latest".to_string(),
+                image_id: "sha256:0".to_string(),
+                size_bytes: 1,
+                builder_node_id: None,
+                image_tags_by_platform: Default::default(),
+                builder_node_ids_by_platform: Default::default(),
+                image_ids_by_platform: Default::default(),
+                image_config: None,
+                dockerfile_preset: None,
+                build_root: None,
+                dockerfile_path: None,
+            },
+            repository: "acme/shop".to_string(),
+            commit_sha: "abcdef0".to_string(),
+        };
+        let mut lines = vec![describe_event(&AdmissionEvent::ReuseUnavailable {
+            deployment_id: 41,
+            reason: "it is gone".to_string(),
+        })];
+        for same_project in [true, false] {
+            lines.push(describe_event(&AdmissionEvent::Waiting {
+                leader: Some(view(same_project)),
+                ahead: 0,
+            }));
+            lines.push(describe_event(&AdmissionEvent::Waiting {
+                leader: Some(leader(Some(41), same_project, false)),
+                ahead: 0,
+            }));
+            lines.push(describe_event(&AdmissionEvent::LeaderEnded {
+                leader: view(same_project),
+                state: IdenticalBuildState::Failed,
+            }));
+            lines.push(describe_reuse(&reused(same_project)));
+        }
+        for line in &lines {
+            assert!(line.contains("41"), "names the other deployment: {line}");
+            let shown = OtherDeployments::of(42, &[]).unnamed_in(line);
+            assert!(!shown.contains("41"), "{shown}");
+            assert!(shown.contains("another deployment"), "{shown}");
+        }
     }
 
     #[test]

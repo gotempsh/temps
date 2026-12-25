@@ -105,6 +105,19 @@ pub enum ImageAutomationError {
         image: String,
     },
 
+    /// The image a scan found may not be deployed to its environment.
+    #[error(
+        "'{image}' was not deployed to environment {environment_id} of project {project_id}: \
+         {source}"
+    )]
+    SourceRefused {
+        project_id: i32,
+        environment_id: i32,
+        image: String,
+        #[source]
+        source: temps_core::WorkloadSourceError,
+    },
+
     #[error("Database error while trying to {operation}: {source}")]
     Database {
         operation: &'static str,

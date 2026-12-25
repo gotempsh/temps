@@ -4,6 +4,8 @@
 import { describe, expect, test } from 'bun:test'
 import {
   describeSessionLifetime,
+  parseSessionIdleMinutes,
+  validateSessionIdleMinutes,
   validateSessionLifetimeHours,
 } from './session-lifetime'
 
@@ -33,5 +35,22 @@ describe('describeSessionLifetime', () => {
     expect(describeSessionLifetime(36)).toBe('36 hours')
     expect(describeSessionLifetime(1)).toBe('1 hour')
     expect(describeSessionLifetime(0)).toBe('')
+  })
+})
+
+describe('the idle limit', () => {
+  test('empty is no limit', () => {
+    expect(validateSessionIdleMinutes(' ')).toBe(true)
+    expect(parseSessionIdleMinutes(' ')).toBeNull()
+  })
+
+  test('accepts and refuses what the server does', () => {
+    for (const minutes of ['5', '30', '10080']) {
+      expect(validateSessionIdleMinutes(minutes)).toBe(true)
+      expect(parseSessionIdleMinutes(minutes)).toBe(Number(minutes))
+    }
+    for (const minutes of ['0', '4', '10081', '7.5', 'soon']) {
+      expect(typeof validateSessionIdleMinutes(minutes)).toBe('string')
+    }
   })
 })

@@ -1,20 +1,18 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import {
+  getPgUpgrade as readPgUpgrade,
+  getPgUpgradeLogs as readPgUpgradeLogs,
+  listPgUpgrades as readPgUpgrades,
+} from '@/api/client'
+import { dataOrThrow } from './api-problem'
+
 /**
- * Hand-written helpers for PostgreSQL major-upgrade endpoints, pending
- * regeneration of the OpenAPI client. Once `bun run openapi-ts` is re-run
- * against a server that exposes these endpoints, this file can be deleted
- * and the generated SDK used directly.
+ * Helpers for the PostgreSQL major-upgrade endpoints.
  *
- * TODO(sdk-regen): replace with generated SDK helpers for
- *   - GET  /external-services/{service_id}/upgrades
- *   - GET  /external-services/{service_id}/upgrades/{upgrade_id}
- *   - GET  /external-services/{service_id}/upgrades/{upgrade_id}/logs
- *   - POST /external-services/{service_id}/upgrades
- *   - POST /external-services/{service_id}/upgrades/{upgrade_id}/retry
- *   - POST /external-services/{service_id}/upgrades/{upgrade_id}/cancel
- * once these endpoints are included in the OpenAPI spec / generated client.
+ * TODO: move the changes (start, retry, cancel, roll back) to the generated
+ * client as well.
  */
 
 export interface PgUpgrade {
@@ -68,32 +66,30 @@ async function readJsonOrThrow<T>(response: Response): Promise<T> {
 }
 
 export async function listPgUpgrades(serviceId: number): Promise<PgUpgrade[]> {
-  const response = await fetch(`/api/external-services/${serviceId}/upgrades`, {
-    credentials: 'include',
-  })
-  return readJsonOrThrow<PgUpgrade[]>(response)
+  return (await dataOrThrow(
+    readPgUpgrades({ path: { service_id: serviceId } }),
+    'Could not load the upgrades of the service'
+  )) as PgUpgrade[]
 }
 
 export async function getPgUpgrade(
   serviceId: number,
   upgradeId: number
 ): Promise<PgUpgrade> {
-  const response = await fetch(
-    `/api/external-services/${serviceId}/upgrades/${upgradeId}`,
-    { credentials: 'include' }
-  )
-  return readJsonOrThrow<PgUpgrade>(response)
+  return (await dataOrThrow(
+    readPgUpgrade({ path: { service_id: serviceId, id: upgradeId } }),
+    'Could not load the upgrade'
+  )) as PgUpgrade
 }
 
 export async function getPgUpgradeLogs(
   serviceId: number,
   upgradeId: number
 ): Promise<PgUpgradeLog> {
-  const response = await fetch(
-    `/api/external-services/${serviceId}/upgrades/${upgradeId}/logs`,
-    { credentials: 'include' }
+  return dataOrThrow(
+    readPgUpgradeLogs({ path: { service_id: serviceId, id: upgradeId } }),
+    'Could not load the log of the upgrade'
   )
-  return readJsonOrThrow<PgUpgradeLog>(response)
 }
 
 export async function startPgUpgrade(

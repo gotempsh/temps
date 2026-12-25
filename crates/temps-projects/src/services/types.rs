@@ -538,6 +538,9 @@ pub(crate) fn describe_delivery_bindings(hostnames: &[String], binding_ids: &[i3
 
 #[derive(Error, Debug)]
 pub enum ProjectError {
+    /// A plugin refuses where this project's deployments come from.
+    #[error(transparent)]
+    SourceRefused(#[from] temps_core::WorkloadSourceError),
     #[error("Active environment {environment_id} in project {project_id} was not found")]
     PipelineEnvironmentNotFound {
         project_id: i32,

@@ -3072,6 +3072,7 @@ impl AgentExecutor {
             // Webhook-like: infer the target environment from the branch.
             target_environment_id: None,
             recovery_of_deployment_id: None,
+            continues_deployment_id: None,
             commits: Vec::new(),
             clearance: temps_core::QueuedClearance::Settled,
         });
