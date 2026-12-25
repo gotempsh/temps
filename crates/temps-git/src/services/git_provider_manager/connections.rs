@@ -39,7 +39,7 @@ impl GitProviderManager {
     /// [`Self::create_connection`] of a provider this same request created.
     /// Whether git is accepted was asked for the provider; asking again could
     /// leave that one behind without a connection.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, reason = "one argument per stored column")]
     pub(super) async fn insert_connection(
         &self,
         provider_id: i32,

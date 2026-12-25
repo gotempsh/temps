@@ -3075,6 +3075,7 @@ use committed_source_upload::{start_committed_source_upload, CommittedSourceUplo
 mod tests {
     mod client_disconnect;
     mod planning_failure;
+    mod source_refusal;
     mod upload_request_access;
 
     /// CodeRabbit on #2287: a deploy refused because a linked service's node

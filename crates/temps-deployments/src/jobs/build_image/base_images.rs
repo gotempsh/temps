@@ -8,7 +8,9 @@
 
 use temps_core::WorkloadSource;
 
-use super::registry_credentials::{dockerfile_args, read_dockerfile, MAX_DOCKERFILE_BYTES};
+use temps_deployer::docker::possible_build_args;
+
+use super::registry_credentials::{read_dockerfile, MAX_DOCKERFILE_BYTES};
 use super::*;
 
 /// The images `dockerfile` makes a builder pull, or why they are not known.
@@ -23,8 +25,8 @@ fn base_images(dockerfile: &str, args: &HashMap<String, String>) -> Vec<Workload
 }
 
 /// [`base_images`] of every build this job makes, each named once. A later
-/// platform gets another cache namespace, and a Dockerfile can use that
-/// argument in the name of an image.
+/// platform gets another cache namespace, and a machine without BuildKit
+/// other arguments; a Dockerfile can use any of them to name an image.
 fn base_images_of_platforms(
     dockerfile: &str,
     platforms: &[Option<String>],
@@ -34,10 +36,11 @@ fn base_images_of_platforms(
     let mut sources = Vec::new();
     for (index, platform) in platforms.iter().enumerate() {
         let given = |args| platform_build_args(args, index, platform.as_deref());
-        let args = dockerfile_args(&given(build_args), &given(buildkit_args));
-        for source in base_images(dockerfile, &args) {
-            if !sources.contains(&source) {
-                sources.push(source);
+        for args in possible_build_args(&given(build_args), &given(buildkit_args)) {
+            for source in base_images(dockerfile, &args) {
+                if !sources.contains(&source) {
+                    sources.push(source);
+                }
             }
         }
     }
@@ -77,11 +80,12 @@ impl BuildImageJob {
             ))],
             Err(error) => vec![unlisted(format!("it could not be read ({error})"))],
         };
-        let Err(refusal) = gate.check(*scope, &sources).await else {
+        // An image name can hold a build argument, and that can be a secret.
+        let hide = |text: &str| secrets.redact(text).into_owned();
+        let Err(refusal) = gate.check_hiding(*scope, &sources, hide).await else {
             return Ok(());
         };
-        // An image name can hold a build argument, and that can be a secret.
-        let refusal = secrets.redact(&refusal.to_string()).into_owned();
+        let refusal = hide(&refusal.to_string());
         self.log_with_level(context, LogLevel::Error, refusal.clone())
             .await?;
         Err(WorkflowError::JobExecutionFailed(refusal))
@@ -152,7 +156,7 @@ mod tests {
 
     #[test]
     fn the_images_of_every_platform_are_named() {
-        let dockerfile = "ARG BUILDKIT_CACHE_MOUNT_NS\n\
+        let dockerfile = "ARG BUILDKIT_CACHE_MOUNT_NS=none\n\
             FROM node:22 AS build\n\
             FROM registry.example.com/$BUILDKIT_CACHE_MOUNT_NS\n";
         let platforms = [
@@ -165,12 +169,50 @@ mod tests {
             named(&[
                 "node:22",
                 "registry.example.com/app",
+                "registry.example.com/none",
                 "registry.example.com/app-arm64"
             ])
         );
         assert_eq!(
             base_images_of_platforms(dockerfile, &[None], &args(&[]), &namespace),
-            named(&["node:22", "registry.example.com/app"])
+            named(&[
+                "node:22",
+                "registry.example.com/app",
+                "registry.example.com/none"
+            ])
+        );
+    }
+
+    /// What the builder adds and drops decides too, and that differs between
+    /// machines with and without BuildKit.
+    #[test]
+    fn images_are_named_with_the_arguments_each_builder_uses() {
+        let app = |tags: &[&str]| -> Vec<WorkloadSource> {
+            tags.iter()
+                .map(|tag| WorkloadSource::BaseImage {
+                    reference: format!("registry.example.com/app:{tag}"),
+                })
+                .collect()
+        };
+        // BuildKit gets this one by itself.
+        assert_eq!(
+            base_images_of_platforms(
+                "ARG BUILDKIT_INLINE_CACHE=0\nFROM registry.example.com/app:$BUILDKIT_INLINE_CACHE\n",
+                &[None],
+                &args(&[]),
+                &args(&[]),
+            ),
+            app(&["1", "0"])
+        );
+        // An empty value takes the other one away, and the default applies.
+        assert_eq!(
+            base_images_of_platforms(
+                "ARG TAG=default\nFROM registry.example.com/app:$TAG\n",
+                &[None],
+                &args(&[("TAG", "project")]),
+                &args(&[("TAG", "")]),
+            ),
+            app(&["default", "project"])
         );
     }
 

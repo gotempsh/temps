@@ -196,6 +196,17 @@ impl WorkloadSources {
         scope: WorkloadSourceScope,
         sources: &[WorkloadSource],
     ) -> Result<(), WorkloadSourceError> {
+        self.check_hiding(scope, sources, str::to_string).await
+    }
+
+    /// [`Self::check`] for sources whose names can hold a secret. A gate that
+    /// fails may repeat them, so `hide` gets its error before the log does.
+    pub async fn check_hiding(
+        &self,
+        scope: WorkloadSourceScope,
+        sources: &[WorkloadSource],
+        hide: impl Fn(&str) -> String,
+    ) -> Result<(), WorkloadSourceError> {
         let Some(gate) = self.gate.get().filter(|_| !sources.is_empty()) else {
             return Ok(());
         };
@@ -215,7 +226,7 @@ impl WorkloadSources {
                 tracing::error!(
                     project_id = scope.project_id,
                     environment_id = scope.environment_id,
-                    error = %source,
+                    error = %hide(&source.to_string()),
                     "Workload sources could not be checked; refusing them"
                 );
                 Err(WorkloadSourceError::CheckFailed { source })

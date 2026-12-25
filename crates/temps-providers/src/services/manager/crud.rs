@@ -394,12 +394,15 @@ impl ExternalServiceManager {
     /// engine. Writes nothing and starts nothing, so a caller creating several
     /// resources at once can refuse a bad request before creating any of
     /// them. Name and container conflicts are still only known at creation.
-    pub fn validate_create_request(
+    /// [`ExternalServiceError::SourceRefused`] when its image may not run.
+    pub async fn validate_create_request(
         &self,
         request: &CreateExternalServiceRequest,
     ) -> Result<(), ExternalServiceError> {
         self.ensure_local_placement_allowed(request)?;
-        Self::plan_creation(request).map(|_| ())
+        let plan = Self::plan_creation(request)?;
+        self.check_image_parameter(&plan.strategy_key, &plan.parameters)
+            .await
     }
 
     /// Resolve what a creation request runs and validate its parameters,

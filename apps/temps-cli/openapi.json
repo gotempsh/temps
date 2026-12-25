@@ -171809,6 +171809,16 @@
           },
           "409": {
             "description": "The idempotency key was used for a different request"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow the source of one of the services; nothing was created"
           }
         },
         "security": [
@@ -172439,7 +172449,7 @@
                 }
               }
             },
-            "description": "A plugin does not allow projects from this source; nothing was created"
+            "description": "A plugin does not allow projects from this source, or the image of a service it asks for; nothing was created"
           },
           "428": {
             "description": "The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"
@@ -172619,7 +172629,7 @@
                 }
               }
             },
-            "description": "A plugin does not allow projects from this source; nothing was created"
+            "description": "A plugin does not allow projects from this source, or the image of a service it asks for; nothing was created"
           },
           "428": {
             "description": "The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"
@@ -227748,6 +227758,16 @@
           },
           "409": {
             "description": "The idempotency key was used for a different request"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow the source of one of the services; nothing was created"
           },
           "428": {
             "description": "A reserved slug requires a recently MFA-verified session"

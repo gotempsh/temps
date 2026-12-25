@@ -220,6 +220,23 @@ pub struct CreateProjectManagedService {
     pub env_aliases: std::collections::BTreeMap<String, String>,
 }
 
+impl From<&CreateProjectManagedService> for crate::services::types::NewManagedService {
+    fn from(service: &CreateProjectManagedService) -> Self {
+        Self {
+            request: temps_providers::CreateExternalServiceRequest {
+                name: service.name.clone(),
+                service_type: service.service_type.clone().into(),
+                version: service.version.clone(),
+                parameters: service.parameters.clone(),
+                node_id: None,
+                topology: "standalone".to_string(),
+                members: Vec::new(),
+            },
+            env_aliases: service.env_aliases.clone(),
+        }
+    }
+}
+
 /// Cloudflare availability and the default used by future project creation.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct CloudflareProjectCapability {

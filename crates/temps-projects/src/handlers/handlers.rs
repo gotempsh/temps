@@ -1159,7 +1159,7 @@ fn refuse_assistant_supplied_service_secrets(
         (status = 403, description = "Insufficient permissions: `projects:create`, plus `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; `git_repositories:read` and a git connection you connected or one shared with the team (`code: connection_not_shared` otherwise); or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045); or the project now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been created"),
         (status = 409, description = "Expected project slug, or a managed service name, is already in use, or approvals were turned on after the request was checked (`error_code` `APPROVAL_NOW_REQUIRED`: send it again to have it approved); no project was created"),
         (status = 428, description = "The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"),
-        (status = 422, description = "A plugin does not allow projects from this source; nothing was created", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
+        (status = 422, description = "A plugin does not allow projects from this source, or the image of a service it asks for; nothing was created", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error. A failure after the project was inserted removes it and every service the request created; the detail says if anything could not be removed")
     ),
     security(
@@ -1245,6 +1245,16 @@ pub async fn create_project(
         )
         .await
         .map_err(Problem::from)?;
+    let requested_services: Vec<crate::services::types::NewManagedService> = project
+        .managed_services
+        .iter()
+        .map(crate::services::types::NewManagedService::from)
+        .collect();
+    state
+        .project_service
+        .check_new_managed_services(&requested_services)
+        .await
+        .map_err(Problem::from)?;
 
     let clearance =
         super::approval_gates::create_project(call, &project, holds_docker_socket).await?;
@@ -1290,22 +1300,7 @@ pub async fn create_project(
         hosting: project.hosting,
     };
     let managed_services = crate::services::types::NewManagedServices {
-        services: project
-            .managed_services
-            .into_iter()
-            .map(|service| crate::services::types::NewManagedService {
-                request: temps_providers::CreateExternalServiceRequest {
-                    name: service.name,
-                    service_type: service.service_type.into(),
-                    version: service.version,
-                    parameters: service.parameters,
-                    node_id: None,
-                    topology: "standalone".to_string(),
-                    members: Vec::new(),
-                },
-                env_aliases: service.env_aliases,
-            })
-            .collect(),
+        services: requested_services,
         created_by_user_id: owner_user_id,
     };
 
@@ -4211,7 +4206,7 @@ async fn selected_service_types(
         (status = 404, description = "Template not found"),
         (status = 409, description = "Approvals were turned on after the request was checked (`error_code` `APPROVAL_NOW_REQUIRED`): send it again to have it approved; no project was created. Or the repository name is taken at the Git provider"),
         (status = 428, description = "The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"),
-        (status = 422, description = "A plugin does not allow projects from this source; nothing was created", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
+        (status = 422, description = "A plugin does not allow projects from this source, or the image of a service it asks for; nothing was created", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -4257,18 +4252,11 @@ pub async fn create_project_from_template(
         None,
     )
     .await?;
-    if !service.is_image() {
-        state
-            .project_service
-            .check_new_git_project(
-                &temps_entities::source_type::SourceType::Git,
-                temps_entities::types::Hosting::Hosted,
-                &service.preset,
-                service.preset_config.as_ref(),
-            )
-            .await
-            .map_err(Problem::from)?;
-    }
+    state
+        .project_service
+        .check_new_template_service(&service, &TemplateRuntimeOverrides::from(&request))
+        .await
+        .map_err(Problem::from)?;
     let clearance =
         super::approval_gates::create_project_from_template(call, &request, holds_docker_socket)
             .await?;

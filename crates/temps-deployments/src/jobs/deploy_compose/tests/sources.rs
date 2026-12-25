@@ -68,6 +68,38 @@ async fn a_stack_that_cannot_be_listed_may_be_built_from_source() {
         .expect("this one builds nothing");
 }
 
+/// Nothing is pulled and nothing that runs is stopped.
+#[tokio::test]
+async fn a_refused_stack_fails_before_it_is_touched() {
+    let mut job = test_job_with_db(test_db());
+    job.compose_content = Some("services:\n  web:\n    image: example/web:1\n".to_string());
+    job.workload_sources = WorkloadSources::gated_by(Arc::new(
+        |scope: WorkloadSourceScope, sources: &[WorkloadSource]| {
+            assert_eq!((scope.project_id, scope.environment_id), (Some(2), Some(3)));
+            GateDecision::Block {
+                reason: format!("{sources:?} is not approved"),
+            }
+        },
+    ));
+
+    let error = job
+        .execute_locked(crate::test_utils::create_test_context(
+            "run-7".to_string(),
+            7,
+            2,
+            3,
+        ))
+        .await
+        .expect_err("the stack must be refused");
+
+    // Any later step would fail differently: this database answers nothing.
+    assert!(
+        matches!(&error, WorkflowError::JobExecutionFailed(m)
+            if m.contains("example/web:1") && m.ends_with("is not approved")),
+        "{error:?}"
+    );
+}
+
 /// The environment's next deployment waits for this one to let go.
 #[tokio::test]
 async fn cancelling_does_not_wait_for_a_gate_that_never_answers() {

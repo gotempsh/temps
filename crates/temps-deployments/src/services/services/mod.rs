@@ -205,7 +205,7 @@ pub struct DeploymentService {
     /// promotion or rollback starts containers without a workflow.
     image_admission: std::sync::OnceLock<Arc<dyn temps_deployer::image_admission::ImageAdmission>>,
     /// Asked where a workload comes from before it is used.
-    workload_sources: temps_core::WorkloadSources,
+    pub(crate) workload_sources: temps_core::WorkloadSources,
 }
 
 impl DeploymentService {

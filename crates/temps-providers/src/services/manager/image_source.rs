@@ -133,6 +133,35 @@ mod tests {
             .expect("no image named");
     }
 
+    /// A caller creating several resources at once hears it from the check
+    /// it makes before the first.
+    #[tokio::test]
+    async fn a_request_is_checked_together_with_its_image() {
+        let manager = unreachable_docker_manager().with_workload_sources(refuse_everything());
+        let request = |parameters: serde_json::Value| CreateExternalServiceRequest {
+            name: "shop-db".to_string(),
+            service_type: ServiceType::Postgres,
+            version: None,
+            parameters: serde_json::from_value(parameters).expect("an object"),
+            node_id: None,
+            topology: "standalone".to_string(),
+            members: Vec::new(),
+        };
+        manager
+            .validate_create_request(&request(serde_json::json!({})))
+            .await
+            .expect("the image of the engine");
+        let outcome = manager
+            .validate_create_request(&request(
+                serde_json::json!({ "docker_image": "example.com/postgres:18" }),
+            ))
+            .await;
+        assert!(
+            matches!(outcome, Err(ExternalServiceError::SourceRefused(_))),
+            "{outcome:?}"
+        );
+    }
+
     #[tokio::test]
     async fn an_image_somebody_chose_is_asked_about() {
         let manager = manager_that_refuses();

@@ -88866,7 +88866,13 @@ export type ImportProjectServicesErrors = {
      * The idempotency key was used for a different request
      */
     409: unknown;
+    /**
+     * A plugin does not allow the source of one of the services; nothing was created
+     */
+    422: ProblemDetails;
 };
+
+export type ImportProjectServicesError = ImportProjectServicesErrors[keyof ImportProjectServicesErrors];
 
 export type ImportProjectServicesResponses = {
     /**
@@ -89305,7 +89311,7 @@ export type CreateProjectErrors = {
      */
     409: unknown;
     /**
-     * A plugin does not allow projects from this source; nothing was created
+     * A plugin does not allow projects from this source, or the image of a service it asks for; nothing was created
      */
     422: ProblemDetails;
     /**
@@ -89435,7 +89441,7 @@ export type CreateProjectFromTemplateErrors = {
      */
     409: unknown;
     /**
-     * A plugin does not allow projects from this source; nothing was created
+     * A plugin does not allow projects from this source, or the image of a service it asks for; nothing was created
      */
     422: ProblemDetails;
     /**
@@ -124189,10 +124195,16 @@ export type InstantiateTemplateErrors = {
      */
     409: unknown;
     /**
+     * A plugin does not allow the source of one of the services; nothing was created
+     */
+    422: ProblemDetails;
+    /**
      * A reserved slug requires a recently MFA-verified session
      */
     428: unknown;
 };
+
+export type InstantiateTemplateError = InstantiateTemplateErrors[keyof InstantiateTemplateErrors];
 
 export type InstantiateTemplateResponses = {
     /**

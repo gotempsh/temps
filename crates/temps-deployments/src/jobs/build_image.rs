@@ -6920,6 +6920,61 @@ mod tests {
         }
     }
 
+    /// Nor may the server's own log, where the error of a plugin that fails
+    /// goes: it can repeat what it was asked about.
+    #[tokio::test]
+    async fn a_failed_check_does_not_log_a_secret_build_argument() {
+        use crate::services::failure_report_service::tests::{
+            keep_dispatchers_from_being_alone, CapturedLogs,
+        };
+        struct Fails;
+        #[async_trait]
+        impl temps_core::WorkloadSourceGate for Fails {
+            async fn check(
+                &self,
+                _: temps_core::WorkloadSourceScope,
+                sources: &[temps_core::WorkloadSource],
+            ) -> Result<temps_core::GateDecision, Box<dyn std::error::Error + Send + Sync>>
+            {
+                Err(format!("cannot judge {sources:?}").into())
+            }
+        }
+        let (_dir, repo, context, _logs) = worker_checkout(&[(
+            "Dockerfile",
+            "ARG API_KEY\nFROM registry.example.com/$API_KEY/base:1\n",
+        )]);
+        let builder = Arc::new(RecordingImageBuilder::default());
+        let job = BuildImageJobBuilder::new()
+            .job_id("build".into())
+            .download_job_id("download_repo".into())
+            .image_tag("custom:local".into())
+            .preset(StoredPreset::Dockerfile)
+            .build_args(vec![("API_KEY".into(), "synthetic-secret-1725".into())])
+            .base_image_gate(
+                temps_core::WorkloadSources::gated_by(Arc::new(Fails)),
+                Default::default(),
+            )
+            .build(builder.clone())
+            .unwrap();
+
+        keep_dispatchers_from_being_alone();
+        let logs = CapturedLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish();
+        let capturing = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        let outcome = job.build_image(&repo, &context).await;
+        drop(capturing);
+
+        assert!(outcome.is_err());
+        assert!(builder.requests.lock().unwrap().is_empty());
+        let log = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("registry.example.com/***/base:1"), "{log}");
+        assert!(!log.contains("synthetic-secret-1725"), "{log}");
+    }
+
     /// A secret that is not passed as a build argument never makes the builder
     /// remove a history record, but its value is still masked: a step may
     /// print a mounted secret.

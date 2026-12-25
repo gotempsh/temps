@@ -30,7 +30,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 use super::{
-    instruction_flags, mount_fields, parser_directive, split_first_word, DockerfileInstructions,
+    heredoc_terminator, instruction_flags, mount_fields, parser_directive, split_first_word,
+    DockerfileInstructions,
 };
 
 /// The build argument that overrides a Dockerfile's `# syntax=` frontend.
@@ -146,7 +147,10 @@ fn scan(contents: &str, build_args: &HashMap<String, String>) -> Result<PulledIm
     let mut stage: Option<Scope> = None;
     let mut stage_names: Vec<Option<String>> = Vec::new();
     while let Some(instruction) = instructions.next_instruction() {
-        pulled.uncertain |= !heredocs_are_plain(&instruction, escape);
+        // Docker looks for heredocs with a backslash whatever the file's
+        // escape character is.
+        pulled.uncertain |=
+            !heredocs_are_plain(&instruction, escape) || !heredocs_are_plain(&instruction, '\\');
         if !instructions.skip_heredocs(&instruction) {
             // The rest of the file was swallowed by a heredoc that never
             // ends: whatever it pulls cannot be seen.
@@ -290,8 +294,15 @@ fn heredocs_are_plain(instruction: &str, escape: char) -> bool {
         }
         match quote {
             Some('\'') if ch != '\'' => {}
+            // Docker stays in the same word, `skip_heredocs` starts another.
             _ if ch == escape => {
-                chars.next();
+                let next_word = chars.next().and_then(|(at, next)| {
+                    next.is_whitespace()
+                        .then(|| instruction[at..].split_whitespace().next())?
+                });
+                if next_word.is_some_and(|word| heredoc_terminator(word).is_some()) {
+                    return false;
+                }
             }
             Some(open) if ch == open => quote = None,
             Some(_) => {}
@@ -674,6 +685,9 @@ mod tests {
             "FROM good\nRUN echo \"a <<EOT b\"\nCOPY --from=evil:1 /x /x\nRUN true \\\nEOT\n",
             "FROM good\nRUN echo ${A:- <<EOT}\nCOPY --from=evil:1 /x /x\nRUN true \\\nEOT}\n",
             "FROM good\nRUN echo it's <<EOT\nCOPY --from=evil:1 /x /x\nRUN true \\\nEOT\n",
+            "FROM good\nRUN true \\ <<EOT\nCOPY --from=evil:1 /x /x\nRUN true \\\nEOT\n",
+            "# escape=`\nFROM good\nRUN true \\ <<EOT\nCOPY --from=evil:1 /x /x\nRUN true `\nEOT\n",
+            "# escape=`\nFROM good\nRUN echo `\" <<EOT \"\nCOPY --from=evil:1 /x /x\nRUN true `\nEOT\n",
             // Another terminator than the one read here.
             "FROM good\nRUN <<E\"O\"T\nEOT\nCOPY --from=evil:1 /x /x\nRUN true \\\nE\"O\"T\n",
             // A heredoc for Docker once the variable is empty.
@@ -688,6 +702,7 @@ mod tests {
             "FROM good\nRUN bash -c \"it's\" <<-'E_1'\nFROM nothing\n\tE_1\n",
             "FROM good\nCOPY <<\"EOT\" /etc/x\nFROM nothing\nEOT\n",
             "FROM good\nRUN echo $((1<<3)) && cat <<<\"${A:-x}\"\n",
+            "FROM good\nRUN echo a\\ b \\\"c && cat <<<EOT\n",
             "# a note\nFROM \\\n  # another\n\n  good\n",
         ] {
             assert_eq!(images(plain, &[]).all(), Ok(set(&["good"])), "{plain}");

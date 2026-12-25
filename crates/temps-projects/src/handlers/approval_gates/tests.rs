@@ -1337,6 +1337,24 @@ fn an_approved_request_uses_its_requesters_databases_and_git_account() {
         let body = body_of(handler);
         assert!(body.find(ATTACH) < body.find(gate), "{handler}");
     }
+    // So is an image that may not run.
+    for (handler, check, gate) in [
+        (
+            "create_project",
+            ".check_new_managed_services(&requested_services).await.map_err(Problem::from)?;",
+            "approval_gates::create_project(",
+        ),
+        (
+            "create_project_from_template",
+            ".check_new_template_service(&service,&TemplateRuntimeOverrides::from(&request))\
+             .await.map_err(Problem::from)?;",
+            "approval_gates::create_project_from_template(",
+        ),
+    ] {
+        let body = body_of(handler);
+        let checked = body.find(check);
+        assert!(checked.is_some() && checked < body.find(gate), "{handler}");
+    }
     // A template is forked with the connection, which takes writing through it.
     let body = body_of("create_project_from_template");
     let checked = body.find("template_to_create(state.as_ref(),authority,&request).await?;");

@@ -10338,6 +10338,22 @@ fn a_managed_service_name_taken_by_a_racing_request_is_a_conflict() {
         ),
         "{failed:?}"
     );
+
+    // The answer of the check, if it only comes now.
+    let refused = super::create::managed_service_creation_error(
+        12,
+        "shop",
+        "shop-db",
+        temps_providers::ExternalServiceError::SourceRefused(
+            temps_core::WorkloadSourceError::Refused {
+                reason: "not this one".to_string(),
+            },
+        ),
+    );
+    assert!(
+        matches!(refused, ProjectError::SourceRefused(_)),
+        "{refused:?}"
+    );
 }
 
 /// A signed-in caller is recorded as the project's creator, which is what
@@ -11300,6 +11316,140 @@ async fn a_project_from_a_refused_source_is_not_created() {
         )
         .await
         .expect("a project that runs elsewhere is never deployed");
+}
+
+/// Refuses the images that contain `refused`, and nothing else.
+fn refusing_image(refused: &'static str) -> temps_core::WorkloadSources {
+    use temps_core::{GateDecision, WorkloadSource, WorkloadSourceScope};
+    temps_core::WorkloadSources::gated_by(Arc::new(
+        move |_: WorkloadSourceScope, sources: &[WorkloadSource]| {
+            let named = |source: &WorkloadSource| {
+                matches!(source, WorkloadSource::Image { reference, .. }
+                    if reference.contains(refused))
+            };
+            if sources.iter().any(named) {
+                GateDecision::Block {
+                    reason: format!("{refused} is not allowed"),
+                }
+            } else {
+                GateDecision::Allow
+            }
+        },
+    ))
+}
+
+/// The services a project is created with start one after another. One that
+/// may not run is refused before the first, and before the project exists:
+/// this database answers nothing.
+#[tokio::test]
+async fn a_project_with_a_refused_service_image_is_not_created() {
+    let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+    let mut service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    service.external_service_manager = Arc::new(
+        temps_providers::ExternalServiceManager::new(
+            db.clone(),
+            service.encryption_service.clone(),
+            Arc::new(
+                bollard::Docker::connect_with_http_defaults()
+                    .expect("a client is made without connecting"),
+            ),
+            Arc::new(temps_providers::DnsRegistry::new(db)),
+        )
+        .with_workload_sources(refusing_image("other.example")),
+    );
+    let database = |image: &str| {
+        managed_services(vec![new_managed_service(
+            "shop-db",
+            temps_providers::externalsvc::ServiceType::Postgres,
+            serde_json::json!({ "docker_image": image }),
+            &[],
+        )])
+    };
+
+    let refused = database("other.example/postgres:18");
+    for outcome in [
+        service.check_new_managed_services(&refused.services).await,
+        service
+            .validate_managed_services("shop", &refused, &[])
+            .await,
+    ] {
+        assert!(
+            matches!(&outcome, Err(ProjectError::SourceRefused(_))),
+            "{outcome:?}"
+        );
+    }
+    let mut unusual = database("example.com/postgres:18");
+    service
+        .check_new_managed_services(&unusual.services)
+        .await
+        .expect("an image that may run");
+    // Not for this check to report.
+    unusual.services[0].request.name = String::new();
+    service
+        .check_new_managed_services(&unusual.services)
+        .await
+        .expect("nothing is refused about a name");
+}
+
+/// A template's service deploys as it is created, from the image the template
+/// names or the one the request replaces it with.
+#[tokio::test]
+async fn a_template_service_with_a_refused_image_is_not_created() {
+    let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new()))
+        .await
+        .with_workload_sources(refusing_image("other.example"));
+    let template = stack_app_template();
+    let spec = |name: &str| template.service(name).expect("a service of the template");
+    let instead = |image: &str| crate::template_creation::TemplateRuntimeOverrides {
+        image: Some(format!("{image}@sha256:{}", "a".repeat(64))),
+        ..Default::default()
+    };
+    let as_declared = Default::default();
+    let replaced = instead("other.example/cache");
+
+    for allowed in ["api", "web", "cache"] {
+        service
+            .check_new_template_service(spec(allowed), &as_declared)
+            .await
+            .unwrap_or_else(|error| panic!("{allowed}: {error}"));
+    }
+    let outcome = service
+        .check_new_template_service(spec("cache"), &replaced)
+        .await;
+    assert!(
+        matches!(outcome, Err(ProjectError::SourceRefused(_))),
+        "{outcome:?}"
+    );
+
+    // Nor by the creator every template endpoint uses.
+    let creator = crate::template_creation::TemplateServiceCreator {
+        config_service: service.config_service.clone(),
+        project_service: Arc::new(service),
+        public_hostname_resolver: Arc::new(temps_core::StandardHostnameResolver),
+        audit_service: Arc::new(DiscardingAudit),
+        telemetry: Arc::new(temps_core::NoopTelemetryReporter),
+    };
+    let auth = temps_auth::AuthContext::new_session(
+        crate::handlers::operations::tests::test_user(),
+        temps_auth::Role::Admin,
+    );
+    let mut request = stack_app_service_request(&template, "cache", 1);
+    request.runtime_overrides = replaced;
+    let problem = creator
+        .create(
+            request,
+            &crate::template_creation::TemplateCreationCaller {
+                auth: &auth,
+                slug_claim: &SlugClaimCaller::project_writer(),
+                ip_address: None,
+                user_agent: "test".to_string(),
+            },
+        )
+        .await
+        .err()
+        .expect("the image is refused");
+    assert_eq!(problem.status_code, 422, "{problem:?}");
 }
 
 /// Whoever asks for a git deployment that is refused is told, before anybody

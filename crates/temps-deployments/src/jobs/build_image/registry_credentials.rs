@@ -85,18 +85,14 @@ pub(super) fn read_dockerfile(path: &Path) -> Result<Option<String>, std::io::Er
     Ok((contents.len() as u64 <= MAX_DOCKERFILE_BYTES).then_some(contents))
 }
 
-/// The values Docker expands the Dockerfile with: both maps, an empty value
-/// dropped (see `docker_build_args`).
-pub(super) fn dockerfile_args(
+/// The values BuildKit expands the Dockerfile with.
+fn dockerfile_args(
     build_args: &HashMap<String, String>,
     buildkit_args: &HashMap<String, String>,
 ) -> HashMap<String, String> {
-    build_args
-        .iter()
-        .chain(buildkit_args)
-        .filter(|(_, value)| !value.is_empty())
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect()
+    let [with_buildkit, ..] =
+        temps_deployer::docker::possible_build_args(build_args, buildkit_args);
+    with_buildkit
 }
 
 impl BuildImageJob {

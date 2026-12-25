@@ -227,6 +227,60 @@ impl ProjectService {
             .await?)
     }
 
+    /// [`Self::check_new_git_project`] for a service of a template, which
+    /// deploys an image or builds from a repository. An image reference that
+    /// is not valid is left to the creation to report.
+    pub async fn check_new_template_service(
+        &self,
+        service: &temps_presets::templates::TemplateServiceSpec,
+        overrides: &crate::template_creation::TemplateRuntimeOverrides,
+    ) -> Result<(), ProjectError> {
+        if !self.workload_sources.has_gate() {
+            return Ok(());
+        }
+        if !service.is_image() {
+            return self
+                .check_new_git_project(
+                    &temps_entities::source_type::SourceType::Git,
+                    temps_entities::types::Hosting::Hosted,
+                    &service.preset,
+                    service.preset_config.as_ref(),
+                )
+                .await;
+        }
+        let Ok(Some(runtime)) =
+            crate::template_creation::resolve_image_template_runtime(service, overrides)
+        else {
+            return Ok(());
+        };
+        Ok(self
+            .workload_sources
+            .check_for_server(&[temps_core::WorkloadSource::Image {
+                reference: runtime.image_ref,
+                role: temps_core::ImageRole::Application,
+            }])
+            .await?)
+    }
+
+    /// May the managed services a new project asks for run their images?
+    /// Asked before a second person is. What else is wrong with a request is
+    /// left to the creation to report.
+    pub async fn check_new_managed_services(
+        &self,
+        services: &[crate::services::types::NewManagedService],
+    ) -> Result<(), ProjectError> {
+        for service in services {
+            if let Err(temps_providers::ExternalServiceError::SourceRefused(refusal)) = self
+                .external_service_manager
+                .validate_create_request(&service.request)
+                .await
+            {
+                return Err(ProjectError::SourceRefused(refusal));
+            }
+        }
+        Ok(())
+    }
+
     /// The check [`Self::trigger_pipeline_as`] makes of where the deployment
     /// comes from, for asking before a second person is.
     pub async fn check_pipeline_sources(
