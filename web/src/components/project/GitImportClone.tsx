@@ -47,6 +47,7 @@ import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerifi
 import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
 import { parsePublicRepositoryUrl } from '@/lib/public-repository'
+import { getErrorMessage } from '@/utils/errorHandling'
 import { getPublicRepository } from '@/api/client/sdk.gen'
 import {
   templateBelongsToSource,
@@ -158,6 +159,9 @@ export function GitImportClone({
     null
   )
   const [isValidatingUrl, setIsValidatingUrl] = useState(false)
+  // Stays on the form until the URL changes or is tried again: a toast alone
+  // is gone before a slow lookup's result has been read.
+  const [gitUrlError, setGitUrlError] = useState<string | null>(null)
   const [isInitialLoad, setIsInitialLoad] = useState(true)
 
   // When the URL `source` param changes (e.g. user hits browser back), clear
@@ -419,19 +423,24 @@ export function GitImportClone({
       options: { silent?: boolean; pushToUrl?: boolean } = {}
     ) => {
       const url = (urlOverride ?? gitUrl).trim()
+      // From a link's `?repo=`: shown in the field, so that an error under it
+      // is about something the user can see and correct.
+      if (urlOverride) setGitUrl(url)
       if (!url) {
-        toast.error('Please enter a git URL')
+        setGitUrlError('Enter a repository URL.')
         return
       }
 
       const parsed = parseGitUrl(url)
       if (!parsed) {
-        toast.error(
-          'Invalid git URL. Please use a GitHub or GitLab repository URL.'
+        setGitUrlError(
+          'This is not a GitHub or GitLab repository URL. Use one like https://github.com/owner/repository.'
         )
         return
       }
 
+      const fullName = `${parsed.owner}/${parsed.repo}`
+      setGitUrlError(null)
       setParsedPublicRepo(parsed)
       setIsValidatingUrl(true)
 
@@ -447,13 +456,14 @@ export function GitImportClone({
         })
 
         if (!result.data) {
-          if (result.response?.status === 404) {
-            toast.error('Repository not found or is not public')
-          } else if (result.response?.status === 429) {
-            toast.error('Rate limit exceeded. Please try again later.')
-          } else {
-            toast.error('Failed to fetch repository information')
-          }
+          const status = result.response?.status
+          setGitUrlError(
+            status === 404
+              ? `${fullName} was not found, or it is not public. Check the URL, or connect a Git provider to use a private repository.`
+              : status === 429
+                ? `The Git host's rate limit was reached before ${fullName} could be read. Try again later.`
+                : `Could not read ${fullName}: ${getErrorMessage(result.error, 'the Git host gave no reason')}`
+          )
           setParsedPublicRepo(null)
           return
         }
@@ -479,7 +489,6 @@ export function GitImportClone({
           forks: repoInfo.forks,
         } as RepositoryResponse & { stars?: number; forks?: number }
 
-        if (urlOverride) setGitUrl(url)
         setSelectedRepository(repoFromApi)
         setUseGitUrl(true)
         if (!options.silent) {
@@ -488,8 +497,10 @@ export function GitImportClone({
         if (options.pushToUrl && mode === 'navigation') {
           updateSearchParams({ repo: url })
         }
-      } catch {
-        toast.error('Failed to validate repository URL')
+      } catch (error) {
+        setGitUrlError(
+          `Could not read ${fullName}: ${getErrorMessage(error, 'the request failed')}`
+        )
         setParsedPublicRepo(null)
       } finally {
         setIsValidatingUrl(false)
@@ -847,7 +858,12 @@ export function GitImportClone({
                 type="url"
                 placeholder="https://github.com/owner/repository"
                 value={gitUrl}
-                onChange={(e) => setGitUrl(e.target.value)}
+                onChange={(e) => {
+                  setGitUrl(e.target.value)
+                  setGitUrlError(null)
+                }}
+                aria-invalid={gitUrlError ? true : undefined}
+                aria-describedby={gitUrlError ? 'git-url-error' : undefined}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && !isValidatingUrl) {
                     handleGitUrlSubmit()
@@ -855,6 +871,15 @@ export function GitImportClone({
                 }}
                 disabled={isValidatingUrl}
               />
+              {gitUrlError && (
+                <p
+                  id="git-url-error"
+                  role="alert"
+                  className="text-sm text-destructive"
+                >
+                  {gitUrlError}
+                </p>
+              )}
               <div className="flex items-center gap-4 text-xs text-muted-foreground">
                 <div className="flex items-center gap-1">
                   <Github className="h-3 w-3" />
