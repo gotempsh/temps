@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import type { DeploymentResponse } from '@/api/client'
+import { isLocalOnlyUrl } from '@/lib/reachability'
+import { isOnServerComputer } from '@/lib/reach-summary'
 
 /**
  * Resolve the URL a user should be sent to when they click "Visit" for a
@@ -18,10 +20,14 @@ import type { DeploymentResponse } from '@/api/client'
  * and fall back to their deployment-specific URL.
  */
 export function resolvePrimaryUrl(
-  deployment: DeploymentResponse
+  deployment: DeploymentResponse,
+  onServer: boolean = isOnServerComputer()
 ): string | null {
   const envUrl =
     deployment.environment.primary_url ?? deployment.environment.domains?.[0]
+  // An address that opens only on the server's computer is no link for a
+  // reader who sits at another one.
+  const serverOnly = opensOnServerOnly(deployment, onServer)
   // Ordered candidates; the first that resolves to a usable http(s) URL wins.
   // A rejected candidate falls through rather than yielding null, so one bad
   // stored domain cannot suppress an otherwise valid link.
@@ -31,8 +37,9 @@ export function resolvePrimaryUrl(
 
   for (const candidate of candidates) {
     if (!candidate) continue
+    if (serverOnly && candidate === envUrl) continue
     const url = normalizeUrl(candidate)
-    if (url) return url
+    if (url && (onServer || !isLocalOnlyUrl(url))) return url
   }
   return null
 }
@@ -52,6 +59,23 @@ export function resolveStableUrl(
   deployment: DeploymentResponse
 ): string | null {
   return resolveStableLink(deployment).url
+}
+
+/**
+ * Whether the environment's address opens only on the computer Temps runs
+ * on while the reader is at another one. The backend says so in
+ * `primary_extent`; before it has checked, the name itself does.
+ */
+export function opensOnServerOnly(
+  deployment: DeploymentResponse,
+  onServer: boolean = isOnServerComputer()
+): boolean {
+  if (onServer) return false
+  const environment = deployment.environment
+  if (environment.primary_extent)
+    return environment.primary_extent === 'this_computer'
+  const url = environment.primary_url ?? environment.domains?.[0]
+  return !!url && isLocalOnlyUrl(url)
 }
 
 /** The project-level link, or why there is none to open. */
@@ -74,6 +98,12 @@ export function resolveStableLink(deployment: DeploymentResponse): StableLink {
     return { url: null, unavailableReason: environment.no_address_reason }
   }
   const candidate = environment.primary_url ?? environment.domains?.[0]
+  if (candidate && opensOnServerOnly(deployment)) {
+    return {
+      url: null,
+      unavailableReason: `${displayUrl(candidate)} opens only on the computer Temps runs on, not on yours.`,
+    }
+  }
   return {
     url: candidate ? normalizeUrl(candidate) : null,
     unavailableReason: null,

@@ -40,10 +40,17 @@ export function CustomDomainNotes({
   )
 }
 
-export function AddressLink({ address }: { address: string }) {
+export function AddressLink({
+  address,
+  href,
+}: {
+  address: string
+  /** Where it opens, when that is known better than from its name. */
+  href?: string
+}) {
   return (
     <a
-      href={addressUrl(address)}
+      href={href ?? addressUrl(address)}
       target="_blank"
       rel="noreferrer"
       className="inline-flex min-w-0 items-center gap-1 font-medium [overflow-wrap:anywhere] underline-offset-4 hover:underline"

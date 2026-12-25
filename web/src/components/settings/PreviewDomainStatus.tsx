@@ -15,7 +15,7 @@ import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Skeleton } from '@/components/ui/skeleton'
 
 const TITLES: Record<PreviewDomainStatusResponse['status'], string> = {
-  local_only: 'Only this machine can open these names',
+  local_only: 'Only the computer Temps runs on can open these names',
   unresolved: 'These names do not resolve yet',
   no_way_in: 'Not reachable from the internet',
   usable: 'Anyone can open these names',

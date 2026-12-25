@@ -113,6 +113,8 @@ import { useEffect, useState, type ReactNode } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
 import { toast } from 'sonner'
 import { announceOperation } from '@/components/operations/operations-tray-store'
+import { isOnServerComputer } from '@/lib/reach-summary'
+import { isLocalOnlyUrl } from '@/lib/reachability'
 import { ReachabilityWarningBanner } from '@/components/reachability/ReachabilityWarningBanner'
 import { RootUserBadge } from '@/components/deployments/RootUserBadge'
 
@@ -165,6 +167,10 @@ function buildUrlEntries(
 ): UrlEntry[] {
   const entries: UrlEntry[] = []
   const seen = new Set<string>()
+  // A name that opens only on the server's own computer is no link here
+  // unless the reader sits at it.
+  const opensHere = (url: string) =>
+    isOnServerComputer() || !isLocalOnlyUrl(url)
   if (primaryUrl) {
     entries.push({
       url: primaryUrl,
@@ -179,7 +185,7 @@ function buildUrlEntries(
     // strings, so the weaker `startsWith('http')` test used to let
     // `httpfoo://` and `//evil.com` through to an href.
     const url = normalizeUrl(domain)
-    if (!url || seen.has(url)) return
+    if (!url || seen.has(url) || !opensHere(url)) return
     seen.add(url)
     entries.push({ url, display: displayUrl(domain), kind: 'preview' })
   })
@@ -188,7 +194,7 @@ function buildUrlEntries(
   // has its own hostname and is only reachable through these links.
   deployment.environment.service_urls?.forEach((route) => {
     const url = normalizeUrl(route.url)
-    if (!url) return
+    if (!url || !opensHere(url)) return
     if (seen.has(url)) {
       // Name the service behind an already-listed URL (normally the primary).
       const existing = entries.find((entry) => entry.url === url)

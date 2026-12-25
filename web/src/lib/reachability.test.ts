@@ -1079,3 +1079,79 @@ describe('what Temps will do, as answered', () => {
     }
   })
 })
+
+describe('an address that only opens inside', () => {
+  const inside = (
+    extent: 'network' | 'this_computer',
+    overrides: Partial<AddressReachability> = {}
+  ) =>
+    address({
+      address: 'app.internal.example.com',
+      state: 'unknown',
+      extent,
+      internal: {
+        state: 'reachable',
+        extent,
+        url: 'http://app.internal.example.com:8080/',
+        reason: '',
+      },
+      ...overrides,
+    })
+
+  test('is where Visit goes, at the URL that opened', () => {
+    const lan = environment({ addresses: [inside('network')] })
+    expect(visitUrl(lan, 'http://app.localho.st', false)).toBe(
+      'http://app.internal.example.com:8080/'
+    )
+    // A public address still comes first.
+    const both = environment({
+      addresses: [
+        inside('network'),
+        address({ address: 'shop.example.com', state: 'reachable' }),
+      ],
+    })
+    expect(visitUrl(both, null, false)).toBe('https://shop.example.com')
+  })
+
+  test('is no link when it opens only on the server and the reader is elsewhere', () => {
+    const local = environment({
+      addresses: [
+        inside('this_computer', {
+          address: 'app.localho.st',
+          source: 'generated',
+        }),
+      ],
+    })
+    expect(visitUrl(local, 'http://app.localho.st:8080', false)).toBeUndefined()
+    expect(visitUrl(local, 'http://app.localho.st:8080', true)).toBe(
+      'http://app.internal.example.com:8080/'
+    )
+    // Nor before the check has answered.
+    expect(
+      visitUrl(undefined, 'http://app.localho.st:8080', false)
+    ).toBeUndefined()
+    expect(visitUrl(undefined, 'http://app.localho.st:8080', true)).toBe(
+      'http://app.localho.st:8080'
+    )
+  })
+
+  test('is the headline, unless an address lost the internet', () => {
+    expect(
+      reachabilityHeadline(environment({ addresses: [inside('network')] }))
+    ).toEqual({
+      kind: 'inside',
+      address: 'app.internal.example.com',
+      url: 'http://app.internal.example.com:8080/',
+      extent: 'network',
+    })
+    expect(
+      reachabilityHeadline(
+        environment({
+          addresses: [
+            inside('network', { lost_internet_at: '2026-12-01T10:00:00Z' }),
+          ],
+        })
+      )
+    ).toMatchObject({ kind: 'lost_internet', opens: 'network' })
+  })
+})

@@ -54,6 +54,7 @@ import {
   HOST_DOCKER_ACCESS_SHORT_LABEL,
 } from '@/lib/docker-socket'
 import { projectRoot } from '@/lib/project-navigation'
+import { shortReachLabel } from '@/lib/reach-summary'
 import { useProjectEnvironment } from './project-environment-context'
 import { RepositoryProviderIcon } from './RepositoryProviderIcon'
 import { useEnvironmentHealth } from './use-environment-health'
@@ -94,6 +95,23 @@ function statusHref(
     case undefined:
       return undefined
   }
+}
+
+/** How the environment does, in fewer words where the row is narrow. */
+function BarStatus({ status }: { status: EnvironmentLiveStatus }) {
+  const short = shortReachLabel(status.label)
+  if (short === status.label)
+    return <Status tone={status.tone} label={status.label} variant="dot" />
+  return (
+    <>
+      <span className="sm:hidden">
+        <Status tone={status.tone} label={short} variant="dot" />
+      </span>
+      <span className="max-sm:hidden">
+        <Status tone={status.tone} label={status.label} variant="dot" />
+      </span>
+    </>
+  )
 }
 
 /**
@@ -246,7 +264,7 @@ export function ProjectEnvironmentBar({
               aria-label={`${status.label}: ${status.detail}`}
               className="shrink-0 rounded-md px-1 py-0.5 hover:bg-muted"
             >
-              <Status tone={status.tone} label={status.label} variant="dot" />
+              <BarStatus status={status} />
             </Link>
           ) : (
             <span
@@ -255,7 +273,7 @@ export function ProjectEnvironmentBar({
               role="img"
               className="shrink-0"
             >
-              <Status tone={status.tone} label={status.label} variant="dot" />
+              <BarStatus status={status} />
             </span>
           ))}
         {hint && (
