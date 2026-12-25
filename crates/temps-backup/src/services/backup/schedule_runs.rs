@@ -16,8 +16,8 @@ fn scheduled_engine(
 ) -> Result<(&'static str, Option<String>), ResolveEngineError> {
     match resolved {
         Ok(engine) => Ok((engine, None)),
-        Err(error @ ResolveEngineError::WorkerCheckFailed { engine, .. }) => {
-            Ok((engine, Some(error.to_string())))
+        Err(ref error @ ResolveEngineError::WorkerCheckFailed { engine, .. }) => {
+            Ok((engine, Some(error.recorded_reason())))
         }
         Err(error) => Err(error),
     }

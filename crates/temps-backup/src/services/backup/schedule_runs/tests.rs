@@ -15,6 +15,27 @@ fn zero_target_schedule_run_is_skipped_not_completed() {
     assert_eq!(schedule_run_aggregate_state(1, 1, 0, 0), "failed");
 }
 
+/// A worker that gave no answer fails the backup too, and what is recorded, and
+/// sent in notifications, does not hold the address its error names.
+#[test]
+fn an_unanswered_worker_check_is_recorded_without_the_agents_address() {
+    let unanswered = ResolveEngineError::WorkerCheckFailed {
+        service_id: 7,
+        service_type: "postgres".to_string(),
+        node_id: 3,
+        engine: "postgres_walg",
+        source: Box::new(temps_providers::ExternalServiceError::InternalError {
+            reason: "Failed to reach agent at http://10.0.0.9:3100".to_string(),
+        }),
+    };
+    let (engine, reason) = scheduled_engine(Err(unanswered)).expect("stays in the run");
+    assert_eq!(engine, "postgres_walg");
+    let reason = reason.expect("the reason");
+    assert!(reason.contains("worker node 3"), "{reason}");
+    assert!(reason.contains("no backup was taken"), "{reason}");
+    assert!(!reason.contains("10.0.0.9"), "{reason}");
+}
+
 /// A worker that turned down the tool check: its service stays in the run and
 /// the executor is told to fail the backup with the reason. Skipping it would
 /// leave a schedule that looks healthy and backs nothing up.

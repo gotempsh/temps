@@ -117,14 +117,31 @@ pub(super) fn tool_check_failed(
 ) -> crate::execution::BackupError {
     let reason = format!(
         "Could not check the backup tools of {} service {} ('{}') on its worker node, so no \
-         backup was taken: {error}",
-        service.service_type, service.id, service.name
+         backup was taken: {}",
+        service.service_type,
+        service.id,
+        service.name,
+        recorded_reason(service.id, error)
     );
     if error.refused_service_operation() {
         crate::execution::BackupError::PermanentFailure { reason }
     } else {
         crate::execution::BackupError::Failed { reason }
     }
+}
+
+/// What a failed backup records of a tool check without an answer: a refusal
+/// as it is, and of anything else only that there was no answer. Its message
+/// can name the agent's address, and the reason is also sent in
+/// notifications, so that goes to the server log.
+fn recorded_reason(service_id: i32, error: &ExternalServiceError) -> String {
+    if error.refused_service_operation() {
+        return error.to_string();
+    }
+    tracing::warn!(service_id, %error, "A worker gave no answer to the backup tool check");
+    "the node gave no answer. Check that the node and the service are running; the server log has \
+     the details"
+        .to_string()
 }
 
 /// Ask a worker for its tool check, again after a failure that can pass: see
@@ -162,6 +179,27 @@ where
             },
         )
         .await
+}
+
+impl ResolveEngineError {
+    /// The reason a scheduled backup is recorded as failed with: see
+    /// [`recorded_reason`]. Every other variant is its own message.
+    pub(crate) fn recorded_reason(&self) -> String {
+        match self {
+            Self::WorkerCheckFailed {
+                service_id,
+                service_type,
+                node_id,
+                source,
+                ..
+            } => format!(
+                "Could not check the backup tools of {service_type} service {service_id} on \
+                 worker node {node_id}, so no backup was taken: {}",
+                recorded_reason(*service_id, source)
+            ),
+            other => other.to_string(),
+        }
+    }
 }
 
 /// Error returned by [`resolve_engine_key`] when no engine can be selected.
@@ -620,7 +658,7 @@ mod tests {
 
     fn unreachable() -> ExternalServiceError {
         ExternalServiceError::InternalError {
-            reason: "connection refused".to_string(),
+            reason: "http://10.0.0.9:3100: connection refused".to_string(),
         }
     }
 
@@ -699,7 +737,10 @@ mod tests {
         for (error, permanent) in [(unreachable(), false), (host_policy_denied(), true)] {
             let failed = tool_check_failed(&service, &error);
             assert_eq!(failed.is_permanent(), permanent, "{failed}");
-            assert!(failed.to_string().contains("no backup was taken"));
+            let failed = failed.to_string();
+            assert!(failed.contains("no backup was taken"), "{failed}");
+            assert_eq!(failed.contains("worker-3"), permanent, "{failed}");
+            assert!(!failed.contains("10.0.0.9"), "{failed}");
         }
     }
 
