@@ -246,6 +246,28 @@ mod tests {
         send(service, Arc::new(NoAudit), decision, 5, auth, method, body).await
     }
 
+    /// The status of an error, after checking that a client can read it: every
+    /// one is Problem Details with a title and a detail.
+    async fn problem_status(response: axum::response::Response) -> StatusCode {
+        let status = response.status();
+        assert_eq!(
+            response.headers()[axum::http::header::CONTENT_TYPE],
+            "application/problem+json",
+            "{status}"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        for field in ["title", "detail"] {
+            assert!(
+                body[field].as_str().is_some_and(|text| !text.is_empty()),
+                "{field}: {body}"
+            );
+        }
+        status
+    }
+
     async fn send(
         service: DeploymentTokenService,
         audit_service: Arc<dyn temps_core::AuditLogger>,
@@ -281,12 +303,16 @@ mod tests {
         if let Some(auth) = auth {
             request.extensions_mut().insert(auth);
         }
-        configure_routes()
+        let response = configure_routes()
             .with_state(state)
             .oneshot(request)
             .await
-            .unwrap()
-            .status()
+            .unwrap();
+        if response.status().is_success() {
+            response.status()
+        } else {
+            problem_status(response).await
+        }
     }
 
     const FULL: &str = r#"{"mode":"full"}"#;
