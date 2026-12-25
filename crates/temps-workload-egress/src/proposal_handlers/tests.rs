@@ -137,6 +137,23 @@ async fn a_client_that_disconnects_does_not_stop_the_audit() {
     .expect("the audit is still recorded");
 }
 
+/// The answer is an error a client can read: Problem Details that say `says`.
+async fn assert_problem(answer: axum::response::Response, status: StatusCode, says: &str) {
+    assert_eq!(answer.status(), status, "{says}");
+    assert_eq!(
+        answer.headers()[axum::http::header::CONTENT_TYPE],
+        "application/problem+json",
+        "{says}"
+    );
+    let body = axum::body::to_bytes(answer.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let text = |field: &str| body[field].as_str().unwrap_or_default().to_string();
+    assert!(!text("title").is_empty(), "{body}");
+    assert!(text("detail").contains(says), "{says:?} not in {body}");
+}
+
 #[tokio::test]
 async fn only_an_instance_administrator_reviews_and_applies_and_it_is_audited() {
     let Some(f) = fixture().await else { return };
@@ -164,14 +181,14 @@ async fn only_an_instance_administrator_reviews_and_applies_and_it_is_audited() 
     let apply =
         r#"{"destinations":[{"address":"203.0.113.7","port":443,"host":"api.example.com"}]}"#;
 
-    for (role, status) in [
-        (None, StatusCode::UNAUTHORIZED),
-        (Some(Role::User), StatusCode::FORBIDDEN),
-        (Some(Role::Reader), StatusCode::FORBIDDEN),
+    for (role, status, says) in [
+        (None, StatusCode::UNAUTHORIZED, ""),
+        (Some(Role::User), StatusCode::FORBIDDEN, "permission"),
+        (Some(Role::Reader), StatusCode::FORBIDDEN, "permission"),
     ] {
         for (method, body) in [("GET", ""), ("POST", apply)] {
             let answer = send(role.clone(), method, "sandbox", body).await.unwrap();
-            assert_eq!(answer.status(), status, "{method} as {role:?}");
+            assert_problem(answer, status, says).await;
         }
     }
     assert!(audits.0.lock().unwrap().is_empty());
@@ -180,11 +197,11 @@ async fn only_an_instance_administrator_reviews_and_applies_and_it_is_audited() 
     let proposal = send(admin(), "GET", "sandbox", "").await.unwrap();
     assert_eq!(proposal.status(), StatusCode::OK);
     let unknown = send(admin(), "GET", "toaster", "").await.unwrap();
-    assert_eq!(unknown.status(), StatusCode::BAD_REQUEST);
+    assert_problem(unknown, StatusCode::BAD_REQUEST, "toaster").await;
     let empty = send(admin(), "POST", "sandbox", r#"{"destinations":[]}"#)
         .await
         .unwrap();
-    assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
+    assert_problem(empty, StatusCode::BAD_REQUEST, "0 destinations chosen").await;
     assert!(
         audits.0.lock().unwrap().is_empty(),
         "reading is not audited"

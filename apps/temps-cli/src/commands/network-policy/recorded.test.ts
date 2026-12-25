@@ -3,7 +3,7 @@
 
 import { describe, expect, test } from 'bun:test'
 import type { ProposedDestination } from '../../api/types.gen.js'
-import { chooseDestinations, endpointOf, MAX_APPLIED, nothingToAdd, parseDays } from './recorded.js'
+import { chooseDestinations, countAllowed, endpointOf, MAX_APPLIED, nothingToAdd, outcome, parseDays } from './recorded.js'
 
 function destination(over: Partial<ProposedDestination> = {}): ProposedDestination {
   return {
@@ -71,16 +71,22 @@ describe('chooseDestinations', () => {
 
 test('an empty choice says whether it is allowed already or was never recorded', () => {
   const done = destination({ already_allowed: true })
-  expect(nothingToAdd({ destinations: [done, { ...done, host: 'alias.example.com' }] }, { all: true })).toEqual({
-    already_allowed: 1,
-    message: 'Everything chosen is already allowed',
-  })
-  expect(nothingToAdd({ destinations: [done] }, { destination: ['api.example.com'] }).already_allowed).toBe(1)
+  const alias = { ...done, host: 'alias.example.com' }
+  expect(countAllowed({ destinations: [done, alias] }, { all: true })).toBe(1)
+  expect(nothingToAdd({ destinations: [done] }, 1)).toBe('Everything chosen is already allowed')
   for (const destinations of [[], [destination({ address: null })]]) {
-    const { already_allowed, message } = nothingToAdd({ destinations }, { all: true })
-    expect(already_allowed).toBe(0)
-    expect(message).toStartWith('Nothing to allow')
+    expect(countAllowed({ destinations }, { all: true })).toBe(0)
+    expect(nothingToAdd({ destinations }, 0)).toStartWith('Nothing to allow')
   }
+})
+
+test('what was already allowed is counted also when something new is added', () => {
+  const options = { destination: ['done.example.com', '203.0.113.7:443'] }
+  expect(chooseDestinations(list, options)).toHaveLength(1)
+  const allowed = countAllowed(list, options)
+  // One more was allowed by somebody else in between: the server counts that.
+  const reported = outcome({ created: [], already_allowed: 1 }, allowed, { warnings: [] })
+  expect(reported).toEqual({ created: [], already_allowed: 2, warnings: [] })
 })
 
 test('endpointOf brackets IPv6', () => {

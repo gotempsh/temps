@@ -11,6 +11,7 @@ import { requireAuth } from '../../config/store.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
 import { applyEgressProposal, getEgressProposal } from '../../api/sdk.gen.js'
 import type {
+  ApplyEgressProposalResponse,
   DestinationToAllow,
   EgressProposal,
   ProposedDestination,
@@ -82,25 +83,38 @@ export function chooseDestinations(
   return [...chosen.values()]
 }
 
-/** Why `chooseDestinations` left nothing to add: how many of those meant are
- * allowed already, and what to tell the operator. */
-export function nothingToAdd(
+/** How many of the endpoints meant a rule allows already. `chooseDestinations`
+ * leaves them out, so the server never sees them. */
+export function countAllowed(
   proposal: Pick<EgressProposal, 'destinations'>,
   options: { all?: boolean; destination?: string[] },
-): { already_allowed: number; message: string } {
+): number {
   const allowed = new Set<string>()
   for (const destination of proposal.destinations) {
     const endpoint = endpointOf(destination)
     if (endpoint === null || !destination.already_allowed) continue
     if (options.all || options.destination?.some((value) => names(value, destination))) allowed.add(endpoint)
   }
-  let message = 'Everything chosen is already allowed'
+  return allowed.size
+}
+
+/** What to tell the operator when `chooseDestinations` left nothing to add. */
+export function nothingToAdd(proposal: Pick<EgressProposal, 'destinations'>, allowed: number): string {
   if (proposal.destinations.length === 0) {
-    message = 'Nothing to allow: no outbound connections were recorded in this window'
-  } else if (allowed.size === 0) {
-    message = 'Nothing to allow: no recorded connection has both an address and a port'
+    return 'Nothing to allow: no outbound connections were recorded in this window'
   }
-  return { already_allowed: allowed.size, message }
+  if (allowed === 0) return 'Nothing to allow: no recorded connection has both an address and a port'
+  return 'Everything chosen is already allowed'
+}
+
+/** The outcome for the operator: the server's, with the endpoints that were
+ * left out of the request because a rule allows them. */
+export function outcome(
+  result: ApplyEgressProposalResponse,
+  allowed: number,
+  proposal: Pick<EgressProposal, 'warnings'>,
+): ApplyEgressProposalResponse & Pick<EgressProposal, 'warnings'> {
+  return { ...result, already_allowed: result.already_allowed + allowed, warnings: proposal.warnings }
 }
 
 function columns(): TableColumn<ProposedDestination>[] {
@@ -174,12 +188,12 @@ async function allowAction(idArg: string, options: AllowOptions): Promise<void> 
   await setupClient()
   const proposal = await fetchProposal(id, days)
   const destinations = chooseDestinations(proposal, options)
+  const allowed = countAllowed(proposal, options)
   // Also with --yes: that skips the question, not what the list may be missing.
   if (!options.json) printWarnings(proposal)
   if (destinations.length === 0) {
-    const { already_allowed, message } = nothingToAdd(proposal, options)
-    if (options.json) json({ created: [], already_allowed, warnings: proposal.warnings })
-    else info(message)
+    if (options.json) json(outcome({ created: [], already_allowed: 0 }, allowed, proposal))
+    else info(nothingToAdd(proposal, allowed))
     return
   }
   if (!options.yes) {
@@ -204,10 +218,12 @@ async function allowAction(idArg: string, options: AllowOptions): Promise<void> 
     return data
   })
   if (options.json) {
-    json({ ...result, warnings: proposal.warnings })
+    json(outcome(result, allowed, proposal))
     return
   }
   success(`${result.created.length} rule(s) added to environment ${id}`)
+  const before = result.already_allowed + allowed
+  if (before > 0) info(`${before} of those chosen were already allowed`)
   if (proposal.egress_profile !== 'restricted') {
     info(`They restrict nothing yet. When the list is complete: temps network-policy profile set deployment ${id} --egress restricted`)
   }
