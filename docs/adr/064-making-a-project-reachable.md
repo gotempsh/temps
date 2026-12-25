@@ -168,6 +168,9 @@ reason, where it was `unknown` for lack of a check.
   to HTTPS on the same host only defers to that URL when it is on the list),
   and reports a fixed reason, never what answered. A project member learns
   nothing about other machines.
+- **The check only looks.** It is not activity, so it does not keep an
+  on-demand environment awake, and it does not wake one that is asleep: the
+  proxy answers the signed probe `asleep`, and the last answer stands.
 
 ### D4. The plan is computed by the server and applied as one run
 

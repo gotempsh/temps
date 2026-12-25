@@ -1290,7 +1290,7 @@ pub fn summary(
     if let Some((extent, address)) = super::addresses::best_internal(addresses) {
         return match extent {
             ReachExtent::ThisComputer => format!(
-                "Opens only on the computer Temps runs on, at {}",
+                "Opens on the computer Temps runs on, at {}",
                 address.address
             ),
             ReachExtent::Network | ReachExtent::Internet => {

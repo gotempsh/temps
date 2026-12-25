@@ -289,7 +289,7 @@ async fn execute_setup_multi_node(cmd: SetupMultiNodeCommand) -> anyhow::Result<
 
     // Before connecting, so a missing or malformed key fails with the pool,
     // mesh and overlay unchanged.
-    let key = crate::server_secrets::encryption_key(&data_dir, &database)?;
+    let key = crate::server_secrets::encryption_key(&data_dir, &database).await?;
     key.announce();
     let encryption = Arc::new(key.into_encryption()?);
     let db = temps_schema::establish_connection(database.url())

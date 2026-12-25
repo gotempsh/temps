@@ -197,3 +197,61 @@ test('a narrow row says how far an app reaches in fewer words, and never less', 
   )
   expect(shortReachLabel('Live')).toBe('Live')
 })
+
+test('a network-only summary never claims the internet, nor hides a broken address', () => {
+  // A private address that works, and one that opens on the network.
+  const network = {
+    state: 'partly_reachable',
+    reachable: 1,
+    total: 2,
+    internal: 1,
+    extent: 'network' as const,
+  }
+  expect(reachStatus(network)).toMatchObject({
+    tone: 'ok',
+    label: 'Reachable on your network',
+  })
+  expect(reachStatus(network)?.detail).not.toContain('from the internet, and')
+  // A private address that works, beside a public one that is broken.
+  for (const state of ['partly_reachable', 'unknown']) {
+    const broken = {
+      ...network,
+      state,
+      internal: 0,
+      reason: 'shop.example.com has no DNS record.',
+    }
+    expect(reachStatus(broken)).toMatchObject({
+      tone: 'warn',
+      label: '1 of 2 reachable on your network',
+    })
+    expect(reachStatus(broken)?.detail).toContain('no DNS record')
+  }
+  // `reachable` counts private addresses too, so it is no internet count.
+  const mixed = reachStatus({
+    ...network,
+    total: 3,
+    reachable: 2,
+    extent: 'internet',
+  })
+  expect(mixed).toMatchObject({ tone: 'ok', label: 'Reachable' })
+  expect(mixed?.detail).toContain('1 of 3 on your network only')
+  expect(mixed?.detail).not.toContain('2 ')
+})
+
+test('a local address that opens does not hide a broken one beside it', () => {
+  const broken = {
+    state: 'not_reachable',
+    reachable: 0,
+    total: 1,
+    internal: 0,
+    extent: 'this_computer' as const,
+    reason: 'shop.example.com has no DNS record.',
+  }
+  for (const onServer of [true, false]) {
+    expect(reachStatus(broken, onServer)).toMatchObject({
+      tone: 'bad',
+      label: 'Not reachable',
+    })
+    expect(reachStatus(broken, onServer)?.detail).toContain('no DNS record')
+  }
+})

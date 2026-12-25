@@ -187,8 +187,8 @@ pub fn preview_domain_status(
         .all(|ip| address_scope(*ip) != AddressScope::Public)
     {
         format!(
-            "*.{domain} points at {}, a private address: the apps under it can open on that \
-             network, and nobody on the internet can reach them.",
+            "*.{domain} points at {}, a private address: nobody on the internet can reach \
+             the apps under it, and Temps has not checked here whether they open on that network.",
             ip_list(ips)
         )
     } else {
@@ -476,7 +476,7 @@ mod tests {
         );
         assert_eq!(
             super::super::compute::summary(&[local], true, "production", &[]),
-            "Opens only on the computer Temps runs on, at app.localho.st"
+            "Opens on the computer Temps runs on, at app.localho.st"
         );
     }
 
@@ -645,6 +645,18 @@ mod tests {
             status("apps.example.com", resolves("10.0.0.4"), &[]),
             NoWayIn
         );
+        // What was not opened is not said to open.
+        let (_, private) = preview_domain_status(
+            &PreviewDomainFacts {
+                preview_domain: "apps.example.com",
+                probe: resolves("10.0.0.4"),
+                tunnel_zones: &[],
+            },
+            &[direct(&["203.0.113.10"])],
+        );
+        assert!(private.contains("nobody on the internet"), "{private}");
+        assert!(private.contains("has not checked"), "{private}");
+        assert!(!private.contains("can open"), "{private}");
         // Resolving under a running tunnel's zone: the tunnel serves it.
         assert_eq!(
             status(

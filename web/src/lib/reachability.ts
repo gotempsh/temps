@@ -170,6 +170,17 @@ export function reachabilityHeadline(
     reachability.addresses,
     reachability.primary_address?.address
   )
+  const lost = reachability.addresses.find((a) => a.lost_internet_at)
+  const publicOpens = reachability.addresses.some(
+    (a) => a.state === 'reachable' && !isPrivateAudience(a.audience)
+  )
+  // A private address that works does not make up for a public one that broke.
+  if (lost && !publicOpens)
+    return {
+      kind: 'lost_internet',
+      reason: lost.reason,
+      opens: insideExtent(lost) ?? null,
+    }
   if (best && isPrivateAudience(best.audience))
     return {
       kind: 'private',
@@ -185,13 +196,6 @@ export function reachabilityHeadline(
       kind: 'public',
       address: best.address,
       url: addressUrl(best.address),
-    }
-  const lost = reachability.addresses.find((a) => a.lost_internet_at)
-  if (lost)
-    return {
-      kind: 'lost_internet',
-      reason: lost.reason,
-      opens: insideExtent(lost) ?? null,
     }
   const inside = bestInsideAddress(reachability.addresses)
   const extent = inside && insideExtent(inside)

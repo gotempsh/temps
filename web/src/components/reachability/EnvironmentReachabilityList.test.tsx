@@ -603,6 +603,26 @@ test('an address that lost the internet says that first, though it opens on the 
   expect(view.queryByRole('link', { name: 'Add public address' })).toBeNull()
 })
 
+test('an address that lost the internet is a break even when it opens on the server only', async () => {
+  const view = renderList(
+    [
+      {
+        ...opened('shop.example.com', 'this_computer'),
+        lost_internet_at: '2026-12-01T10:00:00Z',
+      } as never,
+      opened('app.internal.example.com', 'network'),
+    ],
+    [],
+    undefined,
+    false,
+    'unknown'
+  )
+
+  await view.findByText('Not reachable from the internet')
+  expect(view.getByRole('link', { name: 'Make it reachable' })).toBeTruthy()
+  expect(view.queryByRole('link', { name: 'Add public address' })).toBeNull()
+})
+
 /** Reads the console from another computer than the one Temps runs on. */
 async function fromElsewhere(check: () => Promise<void>) {
   const before = window.location.href

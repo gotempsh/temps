@@ -394,16 +394,20 @@ impl Probes {
     ) -> InternalProbe {
         let cache_key = ProbeKey::new(environment_id, question.key());
         if asleep {
-            return self.internal.last(&cache_key).unwrap_or_else(|| {
-                InternalProbe::Unchecked(
-                    "the environment is asleep, and its next visitor wakes it".to_string(),
-                )
-            });
+            return self
+                .internal
+                .last(&cache_key)
+                .unwrap_or(InternalProbe::Asleep);
         }
         let (question, key) = (question.clone(), key.to_string());
+        let last = self.internal.last(&cache_key);
         self.internal
             .get(cache_key, mode, move || async move {
-                super::internal_check::probe(&question, &key, mode).await
+                match super::internal_check::probe(&question, &key, mode).await {
+                    // It fell asleep since `asleep` was read.
+                    InternalProbe::Asleep => last.unwrap_or(InternalProbe::Asleep),
+                    found => found,
+                }
             })
             .await
     }
@@ -782,5 +786,52 @@ mod tests {
             .get(key("0"), ProbeMode::Cached, || std::future::ready(u32::MAX))
             .await;
         assert_eq!(oldest, u32::MAX, "the oldest answer was the one dropped");
+    }
+
+    /// An environment that falls asleep while it is being asked keeps the
+    /// answer it had, like one that was known to be asleep.
+    #[tokio::test]
+    async fn an_environment_that_falls_asleep_keeps_its_last_answer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut head = [0_u8; 2048];
+                let _ = stream.read(&mut head).await;
+                let source = temps_core::probe_auth::RESPONSE_SOURCE_HEADER;
+                let _ = stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 503 Service Unavailable\r\n{source}: asleep\r\n\
+                             Content-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+        let url = format!("http://app.example.test:{port}/");
+        let question = Question {
+            host: "app.example.test".to_string(),
+            ips: vec![IpAddr::from([127, 0, 0, 1])],
+            elsewhere: false,
+            loopback_left_out: false,
+            urls: vec![url.clone()],
+            signed_in: false,
+        };
+        let probes = Probes::default();
+        let ask = || probes.internal(ENV, &question, "key", ProbeMode::Fresh, false);
+        assert_eq!(ask().await, InternalProbe::Asleep);
+
+        let opened = InternalProbe::Opens { url };
+        let kept = opened.clone();
+        probes
+            .internal
+            .get(key(&question.key()), ProbeMode::Fresh, || {
+                std::future::ready(kept)
+            })
+            .await;
+        assert_eq!(ask().await, opened);
     }
 }

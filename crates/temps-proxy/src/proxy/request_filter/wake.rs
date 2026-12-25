@@ -37,7 +37,38 @@ async fn write_wake_refusal(
     Ok(Flow::Answered)
 }
 
+/// What Temps' own look at an address is told instead of waking the
+/// environment behind it.
+const ASLEEP_BODY: &[u8] =
+    br#"{"status":"asleep","message":"Environment is asleep; this check does not wake it"}"#;
+
 impl LoadBalancer {
+    /// Answer a signed probe that asks as a visitor: it only looks whether an
+    /// address opens, so an environment that fell asleep since the check
+    /// decided to look stays asleep. `None` for everyone else, who wake it.
+    async fn leave_asleep(
+        &self,
+        session: &mut PingoraSession,
+        ctx: &mut ProxyContext,
+    ) -> Result<Option<Flow>> {
+        if !Self::asks_as_visitor(session) || !self.authenticated_probe(session) {
+            return Ok(None);
+        }
+        let mut response = ResponseHeader::build(StatusCode::SERVICE_UNAVAILABLE, None)?;
+        response.insert_header("X-Request-ID", &ctx.request_id)?;
+        response.insert_header("Content-Type", "application/json")?;
+        self.protect_probe_response(session, &mut response)?;
+        self.mark_response_source(session, &mut response, ResponseSource::Asleep)?;
+        session
+            .write_response_header(Box::new(response), false)
+            .await?;
+        session
+            .write_response_body(Some(Bytes::from_static(ASLEEP_BODY)), true)
+            .await?;
+        ctx.routing_status = "asleep".to_string();
+        Ok(Some(Flow::Answered))
+    }
+
     /// Wake the sleeping environment behind this host, holding the request
     /// until it can be served.
     pub(super) async fn wake_sleeping_host_stage(
@@ -60,6 +91,9 @@ impl LoadBalancer {
                     .then(|| on_demand.get_sleeping_environment(host_without_port))
                     .flatten()
             {
+                if let Some(answered) = self.leave_asleep(session, ctx).await? {
+                    return Ok(answered);
+                }
                 info!(
                     environment_id = sleeping_info.environment_id,
                     host = %ctx.host,
@@ -214,6 +248,9 @@ impl LoadBalancer {
                 if let Some(sleeping_info) =
                     on_demand.get_sleeping_environment_by_id(sleeping_env_id)
                 {
+                    if let Some(answered) = self.leave_asleep(session, ctx).await? {
+                        return Ok(answered);
+                    }
                     let wake_timeout = sleeping_info.wake_timeout_seconds;
                     info!(
                         environment_id = sleeping_env_id,

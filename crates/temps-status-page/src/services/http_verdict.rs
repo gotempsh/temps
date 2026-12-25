@@ -251,6 +251,7 @@ fn judge_temps(code: u16, source: Option<ResponseSource>, attempts: u32) -> Verd
             retry: true,
             ..gate_in_front_of_an_outage("it has no running container that can be reached")
         },
+        Some(ResponseSource::Asleep) => unverified(code, "the environment is asleep"),
         _ if code >= 500 => failing("major_outage", "the application could not be reached"),
         Some(ResponseSource::AccessRules) => unverified(code, "an access rule refused the check"),
         Some(ResponseSource::RateLimit) => unverified(code, "a rate limit refused the check"),

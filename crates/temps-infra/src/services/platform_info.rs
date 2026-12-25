@@ -593,7 +593,7 @@ impl temps_core::server_public_address::ServerPublicAddress for PlatformInfoServ
         match if_addrs::get_if_addrs() {
             Ok(interfaces) => interfaces
                 .into_iter()
-                .filter(|interface| !is_container_interface(&interface.name))
+                .filter(|interface| is_network_interface(&interface.name))
                 .map(|interface| interface.ip())
                 .collect(),
             Err(error) => {
@@ -604,11 +604,10 @@ impl temps_core::server_public_address::ServerPublicAddress for PlatformInfoServ
     }
 }
 
-/// An interface container engines create for networks inside this machine.
-fn is_container_interface(name: &str) -> bool {
-    ["docker", "br-", "veth", "cni", "podman"]
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
+/// Whether an address on this interface is one other machines can reach this
+/// one at. Container and VM bridges exist inside this machine only.
+fn is_network_interface(name: &str) -> bool {
+    !temps_core::private_network::is_container_interface(name)
 }
 
 #[cfg(test)]
@@ -625,11 +624,14 @@ mod tests {
             "veth12ab34c",
             "cni0",
             "podman1",
+            "virbr0",
+            "vmnet8",
+            "bridge100",
         ] {
-            assert!(is_container_interface(name), "{name}");
+            assert!(!is_network_interface(name), "{name}");
         }
         for name in ["eth0", "enp3s0", "en0", "wg0", "tailscale0", "br0", "lo"] {
-            assert!(!is_container_interface(name), "{name}");
+            assert!(is_network_interface(name), "{name}");
         }
     }
 

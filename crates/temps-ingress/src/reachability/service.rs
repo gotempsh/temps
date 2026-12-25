@@ -1385,8 +1385,8 @@ impl ReachabilityService {
         use super::internal_check;
         // A name that only this computer resolves was not looked up to judge
         // it; whether it opens here needs its answer.
-        let local = if internal_check::is_localhost_name(&verdict.address) {
-            Some(Resolution::Ips(vec![IpAddr::from([127, 0, 0, 1])]))
+        let local = if let Some(loopback) = internal_check::localhost_resolution(&verdict.address) {
+            Some(loopback)
         } else if is_local_only(&verdict.address) {
             let answer = self
                 .probes
