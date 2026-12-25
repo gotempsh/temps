@@ -312,7 +312,8 @@ Before the rollback's deployment is created, whichever way the rollback is made
 (reusing the image or building the commit again), the source forgets which
 attempt is its latest. Its digest stays recorded as attempted. A request that
 is still queued, late or lost is then refused by D10 and is not sent again, on
-every environment.
+every environment. An image that was waiting (D14) counts as asked for too when
+nothing else is recorded: the one the source saw last is taken.
 
 On an environment that is protected, or whose name or slug is `production`, the
 source is also paused, with the reason `rollback` (`pause_reason`). Those are
@@ -341,7 +342,8 @@ while:
 
 - the deployment the environment runs is paused; or
 - a deployment the source did not ask for is on its way: one a person started, a
-  rollback, or a failover recovery. A recovery that an update cancels leaves the
+  rollback, or a failover recovery. One that already serves is still on its way
+  while a job of it runs. A recovery that an update cancels leaves the
   environment without a running deployment if the update then fails, so the
   recovery goes first.
 
@@ -361,9 +363,11 @@ notification.
 
 ### D15. What became of the images is read from the deployments
 
-The source reports the last deployment it asked for, the last one that went
+The source reports the deployment of its last request, the last one that went
 live and the last one that failed. They are found through the source's id in
-the deployments' trigger context. Nothing is copied to the source, so nothing
+the deployments' trigger context, and the first through the attempt's number
+too: while a request has no deployment yet there is none to report, even when
+an earlier request for the same image failed. Nothing is copied to the source, so nothing
 can disagree with the deployment list.
 
 ### D16. A registry is asked no more than needed
@@ -372,7 +376,8 @@ can disagree with the deployment list.
   most. It is kept in memory only, for one registry host, repository and login;
   a changed password is another login. Any `401` or `403` drops it, so a login
   that was revoked is not read past on the strength of an old token for longer
-  than the registry itself accepts it. At most 512 tokens are kept.
+  than the registry itself accepts it. A scan that reused a token starts over
+  once without it when it is refused, so reuse never fails a scan. At most 512 tokens are kept.
 - Two scans of one registry host run at once, of the four that run in total, so
   a slow registry does not hold up sources on another one.
 - `Retry-After` is also read as a date, the other form HTTP allows.
@@ -385,7 +390,8 @@ twentieth, the fortieth and so on: a source nobody repairs is mentioned less
 and less. Which failure it is comes from the count that the failure's own
 statement increased, so several processes do not send it twice and no further
 column is needed. An instance without notifications configured shows the state on
-the source only.
+the source only. A notice that a restart prevents is not sent later: the state is
+on the source, and the next step of the series is told.
 
 ## Consequences
 

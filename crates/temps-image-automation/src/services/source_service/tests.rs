@@ -1836,13 +1836,16 @@ async fn the_history_is_that_of_the_sources_own_deployments() {
         crate::services::SourceHistory::default()
     );
 
+    // Every deployment is of the same image; `id - 9000` is its attempt.
     let deployment = |id: i32, environment: i32, state: &str, source_id: i32| {
         format!(
             "INSERT INTO deployments (id, project_id, environment_id, slug, state, metadata, \
                  context_vars, created_at, updated_at) \
              VALUES ({id}, {PROJECT}, {environment}, 'shop-{id}', '{state}', '{{}}'::jsonb, \
-                 '{{\"image_source_id\": {source_id}, \"image_tag\": \"v{id}\"}}'::jsonb, \
-                 now(), now())"
+                 '{{\"image_source_id\": {source_id}, \"image_tag\": \"v{id}\", \
+                    \"image_digest\": \"sha256:x\", \"image_attempt\": {}}}'::jsonb, \
+                 now(), now())",
+            id - 9000
         )
     };
     for statement in [
@@ -1856,9 +1859,19 @@ async fn the_history_is_that_of_the_sources_own_deployments() {
         db.execute_unprepared(&statement).await.unwrap();
     }
 
+    let requested = |attempt: &str, digest: &str| {
+        format!(
+            "UPDATE environment_image_sources SET last_attempt_seq = {attempt}, \
+                 last_attempted_digest = '{digest}' WHERE id = {}",
+            source.id
+        )
+    };
+    db.execute_unprepared(&requested("4", "sha256:x"))
+        .await
+        .unwrap();
     let status = service.status(PROJECT, ENVIRONMENT).await.unwrap();
     let history = status.history;
-    let newest = history.last_deployment.expect("the newest");
+    let newest = history.last_deployment.expect("the last request's");
     assert_eq!(
         (newest.deployment_id, newest.state.as_str()),
         (9004, "running")
@@ -1866,6 +1879,50 @@ async fn the_history_is_that_of_the_sources_own_deployments() {
     assert_eq!(newest.tag.as_deref(), Some("v9004"));
     assert_eq!(history.last_deployed.expect("live").deployment_id, 9002);
     assert_eq!(history.last_failed.expect("failed").deployment_id, 9003);
+
+    // Torn down after it failed, or replaced after it went live: only the
+    // job that takes it live tells which.
+    db.execute_unprepared(&deployment(9007, ENVIRONMENT, "stopped", source.id))
+        .await
+        .unwrap();
+    let live = || async {
+        let status = service.status(PROJECT, ENVIRONMENT).await.unwrap();
+        status.history.last_deployed.expect("live").deployment_id
+    };
+    assert_eq!(live().await, 9002);
+    db.execute_unprepared(
+        "INSERT INTO deployment_jobs (deployment_id, job_id, job_type, name, status, log_id, \
+             created_at, updated_at) \
+         VALUES (9007, 'mark_deployment_complete', 'MarkDeploymentCompleteJob', 'Complete', 3, \
+             'log-9007', now(), now())",
+    )
+    .await
+    .unwrap();
+    assert_eq!(live().await, 9007);
+    db.execute_unprepared(
+        "DELETE FROM deployment_jobs WHERE deployment_id = 9007; \
+         DELETE FROM deployments WHERE id = 9007",
+    )
+    .await
+    .unwrap();
+
+    // The same image was asked for again and has no deployment yet: how the
+    // earlier one went is not how this one did.
+    db.execute_unprepared(&requested("5", "sha256:x"))
+        .await
+        .unwrap();
+    let history = service.status(PROJECT, ENVIRONMENT).await.unwrap().history;
+    assert_eq!(history.last_deployment, None);
+    assert_eq!(history.last_deployed.expect("live").deployment_id, 9002);
+
+    // After a rollback no request is on its way, and the image tells.
+    for (digest, shown) in [("sha256:x", Some(9004)), ("sha256:y", None)] {
+        db.execute_unprepared(&requested("NULL", digest))
+            .await
+            .unwrap();
+        let history = service.status(PROJECT, ENVIRONMENT).await.unwrap().history;
+        assert_eq!(history.last_deployment.map(|d| d.deployment_id), shown);
+    }
 }
 
 /// A rollback pauses the source of a protected environment and of the one
@@ -1921,6 +1978,24 @@ async fn a_rollback_pauses_only_where_people_depend_on_it() {
         assert_eq!(after.last_attempted_digest.as_deref(), Some("sha256:x"));
     }
     assert_eq!(reload(&db, neighbour.id).await, neighbour);
+
+    // The request was given back because something was in its way, and the
+    // rollback came next. The image was asked for before the rollback all the
+    // same, so resuming does not deploy it.
+    db.execute_unprepared(&format!(
+        "UPDATE environment_image_sources SET last_attempt_seq = NULL, \
+             last_attempted_tag = NULL, last_attempted_digest = NULL, \
+             last_seen_tag = 'v2', last_seen_digest = 'sha256:y' WHERE id = {}",
+        source.id
+    ))
+    .await
+    .unwrap();
+    sources::stop_for_rollback(db.as_ref(), PROJECT, ENVIRONMENT)
+        .await
+        .unwrap();
+    let after = reload(&db, source.id).await;
+    assert_eq!(after.last_attempted_tag.as_deref(), Some("v2"));
+    assert_eq!(after.last_attempted_digest.as_deref(), Some("sha256:y"));
 
     // An environment that follows nothing, and one of another project.
     service

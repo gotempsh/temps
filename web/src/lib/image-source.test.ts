@@ -440,7 +440,7 @@ test('only a rollback pause is reported as one', () => {
   ).toBe(true)
 })
 
-test('an outcome belongs to the image that was asked for last', () => {
+test('the outcome of the image that was asked for last', () => {
   const last_deployment = {
     deployment_id: 41,
     state: 'failed',
@@ -450,11 +450,6 @@ test('an outcome belongs to the image that was asked for last', () => {
   expect(
     requestedOutcome(source({ last_attempted_digest: DIGEST, last_deployment }))
   ).toEqual({ tone: 'error', text: '#41 failed' })
-  expect(
-    requestedOutcome(
-      source({ last_attempted_digest: 'sha256:newer', last_deployment })
-    )
-  ).toBeNull()
   expect(requestedOutcome(source())).toBeNull()
   expect(describeDeployment({ deployment_id: 7, state: 'completed' })).toBe(
     '#7'

@@ -555,7 +555,9 @@ impl ImageReconciler {
         };
         let image = format!("{}/{}", source.registry_host, source.repository);
         let notification = NotificationData {
-            id: format!("image-source-failing-{}-{failures}", source.id),
+            // The scan's own number: the next time the source reaches the
+            // same count is another notice, not this one sent again.
+            id: format!("image-source-failing-{}-{}", source.id, source.claim_seq),
             title: format!("Image updates of {project} ({environment}) are failing"),
             message: format!(
                 "The last {failures} scans of {image} failed, so new images are not deployed to \

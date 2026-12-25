@@ -229,16 +229,13 @@ function describeDeployment(deployment: ImageSourceDeploymentResponse): string {
 
 /**
  * The last image a deployment was asked for, and how that went once there is
- * one: the newest deployment can still be of an earlier image.
+ * one.
  */
 export function describeRequested(source: ImageSourceResponse): string {
   if (!source.last_attempted_digest) return 'nothing yet'
   const when = source.last_attempted_at ? ` (${formatRelativeTime(source.last_attempted_at)})` : ''
   const deployment = source.last_deployment
-  const outcome =
-    deployment && deployment.digest === source.last_attempted_digest
-      ? `, #${deployment.deployment_id} ${deployment.state}`
-      : ''
+  const outcome = deployment ? `, #${deployment.deployment_id} ${deployment.state}` : ''
   return `${source.last_attempted_tag ?? ''} ${source.last_attempted_digest}`.trim() + when + outcome
 }
 

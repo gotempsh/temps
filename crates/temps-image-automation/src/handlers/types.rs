@@ -170,8 +170,8 @@ pub struct ImageSourceResponse {
     pub last_attempted_digest: Option<String>,
     #[schema(value_type = Option<String>, format = DateTime)]
     pub last_attempted_at: Option<DateTime<Utc>>,
-    /// The newest deployment this source asked for. It can be of an earlier
-    /// image than `last_attempted_digest` while that one is still queued.
+    /// The deployment of `last_attempted_digest` that was requested last.
+    /// Absent while the request has no deployment yet.
     pub last_deployment: Option<ImageSourceDeploymentResponse>,
     /// The newest deployment of this source that went live.
     pub last_deployed: Option<ImageSourceDeploymentResponse>,

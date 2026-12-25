@@ -251,16 +251,13 @@ export function isPausedByRollback(
 
 /**
  * How the deployment of the image that was asked for last went, or `null`
- * while there is none: it is still queued, or was not needed. The newest
- * deployment can be of an earlier image, and says nothing about this one.
+ * while there is none: it is still queued, or was not needed.
  */
 export function requestedOutcome(
   source: ImageSourceResponse
 ): ScanSummary | null {
   const deployment = source.last_deployment
-  if (!deployment || deployment.digest !== source.last_attempted_digest) {
-    return null
-  }
+  if (!deployment) return null
   return {
     tone: deployment.state === 'failed' ? 'error' : 'neutral',
     text: `#${deployment.deployment_id} ${deployment.state}`,

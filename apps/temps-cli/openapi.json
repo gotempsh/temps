@@ -48979,7 +48979,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/ImageSourceDeploymentResponse",
-                "description": "The newest deployment this source asked for. It can be of an earlier\nimage than `last_attempted_digest` while that one is still queued."
+                "description": "The deployment of `last_attempted_digest` that was requested last.\nAbsent while the request has no deployment yet."
               },
               {
                 "type": "null"

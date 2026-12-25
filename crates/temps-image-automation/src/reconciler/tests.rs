@@ -1355,6 +1355,16 @@ async fn an_image_waits_for_a_paused_environment_and_for_other_work() {
              FROM deployments WHERE id = 9001",
             "9002",
         ),
+        (
+            "a deployment that serves and is not done",
+            "UPDATE deployments SET state = 'completed' WHERE id = 9002; \
+             UPDATE deployments SET state = 'running' WHERE id = 9001; \
+             INSERT INTO deployment_jobs (deployment_id, job_id, job_type, name, status, \
+                 log_id, created_at, updated_at) \
+             VALUES (9001, 'mark_deployment_complete', 'MarkDeploymentCompleteJob', \
+                 'Complete', 2, 'log-9001', now(), now())",
+            "9001",
+        ),
     ] {
         h.db.execute_unprepared(state).await.unwrap();
         let claimed = claim(&h.sources, &h.db, source.id).await;
@@ -1376,7 +1386,9 @@ async fn an_image_waits_for_a_paused_environment_and_for_other_work() {
     }
     assert!(h.queue.image_jobs().is_empty());
 
-    h.db.execute_unprepared("UPDATE deployments SET state = 'completed' WHERE id = 9002")
+    // A restart cut it short: it goes on serving as `running` for good, and
+    // nothing is on its way.
+    h.db.execute_unprepared("UPDATE deployment_jobs SET status = 4 WHERE deployment_id = 9001")
         .await
         .unwrap();
     let claimed = claim(&h.sources, &h.db, source.id).await;
@@ -1619,6 +1631,9 @@ async fn repeated_failures_are_told_and_not_every_time() {
         ScanOutcome::Failed { .. }
     ));
     assert_eq!(refusing.sent().len(), 1);
+    // Another fifth failure, days later, is another notice: a provider that
+    // drops repeated IDs must not drop it.
+    assert_ne!(refusing.sent()[0].id, first.id);
     assert_eq!(reload(&h.db, source.id).await.consecutive_failures, 5);
 }
 

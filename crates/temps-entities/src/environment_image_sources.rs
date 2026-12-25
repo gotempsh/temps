@@ -11,9 +11,13 @@
 use async_trait::async_trait;
 use sea_orm::entity::prelude::*;
 use sea_orm::sea_query::Expr;
-use sea_orm::{ActiveValue::Set, ConnectionTrait, DatabaseBackend, DbErr, Statement, UpdateMany};
+use sea_orm::{
+    ActiveEnum, ActiveValue::Set, ConnectionTrait, DatabaseBackend, DbErr, Statement, UpdateMany,
+};
 use serde::{Deserialize, Serialize};
 use temps_core::DBDateTime;
+
+use crate::types::JobStatus;
 
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Eq, Serialize, Deserialize)]
 #[sea_orm(table_name = "environment_image_sources")]
@@ -188,7 +192,10 @@ pub fn hold(update: UpdateMany<Entity>, reason: &str) -> UpdateMany<Entity> {
 ///   this source asked for earlier is not somebody else's; the newer image
 ///   replaces it. Neither is one that has been `pending` for two minutes
 ///   without a single job: it was abandoned before it was planned, and
-///   nothing will ever run it.
+///   nothing will ever run it. The deployment the environment runs is on its
+///   way for as long as one of its jobs is running: it serves before it is
+///   done. Its state alone does not say so, because one that a restart cut
+///   short after that point goes on serving as `running`.
 pub async fn deployment_hold<C: ConnectionTrait>(
     connection: &C,
     source: &Model,
@@ -204,8 +211,10 @@ SELECT (SELECT current.id FROM deployments current
        (SELECT max(other.id) FROM deployments other
         WHERE other.project_id = environment.project_id
           AND other.environment_id = environment.id
-          AND other.id IS DISTINCT FROM environment.current_deployment_id
           AND other.state IN ('pending', 'running', 'deploying', 'built', 'ready')
+          AND (other.id IS DISTINCT FROM environment.current_deployment_id
+               OR EXISTS (SELECT 1 FROM deployment_jobs job
+                          WHERE job.deployment_id = other.id AND job.status = $4))
           AND other.context_vars ->> 'image_source_id' IS DISTINCT FROM $3
           AND (other.state <> 'pending'
                OR other.created_at > now() - interval '2 minutes'
@@ -218,6 +227,7 @@ WHERE environment.id = $1 AND environment.project_id = $2
                 source.environment_id.into(),
                 source.project_id.into(),
                 source.id.to_string().into(),
+                JobStatus::Running.to_value().into(),
             ],
         ))
         .await?
@@ -242,7 +252,9 @@ WHERE environment.id = $1 AND environment.project_id = $2
 
 /// An operator is rolling the environment back: nothing its image source has
 /// asked for so far may be deployed any more, however late its request
-/// arrives, so the attempt loses its number and keeps its digest.
+/// arrives, so the attempt loses its number and keeps its digest. A request
+/// that was given back, or that a redeploy is waiting to make, has no digest;
+/// then it is the image the source saw last.
 ///
 /// The rollback also says the newer image is bad, and in an environment
 /// people depend on the next push must not replace it unasked: the source of
@@ -273,6 +285,9 @@ WITH before AS (
 )
 UPDATE environment_image_sources s
 SET last_attempt_seq = NULL,
+    last_attempted_tag = CASE WHEN s.last_attempted_digest IS NULL
+                              THEN s.last_seen_tag ELSE s.last_attempted_tag END,
+    last_attempted_digest = COALESCE(s.last_attempted_digest, s.last_seen_digest),
     paused = s.paused OR before.pauses,
     pause_reason = CASE WHEN before.pauses THEN $3 ELSE s.pause_reason END,
     generation = s.generation + CASE WHEN before.pauses THEN 1 ELSE 0 END,

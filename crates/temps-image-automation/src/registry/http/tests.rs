@@ -1201,6 +1201,60 @@ async fn a_token_is_reused_until_the_registry_refuses_it() {
     assert_eq!(digest().await, DIGEST_B);
 }
 
+/// A registry may answer a token it no longer accepts with 403 as well. The
+/// scan that reused it asks for another one, as it would have without the
+/// cache, instead of failing.
+#[tokio::test]
+async fn a_reused_token_that_is_forbidden_is_replaced_in_the_same_scan() {
+    let server = MockServer::start().await;
+    let accepted = Mock::given(method("HEAD"))
+        .and(bearer_token("token"))
+        .respond_with(ResponseTemplate::new(200).insert_header("docker-content-digest", DIGEST_A))
+        .up_to_n_times(1)
+        .mount_as_scoped(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/token"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"token": "token", "expires_in": 300})),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+    let registry = HttpImageRegistry::for_test_server(&server.uri());
+    let digest = || async {
+        registry
+            .resolve(&repository(), &with_credentials(), &follow("latest"))
+            .await
+            .expect("resolves")
+            .expect("a tag")
+            .digest
+    };
+    Mock::given(method("HEAD"))
+        .and(bearer_token("token"))
+        .respond_with(ResponseTemplate::new(403))
+        .up_to_n_times(1)
+        .with_priority(6)
+        .mount(&server)
+        .await;
+    Mock::given(method("HEAD"))
+        .and(bearer_token("token"))
+        .respond_with(ResponseTemplate::new(200).insert_header("docker-content-digest", DIGEST_B))
+        .with_priority(7)
+        .mount(&server)
+        .await;
+    Mock::given(method("HEAD"))
+        .respond_with(bearer_challenge(&server))
+        .with_priority(8)
+        .mount(&server)
+        .await;
+
+    assert_eq!(digest().await, DIGEST_A);
+    drop(accepted);
+    assert_eq!(digest().await, DIGEST_B);
+}
+
 #[test]
 fn retry_after_is_seconds_or_a_date() {
     let wait = |value: &str| {

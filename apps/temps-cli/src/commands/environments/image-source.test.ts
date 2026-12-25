@@ -502,10 +502,10 @@ test('an image that waits says what for', () => {
   ).toBe('found v2, not deployed yet: Deployment 9 is paused')
 })
 
-test('how a deployment went is shown only for the image that was asked for last', () => {
+test('the image that was asked for last shows how its deployment went, once there is one', () => {
   const last_deployment = { deployment_id: 41, state: 'failed', tag: 'v1', digest: DIGEST }
   const requested = { last_attempted_tag: 'v1', last_attempted_digest: DIGEST, last_deployment }
   expect(describeRequested(source(requested))).toBe(`v1 ${DIGEST}, #41 failed`)
-  expect(describeRequested(source({ ...requested, last_attempted_digest: 'sha256:other' }))).toBe('v1 sha256:other')
+  expect(describeRequested(source({ ...requested, last_deployment: null }))).toBe(`v1 ${DIGEST}`)
   expect(describeRequested(source({ last_deployment }))).toBe('nothing yet')
 })

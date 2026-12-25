@@ -155,6 +155,8 @@ struct Session<'a> {
     authorization: Authorization,
     tokens: &'a TokenCache,
     token_key: TokenKey,
+    /// `authorization` is a token an earlier scan was given.
+    reused_token: bool,
 }
 
 impl<'a> Session<'a> {
@@ -177,9 +179,9 @@ impl<'a> Session<'a> {
         };
         let client = build_client(origin, &base, access, &host).await?;
         let token_key = TokenKey::new(&host, &repository.repository, access.credentials.as_ref());
-        let authorization = tokens
-            .get(&token_key)
-            .map_or(Authorization::Anonymous, Authorization::Bearer);
+        let token = tokens.get(&token_key);
+        let reused_token = token.is_some();
+        let authorization = token.map_or(Authorization::Anonymous, Authorization::Bearer);
         Ok(Session {
             origin,
             repository,
@@ -190,6 +192,7 @@ impl<'a> Session<'a> {
             authorization,
             tokens,
             token_key,
+            reused_token,
         })
     }
 
@@ -445,8 +448,16 @@ impl<'a> Session<'a> {
                 // access was granted, and must not outlive the refusal.
                 self.tokens.remove(&self.token_key);
             }
+            if response.status() == StatusCode::FORBIDDEN && self.reused_token {
+                // Reusing a token must not fail a scan that would have
+                // passed without it: start over as a first scan does.
+                self.reused_token = false;
+                self.authorization = Authorization::Anonymous;
+                continue;
+            }
             if response.status() == StatusCode::UNAUTHORIZED && !challenged {
                 challenged = true;
+                self.reused_token = false;
                 self.authorization = self.answer_challenge(response.headers()).await?;
                 continue;
             }
