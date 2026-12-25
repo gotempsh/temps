@@ -699,6 +699,20 @@ pub struct ServerConfig {
     pub docker_extra_networks: Vec<String>,
 }
 
+/// The data directory a server started here uses: `TEMPS_DATA_DIR`, or
+/// `~/.temps`. `None` when neither the variable nor the home directory is
+/// known.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "bootstrap: the data directory holds the key, which is needed before the database"
+)]
+pub fn data_dir_from_environment() -> Option<PathBuf> {
+    std::env::var("TEMPS_DATA_DIR")
+        .ok()
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".temps")))
+}
+
 impl ServerConfig {
     /// Create a new configuration with minimal parameters
     #[allow(
@@ -711,19 +725,12 @@ impl ServerConfig {
         tls_address: Option<String>,
         console_address: Option<String>,
     ) -> anyhow::Result<Self> {
-        // Determine data directory from env or use default
-        let data_dir = std::env::var("TEMPS_DATA_DIR")
-            .map(PathBuf::from)
-            .or_else(|_| {
-                dirs::home_dir()
-                    .map(|home| home.join(".temps"))
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "Cannot determine the data directory: TEMPS_DATA_DIR is unset and \
-                             the home directory is unknown; set TEMPS_DATA_DIR"
-                        )
-                    })
-            })?;
+        let data_dir = data_dir_from_environment().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Cannot determine the data directory: TEMPS_DATA_DIR is unset and \
+                 the home directory is unknown; set TEMPS_DATA_DIR"
+            )
+        })?;
 
         // Create data directory if it doesn't exist
         fs::create_dir_all(&data_dir)?;
