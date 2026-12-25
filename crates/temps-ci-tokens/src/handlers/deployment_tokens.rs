@@ -901,6 +901,7 @@ mod tests {
             created_by: None,
             sandbox_id: None,
             auto_injected: false,
+            managed_purpose: None,
         };
         let off = temps_entities::deployment_tokens::Model {
             is_active: false,
@@ -1032,6 +1033,7 @@ mod tests {
             created_by: None,
             sandbox_id: None,
             auto_injected: false,
+            managed_purpose: None,
         };
         let on = temps_entities::deployment_tokens::Model {
             is_active: true,
