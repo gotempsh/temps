@@ -58,7 +58,7 @@ That's it. The `blob` singleton reads `TEMPS_API_URL` and `TEMPS_API_TOKEN` from
 ```bash
 TEMPS_API_URL=https://your-instance.temps.dev   # Your Temps API URL
 TEMPS_API_TOKEN=your-token                           # API key or deployment token
-TEMPS_PROJECT_ID=42                              # Required for API keys, optional for deployment tokens
+TEMPS_PROJECT_ID=42                              # Required for API keys, mostly optional for deployment tokens (see below)
 ```
 
 ### Explicit Configuration
@@ -73,7 +73,7 @@ const storage = createClient({
 });
 ```
 
-> **Deployment tokens** embed the project ID, so `projectId` is optional. **API keys** require `projectId` to be set explicitly.
+> **Deployment tokens** embed the project ID, so `projectId` is optional, with one exception: `head()` and `download()` need it when you give them a pathname (`images/a.png`) instead of the `url` that `put()` and `list()` return. **API keys** require `projectId` to be set explicitly.
 
 ## API Reference
 

@@ -95,6 +95,10 @@ pub struct Question {
     /// The name also resolves to private addresses of other machines, which
     /// are not dialed: what does not open here may open there.
     pub elsewhere: bool,
+    /// The name also resolves to loopback, which is not dialed when there is
+    /// a network address to ask: an answer there would say nothing about the
+    /// network, and nobody could tell the two apart.
+    pub loopback_left_out: bool,
     /// The only URLs that are ever requested.
     pub urls: Vec<String>,
     /// Only a sign-in page in front of the app is a right answer.
@@ -105,10 +109,11 @@ impl Question {
     /// What tells this question from another about the same host.
     pub fn key(&self) -> String {
         format!(
-            "{}\n{:?}\n{}\n{}\n{}",
+            "{}\n{:?}\n{}\n{}\n{}\n{}",
             self.host,
             self.ips,
             self.elsewhere,
+            self.loopback_left_out,
             self.urls.join(" "),
             self.signed_in
         )
@@ -293,10 +298,19 @@ pub fn question(
             "it does not point at an address of this server, so Temps did not open it".to_string(),
         ));
     }
+    let elsewhere = own.len() < ips.len();
+    let (loopback, network): (Vec<IpAddr>, Vec<IpAddr>) =
+        own.into_iter().partition(IpAddr::is_loopback);
+    let loopback_left_out = !loopback.is_empty() && !network.is_empty();
     Some(Ok(Question {
         host: host.to_string(),
-        elsewhere: own.len() < ips.len(),
-        ips: own,
+        elsewhere,
+        loopback_left_out,
+        ips: if network.is_empty() {
+            loopback
+        } else {
+            network
+        },
         urls: candidate_urls(host, targets),
         signed_in: audience == Audience::SignedIn,
     }))
@@ -582,6 +596,7 @@ pub fn judged(
         .strip_suffix(UNCHECKED_FROM_HERE)
         .unwrap_or(&verdict.reason)
         .to_string();
+    let loopback_left_out = matches!(&question, Ok(question) if question.loopback_left_out);
     let (extent, elsewhere, found) = match question {
         Ok(question) => (
             Some(question.extent()),
@@ -647,11 +662,14 @@ pub fn judged(
         }
         (InternalProbe::Opens { .. }, None) => {}
         (InternalProbe::Fails(failure), extent) => {
-            let reason = format!(
-                "Temps tried to open {host} from this server: {}.",
-                failure.why()
-            );
-            verdict.reason = format!("{told} It does not open there either: {}.", failure.why());
+            let mut why = failure.why();
+            if loopback_left_out {
+                why.push_str(
+                    ". Temps asked its network address, not the loopback one it also resolves to",
+                );
+            }
+            let reason = format!("Temps tried to open {host} from this server: {why}.");
+            verdict.reason = format!("{told} It does not open there either: {why}.");
             if private_dns {
                 verdict.state = ReachState::NotReachable;
             }

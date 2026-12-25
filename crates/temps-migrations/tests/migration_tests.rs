@@ -13660,7 +13660,7 @@ async fn test_reachability_transition_extent_starts_empty_and_reverses() -> anyh
         "postgresql://postgres:postgres@localhost:{port}/postgres"
     ))
     .await?;
-    let target = "m20261225_000009_reachability_transition_extent";
+    let target = "m20261225_000031_reachability_transition_extent";
     let before = Migrator::migrations()
         .iter()
         .position(|m| m.name() == target)
