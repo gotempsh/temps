@@ -278,6 +278,9 @@ describe('operationsPageNav', () => {
     const malformed = {} as OperationsListResponse
     expect(operationsPageNav(malformed)).toEqual(EMPTY_OPERATIONS_PAGE_NAV)
     expect(operationsClampPage(3, malformed)).toBe(3)
+    // With its totals, it steps back as an empty page does.
+    const { operations: _, ...totals } = page([], { page: 3, total: 30 })
+    expect(operationsClampPage(3, totals as OperationsListResponse)).toBe(2)
   })
 })
 

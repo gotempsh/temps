@@ -266,9 +266,8 @@ export function operationsClampPage(
   requestedPage: number,
   response: OperationsListResponse | undefined
 ): number {
-  if (requestedPage <= 1 || !response?.operations)
-    return Math.max(1, requestedPage)
-  if (response.page !== requestedPage || response.operations.length > 0) {
+  if (requestedPage <= 1 || !response) return Math.max(1, requestedPage)
+  if (response.page !== requestedPage || response.operations?.length > 0) {
     return requestedPage
   }
   return Math.min(
