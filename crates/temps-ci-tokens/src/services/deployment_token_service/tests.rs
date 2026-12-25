@@ -2950,6 +2950,7 @@ async fn rotation_and_update_read_the_token_under_its_row_lock() {
         created_by: None,
         sandbox_id: None,
         auto_injected: false,
+        managed_purpose: None,
     };
     let locked_statements = |db: Arc<DbConnection>| -> String {
         let log = Arc::try_unwrap(db)
