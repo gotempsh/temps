@@ -50,6 +50,9 @@ export function FirstDeployment({
       return showFailure ? (
         <ProjectFailureBanner project={project} lastDeployment={deployment} />
       ) : null
+    // The project's own status says it, where it is resumed too.
+    case 'paused':
+      return null
   }
 }
 

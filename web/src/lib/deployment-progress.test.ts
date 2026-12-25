@@ -118,4 +118,37 @@ describe('firstDeployment', () => {
       )
     ).toBeUndefined()
   })
+
+  test('a paused app is not being deployed, and a resumed one is live', () => {
+    const at = '2026-01-02T11:01:00Z'
+    expect(firstDeployment(page(deployment(1, 'paused', at)), NOW)).toBe(
+      undefined
+    )
+    expect(firstDeployment(page(deployment(1, 'deployed', at)), NOW)?.id).toBe(
+      1
+    )
+    expect(
+      firstDeployment(
+        page(deployment(1, 'deployed', '2026-01-01T11:01:00Z')),
+        NOW
+      )
+    ).toBeUndefined()
+  })
+
+  test('the one a second deployment replaced was live, though it is stopped now', () => {
+    const at = '2026-01-02T11:01:00Z'
+    const second = deployment(2, 'completed', '2026-01-02T11:30:00Z')
+    expect(
+      firstDeployment(page(second, deployment(1, 'stopped', at)), NOW)
+    ).toBeUndefined()
+    // Stopped before it finished, or overtaken on the way: never live.
+    expect(
+      firstDeployment(page(second, deployment(1, 'stopped')), NOW)?.id
+    ).toBe(2)
+    const overtaken = {
+      ...deployment(1, 'stopped', at),
+      cancelled_reason: 'Superseded by a newer deployment',
+    }
+    expect(firstDeployment(page(second, overtaken), NOW)?.id).toBe(2)
+  })
 })

@@ -135,6 +135,16 @@ describe('SampleDeployTracker', () => {
     expect(markup).toContain('Deploy the sample image')
   })
 
+  test('a paused app is not said to be deploying, and a resumed one is live', () => {
+    const paused = render(deployment({ status: 'paused' }))
+    expect(paused).toContain('Paused')
+    expect(paused).toContain('Open deployment')
+    expect(paused).not.toContain('Deploying')
+    expect(render(deployment({ status: 'deployed' }))).toContain(
+      'Your first app is live'
+    )
+  })
+
   test('keeps waiting while a just-started deployment is not visible yet', () => {
     const markup = render(null)
     expect(markup).not.toContain('No deployment has started yet')

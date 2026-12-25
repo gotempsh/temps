@@ -83,6 +83,20 @@ test('once live there is one link that opens the app', async () => {
   ).toBe('https://hello.example.test')
 })
 
+test('a paused app is not said to be deploying, and a resumed one is live', async () => {
+  const finished_at = new Date().toISOString()
+  const paused = show([deployment(1, 'paused', { finished_at })])
+  await waitFor(() =>
+    expect(paused.api.called('GET', '/projects/7/deployments')).toBe(true)
+  )
+  expect(paused.view.container.textContent).toBe('')
+  cleanup()
+
+  const { view } = show([deployment(1, 'deployed', { finished_at })])
+  await view.findByText('Your app is live')
+  expect(view.queryByText('Deploying your app')).toBeNull()
+})
+
 test('a failure says what went wrong and what to do, unless the page already does', async () => {
   const failed = deployment(1, 'failed', {
     failure: {

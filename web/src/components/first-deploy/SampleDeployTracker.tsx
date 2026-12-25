@@ -72,7 +72,10 @@ export function SampleDeployTracker({
     refetchInterval: (query) => {
       const deployment = query.state.data?.deployment
       if (deployment) {
-        return firstDeployPhase(deployment.status) === 'in_progress'
+        // Someone may resume a paused one from another page.
+        return ['in_progress', 'paused'].includes(
+          firstDeployPhase(deployment.status)
+        )
           ? POLL_INTERVAL_MS
           : false
       }
@@ -229,6 +232,26 @@ export function SampleDeployTracker({
 
   if (phase === 'succeeded') {
     return <LiveDeployment project={project} deployment={deployment} />
+  }
+
+  if (phase === 'paused') {
+    return (
+      <TrackerSurface
+        project={project}
+        status={<Status tone="idle" label="Paused" />}
+      >
+        <p className="text-sm text-muted-foreground">
+          The app went live and was paused. Resume it from its deployment.
+        </p>
+        <div className="flex flex-wrap gap-2">
+          <LinkButton asChild variant="outline">
+            <Link to={`/projects/${project.slug}/deployments/${deployment.id}`}>
+              Open deployment
+            </Link>
+          </LinkButton>
+        </div>
+      </TrackerSurface>
+    )
   }
 
   return (

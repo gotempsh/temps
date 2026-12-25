@@ -87,7 +87,23 @@ export function deploymentSteps(
   )
 }
 
-const ENDED_WITHOUT_LIVE = new Set(['failed', 'cancelled', 'stopped'])
+/**
+ * Whether a deployment ended without the app ever being live. A `stopped` one
+ * was live unless it never finished or a newer one overtook it, which leaves a
+ * reason: Temps also stops a live deployment once the next one has replaced it.
+ */
+function neverLive(deployment: DeploymentResponse): boolean {
+  switch (deployment.status) {
+    case 'failed':
+    case 'cancelled':
+      return true
+    case 'stopped':
+      return !deployment.finished_at || !!deployment.cancelled_reason
+    default:
+      return false
+  }
+}
+
 /** How long the page still introduces a new project's live app. */
 const INTRODUCE_LIVE_MS = 24 * 60 * 60 * 1000
 
@@ -104,9 +120,11 @@ export function firstDeployment(
   // Older ones exist that this page does not hold: not a new project.
   if (page.total > page.deployments.length) return undefined
   const [newest, ...older] = [...page.deployments].sort((a, b) => b.id - a.id)
-  if (!older.every((deployment) => ENDED_WITHOUT_LIVE.has(deployment.status)))
-    return undefined
-  if (newest.status === 'completed') {
+  if (!older.every(neverLive)) return undefined
+  // Someone took it offline on purpose, after it was live: the project's own
+  // status says so, and there is nothing to introduce.
+  if (newest.status === 'paused') return undefined
+  if (newest.status === 'completed' || newest.status === 'deployed') {
     const finished = newest.finished_at ?? newest.created_at
     if (now - new Date(finished).getTime() > INTRODUCE_LIVE_MS) return undefined
   }
