@@ -156,6 +156,35 @@ fn an_address_that_is_not_this_servers_is_never_dialed() {
     assert!(mixed.elsewhere, "and the other is known not to be asked");
 }
 
+/// A name that resolves to loopback and to this server's LAN address: only
+/// the LAN address is dialed, so an app that listens on loopback alone is
+/// never reported as open on the network.
+#[test]
+fn loopback_does_not_answer_for_the_network() {
+    let (before, resolution) = verdict(HOST, &["127.0.0.1", LAN]);
+    let asked = question(HOST, Audience::Public, &resolution, &targets())
+        .expect("asked")
+        .expect("dialed");
+    assert_eq!(asked.ips, vec![ip(LAN)]);
+    assert_eq!(asked.extent(), ReachExtent::Network);
+    assert!(!asked.elsewhere, "both are this server's");
+
+    let url = "http://app.example.test:8080/".to_string();
+    let found = judged(
+        before,
+        Ok(asked),
+        Some(InternalProbe::Fails(Failure::Silent { url })),
+    );
+    assert_eq!(found.state, ReachState::NotReachable);
+    assert!(
+        found
+            .reason
+            .ends_with("not the loopback one it also resolves to."),
+        "{}",
+        found.reason
+    );
+}
+
 /// Link-local addresses are on this server's interfaces as well, and are
 /// not addresses a name should be opened at.
 #[test]
@@ -631,6 +660,7 @@ fn at(urls: Vec<String>) -> Question {
         host: HOST.into(),
         ips: vec![ip("127.0.0.1")],
         elsewhere: false,
+        loopback_left_out: false,
         urls,
         signed_in: false,
     }
