@@ -70,6 +70,9 @@ const DEPLOYER_ADDITIONS: &[Permission] = &[
     // created stays with project admins (it needs `ProjectsWrite`).
     Permission::SandboxesWrite,
     Permission::SandboxesExec,
+    // The databases and storage of the project, inside those workspaces. A
+    // deployer can already read them from any code they deploy.
+    Permission::SandboxesRuntimeEnvironment,
     // Back up the project's own database on a shared server now. Choosing
     // how often, restoring and downloading need `BackupsWrite` (admins).
     Permission::DatabaseBackupsCreate,
@@ -229,8 +232,10 @@ mod tests {
         assert!(viewer.contains(&Permission::SandboxesRead));
         assert!(!viewer.contains(&Permission::SandboxesWrite));
         assert!(!viewer.contains(&Permission::SandboxesExec));
+        assert!(!viewer.contains(&Permission::SandboxesRuntimeEnvironment));
         assert!(deployer.contains(&Permission::SandboxesWrite));
         assert!(deployer.contains(&Permission::SandboxesExec));
+        assert!(deployer.contains(&Permission::SandboxesRuntimeEnvironment));
         assert!(!deployer.contains(&Permission::ProjectsWrite));
         for role in [TeamRole::Admin, TeamRole::Owner] {
             let perms = as_set(role);
