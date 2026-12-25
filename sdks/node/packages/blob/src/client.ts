@@ -222,7 +222,7 @@ export class BlobClient {
     }
 
     // Extract pathnames from URLs
-    const pathnames = urlArray.map((url) => this.extractPathname(url));
+    const pathnames = urlArray.map((url) => this.parseBlobUrl(url).pathname);
 
     await this.jsonRequest('DELETE', '', { pathnames });
   }
@@ -237,12 +237,7 @@ export class BlobClient {
       throw BlobError.invalidInput('url is required');
     }
 
-    // Extract pathname from URL
-    const pathname = this.extractPathname(url);
-    // Include project_id in path when set: /api/blob/{project_id}/{pathname}
-    const requestUrl = this.projectId !== undefined
-      ? `${this.apiUrl}/api/blob/${this.projectId}/${pathname}`
-      : `${this.apiUrl}/api/blob/${pathname}`;
+    const { pathname, requestUrl } = this.readTarget(url);
 
     try {
       const response = await fetch(requestUrl, {
@@ -331,11 +326,7 @@ export class BlobClient {
       throw BlobError.invalidInput('url is required');
     }
 
-    const pathname = this.extractPathname(url);
-    // Include project_id in path when set: /api/blob/{project_id}/{pathname}
-    const requestUrl = this.projectId !== undefined
-      ? `${this.apiUrl}/api/blob/${this.projectId}/${pathname}`
-      : `${this.apiUrl}/api/blob/${pathname}`;
+    const { pathname, requestUrl } = this.readTarget(url);
 
     try {
       const response = await fetch(requestUrl, {
@@ -434,10 +425,24 @@ export class BlobClient {
   }
 
   /**
-   * Extract pathname from a full blob URL
-   * Returns the path WITHOUT project_id prefix (e.g., "example/file.txt")
+   * Where to read a blob: /api/blob/{project_id}/{pathname}
+   * The server takes the project from this path only, not from the token, so it
+   * must come from the configuration or, failing that, from the blob's own URL.
    */
-  private extractPathname(url: string): string {
+  private readTarget(url: string): { pathname: string; requestUrl: string } {
+    const { pathname, projectId } = this.parseBlobUrl(url);
+    const project = this.projectId ?? projectId;
+    if (project === undefined) {
+      throw BlobError.missingConfig('projectId');
+    }
+    return { pathname, requestUrl: `${this.apiUrl}/api/blob/${project}/${pathname}` };
+  }
+
+  /**
+   * Split a blob URL or pathname into its pathname (e.g., "example/file.txt")
+   * and, for a URL that has one, its project ID
+   */
+  private parseBlobUrl(url: string): { pathname: string; projectId?: string } {
     let path: string;
 
     // Handle both full URLs and relative paths
@@ -471,11 +476,11 @@ export class BlobClient {
       const potentialProjectId = path.substring(0, slashIndex);
       // Check if it's a numeric project ID
       if (/^\d+$/.test(potentialProjectId)) {
-        path = path.substring(slashIndex + 1);
+        return { pathname: path.substring(slashIndex + 1), projectId: potentialProjectId };
       }
     }
 
-    return path;
+    return { pathname: path };
   }
 }
 
