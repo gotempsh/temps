@@ -125,12 +125,14 @@ impl Database {
             },
         );
         let mut dump = Vec::new();
+        let database_bytes = std::sync::atomic::AtomicU64::new(0);
         let (size, ()) = tokio::join!(
             crate::externalsvc::container_dump::stream_container_dump(
                 &self.docker,
                 &name,
                 body,
-                chunks
+                chunks,
+                &database_bytes,
             ),
             async {
                 while let Some(chunk) = received.recv().await {
@@ -151,8 +153,19 @@ impl Database {
         object: &[u8],
         setup: impl FnOnce(&mut Store),
     ) -> (Result<()>, SharedStore) {
+        self.restore_gated(docker, key, object, setup, &Gate::default())
+            .await
+    }
+
+    async fn restore_gated(
+        &self,
+        docker: &Docker,
+        key: &str,
+        object: &[u8],
+        setup: impl FnOnce(&mut Store),
+        gate: &Gate,
+    ) -> (Result<()>, SharedStore) {
         let (client, store) = store_with(object, setup).await;
-        let gate = Gate::default();
         let result = PostgresService::new("orders".to_string(), Arc::new(docker.clone()))
             .restore_dump(
                 &client,
@@ -164,7 +177,7 @@ impl Database {
                     username: "postgres",
                     password: PASSWORD,
                 },
-                &gate,
+                gate,
             )
             .await;
         assert_eq!(gate.entered.load(Ordering::SeqCst), 1, "{result:?}");
@@ -236,7 +249,8 @@ async fn a_backup_is_restored_without_being_stored_and_never_partly() {
             .to_string();
         assert!(error.contains("not fully restored"), "{what}: {error}");
         assert!(
-            error.contains("damaged or did not arrive whole"),
+            error.contains("damaged or did not arrive whole")
+                && error.contains("only partly restored"),
             "{what}: {error}"
         );
     }
@@ -281,6 +295,48 @@ async fn a_backup_is_restored_without_being_stored_and_never_partly() {
         .restore("db.pgdump.gz", cut)
         .await
         .expect_err("a cut archive");
+}
+
+/// The same with BusyBox's `sh`, `gzip` and `awk`: a cut dump fails, and a
+/// restore into a new service that is cancelled ends without its download.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_or_cancelled_restore_ends_on_alpine() {
+    let Some(database) = Database::start("postgres:17-alpine").await else {
+        return;
+    };
+    let orders = database.fill_orders().await;
+    let backup = database.backup().await;
+
+    let error = database
+        .restore("db.sql.gz", &backup[..backup.len() - 100_000])
+        .await
+        .expect_err("a cut dump")
+        .to_string();
+    assert!(error.contains("only partly restored"), "{error}");
+
+    let gate = Arc::new(Gate::default());
+    let cancel = gate.clone();
+    tokio::spawn(async move {
+        while cancel.entered.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        cancel.cancelled.store(true, Ordering::SeqCst);
+    });
+    // The store sends no more, and the download is retried for minutes.
+    let unreachable = |store: &mut Store| {
+        store.breaks = VecDeque::from([5_000_000, 0, 0, 0, 0, 0, 0, 0, 0]);
+    };
+    let restore =
+        database.restore_gated(&database.docker, "db.sql.gz", &backup, unreachable, &gate);
+    let (result, _) = tokio::time::timeout(Duration::from_secs(20), restore)
+        .await
+        .expect("a cancelled restore ends");
+    let error = result.expect_err("cancelled");
+    assert!(matches!(error, EngineError::RestoreCancelled(_)), "{error}");
+
+    database.restore("db.sql.gz", &backup).await.expect("again");
+    assert_eq!(database.orders().await, orders);
 }
 
 /// Before PostgreSQL 16 the logins' restrictions cannot be enforced, so the

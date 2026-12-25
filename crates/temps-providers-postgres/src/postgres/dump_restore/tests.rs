@@ -24,6 +24,9 @@ struct Store {
     breaks: VecDeque<usize>,
     /// Never answer.
     stalls: bool,
+    /// Leave out the headers a store or a proxy may: the length of the whole
+    /// object, and the ETag of a part of it.
+    terse: bool,
     /// The `Range` and `If-Match` of every request.
     requests: Vec<(Option<String>, Option<String>)>,
 }
@@ -71,9 +74,13 @@ async fn serve_object(State(store): State<SharedStore>, headers: HeaderMap) -> R
     })
     .filter_map(std::future::ready);
     let body = futures::stream::iter(chunks).chain(end);
-    let mut response = Response::builder()
-        .header("content-length", length)
-        .header("etag", etag);
+    let mut response = Response::builder();
+    if range.is_some() || !store.terse {
+        response = response.header("content-length", length);
+    }
+    if range.is_none() || !store.terse {
+        response = response.header("etag", etag);
+    }
     if range.is_some() {
         response = response
             .status(StatusCode::PARTIAL_CONTENT)
@@ -96,6 +103,7 @@ async fn store_with(
         ignores_conditions: false,
         breaks: VecDeque::new(),
         stalls: false,
+        terse: false,
         requests: Vec::new(),
     };
     setup(&mut store);
@@ -218,6 +226,77 @@ async fn a_backup_replaced_while_it_is_read_is_not_continued() {
         );
         assert_eq!(requests(&store).len(), 2, "it was retried");
     }
+}
+
+/// Any S3-compatible store will do, also behind a proxy.
+#[tokio::test]
+async fn a_backup_is_read_whole_from_a_store_that_leaves_headers_out() {
+    let object = large_gzip();
+    let (client, store) = store_with(&object, |store| {
+        store.terse = true;
+        store.breaks = VecDeque::from([5_000_000]);
+    })
+    .await;
+
+    let recorded = i64::try_from(object.len()).ok();
+    let (mut backup, head) = open_dump(&client, "backups", "db.sql.gz", recorded)
+        .await
+        .expect("open");
+    let mut read = head.chunks.concat();
+    while let Some(chunk) = backup.next().await.expect("read") {
+        read.extend_from_slice(&chunk);
+    }
+    assert!(read == object);
+    assert_eq!(requests(&store).len(), 2);
+
+    let error = open_dump(&client, "backups", "db.sql.gz", None).await;
+    assert!(matches!(error, Err(DumpReadError::UnknownSize { .. })));
+}
+
+#[test]
+fn a_size_recorded_in_32_bits_is_recognised() {
+    const GIB: u64 = 1 << 30;
+    for (actual, recorded, same) in [
+        (GIB, 1 << 30, true),
+        (5 * GIB, 5 << 30, true),
+        (5 * GIB, 1 << 30, true),
+        (5 * GIB, 2 << 30, false),
+        (GIB, 5 << 30, false),
+        (GIB - 1, 1 << 30, false),
+    ] {
+        assert_eq!(
+            is_recorded_size(actual, recorded),
+            same,
+            "{actual} {recorded}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_download_outlasts_half_an_hour_without_its_store() {
+    let started = tokio::time::Instant::now();
+    let store_is_back = || async {
+        if started.elapsed() >= Duration::from_secs(30 * 60) {
+            Ok(())
+        } else {
+            Err("the store is away")
+        }
+    };
+    resume_retries()
+        .retry_if(store_is_back, |_| true)
+        .await
+        .expect("continued");
+}
+
+/// Docker that stays silent about the replay is no proof that it ended.
+#[tokio::test(start_paused = true)]
+async fn an_unknown_end_of_the_replay_is_not_waited_for_forever() {
+    let docker = Docker::connect_with_http("http://127.0.0.1:1", 5, bollard::API_DEFAULT_VERSION)
+        .expect("a client");
+    let service = PostgresService::new("orders".to_string(), Arc::new(docker));
+    let started = tokio::time::Instant::now();
+    assert_eq!(service.replay_exit_code("exec").await, None);
+    assert!(started.elapsed() > REPLAY_UNKNOWN_TIMEOUT);
 }
 
 // ── Before the target is touched ────────────────────────────────────────

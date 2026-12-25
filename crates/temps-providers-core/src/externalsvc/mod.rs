@@ -1248,9 +1248,10 @@ pub struct StagedRestoreStillRunning {
 /// The orchestrator owns the decision: `begin_target_writes` is the single
 /// point after which an in-place restore can no longer be stopped. An engine
 /// that honours the gate (see [`ExternalService::defers_target_writes`])
-/// must call it exactly once, after the backup is staged and before the
-/// first write to the target's data. Engines that do not honour it are gated
-/// by the orchestrator before they are called, which is always safe.
+/// must call it exactly once, after the backup is staged (or, when it is
+/// streamed into the target, checked) and before the first write to the
+/// target's data. Engines that do not honour it are gated by the orchestrator
+/// before they are called, which is always safe.
 #[async_trait]
 pub trait RestoreGate: Send + Sync {
     /// Whether a cancellation is pending. Cheap; called between chunks.
@@ -1676,7 +1677,7 @@ pub trait ExternalService: Send + Sync {
     }
 
     /// Whether `restore_in_place` (and an in-place `restore_pitr`) for a
-    /// backup at `backup_location` stages the backup first and calls
+    /// backup at `backup_location` stages or checks the backup first and calls
     /// [`RestoreGate::begin_target_writes`] before writing to the target.
     ///
     /// Returning `true` lets an in-place restore be cancelled while the
