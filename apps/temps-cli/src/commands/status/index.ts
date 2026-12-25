@@ -3,11 +3,13 @@
 
 import type { Command } from 'commander'
 import { requireAuth } from '../../config/store.js'
-import { setupClient, client } from '../../lib/api-client.js'
+import { setupClient, client, getWebUrl } from '../../lib/api-client.js'
+import { environmentReachLabel, isOnServerComputer } from '../../lib/reachability-warning.js'
 import { requireProjectSlug } from '../../config/resolve-project.js'
 import {
   getProjectBySlug,
   getEnvironments,
+  getEnvironmentReachability,
   getLastDeployment,
   listContainers,
 } from '../../api/sdk.gen.js'
@@ -146,6 +148,21 @@ async function status(projectArg: string | undefined, options: StatusOptions): P
 
     if (env.main_url) {
       keyValue('  URL', colors.primary(env.main_url))
+    }
+
+    // Who can open it. Left out when the server did not judge it, or this
+    // account may not ask.
+    if (env.current_deployment_id) {
+      try {
+        const { data: reach } = await getEnvironmentReachability({
+          client,
+          path: { project_id: projectData.id, environment_id: env.id },
+        })
+        const label = reach && environmentReachLabel(reach.addresses, isOnServerComputer(getWebUrl()))
+        if (label) keyValue('  Access', label)
+      } catch {
+        // The rest of the status still stands.
+      }
     }
 
     // Fetch container status
