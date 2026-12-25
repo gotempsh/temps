@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::*;
-use crate::reachability::model::{AddressSource, Audience};
+use crate::reachability::model::{
+    AddressSource, Audience, InternalReach, InternalState, PrivateDns,
+};
 use sea_orm::{MockDatabase, MockExecResult, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -20,6 +22,9 @@ fn address(name: &str, state: ReachState, nothing_set_up: bool) -> AddressReacha
         nothing_set_up,
         findings: Vec::new(),
         private_dns: None,
+        internal: None,
+        extent: None,
+        lost_internet_at: None,
     }
 }
 
@@ -34,6 +39,48 @@ fn broken(name: &str) -> AddressReachability {
 /// A local name, or an address nothing was ever set up for.
 fn never_set_up(name: &str) -> AddressReachability {
     address(name, ReachState::NotReachable, true)
+}
+
+/// An address DNS points inside a network, with what opening it from this
+/// server found.
+fn inside(name: &str, opens: bool) -> AddressReachability {
+    let mut inside = address(
+        name,
+        if opens {
+            ReachState::Unknown
+        } else {
+            ReachState::NotReachable
+        },
+        false,
+    );
+    inside.private_dns = Some(PrivateDns {
+        ranges: vec!["192.168.0.0/16".to_string()],
+    });
+    inside.internal = Some(InternalReach {
+        state: if opens {
+            InternalState::Reachable
+        } else {
+            InternalState::NotReachable
+        },
+        extent: Some(ReachExtent::Network),
+        url: opens.then(|| format!("http://{name}/")),
+        reason: String::new(),
+        action: None,
+    });
+    inside
+}
+
+/// A `localho.st` address that opens on the computer Temps runs on.
+fn opens_on_this_computer(name: &str) -> AddressReachability {
+    let mut local = never_set_up(name);
+    local.internal = Some(InternalReach {
+        state: InternalState::Reachable,
+        extent: Some(ReachExtent::ThisComputer),
+        url: Some(format!("http://{name}:8080/")),
+        reason: String::new(),
+        action: None,
+    });
+    local
 }
 
 fn scope() -> TransitionScope {
@@ -122,6 +169,52 @@ fn an_address_still_being_checked_is_unknown_not_broken() {
     assert_eq!(summary.state, ReachSummaryState::NotReachable);
 }
 
+/// `state` keeps its meaning for older readers; who can open the app is said
+/// beside it, and being open from the internet is a fact of its own.
+#[test]
+fn the_summary_says_who_can_open_it() {
+    let lan = summarize(&[
+        never_set_up("shop-production.localho.st"),
+        inside("shop.internal.example", true),
+    ])
+    .expect("a summary");
+    assert_eq!(lan.state, ReachSummaryState::Unknown);
+    assert_eq!((lan.reachable, lan.internal, lan.total), (0, 1, 1));
+    assert_eq!(lan.extent, Some(ReachExtent::Network));
+
+    let local = summarize(&[opens_on_this_computer("shop.localho.st")]).expect("a summary");
+    assert_eq!(local.state, ReachSummaryState::LocalOnly);
+    assert_eq!((local.reachable, local.internal, local.total), (0, 1, 1));
+    assert_eq!(local.extent, Some(ReachExtent::ThisComputer));
+
+    // A public address beside one that is only internal: nothing is broken.
+    let both = summarize(&[
+        reachable("shop.example.com"),
+        inside("shop.internal.example", true),
+    ])
+    .expect("a summary");
+    assert_eq!(both.state, ReachSummaryState::PartlyReachable);
+    assert_eq!((both.reachable, both.internal, both.total), (1, 1, 2));
+    assert_eq!(both.extent, Some(ReachExtent::Internet));
+
+    // The public one broke and the internal one works: both are said.
+    let broke = summarize(&[
+        broken("shop.example.com"),
+        inside("shop.internal.example", true),
+    ])
+    .expect("a summary");
+    assert_eq!((broke.reachable, broke.internal, broke.total), (0, 1, 2));
+    assert_eq!(broke.extent, Some(ReachExtent::Network));
+    assert_eq!(
+        broke.reason.as_deref(),
+        Some("shop.example.com is NotReachable")
+    );
+
+    let none = summarize(&[inside("shop.internal.example", false)]).expect("a summary");
+    assert_eq!(none.state, ReachSummaryState::NotReachable);
+    assert_eq!((none.internal, none.extent), (0, None));
+}
+
 // ── What a judgment changes ─────────────────────────────────────────
 
 fn recorded(rows: &[(&str, Option<bool>, bool)]) -> BTreeMap<String, Recorded> {
@@ -132,6 +225,7 @@ fn recorded(rows: &[(&str, Option<bool>, bool)]) -> BTreeMap<String, Recorded> {
                 Recorded {
                     from: *from,
                     reachable: *reachable,
+                    extent: reachable.then_some(ReachExtent::Internet),
                 },
             )
         })
@@ -343,6 +437,143 @@ fn a_judgment_temps_cannot_make_keeps_what_is_recorded() {
     assert_eq!(plan.after, before);
 }
 
+/// An app that was only ever internal is not recorded, so it raises no
+/// alarm and is no outage, whether it opens on its network or not.
+#[test]
+fn an_address_that_was_only_ever_internal_is_not_recorded() {
+    for address in [
+        inside("a.example.com", true),
+        inside("a.example.com", false),
+        opens_on_this_computer("a.localho.st"),
+    ] {
+        let plan = plan(&BTreeMap::new(), &judged(&[address]), |_| true);
+        assert!(plan.changes.is_empty());
+        assert_eq!(plan.episode, Episode::Unchanged);
+    }
+}
+
+/// It was open from the internet and DNS now points it inside: its visitors
+/// are locked out, so it is a break even while it opens on the network.
+#[test]
+fn a_public_address_moved_inside_breaks_even_while_it_opens_there() {
+    for opens in [true, false] {
+        let before = recorded(&[("a.example.com", None, true)]);
+        let judgment = judged(&[inside("a.example.com", opens)]);
+        let first = plan(&before, &judgment, |_| false);
+        assert!(first.changes.is_empty(), "a break is confirmed first");
+        assert_eq!(first.unconfirmed, vec!["a.example.com".to_string()]);
+
+        let second = plan(&before, &judgment, |_| true);
+        assert_eq!(second.changes.len(), 1);
+        assert!(matches!(
+            &second.episode,
+            Episode::Opened { reason, .. }
+                if reason.starts_with("a.example.com was open from the internet")
+        ));
+        // Still inside: the alarm stands, there is no recovery, and a
+        // restart asks for the same alarm.
+        let third = plan(&second.after, &judgment, |_| true);
+        assert_eq!(third.episode, Episode::Unchanged);
+        assert!(third.forget.is_empty() && third.changes.is_empty());
+        assert!(matches!(
+            standing(&second.after, &judgment),
+            Episode::Opened { .. }
+        ));
+        // Public again: it recovers.
+        let back = plan(
+            &second.after,
+            &judged(&[reachable("a.example.com")]),
+            |_| true,
+        );
+        assert_eq!(back.episode, Episode::Closed);
+    }
+}
+
+/// The public address of an app breaks while its internal one works: the
+/// alarm is raised, and the internal address does not count as "another
+/// address is reachable".
+#[test]
+fn a_public_break_is_raised_while_the_internal_address_works() {
+    let plan = plan(
+        &recorded(&[("a.example.com", None, true)]),
+        &judged(&[broken("a.example.com"), inside("a.internal.example", true)]),
+        |_| true,
+    );
+    assert_eq!(
+        plan.episode,
+        Episode::Opened {
+            address: "a.example.com".to_string(),
+            reason: "a.example.com is NotReachable".to_string(),
+            another_is_reachable: false,
+        }
+    );
+}
+
+/// What an earlier version recorded says nothing about the internet. An
+/// upgrade raises no alarm from it and closes none.
+#[test]
+fn rows_from_before_the_extent_was_recorded_raise_and_close_nothing() {
+    let old = |from: Option<bool>, reachable: bool| {
+        BTreeMap::from([(
+            "a.example.com".to_string(),
+            Recorded {
+                from,
+                reachable,
+                extent: None,
+            },
+        )])
+    };
+    let judgment = judged(&[inside("a.example.com", true)]);
+    // Reachable once, moved inside at some time before the upgrade.
+    let moved = plan(&old(None, true), &judgment, |_| true);
+    assert_eq!(moved.episode, Episode::Unchanged);
+    assert!(moved.changes.is_empty() && moved.forget.is_empty() && moved.mark.is_empty());
+    // A real break stays one.
+    let broke = plan(&old(Some(true), false), &judgment, |_| true);
+    assert_eq!(broke.episode, Episode::Unchanged);
+    assert!(broke.forget.is_empty());
+    // Recorded as not reachable only for being private: forgotten, so a
+    // status page stops counting it. Only once it is seen to open.
+    let private = plan(&old(None, false), &judgment, |_| true);
+    assert_eq!(private.forget, vec!["a.example.com".to_string()]);
+    assert_eq!(private.episode, Episode::Unchanged);
+    let closed_inside = judged(&[inside("a.example.com", false)]);
+    assert!(plan(&old(None, false), &closed_inside, |_| true)
+        .forget
+        .is_empty());
+    // Judged open from the internet: the row is marked, nothing changed.
+    let marked = plan(
+        &old(None, true),
+        &judged(&[reachable("a.example.com")]),
+        |_| true,
+    );
+    assert_eq!(
+        marked.mark,
+        vec![("a.example.com".to_string(), ReachExtent::Internet)]
+    );
+    assert!(marked.changes.is_empty());
+    let after_mark = plan(&marked.after, &judgment, |_| true);
+    assert!(matches!(after_mark.episode, Episode::Opened { .. }));
+}
+
+/// An address made private on purpose is reachable for its audience, and is
+/// not later mistaken for one that was public.
+#[test]
+fn an_address_made_private_is_no_longer_a_public_one() {
+    let mut private = reachable("a.example.com");
+    private.audience = Audience::Private;
+    let plan = plan(
+        &recorded(&[("a.example.com", None, true)]),
+        &judged(&[private]),
+        |_| true,
+    );
+    assert_eq!(
+        plan.mark,
+        vec![("a.example.com".to_string(), ReachExtent::Network)]
+    );
+    assert_eq!(plan.episode, Episode::Unchanged);
+}
+
 #[test]
 fn another_reachable_address_makes_the_alarm_a_warning() {
     let warning = alarm_request(&scope(), "a.example.com", "No DNS record.", true);
@@ -490,9 +721,14 @@ impl RouteAlarms for StoredAlarms {
 
 fn latest_row(from: Option<&str>, state: &str) -> Vec<BTreeMap<&'static str, Value>> {
     vec![BTreeMap::from([
+        ("id", Value::from(1_i64)),
         ("address", Value::from("a.example.com")),
         ("from_state", Value::from(from.map(str::to_string))),
         ("state", Value::from(state)),
+        (
+            "extent",
+            Value::from((state == REACHABLE).then(|| "internet".to_string())),
+        ),
     ])]
 }
 
@@ -1067,9 +1303,11 @@ fn rows(addresses: &[&str]) -> Vec<BTreeMap<&'static str, Value>> {
         .iter()
         .map(|address| {
             BTreeMap::from([
+                ("id", Value::from(1_i64)),
                 ("address", Value::from(*address)),
                 ("from_state", Value::from(None::<String>)),
                 ("state", Value::from(REACHABLE)),
+                ("extent", Value::from("internet")),
             ])
         })
         .collect()
@@ -2049,4 +2287,102 @@ async fn transitions_are_stored_and_the_newest_row_is_the_current_state() {
         .expect("forgotten");
     assert!(rows(db.clone(), environment_id).await.is_empty());
     assert_eq!(alarms.resolved(), 1);
+}
+
+/// An upgrade against a real database: the rows an earlier version wrote
+/// raise nothing by themselves, and what is public from then on is known.
+#[tokio::test]
+async fn an_upgrade_raises_no_alarm_for_addresses_that_moved_inside_before_it() {
+    let Some(test_db) = real_database().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let scope = stored_scope(&db).await;
+    let environment_id = scope.environment_id;
+    // As the earlier version left them: one was public once, one was only
+    // ever private and recorded as not reachable for it.
+    db.execute(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO reachability_transitions (environment_id, address, state, reason) \
+         VALUES ($1, 'moved.example.com', 'reachable', 'Answered.'), \
+                ($1, 'inside.example.com', 'not_reachable', 'A private address.')",
+        [environment_id.into()],
+    ))
+    .await
+    .expect("rows of an earlier version");
+    let rows = |filter: &'static str| {
+        let db = db.clone();
+        async move {
+            db.query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                format!(
+                    "SELECT COUNT(*) AS n FROM reachability_transitions \
+                     WHERE environment_id = $1 AND {filter}"
+                ),
+                [environment_id.into()],
+            ))
+            .await
+            .expect("count")
+            .expect("one row")
+            .try_get::<i64>("", "n")
+            .expect("n")
+        }
+    };
+    let alarms = Arc::new(StoredAlarms::default());
+    let start = || {
+        ReachabilityTransitions::new(db.clone(), alarms.clone()).with_confirm_after(Duration::ZERO)
+    };
+    let now = || TransitionScope {
+        gathered_at: Instant::now(),
+        ..scope.clone()
+    };
+    let inside_both = [
+        inside("moved.example.com", true),
+        inside("inside.example.com", true),
+    ];
+
+    let upgraded = start();
+    for _ in 0..3 {
+        upgraded.record(&now(), &inside_both).await.expect("inside");
+    }
+    assert_eq!(alarms.raised(), 0, "the upgrade alone raises nothing");
+    assert_eq!(rows("address = 'moved.example.com'").await, 1);
+    assert_eq!(
+        rows("address = 'inside.example.com'").await,
+        0,
+        "an address that opens inside is no longer an outage"
+    );
+
+    // Public again under this version: known from now on, across a restart.
+    let public = [
+        reachable("moved.example.com"),
+        inside("inside.example.com", true),
+    ];
+    upgraded.record(&now(), &public).await.expect("public");
+    assert_eq!(rows("extent = 'internet'").await, 1);
+    let restarted = start();
+    for _ in 0..3 {
+        restarted
+            .record(&now(), &inside_both)
+            .await
+            .expect("moved inside");
+    }
+    assert_eq!(alarms.raised(), 1);
+    assert_eq!(rows("state = 'not_reachable'").await, 1);
+
+    // What the console reads says so on the address that broke, and not on
+    // the one that was only ever inside.
+    let mut judged = inside_both.clone();
+    mark_lost_internet(&db, environment_id, &mut judged).await;
+    assert!(judged[0].lost_internet_at.is_some());
+    assert_eq!(judged[1].lost_internet_at, None);
+    let summary = summarize(&judged).expect("summary");
+    assert!(summary.lost_internet);
+    assert_eq!(summary.extent, Some(ReachExtent::Network));
+
+    restarted.record(&now(), &public).await.expect("recovered");
+    assert_eq!(alarms.resolved(), 1);
+    let mut judged = public.clone();
+    mark_lost_internet(&db, environment_id, &mut judged).await;
+    assert!(judged.iter().all(|a| a.lost_internet_at.is_none()));
 }

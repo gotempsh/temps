@@ -135,6 +135,7 @@ pub trait StatusPageAppState: Send + Sync + 'static {
             ProjectMonitorHealth,
             temps_core::environment_address::ReachSummary,
             temps_core::environment_address::ReachSummaryState,
+            temps_core::environment_address::ReachExtent,
             ProjectsMonitorHealthResponse,
             CreateStatusPageRequest,
             UpdateStatusPageRequest,

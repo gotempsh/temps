@@ -2,7 +2,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { expect, test } from 'bun:test'
-import { isLocalOnlyAddress, reachNote, reachStatus } from './reach-summary'
+import {
+  extentLabel,
+  isLocalOnlyAddress,
+  isOnServerComputer,
+  reachNote,
+  reachStatus,
+  shortReachLabel,
+} from './reach-summary'
 
 test('a reach summary is said in words, with the reason it gave', () => {
   expect(
@@ -24,7 +31,10 @@ test('a reach summary is said in words, with the reason it gave', () => {
 })
 
 test('an app with only a local address is not a failure', () => {
-  const local = reachStatus({ state: 'local_only', reachable: 0, total: 1 })
+  const local = reachStatus(
+    { state: 'local_only', reachable: 0, total: 1 },
+    true
+  )
   expect(local).toMatchObject({ tone: 'idle', label: 'This computer only' })
   expect(local?.detail).toContain('Add a domain')
 })
@@ -52,8 +62,12 @@ test('the second status is only said when there is something to say', () => {
     reachNote({ state: 'partly_reachable', reachable: 1, total: 3 })?.label
   ).toBe('1 of 3 reachable')
   expect(
-    reachNote({ state: 'local_only', reachable: 0, total: 1 })?.label
+    reachNote({ state: 'local_only', reachable: 0, total: 1 }, true)?.label
   ).toBe('this computer only')
+  // Read from another computer, "this computer" would be the wrong one.
+  expect(
+    reachNote({ state: 'local_only', reachable: 0, total: 1 }, false)?.label
+  ).toBe('the server only')
 })
 
 test('local names are the ones that only open on this computer', () => {
@@ -70,4 +84,116 @@ test('local names are the ones that only open on this computer', () => {
     'localhost.example.com',
   ])
     expect(isLocalOnlyAddress(other)).toBe(false)
+})
+
+test('an address on the network is reachable, and says how far', () => {
+  for (const state of ['unknown', 'not_reachable']) {
+    const inside = {
+      state,
+      reachable: 0,
+      total: 1,
+      internal: 1,
+      extent: 'network' as const,
+    }
+    expect(reachStatus(inside)).toMatchObject({
+      tone: 'ok',
+      label: 'Reachable on your network',
+    })
+    expect(reachStatus(inside)?.detail).toContain(
+      'VPN clients were not checked'
+    )
+    expect(reachNote(inside)?.label).toBe('reachable on your network')
+  }
+})
+
+test('an address on the server only is no use from another computer', () => {
+  const local = {
+    state: 'local_only',
+    reachable: 0,
+    total: 1,
+    internal: 1,
+    extent: 'this_computer' as const,
+  }
+  expect(reachStatus(local, true)).toMatchObject({
+    tone: 'ok',
+    label: 'Reachable on this computer',
+  })
+  expect(reachStatus(local, false)).toMatchObject({
+    tone: 'idle',
+    label: 'Reachable on the server only',
+  })
+  expect(extentLabel('this_computer', false)).not.toContain('your network')
+})
+
+test('an app that lost the internet is broken, whatever still opens', () => {
+  const lost = {
+    state: 'unknown',
+    reachable: 0,
+    total: 1,
+    internal: 1,
+    extent: 'network' as const,
+    lost_internet: true,
+    reason: 'DNS points it at a private address.',
+  }
+  expect(reachStatus(lost)).toMatchObject({
+    tone: 'bad',
+    label: 'Not reachable from the internet',
+  })
+  expect(reachStatus(lost)?.detail).toContain('Reachable on your network.')
+  expect(reachStatus(lost)?.detail).toContain('DNS points it')
+})
+
+test('addresses are counted for the people each is for', () => {
+  // One public, one internal, both open: nothing is wrong.
+  const both = {
+    state: 'partly_reachable',
+    reachable: 1,
+    total: 2,
+    internal: 1,
+    extent: 'internet' as const,
+  }
+  expect(reachNote(both)).toBeUndefined()
+  // Unless the internal one used to be public.
+  expect(reachNote({ ...both, lost_internet: true })).toMatchObject({
+    tone: 'warn',
+    label: '1 of 2 reachable',
+  })
+  // One opens on the network, and one is broken for everyone.
+  expect(
+    reachStatus({
+      state: 'not_reachable',
+      reachable: 0,
+      total: 2,
+      internal: 1,
+      extent: 'network',
+      reason: 'shop.example.com has no DNS record.',
+    })
+  ).toMatchObject({ tone: 'warn', label: '1 of 2 reachable on your network' })
+})
+
+test('this computer is the server only when the console was opened at a local name', () => {
+  for (const host of [
+    'localhost',
+    '127.0.0.1',
+    '127.4.0.1',
+    '[::1]',
+    'temps.localho.st',
+  ])
+    expect(isOnServerComputer(host)).toBe(true)
+  for (const host of [
+    '192.168.1.20',
+    'temps.example.com',
+    '127.0.0.1.example.com',
+    '',
+  ])
+    expect(isOnServerComputer(host)).toBe(false)
+})
+
+test('a narrow row says how far an app reaches in fewer words, and never less', () => {
+  expect(shortReachLabel('Reachable on your network')).toBe('On your network')
+  expect(shortReachLabel('Reachable on the server only')).toBe('Server only')
+  expect(shortReachLabel('Not reachable from the internet')).toBe(
+    'Not reachable'
+  )
+  expect(shortReachLabel('Live')).toBe('Live')
 })

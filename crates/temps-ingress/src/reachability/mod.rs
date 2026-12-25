@@ -18,6 +18,8 @@
 //!   HTTP (ADR 070).
 //! - [`forward_check`] asks an address behind a CDN or proxy whether Temps
 //!   is what answers there.
+//! - [`internal_check`] opens an address that is not public from this
+//!   server, to say whether it works on its own network.
 //! - [`transitions`] records when an address stops or starts being
 //!   reachable, and raises one alarm per environment when a route breaks.
 //! - [`service`] gathers the facts and owns runs; [`handlers`] serves them.
@@ -44,6 +46,7 @@ pub mod gate_check;
 pub mod gate_handlers;
 pub mod handlers;
 pub mod http_check;
+pub mod internal_check;
 pub mod model;
 pub mod plan;
 pub mod principals;

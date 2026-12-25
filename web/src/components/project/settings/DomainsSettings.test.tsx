@@ -195,7 +195,7 @@ test('Add domain opens on the environment whose button was pressed', async () =>
   })
   const view = renderServed()
 
-  const staging = await view.findByText(/opens on this computer only/)
+  const staging = await view.findByText(/is for this computer only/)
   fireEvent.click(
     within(staging.parentElement as HTMLElement).getByRole('button', {
       name: 'Add domain',

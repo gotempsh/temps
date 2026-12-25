@@ -941,12 +941,20 @@ export type AddressReachability = {
      * The custom domain row, for a custom domain.
      */
     custom_domain_id?: number | null;
+    extent?: ReachExtent | null;
     /**
      * What the check noticed on an address that is reachable anyway
      * (ADR 070 D4). A `warning` is a problem and is also said in
      * `reason`; an `info` note is not.
      */
     findings?: Array<ReachFinding>;
+    internal?: InternalReach | null;
+    /**
+     * When it stopped being open from the internet, for an address that
+     * was and that DNS now points inside a network. It may open there
+     * (`internal`), and is still a break for its visitors.
+     */
+    lost_internet_at?: string | null;
     /**
      * For a private address: the network it is reachable from, `Tailscale`
      * or the range (ADR 064 D7).
@@ -14195,9 +14203,12 @@ export type DeploymentEnvironmentResponse = {
      * Why nobody can reach the environment; set only when Temps is sure.
      */
     no_address_reason?: string | null;
+    primary_extent?: ReachExtent | null;
     /**
      * The environment's primary address as a URL. `null` while it is not
-     * known, or when nobody can reach the environment.
+     * known, or when nobody can reach the environment. One that opens only
+     * on this server's network, or on the computer Temps runs on, is given
+     * too: `primary_extent` says so.
      */
     primary_url?: string | null;
     /**
@@ -14212,7 +14223,7 @@ export type DeploymentEnvironmentResponse = {
  * Allowlisted failure codes. Wire values are `snake_case` and stable; add new
  * variants rather than renaming existing ones.
  */
-export type DeploymentFailureCode = 'out_of_memory' | 'disk_exhausted' | 'timeout' | 'health_check_failed' | 'repository_authentication' | 'repository_not_found' | 'repository_clone' | 'dns_resolution' | 'network_connection' | 'dependency_lockfile_out_of_sync' | 'dependency_resolution' | 'dependency_download' | 'runtime_version_unsupported' | 'missing_build_script' | 'compile_error' | 'dockerfile_invalid' | 'base_image_pull' | 'image_missing' | 'static_output_missing' | 'port_unavailable' | 'permission_denied' | 'invalid_configuration' | 'container_start' | 'build_error' | 'platform_internal' | 'cancelled' | 'build_timeout' | 'source_timeout' | 'image_pull_timeout' | 'health_check_timeout' | 'app_not_listening' | 'container_exited' | 'image_not_found' | 'registry_authentication' | 'registry_rate_limited' | 'image_platform_mismatch' | 'compose_file_invalid' | 'compose_variable_missing' | 'compose_policy_rejected' | 'compose_build_failed' | 'compose_up_failed' | 'compose_unavailable' | 'volume_mount' | 'route_activation' | 'registry_unavailable' | 'image_pull_failed' | 'dockerfile_copy_not_found' | 'static_output_rejected' | 'build_node_unreachable' | 'static_deploy_failed' | 'entrypoint_needs_capability' | 'compose_volumes_in_checkout' | 'unknown';
+export type DeploymentFailureCode = 'out_of_memory' | 'disk_exhausted' | 'timeout' | 'health_check_failed' | 'repository_authentication' | 'repository_not_found' | 'repository_clone' | 'dns_resolution' | 'network_connection' | 'dependency_lockfile_out_of_sync' | 'dependency_resolution' | 'dependency_download' | 'runtime_version_unsupported' | 'missing_build_script' | 'compile_error' | 'dockerfile_invalid' | 'base_image_pull' | 'image_missing' | 'static_output_missing' | 'port_unavailable' | 'permission_denied' | 'invalid_configuration' | 'container_start' | 'build_error' | 'platform_internal' | 'cancelled' | 'build_timeout' | 'source_timeout' | 'image_pull_timeout' | 'health_check_timeout' | 'app_not_listening' | 'container_exited' | 'image_not_found' | 'registry_authentication' | 'registry_rate_limited' | 'image_platform_mismatch' | 'compose_file_invalid' | 'compose_variable_missing' | 'compose_policy_rejected' | 'compose_build_failed' | 'compose_up_failed' | 'compose_unavailable' | 'volume_mount' | 'route_activation' | 'registry_unavailable' | 'image_pull_failed' | 'dockerfile_copy_not_found' | 'static_output_rejected' | 'build_node_unreachable' | 'static_deploy_failed' | 'entrypoint_needs_capability' | 'compose_volumes_in_checkout' | 'image_needs_root' | 'unknown';
 
 /**
  * API view of a failed deployment's classification.
@@ -25579,6 +25590,22 @@ export type InternalProxyState = {
 };
 
 /**
+ * An address opened from this server, the way a visitor on its network
+ * would: its DNS answer, the listener, the certificate and the app's own
+ * answer. It does not say whether another network or a VPN client gets in.
+ */
+export type InternalReach = {
+    action?: ReachAction | null;
+    extent?: ReachExtent | null;
+    reason: string;
+    state: InternalState;
+    /**
+     * The URL it opened at, when it did.
+     */
+    url?: string | null;
+};
+
+/**
  * Whether a worker's port-80 redirect is in place.
  */
 export type InternalRedirectState = 'installed' | 'missing' | 'unsupported';
@@ -25587,6 +25614,11 @@ export type InternalRedirectState = 'installed' | 'missing' | 'unsupported';
  * How a worker serves port 80 of its bridge address (ADR-098 D5).
  */
 export type InternalRoutingMode = 'redirect' | 'direct' | 'down';
+
+/**
+ * What opening an address from this server found.
+ */
+export type InternalState = 'reachable' | 'not_reachable' | 'not_checked';
 
 /**
  * One CIDR in a policy, in canonical form (network address, explicit prefix).
@@ -34124,7 +34156,12 @@ export type PrimaryAddress = {
      * The hostname, without a scheme.
      */
     address: string;
+    extent?: ReachExtent | null;
     kind: AddressKind;
+    /**
+     * The URL Temps opened it at, for an address checked from this server.
+     */
+    url?: string | null;
     /**
      * How traffic gets in, as ADR 064 D3 names it (`tunnel:<name>`,
      * `direct:<node>`, `private:<node>`).
@@ -37165,6 +37202,12 @@ export type ReachAction = {
 export type ReachAudience = 'public' | 'private';
 
 /**
+ * How far away someone can be and still open an address, as far as Temps
+ * has checked. Ordered: a later value includes the earlier ones.
+ */
+export type ReachExtent = 'this_computer' | 'network' | 'internet';
+
+/**
  * Something about an address that visitors can still reach.
  */
 export type ReachFinding = {
@@ -37187,6 +37230,18 @@ export type ReachState = 'reachable' | 'not_reachable' | 'checking' | 'unknown';
  * only opens on this computer is left out once the environment has another.
  */
 export type ReachSummary = {
+    extent?: ReachExtent | null;
+    /**
+     * How many of `total` are not counted in `reachable` but do open on
+     * this server's network or on the computer Temps runs on.
+     */
+    internal?: number;
+    /**
+     * One of the addresses was open from the internet and no longer is,
+     * because DNS now points it inside a network. It is a break for its
+     * visitors, even while `extent` says it opens on that network.
+     */
+    lost_internet?: boolean;
     /**
      * How many of `total` are reachable.
      */

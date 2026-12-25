@@ -304,6 +304,39 @@ test('a live environment nobody can reach reads Not reachable and opens the fix'
   expect(status.getAttribute('aria-label')).toContain('nobody can reach it')
 })
 
+test('an app that opens on the network only says so, shorter on a phone, and is no problem', async () => {
+  const address = 'synthetic-api.192-168-1-20.sslip.io'
+  const view = renderBar(service, null, {
+    environment: liveProduction,
+    routes: reachabilityRoute({
+      state: 'unknown',
+      extent: 'network',
+      summary: `Opens on this server's network at ${address}.`,
+      addresses: [
+        {
+          address,
+          state: 'unknown',
+          extent: 'network',
+          source: 'generated',
+          internal: {
+            state: 'reachable',
+            extent: 'network',
+            url: `http://${address}/`,
+            reason: 'Temps opened it from the server.',
+          },
+        },
+      ],
+    }),
+  })
+
+  // It leads to the offer to make it public.
+  const status = await view.findByRole('link', {
+    name: /^Reachable on your network: /,
+  })
+  expect(within(status).getByText('On your network')).toBeTruthy()
+  expect(within(status).getByText('Reachable on your network')).toBeTruthy()
+})
+
 test('an app hosted elsewhere reports no deployment state of its own', async () => {
   const view = renderBar(
     { ...service, hosting: 'external' } as ProjectResponse,

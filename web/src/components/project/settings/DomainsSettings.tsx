@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { NetworkAddressOffer } from '@/components/first-deploy/NetworkAddressOffer'
 import { PageHeader } from '@/components/layout/PageContainer'
 import {
   CustomDomainResponse,
@@ -233,14 +234,17 @@ export function DomainsSettings({ project }: DomainsSettingsProps) {
       {servedByTemps ? (
         // Each custom domain appears once, on the address it is, in its
         // environment's list.
-        <EnvironmentReachabilityList
-          projectId={project.id}
-          projectSlug={project.slug}
-          domains={customDomains ? domains : undefined}
-          domainsPending={isPending}
-          domainMenu={domainMenu}
-          onAddDomain={openAddDialog}
-        />
+        <>
+          <NetworkAddressOffer onlyFix />
+          <EnvironmentReachabilityList
+            projectId={project.id}
+            projectSlug={project.slug}
+            domains={customDomains ? domains : undefined}
+            domainsPending={isPending}
+            domainMenu={domainMenu}
+            onAddDomain={openAddDialog}
+          />
+        </>
       ) : isPending ? (
         <Skeleton className="h-24 w-full" />
       ) : domains.length > 0 ? (

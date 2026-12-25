@@ -28,6 +28,7 @@
 use super::forward_check::ForwardProbe;
 use super::gate_check::GateProbe;
 use super::http_check::PlainHttp;
+use super::internal_check::{InternalProbe, Question};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::net::IpAddr;
@@ -204,6 +205,11 @@ where
         }
     }
 
+    /// The last answer to `key`, however old, without asking.
+    pub fn last(&self, key: &ProbeKey) -> Option<V> {
+        self.cached(key).map(|(_, value)| value)
+    }
+
     fn cached(&self, key: &ProbeKey) -> Option<(Duration, V)> {
         let inner = self.inner.lock().ok()?;
         inner
@@ -300,6 +306,7 @@ pub struct Probes {
     forwards: ProbeCache<ForwardProbe>,
     gates: ProbeCache<GateProbe>,
     plain_http: ProbeCache<PlainHttp>,
+    internal: ProbeCache<InternalProbe>,
 }
 
 impl Probes {
@@ -374,6 +381,33 @@ impl Probes {
             .await
     }
 
+    /// Whether the app opens from this server (see [`super::internal_check`]).
+    /// An environment that is asleep is not asked, because that would wake
+    /// it: its last answer stands.
+    pub async fn internal(
+        &self,
+        environment_id: i32,
+        question: &Question,
+        key: &str,
+        mode: ProbeMode,
+        asleep: bool,
+    ) -> InternalProbe {
+        let cache_key = ProbeKey::new(environment_id, question.key());
+        if asleep {
+            return self.internal.last(&cache_key).unwrap_or_else(|| {
+                InternalProbe::Unchecked(
+                    "the environment is asleep, and its next visitor wakes it".to_string(),
+                )
+            });
+        }
+        let (question, key) = (question.clone(), key.to_string());
+        self.internal
+            .get(cache_key, mode, move || async move {
+                super::internal_check::probe(&question, &key, mode).await
+            })
+            .await
+    }
+
     /// Forget what `environment_id`'s addresses answered (see
     /// [`ProbeCache::forget_environment`]).
     pub fn forget_environment(&self, environment_id: i32) {
@@ -381,6 +415,7 @@ impl Probes {
         self.forwards.forget_environment(environment_id);
         self.gates.forget_environment(environment_id);
         self.plain_http.forget_environment(environment_id);
+        self.internal.forget_environment(environment_id);
     }
 }
 

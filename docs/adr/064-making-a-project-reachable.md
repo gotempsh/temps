@@ -118,7 +118,56 @@ say "Deployed on `master`, but nobody can reach it yet" with one button.
 The header shows one line: **Public at `myapp.example.com`**, **Private at
 `myapp.internal.example.com` (Tailscale)**, or **Not reachable yet**, with
 the reason. A preview domain that only resolves locally (`localho.st`) is
-never shown as reachable.
+never shown as reachable for a network; D3a says when it is shown as
+reachable on the computer Temps runs on.
+
+#### D3a. Reachable does not have to mean public (amended 2026-12-25)
+
+`state` answers "do the people this address is for get to it?", and for an
+address meant for everyone those people are the internet. An app on a company
+network, a home server or a laptop serves its people perfectly well and was
+still called not reachable. So each address also carries what Temps found when
+it opened the address itself, and the two facts are never merged:
+
+| Field | Meaning |
+|---|---|
+| `extent` | who can open it, as far as Temps checked: `internet`, `network` (this server's network) or `this_computer`; absent when it is not known to open for anyone |
+| `internal` | the check from this server: `reachable`, `not_reachable` or `not_checked`, the URL that opened, the reason and the next step |
+| `lost_internet_at` | since when an address that was open from the internet, and that DNS now points inside, no longer is |
+
+`state` keeps its values and their meaning, so an older client reads what it
+always read, with one difference: an address whose DNS gives only addresses of
+this server, and that does not open there either, is `not_reachable` with the
+reason, where it was `unknown` for lack of a check.
+
+- **What is checked.** The route a visitor on that network takes: the DNS
+  answer this server gets, the listener, the certificate where HTTPS is used,
+  and that the answer is this app's (a signed probe, ADR 068). An address
+  that is merely private is not reachable; one that answered is.
+- **What is not claimed.** The check runs on the server. It does not show that
+  a VPN client or another subnet gets through, and the reason says so. An
+  address of another machine is `not_checked`, and so is a name that also
+  resolves to another machine when it does not open on this one. A worker's
+  private listener is still checked by the worker (D7).
+- **`localhost` and `localho.st`** open only on the computer they are typed
+  on. They are `this_computer`, never `network`, and the console offers such a
+  link only to a browser that is itself on that computer.
+- **The words** are the same everywhere: "Reachable on your network",
+  "Reachable on this computer" (or "Reachable on the server only", read from
+  another one), "Not reachable from the internet" for an address that lost it.
+  Making such an address public is an offer, not a warning.
+- **Alarms and status pages** are about the internet. An address that was open
+  from there (`reachability_transitions.extent`) and that DNS moved inside is
+  a break, even while it opens on the network. One that was only ever internal
+  is not recorded: it raises nothing and is no outage on a status page.
+- **The check cannot be aimed.** It asks only for hostnames already attached
+  to the environment, connects only to this server's own loopback, private and
+  CGNAT addresses, with the name pinned to the address that was judged. The
+  ports are a fixed list: the ones Temps serves, the external URL's, which an
+  administrator set, and 80 and 443. It sends `HEAD`, follows no redirect (one
+  to HTTPS on the same host only defers to that URL when it is on the list),
+  and reports a fixed reason, never what answered. A project member learns
+  nothing about other machines.
 
 ### D4. The plan is computed by the server and applied as one run
 

@@ -172,21 +172,8 @@ async fn build_host_gateway(
     if desktop {
         return None;
     }
-    let gateway = match docker
-        .inspect_network(
-            "bridge",
-            None::<bollard::query_parameters::InspectNetworkOptions>,
-        )
-        .await
-    {
-        Ok(network) => network
-            .ipam
-            .and_then(|ipam| ipam.config)
-            .into_iter()
-            .flatten()
-            .filter_map(|config| config.gateway)
-            .filter_map(|gateway| gateway.parse::<std::net::IpAddr>().ok())
-            .find(std::net::IpAddr::is_ipv4),
+    let gateway = match super::network::default_bridge_gateway(docker).await {
+        Ok(gateway) => gateway,
         Err(error) => {
             debug!(image = %image_name, error = %error, "Could not inspect Docker's default bridge network");
             None

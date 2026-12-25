@@ -9,7 +9,8 @@ name: First Run and Quiet Logs
 #               deploy a public image, a git Dockerfile app, a Node preset
 #               app, a compose stack, a static site and managed Postgres +
 #               Redis linked to an app (apps/temps-e2e first-run-scenario),
-#               plus the console's Flexible Docker-image flow in Playwright.
+#               plus the console's one-click sample app and Flexible
+#               Docker-image flows in Playwright.
 #               Every step reports its time to first response.
 #   quiet-logs  the same fresh install with one app, one managed service, one
 #               alert rule and one uptime monitor, left idle; fails on any
@@ -70,7 +71,9 @@ on:
       - apps/temps-e2e/src/commands/first-run-scenario.ts
       - apps/temps-e2e/src/commands/quiet-logs-fixture.ts
       - apps/temps-e2e/src/lib/first-run.ts
+      - web/e2e/first-run.ts
       - web/e2e/authenticated/first-run-flexible-image.spec.ts
+      - web/e2e/authenticated/first-run-sample-app.spec.ts
 
 permissions:
   contents: read

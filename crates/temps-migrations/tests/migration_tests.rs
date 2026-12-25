@@ -13648,6 +13648,69 @@ async fn test_address_reachability_status_migration_up_down_up() -> anyhow::Resu
     Ok(())
 }
 
+/// `reachability_transitions.extent` is added empty: what was recorded before
+/// says nothing about it, so no alarm can follow from the upgrade alone. It
+/// takes the known values only, and `down` removes it and keeps the history.
+#[tokio::test]
+async fn test_reachability_transition_extent_starts_empty_and_reverses() -> anyhow::Result<()> {
+    let container =
+        start_pg_container!("test_reachability_transition_extent_starts_empty_and_reverses");
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let target = "m20261225_000031_reachability_transition_extent";
+    let before = Migrator::migrations()
+        .iter()
+        .position(|m| m.name() == target)
+        .unwrap_or_else(|| panic!("migration {target} not registered"));
+    Migrator::up(&db, Some(before as u32)).await?;
+    db.execute_unprepared(
+        "INSERT INTO projects \
+         (name, repo_name, repo_owner, directory, main_branch, preset, created_at, updated_at, slug) \
+         VALUES ('Shop', '', '', '.', 'main', 'nodejs', now(), now(), 'extent-test'); \
+         INSERT INTO environments \
+         (name, slug, subdomain, host, upstreams, created_at, updated_at, project_id) \
+         SELECT 'production', 'production', 'extent-test-production', '', '[]', now(), now(), id \
+         FROM projects WHERE slug = 'extent-test'; \
+         INSERT INTO reachability_transitions (environment_id, address, way_in, state, reason) \
+         SELECT id, 'shop.example.com', 'tunnel:edge', 'reachable', 'Answers.' \
+         FROM environments WHERE subdomain = 'extent-test-production'",
+    )
+    .await?;
+
+    Migrator::up(&db, Some(1)).await?;
+    let count = |filter: &'static str| {
+        let db = &db;
+        async move {
+            db.query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                format!("SELECT COUNT(*) AS n FROM reachability_transitions WHERE {filter}"),
+            ))
+            .await?
+            .expect("count returns one row")
+            .try_get::<i64>("", "n")
+        }
+    };
+    assert_eq!(count("extent IS NULL").await?, 1);
+    db.execute_unprepared("UPDATE reachability_transitions SET extent = 'internet'")
+        .await?;
+    assert!(
+        db.execute_unprepared("UPDATE reachability_transitions SET extent = 'galaxy'")
+            .await
+            .is_err(),
+        "only a known extent is stored"
+    );
+
+    Migrator::down(&db, Some(1)).await?;
+    assert!(!column_exists(&db, "reachability_transitions", "extent").await?);
+    assert_eq!(count("true").await?, 1, "the history stays");
+    Migrator::up(&db, Some(1)).await?;
+    assert_eq!(count("extent IS NULL").await?, 1);
+    Ok(())
+}
+
 /// `error_groups.status_changed_at` is added empty, so no existing group
 /// looks changed by hand, and `down` removes it.
 #[tokio::test]

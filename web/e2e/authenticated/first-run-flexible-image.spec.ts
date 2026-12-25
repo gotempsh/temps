@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import http from 'node:http'
 import { expect, expectAppMounted, test, uniqueSlug } from '../fixtures'
+import { getViaProxy, removeProject } from '../first-run'
 
 /**
  * The console half of the first-run suite (.github/workflows/first-run.yml):
@@ -11,12 +11,10 @@ import { expect, expectAppMounted, test, uniqueSlug } from '../fixtures'
  *
  * It deploys a real container, so it only runs when FIRST_RUN_UI=1 (set by
  * scripts/first-run/run-first-run.sh); the regular console suite skips it.
- * FIRST_RUN_PROXY_URL is the proxy origin the app is reached through.
  */
 
 const IMAGE = process.env.FIRST_RUN_IMAGE ?? 'traefik/whoami:v1.10'
 const IMAGE_PORT = process.env.FIRST_RUN_IMAGE_PORT ?? '80'
-const PROXY_URL = process.env.FIRST_RUN_PROXY_URL ?? 'http://127.0.0.1:8760'
 
 interface Project {
   id: number
@@ -32,37 +30,6 @@ interface Environment {
 interface Deployment {
   id: number
   status: string
-}
-
-/** GET through the proxy with the app's Host header (fetch cannot set Host). */
-function getViaProxy(
-  appUrl: string
-): Promise<{ status: number; body: string }> {
-  const proxy = new URL(PROXY_URL)
-  const app = new URL(appUrl)
-  return new Promise((resolve, reject) => {
-    const request = http.request(
-      {
-        host: proxy.hostname,
-        port: proxy.port || 80,
-        path: '/',
-        method: 'GET',
-        headers: { Host: app.host },
-        timeout: 10_000,
-      },
-      (response) => {
-        let body = ''
-        response.setEncoding('utf8')
-        response.on('data', (chunk) => (body += chunk))
-        response.on('end', () =>
-          resolve({ status: response.statusCode ?? 0, body })
-        )
-      }
-    )
-    request.on('timeout', () => request.destroy(new Error('timed out')))
-    request.on('error', reject)
-    request.end()
-  })
 }
 
 test.describe('first run: Flexible project from a Docker image', () => {
@@ -162,24 +129,7 @@ test.describe('first run: Flexible project from a Docker image', () => {
       })
       expect(consoleErrors).toEqual([])
     } finally {
-      const found = await page.request.get(`/api/projects/by-slug/${name}`)
-      if (found.ok()) {
-        const project = (await found.json()) as Project
-        // Stop the container and drop its route before the project row goes.
-        const deployment = await page.request.get(
-          `/api/projects/${project.id}/last-deployment`
-        )
-        const latest = deployment.ok()
-          ? ((await deployment.json()) as { deployment: Deployment | null })
-              .deployment
-          : null
-        if (latest) {
-          await page.request.delete(
-            `/api/projects/${project.id}/deployments/${latest.id}/teardown`
-          )
-        }
-        await page.request.delete(`/api/projects/${project.id}`)
-      }
+      await removeProject(page, name)
     }
   })
 })

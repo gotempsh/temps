@@ -8,7 +8,9 @@ use utoipa::ToSchema;
 
 use super::edge_rules::{EdgeRulePurpose, HttpPolicy};
 use crate::registry::SetupField;
+use temps_core::environment_address::ReachExtent;
 pub use temps_core::gate::{GateAllowList, GateKind};
+use temps_core::UtcDateTime;
 
 /// Who an address is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema, Default)]
@@ -230,6 +232,76 @@ pub struct AddressReachability {
     /// `None` when any answer is public, and for every other verdict.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub private_dns: Option<PrivateDns>,
+    /// What opening it from this server found, for an address that is not
+    /// known to be open from the internet. `None` for every other address.
+    /// `state` stays about the people the address is for: an address for
+    /// everyone that opens only on this server's network is not
+    /// `reachable` there, and is here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal: Option<InternalReach>,
+    /// Who can open it, as far as Temps checked: `internet` for a reachable
+    /// public or signed-in address, `network` for a reachable private one
+    /// and for one Temps opened on this server's network, `this_computer`
+    /// for one that opens only on the computer Temps runs on. `None` when it
+    /// is not known to open for anyone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extent: Option<ReachExtent>,
+    /// When it stopped being open from the internet, for an address that
+    /// was and that DNS now points inside a network. It may open there
+    /// (`internal`), and is still a break for its visitors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub lost_internet_at: Option<UtcDateTime>,
+}
+
+impl AddressReachability {
+    /// [`Self::extent`], worked out from what the checks found.
+    pub fn reach_extent(&self) -> Option<ReachExtent> {
+        if self.state == ReachState::Reachable {
+            return Some(if self.audience.is_private() {
+                ReachExtent::Network
+            } else {
+                ReachExtent::Internet
+            });
+        }
+        self.internal
+            .as_ref()
+            .filter(|internal| internal.state == InternalState::Reachable)
+            .and_then(|internal| internal.extent)
+    }
+}
+
+/// What opening an address from this server found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InternalState {
+    /// The app answered at `url`.
+    Reachable,
+    /// The app did not answer there; `reason` says what happened.
+    NotReachable,
+    /// Temps did not try, or could not tell: the address is not this
+    /// server's, or a rule refused the check.
+    NotChecked,
+}
+
+/// An address opened from this server, the way a visitor on its network
+/// would: its DNS answer, the listener, the certificate and the app's own
+/// answer. It does not say whether another network or a VPN client gets in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct InternalReach {
+    pub state: InternalState,
+    /// Who an address like it is for: `network` or `this_computer`. `None`
+    /// when it is not an address of this server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extent: Option<ReachExtent>,
+    /// The URL it opened at, when it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(example = "http://myapp.example.internal:8080/")]
+    pub url: Option<String>,
+    pub reason: String,
+    /// What fixes it, when it did not open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<ReachAction>,
 }
 
 /// The private ranges an address's DNS answers fall in, when every answer

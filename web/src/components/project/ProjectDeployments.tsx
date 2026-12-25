@@ -19,6 +19,7 @@ import {
   triggerProjectPipelineMutation,
 } from '@/api/client/@tanstack/react-query.gen'
 import DeploymentCompactRow from '@/components/deployment/DeploymentCompactRow'
+import { FirstDeployment } from '@/components/first-deploy/FirstDeployment'
 import { RedeploymentModal } from '@/components/deployments/RedeploymentModal'
 import { Card } from '@/components/ui/card'
 import {
@@ -1012,6 +1013,7 @@ export function ProjectDeployments({
           />
         }
       />
+      <FirstDeployment project={project} />
 
       <ul aria-label="Deployments" className="space-y-3">
         {deploymentsData.deployments.map((deployment) => (

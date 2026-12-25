@@ -24,7 +24,7 @@
 //! [`MAX_TARGETS`] addresses. Only the control plane's own containers are
 //! probed; a worker's are covered by the address check alone.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -53,6 +53,11 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Addresses of the name tried per pass.
 pub const MAX_TARGETS: usize = 4;
 
+/// The name Docker gives the machine inside a container. Only containers know
+/// it: what it stands for is asked of Docker, never of this machine's
+/// resolver.
+const DOCKER_HOST_NAME: &str = "host.docker.internal";
+
 const ALARM_TITLE: &str = "Deployed containers cannot reach Temps";
 /// `metadata.cause` of an alarm raised for the address itself.
 const CAUSE_ADDRESS: &str = "address";
@@ -64,6 +69,8 @@ const CAUSE_CONNECTION: &str = "connection";
 pub trait ContainerVantage: Send + Sync {
     /// Name of one running container on the app network, when there is one.
     async fn running_container(&self) -> Option<String>;
+    /// What [`DOCKER_HOST_NAME`] stands for inside those containers.
+    async fn docker_host(&self) -> Option<IpAddr>;
     /// Try `targets` from inside that container's network.
     async fn connect(&self, targets: &[SocketAddr], timeout: Duration) -> ContainerConnect;
 }
@@ -87,6 +94,10 @@ impl ContainerVantage for DockerVantage {
             &temps_core::NETWORK_NAME,
         )
         .await
+    }
+
+    async fn docker_host(&self) -> Option<IpAddr> {
+        temps_deployer::control_plane_reach::docker_host_gateway(&self.docker).await
     }
 
     async fn connect(&self, targets: &[SocketAddr], timeout: Duration) -> ContainerConnect {
@@ -159,6 +170,8 @@ pub struct OpenReachAlarm {
     pub cause: Option<String>,
     /// `metadata.api_url`: the address it was raised about.
     pub api_url: Option<String>,
+    /// `metadata.error`: what the failed connection said.
+    pub error: Option<String>,
     pub fired_at: DateTime<Utc>,
 }
 
@@ -167,6 +180,15 @@ impl OpenReachAlarm {
     /// about one cause and one address.
     fn is_about(&self, cause: &str, api_url: &str) -> bool {
         self.cause.as_deref() == Some(cause) && self.api_url.as_deref() == Some(api_url)
+    }
+
+    /// Whether it was raised because this machine could not look up
+    /// [`DOCKER_HOST_NAME`], as earlier versions did. That says nothing
+    /// about containers, so such an alarm never described a fault.
+    fn is_about_a_name_only_containers_know(&self) -> bool {
+        self.error
+            .as_deref()
+            .is_some_and(|error| error.starts_with(&format!("{DOCKER_HOST_NAME} does not resolve")))
     }
 }
 
@@ -189,6 +211,7 @@ impl ReachAlarm for AlarmService {
                     id: alarm.id,
                     cause: text("cause"),
                     api_url: text("api_url"),
+                    error: text("error"),
                     fired_at: alarm.fired_at.with_timezone(&Utc),
                 }
             }))
@@ -391,6 +414,18 @@ impl ControlPlaneReach {
         let Some((host, port)) = address.endpoint.as_ref() else {
             return Finding::Address { affected: None };
         };
+        if host.eq_ignore_ascii_case(DOCKER_HOST_NAME) {
+            return match self.vantage.docker_host().await {
+                Some(gateway) => self.connect(&[SocketAddr::new(gateway, *port)]).await,
+                None => match self.vantage.running_container().await {
+                    Some(container) => Finding::Unverified {
+                        container,
+                        reason: format!("Docker does not say what {DOCKER_HOST_NAME} stands for"),
+                    },
+                    None => Finding::NoContainer,
+                },
+            };
+        }
         let mut targets = match self.lookup.lookup(host, *port).await {
             Ok(targets) if !targets.is_empty() => targets,
             Ok(_) => {
@@ -407,7 +442,11 @@ impl ControlPlaneReach {
             }
         };
         targets.truncate(MAX_TARGETS);
-        match self.vantage.connect(&targets, CONNECT_TIMEOUT).await {
+        self.connect(&targets).await
+    }
+
+    async fn connect(&self, targets: &[SocketAddr]) -> Finding {
+        match self.vantage.connect(targets, CONNECT_TIMEOUT).await {
             ContainerConnect::Connected { container } => Finding::Connected { container },
             ContainerConnect::Failed { container, error } => Finding::Failed {
                 container: Some(container),
@@ -428,6 +467,13 @@ impl ControlPlaneReach {
                 warn!(%error, "Could not read the control-plane reach alarm");
                 None
             }
+        };
+        let open = match open {
+            Some(alarm) if alarm.is_about_a_name_only_containers_know() => {
+                self.clear().await;
+                None
+            }
+            open => open,
         };
         match finding {
             Finding::Address { affected } => {

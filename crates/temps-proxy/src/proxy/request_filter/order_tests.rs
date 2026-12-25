@@ -733,6 +733,55 @@ async fn a_signed_probe_reaches_the_app_where_a_visitor_is_redirected_to_https()
     // A signature for another host is no probe of this one.
     let forged = send(&f.lb, &signed("other.example.test"), CLEAN_IP).await;
     forged.assert_answered("http_to_https_redirect", "301");
+
+    // A probe that asks for the route a visitor takes is redirected too,
+    // and told that Temps is what redirected it.
+    let as_visitor = signed(HOST).replacen(
+        "\r\n\r\n",
+        &format!(
+            "\r\n{}: 1\r\n\r\n",
+            temps_core::probe_auth::AS_VISITOR_HEADER
+        ),
+        1,
+    );
+    let redirected = send(&f.lb, &as_visitor, CLEAN_IP).await;
+    redirected.assert_answered("http_to_https_redirect", "301");
+    assert!(redirected
+        .head
+        .to_ascii_lowercase()
+        .contains("x-temps-proxy-probe-capable"));
+}
+
+/// Temps looks every minute whether an address opens from its own server.
+/// That is not a visitor: it must not keep an on-demand environment awake.
+/// The mark alone, which anyone can send, changes nothing.
+#[tokio::test]
+async fn looking_whether_an_address_opens_is_not_activity() {
+    let lifecycle = Arc::new(CountingLifecycle::default());
+    let (f, manager) = fixture().with_on_demand(lifecycle);
+    f.route_host(|_, _| {});
+    let key =
+        f.lb.config_service
+            .get_server_config()
+            .encryption_key
+            .clone();
+    let with = |headers: String| format!("HEAD / HTTP/1.1\r\nHost: {HOST}\r\n{headers}\r\n");
+    let mark = format!("{}: 1\r\n", temps_core::probe_auth::AS_VISITOR_HEADER);
+    let signature = format!(
+        "{}: {}\r\n",
+        temps_core::probe_auth::HEADER,
+        temps_core::probe_auth::sign(&key, HOST, temps_core::probe_auth::now()),
+    );
+
+    send(&f.lb, &with(format!("{mark}{signature}")), CLEAN_IP)
+        .await
+        .assert_forwarded("routed");
+    assert!(!manager.has_recorded_activity(ENVIRONMENT));
+
+    send(&f.lb, &with(mark), CLEAN_IP)
+        .await
+        .assert_forwarded("routed");
+    assert!(manager.has_recorded_activity(ENVIRONMENT));
 }
 
 /// The header the status-host branch tags a request with cannot be supplied

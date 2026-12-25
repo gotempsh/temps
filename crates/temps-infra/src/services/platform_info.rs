@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use temps_core::outbound::OutboundCall;
 use temps_core::{DockerHandle, DockerUnavailable};
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 use crate::types::{
     NetworkInterface, PlatformFeatures, PlatformInfo, PlatformVersion, PrivateIpInfo, PublicIpInfo,
@@ -588,11 +588,50 @@ impl temps_core::server_public_address::ServerPublicAddress for PlatformInfoServ
             .await
             .and_then(|ip| ip.trim().parse::<IpAddr>().ok())
     }
+
+    fn own_addresses(&self) -> Vec<IpAddr> {
+        match if_addrs::get_if_addrs() {
+            Ok(interfaces) => interfaces
+                .into_iter()
+                .filter(|interface| !is_container_interface(&interface.name))
+                .map(|interface| interface.ip())
+                .collect(),
+            Err(error) => {
+                warn!(%error, "could not list this machine's network interfaces");
+                Vec::new()
+            }
+        }
+    }
+}
+
+/// An interface container engines create for networks inside this machine.
+fn is_container_interface(name: &str) -> bool {
+    ["docker", "br-", "veth", "cni", "podman"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bridges and pairs a container engine makes are inside this machine:
+    /// an address on one is not an address of this server on a network.
+    #[test]
+    fn container_networks_are_not_this_servers_addresses() {
+        for name in [
+            "docker0",
+            "br-1f2e3d4c5b6a",
+            "veth12ab34c",
+            "cni0",
+            "podman1",
+        ] {
+            assert!(is_container_interface(name), "{name}");
+        }
+        for name in ["eth0", "enp3s0", "en0", "wg0", "tailscale0", "br0", "lo"] {
+            assert!(!is_container_interface(name), "{name}");
+        }
+    }
 
     // ------------------------------------------------------------------
     // PlatformInfoError

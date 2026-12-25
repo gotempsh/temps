@@ -22,7 +22,7 @@ use temps_workload::{ContainerCapability, FileCapabilities};
 use utoipa::ToSchema;
 
 /// Failure prefixes the annotation follows, as the deploy job writes them.
-const FAILURE_PREFIXES: [&str; 2] = [
+pub(super) const FAILURE_PREFIXES: [&str; 2] = [
     "Container exited during startup",
     "Container keeps restarting during startup",
 ];

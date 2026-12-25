@@ -34,7 +34,7 @@ test('a local-only preview domain states the fact and the fixes, without an aler
   const { container } = renderStatus('local_only')
   expect(container.querySelector('[role="alert"]')).toBeNull()
   expect(container.textContent).toContain(
-    'Only this machine can open these names'
+    'Only the computer Temps runs on can open these names'
   )
   expect(container.textContent).toContain('resolve to 127.0.0.1')
   expect(container.querySelector('a')?.getAttribute('href')).toBe(

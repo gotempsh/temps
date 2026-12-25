@@ -501,7 +501,7 @@ test('an app with only a local address and no domain shows what it has, what is 
   // What is missing, in words.
   const onboarding = view.container.querySelector('[data-onboarding="domains"]')
   expect(onboarding?.textContent).toContain(
-    'shop-production.localho.st opens on this computer only. No domain is set up for anyone else to get in.'
+    'shop-production.localho.st is for this computer only. No domain is set up for anyone else to get in.'
   )
   // The next step, where the gap is said.
   fireEvent.click(
@@ -538,4 +538,133 @@ test('an address that broke is still a failure, local or not', async () => {
   await view.findByText('Not reachable')
   expect(view.queryByText('This computer only')).toBeNull()
   expect(view.container.querySelector('[data-onboarding="domains"]')).toBeNull()
+})
+
+/** A name on this server's network, which Temps opened from the server. */
+const opened = (host: string, extent: 'network' | 'this_computer') => ({
+  ...address(host, 'unknown', null),
+  reason: `Temps opened http://${host}:8080/ from the server.`,
+  action: { kind: 'make_reachable', label: 'Make it public' } as never,
+  private_dns: { ranges: ['192.168.0.0/16'] },
+  extent,
+  internal: {
+    state: 'reachable',
+    extent,
+    url: `http://${host}:8080/`,
+    reason: '',
+  },
+})
+
+test('an address Temps opened on its network is reachable there, and said not to be public', async () => {
+  const view = renderList(
+    [opened('app.internal.example.com', 'network')],
+    [],
+    undefined,
+    false,
+    'unknown'
+  )
+
+  await view.findByText('Reachable on your network')
+  expect(view.getByText('Not open from the internet')).toBeTruthy()
+  // The link is the one that opened, port and scheme included.
+  expect(
+    view
+      .getByRole('link', { name: 'app.internal.example.com' })
+      .getAttribute('href')
+  ).toBe('http://app.internal.example.com:8080/')
+  // Public is an offer: no warning, no primary "Make it reachable".
+  expect(view.getByRole('link', { name: 'Make it public' })).toBeTruthy()
+  expect(view.queryByText(/Not reachable/)).toBeNull()
+  expect(view.queryByRole('link', { name: 'Make it reachable' })).toBeNull()
+  expect(view.getByRole('link', { name: 'Add public address' })).toBeTruthy()
+})
+
+test('an address that lost the internet says that first, though it opens on the network', async () => {
+  const view = renderList(
+    [
+      {
+        ...opened('shop.example.com', 'network'),
+        lost_internet_at: '2026-12-01T10:00:00Z',
+      } as never,
+    ],
+    [],
+    undefined,
+    false,
+    'unknown'
+  )
+
+  const lost = await view.findByText('Not reachable from the internet')
+  const inside = view.getByText('Reachable on your network')
+  expect(
+    lost.compareDocumentPosition(inside) & Node.DOCUMENT_POSITION_FOLLOWING
+  ).toBeTruthy()
+  // It is a break: the fix is the main button, not an offer.
+  expect(view.getByRole('link', { name: 'Make it reachable' })).toBeTruthy()
+  expect(view.queryByRole('link', { name: 'Add public address' })).toBeNull()
+})
+
+/** Reads the console from another computer than the one Temps runs on. */
+async function fromElsewhere(check: () => Promise<void>) {
+  const before = window.location.href
+  window.location.href = 'https://console.example.com/'
+  try {
+    await check()
+  } finally {
+    window.location.href = before
+  }
+}
+
+test('an address that opens on the server only is no link from another computer', async () => {
+  const addresses = [
+    opened('shop.localho.st', 'this_computer'),
+    // Known by its name alone, before anything was checked.
+    localAddress('old.localho.st'),
+  ]
+  await fromElsewhere(async () => {
+    const view = renderList(addresses)
+    await view.findByText('Reachable on the server only')
+    expect(view.getByText('shop.localho.st')).toBeTruthy()
+    expect(view.queryByRole('link', { name: 'shop.localho.st' })).toBeNull()
+    expect(view.queryByRole('link', { name: 'old.localho.st' })).toBeNull()
+    cleanup()
+  })
+  const view = renderList(addresses)
+  await view.findByText('Reachable on this computer')
+  expect(view.getByRole('link', { name: 'shop.localho.st' })).toBeTruthy()
+})
+
+test('an address that does not open on the server itself says so, with what fixes that first', async () => {
+  const view = renderList(
+    [
+      {
+        ...localAddress('shop.localho.st'),
+        action: { kind: 'make_reachable', label: 'Make it reachable' },
+        internal: {
+          state: 'not_reachable',
+          extent: 'this_computer',
+          reason: 'Nothing answers.',
+          action: {
+            kind: 'open_ingress',
+            label: 'Check which address and port the Temps proxy listens on',
+            href: '/settings/ingress',
+          },
+        },
+      } as never,
+    ],
+    [],
+    undefined,
+    false,
+    'not_reachable'
+  )
+  const row = within(await view.findByRole('listitem'))
+  expect(row.getByText('Not reachable')).toBeTruthy()
+  expect(row.queryByText('This computer only')).toBeNull()
+  const fix = row.getByRole('link', {
+    name: 'Check which address and port the Temps proxy listens on',
+  })
+  expect(fix.getAttribute('href')).toBe('/settings/ingress')
+  const other = row.getByRole('link', { name: 'Make it reachable' })
+  expect(
+    fix.compareDocumentPosition(other) & Node.DOCUMENT_POSITION_FOLLOWING
+  ).toBeTruthy()
 })

@@ -9,6 +9,7 @@ use super::image_source::{DeployImageSource, ExpectedImageIdentity};
 use super::node_image::{copy_node_built_image, NodeImageCopy};
 use super::pull_external_image::RESOLVED_IMAGE_OUTPUT;
 use crate::services::entrypoint_capability::{detect_exec_eperm, EntrypointCapabilityFailure};
+use crate::services::root_only_image;
 use crate::workflow::JobResult;
 use crate::workflow::WorkflowCancellationProvider;
 use crate::workflow::WorkflowContext;
@@ -1222,11 +1223,18 @@ fn container_crash_loop_message(info: &temps_deployer::ContainerInfo, restarts: 
     message
 }
 
-/// `message`, annotated with the entrypoint capability finding when there
-/// is one.
-fn annotated(finding: Option<EntrypointCapabilityFailure>, message: String) -> String {
+/// Why a container could not start, when its output shows a reason Temps
+/// knows how to explain.
+enum StartupFinding {
+    EntrypointCapability(EntrypointCapabilityFailure),
+    ImageNeedsRoot,
+}
+
+/// `message`, annotated with what was found when there is something.
+fn annotated(finding: Option<StartupFinding>, message: String) -> String {
     match finding {
-        Some(finding) => finding.annotate(message),
+        Some(StartupFinding::EntrypointCapability(finding)) => finding.annotate(message),
+        Some(StartupFinding::ImageNeedsRoot) => root_only_image::annotate(message),
         None => message,
     }
 }
@@ -1560,9 +1568,9 @@ async fn wait_for_non_http_probe_observing(
 impl DeployImageJob {
     /// Write the container's startup log excerpt to the job log and, when
     /// the kernel refused to exec its entrypoint because the binary carries
-    /// file capabilities Temps drops, one line explaining that and both
-    /// fixes. Returns that finding so the caller annotates the failure
-    /// reason with it.
+    /// file capabilities Temps drops, or refused the image changing file
+    /// ownership or user, one line explaining that and the fix. Returns that
+    /// finding so the caller annotates the failure reason with it.
     ///
     /// Runtime output belongs only in authorized job logs, never in the
     /// persisted failure reason forwarded to notifications and webhooks: the
@@ -1573,14 +1581,22 @@ impl DeployImageJob {
         deployer: &dyn ContainerDeployer,
         container_id: &str,
         exit_code: Option<i32>,
-    ) -> Option<EntrypointCapabilityFailure> {
+    ) -> Option<StartupFinding> {
         let logs = deployer.get_container_logs(container_id).await.ok()?;
         if let Some(excerpt) = log_excerpt(&logs) {
             let _ = self
                 .log(context, format!("Container startup log excerpt: {excerpt}"))
                 .await;
         }
-        let binary = detect_exec_eperm(exit_code, &logs)?;
+        let Some(binary) = detect_exec_eperm(exit_code, &logs) else {
+            if !root_only_image::needs_root_to_start(&logs) {
+                return None;
+            }
+            let _ = self
+                .log(context, format!("❌ {}", root_only_image::LOG_LINE))
+                .await;
+            return Some(StartupFinding::ImageNeedsRoot);
+        };
         let probe = match tokio::time::timeout(
             FILE_CAPABILITIES_PROBE_TIMEOUT,
             deployer.file_capabilities(container_id, &binary),
@@ -1618,7 +1634,7 @@ impl DeployImageJob {
         let _ = self
             .log(context, format!("❌ {}", failure.log_line()))
             .await;
-        Some(failure)
+        Some(StartupFinding::EntrypointCapability(failure))
     }
 
     /// `pub(crate)`, not `pub`: the only production constructor is
