@@ -11,6 +11,7 @@ import {
 } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter, useNavigate, type NavigateFunction } from 'react-router'
+import { PresetContext } from '@/contexts/PresetContext-shared'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
 import { GitImportClone } from './GitImportClone'
@@ -41,7 +42,16 @@ function renderAt(path: string, routes: Parameters<typeof mockApi>[0]) {
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={[path]}>
         <Navigation />
-        <GitImportClone />
+        <PresetContext.Provider
+          value={{
+            presets: [],
+            isLoading: false,
+            error: null,
+            getPresetBySlug: () => undefined,
+          }}
+        >
+          <GitImportClone />
+        </PresetContext.Provider>
       </MemoryRouter>
     </QueryClientProvider>
   )
@@ -172,4 +182,32 @@ test('a lookup left behind for another source changes nothing there', async () =
 
   await go('/projects/new?source=git-url')
   expect(field().disabled).toBe(false)
+})
+
+test('going to another repository that fails leaves no form for the one before', async () => {
+  const { view, field, go } = renderAt(
+    `/projects/new?source=git-url&repo=${encodeURIComponent('https://github.com/example/app')}`,
+    {
+      'GET /git/public/github/example/app': () =>
+        jsonResponse({
+          name: 'app',
+          full_name: 'example/app',
+          owner: 'example',
+          default_branch: 'main',
+          stars: 0,
+          forks: 0,
+        }),
+      [LOOKUP]: () =>
+        jsonResponse({ title: 'Bad Gateway', detail: 'Git host is down' }, 502),
+    }
+  )
+  // The first one's form is open.
+  await view.findByRole('button', { name: 'Back to Git URL' })
+
+  await go(LINKED)
+  await waitFor(() => expect(field().value).toBe(URL_TYPED))
+  expect(view.queryByRole('button', { name: 'Back to Git URL' })).toBeNull()
+  expect((await view.findByRole('alert')).textContent).toContain(
+    'example/missing: Git host is down'
+  )
 })

@@ -436,9 +436,15 @@ export function GitImportClone({
       const lookup = ++gitUrlLookup.current
       const overtaken = () => gitUrlLookup.current !== lookup
       const url = (urlOverride ?? gitUrl).trim()
-      // From a link's `?repo=`: shown in the field, so that an error under it
-      // is about something the user can see and correct.
-      if (urlOverride) setGitUrl(url)
+      // The field shows what is looked up, a link's `?repo=` too, so that an
+      // error under it is about something the user can see and correct.
+      setGitUrl(url)
+      if (urlOverride) {
+        // The repository chosen before belongs to another URL: keeping it
+        // would leave its form open to create a service from this one.
+        setSelectedRepository(null)
+        setUseGitUrl(false)
+      }
       if (!url) {
         setIsValidatingUrl(false)
         setGitUrlError('Enter a repository URL.')
