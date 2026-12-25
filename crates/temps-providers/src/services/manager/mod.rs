@@ -94,6 +94,7 @@ pub use s3_reach::{
 };
 pub(super) use server_tls::ServiceLocks;
 pub use service_addresses::StandaloneAddressFollower;
+pub(crate) use service_operation::WriteGuardStep;
 pub use service_operation::{service_operation_command, MARIADB_PITR_TOOLS_PROBE};
 pub use stats_poll::{
     cpu_utilization_percent, ContainerStatsBaseline, CpuLimit, PolledContainerStats,

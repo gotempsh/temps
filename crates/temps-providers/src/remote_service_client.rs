@@ -11,7 +11,7 @@ use futures::StreamExt;
 use serde::Deserialize;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 pub use temps_providers_core::remote_params::{RemotePortMapping, RemoteServiceCreateParams};
 
@@ -38,6 +38,8 @@ pub use temps_service_protocol::{
 };
 
 use temps_service_protocol::{ServiceOperation, ServiceOperationRequest, SERVICE_OPERATION_PATH};
+
+use crate::services::{service_operation_command, WriteGuardStep};
 
 /// Whether a node's agent has a route this release added. An agent that
 /// predates it is not failing: the caller says which agent to update rather
@@ -158,6 +160,19 @@ pub struct RemoteServiceStatus {
     /// `None` from agents that predate it.
     #[serde(default)]
     pub observed: Option<temps_service_protocol::ObservationStamp>,
+}
+
+/// The free-form exec route of agents older than the operations.
+const LEGACY_EXEC_PATH: &str = "/agent/services/exec";
+
+/// Body of [`LEGACY_EXEC_PATH`], only for [`RemoteServiceClient::run_write_guard_step`].
+#[derive(serde::Serialize)]
+struct LegacyExecRequest<'a> {
+    container_name: &'a str,
+    command: &'a [String],
+    environment: std::collections::HashMap<String, String>,
+    user: Option<&'static str>,
+    detach: bool,
 }
 
 /// What an operation's command printed and exited with.
@@ -450,12 +465,77 @@ impl RemoteServiceClient {
     /// Have the node's agent run `operation` in a service container. The
     /// agent builds the command itself (ADR-135 §5); there is no way to send
     /// it one, so an agent without the operation is a typed refusal and never
-    /// a reason to fall back to the free-form exec route it still has.
+    /// a reason to fall back to the free-form exec route it still has. The
+    /// write guard is the one exception: [`Self::run_write_guard_step`].
     pub async fn run_service_operation(
         &self,
         container_name: &str,
         operation: &ServiceOperation,
     ) -> Result<RemoteExecResult, ExternalServiceError> {
+        match self.ask_for_operation(container_name, operation).await? {
+            AgentSupport::Supported(result) => Ok(result),
+            AgentSupport::Unsupported => Err(self.operation_unsupported(operation)),
+        }
+    }
+
+    /// [`Self::run_service_operation`] for a step of the PostgreSQL write
+    /// guard, which runs unattended and must work while a worker still waits
+    /// for its update: without it, a primary that lost a failover keeps
+    /// taking writes the new one never sees. An agent that answers that it
+    /// has no operation route gets the step's command through the free-form
+    /// exec route it has instead. Nothing else leads there: not a refusal
+    /// (host policy, an unknown operation), an error, or no answer.
+    pub(crate) async fn run_write_guard_step(
+        &self,
+        container_name: &str,
+        step: WriteGuardStep,
+    ) -> Result<RemoteExecResult, ExternalServiceError> {
+        let operation = step.operation();
+        if let AgentSupport::Supported(result) =
+            self.ask_for_operation(container_name, &operation).await?
+        {
+            return Ok(result);
+        }
+        let built = service_operation_command(&operation).map_err(|source| {
+            ExternalServiceError::InvalidServiceOperation {
+                container: container_name.to_string(),
+                source,
+            }
+        })?;
+        warn!(
+            container = %container_name,
+            node = %self.node_name,
+            operation = operation.name(),
+            "The node's agent has no managed-service operations: sending it the write guard's \
+             command over its older exec route. Update the node's agent"
+        );
+        self.agent_post_sealed(
+            LEGACY_EXEC_PATH,
+            &LegacyExecRequest {
+                container_name,
+                command: &built.command,
+                environment: built.environment.iter().cloned().collect(),
+                user: built.user,
+                detach: false,
+            },
+        )
+        .await
+    }
+
+    fn operation_unsupported(&self, operation: &ServiceOperation) -> ExternalServiceError {
+        ExternalServiceError::ServiceOperationUnsupported {
+            node: self.node_name.clone(),
+            operation: operation.name(),
+        }
+    }
+
+    /// Ask the agent to run `operation`. [`AgentSupport::Unsupported`] only
+    /// when it has no route for operations at all.
+    async fn ask_for_operation(
+        &self,
+        container_name: &str,
+        operation: &ServiceOperation,
+    ) -> Result<AgentSupport<RemoteExecResult>, ExternalServiceError> {
         // Only the name: the parameters can hold a credential.
         info!(
             container = %container_name,
@@ -469,29 +549,28 @@ impl RemoteServiceClient {
         };
         let (response, url) = self.send_sealed(SERVICE_OPERATION_PATH, &request).await?;
         let status = response.status();
-        let unsupported = || ExternalServiceError::ServiceOperationUnsupported {
-            node: self.node_name.clone(),
-            operation: operation.name(),
-        };
-        // `405`: an agent without the route matches the path against
-        // `/agent/services/{name}`. `415`: one that predates sealed requests.
-        // `501`: one whose set of operations lacks this one.
+        // An agent without the route matches the path against
+        // `/agent/services/{name}`.
+        if status == reqwest::StatusCode::METHOD_NOT_ALLOWED {
+            return Ok(AgentSupport::Unsupported);
+        }
+        // `415`: an agent that predates sealed requests. `501`: one whose set
+        // of operations lacks this one.
         if matches!(
             status,
-            reqwest::StatusCode::METHOD_NOT_ALLOWED
-                | reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE
-                | reqwest::StatusCode::NOT_IMPLEMENTED
+            reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE | reqwest::StatusCode::NOT_IMPLEMENTED
         ) {
-            return Err(unsupported());
+            return Err(self.operation_unsupported(operation));
         }
         let decoded = self.decode_agent_response(response, &url).await;
         // An agent with the route answers `404` for a missing container in its
         // own envelope; any other `404` is a missing route.
         if status == reqwest::StatusCode::NOT_FOUND && decoded.is_err() {
-            return Err(unsupported());
+            return Ok(AgentSupport::Unsupported);
         }
         let (status, body) = decoded?;
         self.agent_data(status, body, SERVICE_OPERATION_PATH, &url)
+            .map(AgentSupport::Supported)
     }
 
     /// Initialize the provider and provision its per-project resource on the
@@ -1824,7 +1903,8 @@ mod tests {
     /// A control plane newer than the worker's agent: the agent has no route
     /// (an empty `405` or `404`), predates sealed requests (`415`) or lacks
     /// the operation (`501`). Each is the typed refusal, and exactly one
-    /// request is sent: nothing falls back to the free-form exec route.
+    /// request is sent: nothing falls back to the free-form exec route. The
+    /// write guard's own steps, asked for as plain operations, do not either.
     #[tokio::test]
     async fn an_older_agent_refuses_an_operation_and_no_command_is_sent_instead() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1861,6 +1941,175 @@ mod tests {
             );
             assert!(error.to_string().contains("Update the node's agent"));
             assert_eq!(requests.load(Ordering::SeqCst), 1, "{status}");
+        }
+    }
+
+    fn guard_steps() -> [WriteGuardStep; 2] {
+        let token = temps_service_protocol::operation::SwitchoverToken {
+            process: 7,
+            issued: 3,
+        };
+        [WriteGuardStep::Fence(token), WriteGuardStep::Restore(token)]
+    }
+
+    /// Bodies a fake worker's free-form exec route received, opened.
+    type ExecRequests = std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
+
+    /// A fake worker that answers an operation with `answer` (a status, and
+    /// a body unless the route does not exist) and runs what its free-form
+    /// exec route is sent.
+    async fn agent_answering_operations(
+        status: u16,
+        answer: Option<serde_json::Value>,
+    ) -> (String, ExecRequests) {
+        use axum::response::IntoResponse;
+        let ran = ExecRequests::default();
+        let runs = ran.clone();
+        let app = Router::new()
+            .route(
+                LEGACY_EXEC_PATH,
+                post(move |headers: HeaderMap, body: axum::body::Bytes| {
+                    runs.lock()
+                        .unwrap()
+                        .push(open_for_test(&headers, LEGACY_EXEC_PATH, &body));
+                    async {
+                        Json(serde_json::json!({
+                            "success": true,
+                            "data": {"exit_code": 0, "stdout": "done", "stderr": ""},
+                            "error": null
+                        }))
+                    }
+                }),
+            )
+            .fallback(move || {
+                let status = reqwest::StatusCode::from_u16(status).unwrap();
+                let answer = answer.clone();
+                async move {
+                    match answer {
+                        Some(body) => (status, Json(body)).into_response(),
+                        None => status.into_response(),
+                    }
+                }
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{address}"), ran)
+    }
+
+    /// An agent without the operation route still has to fence a primary
+    /// that lost a failover, and to lift that fence: each step goes through
+    /// the exec route it has, once, as the command the operation would run.
+    #[tokio::test]
+    async fn the_write_guard_reaches_an_agent_without_the_operation_route() {
+        for status in [404u16, 405] {
+            for step in guard_steps() {
+                let (url, ran) = agent_answering_operations(status, None).await;
+                let result = client_at(url, test_sealing())
+                    .run_write_guard_step("pg-1", step)
+                    .await
+                    .expect("the step runs");
+                assert_eq!((result.exit_code, result.stdout.as_str()), (0, "done"));
+                let built = service_operation_command(&step.operation()).unwrap();
+                assert_eq!(built.user, Some("postgres"));
+                assert_eq!(
+                    *ran.lock().unwrap(),
+                    [serde_json::json!({
+                        "container_name": "pg-1",
+                        "command": built.command,
+                        "environment": {},
+                        "user": "postgres",
+                        "detach": false
+                    })],
+                    "{status} {step:?}"
+                );
+            }
+        }
+    }
+
+    /// An agent that has the route is never sent a command, whatever it
+    /// answers: the write guard reports the refusal or the failure.
+    #[tokio::test]
+    async fn the_write_guard_sends_no_command_after_any_other_answer() {
+        let refusal =
+            |error: &str| serde_json::json!({"success": false, "data": null, "error": error});
+        let denied = serde_json::json!({
+            "success": false,
+            "data": null,
+            "error": "refused",
+            "host_policy_denied": {"capability": "container_exec", "node": "worker-1"}
+        });
+        type Expected = fn(&ExternalServiceError) -> bool;
+        let answers: [(u16, Option<serde_json::Value>, Expected); 9] = [
+            (403, Some(denied), |error| {
+                matches!(error, ExternalServiceError::HostPolicyDenied { source }
+                    if source.node == "worker-1")
+            }),
+            // No body the client can read: still a refusal, not a missing route.
+            (403, None, |error| !unsupported(error)),
+            (401, Some(refusal("bad token")), |error| !unsupported(error)),
+            // The route is there; the container is not.
+            (404, Some(refusal("no such container")), |error| {
+                !unsupported(error)
+            }),
+            (409, Some(refusal("not a managed service")), |error| {
+                !unsupported(error)
+            }),
+            (415, None, unsupported),
+            (501, None, unsupported),
+            (500, Some(refusal("docker failed")), |error| {
+                !unsupported(error)
+            }),
+            (504, None, |error| !unsupported(error)),
+        ];
+        fn unsupported(error: &ExternalServiceError) -> bool {
+            matches!(error, ExternalServiceError::ServiceOperationUnsupported { node, .. }
+                if node == "worker-1")
+        }
+        for (status, answer, expected) in answers {
+            for step in guard_steps() {
+                let (url, ran) = agent_answering_operations(status, answer.clone()).await;
+                let error = client_at(url, test_sealing())
+                    .run_write_guard_step("pg-1", step)
+                    .await
+                    .expect_err("the agent did not run it");
+                assert!(expected(&error), "{status} {step:?}: {error:?}");
+                assert!(ran.lock().unwrap().is_empty(), "{status} {step:?}");
+            }
+        }
+    }
+
+    /// A worker that takes the request and never answers it, or that is not
+    /// there: the step may have run or not, so nothing else is sent.
+    #[tokio::test]
+    async fn the_write_guard_sends_no_command_to_a_worker_that_does_not_answer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for step in guard_steps() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let connections = std::sync::Arc::new(AtomicUsize::new(0));
+            let accepted = connections.clone();
+            let worker = tokio::spawn(async move {
+                while let Ok((mut connection, _)) = listener.accept().await {
+                    accepted.fetch_add(1, Ordering::SeqCst);
+                    // Read some of the request, then drop the connection.
+                    let _ = tokio::io::AsyncReadExt::read(&mut connection, &mut [0u8; 1024]).await;
+                }
+            });
+            let client = client_at(format!("http://{address}"), test_sealing());
+            let dropped = client.run_write_guard_step("pg-1", step).await;
+            assert_eq!(connections.load(Ordering::SeqCst), 1, "{step:?}");
+            worker.abort();
+            let _ = worker.await;
+            let unreachable = client.run_write_guard_step("pg-1", step).await;
+            for error in [dropped, unreachable].map(|result| result.expect_err("no answer")) {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("Failed to reach agent on node worker-1"),
+                    "{step:?}: {error}"
+                );
+            }
         }
     }
 

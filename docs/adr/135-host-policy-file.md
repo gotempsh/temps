@@ -305,7 +305,8 @@ other. Two changes close that:
   runs. This holds with and without a policy file.
 - **`/agent/services/exec` is behind the check** like every other route that
   runs a command it is sent. It remains only for control planes older than the
-  operations, and only on workers that do not deny `container_exec`.
+  operations and for the one exception below, and only on workers that do not
+  deny `container_exec`.
 
 While a worker denies `container_exec`, an operation also has to name a
 container its own Docker shows as a managed service: labelled as one under its
@@ -315,14 +316,29 @@ they authorize nothing by themselves: they only narrow where the closed set
 may run. A service container without them (an imported one) is refused.
 
 The two sides may run different versions, and neither falls back to free-form
-commands:
+commands, with one exception:
 
 | Control plane | Worker | Result |
 |---|---|---|
 | new | old | The worker has no operation route. The operation fails with a typed `409` asking to update that node's agent |
+| new | old, a step of the write guard | The fence or its lift runs through `/agent/services/exec`, and the control plane logs a warning naming the node |
 | new | older than the operation | The worker answers `501`; the same `409` |
 | old | new, `container_exec` allowed | Works as before, through `/agent/services/exec` |
 | old | new, `container_exec` denied | Typed `403` naming the worker. An older control plane reads that answer to its backup tool check as "not installed" and takes a logical dump, see below |
+
+**The exception is the PostgreSQL write guard.** After a failover, the guard
+stops a demoted primary from taking writes the new primary will never see, and
+lifts that fence once the member may take writes again. It runs unattended, and
+the upgrade order below leaves every worker older than the control plane for a
+while, so refusing it there would lose writes with nobody watching. Its two
+steps (`fence_primary` and `restore_fenced_primary`) are therefore sent as the
+command the operation would run, and only when the worker answers that it has
+no operation route. A refusal (its host policy, an unknown operation), any
+other error or no answer is reported and nothing more is sent. No other
+operation can take this path. It weakens no worker's denial: the operation
+route and the check on `/agent/services/exec` arrived in the same release, so
+a worker that would refuse the command is never sent it. The exception goes
+away when agents without the operations are no longer supported.
 
 Update the control plane first, then the workers right after it: until a worker
 is updated, the operations above fail on it, with or without a policy. Deny

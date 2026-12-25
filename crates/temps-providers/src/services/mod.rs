@@ -48,6 +48,7 @@ pub use manager::link_env_aliases::{
 };
 pub(crate) use manager::record_wal_outcome;
 pub use manager::FinishedMemberRemovals;
+pub(crate) use manager::WriteGuardStep;
 pub use manager::{
     abandoned_cluster_claim, member_restart_delay, member_watch_decision, AbandonedClaim,
     ClusterMemberWatchReport, DownMember, MemberContainerState, MemberRestartBackoff,

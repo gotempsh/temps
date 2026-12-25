@@ -1421,18 +1421,20 @@ impl ExternalServiceManager {
     }
 }
 
-/// Run `operation` in `member` for the write guard and read its result.
+/// Run `step` in `member` and read its result.
 async fn guard_script<T>(
     manager: &ExternalServiceManager,
     member: &service_members::Model,
     nodename: &str,
     what: &str,
-    operation: &ServiceOperation,
+    step: WriteGuardStep,
     parse: impl FnOnce(&str) -> Result<T, String>,
 ) -> Result<T, MemberScriptError> {
-    let output = manager
-        .run_switchover_step(member, operation)
+    let run = || manager.run_write_guard_step(member.node_id, &member.container_name, step);
+    let output = retry_node_busy(&MEMBER_EXEC_BUSY_BACKOFF, run)
         .await
+        .map_err(member_command_error)
+        .and_then(|(exit_code, stdout, stderr)| script_output(exit_code, stdout, stderr))
         .map_err(|source| MemberScriptError::Command {
             what: what.to_string(),
             member: nodename.to_string(),
@@ -1483,9 +1485,7 @@ impl crate::externalsvc::postgres_role_reconciler::MemberFence for ExternalServi
             &member,
             &node.nodename,
             WHAT,
-            &ServiceOperation::FencePrimary {
-                token: self.switchovers.issue_token().into(),
-            },
+            WriteGuardStep::Fence(self.switchovers.issue_token().into()),
             parse_fence,
         )
         .await?;
@@ -1550,9 +1550,7 @@ impl crate::externalsvc::postgres_role_reconciler::MemberFence for ExternalServi
                 &member,
                 &node.nodename,
                 WHAT,
-                &ServiceOperation::RestoreFencedPrimary {
-                    token: self.switchovers.issue_token().into(),
-                },
+                WriteGuardStep::Restore(self.switchovers.issue_token().into()),
                 parse_restore,
             )
             .await
@@ -1605,6 +1603,9 @@ impl crate::externalsvc::postgres_role_reconciler::MemberFence for ExternalServi
         self.switchovers.retain_fenced(service_id, nodenames);
     }
 }
+
+#[cfg(test)]
+mod guard_worker_tests;
 
 #[cfg(test)]
 mod tests {

@@ -567,7 +567,48 @@ fn tools_installed(exit_code: i64) -> Option<bool> {
     }
 }
 
+/// What the PostgreSQL write guard runs in a cluster member. Its own type, so
+/// that nothing else can reach an older agent's free-form exec route:
+/// [`RemoteServiceClient::run_write_guard_step`](crate::remote_service_client::RemoteServiceClient::run_write_guard_step).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum WriteGuardStep {
+    /// Stop a member the monitor is demoting from taking writes.
+    Fence(SwitchoverToken),
+    /// Lift a fence left on the settled primary.
+    Restore(SwitchoverToken),
+}
+
+impl WriteGuardStep {
+    pub(crate) fn operation(self) -> ServiceOperation {
+        match self {
+            Self::Fence(token) => ServiceOperation::FencePrimary { token },
+            Self::Restore(token) => ServiceOperation::RestoreFencedPrimary { token },
+        }
+    }
+}
+
 impl ExternalServiceManager {
+    /// Run a step of the write guard in `container`, on this host or by the
+    /// agent of worker `node_id`, an older one included.
+    pub(super) async fn run_write_guard_step(
+        &self,
+        node_id: Option<i32>,
+        container: &str,
+        step: WriteGuardStep,
+    ) -> Result<(i64, String, String), ExternalServiceError> {
+        let Some(node_id) = node_id else {
+            return self
+                .run_service_operation(None, container, &step.operation())
+                .await;
+        };
+        let result = self
+            .get_remote_client(node_id)
+            .await?
+            .run_write_guard_step(container, step)
+            .await?;
+        Ok((result.exit_code, result.stdout, result.stderr))
+    }
+
     /// Run `operation` in `container`, on this host or, for a container on
     /// worker `node_id`, by that node's agent, which builds the command
     /// itself. Returns the exit code, stdout and stderr.
