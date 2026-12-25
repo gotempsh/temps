@@ -153,7 +153,7 @@ use axum::{
     response::Response,
     Router,
 };
-use sea_orm::{ColumnTrait, DbErr, EntityTrait, QueryFilter, TransactionTrait};
+use sea_orm::{ColumnTrait, DbErr, EntityTrait, QueryFilter, Select, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use temps_auth::{context::AuthSource, AuthContext, UserService};
@@ -790,7 +790,7 @@ UPDATE plugin_watch_deliveries SET status='skipped' FROM suspended
         Ok(true)
     }
     async fn deliver_watch(&self, d: &Delivery) -> Result<(), WatchError> {
-        use temps_entities::{sessions, users};
+        use temps_entities::users;
         let host = self.watch_host()?;
         if !self
             .sources()
@@ -803,10 +803,7 @@ UPDATE plugin_watch_deliveries SET status='skipped' FROM suspended
                 "Watch source is no longer enabled",
             ));
         }
-        let session = sessions::Entity::find_by_id(d.session_id)
-            .filter(sessions::Column::UserId.eq(d.user_id))
-            .filter(sessions::Column::ExpiresAt.gt(chrono::Utc::now()))
-            .filter(sessions::Column::MfaPending.eq(false))
+        let session = owner_session(d.session_id, d.user_id)
             .one(self.db.as_ref())
             .await
             .map_err(store("recheck watch session"))?;
@@ -874,6 +871,18 @@ UPDATE plugin_watch_deliveries SET status='skipped' FROM suspended
 /// A lease can precede a pause. Retire paused work and check the current
 /// delivery immediately before posting to the conversation. Its message trigger
 /// verifies the state again in the insert transaction across different hosts.
+/// The watch owner's session, while it is one the console would accept: a
+/// watch does nothing more for somebody whose session ended.
+fn owner_session(session_id: i32, user_id: i32) -> Select<temps_entities::sessions::Entity> {
+    use temps_entities::sessions;
+    let now = chrono::Utc::now();
+    sessions::Entity::find_by_id(session_id)
+        .filter(sessions::Column::UserId.eq(user_id))
+        .filter(sessions::Column::ExpiresAt.gt(now))
+        .filter(sessions::Column::MfaPending.eq(false))
+        .filter(temps_auth::session_not_idle(now))
+}
+
 async fn wake_is_pending(db: &DatabaseConnection, id: &str) -> Result<bool, WatchError> {
     Ok(db
         .query_one(Statement::from_sql_and_values(

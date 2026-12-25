@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { getGlobalSandboxStatus } from '@/api/client'
 import { getSandboxResourceDefaultsOptions } from '@/api/client/@tanstack/react-query.gen'
 import { defaultHint } from '@/components/sandboxes/sandbox-create'
 import { ReadFailure } from '@/components/ui/read-failure'
@@ -196,10 +197,8 @@ export function SandboxRuntimeSettings() {
   } = useQuery({
     queryKey: ['sandbox-status'],
     queryFn: async (): Promise<SandboxStatus | null> => {
-      // TODO(sdk-regen): migrate once /settings/sandbox-status endpoint is
-      // added to the generated SDK.
-      const r = await fetch('/api/settings/sandbox-status')
-      return r.ok ? ((await r.json()) as SandboxStatus) : null
+      const { data } = await getGlobalSandboxStatus()
+      return (data as SandboxStatus | undefined) ?? null
     },
     retry: false,
   })

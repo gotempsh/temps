@@ -8,6 +8,7 @@ const base = {
   id: 1,
   created_at: null,
   expires_at: '2026-01-22T10:30:00Z',
+  last_seen_at: '2026-01-15T12:05:00Z',
   sso_provider_id: null,
   sso_provider_name: null,
   current: false,

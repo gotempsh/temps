@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { attachHttpStatus, errorWithStatus } from './http-error-status'
+
 /**
  * Utilities for extracting human-readable information from RFC 7807
  * Problem Details error objects.
@@ -27,6 +29,22 @@ export function problemDetail(error: unknown, fallback: string): string {
     }
   }
   return fallback
+}
+
+/**
+ * The data of a generated API call, or an `Error` with the server's own
+ * sentence and the HTTP status when it failed.
+ */
+export async function dataOrThrow<T>(
+  call: Promise<{ data?: T; error?: unknown; response?: Response }>,
+  fallback: string
+): Promise<T> {
+  const { data, error, response } = await call
+  if (data !== undefined) return data
+  // The request never reached the server: keep what the browser said.
+  if (error instanceof Error) throw error
+  const failure = attachHttpStatus(error, response)
+  throw errorWithStatus(problemDetail(failure, fallback), failure)
 }
 
 /** The console path an RFC 7807 gate refusal points at, when it carries one. */

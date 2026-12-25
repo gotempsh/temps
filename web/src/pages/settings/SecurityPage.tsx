@@ -16,6 +16,8 @@ import {
   SESSION_LIFETIME_HOURS_MAX,
   SESSION_LIFETIME_HOURS_MIN,
   describeSessionLifetime,
+  parseSessionIdleMinutes,
+  validateSessionIdleMinutes,
   validateSessionLifetimeHours,
 } from '@/lib/session-lifetime'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -36,6 +38,7 @@ import { ShieldPlatformSettings } from '@/components/settings/ShieldPlatformSett
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { useSettingsPage, useUpdateSettings } from '@/hooks/useSettings'
+import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
 import { useFormBaseRevision } from '@/hooks/useFormBaseRevision'
 import {
   AlertCircle,
@@ -91,6 +94,8 @@ export function SecurityPage() {
       session_lifetime_hours: DEFAULT_SESSION_LIFETIME_HOURS,
       require_mfa_for_all_users: false,
       require_mfa_for_admins: false,
+      require_mfa_for_sensitive_actions: false,
+      session_idle_minutes_text: '',
     },
   })
 
@@ -103,8 +108,11 @@ export function SecurityPage() {
   )
   // After a refused save, "Load latest" keeps the edits (the refetch below
   // merges around them) and bases them on the settings just loaded.
+  const { handleSensitiveActionError, verificationDialog } =
+    useSensitiveActionVerification()
   const updateSettings = useUpdateSettings({
     baseRevision,
+    handlesStepUp: true,
     onLatestLoaded: (latest) => adopt(latest.revision),
   })
 
@@ -174,6 +182,10 @@ export function SecurityPage() {
           require_mfa_for_all_users:
             settings.require_mfa_for_all_users ?? false,
           require_mfa_for_admins: settings.require_mfa_for_admins ?? false,
+          require_mfa_for_sensitive_actions:
+            settings.require_mfa_for_sensitive_actions ?? false,
+          session_idle_minutes_text:
+            settings.session_idle_minutes?.toString() ?? '',
         },
         { keepDirtyValues: true }
       )
@@ -189,6 +201,8 @@ export function SecurityPage() {
       unrouted_allowed_hosts_text,
       require_mfa_for_all_users,
       require_mfa_for_admins,
+      require_mfa_for_sensitive_actions,
+      session_idle_minutes_text,
       ...rest
     } = data
     try {
@@ -203,6 +217,16 @@ export function SecurityPage() {
           : {}),
         ...(dirtyFields.require_mfa_for_admins
           ? { require_mfa_for_admins }
+          : {}),
+        ...(dirtyFields.require_mfa_for_sensitive_actions
+          ? { require_mfa_for_sensitive_actions }
+          : {}),
+        ...(dirtyFields.session_idle_minutes_text
+          ? {
+              session_idle_minutes: parseSessionIdleMinutes(
+                session_idle_minutes_text
+              ),
+            }
           : {}),
         loopback_ja4_header: loopback_ja4_header.trim() || null,
         unrouted_hosts: {
@@ -229,8 +253,10 @@ export function SecurityPage() {
         ).join('\n'),
       })
       toast.success('Security settings saved')
-    } catch {
-      // useUpdateSettings already surfaces the server's validation detail.
+    } catch (error) {
+      // Loosening a sign-in rule can need the second factor first. Anything
+      // else useUpdateSettings already reported.
+      handleSensitiveActionError(error, () => void handleSubmit(onSubmit)())
     }
   }
 
@@ -250,6 +276,8 @@ export function SecurityPage() {
   return (
     <div className="space-y-6">
       <PageHeader title="Security" />
+      {/* Outside the form: the dialog submits a form of its own. */}
+      {verificationDialog}
       <SettingsSection
         title="Admin access gate"
         description="Choose which hostnames and IP addresses can reach the console"
@@ -307,6 +335,32 @@ export function SecurityPage() {
                 New sign-ins last{' '}
                 {describeSessionLifetime(sessionLifetimeHours) || '…'}. Sessions
                 already open keep the expiry they were issued with.
+              </p>
+            )}
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="session-idle-minutes">
+              Sign out when unused for (minutes)
+            </Label>
+            <Input
+              id="session-idle-minutes"
+              inputMode="numeric"
+              placeholder="No limit"
+              className="w-full sm:w-[160px]"
+              readOnly={isSubmitting}
+              aria-invalid={errors.session_idle_minutes_text ? true : undefined}
+              {...register('session_idle_minutes_text', {
+                validate: validateSessionIdleMinutes,
+              })}
+            />
+            {errors.session_idle_minutes_text ? (
+              <p className="text-xs text-destructive">
+                {errors.session_idle_minutes_text.message}
+              </p>
+            ) : (
+              <p className="text-sm text-muted-foreground">
+                Applies to every open session. A page left open does not count
+                as use.
               </p>
             )}
           </div>

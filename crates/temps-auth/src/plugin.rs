@@ -158,6 +158,27 @@ impl TempsPlugin for AuthPlugin {
                 }
             });
 
+            // End sessions nobody used for longer than the idle limit. The
+            // check on each request already refuses them; this ends what
+            // keeps running on behalf of a session that makes none.
+            let sessions_db = db.clone();
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    ticker.tick().await;
+                    match crate::session_idle::end_idle_sessions(sessions_db.as_ref()).await {
+                        Ok(0) => {}
+                        Ok(ended) => {
+                            tracing::info!(sessions = ended, "Ended idle console sessions");
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "Could not end idle console sessions; trying again in a minute");
+                        }
+                    }
+                }
+            });
+
             // Resolve the telemetry reporter; default to no-op so auth never
             // hard-fails if the telemetry crate isn't registered.
             let telemetry = context

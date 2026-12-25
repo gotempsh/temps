@@ -47,6 +47,7 @@ pub mod plugin_page;
 pub mod rate_limit;
 pub mod sensitive_action;
 mod session_handler;
+mod session_idle;
 mod sso_audit;
 mod sso_link_handler;
 mod sso_mfa_enrollment;
@@ -70,6 +71,7 @@ pub use sensitive_action::{
     require_sensitive_action, DefaultSensitiveActionAuthorizer, StepUpError, StepUpService,
     STEP_UP_TTL_MINUTES,
 };
+pub use session_idle::session_not_idle;
 pub use state::*;
 
 // Authorization primitives live in `temps-authz`; re-exported so existing

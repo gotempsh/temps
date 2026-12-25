@@ -379,3 +379,49 @@ async fn stalled_router_releases_the_wake_slot_at_its_hard_deadline() {
         .unwrap();
     assert_eq!(next.status(), StatusCode::ACCEPTED);
 }
+
+/// A watch keeps going while its owner uses the console, and stops with the
+/// session once nobody used it for the installation's idle limit.
+#[tokio::test]
+async fn a_watch_stops_when_its_owners_session_goes_idle() {
+    let fixture = match temps_test_utils::TestDatabase::with_migrations().await {
+        Ok(fixture) => fixture,
+        Err(_) if !temps_test_utils::docker_available().await => {
+            println!("Docker not available, skipping test");
+            return;
+        }
+        Err(e) => panic!("watch session fixture: {e}"),
+    };
+    let db = fixture.connection_arc();
+    db.execute_unprepared(
+        r#"
+INSERT INTO users(id,name,email) VALUES (9921,'Owner','idle-owner@example.test');
+INSERT INTO sessions(id,user_id,session_token,expires_at,mfa_pending,last_seen_at) VALUES
+ (9921,9921,'used-session',now()+interval '1 day',false,now()-interval '10 minutes'),
+ (9922,9921,'idle-session',now()+interval '1 day',false,now()-interval '45 minutes');
+"#,
+    )
+    .await
+    .unwrap();
+    let live = || async {
+        let mut live = Vec::new();
+        for id in [9921, 9922] {
+            let row = owner_session(id, 9921).one(db.as_ref()).await.unwrap();
+            live.extend(row.map(|row| row.id));
+        }
+        live
+    };
+    assert_eq!(live().await, [9921, 9922], "no limit");
+    db.execute_unprepared(
+        r#"
+INSERT INTO settings(id,data,created_at,updated_at)
+VALUES (1,'{"session_idle_minutes":30}',now(),now())
+ON CONFLICT (id) DO UPDATE SET data=EXCLUDED.data;
+"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(live().await, [9921]);
+    let row = owner_session(9921, 9920).one(db.as_ref()).await.unwrap();
+    assert!(row.is_none(), "somebody else's session");
+}
