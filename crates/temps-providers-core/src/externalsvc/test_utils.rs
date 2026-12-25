@@ -685,7 +685,9 @@ pub async fn create_mock_db() -> Result<sea_orm::DatabaseConnection> {
                 checksum TEXT,
                 compression_type TEXT NOT NULL DEFAULT 'gzip',
                 created_by INTEGER NOT NULL DEFAULT 0,
-                expires_at TEXT
+                expires_at TEXT,
+                service_name_snapshot TEXT,
+                service_type_snapshot TEXT
             )",
         )
         .await
@@ -788,5 +790,14 @@ mod tests {
             db.ping().await.is_ok(),
             "Should be able to ping the database"
         );
+
+        // Selects every column of the entity: one the table lacks fails here
+        // instead of failing every backup a test makes.
+        use sea_orm::EntityTrait;
+        let rows = temps_entities::external_service_backups::Entity::find()
+            .all(&db)
+            .await
+            .expect("the mock table has the entity's columns");
+        assert!(rows.is_empty());
     }
 }
