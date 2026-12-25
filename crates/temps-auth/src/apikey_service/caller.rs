@@ -205,6 +205,12 @@ impl CallerBounds {
         }
     }
 
+    /// Whether this key still lives after `moment`; one without an expiry
+    /// always does.
+    pub(crate) fn outlives(&self, moment: DateTime<Utc>) -> bool {
+        self.expires_at.is_none_or(|own| own > moment)
+    }
+
     /// Refuses `requested` when it outlives this key.
     pub(crate) fn check_expiry(&self, requested: DateTime<Utc>) -> Result<(), ApiKeyServiceError> {
         match self.expires_at {

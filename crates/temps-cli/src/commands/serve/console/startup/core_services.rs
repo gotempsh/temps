@@ -122,6 +122,12 @@ pub(super) async fn register_core_services(
     // initialization.
     let dns_automation_gate_slot = Arc::new(temps_core::DnsAutomationGateSlot::new());
     service_context.register_service(dns_automation_gate_slot);
+    // The limits API keys and project tokens are held to. Registered before
+    // any plugin because the services that issue credentials are built
+    // during registration, earlier than an optional plugin can register a
+    // provider; `ApiKeyPlugin` moves one into this slot once every plugin
+    // has registered. Empty, it answers with the defaults.
+    service_context.register_service(Arc::new(temps_core::CredentialLimitsSlot::new()));
     // Pre-registered before any plugin runs so ProxyPlugin uses this exact
     // slot instance instead of creating its own — see the field doc on
     // `ConsoleApiParams::retention_resolver_slot`.

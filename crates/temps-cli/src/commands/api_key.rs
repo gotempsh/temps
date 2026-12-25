@@ -6,12 +6,57 @@
 //! Creates API keys programmatically with a specified role.
 //! Useful for automation and CI/CD pipelines.
 
+use std::sync::{Arc, OnceLock};
+
 use clap::Args;
 use colored::Colorize;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
 use temps_auth::{ApiKeyService, CreateApiKeyRequest};
+use temps_core::{CredentialLimitsProvider, CredentialLimitsSlot};
 use temps_entities::users;
 use tracing::debug;
+
+/// Builds the provider of credential limits for this command.
+///
+/// `temps api-key` opens the database itself and has no plugin lifecycle, so
+/// the extension point the server uses to receive a provider does not exist
+/// here. An embedding binary that has one hands this in through
+/// [`crate::set_host_credential_limits`], and a key made on the host is then
+/// held to the same limits as one made through the API. The handle is the
+/// command's runtime, for a provider that has to read its store first. An
+/// error stops the command: a key is not made under limits that could not be
+/// read.
+pub type HostCredentialLimitsBuilder = Box<
+    dyn Fn(
+            Arc<DatabaseConnection>,
+            &tokio::runtime::Handle,
+        ) -> anyhow::Result<Arc<dyn CredentialLimitsProvider>>
+        + Send
+        + Sync,
+>;
+
+static HOST_CREDENTIAL_LIMITS: OnceLock<HostCredentialLimitsBuilder> = OnceLock::new();
+
+pub(crate) fn set_host_credential_limits(
+    builder: HostCredentialLimitsBuilder,
+) -> Result<(), &'static str> {
+    HOST_CREDENTIAL_LIMITS
+        .set(builder)
+        .map_err(|_| "host credential limits already set")
+}
+
+/// The provider a key made by this command is held to: the one `builder`
+/// makes, or the defaults without one.
+fn host_credential_limits(
+    builder: Option<&HostCredentialLimitsBuilder>,
+    db: Arc<DatabaseConnection>,
+    handle: &tokio::runtime::Handle,
+) -> anyhow::Result<Arc<dyn CredentialLimitsProvider>> {
+    match builder {
+        Some(build) => build(db, handle),
+        None => Ok(Arc::new(CredentialLimitsSlot::new())),
+    }
+}
 
 /// Output format for the API key command
 #[derive(Debug, Clone, Default, clap::ValueEnum)]
@@ -121,8 +166,10 @@ impl ApiKeyCommand {
             .expires_in_days
             .map(|days| chrono::Utc::now() + chrono::Duration::days(days));
 
-        // Create the API key using the service
-        let api_key_service = ApiKeyService::new(db.clone());
+        // Create the API key using the service, under the limits in force.
+        let limits = host_credential_limits(HOST_CREDENTIAL_LIMITS.get(), db.clone(), rt.handle())
+            .map_err(|e| anyhow::anyhow!("Failed to read the credential limits: {e}"))?;
+        let api_key_service = ApiKeyService::new(db.clone()).with_credential_limits(limits);
 
         let request = CreateApiKeyRequest {
             allowed_cidrs: self.allowed_cidrs.clone(),
@@ -234,5 +281,61 @@ impl ApiKeyCommand {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sea_orm::{DatabaseBackend, MockDatabase};
+    use temps_core::{CredentialLimits, CredentialLimitsError};
+
+    struct Capped(u32);
+
+    #[async_trait::async_trait]
+    impl CredentialLimitsProvider for Capped {
+        async fn limits(&self) -> Result<CredentialLimits, CredentialLimitsError> {
+            Ok(CredentialLimits {
+                max_lifetime_days: Some(self.0),
+                ..CredentialLimits::default()
+            })
+        }
+    }
+
+    fn mock_db() -> Arc<DatabaseConnection> {
+        Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection())
+    }
+
+    #[test]
+    fn a_host_key_follows_the_defaults_when_no_builder_was_handed_in() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let provider = host_credential_limits(None, mock_db(), rt.handle()).unwrap();
+        assert_eq!(
+            rt.block_on(provider.limits()),
+            Ok(CredentialLimits::default())
+        );
+    }
+
+    #[test]
+    fn a_host_key_follows_the_provider_the_builder_makes() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let builder: HostCredentialLimitsBuilder =
+            Box::new(|_, _| Ok(Arc::new(Capped(30)) as Arc<dyn CredentialLimitsProvider>));
+        let provider = host_credential_limits(Some(&builder), mock_db(), rt.handle()).unwrap();
+        assert_eq!(
+            rt.block_on(provider.limits()).unwrap().max_lifetime_days,
+            Some(30)
+        );
+    }
+
+    #[test]
+    fn a_builder_that_fails_stops_the_command_instead_of_lifting_the_limits() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let builder: HostCredentialLimitsBuilder =
+            Box::new(|_, _| Err(anyhow::anyhow!("the limits store is not reachable")));
+        let error = host_credential_limits(Some(&builder), mock_db(), rt.handle())
+            .err()
+            .expect("a failed builder is an error");
+        assert!(error.to_string().contains("not reachable"), "{error}");
     }
 }

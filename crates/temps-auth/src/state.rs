@@ -42,6 +42,17 @@ pub struct AuthState {
 }
 
 impl AuthState {
+    /// Hold the keys this state issues (the one `temps login` receives) to
+    /// what `provider` returns. Without it the default limits apply.
+    pub fn with_credential_limits(
+        mut self,
+        provider: Arc<dyn temps_core::CredentialLimitsProvider>,
+    ) -> Self {
+        self.api_key_service =
+            Arc::new(ApiKeyService::new(self.db.clone()).with_credential_limits(provider));
+        self
+    }
+
     /// Whether `user_id` holds an administrator role, for the audit row of a
     /// sign-in or of a change to the account. `None`, logged, when it cannot
     /// be read: the operation goes ahead and the row says nothing about it.

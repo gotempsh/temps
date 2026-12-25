@@ -7,6 +7,7 @@ import {
   listDeploymentTokensQueryKey,
   createDeploymentTokenMutation,
   deleteDeploymentTokenMutation,
+  getCredentialLimitsOptions,
   getEnvironmentsOptions,
   rotateDeploymentTokenMutation,
   updateDeploymentTokenMutation,
@@ -60,6 +61,7 @@ import { Loader2, RefreshCw, Trash2, Key, Plus, Power } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import type { DeploymentTokenResponse } from '@/api/client/types.gen'
+import { dayCount, expiryRequired } from '@/lib/credential-limits'
 import {
   DEPLOYMENT_TOKEN_PERMISSIONS,
   deploymentTokenDeleteConsequences,
@@ -69,6 +71,7 @@ import {
   canToggleActive,
   injectedTokenNote,
   injectedTokenTitle,
+  unusedTokenNote,
   validateDeploymentTokenInput,
 } from './deployment-token-form'
 
@@ -121,6 +124,8 @@ export function DeploymentTokensSettings({
     value: string
   } | null>(null)
 
+  const { data: limits } = useQuery(getCredentialLimitsOptions())
+  const mustExpire = expiryRequired(limits)
   const tokensQuery = useQuery({
     ...listDeploymentTokensOptions({
       path: { project_id: project.id },
@@ -169,7 +174,8 @@ export function DeploymentTokensSettings({
     const validationError = validateDeploymentTokenInput(
       tokenName,
       expiresAt,
-      permissions
+      permissions,
+      limits
     )
     if (validationError) {
       setCreateError(validationError)
@@ -393,10 +399,15 @@ export function DeploymentTokensSettings({
                     <TableCell className="hidden md:table-cell font-mono text-xs">
                       {token.token_prefix}…
                     </TableCell>
-                    <TableCell>
+                    <TableCell className="space-y-1">
                       <Badge variant={tokenStatus(token).variant}>
                         {tokenStatus(token).label}
                       </Badge>
+                      {unusedTokenNote(token, limits?.unused_warning_days) && (
+                        <p className="text-xs text-warning-strong">
+                          {unusedTokenNote(token, limits?.unused_warning_days)}
+                        </p>
+                      )}
                     </TableCell>
                     <TableCell className="hidden md:table-cell text-sm text-muted-foreground">
                       {token.last_used_at
@@ -534,14 +545,20 @@ export function DeploymentTokensSettings({
               </div>
               <div className="space-y-2">
                 <Label htmlFor="deployment-token-expiry">
-                  Expires (optional)
+                  {mustExpire ? 'Expires' : 'Expires (optional)'}
                 </Label>
                 <Input
                   id="deployment-token-expiry"
                   type="datetime-local"
                   value={expiresAt}
                   onChange={(event) => setExpiresAt(event.target.value)}
+                  required={mustExpire}
                 />
+                {limits?.max_lifetime_days != null && (
+                  <p className="text-xs text-muted-foreground">
+                    At most {dayCount(limits.max_lifetime_days)} from now
+                  </p>
+                )}
               </div>
             </div>
             <fieldset className="space-y-3">

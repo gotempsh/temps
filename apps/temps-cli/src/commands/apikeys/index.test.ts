@@ -101,6 +101,8 @@ describe('apikeys create --yes', () => {
   const LOGIN_EXPIRES = new Date(Date.now() + 200 * 24 * 60 * 60 * 1000).toISOString()
   // When set, the server refuses an expiry later than this.
   let loginExpires: string | null = null
+  // When set, the server refuses a key that would live longer than this.
+  let serverLimitDays: number | null = null
   // When set, the server is from before source networks.
   let ignoresNetworks = false
 
@@ -109,6 +111,7 @@ describe('apikeys create --yes', () => {
     ignoresNetworks = false
     printed = []
     loginExpires = null
+    serverLimitDays = null
     process.env.TEMPS_TOKEN = 'tk_test'
     process.env.TEMPS_API_URL = 'http://temps.test'
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -127,6 +130,21 @@ describe('apikeys create --yes', () => {
           }),
           { status: 403, headers: { 'Content-Type': 'application/problem+json' } },
         )
+      }
+      if (serverLimitDays !== null && body.expires_at) {
+        const latest = new Date(Date.now() + serverLimitDays * 24 * 60 * 60 * 1000)
+        // Like the server, a little past the limit is the client's clock.
+        if (new Date(String(body.expires_at)).getTime() > latest.getTime() + 10 * 60 * 1000) {
+          return new Response(
+            JSON.stringify({
+              detail: `API key 'ci' must expire within ${serverLimitDays} days of its creation, the longest this server allows`,
+              error_code: 'CREDENTIAL_LIFETIME_TOO_LONG',
+              max_lifetime_days: serverLimitDays,
+              latest_expires_at: latest.toISOString(),
+            }),
+            { status: 400, headers: { 'Content-Type': 'application/problem+json' } },
+          )
+        }
       }
       return new Response(
         JSON.stringify({
@@ -250,6 +268,36 @@ describe('apikeys create --yes', () => {
     // The date itself: no expiry would mean 90 days, even for a login that
     // lasts longer.
     expect(bodies[1]!.expires_at).toBe(loginExpires)
+    expect(printed.join('\n')).toContain('tk_created')
+  })
+
+  test('an expiry past the longest lifetime of the server names that limit, not the login', async () => {
+    serverLimitDays = 30
+    const refused = await create('--name', 'ci', '--role', 'reader', '--expires-in', '365').then(
+      () => '',
+      (error: Error) => error.message,
+    )
+    expect(refused).toContain('the longest this server allows')
+    expect(refused).toContain('The longest --expires-in this server allows is 30')
+    // The console is held to the same limit, and the login is not the reason.
+    expect(refused).not.toContain('this login')
+    expect(refused).not.toContain('console')
+    expect(bodies).toHaveLength(1)
+  })
+
+  test('the prompt offers the longest life the server allows when the one picked is past its limit', async () => {
+    serverLimitDays = 30
+    const confirm = spyOn(prompts, 'promptConfirm').mockResolvedValue(true)
+    spies.push(confirm, spyOn(prompts, 'promptSelect').mockResolvedValue('365'))
+    const program = new Command()
+    program.exitOverride()
+    registerApiKeysCommands(program)
+    await program.parseAsync(['apikeys', 'create', '--name', 'ci', '--role', 'reader'], { from: 'user' })
+    expect(confirm.mock.calls.at(-1)?.[0].message).toBe('Create it with the longest life this server allows instead?')
+    expect(bodies).toHaveLength(2)
+    // The date the server named, which it accepts.
+    const second = new Date(String(bodies[1]!.expires_at)).getTime()
+    expect(Math.abs(second - (Date.now() + 30 * 24 * 60 * 60 * 1000))).toBeLessThan(60_000)
     expect(printed.join('\n')).toContain('tk_created')
   })
 

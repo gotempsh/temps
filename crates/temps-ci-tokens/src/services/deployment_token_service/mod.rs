@@ -20,12 +20,16 @@ use temps_core::error_builder::ErrorBuilder;
 use temps_core::problemdetails::Problem;
 use temps_core::EncryptionService;
 use temps_core::UtcDateTime;
+use temps_core::{
+    CredentialLimits, CredentialLimitsError, CredentialLimitsProvider, CredentialLimitsSlot,
+};
 use temps_database::DbConnection;
 use temps_entities::deployment_tokens::{
     ActiveModel as DeploymentTokenActiveModel, DeploymentTokenPermission,
     Entity as DeploymentTokenEntity, Model as DeploymentTokenModel,
 };
 use thiserror::Error;
+use tracing::warn;
 
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -63,6 +67,36 @@ pub struct DeploymentTokenResponse {
     /// most one token per project and environment (or project-wide) carries
     /// it.
     pub auto_injected: bool,
+    /// Somebody made this token, it works, and it was not used for the
+    /// `unused_warning_days` of `GET /api-keys/limits`. One never used
+    /// counts from when its secret was made: its last rotation, else its
+    /// creation. Set in the list of tokens only.
+    #[serde(default)]
+    pub unused: bool,
+}
+
+impl DeploymentTokenResponse {
+    /// The response of a listed token, with what `limits` point out about it
+    /// at `now`. `None` when the limits could not be read: nothing is
+    /// pointed out then.
+    fn listed(
+        model: DeploymentTokenModel,
+        limits: Option<&CredentialLimits>,
+        now: UtcDateTime,
+    ) -> Self {
+        let unused = limits.is_some_and(|limits| {
+            let works = model.is_active && model.expires_at.is_none_or(|at| at > now);
+            let since = model
+                .last_used_at
+                .or(model.rotated_at)
+                .unwrap_or(model.created_at);
+            works && limits_cover(&model) && limits.is_unused_at(since, now)
+        });
+        Self {
+            unused,
+            ..Self::from(model)
+        }
+    }
 }
 
 impl From<DeploymentTokenModel> for DeploymentTokenResponse {
@@ -83,6 +117,7 @@ impl From<DeploymentTokenModel> for DeploymentTokenResponse {
             created_at: model.created_at,
             created_by: model.created_by,
             auto_injected: model.auto_injected,
+            unused: false,
         }
     }
 }
@@ -225,6 +260,27 @@ pub enum DeploymentTokenServiceError {
     ExpiryInPast { expires_at: UtcDateTime },
 
     #[error(
+        "deployment token '{name}' of project {project_id} needs an expires_at: this server \
+         requires every token to expire"
+    )]
+    ExpiryRequired { project_id: i32, name: String },
+
+    #[error(
+        "deployment token '{name}' of project {project_id} must expire within {max_days} days \
+         of its creation ({} at the latest), the longest this server allows",
+        latest.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    )]
+    LifetimeTooLong {
+        project_id: i32,
+        name: String,
+        max_days: u32,
+        latest: UtcDateTime,
+    },
+
+    #[error(transparent)]
+    Limits(#[from] CredentialLimitsError),
+
+    #[error(
         "permissions for a deployment token of project {project_id} is empty, so the token \
          could do nothing; list at least one permission, or leave permissions out for full access"
     )]
@@ -323,6 +379,30 @@ impl DeploymentTokenServiceError {
                     .value("error_code", "SANDBOX_NOT_ISSUABLE")
                     .build()
             }
+            DeploymentTokenServiceError::ExpiryRequired { .. } => {
+                ErrorBuilder::new(StatusCode::BAD_REQUEST)
+                    .type_("https://temps.sh/probs/credential-expiry-required")
+                    .title("Expiry Required")
+                    .detail(self.to_string())
+                    .value("error_code", "CREDENTIAL_EXPIRY_REQUIRED")
+                    .build()
+            }
+            DeploymentTokenServiceError::LifetimeTooLong {
+                max_days, latest, ..
+            } => ErrorBuilder::new(StatusCode::BAD_REQUEST)
+                .type_("https://temps.sh/probs/credential-lifetime-too-long")
+                .title("Lifetime Too Long")
+                .detail(self.to_string())
+                .value("error_code", "CREDENTIAL_LIFETIME_TOO_LONG")
+                .value("max_lifetime_days", *max_days)
+                .value(
+                    "latest_expires_at",
+                    latest.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                )
+                .build(),
+            DeploymentTokenServiceError::Limits(error) => {
+                temps_auth::credential_limits_problem(error)
+            }
             DeploymentTokenServiceError::DeploymentNotInEnvironment { .. }
             | DeploymentTokenServiceError::InvalidName { .. }
             | DeploymentTokenServiceError::ExpiryInPast { .. }
@@ -364,6 +444,45 @@ fn normalize_token_name(
         }
     })?;
     Ok(name.to_string())
+}
+
+/// Check the expiry a token made by hand is about to get against the limits
+/// in force. The tokens Temps gives an app or a sandbox itself do not come
+/// here: they end with what they were made for.
+fn require_allowed_expiry(
+    limits: &CredentialLimits,
+    project_id: i32,
+    name: &str,
+    created_at: UtcDateTime,
+    expires_at: Option<UtcDateTime>,
+) -> Result<(), DeploymentTokenServiceError> {
+    let Some(expires_at) = expires_at else {
+        return if limits.expiry_required() {
+            Err(DeploymentTokenServiceError::ExpiryRequired {
+                project_id,
+                name: name.to_string(),
+            })
+        } else {
+            Ok(())
+        };
+    };
+    match limits.exceeded_by(created_at, expires_at) {
+        Some(latest) => Err(DeploymentTokenServiceError::LifetimeTooLong {
+            project_id,
+            name: name.to_string(),
+            max_days: limits.max_lifetime_days.unwrap_or_default(),
+            latest,
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Whether the server's credential limits cover a token: only one someone
+/// made by hand. The token of an app has no creator, and the token of a
+/// workspace sandbox names the user who started the sandbox but lives and
+/// ends with it; neither is given an expiry or held to one.
+fn limits_cover(token: &temps_entities::deployment_tokens::Model) -> bool {
+    token.created_by.is_some() && token.sandbox_id.is_none()
 }
 
 /// Refuses an expiry that has already passed: the token could never work.
@@ -518,14 +637,30 @@ fn withheld(token: &DeploymentTokenModel) -> Option<DeploymentTokenForDeploy> {
 pub struct DeploymentTokenService {
     db: Arc<DbConnection>,
     encryption_service: Arc<EncryptionService>,
+    /// Says how long a token somebody makes may live and when one counts as
+    /// unused. Asked in every operation that makes, extends, rotates or
+    /// lists such tokens.
+    credential_limits: Arc<dyn CredentialLimitsProvider>,
 }
 
 impl DeploymentTokenService {
+    /// A service under the default limits: no longest lifetime, and a token
+    /// nobody used for 90 days is pointed out. The instance behind the token
+    /// routes gets the registered provider through
+    /// [`Self::with_credential_limits`].
     pub fn new(db: Arc<DbConnection>, encryption_service: Arc<EncryptionService>) -> Self {
         Self {
             db,
             encryption_service,
+            credential_limits: Arc::new(CredentialLimitsSlot::new()),
         }
+    }
+
+    /// Hold every token somebody makes, extends or rotates through this
+    /// service to what `provider` returns.
+    pub fn with_credential_limits(mut self, provider: Arc<dyn CredentialLimitsProvider>) -> Self {
+        self.credential_limits = provider;
+        self
     }
 
     /// Checks that the project exists and that the requested environment and
@@ -645,8 +780,14 @@ impl DeploymentTokenService {
             })?;
 
         let now = Utc::now();
-        // Without an expiry the token never expires.
+        // Without an expiry the token never expires, where that is allowed.
         let expires_at = request.expires_at;
+        // A token Temps makes for a run of its own has no creator and is
+        // revoked with the run.
+        if user_id.is_some() {
+            let limits = self.credential_limits.limits().await?;
+            require_allowed_expiry(&limits, project_id, &name, now, expires_at)?;
+        }
 
         let new_token = DeploymentTokenActiveModel {
             project_id: Set(project_id),
@@ -704,9 +845,20 @@ impl DeploymentTokenService {
             .fetch_page(temps_core::config::page_index(page))
             .await?;
 
+        // The note is advice and stops nothing, so limits that cannot be
+        // read must not hide the list a person needs to find and revoke a
+        // token: it is then returned without notes.
+        let limits = match self.credential_limits.limits().await {
+            Ok(limits) => Some(limits),
+            Err(error) => {
+                warn!(project_id, %error, "Listing deployment tokens without the unused note");
+                None
+            }
+        };
+        let now = Utc::now();
         let tokens = tokens_models
             .into_iter()
-            .map(DeploymentTokenResponse::from)
+            .map(|model| DeploymentTokenResponse::listed(model, limits.as_ref(), now))
             .collect();
 
         Ok(DeploymentTokenListResponse { tokens, total })
@@ -736,9 +888,21 @@ impl DeploymentTokenService {
         token_id: i32,
         request: UpdateDeploymentTokenRequest,
     ) -> Result<DeploymentTokenResponse, DeploymentTokenServiceError> {
+        // Asked before the row is locked, so the lock is not held while a
+        // provider reads its store. Only a longer life needs the answer: a
+        // provider that cannot give one must not stop a rename or a
+        // shortening, so its error is raised where the limits are applied.
+        let limits = match request.expires_at {
+            Some(_) => Some(self.credential_limits.limits().await),
+            None => None,
+        };
+        // Locked, with rotation: both work an expiry out from the row, and
+        // neither may write over what the other stored in between.
+        let txn = self.db.begin().await?;
         let token = DeploymentTokenEntity::find_by_id(token_id)
             .filter(temps_entities::deployment_tokens::Column::ProjectId.eq(project_id))
-            .one(self.db.as_ref())
+            .lock_exclusive()
+            .one(&txn)
             .await?
             .ok_or_else(|| {
                 DeploymentTokenServiceError::NotFound("Deployment token not found".to_string())
@@ -764,6 +928,27 @@ impl DeploymentTokenService {
                 require_future_expiry(expires_at)?;
             }
         }
+        // Only a longer life is checked, counted from the token's creation:
+        // one already over the limit may be renamed, narrowed or shortened.
+        // And only for a token someone made: an app's or a sandbox's token
+        // may have its expiry removed again.
+        if let Some(expires_at) = request.expires_at {
+            let extends = match (token.expires_at, expires_at) {
+                (None, _) => false,
+                (Some(_), None) => true,
+                (Some(stored), Some(requested)) => requested > stored,
+            };
+            if extends && limits_cover(&token) {
+                let limits = limits.transpose()?.unwrap_or_default();
+                require_allowed_expiry(
+                    &limits,
+                    project_id,
+                    name.as_deref().unwrap_or(&token.name),
+                    token.created_at,
+                    expires_at,
+                )?;
+            }
+        }
         if let Some(ref perms) = request.permissions {
             require_permissions(project_id, perms)?;
         }
@@ -775,7 +960,7 @@ impl DeploymentTokenService {
                     .filter(temps_entities::deployment_tokens::Column::ProjectId.eq(project_id))
                     .filter(temps_entities::deployment_tokens::Column::Name.eq(new_name))
                     .filter(temps_entities::deployment_tokens::Column::Id.ne(token_id))
-                    .one(self.db.as_ref())
+                    .one(&txn)
                     .await?;
 
                 if existing.is_some() {
@@ -822,7 +1007,8 @@ impl DeploymentTokenService {
         }
         token_active.updated_at = Set(Utc::now());
 
-        let updated_token = token_active.update(self.db.as_ref()).await?;
+        let updated_token = token_active.update(&txn).await?;
+        txn.commit().await?;
 
         Ok(DeploymentTokenResponse::from(updated_token))
     }
@@ -860,9 +1046,18 @@ impl DeploymentTokenService {
         project_id: i32,
         token_id: i32,
     ) -> Result<CreateDeploymentTokenResponse, DeploymentTokenServiceError> {
+        // Asked before the row is locked, so the lock is not held while a
+        // provider reads its store. Its error is raised only for a token the
+        // limits cover.
+        let limits = self.credential_limits.limits().await;
+        // Locked, with `update_token`: the expiry written below is worked
+        // out from the row, so one another request shortens meanwhile must
+        // not be overwritten with the one read before it.
+        let txn = self.db.begin().await?;
         let token = DeploymentTokenEntity::find_by_id(token_id)
             .filter(temps_entities::deployment_tokens::Column::ProjectId.eq(project_id))
-            .one(self.db.as_ref())
+            .lock_exclusive()
+            .one(&txn)
             .await?
             .ok_or_else(|| {
                 DeploymentTokenServiceError::NotFound(format!(
@@ -885,16 +1080,36 @@ impl DeploymentTokenService {
                 ))
             })?;
 
+        // The new secret of a token someone made gets no longer life than a
+        // new token could have, and an expiry where one is required. The old
+        // one stops working either way. An app's own token and a sandbox's
+        // keep their life: the running app is not given another token when
+        // its one ends, and a sandbox's ends with the sandbox.
+        let now = Utc::now();
+        let expires_at = if limits_cover(&token) {
+            limits?.rotated_expiry(now, token.expires_at)
+        } else {
+            token.expires_at
+        };
+        let shortened = expires_at != token.expires_at;
+
         let mut token_active: DeploymentTokenActiveModel = token.into();
+        if shortened {
+            token_active.expires_at = Set(expires_at);
+        }
         token_active.token_hash = Set(new_hash);
         token_active.token_prefix = Set(new_prefix.clone());
         token_active.encrypted_token = Set(Some(encrypted_token));
         // The old secret is gone, so any "last used" timestamp recorded
         // against it no longer means anything for the new secret.
+        // Until the new one is used, the token counts as unused from this
+        // rotation.
         token_active.last_used_at = Set(None);
-        token_active.updated_at = Set(Utc::now());
+        token_active.rotated_at = Set(Some(now));
+        token_active.updated_at = Set(now);
 
-        let updated = token_active.update(self.db.as_ref()).await?;
+        let updated = token_active.update(&txn).await?;
+        txn.commit().await?;
 
         Ok(CreateDeploymentTokenResponse {
             id: updated.id,

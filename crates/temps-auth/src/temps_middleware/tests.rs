@@ -1541,6 +1541,7 @@ mod api_key_source {
             .expect("make the issuer an admin");
         let (row, secret) = crate::ApiKeyService::insert_agent_key(
             connection.as_ref(),
+            &temps_core::CredentialLimits::default(),
             user.id,
             "laptop agent",
             "bundle_src",
