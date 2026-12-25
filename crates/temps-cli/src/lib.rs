@@ -279,6 +279,18 @@ pub fn set_platform_console_addr(addr: impl Into<String>) -> Result<(), &'static
     commands::serve::console::set_platform_console_addr(addr.into())
 }
 
+/// Hold the keys `temps api-key` makes on the host to the limits an
+/// embedding binary's provider returns. The command opens the database
+/// itself and runs no plugins, so a provider registered through the plugin
+/// lifecycle never reaches it; this is the equivalent seam for that command.
+/// Call once, before [`dispatch`]. Without it the command applies the
+/// defaults: no longest lifetime, no required expiry.
+pub fn set_host_credential_limits(
+    builder: commands::api_key::HostCredentialLimitsBuilder,
+) -> Result<(), &'static str> {
+    commands::api_key::set_host_credential_limits(builder)
+}
+
 /// Dispatch the parsed CLI. `extra_plugins` is forwarded to `temps serve`
 /// only; every other subcommand ignores it (they have no plugin lifecycle).
 pub fn dispatch(

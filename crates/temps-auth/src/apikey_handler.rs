@@ -10,7 +10,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use temps_core::problemdetails::Problem;
-use temps_core::{AuditContext, RequestMetadata};
+use temps_core::{AuditContext, CredentialLimits, RequestMetadata};
 use tracing::error;
 use utoipa::{OpenApi, ToSchema};
 
@@ -787,6 +787,41 @@ pub async fn get_ai_harness_status(
     Ok(Json(status))
 }
 
+/// The limits a new API key or project token has to meet, and after how
+/// long without use one is pointed out.
+///
+/// The create forms read it to offer only lifetimes the server accepts.
+/// This server sets no limit of its own, so without a plugin that supplies
+/// limits the answer is always the same: no longest lifetime, no required
+/// expiry, and a warning after 90 unused days.
+#[utoipa::path(
+    get,
+    path = "/api-keys/limits",
+    responses(
+        (status = 200, description = "The limits in force", body = CredentialLimits),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Insufficient permissions"),
+        (status = 500, description = "The limits could not be read; no credential is issued until they can")
+    ),
+    tag = "API Keys",
+    security(
+        ("bearer_auth" = [])
+    )
+)]
+pub async fn get_credential_limits(
+    RequireAuth(auth): RequireAuth,
+    State(state): State<Arc<ApiKeyState>>,
+) -> Result<impl IntoResponse, Problem> {
+    permission_guard!(auth, ApiKeysRead);
+
+    let limits = state
+        .api_key_service
+        .credential_limits()
+        .await
+        .map_err(|e| e.to_problem())?;
+    Ok(Json(limits))
+}
+
 #[derive(OpenApi)]
 #[openapi(
     paths(
@@ -800,6 +835,7 @@ pub async fn get_ai_harness_status(
         rotate_api_key,
         get_api_key_permissions,
         get_ai_harness_status,
+        get_credential_limits,
     ),
     components(
         schemas(
@@ -816,6 +852,7 @@ pub async fn get_ai_harness_status(
             AiHarnessState,
             AiHarnessCredential,
             AiHarnessCredentialKind,
+            CredentialLimits,
         )
     ),
     tags(
@@ -995,6 +1032,7 @@ mod tests {
             permissions: None,
             is_active: true,
             expires_at: Some(now + chrono::Duration::days(30)),
+            rotated_at: None,
             last_used_at: None,
             created_at: now,
             updated_at: now,
@@ -1809,6 +1847,7 @@ mod tests {
             permissions: None,
             is_active: true,
             expires_at: None,
+            rotated_at: None,
             last_used_at: last_used.then_some(now),
             created_at: now,
             updated_at: now,
@@ -2527,3 +2566,6 @@ mod tests {
         assert!(updated.contains("\"expires_at\" ="), "{updated}");
     }
 }
+
+#[cfg(test)]
+mod limits_tests;

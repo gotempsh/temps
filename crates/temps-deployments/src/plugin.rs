@@ -313,6 +313,8 @@ impl TempsPlugin for DeploymentsPlugin {
             // phase two.
             RequiredService::of::<temps_workload_egress::EgressRecordingService>(),
             RequiredService::of::<temps_workload_egress::local::LocalEgressRecorder>(),
+            // Registered by startup before any plugin.
+            RequiredService::of::<temps_core::CredentialLimitsSlot>(),
         ]
     }
 
@@ -477,10 +479,16 @@ impl TempsPlugin for DeploymentsPlugin {
             let encryption_service = context.require_service::<temps_core::EncryptionService>();
 
             // Create DeploymentTokenService for cron secret retrieval
+            // This instance backs the token routes, so the tokens somebody
+            // makes through it follow the limits in the slot startup
+            // registered.
             let deployment_token_service = Arc::new(
                 crate::services::deployment_token_service::DeploymentTokenService::new(
                     db.clone(),
                     encryption_service.clone(),
+                )
+                .with_credential_limits(
+                    context.require_service::<temps_core::CredentialLimitsSlot>(),
                 ),
             );
             // Register so other plugins (e.g. workspace) can resolve it via the service registry.

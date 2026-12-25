@@ -116,6 +116,7 @@ async fn a_key_issued_while_its_caller_is_being_limited_gets_the_new_limits() {
         async move {
             ApiKeyService::insert_agent_key(
                 connection.as_ref(),
+                &temps_core::CredentialLimits::default(),
                 user.id,
                 "agent",
                 &bundle_id,
@@ -261,6 +262,7 @@ async fn limiting_a_key_waits_for_the_key_it_is_issuing() {
     let issuing = db.db.begin().await.unwrap();
     let (agent, _) = ApiKeyService::insert_agent_key(
         &issuing,
+        &temps_core::CredentialLimits::default(),
         user.id,
         "agent",
         &bundle_id,

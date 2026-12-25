@@ -168,14 +168,21 @@ impl TempsPlugin for AuthPlugin {
                 });
 
             // Create AuthState for handlers
-            let auth_state = Arc::new(AuthState::new(
-                db.clone(),
-                audit_service.clone(),
-                encryption_service.clone(),
-                cookie_crypto.clone(),
-                notification_service.clone(),
-                telemetry,
-            ));
+            // The key `temps login` receives is issued from this state, so it
+            // reads its limits from the slot startup registered.
+            let auth_state = Arc::new(
+                AuthState::new(
+                    db.clone(),
+                    audit_service.clone(),
+                    encryption_service.clone(),
+                    cookie_crypto.clone(),
+                    notification_service.clone(),
+                    telemetry,
+                )
+                .with_credential_limits(
+                    context.require_service::<temps_core::CredentialLimitsSlot>(),
+                ),
+            );
             context.register_service(auth_state);
 
             tracing::debug!("Auth plugin services registered successfully");

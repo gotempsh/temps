@@ -15451,7 +15451,7 @@ async fn second_person_approvals_migration_tracks_mfa_enrollment_and_round_trips
         "postgresql://postgres:postgres@localhost:{port}/postgres"
     ))
     .await?;
-    let target = "m20261225_000007_second_person_approvals";
+    let target = "m20261225_000008_second_person_approvals";
     let migrations = Migrator::migrations();
     let migration = migrations.iter().find(|m| m.name() == target).unwrap();
     let manager = SchemaManager::new(&db);
@@ -16374,5 +16374,121 @@ async fn test_environment_image_sources_is_created_checked_and_reverses() -> any
 
     Migrator::up(&db, None).await?;
     assert_eq!(tables_named(&db, "environment_image_sources").await?, 1);
+    Ok(())
+}
+
+/// `rotated_at` is added to API keys and project tokens as a nullable column
+/// with no backfill: an existing credential reads as never rotated and counts
+/// as unused from its creation. `down` drops the column and nothing else.
+#[tokio::test]
+async fn test_credential_rotated_at_is_added_without_backfill_and_reverses() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261225_000007_credential_rotated_at";
+    const TABLES: [&str; 2] = ["api_keys", "deployment_tokens"];
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping credential rotated_at migration test: Docker unavailable");
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    credential_rotated_at_round_trip(&db, MIGRATION, TABLES).await
+}
+
+async fn credential_rotated_at_round_trip(
+    db: &DatabaseConnection,
+    migration: &str,
+    tables: [&'static str; 2],
+) -> anyhow::Result<()> {
+    let before = Migrator::migrations()
+        .iter()
+        .position(|candidate| candidate.name() == migration)
+        .unwrap_or_else(|| panic!("migration {migration} not found in Migrator"));
+    Migrator::up(db, Some(before as u32)).await?;
+    for table in tables {
+        assert!(
+            !column_exists(db, table, "rotated_at").await?,
+            "{table}.rotated_at is absent before the migration"
+        );
+    }
+    db.execute_unprepared(
+        "INSERT INTO users (name, email, email_verified, mfa_enabled, created_at, updated_at) \
+         VALUES ('Sample', 'sample@example.com', true, false, now(), now()); \
+         INSERT INTO projects (name, repo_name, repo_owner, directory, main_branch, preset, \
+                 created_at, updated_at, slug) \
+         VALUES ('rotation', 'repo', 'owner', '.', 'main', 'nodejs', now(), now(), 'rotation'); \
+         INSERT INTO api_keys (name, key_hash, key_prefix, user_id, role_type, is_active, \
+                 created_at, updated_at) \
+         SELECT 'existing', 'hash-existing', 'tk_examp', id, 'reader', true, now(), now() \
+         FROM users WHERE email = 'sample@example.com'; \
+         INSERT INTO deployment_tokens (project_id, name, token_hash, token_prefix, is_active, \
+                 created_at, updated_at) \
+         SELECT id, 'existing', 'hash-existing', 'dt_examp', true, now(), now() \
+         FROM projects WHERE slug = 'rotation'",
+    )
+    .await?;
+    let existing = |table: &'static str, condition: &'static str| async move {
+        anyhow::Ok(
+            db.query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                format!("SELECT count(*) AS n FROM {table} WHERE name = 'existing' {condition}"),
+            ))
+            .await?
+            .expect("a count")
+            .try_get::<i64>("", "n")?,
+        )
+    };
+
+    Migrator::up(db, Some(1)).await?;
+    for table in tables {
+        assert!(column_is_nullable(db, table, "rotated_at").await?);
+        assert_eq!(
+            existing(table, "AND rotated_at IS NULL").await?,
+            1,
+            "{table}: no backfill, an existing credential was never rotated"
+        );
+    }
+    db.execute_unprepared(
+        "UPDATE api_keys SET rotated_at = now(); UPDATE deployment_tokens SET rotated_at = now()",
+    )
+    .await?;
+
+    roll_back_through(db, migration).await?;
+    for table in tables {
+        assert!(
+            !column_exists(db, table, "rotated_at").await?,
+            "down drops {table}.rotated_at"
+        );
+        assert_eq!(existing(table, "").await?, 1, "{table}: the row is kept");
+    }
+    Migrator::up(db, None).await?;
+    for table in tables {
+        assert!(column_exists(db, table, "rotated_at").await?);
+    }
     Ok(())
 }

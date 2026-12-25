@@ -22,6 +22,9 @@ use tracing::warn;
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 
+use temps_core::{
+    CredentialLimits, CredentialLimitsError, CredentialLimitsProvider, CredentialLimitsSlot,
+};
 use utoipa::ToSchema;
 
 mod caller;
@@ -144,9 +147,35 @@ pub struct ApiKeyResponse {
     /// canonical CIDRs. `null`: the key works from any address.
     #[schema(example = json!(["203.0.113.0/24", "2001:db8::/32"]))]
     pub allowed_cidrs: Option<Vec<String>>,
+    /// It never expires although new keys have to, or has longer to live than
+    /// one made now could. It keeps working. Set in the list of keys only.
+    #[serde(default)]
+    pub outside_limits: bool,
+    /// Active and not used for the `unused_warning_days` of
+    /// `GET /api-keys/limits`. Set in the list of keys only.
+    #[serde(default)]
+    pub unused: bool,
 }
 
 impl ApiKeyResponse {
+    /// Marks what `limits` point out about an active key. `rotated_at` is
+    /// when its secret was last rotated: a key not used since counts from
+    /// then, and one never rotated from its creation. Not from its last
+    /// edit, or renaming a key nobody uses would hide it again.
+    fn judged_by(
+        mut self,
+        limits: &CredentialLimits,
+        rotated_at: Option<UtcDateTime>,
+        now: UtcDateTime,
+    ) -> Self {
+        if self.status == ApiKeyStatus::Active {
+            self.outside_limits = limits.is_exceeded_at(self.expires_at, now);
+            let since = self.last_used_at.or(rotated_at).unwrap_or(self.created_at);
+            self.unused = limits.is_unused_at(since, now);
+        }
+        self
+    }
+
     /// Builds the response with the key's status as of `now`.
     pub fn from_model_at(model: temps_entities::api_keys::Model, now: UtcDateTime) -> Self {
         let status = ApiKeyStatus::at(model.is_active, model.expires_at, now);
@@ -168,6 +197,8 @@ impl ApiKeyResponse {
             last_used_at: model.last_used_at,
             created_at: model.created_at,
             allowed_cidrs: model.allowed_cidrs,
+            outside_limits: false,
+            unused: false,
         }
     }
 }
@@ -487,6 +518,20 @@ pub enum ApiKeyServiceError {
     },
 
     #[error(
+        "API key '{name}' must expire within {max_days} days of its creation ({} at the \
+         latest), the longest this server allows",
+        latest.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    )]
+    LifetimeTooLong {
+        name: String,
+        max_days: u32,
+        latest: UtcDateTime,
+    },
+
+    #[error(transparent)]
+    Limits(#[from] CredentialLimitsError),
+
+    #[error(
         "agent key {api_key_id} was revoked, which ended its vault link and sessions; \
          issue a new key instead of reactivating it"
     )]
@@ -686,6 +731,20 @@ impl ApiKeyServiceError {
                     .value("error_code", "API_KEY_PERMISSIONS_IMMUTABLE")
                     .build()
             }
+            ApiKeyServiceError::LifetimeTooLong {
+                max_days, latest, ..
+            } => ErrorBuilder::new(StatusCode::BAD_REQUEST)
+                .type_("https://temps.sh/probs/credential-lifetime-too-long")
+                .title("Lifetime Too Long")
+                .detail(self.to_string())
+                .value("error_code", "CREDENTIAL_LIFETIME_TOO_LONG")
+                .value("max_lifetime_days", *max_days)
+                .value(
+                    "latest_expires_at",
+                    latest.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                )
+                .build(),
+            ApiKeyServiceError::Limits(error) => credential_limits_problem(error),
             ApiKeyServiceError::ExpiryRequired { .. } => ErrorBuilder::new(StatusCode::BAD_REQUEST)
                 .type_("https://temps.sh/probs/api-key-expiry-required")
                 .title("API Key Expiry Required")
@@ -693,6 +752,38 @@ impl ApiKeyServiceError {
                 .value("error_code", "API_KEY_EXPIRY_REQUIRED")
                 .build(),
         }
+    }
+}
+
+/// The Problem for limits that could not be read: nothing was issued.
+pub fn credential_limits_problem(error: &CredentialLimitsError) -> Problem {
+    ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
+        .type_("https://temps.sh/probs/credential-limits-unavailable")
+        .title("Credential Limits Unavailable")
+        .detail(error.to_string())
+        .build()
+}
+
+/// Check the expiry a key is about to get against the server's limit, counted
+/// from `created_at`, and the expiry of the key that asks for it, at once.
+/// Past both, the refusal is about the one that ends first: a client that
+/// asks again for the date it names gets the key.
+fn require_allowed_expiry(
+    limits: &CredentialLimits,
+    caller: Option<&CallerBounds>,
+    name: &str,
+    created_at: UtcDateTime,
+    expires_at: UtcDateTime,
+) -> Result<(), ApiKeyServiceError> {
+    match limits.exceeded_by(created_at, expires_at) {
+        Some(latest) if caller.is_none_or(|caller| caller.outlives(latest)) => {
+            Err(ApiKeyServiceError::LifetimeTooLong {
+                name: name.to_string(),
+                max_days: limits.max_lifetime_days.unwrap_or_default(),
+                latest,
+            })
+        }
+        Some(_) | None => caller.map_or(Ok(()), |caller| caller.check_expiry(expires_at)),
     }
 }
 
@@ -734,16 +825,35 @@ pub struct ApiKeyService {
     /// key within the window skip the DB write entirely. See
     /// [`crate::last_used_throttle`].
     last_used_throttle: crate::last_used_throttle::LastUsedThrottle,
+    /// Says how long a key may live and when one counts as unused. Asked in
+    /// every operation that makes, extends, rotates or lists keys.
+    credential_limits: Arc<dyn CredentialLimitsProvider>,
 }
 
 impl ApiKeyService {
+    /// A service under the default limits: no longest lifetime, and a key
+    /// nobody used for 90 days is pointed out. The server's own instances
+    /// get the registered provider through [`Self::with_credential_limits`].
     pub fn new(db: Arc<DbConnection>) -> Self {
         Self {
             db,
             last_used_throttle: crate::last_used_throttle::LastUsedThrottle::new(
                 crate::last_used_throttle::LAST_USED_UPDATE_INTERVAL,
             ),
+            credential_limits: Arc::new(CredentialLimitsSlot::new()),
         }
+    }
+
+    /// Hold every key this service makes, extends or rotates to what
+    /// `provider` returns.
+    pub fn with_credential_limits(mut self, provider: Arc<dyn CredentialLimitsProvider>) -> Self {
+        self.credential_limits = provider;
+        self
+    }
+
+    /// The limits in force now, as the provider reports them.
+    pub async fn credential_limits(&self) -> Result<CredentialLimits, ApiKeyServiceError> {
+        Ok(self.credential_limits.limits().await?)
     }
 
     async fn validate_scope<C: sea_orm::ConnectionTrait>(
@@ -914,6 +1024,9 @@ impl ApiKeyService {
                 ApiKeyServiceError::ValidationError(format!("API key '{}': {error}", request.name))
             },
         )?;
+        // Asked before the transaction opens, so no lock is held while a
+        // provider reads its store.
+        let limits = self.credential_limits().await?;
         let txn = self.db.begin().await?;
         if created_by_user_id.is_some() {
             let owner = users::Entity::find_by_id(user_id)
@@ -957,8 +1070,9 @@ impl ApiKeyService {
             Some(caller) => caller.networks_for_issued(requested_cidrs)?,
             None => requested_cidrs.flatten(),
         };
-        if let (Some(caller), Some(expires_at)) = (&caller, request.expires_at) {
-            caller.check_expiry(expires_at)?;
+        let now = Utc::now();
+        if let Some(expires_at) = request.expires_at {
+            require_allowed_expiry(&limits, caller.as_ref(), &request.name, now, expires_at)?;
         }
         let created_by_user_id = match &caller {
             Some(caller) => caller.creator_of_issued(user_id, created_by_user_id)?,
@@ -982,16 +1096,22 @@ impl ApiKeyService {
         let key_hash = self.hash_api_key(&api_key);
         let key_prefix = api_key.chars().take(8).collect::<String>();
 
-        let now = Utc::now();
-        // An asked-for expiry was checked above; the default one is brought
-        // forward to the calling key's own.
-        let expires_at = request.expires_at.or_else(|| {
-            let default = Some(now + chrono::Duration::days(DEFAULT_API_KEY_LIFETIME_DAYS));
-            match &caller {
-                Some(caller) => caller.capped_expiry(default),
-                None => default,
+        // An asked-for expiry was checked against both limits above. The
+        // default one is brought forward to the server's limit and then to
+        // the calling key's own expiry: of the three, the shortest life wins.
+        let expires_at = match request.expires_at {
+            Some(expires_at) => Some(expires_at),
+            None => {
+                let default = Some(limits.clamp(
+                    now,
+                    now + chrono::Duration::days(DEFAULT_API_KEY_LIFETIME_DAYS),
+                ));
+                match &caller {
+                    Some(caller) => caller.capped_expiry(default),
+                    None => default,
+                }
             }
-        });
+        };
 
         let new_api_key = ApiKeyActiveModel {
             project_id: Set(request.project_id),
@@ -1050,9 +1170,30 @@ impl ApiKeyService {
             .fetch_page(temps_core::config::page_index(page))
             .await?;
 
+        // The notes are advice and stop nothing, so limits that cannot be
+        // read must not hide the list a person needs to find and revoke a
+        // key: it is then returned without notes.
+        let limits = match self.credential_limits.limits().await {
+            Ok(limits) => Some(limits),
+            Err(error) => {
+                warn!(user_id, %error, "Listing API keys without the notes of the limits");
+                None
+            }
+        };
         let api_keys = api_keys_models
             .into_iter()
-            .map(|model| ApiKeyResponse::from_model_at(model, now))
+            .map(|model| {
+                let rotated_at = model.rotated_at;
+                // The key Temps gives a managed service ends with the
+                // service and is not held to the limits: pointing it out
+                // would ask for a fix nobody owes.
+                let covered = model.service_id.is_none();
+                let key = ApiKeyResponse::from_model_at(model, now);
+                match &limits {
+                    Some(limits) if covered => key.judged_by(limits, rotated_at, now),
+                    _ => key,
+                }
+            })
             .collect();
 
         // `total` comes from the same aggregate as the summary, so the counts
@@ -1133,6 +1274,14 @@ impl ApiKeyService {
         request: UpdateApiKeyRequest,
         caller: KeyCaller,
     ) -> Result<ApiKeyResponse, ApiKeyServiceError> {
+        // Asked before the row is locked, so the lock is not held while a
+        // provider reads its store. Only a longer life needs the answer: a
+        // provider that cannot give one must not stop a rename or a
+        // shortening, so its error is raised where the limits are applied.
+        let limits = match request.expires_at {
+            Some(Some(_)) => Some(self.credential_limits.limits().await),
+            Some(None) | None => None,
+        };
         let txn = self.db.begin().await?;
         // The caller's own limits decide only how late an expiry may be.
         let bounding_key_id = match request.expires_at {
@@ -1190,13 +1339,23 @@ impl ApiKeyService {
             // must not require extending it. Only a new expiry must be future.
             Some(Some(expires_at)) if api_key.expires_at == Some(expires_at) => {}
             Some(Some(expires_at)) => {
-                require_future_expiry(name.as_deref().unwrap_or(&api_key.name), expires_at)?;
-                // Later than now: an API key extends nothing past its own
-                // expiry, and so never itself.
+                let name = name.as_deref().unwrap_or(&api_key.name);
+                require_future_expiry(name, expires_at)?;
+                // Only a later expiry is held to anything: shortening a key
+                // that is over a limit is always allowed.
                 if api_key.expires_at.is_some_and(|stored| expires_at > stored) {
-                    if let Some(bounds) = &bounds {
-                        bounds.check_expiry(expires_at)?;
-                    }
+                    // An API key extends nothing past its own expiry, and so
+                    // never itself. The server's limit is counted from the
+                    // key's creation, so that extending it again and again
+                    // does not get past it.
+                    let limits = limits.transpose()?.unwrap_or_default();
+                    require_allowed_expiry(
+                        &limits,
+                        bounds.as_ref(),
+                        name,
+                        api_key.created_at,
+                        expires_at,
+                    )?;
                 }
             }
             // Removing an expiry would make the key never expire, which
@@ -1682,7 +1841,13 @@ impl ApiKeyService {
         api_key_id: i32,
         caller_key_id: Option<i32>,
     ) -> Result<CreateApiKeyResponse, ApiKeyServiceError> {
-        // Locked, so the limits computed below hold for the row written.
+        // Asked before the rows are locked, so no lock is held while a
+        // provider reads its store. Its error is raised only for a key the
+        // limits cover.
+        let limits = self.credential_limits.limits().await;
+        // Locked, so the limits computed below hold for the row written: an
+        // expiry another request shortens meanwhile must not be overwritten
+        // with the one read before it.
         let txn = self.db.begin().await?;
         let (api_key, bounds) =
             lock_target_and_caller(&txn, user_id, api_key_id, caller_key_id).await?;
@@ -1702,15 +1867,30 @@ impl ApiKeyService {
         };
         let key_hash = self.hash_api_key(&new_secret);
         let key_prefix = new_secret.chars().take(8).collect::<String>();
+        // The new secret gets no longer life than a new key could have, and
+        // an expiry where one is required. The old one stops working either
+        // way, so this ends nothing in use. The key Temps gives a managed
+        // service is not covered: it ends with the service.
+        let now = Utc::now();
+        let within_limits = if api_key.service_id.is_none() {
+            limits?.rotated_expiry(now, api_key.expires_at)
+        } else {
+            api_key.expires_at
+        };
+        // On top of that, a key an API key rotates is held to that key's
+        // networks and expiry: the shorter life wins.
         let (allowed_cidrs, expires_at) = match &bounds {
             Some(bounds) => (
                 bounds.networks_for_rotated(api_key.allowed_cidrs.as_deref())?,
-                bounds.capped_expiry(api_key.expires_at),
+                bounds.capped_expiry(within_limits),
             ),
-            None => (api_key.allowed_cidrs.clone(), api_key.expires_at),
+            None => (api_key.allowed_cidrs.clone(), within_limits),
         };
-        let limited = allowed_cidrs != api_key.allowed_cidrs || expires_at != api_key.expires_at;
-        let warning = limited.then(|| {
+        // The warning is about what the calling key changed, not about the
+        // server's limits, which every rotation is held to.
+        let limited_by_caller =
+            allowed_cidrs != api_key.allowed_cidrs || expires_at != within_limits;
+        let warning = limited_by_caller.then(|| {
             format!(
                 "API key {api_key_id} was rotated by an API key with stricter limits and now \
                  has those: it may be used from {}, and expires {}.",
@@ -1720,19 +1900,22 @@ impl ApiKeyService {
                 expires_at.map_or_else(|| "never".to_string(), |at| at.to_rfc3339()),
             )
         });
+        let changed = allowed_cidrs != api_key.allowed_cidrs || expires_at != api_key.expires_at;
 
         let mut api_key_active: ApiKeyActiveModel = api_key.into();
-        if limited {
+        if changed {
             api_key_active.allowed_cidrs = Set(allowed_cidrs);
             api_key_active.expires_at = Set(expires_at);
         }
         api_key_active.key_hash = Set(key_hash);
         api_key_active.key_prefix = Set(key_prefix.clone());
         // The old secret is gone, so any "last used" timestamp recorded
-        // against it no longer means anything for the new secret.
+        // against it no longer means anything for the new secret. Until the
+        // new one is used, the key counts as unused from this rotation.
         api_key_active.last_used_at = Set(None);
         api_key_active.created_by_user_id = Set(created_by_user_id);
-        api_key_active.updated_at = Set(Utc::now());
+        api_key_active.rotated_at = Set(Some(now));
+        api_key_active.updated_at = Set(now);
 
         let updated = api_key_active.update(&txn).await?;
         crate::approvals::withdraw::withdraw_requests_of_key(&txn, api_key_id).await?;
@@ -1833,13 +2016,15 @@ impl ApiKeyService {
     /// Insert an agent key (ADR-132) inside the caller's transaction, which
     /// also creates the key's consumer and its vault link: issuing all three
     /// commits or fails together. The caller has checked that the issuer is
-    /// an admin and that the bundle is live. Issued by an API key
+    /// an admin and that the bundle is live, and read `limits` from the
+    /// server's provider before opening the transaction. Issued by an API key
     /// (`caller_key_id`), the agent key gets that key's networks and may not
     /// outlive it; that key's row stays locked until the transaction ends.
     /// Returns the stored row and the secret, which is shown once and never
     /// stored.
     pub async fn insert_agent_key<C: sea_orm::ConnectionTrait>(
         db: &C,
+        limits: &CredentialLimits,
         issuer_user_id: i32,
         name: &str,
         bundle_id: &str,
@@ -1859,11 +2044,10 @@ impl ApiKeyService {
         if expires_at > latest {
             return Err(ApiKeyServiceError::AgentKeyLifetimeTooLong { name, latest });
         }
-        let allowed_cidrs = match CallerBounds::lock(db, caller_key_id).await? {
-            Some(caller) => {
-                caller.check_expiry(expires_at)?;
-                caller.networks_for_issued(None)?
-            }
+        let caller = CallerBounds::lock(db, caller_key_id).await?;
+        require_allowed_expiry(limits, caller.as_ref(), &name, now, expires_at)?;
+        let allowed_cidrs = match &caller {
+            Some(caller) => caller.networks_for_issued(None)?,
             None => None,
         };
         let taken = ApiKeyEntity::find()

@@ -2937,6 +2937,11 @@ export type ApiKeyResponse = {
     key_prefix: string;
     last_used_at?: string | null;
     name: string;
+    /**
+     * It never expires although new keys have to, or has longer to live than
+     * one made now could. It keeps working. Set in the list of keys only.
+     */
+    outside_limits?: boolean;
     permissions?: Array<string> | null;
     /**
      * Immutable optional deployment resource scope.
@@ -2944,6 +2949,11 @@ export type ApiKeyResponse = {
     project_id?: number | null;
     role_type: string;
     status: ApiKeyStatus;
+    /**
+     * Active and not used for the `unused_warning_days` of
+     * `GET /api-keys/limits`. Set in the list of keys only.
+     */
+    unused?: boolean;
 };
 
 /**
@@ -12483,6 +12493,26 @@ export type CredentialHelp = {
     url?: string | null;
 };
 
+/**
+ * The limits in force for API keys and project tokens somebody made.
+ */
+export type CredentialLimits = {
+    /**
+     * The most days a credential may live, counted from its creation.
+     * `null` for no limit. Implies `require_expiry`.
+     */
+    max_lifetime_days?: number | null;
+    /**
+     * A credential that would never expire is refused.
+     */
+    require_expiry: boolean;
+    /**
+     * Credentials not used for this many days are pointed out. `null` to
+     * not point any out. It stops nothing.
+     */
+    unused_warning_days?: number | null;
+};
+
 export type CronExecutionInfo = {
     /**
      * Attempts made (1 + retries).
@@ -14423,6 +14453,13 @@ export type DeploymentTokenResponse = {
     permissions?: Array<string> | null;
     project_id: number;
     token_prefix: string;
+    /**
+     * Somebody made this token, it works, and it was not used for the
+     * `unused_warning_days` of `GET /api-keys/limits`. One never used
+     * counts from when its secret was made: its last rotation, else its
+     * creation. Set in the list of tokens only.
+     */
+    unused?: boolean;
 };
 
 /**
@@ -62633,6 +62670,37 @@ export type GetAiHarnessStatusResponses = {
 };
 
 export type GetAiHarnessStatusResponse = GetAiHarnessStatusResponses[keyof GetAiHarnessStatusResponses];
+
+export type GetCredentialLimitsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api-keys/limits';
+};
+
+export type GetCredentialLimitsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * The limits could not be read; no credential is issued until they can
+     */
+    500: unknown;
+};
+
+export type GetCredentialLimitsResponses = {
+    /**
+     * The limits in force
+     */
+    200: CredentialLimits;
+};
+
+export type GetCredentialLimitsResponse = GetCredentialLimitsResponses[keyof GetCredentialLimitsResponses];
 
 export type GetApiKeyPermissionsData = {
     body?: never;

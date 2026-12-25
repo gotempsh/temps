@@ -106,6 +106,9 @@ async fn registered_context(
         nothing_listens,
         Arc::new(temps_providers::DnsRegistry::new(db)),
     )));
+    // Startup registers it before any plugin; the token service reads its
+    // limits from it.
+    context.register_service(Arc::new(temps_core::CredentialLimitsSlot::new()));
     Ok(context)
 }
 

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import type { Command } from 'commander'
-import { createApiKey, deleteApiKey, getApiKey, getSettings, updateSettings } from '../../api/sdk.gen.js'
+import { createApiKey, deleteApiKey, getApiKey, getCredentialLimits, getSettings, updateSettings } from '../../api/sdk.gen.js'
 import type { AppSettings } from '../../api/types.gen.js'
 import { loginWithDevice } from '../auth/login.js'
 import { getActiveContext, getContext, listContexts } from '../../config/contexts.js'
@@ -578,8 +578,9 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
               }
             : pluginKeyBody(plugin, adapter.id, write)
         let { data, error } = await createApiKey({ client, body })
-        // A key never outlives the login that creates it: when the login ends
-        // sooner than the date asked for, the key ends with it.
+        // A key never outlives the login that creates it, nor the server's
+        // longest lifetime: when either ends sooner than the date asked for,
+        // the key ends then.
         const latest = latestExpiryAllowed(error)
         if (latest !== null) {
           ;({ data, error } = await createApiKey({ client, body: { ...body, expires_at: latest } }))
@@ -692,15 +693,6 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
     mintedKey = false
   } else {
     success(`${adapter.label} configured.`)
-    // Only now is the minted key the one the app sends.
-    const expiry = mintedKey
-      ? mintedKeyExpiryNotice(
-          { clientId: adapter.id, plugin, url: target.url, deployFolders, groups, write },
-          mintedKeyExpiresAt,
-          target.url ?? getApiUrl(),
-        )
-      : null
-    if (expiry) info(expiry)
     const origin = originOf(mcpBaseUrl)
     // The login this command works with, for keys on this same instance.
     const current: Login = { url: target.url, apiKey: target.apiKey ?? authenticatedApiKey, origin }
@@ -751,6 +743,18 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
       )
     }
     if (entry === 'sent' && earlier) await retireReplaced(adapter, scope, earlier, current)
+    // Only now is the minted key recorded and known to be the one the app
+    // sends; the server's limit is read last, as nothing depends on it.
+    const expiry = mintedKey && mintedKeyExpiresAt
+      ? mintedKeyExpiryNotice(
+          { clientId: adapter.id, plugin, url: target.url, deployFolders, groups, write },
+          mintedKeyExpiresAt,
+          target.url ?? getApiUrl(),
+          new Date(),
+          await serverMaxKeyDays(),
+        )
+      : null
+    if (expiry) info(expiry)
   }
   info(`Restart ${adapter.label} to pick up the change.`)
   if (!bridge && plugin === undefined) {
@@ -841,29 +845,54 @@ export function mcpAddLine({ clientId, plugin, url, deployFolders = [], groups =
 
 /** The server's lifetime for a key created without an expiry. */
 const DEFAULT_KEY_DAYS = 90
+const DAY_MS = 24 * 60 * 60 * 1000
 
 /**
  * What to say about a minted key's expiry once the app is configured with
  * it: when it stops working, and how to renew it before then. Running
  * `mcp add` again keeps a key the server still accepts, so renewing is a
- * remove and an add of this same install. A key never outlives the login that
- * created it, so one that got less than the default life renews only after a
- * new login. That line names the instance: `temps login` alone does nothing
- * while a login is saved.
+ * remove and an add of this same install. A key that got less than the
+ * default life was cut short by the server's longest lifetime
+ * (`serverMaxDays`) when it lives that long, and else by the login that
+ * created it, which it never outlives. Both renew after a new login: under
+ * a server limit the login is held to it too, so it may end with the key,
+ * and a key made with it then would end on the same day. That line names the
+ * instance: `temps login` alone does nothing while a login is saved.
  */
 export function mintedKeyExpiryNotice(
   install: McpInstall,
   expiresAt: string | null,
   instanceUrl: string,
   now: Date = new Date(),
+  serverMaxDays: number | null = null,
 ): string | null {
   if (!expiresAt) return null
   const day = new Date(expiresAt)
   if (Number.isNaN(day.getTime())) return null
-  const cutShort = day.getTime() - now.getTime() < (DEFAULT_KEY_DAYS - 1) * 24 * 60 * 60 * 1000
+  const life = day.getTime() - now.getTime()
+  // A limit of the default life or less holds the login too: even a key that
+  // got the whole default life ends no later than the login that made it.
+  const limited = serverMaxDays !== null && serverMaxDays <= DEFAULT_KEY_DAYS
+  const cutShort = limited || life < (DEFAULT_KEY_DAYS - 1) * DAY_MS
+  // An hour covers the request and a clock that differs from the server's.
+  const byServer = limited && life >= serverMaxDays * DAY_MS - 60 * 60 * 1000
   const login = cutShort ? `temps login ${shellQuote(instanceUrl)}, then ` : ''
-  const why = cutShort ? ', with this login' : ''
+  const why = byServer
+    ? `, the longest this server allows (${serverMaxDays} ${serverMaxDays === 1 ? 'day' : 'days'})`
+    : cutShort
+      ? ', with this login'
+      : ''
   return `Its API key expires on ${day.toLocaleDateString()}${why}. To renew it, run ${login}${mcpRemoveLine(install)}, then ${mcpAddLine(install)}`
+}
+
+/** The server's longest key lifetime; `null` without one, or when it cannot be read in a few seconds. */
+async function serverMaxKeyDays(): Promise<number | null> {
+  try {
+    const { data } = await getCredentialLimits({ client, signal: AbortSignal.timeout(5_000) })
+    return data?.max_lifetime_days ?? null
+  } catch {
+    return null
+  }
 }
 
 async function replaceRejectedKey(

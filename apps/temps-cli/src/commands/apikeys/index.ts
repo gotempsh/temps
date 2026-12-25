@@ -15,10 +15,11 @@ import {
 import type { ApiKeyResponse, ListApiKeysData } from '../../api/types.gen.js'
 import { fieldFlags } from '../../lib/endpoint.js'
 import { requireAuth } from '../../config/store.js'
-import { client, getErrorMessage, latestExpiryAllowed, setupClient } from '../../lib/api-client.js'
+import { client, getErrorMessage, latestExpiryAllowed, serverLifetimeLimit, setupClient } from '../../lib/api-client.js'
 import { colors, header, icons, info, json, keyValue, newline, success, warning, failure, cancelled } from '../../ui/output.js'
 import { promptConfirm, promptSelect, promptText } from '../../ui/prompts.js'
 import { withSpinner } from '../../ui/spinner.js'
+import { reasons, registerLimitsCommand } from './limits.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
 
 // Matches crates/temps-auth/src/permissions.rs's Role enum exactly -- the
@@ -38,14 +39,29 @@ export function computeExpiryIso(daysInput: string, from: Date = new Date()): st
   return expiry.toISOString()
 }
 
-/** An expiry later than that of the API key this CLI is signed in with. */
-class OutlivesLoginError extends Error {
+/**
+ * An expiry the server refused as too late: later than that of the API key
+ * this CLI is signed in with, or than the server's longest lifetime.
+ */
+class ExpiryTooLateError extends Error {
   constructor(
     reason: string,
-    /** The latest expiry the server accepts from this login. */
+    /** The latest expiry the server accepts for this key. */
     readonly latest: string,
+    /** The server's longest lifetime in days, when that is what refused it. */
+    readonly serverLimitDays: number | null,
   ) {
-    super(`${reason}. ${longestExpiryHint(latest)}, or create the key in the console`)
+    super(
+      serverLimitDays === null
+        ? `${reason}. ${longestExpiryHint(latest)}, or create the key in the console`
+        : // The console is held to the same limit, so it is no way around it.
+          `${reason}. The longest --expires-in this server allows is ${serverLimitDays}`,
+    )
+  }
+
+  /** Whose limit it was, for the question that offers the longest life instead. */
+  get limitedBy(): string {
+    return this.serverLimitDays === null ? 'this login' : 'this server'
   }
 }
 
@@ -251,6 +267,8 @@ export function registerApiKeysCommands(program: Command): void {
     .description('List available API key permissions')
     .option('--json', 'Output in JSON format')
     .action(listPermissions)
+
+  registerLimitsCommand(apikeys)
 }
 
 const LIST_QUERY = fieldFlags<NonNullable<ListApiKeysData['query']>>({ page: 'int', page_size: { kind: 'int', help: 'Keys per page (max 100)' } }, 'query')
@@ -309,6 +327,7 @@ async function listApiKeysAction(options: { json?: boolean }): Promise<void> {
     { header: 'Role', key: 'role_type' },
     // The server's status: an enabled key past its expiry is `expired`.
     { header: 'Status', key: 'status', color: (v) => statusBadge(v) },
+    { header: 'Note', accessor: reasons },
     { header: 'Last Used', accessor: (k) => k.last_used_at ? new Date(k.last_used_at).toLocaleDateString() : 'Never' },
     { header: 'Expires', accessor: (k) => k.expires_at ? new Date(k.expires_at).toLocaleDateString() : 'Never' },
   ]
@@ -475,7 +494,7 @@ async function createApiKeyAction(options: CreateOptions): Promise<void> {
       })
       if (error) {
         const latest = latestExpiryAllowed(error)
-        if (latest !== null) throw new OutlivesLoginError(getErrorMessage(error), latest)
+        if (latest !== null) throw new ExpiryTooLateError(getErrorMessage(error), latest, serverLifetimeLimit(error))
         throw new Error(getErrorMessage(error))
       }
       return data
@@ -485,16 +504,16 @@ async function createApiKeyAction(options: CreateOptions): Promise<void> {
   try {
     result = await create(expiresAt)
   } catch (error) {
-    // A key this login creates never outlives the login's own key. Asked for
-    // by its date: without one the server gives 90 days, however long the
-    // login lasts.
-    if (!(error instanceof OutlivesLoginError) || isAutomation) throw error
+    // A key this login creates never outlives the login's own key, nor the
+    // server's longest lifetime. Asked for by its date: without one the
+    // server gives 90 days, however long the login lasts or the limit is.
+    if (!(error instanceof ExpiryTooLateError) || isAutomation) throw error
     warning(error.message)
-    const asLongAsLogin = await promptConfirm({
-      message: 'Create it with the longest life this login allows instead?',
+    const asLongAsAllowed = await promptConfirm({
+      message: `Create it with the longest life ${error.limitedBy} allows instead?`,
       default: true,
     })
-    if (!asLongAsLogin) {
+    if (!asLongAsAllowed) {
       cancelled()
       return
     }

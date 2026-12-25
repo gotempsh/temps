@@ -714,6 +714,7 @@ mod tests {
             permissions: Some(r#"["projects:read"]"#.to_string()),
             is_active: true,
             expires_at,
+            rotated_at: None,
             last_used_at: None,
             created_at: now,
             updated_at: now,

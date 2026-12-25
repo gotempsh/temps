@@ -410,6 +410,8 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "delete_user",
             "disable_mfa",
             "get_admin_gate",
+            // How long a new key or token may live on this server.
+            "get_credential_limits",
             "list_log_ingest_keys",
             "list_users",
             "get_user",
