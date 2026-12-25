@@ -814,7 +814,8 @@ mod deny_audit_http {
     }
 
     /// Approve a login that `change` (SQL) alters between the approval's read
-    /// and its write.
+    /// and its write. The first attempt to delete the minted key fails, which
+    /// must not leave it behind.
     async fn approval_that_loses(change: &str, expected: StatusCode, left_as: &str) {
         use sea_orm::{ConnectionTrait, PaginatorTrait};
         let test_db = match TestDatabase::with_migrations().await {
@@ -854,7 +855,14 @@ mod deny_audit_http {
             "CREATE FUNCTION change_login() RETURNS trigger LANGUAGE plpgsql AS
                 $$ BEGIN UPDATE cli_login_sessions SET {change}; RETURN NEW; END $$;
              CREATE TRIGGER change_login AFTER INSERT ON api_keys
-                FOR EACH ROW EXECUTE FUNCTION change_login();"
+                FOR EACH ROW EXECUTE FUNCTION change_login();
+             CREATE SEQUENCE key_deletions;
+             CREATE FUNCTION fail_first_deletion() RETURNS trigger LANGUAGE plpgsql AS
+                $$ BEGIN IF nextval('key_deletions') = 1 THEN
+                RAISE EXCEPTION 'first deletion failed by the test'; END IF;
+                RETURN OLD; END $$;
+             CREATE TRIGGER fail_first_deletion BEFORE DELETE ON api_keys
+                FOR EACH ROW EXECUTE FUNCTION fail_first_deletion();"
         ))
         .await
         .unwrap();

@@ -2804,12 +2804,16 @@ async fn cancel_backup(
     let context = audit_context(&auth, &metadata);
     // Read before anything changes, for the record of a run that is closed. A
     // run deleted with its schedule leaves its backups: they can be cancelled,
-    // and there is no run left to close.
+    // and there is no run left to close. A failed read must not keep the backup
+    // running, so it only costs the record the schedule.
     let schedule_run = match scoped_backup.backup.schedule_run_id {
         Some(run_id) => match app_state.backup_service.schedule_id_for_run(run_id).await {
-            Ok(schedule_id) => Some((run_id, schedule_id)),
+            Ok(schedule_id) => Some((run_id, Some(schedule_id))),
             Err(BackupError::NotFound { .. }) => None,
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                error!(backup_id = id, schedule_run_id = run_id, error = %error, "Failed to read the schedule of a backup that is being cancelled");
+                Some((run_id, None))
+            }
         },
         None => None,
     };
@@ -2952,7 +2956,7 @@ async fn cancel_schedule_run(
                 &app_state,
                 BackupScheduleRunCancelledAudit {
                     context,
-                    schedule_id,
+                    schedule_id: Some(schedule_id),
                     schedule_run_id: id,
                     cancelled_backups: cancelled,
                     run_closed,

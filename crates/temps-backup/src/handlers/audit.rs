@@ -115,7 +115,8 @@ pub struct BackupCancelledAudit {
 #[derive(Debug, Clone, Serialize)]
 pub struct BackupScheduleRunCancelledAudit {
     pub context: AuditContext,
-    pub schedule_id: i32,
+    /// `None` when it could not be read; the run is known either way.
+    pub schedule_id: Option<i32>,
     pub schedule_run_id: i64,
     pub cancelled_backups: u64,
     /// False when a backup could not be cancelled, or the run could not be

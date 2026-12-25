@@ -49,6 +49,7 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 use temps_core::problemdetails::{new as problem_new, Problem};
+use temps_core::retry::RetryConfig;
 use temps_core::{AuditContext, RequestMetadata};
 use tracing::{debug, error, warn};
 use utoipa::{IntoParams, ToSchema};
@@ -572,29 +573,34 @@ pub async fn cli_device_approve(
                 );
             }
 
-            // Encrypt the minted API key before persisting it. The column name
-            // (`api_key_plaintext`) is historical — the value is now AES-256-GCM
-            // ciphertext via EncryptionService. A DB read alone (leaked backup,
-            // future SQLi, nosy DBA) no longer yields a usable token.
-            let encrypted_api_key = state
-                .encryption_service
-                .encrypt_string(&created.api_key)
-                .map_err(|e| CliDeviceFlowError::EncryptionFailed {
+            let approved = async {
+                // Encrypt the minted API key before persisting it. The column name
+                // (`api_key_plaintext`) is historical — the value is now AES-256-GCM
+                // ciphertext via EncryptionService. A DB read alone (leaked backup,
+                // future SQLi, nosy DBA) no longer yields a usable token.
+                let encrypted_api_key = state
+                    .encryption_service
+                    .encrypt_string(&created.api_key)
+                    .map_err(|e| CliDeviceFlowError::EncryptionFailed {
                     user_id,
                     reason: e.to_string(),
                 })?;
 
-            // Flip the row to approved and stash the (encrypted) key for the next poll.
-            let approval = DeviceApproval {
-                user_id,
-                api_key_id: created.id,
-                encrypted_api_key,
-            };
-            if let Err(error) = state.cli_device_service.approve(&session, approval).await {
-                // Refused, approved by another request or expired since it was read:
-                // this key is for nobody.
+                // Flip the row to approved and stash the (encrypted) key for the next poll.
+                let approval = DeviceApproval {
+                    user_id,
+                    api_key_id: created.id,
+                    encrypted_api_key,
+                };
+                state.cli_device_service.approve(&session, approval).await?;
+                Ok::<_, Problem>(())
+            }
+            .await;
+            if let Err(problem) = approved {
+                // Not stored, or the login was refused, approved by another
+                // request or expired since it was read: this key is for nobody.
                 withdraw_minted_key(&state, context, created.id, session.id).await;
-                return Err(error.into());
+                return Err(problem);
             }
 
             // Audit the approval as a login event — same shape as cli_login does.
@@ -621,21 +627,30 @@ pub async fn cli_device_approve(
 }
 
 /// Delete the key minted for a login that was not approved after all, and
-/// record it: its creation is in the audit trail already.
+/// record it: its creation is in the audit trail already. A database error is
+/// tried again, because nothing else removes the key before it expires or its
+/// owner deletes it.
 async fn withdraw_minted_key(
     state: &AuthState,
     context: AuditContext,
     api_key_id: i32,
     login_session_id: i32,
 ) {
-    let deleted = match state
-        .api_key_service
-        .delete_api_key(context.user_id, api_key_id)
-        .await
-    {
+    let deleted = RetryConfig::default()
+        .with_base_delay(std::time::Duration::from_millis(200))
+        .retry_if(
+            || {
+                state
+                    .api_key_service
+                    .delete_api_key(context.user_id, api_key_id)
+            },
+            |error| matches!(error, ApiKeyServiceError::DatabaseError(_)),
+        )
+        .await;
+    let deleted = match deleted {
         Ok(deleted) => deleted,
         Err(e) => {
-            error!(api_key_id, login_session_id, error = %e, "Failed to delete the API key of a CLI login that was not approved");
+            error!(api_key_id, login_session_id, error = %e, "Failed to delete the API key of a CLI login that was not approved; its owner can delete it in their API keys");
             return;
         }
     };

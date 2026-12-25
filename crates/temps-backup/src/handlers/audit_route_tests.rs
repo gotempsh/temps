@@ -470,6 +470,45 @@ async fn a_backup_whose_run_was_just_deleted_can_be_cancelled() {
     assert_eq!(json["run_closed"], false);
 }
 
+/// The run is only read for the record, so a backup whose run cannot be read is
+/// cancelled all the same, and the record still names the run.
+#[tokio::test]
+async fn a_backup_is_cancelled_when_its_run_cannot_be_read() {
+    use sea_orm::ConnectionTrait;
+    let Some(fx) = fixture().await else {
+        return;
+    };
+    let source = fx.source("unreadable-run-target").await;
+    let (status, schedule) = fx
+        .send("POST", "/backups/schedules", &schedule_body(source.id))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{schedule}");
+    fx.audit.operations.lock().unwrap().clear();
+    let run = temps_entities::schedule_runs::ActiveModel {
+        schedule_id: Set(schedule["id"].as_i64().expect("the schedule's ID") as i32),
+        started_at: Set(chrono::Utc::now()),
+        triggered_by: Set("manual".to_string()),
+        ..Default::default()
+    }
+    .insert(fx.db.as_ref())
+    .await
+    .expect("the run is stored");
+    let backup = fx.backup(source.id, Some(run.id), "running").await;
+    // Reading a run fails; closing one does not touch this column.
+    fx.db
+        .execute_unprepared("ALTER TABLE schedule_runs RENAME COLUMN triggered_by TO renamed")
+        .await
+        .expect("the column is renamed");
+
+    let uri = format!("/backups/{}/cancel", backup.id);
+    let (status, body) = fx.send("POST", &uri, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["cancelled"], 1);
+    let json = fx.only("BACKUP_CANCELLED");
+    assert_eq!(json["schedule_run_id"], run.id);
+    assert_eq!(json["run_closed"], true);
+}
+
 /// Runs without a database server: the delete succeeds although the record
 /// cannot be written.
 #[tokio::test]
