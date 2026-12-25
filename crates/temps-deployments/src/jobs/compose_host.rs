@@ -24,7 +24,7 @@ use temps_deployer::compose_protocol::{
 };
 use temps_deployer::remote::RemoteNodeDeployer;
 use temps_deployer::{ContainerDeployer, Protocol};
-use temps_entities::compose_security::ComposeSecurityPolicy;
+use temps_entities::compose_security::{ComposeSecurityCheck, ComposeSecurityPolicy};
 
 /// The host a Compose stack is deployed to.
 #[derive(Clone)]
@@ -76,6 +76,19 @@ impl ComposeStackHost {
 
     pub fn is_control_plane(&self) -> bool {
         matches!(self, Self::ControlPlane)
+    }
+
+    /// This host, sent the project's policy without `checks`. The control
+    /// plane applies its own pins as it reads the files, so nothing is
+    /// withheld from it.
+    pub fn withholding(&self, checks: &[ComposeSecurityCheck]) -> Self {
+        let mut host = self.clone();
+        if let Self::Worker { policy, .. } = &mut host {
+            policy
+                .disabled_checks
+                .retain(|check| !checks.contains(check));
+        }
+        host
     }
 
     pub async fn prepare(

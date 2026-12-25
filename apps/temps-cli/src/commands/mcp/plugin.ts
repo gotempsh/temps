@@ -46,7 +46,8 @@ export function isPluginMcpUrl(url: string | null, plugin: string): boolean {
 /**
  * What a plugin reads of its caller, and no role. Not the `mcp-` name of a
  * key `mcp add` makes for Temps itself: that one tells the console an agent
- * can operate the instance, which this key cannot.
+ * can operate the instance, which this key cannot. Its expiry is asked for
+ * by its date: an older server gives a key created without one a year.
  */
 export function pluginKeyBody(plugin: string, clientId: string, write: boolean, now: Date = new Date()) {
   const expires = new Date(now.getTime() + PLUGIN_KEY_DAYS * 24 * 60 * 60 * 1000)

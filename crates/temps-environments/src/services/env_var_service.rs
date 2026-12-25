@@ -12,7 +12,10 @@ use temps_entities::{env_var_environments, env_vars, environments};
 use thiserror::Error;
 
 use super::secret_suggestion::{secret_suggestion, SecretSuggestionReason};
-use super::types::{DeletedEnvVar, EnvVarEnvironment, EnvVarWithEnvironments, UpdateEnvVarOutcome};
+use super::types::{
+    DeletedEnvVar, EnvVarEnvironment, EnvVarValues, EnvVarWithEnvironments, RevealedEnvVar,
+    UpdateEnvVarOutcome,
+};
 
 #[derive(Error, Debug)]
 pub enum EnvVarError {
@@ -385,6 +388,23 @@ impl EnvVarService {
         }
 
         Ok(result)
+    }
+
+    /// The rows [`Self::get_environment_variables`] lists, split for a bulk
+    /// reveal: regular variables keep their plaintext, and marked secrets
+    /// are reduced to their key, since a secret is never revealed.
+    ///
+    /// It reads nothing the per-key reveal could not; the caller checks the
+    /// reveal permission and audits the call once for all the keys.
+    pub async fn get_environment_variable_values(
+        &self,
+        project_id: i32,
+        environment_id: Option<i32>,
+    ) -> Result<EnvVarValues, EnvVarError> {
+        let listed = self
+            .get_environment_variables(project_id, environment_id)
+            .await?;
+        Ok(split_revealable(listed))
     }
 
     /// One variable of `project_id`, exactly as
@@ -1122,10 +1142,38 @@ impl EnvVarService {
     }
 }
 
+/// Split a listing into the regular variables, whose plaintext may be
+/// revealed, and the keys of the write-only secrets. A row with no readable
+/// plaintext is reported by key, never returned as an empty value.
+fn split_revealable(listed: Vec<EnvVarWithEnvironments>) -> EnvVarValues {
+    let mut values = EnvVarValues {
+        variables: Vec::with_capacity(listed.len()),
+        omitted_secret_keys: Vec::new(),
+    };
+    for variable in listed {
+        match (variable.is_secret, variable.value) {
+            (false, Some(value)) => values.variables.push(RevealedEnvVar {
+                id: variable.id,
+                key: variable.key,
+                value,
+                created_at: variable.created_at,
+                updated_at: variable.updated_at,
+                environments: variable.environments,
+                include_in_preview: variable.include_in_preview,
+            }),
+            _ => values.omitted_secret_keys.push(variable.key),
+        }
+    }
+    values
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
+
+    /// The bulk reveal: regular values with plaintext, secrets by key only.
+    mod bulk_reveal;
 
     fn make_encryption_service() -> Arc<EncryptionService> {
         Arc::new(
@@ -2016,6 +2064,7 @@ mod tests {
             last_activity_at: None,
             ingress_mode: Default::default(),
             egress_recording: false,
+            credential_delivery: Default::default(),
             workload_mode: Default::default(),
         }
     }

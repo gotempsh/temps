@@ -40,10 +40,12 @@ use bollard::Docker;
 use futures::StreamExt;
 pub mod data;
 pub mod secrets;
+pub mod service_privileges;
 pub mod shape;
 pub mod volume;
 
 pub use data::{data_container_create_body, data_host_config, DataExtras, DATA_DEFAULT_PIDS_LIMIT};
+pub use service_privileges::{adds_only_service_capabilities, limit_service_privileges};
 pub use shape::{diff as shape_diff, ContainerShape, ShapeDifference, ShapeField};
 pub use volume::DockerVolumeProvider;
 
@@ -51,7 +53,8 @@ use temps_workload::{
     Artifact, ArtifactKinds, AttachmentKind, Attachments, ContainerCapability, DriverCapabilities,
     DriverError, InstanceHandle, InstanceSpec, InstanceState, InstanceStats, InstanceStatus,
     Isolation, LimitSupport, ListedInstance, LogLine, LogQuery, LogRotation, LogStream,
-    PortProtocol, PreparedArtifact, RestartPolicy, RuntimeDriver, SecurityProfile, VolumeKinds,
+    PortProtocol, PreparedArtifact, ReadOnlyRoot, RestartPolicy, RuntimeDriver, SecurityProfile,
+    VolumeKinds,
 };
 
 /// The driver's name in handles, capabilities and errors.
@@ -104,6 +107,32 @@ pub fn hardened_host_config_with_capabilities(
         binds: (!binds.is_empty()).then_some(binds),
         ..Default::default()
     }
+}
+
+/// How each writable folder of a read-only root filesystem is mounted: in
+/// memory, usable by whatever user the image runs as, and bounded, so a
+/// container without a memory limit cannot fill the host's memory. What it
+/// holds counts towards the container's memory limit.
+const WRITABLE_FOLDER: &str = "rw,nosuid,nodev,mode=1777,size=1g";
+
+/// Make the container's root filesystem read-only, except for the folders in
+/// `root`. A folder a volume is mounted on already is one.
+fn make_root_read_only(root: &ReadOnlyRoot, host: &mut HostConfig) {
+    // `source:target[:options]`; Docker's targets are absolute paths.
+    let mounted: Vec<&str> = host
+        .binds
+        .iter()
+        .flatten()
+        .filter_map(|bind| bind.split(':').nth(1))
+        .map(|target| target.trim_end_matches('/'))
+        .collect();
+    let folders = root
+        .writable()
+        .filter(|path| !mounted.contains(path))
+        .map(|path| (path.to_string(), WRITABLE_FOLDER.to_string()))
+        .collect();
+    host.readonly_rootfs = Some(true);
+    host.tmpfs = Some(folders);
 }
 
 pub fn restart_policy_name(policy: RestartPolicy) -> RestartPolicyNameEnum {
@@ -213,7 +242,7 @@ pub fn container_create_body(
     // project); admission refuses them for every other kind, and a
     // sandbox or function that somehow carried one still gets none.
     let mut hardened = match spec.security {
-        SecurityProfile::Data => data_host_config(binds),
+        SecurityProfile::Data => data_host_config(&spec.image, binds),
         SecurityProfile::Trusted | SecurityProfile::HostPrivileged => {
             hardened_host_config_with_capabilities(binds, &spec.capabilities)
         }
@@ -221,6 +250,9 @@ pub fn container_create_body(
     };
     if let Some(pids) = spec.limits.pids {
         hardened.pids_limit = Some(pids);
+    }
+    if let Some(root) = &spec.read_only_root {
+        make_root_read_only(root, &mut hardened);
     }
     let host_config = HostConfig {
         port_bindings: Some(port_bindings),
@@ -243,6 +275,20 @@ pub fn container_create_body(
         ..hardened
     };
 
+    // The identity labels are always in the request: Docker would otherwise
+    // take them from the image, and an image must not say whose it is.
+    let mut labels: HashMap<String, String> = spec.labels.clone().into_iter().collect();
+    let owner_is_known = spec.owner.id != 0;
+    if owner_is_known {
+        labels
+            .entry(temps_workload::labels::KIND.to_string())
+            .or_insert_with(|| spec.owner.kind.as_str().to_string());
+        labels
+            .entry(temps_workload::labels::OWNER_ID.to_string())
+            .or_insert_with(|| spec.owner.id.to_string());
+    }
+    temps_workload::labels::pin_identity(&mut labels);
+
     ContainerCreateBody {
         image: Some(spec.image.clone()),
         env: Some(spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect()),
@@ -252,7 +298,7 @@ pub fn container_create_body(
         entrypoint: docker_entrypoint_override(spec.entrypoint.as_deref()),
         working_dir: spec.workdir.clone(),
         user: spec.user.clone(),
-        labels: (!spec.labels.is_empty()).then(|| spec.labels.clone().into_iter().collect()),
+        labels: Some(labels),
         ..Default::default()
     }
 }
@@ -368,11 +414,45 @@ impl DockerDriver {
             .iter()
             .map(|file| (file.name.clone(), file.value.clone()))
             .collect();
-        let owner = secrets::image_owner(&self.docker, &spec.image).await;
-        secrets::write_secrets_to_host_dir(&dir, &files, Some(owner))
-            .map_err(|e| secrets_error(format!("write host dir {}: {e}", dir.display())))?;
+        let owner = secrets::image_owner(&self.docker, &spec.image)
+            .await
+            .map_err(|e| secrets_error(e.to_string()))?;
+        if let Err(e) = secrets::write_secrets_to_host_dir(&dir, &files, Some(owner)) {
+            self.remove_secrets_without_container(&spec.name, &dir)
+                .await;
+            return Err(secrets_error(format!(
+                "write host dir {}: {e}",
+                dir.display()
+            )));
+        }
         let bind = secrets::secrets_bind(&dir);
         Ok(Some((dir, bind)))
+    }
+
+    /// After a create that failed: remove `dir`, the secret files written for
+    /// container `name`, unless a container of that name exists. The create
+    /// may have failed because the name was taken, and then the directory is
+    /// mounted in that container. When Docker cannot say, the files stay: the
+    /// next create of the same name replaces them, and its removal deletes
+    /// them.
+    pub async fn remove_secrets_without_container(&self, name: &str, dir: &std::path::Path) {
+        match self
+            .docker
+            .inspect_container(name, None::<InspectContainerOptions>)
+            .await
+        {
+            Err(e) if is_not_found(&e) => secrets::remove_secrets_dir(dir),
+            Ok(_) => tracing::debug!(
+                container = %name,
+                "keeping the secret files of the container that already has this name"
+            ),
+            Err(e) => tracing::warn!(
+                container = %name,
+                error = %e,
+                "keeping the secret files of a failed create: Docker did not say whether the \
+                 container exists"
+            ),
+        }
     }
 
     /// The secrets directory of instance `name`, when this driver has one.
@@ -618,7 +698,7 @@ impl RuntimeDriver for DockerDriver {
             Ok(handle) => handle,
             Err(error) => {
                 if let Some((dir, _)) = &secrets {
-                    secrets::remove_secrets_dir(dir);
+                    self.remove_secrets_without_container(&spec.name, dir).await;
                 }
                 return Err(error);
             }
@@ -880,485 +960,4 @@ fn docker_entrypoint_override(entrypoint: Option<&[String]>) -> Option<Vec<Strin
 }
 
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn container_dns_search_is_internal_only() {
-        let mut attach = Attachments::default();
-        attach.network.dns = Some(vec!["10.0.0.1".into()]);
-        let body = container_create_body(&spec(), &attach, vec![]);
-        let host = body.host_config.unwrap();
-        assert_eq!(host.dns_search, Some(vec!["temps.local".into()]));
-    }
-
-    #[tokio::test]
-    async fn entrypoint_override_inherits_image_command() {
-        use serde_json::json;
-        use temps_docker_capture::{FakeDocker, Method};
-
-        for entrypoint in [vec![], vec!["/custom-entrypoint".into()]] {
-            for command in [None, Some(vec!["explicit-command".into()])] {
-                let fake = FakeDocker::start().await.unwrap();
-                fake.allow_create("shop-production-31");
-                fake.respond(
-                    Method::GET,
-                    "/images/",
-                    200,
-                    json!({"Config": {"Cmd": ["image-command", "argument with spaces"]}}),
-                );
-                let mut s = spec();
-                s.entrypoint = Some(entrypoint.clone());
-                s.command = command.clone();
-                DockerDriver::new(fake.docker())
-                    .create(&s, &attach())
-                    .await
-                    .unwrap();
-                let creates = fake.creates();
-                assert_eq!(creates[0].body["Image"], s.image);
-                assert_eq!(
-                    creates[0].body["Cmd"],
-                    command.map_or(
-                        json!(["image-command", "argument with spaces"]),
-                        |cmd| json!(cmd)
-                    )
-                );
-                assert_eq!(
-                    fake.calls()
-                        .iter()
-                        .filter(|c| c.path.starts_with("/images/"))
-                        .count(),
-                    usize::from(s.command.is_none()),
-                    "only inspect when inheriting CMD with an entrypoint override"
-                );
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn entrypoint_override_stops_before_create_if_image_inspection_fails() {
-        let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
-        fake.allow_create("shop-production-31");
-        let root = tempfile::tempdir().unwrap();
-        let mut s = spec();
-        s.entrypoint = Some(vec![]);
-        s.secret_files.push(temps_workload::SecretFile {
-            name: "API_TOKEN".into(),
-            value: "seeded-token-value".into(),
-        });
-        let error = DockerDriver::new(fake.docker())
-            .with_secrets_root(root.path())
-            .create(&s, &attach())
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("inspect"), "{error}");
-        assert!(
-            !root.path().join(&s.name).exists(),
-            "failed inspection must clean up secrets"
-        );
-        assert!(
-            fake.creates().is_empty(),
-            "do not start with a silently missing command"
-        );
-    }
-
-    #[test]
-    fn dockerfile_entrypoint_inheritance_override_and_reset() {
-        for (entrypoint, expected) in [
-            (None, None),
-            (Some(vec![]), Some(vec![String::new()])),
-            (
-                Some(vec!["/bin/sh".into(), "-c".into()]),
-                Some(vec!["/bin/sh".into(), "-c".into()]),
-            ),
-        ] {
-            let mut spec = spec();
-            spec.command = Some(vec!["printf '%s' 'argument with spaces'".into()]);
-            spec.entrypoint = entrypoint;
-            let body = container_create_body(&spec, &attach(), vec![]);
-            assert_eq!(body.cmd, spec.command);
-            assert_eq!(body.entrypoint, expected);
-        }
-    }
-
-    use super::*;
-    use std::collections::BTreeMap;
-    use temps_workload::{
-        InstanceLimits, NetworkAttachment, PortBinding, SecurityProfile, WorkloadKind, WorkloadRef,
-    };
-
-    fn spec() -> InstanceSpec {
-        InstanceSpec {
-            owner: WorkloadRef::new(WorkloadKind::Deployment, 31),
-            name: "shop-production-31".into(),
-            image: "registry.example.test/shop/web:4f2a9c1".into(),
-            platform: None,
-            env: vec![("PORT".into(), "3000".into())],
-            secret_files: vec![],
-            command: None,
-            entrypoint: None,
-            workdir: None,
-            user: None,
-            ports: vec![PortBinding {
-                container_port: 3000,
-                protocol: PortProtocol::Tcp,
-                host_ip: "127.0.0.1".into(),
-                host_port: None,
-            }],
-            restart: RestartPolicy::OnFailure,
-            limits: InstanceLimits {
-                nano_cpus: Some(500_000_000),
-                memory_bytes: Some(512 * 1024 * 1024),
-                memory_swap_bytes: Some(512 * 1024 * 1024),
-                pids: None,
-                disk_mb: None,
-                ..InstanceLimits::default()
-            },
-            log_rotation: Some(LogRotation {
-                max_size: "50m".into(),
-                max_file: 3,
-            }),
-            labels: BTreeMap::from([("sh.temps.deploy_id".into(), "31".into())]),
-            security: SecurityProfile::Trusted,
-            capabilities: vec![],
-        }
-    }
-
-    fn attach() -> Attachments {
-        Attachments {
-            network: NetworkAttachment {
-                primary: Some("temps-app-network".into()),
-                ..Default::default()
-            },
-            volumes: vec!["temps-vol-1:/data".into()],
-        }
-    }
-
-    /// A deployment resolves the host by `host.docker.internal` on Linux
-    /// too, which is where its `TEMPS_API_URL` points without an external
-    /// URL; a sandbox does not get the entry.
-    #[test]
-    fn deployments_resolve_the_host_gateway_and_sandboxes_do_not() {
-        let body = container_create_body(&spec(), &attach(), vec![]);
-        let host_config = body.host_config.expect("host config");
-        assert_eq!(
-            host_config.extra_hosts,
-            Some(vec!["host.docker.internal:host-gateway".to_string()])
-        );
-
-        let mut sandbox = spec();
-        sandbox.security = SecurityProfile::Untrusted;
-        let body = container_create_body(&sandbox, &attach(), vec![]);
-        assert_eq!(body.host_config.expect("host config").extra_hosts, None);
-
-        let mut shared = attach();
-        shared.network.primary = Some("container:sidecar".into());
-        let body = container_create_body(&spec(), &shared, vec![]);
-        assert_eq!(body.host_config.expect("host config").extra_hosts, None);
-    }
-
-    /// The node's own entries (the PostgreSQL HA primary endpoint) reach a
-    /// deployment's `/etc/hosts` after the host gateway, and never a sandbox
-    /// or a container sharing another's namespace.
-    #[test]
-    fn a_deployment_gets_the_nodes_host_entries() {
-        let mut with_endpoint = attach();
-        with_endpoint.network.hosts = vec!["temps-node.internal:172.18.0.1".to_string()];
-        let body = container_create_body(&spec(), &with_endpoint, vec![]);
-        assert_eq!(
-            body.host_config.expect("host config").extra_hosts,
-            Some(vec![
-                "host.docker.internal:host-gateway".to_string(),
-                "temps-node.internal:172.18.0.1".to_string(),
-            ])
-        );
-
-        let mut sandbox = spec();
-        sandbox.security = SecurityProfile::Untrusted;
-        let body = container_create_body(&sandbox, &with_endpoint, vec![]);
-        assert_eq!(body.host_config.expect("host config").extra_hosts, None);
-        let mut data = spec();
-        data.security = SecurityProfile::Data;
-        let body = container_create_body(&data, &with_endpoint, vec![]);
-        assert_eq!(body.host_config.expect("host config").extra_hosts, None);
-    }
-
-    /// Creates `spec` against a daemon answering the default bridge network
-    /// inspect as given, and returns the request's `ExtraHosts` and how often
-    /// the network was inspected.
-    async fn extra_hosts_created(
-        spec: &InstanceSpec,
-        bridge: Option<(u16, serde_json::Value)>,
-    ) -> (serde_json::Value, usize) {
-        use temps_docker_capture::{FakeDocker, Method};
-
-        let fake = FakeDocker::start().await.unwrap();
-        fake.allow_create(&spec.name);
-        if let Some((status, body)) = bridge {
-            fake.respond(Method::GET, "/networks/bridge", status, body);
-        }
-        DockerDriver::new(fake.docker())
-            .create(spec, &attach())
-            .await
-            .unwrap();
-        let creates = fake.creates();
-        assert_eq!(creates.len(), 1);
-        let inspects = fake
-            .calls()
-            .iter()
-            .filter(|call| call.path == "/networks/bridge")
-            .count();
-        (
-            creates[0].body["HostConfig"]["ExtraHosts"].clone(),
-            inspects,
-        )
-    }
-
-    /// With `"bridge": "none"` Docker refuses to start a container carrying
-    /// the entry, so every deployment would fail.
-    #[tokio::test]
-    async fn the_host_gateway_is_left_out_when_the_default_bridge_is_disabled() {
-        let absent = Some((
-            404,
-            serde_json::json!({ "message": "network bridge not found" }),
-        ));
-        for security in [SecurityProfile::Trusted, SecurityProfile::HostPrivileged] {
-            let mut deployment = spec();
-            deployment.security = security;
-            let (hosts, inspects) = extra_hosts_created(&deployment, absent.clone()).await;
-            assert_eq!(hosts, serde_json::Value::Null, "{security:?}");
-            assert_eq!(inspects, 1, "{security:?}");
-        }
-    }
-
-    /// Only a definite "no such network" drops the entry.
-    #[tokio::test]
-    async fn the_host_gateway_is_kept_when_the_default_bridge_is_there_or_unknown() {
-        for bridge in [
-            None,
-            Some((500, serde_json::json!({ "message": "daemon is busy" }))),
-            Some((403, serde_json::json!({ "message": "not allowed" }))),
-            Some((200, serde_json::json!([]))),
-        ] {
-            let (hosts, _) = extra_hosts_created(&spec(), bridge.clone()).await;
-            assert_eq!(
-                hosts,
-                serde_json::json!([DEPLOYMENT_HOST_GATEWAY]),
-                "{bridge:?}"
-            );
-        }
-    }
-
-    /// Nothing to resolve means nothing to ask the daemon.
-    #[tokio::test]
-    async fn a_container_without_the_host_gateway_never_inspects_the_bridge() {
-        for security in [SecurityProfile::Untrusted, SecurityProfile::Data] {
-            let mut other = spec();
-            other.security = security;
-            let (hosts, inspects) = extra_hosts_created(&other, None).await;
-            assert_eq!(hosts, serde_json::Value::Null, "{security:?}");
-            assert_eq!(inspects, 0, "{security:?}");
-        }
-    }
-
-    #[test]
-    fn the_body_is_hardened_and_carries_the_spec() {
-        let body = container_create_body(
-            &spec(),
-            &attach(),
-            vec!["/srv/secrets/x:/run/secrets:ro".into()],
-        );
-        let host = body.host_config.as_ref().unwrap();
-        assert_eq!(host.cap_drop, Some(vec!["ALL".into()]));
-        assert_eq!(
-            host.security_opt,
-            Some(vec!["no-new-privileges:true".into()])
-        );
-        assert_eq!(host.pids_limit, Some(DEFAULT_PIDS_LIMIT));
-        assert_eq!(host.init, Some(true));
-        assert_eq!(
-            host.binds,
-            Some(vec![
-                "/srv/secrets/x:/run/secrets:ro".into(),
-                "temps-vol-1:/data".into()
-            ]),
-            "caller binds first, volumes after; none dropped"
-        );
-        assert_eq!(host.network_mode.as_deref(), Some("temps-app-network"));
-        assert_eq!(host.memory, host.memory_swap, "swap is disabled");
-        assert_eq!(body.env, Some(vec!["PORT=3000".into()]));
-        assert_eq!(body.exposed_ports, Some(vec!["3000/tcp".into()]));
-        let binding = &host.port_bindings.as_ref().unwrap()["3000/tcp"]
-            .as_ref()
-            .unwrap()[0];
-        assert_eq!(binding.host_ip.as_deref(), Some("127.0.0.1"));
-        assert_eq!(binding.host_port, None, "Docker picks the port");
-    }
-
-    #[test]
-    fn the_default_body_adds_no_capability() {
-        let body = container_create_body(&spec(), &attach(), vec![]);
-        let host = body.host_config.unwrap();
-        assert_eq!(host.cap_add, None);
-        assert_eq!(host.privileged, None);
-        assert_eq!(hardened_host_config(vec![]).cap_add, None);
-    }
-
-    #[test]
-    fn an_allowed_capability_is_added_and_every_other_hardening_stays() {
-        let mut s = spec();
-        s.capabilities = vec![
-            ContainerCapability::NetBindService,
-            ContainerCapability::NetBindService,
-        ];
-        for security in [SecurityProfile::Trusted, SecurityProfile::HostPrivileged] {
-            s.security = security;
-            let host = container_create_body(&s, &attach(), vec![])
-                .host_config
-                .unwrap();
-            assert_eq!(
-                host.cap_add,
-                Some(vec!["NET_BIND_SERVICE".into()]),
-                "{security:?}"
-            );
-            assert_eq!(host.cap_drop, Some(vec!["ALL".into()]));
-            assert_eq!(
-                host.security_opt,
-                Some(vec!["no-new-privileges:true".into()]),
-                "no-new-privileges is kept"
-            );
-            assert_eq!(host.pids_limit, Some(DEFAULT_PIDS_LIMIT));
-            assert_eq!(host.init, Some(true));
-            assert_eq!(host.privileged, None);
-        }
-    }
-
-    #[test]
-    fn capabilities_are_ignored_for_sandboxes_and_databases() {
-        let mut s = spec();
-        s.capabilities = vec![ContainerCapability::NetBindService];
-        for security in [SecurityProfile::Untrusted, SecurityProfile::Data] {
-            s.security = security;
-            let host = container_create_body(&s, &attach(), vec![])
-                .host_config
-                .unwrap();
-            assert_eq!(host.cap_add, None, "{security:?}");
-        }
-    }
-
-    #[test]
-    fn a_spec_pids_cap_overrides_the_default_and_empty_labels_are_omitted() {
-        let mut s = spec();
-        s.limits.pids = Some(2048);
-        s.labels.clear();
-        let body = container_create_body(&s, &Attachments::default(), vec![]);
-        assert_eq!(body.host_config.as_ref().unwrap().pids_limit, Some(2048));
-        assert_eq!(body.labels, None);
-        assert_eq!(body.host_config.as_ref().unwrap().binds, None);
-    }
-
-    #[test]
-    fn secret_values_never_reach_the_request() {
-        let mut s = spec();
-        s.secret_files.push(temps_workload::SecretFile {
-            name: "API_TOKEN".into(),
-            value: "seeded-token-value".into(),
-        });
-        let body = container_create_body(&s, &attach(), vec![]);
-        let json = serde_json::to_string(&body).unwrap();
-        assert!(!json.contains("seeded-token-value"), "{json}");
-    }
-
-    #[test]
-    fn restart_policies_map_one_to_one() {
-        assert_eq!(
-            restart_policy_name(RestartPolicy::Never),
-            RestartPolicyNameEnum::NO
-        );
-        assert_eq!(
-            restart_policy_name(RestartPolicy::Always),
-            RestartPolicyNameEnum::ALWAYS
-        );
-        assert_eq!(
-            restart_policy_name(RestartPolicy::OnFailure),
-            RestartPolicyNameEnum::ON_FAILURE
-        );
-        assert_eq!(
-            restart_policy_name(RestartPolicy::UnlessStopped),
-            RestartPolicyNameEnum::UNLESS_STOPPED
-        );
-    }
-
-    #[tokio::test]
-    async fn secret_files_are_written_privately_and_bound_read_only() {
-        let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
-        fake.allow_create("shop-production-31");
-        let root = tempfile::tempdir().unwrap();
-        let driver = DockerDriver::new(fake.docker()).with_secrets_root(root.path());
-        let mut s = spec();
-        s.secret_files.push(temps_workload::SecretFile {
-            name: "API_TOKEN".into(),
-            value: "seeded-token-value".into(),
-        });
-        let handle = driver.create(&s, &attach()).await.expect("created");
-
-        let dir = root.path().join("shop-production-31");
-        assert_eq!(
-            std::fs::read_to_string(dir.join("API_TOKEN")).unwrap(),
-            "seeded-token-value"
-        );
-        let create = &fake.creates()[0];
-        let body = serde_json::to_string(&create.body).unwrap();
-        assert!(
-            body.contains(&format!("{}:/run/secrets:ro", dir.display())),
-            "{body}"
-        );
-        assert!(!body.contains("seeded-token-value"), "{body}");
-
-        driver.remove(&handle, true).await.expect("removed");
-        assert!(!dir.exists(), "removing the instance removes its secrets");
-    }
-
-    #[tokio::test]
-    async fn a_failed_create_leaves_no_secrets_behind() {
-        let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
-        let root = tempfile::tempdir().unwrap();
-        let driver = DockerDriver::new(fake.docker()).with_secrets_root(root.path());
-        let mut s = spec();
-        s.secret_files.push(temps_workload::SecretFile {
-            name: "API_TOKEN".into(),
-            value: "v".into(),
-        });
-        driver.create(&s, &attach()).await.unwrap_err();
-        assert!(!root.path().join("shop-production-31").exists());
-    }
-
-    #[tokio::test]
-    async fn the_trait_create_refuses_secret_files_it_cannot_place() {
-        let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
-        let driver = DockerDriver::new(fake.docker());
-        let mut s = spec();
-        s.secret_files.push(temps_workload::SecretFile {
-            name: "API_TOKEN".into(),
-            value: "v".into(),
-        });
-        let err = driver.create(&s, &attach()).await.unwrap_err();
-        assert!(matches!(err, DriverError::Secrets { .. }), "{err}");
-        assert!(fake.creates().is_empty(), "nothing reached Docker");
-    }
-
-    #[tokio::test]
-    async fn create_errors_name_the_instance_and_the_driver() {
-        let fake = temps_docker_capture::FakeDocker::start().await.unwrap();
-        let driver = DockerDriver::new(fake.docker());
-        let err = driver.create(&spec(), &attach()).await.unwrap_err();
-        let text = err.to_string();
-        assert!(
-            text.starts_with("driver 'docker' failed to create instance 'shop-production-31'"),
-            "{text}"
-        );
-        assert_eq!(fake.creates().len(), 1);
-        assert_eq!(
-            fake.creates()[0].name.as_deref(),
-            Some("shop-production-31")
-        );
-    }
-}
+mod tests;

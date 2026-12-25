@@ -42,6 +42,10 @@ pub struct Model {
     pub is_active: bool,
     pub expires_at: Option<DBDateTime>,
     pub last_used_at: Option<DBDateTime>,
+    /// When the secret was last rotated. `NULL` for a token never rotated:
+    /// its secret is as old as the token. Rotation clears `last_used_at`, so
+    /// this is what a token not used since counts from.
+    pub rotated_at: Option<DBDateTime>,
     pub created_at: DBDateTime,
     pub updated_at: DBDateTime,
     /// User who created this token
@@ -50,6 +54,11 @@ pub struct Model {
     /// `TEMPS_API_TOKEN`). Such a token is never reused for a deployment, and
     /// is revoked when the sandbox is destroyed. `NULL` for every other token.
     pub sandbox_id: Option<i32>,
+    /// Whether this is the token the deploy pipeline minted and injects into
+    /// deployments as `TEMPS_API_TOKEN`. The pipeline reuses only such a
+    /// token and respects its state: once revoked or expired it injects
+    /// nothing rather than minting a replacement. Defaults to `false`.
+    pub auto_injected: bool,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

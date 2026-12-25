@@ -56,6 +56,40 @@ pub fn resolve_installation_secrets(
     resolve_installation_secrets_with(data_dir, |name| values.get(name).cloned().flatten())
 }
 
+/// Where this process reads the installation key from, as
+/// [`resolve_installation_secrets`] resolves it, without creating it and
+/// without returning its value. `None` before a first start has generated
+/// the key in the data directory.
+pub fn installation_key_source(
+    data_dir: &Path,
+) -> Result<Option<SecretSource>, ConfigServiceError> {
+    let values = [STATELESS_ENV, ENCRYPTION_KEY_ENV, ENCRYPTION_KEY_FILE_ENV]
+        .into_iter()
+        .map(|name| read_environment(name).map(|value| (name, value)))
+        .collect::<Result<std::collections::HashMap<_, _>, _>>()?;
+    installation_key_source_with(data_dir, |name| values.get(name).cloned().flatten())
+}
+
+fn installation_key_source_with(
+    data_dir: &Path,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<Option<SecretSource>, ConfigServiceError> {
+    let stateless = parse_stateless(env(STATELESS_ENV).as_deref())?;
+    let located = locate_secret(
+        data_dir,
+        ENCRYPTION_KEY_FILE,
+        ENCRYPTION_KEY_ENV,
+        ENCRYPTION_KEY_FILE_ENV,
+        stateless,
+        &env,
+        validate_encryption_key,
+    )?;
+    Ok(match located {
+        InspectedSecret::Found { source, .. } => Some(source),
+        InspectedSecret::NotCreatedYet { .. } => None,
+    })
+}
+
 #[allow(
     clippy::disallowed_methods,
     reason = "bootstrap: the auth secret and encryption key are needed before the database exists (the key decrypts its rows)"
@@ -447,6 +481,66 @@ mod tests {
             .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
             .collect::<HashMap<_, _>>();
         resolve_installation_secrets_with(data_dir, |name| values.get(name).cloned())
+    }
+
+    fn key_source(
+        data_dir: &Path,
+        values: &[(&str, &str)],
+    ) -> Result<Option<SecretSource>, ConfigServiceError> {
+        let values = values
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect::<HashMap<_, _>>();
+        installation_key_source_with(data_dir, |name| values.get(name).cloned())
+    }
+
+    #[test]
+    fn the_key_source_names_where_the_key_is_read_and_never_creates_it() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        // Nothing generated yet: no source, and looking creates nothing.
+        assert_eq!(key_source(dir.path(), &[]).expect("no key yet"), None);
+        assert!(!dir.path().join(ENCRYPTION_KEY_FILE).exists());
+
+        resolve(dir.path(), &[]).expect("generate local secrets");
+        assert_eq!(
+            key_source(dir.path(), &[]).expect("local key"),
+            Some(SecretSource::DataDir {
+                path: dir.path().join(ENCRYPTION_KEY_FILE)
+            })
+        );
+
+        // An injected value wins over the file in the data directory.
+        let key = "d".repeat(64);
+        assert_eq!(
+            key_source(dir.path(), &[(ENCRYPTION_KEY_ENV, &key)]).expect("environment key"),
+            Some(SecretSource::Environment {
+                variable: ENCRYPTION_KEY_ENV
+            })
+        );
+        let injected = dir.path().join("injected-encryption");
+        fs::write(&injected, &key).expect("write encryption key");
+        assert_eq!(
+            key_source(
+                dir.path(),
+                &[(ENCRYPTION_KEY_FILE_ENV, &injected.to_string_lossy())]
+            )
+            .expect("file key"),
+            Some(SecretSource::InjectedFile {
+                variable: ENCRYPTION_KEY_FILE_ENV,
+                path: injected,
+            })
+        );
+    }
+
+    #[test]
+    fn the_key_source_reports_a_misconfigured_key_instead_of_a_source() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let error = key_source(dir.path(), &[(STATELESS_ENV, "true")])
+            .expect_err("a stateless start without a key has no source");
+        assert!(matches!(
+            error,
+            ConfigServiceError::MissingStatelessSecret { .. }
+        ));
     }
 
     #[test]

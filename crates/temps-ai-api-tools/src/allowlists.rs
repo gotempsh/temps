@@ -99,6 +99,10 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // (the *_value reveal endpoints are intentionally excluded)
     "get_environments",
     "get_environment",
+    // Whether this server's host policy refuses container exec whatever the
+    // environment's setting says (ADR-135), EnvironmentsRead: a boolean and
+    // the reason, no machine list and no secrets.
+    "get_container_exec_availability",
     "get_environment_domains",
     "get_environment_crons",
     // Where a Compose stack lives, drift and a pending move: node ids
@@ -188,6 +192,9 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // database in order to link or inspect it.
     "list_services",
     "get_service_health_status",
+    // Whether the service's WAL archiving alarms would reach anyone: booleans,
+    // a reason and a console path. No destination or credential is returned.
+    "getWalAlarmCoverage",
     "list_service_health_statuses",
     "get_service_stats",
     "get_service_runtime",
@@ -767,6 +774,9 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // The running release tag and build string, so the assistant can say
     // which version answers. No secrets.
     "get_platform_version",
+    // The database and helper images this release runs, by digest. Public
+    // image names, no secrets.
+    "list_release_images",
     // Which subsystems this process actually provides (serve profile plus a
     // boolean per capability). No secrets, and it is what lets the assistant
     // answer "why can't I create a database here?" with the real reason
@@ -778,6 +788,10 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // disk, Docker, who holds ports 80/443, its addresses and Tailscale
     // status. Hardware and network facts only, no secrets.
     "get_host_facts",
+    // Which roles run on which machines, and whether workloads share a
+    // machine with the installation key (ADR-134). It names where the key
+    // was read from, never the key, a path or the database URL.
+    "get_topology",
     // The first-run record: which welcome steps are done or left for later
     // and the default way projects are reached. No secrets.
     "get_onboarding",
@@ -802,6 +816,10 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // before responding — the actual provider API key is replaced with "***".
     "get_dns_provider",
     "list_dns_providers",
+    // Registry logins: `password` has no field in the response, only
+    // `has_password`.
+    "get_registry_login",
+    "list_registry_logins",
     // Cloudflare Access tokens (ADR 065 D9): the token is never returned,
     // `api_token` is always "***".
     "list_access_providers",
@@ -1083,9 +1101,16 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "list_dns_queries",
     "dns_traffic",
     "NodeCapabilityGet",
+    // Which nodes are reached without mutual TLS and whether the shared join
+    // token is still accepted (ADR-020 rollout phase B): node names, booleans
+    // and setting names, never the token or its hash. SettingsRead.
+    "NodeTransportStatusGet",
     "NodeDockerDiskUsageGet",
     "admin_list_nodes",
     "admin_get_node",
+    // What each machine's host policy file refuses (ADR-135), SettingsRead:
+    // capability and Compose check names and machine names, no secrets.
+    "get_host_policy",
     "admin_list_node_containers",
     "admin_drain_status",
     "admin_get_node_public_ingress_settings",
@@ -1096,12 +1121,20 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "get_feature_maturity",
     "get_geo_database_status",
     "get_telemetry_settings",
+    // Every address Temps contacts itself, why, and what stops it: a
+    // declared list, no credential.
+    "get_outbound_connections",
+    // Names of rules nothing enforces; what they say is not in it.
+    "get_unenforced_rules",
     "get_cloud_ai_capability",
     "get_cloud_capability",
     "get_cloud_status",
     // Databases and notifications
     "get_query_container_info",
     "get_notification_delivery_coverage",
+    // Which security notifications are on and whether they reach anyone; no
+    // secret in the response.
+    "get_security_notifications",
     // ── Workload plane (ADR-055): placement, volumes, node resources,
     //    workload modes and network policy, read only ──
     "admin_environment_pinning_recommendation",
@@ -1114,6 +1147,13 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "admin_get_node_build_limits",
     "admin_list_environment_volumes",
     "get_effective_policy",
+    // The same answer for one environment, for a caller with access to its
+    // project (EnvironmentsRead, narrowed to the project): profile, rules and
+    // whether the nodes it runs on enforce them. No credential.
+    "get_environment_network_policy",
+    // The egress profile new environments start with and whether every node
+    // enforces it. SettingsRead; no credential.
+    "get_network_policy_settings",
     // Which projects may call a project's internal addresses (ADR 101):
     // project and environment ids, names and a description, no credential.
     // ProjectsRead on the project, narrowed to it.
@@ -1136,6 +1176,16 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "list_egress_records",
     "get_environment_egress_recording",
     "list_environment_egress_records",
+    // The image an environment follows in a registry and how its last scan
+    // went (ADR-140): repository, policy, the tag and digest it resolved, and
+    // the registry's error when a scan failed. No credential is in it.
+    // Changing what is followed is withheld (see `EXCLUDED`).
+    "get_image_source",
+    // How an environment's containers receive credential-like variables
+    // (ADR-137): the mode, whether files can be selected and why not. A
+    // setting, never a variable's name or value. Changing it is withheld
+    // (see `EXCLUDED`).
+    "get_environment_credential_delivery",
     "get_ingress_settings",
     "get_rule",
     "get_workload_mode",
@@ -1240,6 +1290,10 @@ pub const AI_WRITE_ALLOWLIST: &[&str] = &[
     // runs it, never a permission mode, and the handler still requires an
     // instance administrator. Narrowing back is an ordinary confirmed write.
     "update_container_security",
+    // Loosening it needs the owner's confirmation, as above.
+    "update_read_only_root",
+    // Accepting images that run as root again needs it too.
+    "update_refuse_root_images",
     // ── Identical builds (reversible: `parallel` is today's behaviour) ──
     "update_identical_builds",
     // ── Container runtime control (reversible) ──
@@ -2036,6 +2090,7 @@ mod tests {
             "reveal_service_parameter",
             "reveal_service_environment_variables",
             "get_environment_variable_value",
+            "get_environment_variable_values",
             "get_resolved_environment_variable_value",
             "get_container_environment_variable",
             "get_service_environment_variable",

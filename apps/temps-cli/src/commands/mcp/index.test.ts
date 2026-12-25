@@ -3,7 +3,16 @@
 
 import { afterEach, beforeEach, describe, expect, test, spyOn } from 'bun:test'
 import { TOKEN_ENV_VAR } from './clients/codex.js'
-import { codexTokenExportLine, formatMcpAccess, mintedKeyName, originOf, registerMcpCommands } from './index.js'
+import {
+  codexTokenExportLine,
+  formatMcpAccess,
+  mcpAddLine,
+  mcpRemoveLine,
+  mintedKeyExpiryNotice,
+  mintedKeyName,
+  originOf,
+  registerMcpCommands,
+} from './index.js'
 import * as ledger from './minted-keys.js'
 import { keyDigest, type MintedKey } from './minted-keys.js'
 
@@ -39,6 +48,100 @@ afterEach(() => {
 // prefix, or host-only match -- otherwise a mistyped, malicious, or
 // scheme-downgraded URL could be treated as matching a saved, trusted
 // context and inherit its credential.
+describe('mintedKeyExpiryNotice', () => {
+  const NOW = new Date('2026-12-20T12:00:00Z')
+  const EXPIRES = '2027-03-20T12:00:00Z'
+  const INSTANCE = 'https://temps.example.test'
+
+  test("a plugin's key is renewed by removing and adding the plugin's own entry, not the Temps one", () => {
+    const notice = mintedKeyExpiryNotice(
+      { clientId: 'claude-code', plugin: 'notes', url: 'https://other.example.test' },
+      EXPIRES,
+      INSTANCE,
+      NOW,
+    )
+    expect(notice).toContain(
+      'run temps mcp remove claude-code --plugin notes, then temps mcp add claude-code --plugin notes --url https://other.example.test',
+    )
+  })
+
+  test('the Temps entry of the default instance is renewed with neither --plugin nor --url', () => {
+    const notice = mintedKeyExpiryNotice({ clientId: 'cursor' }, EXPIRES, INSTANCE, NOW)
+    expect(notice).toContain('run temps mcp remove cursor, then temps mcp add cursor')
+    expect(notice).not.toContain('--plugin')
+    expect(notice).not.toContain('--url')
+  })
+
+  test('a key cut short by the login that created it is renewed after a new login', () => {
+    const notice = mintedKeyExpiryNotice({ clientId: 'cursor' }, '2027-01-10T12:00:00Z', INSTANCE, NOW)
+    expect(notice).toContain('with this login')
+    expect(notice).toContain('run temps login https://temps.example.test, then temps mcp remove cursor, then temps mcp add cursor')
+    expect(mintedKeyExpiryNotice({ clientId: 'cursor' }, EXPIRES, INSTANCE, NOW)).not.toContain('temps login')
+  })
+
+  test("a key cut short by the server's longest lifetime says so, and is renewed after a new login", () => {
+    const thirtyDays = '2027-01-19T12:00:00Z'
+    const notice = mintedKeyExpiryNotice({ clientId: 'cursor' }, thirtyDays, INSTANCE, NOW, 30)
+    expect(notice).toContain('the longest this server allows (30 days)')
+    // The same limit holds the login, which may end with the key: renewed
+    // with that login, the new key would end on the same day.
+    expect(notice).toContain('run temps login https://temps.example.test, then temps mcp remove cursor, then temps mcp add cursor')
+    expect(notice).not.toContain('with this login')
+    // The login ends before the server's limit.
+    expect(mintedKeyExpiryNotice({ clientId: 'cursor' }, thirtyDays, INSTANCE, NOW, 45)).toContain('with this login')
+    // A limit of exactly the default life holds the login as well.
+    const ninety = mintedKeyExpiryNotice({ clientId: 'cursor' }, EXPIRES, INSTANCE, NOW, 90)
+    expect(ninety).toContain('the longest this server allows (90 days)')
+    expect(ninety).toContain('run temps login https://temps.example.test, then')
+    // Made with a login some hours old, the key ends with that login.
+    const olderLogin = mintedKeyExpiryNotice({ clientId: 'cursor' }, '2027-03-20T02:00:00Z', INSTANCE, NOW, 90)
+    expect(olderLogin).toContain('with this login')
+    expect(olderLogin).toContain('run temps login https://temps.example.test, then')
+    // A limit past the default life cuts nothing short.
+    expect(mintedKeyExpiryNotice({ clientId: 'cursor' }, EXPIRES, INSTANCE, NOW, 365)).not.toContain('longest')
+  })
+
+  test('a key with no expiry, or an unreadable one, has no notice', () => {
+    expect(mintedKeyExpiryNotice({ clientId: 'cursor' }, null, INSTANCE)).toBeNull()
+    expect(mintedKeyExpiryNotice({ clientId: 'cursor' }, 'not a date', INSTANCE)).toBeNull()
+  })
+
+  test("a plugin's entry is removed with --plugin", () => {
+    expect(mcpRemoveLine({ clientId: 'cursor', plugin: 'notes' })).toBe('temps mcp remove cursor --plugin notes')
+    expect(mcpRemoveLine({ clientId: 'cursor' })).toBe('temps mcp remove cursor')
+  })
+
+  test('a bridge install is renewed with its deploy folders, so it does not come back over plain HTTP', () => {
+    const notice = mintedKeyExpiryNotice(
+      {
+        clientId: 'claude-code',
+        url: 'https://temps.example.test',
+        deployFolders: ['/home/dev/code', '/home/dev/my projects'],
+        write: true,
+      },
+      EXPIRES,
+      INSTANCE,
+      NOW,
+    )
+    expect(notice).toContain(
+      "then temps mcp add claude-code --url https://temps.example.test --deploy-folder /home/dev/code --deploy-folder '/home/dev/my projects'",
+    )
+    // --deploy-folder already implies --write.
+    expect(notice).not.toContain('--write')
+  })
+
+  test('an install with write tools or legacy groups is renewed with them', () => {
+    expect(mcpAddLine({ clientId: 'cursor', write: true })).toBe('temps mcp add cursor --write')
+    expect(mcpAddLine({ clientId: 'cursor', groups: ['deployments', 'logs'] })).toBe(
+      'temps mcp add cursor --groups deployments,logs',
+    )
+    expect(mcpAddLine({ clientId: 'cursor', plugin: 'notes', write: true })).toBe(
+      'temps mcp add cursor --plugin notes --write',
+    )
+    expect(mcpAddLine({ clientId: 'cursor', write: false, groups: [], deployFolders: [] })).toBe('temps mcp add cursor')
+  })
+})
+
 describe('originOf', () => {
   test('extracts scheme+host+port from a URL', () => {
     expect(originOf('http://localhost:3000/mcp')).toBe('http://localhost:3000')
@@ -342,6 +445,7 @@ describe('the key an install replaces or leaves behind', () => {
           api_key: 'tk_new_secret',
           name: options.body.name,
           key_prefix: 'tk_new',
+          expires_at: '2027-03-20T12:00:00Z',
         },
         error: undefined,
       })) as never),
@@ -574,6 +678,46 @@ describe('the key an install replaces or leaves behind', () => {
   })
 
   const ALREADY = { success: true, alreadyInstalled: true }
+
+  test('the minted key expiry, and how to renew it, is told only when that key is installed', async () => {
+    const fresh = await add({})
+    expect(fresh.printed).toContain('Its API key expires on')
+    // Installed with --url: the add it suggests targets that same instance.
+    expect(fresh.printed).toContain(`temps mcp remove cursor, then temps mcp add cursor --url ${ORIGIN}`)
+    // The entry in place kept its own key and the minted one was deleted:
+    // the minted key's date is not that key's.
+    const kept = await add({ before: 'tk_old_secret', result: ALREADY })
+    expect(kept.deleted).toEqual([50])
+    expect(kept.printed).not.toContain('expires on')
+  })
+
+  test("the server's limit is read with a time limit, after the minted key is recorded", async () => {
+    const sdk = await import('../../api/sdk.gen.js')
+    let recordedBefore = 0
+    let signal: AbortSignal | undefined
+    const limits = spyOn(sdk, 'getCredentialLimits').mockImplementation((async (options: { signal?: AbortSignal }) => {
+      recordedBefore = ledgerSpies.recordMintedKey.mock.calls.length
+      signal = options.signal
+      throw new DOMException('timed out', 'TimeoutError')
+    }) as never)
+    try {
+      const { printed, exitCode } = await add({})
+      expect(limits).toHaveBeenCalledTimes(1)
+      expect(recordedBefore).toBeGreaterThan(0)
+      expect(signal).toBeInstanceOf(AbortSignal)
+      // A server that never answers costs the notice its reason, not the install.
+      expect(printed).toContain('Its API key expires on')
+      expect(exitCode).toBe(0)
+    } finally {
+      limits.mockRestore()
+    }
+  })
+
+  test('with no --url, renewing is told against the default instance', async () => {
+    const { printed } = await add({ ambient: true })
+    expect(printed).toContain('temps mcp remove cursor, then temps mcp add cursor')
+    expect(printed).not.toContain('--url')
+  })
 
   test('an entry already in place whose key still works is kept, and nothing is said of its key', async () => {
     const { checked, removals, printed, exitCode } = await add({ before: 'tk_old_secret', result: ALREADY })

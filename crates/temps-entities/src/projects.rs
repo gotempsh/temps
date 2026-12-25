@@ -262,12 +262,13 @@ pub struct Model {
     #[sea_orm(default_value = "local")]
     pub cloud_analytics_write_mode: CloudAnalyticsWriteMode,
     /// ADR 109 D3: how this project's visitors are told apart. `persistent`
-    /// (the default for every existing and new project) keeps an id in a
-    /// first-party cookie or `localStorage`; `cookieless` stores nothing on
-    /// the device and counts visitors by a hash with a daily salt. On the
-    /// project row so the proxy reads it from its route table with no lookup
-    /// per request.
-    #[sea_orm(default_value = "persistent")]
+    /// keeps an id in a first-party cookie or `localStorage`; `cookieless`
+    /// (the column default for new projects, so nothing is set before
+    /// consent unless the operator opts in) stores nothing on the device and
+    /// counts visitors by a hash with a daily salt. Projects created before
+    /// that default keep `persistent`. On the project row so the proxy reads
+    /// it from its route table with no lookup per request.
+    #[sea_orm(default_value = "cookieless")]
     #[serde(default)]
     pub analytics_identity_mode: AnalyticsIdentityMode,
     /// Container log ingestion budget for this project's containers, in
@@ -296,6 +297,22 @@ pub struct Model {
     #[sea_orm(default_value = "{}")]
     #[serde(default)]
     pub allowed_capabilities: Vec<String>,
+    /// Container security: NULL (the default for every existing and new
+    /// project) gives this project's containers a writable root filesystem.
+    /// A list makes it read-only except for these folders; read it through
+    /// [`Model::read_only_root`], never directly. Changed only by
+    /// `PUT /projects/{id}/container-security/read-only-root`, which is
+    /// audited.
+    #[serde(default)]
+    pub read_only_root_paths: Option<Vec<String>>,
+    /// Container security: whether a deployment of an image that runs as
+    /// root, or whose user cannot be told, is refused. `false`, the default
+    /// for every existing and new project, only warns. Changed only by
+    /// `PUT /projects/{id}/container-security/refuse-root-images`, which is
+    /// audited.
+    #[sea_orm(default_value = "false")]
+    #[serde(default)]
+    pub refuse_root_images: bool,
     /// ADR 114: what this project's builds do when an identical build is
     /// already running. `parallel` (the default for every existing and new
     /// project) builds every time, as before. Changed only by
@@ -321,6 +338,14 @@ impl Model {
         let (kept, _dropped) =
             temps_workload::ContainerCapability::from_stored(&self.allowed_capabilities);
         kept.into_iter().collect()
+    }
+
+    /// The project's read-only root filesystem opt-in; `None` is a writable
+    /// one. A stored folder this build refuses stays read-only.
+    pub fn read_only_root(&self) -> Option<temps_workload::ReadOnlyRoot> {
+        self.read_only_root_paths
+            .as_deref()
+            .map(temps_workload::ReadOnlyRoot::from_stored)
     }
 }
 

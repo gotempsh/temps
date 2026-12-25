@@ -506,6 +506,7 @@ services:
         &["web".to_string()],
         &HashSet::new(),
         &overrides,
+        &RestartDefaults::default(),
     );
     let parsed: YamlValue = yaml_serde::from_str(&override_yaml).unwrap();
     assert_eq!(parsed["services"]["web"].get("privileged"), None);
@@ -636,6 +637,7 @@ services:
         &[],
         &detected,
         &HashMap::new(),
+        &RestartDefaults::default(),
     );
     let override_value: Value = yaml_serde::from_str(&override_yaml).unwrap();
     let image_init = override_value["services"]["image-init"]
@@ -998,7 +1000,14 @@ services:
 
     // ...and both get cap_add back, with exactly the minimal safe set.
     assert_eq!(override_yaml.matches("cap_add:").count(), 2);
-    for cap in ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID"] {
+    for cap in [
+        "CHOWN",
+        "DAC_OVERRIDE",
+        "FOWNER",
+        "SETUID",
+        "SETGID",
+        "KILL",
+    ] {
         assert_eq!(
             override_yaml.matches(cap).count(),
             2,
@@ -1017,7 +1026,14 @@ services:
             .collect::<Vec<_>>();
         assert_eq!(
             caps,
-            vec!["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID"]
+            vec![
+                "CHOWN",
+                "DAC_OVERRIDE",
+                "FOWNER",
+                "SETUID",
+                "SETGID",
+                "KILL"
+            ]
         );
     }
 }

@@ -13,7 +13,9 @@ use tokio::io::AsyncReadExt;
 
 use super::diagnostics::sanitize_compose_diagnostic;
 use super::inputs::ComposeInputs;
+use super::restart_default::RestartDefaults;
 use super::stop_hooks::ON_STOP_LABEL;
+use super::DEFAULT_RESTART_POLICY;
 use super::{
     ComposeError, ComposeExecutor, COMPOSE_CONFIG_TIMEOUT, COMPOSE_SERVICE_MEMORY_LIMIT,
     DOCKER_IMAGE_INSPECT_TIMEOUT, MAX_COMPOSE_DIAGNOSTIC_BYTES, MAX_CONCURRENT_IMAGE_INSPECTIONS,
@@ -622,8 +624,20 @@ impl ComposeExecutor {
     /// added back. Genuinely risky capabilities are never granted here; an
     /// image that needs one of those must be exempted from the sandbox
     /// entirely via `unsandboxed_services`.
-    pub(super) const RELAXED_CAPABILITIES: [&'static str; 5] =
-        ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID"];
+    ///
+    /// `KILL` is what lets such a service stop. The container's init runs as
+    /// root and passes the stop signal on; once the service runs as its own
+    /// user, the kernel refuses that without `KILL`, init exits, and the
+    /// service is killed instead of shut down. It reaches only processes of
+    /// the container's own PID namespace.
+    pub(super) const RELAXED_CAPABILITIES: [&'static str; 6] = [
+        "CHOWN",
+        "DAC_OVERRIDE",
+        "FOWNER",
+        "SETUID",
+        "SETGID",
+        "KILL",
+    ];
 
     pub(super) fn validate_security_exemptions(
         relaxed_capability_services: &[String],
@@ -647,7 +661,8 @@ impl ComposeExecutor {
 
     /// Generate a docker-compose override that applies the same baseline
     /// sandboxing used by the single-container Docker runtime plus narrowly
-    /// scoped health/PID-1 compatibility corrections.
+    /// scoped health/PID-1 compatibility corrections and the default restart
+    /// policy (see [`super::restart_default`]).
     #[cfg(test)]
     fn generate_security_override(
         &self,
@@ -659,6 +674,7 @@ impl ComposeExecutor {
             unsandboxed_services,
             &HashSet::new(),
             &Self::healthcheck_loopback_overrides(compose_content, None),
+            &Self::restart_defaults(compose_content, None, &[]),
         )
     }
 
@@ -668,6 +684,7 @@ impl ComposeExecutor {
         unsandboxed_services: &[String],
         detected_image_owned_init_services: &HashSet<String>,
         healthcheck_loopback_overrides: &HashMap<String, String>,
+        restart_defaults: &RestartDefaults,
     ) -> String {
         // Enumerate service names from the parsed YAML mapping so inline
         // mappings (`web: {image: nginx}`), anchors (`web: &app`), and merge
@@ -748,6 +765,9 @@ impl ComposeExecutor {
                 && !explicitly_disabled_init_services.contains(service.as_str())
             {
                 override_yaml.push_str("    init: true\n");
+            }
+            if restart_defaults.applied.contains(service.as_str()) {
+                override_yaml.push_str(&format!("    restart: {DEFAULT_RESTART_POLICY}\n"));
             }
             if let Some(test) = healthcheck_loopback_overrides.get(service.as_str()) {
                 override_yaml.push_str("    healthcheck:\n");

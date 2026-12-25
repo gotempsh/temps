@@ -15,8 +15,8 @@ import {
   getEnvironmentVariables,
   createEnvironmentVariable,
   updateEnvironmentVariable,
-  getEnvironmentVariableValue,
 } from '../../api/sdk.gen.js'
+import { resolveEnvVarValues } from '../environments/values.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { promptSelect, promptConfirm, promptCheckbox } from '../../ui/prompts.js'
 import {
@@ -87,6 +87,7 @@ async function pull(
   })
 
   let filteredVars = result.vars
+  let targetEnvironmentId: number | undefined
 
   // Filter by environment
   if (options.environment) {
@@ -96,6 +97,7 @@ async function pull(
       info(`Available: ${result.envs.map(e => e.name).join(', ')}`)
       return
     }
+    targetEnvironmentId = targetEnv.id
     filteredVars = result.vars.filter(v =>
       v.environments.some(e => e.id === targetEnv.id)
     )
@@ -111,6 +113,7 @@ async function pull(
     })
     const targetEnv = result.envs.find(e => e.name === envName)
     if (targetEnv) {
+      targetEnvironmentId = targetEnv.id
       filteredVars = result.vars.filter(v =>
         v.environments.some(e => e.id === targetEnv.id)
       )
@@ -136,25 +139,13 @@ async function pull(
   }
 
   // The list endpoint masks every value as `***`; plaintext only comes from the
-  // audited per-key reveal endpoint. Without this the pull would overwrite the
-  // developer's .env with a file full of `***`.
+  // audited reveal. Without this the pull would overwrite the developer's
+  // .env with a file full of `***`.
   // Keyed by row id: the same name can exist in several environments.
-  const resolvedValues = new Map<number, string>()
-  const unreadable: string[] = []
-  await withSpinner('Resolving values...', async () => {
-    for (const v of exportableVars) {
-      const valueResult = await getEnvironmentVariableValue({
-        client,
-        path: { project_id: result.projectId, key: v.key },
-        query: { var_id: v.id },
-      })
-      if (valueResult.error || !valueResult.data) {
-        unreadable.push(v.key)
-        continue
-      }
-      resolvedValues.set(v.id, valueResult.data.value)
-    }
-  })
+  const { resolved: resolvedValues, failed: unreadable } = await withSpinner(
+    'Resolving values...',
+    () => resolveEnvVarValues(result.projectId, exportableVars, targetEnvironmentId)
+  )
 
   if (unreadable.length > 0) {
     errorOutput(

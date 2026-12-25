@@ -44,6 +44,7 @@ describe('command safety notes', () => {
       'rollback',
       'services remove',
       'users reset-password',
+      'users role-requests confirm',
     ]) {
       expect(commands.has(name), name).toBe(true)
       expect(isPersonRun(name), name).toBe(true)
@@ -74,6 +75,13 @@ describe('command safety notes', () => {
     expect(isPersonRun('services import-data')).toBe(false)
     expect(safetyNotes('services import-data')).toEqual([
       expect.stringContaining('**With `--replace`, run by the person, not the agent.**'),
+    ])
+  })
+
+  test('a provider edit is the agent’s to run until it unlinks its users', () => {
+    expect(isPersonRun('settings oidc update-provider')).toBe(false)
+    expect(safetyNotes('settings oidc update-provider')).toEqual([
+      expect.stringContaining('**With `--unlink-users`, run by the person, not the agent.**'),
     ])
   })
 

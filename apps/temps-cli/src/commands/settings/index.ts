@@ -17,6 +17,8 @@ import type {
 } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { registerAdvancedSettingsCommands } from './advanced.js'
+import { registerOutboundCommand } from './outbound.js'
+import { registerUnenforcedRulesCommand } from './unenforced-rules.js'
 import { promptText, promptConfirm, promptSelect, promptNumber, promptPassword } from '../../ui/prompts.js'
 import { newline, header, icons, json, colors, success, info, warning, keyValue, failure } from '../../ui/output.js'
 
@@ -251,6 +253,14 @@ export function describeGeoRefreshState(status: GeoStatusSnapshot): {
 } {
   const cadence = `every ${status.refresh_interval_hours} hours`
 
+  if (status.last_check_status === 'skipped_private_server') {
+    return {
+      level: 'ok',
+      headline: 'The last refresh was skipped',
+      detail:
+        'The server was private at that time, so nothing was downloaded. Lookups use the database on disk, if there is one. See: temps settings outbound',
+    }
+  }
   if (status.last_check_status === 'skipped_no_license_key') {
     return {
       level: 'warn',
@@ -348,6 +358,8 @@ export function registerSettingsCommands(program: Command): void {
     .action(setPreviewDomain)
 
   registerAdvancedSettingsCommands(settings)
+  registerOutboundCommand(settings)
+  registerUnenforcedRulesCommand(settings)
 }
 
 async function showGeoStatus(options: { json?: boolean }): Promise<void> {
@@ -543,6 +555,8 @@ async function showSettings(options: { json?: boolean }): Promise<void> {
       'Last Check',
       colors.warning(`Failed: ${geo.last_error ?? 'no reason recorded'}`),
     )
+  } else if (geo?.last_check_status === 'skipped_private_server') {
+    keyValue('Last Check', colors.muted('Skipped — the server was private'))
   } else if (geo?.last_check_status === 'skipped_no_license_key') {
     // Never blank: without a key the scheduled job downloads nothing, and that
     // is a configuration state with a fix, not a failure to hide.

@@ -172,6 +172,12 @@ pub struct DeploymentService {
     docker_handle: Arc<temps_core::DockerHandle>,
     deployer: Arc<dyn temps_deployer::ContainerDeployer>,
     encryption_service: Arc<temps_core::EncryptionService>,
+    /// This control plane's host policy (ADR-135). Every exec session and
+    /// terminal is opened through this service, locally or by asking a
+    /// worker, so a control plane that denies `container_exec` opens none.
+    host_policy: temps_host_policy::LocalHostPolicy,
+    /// The logins that pull private images for a rollback or promotion.
+    registry_logins: Arc<dyn temps_registry_logins::RegistryCredentialSource>,
     /// Anonymous product telemetry reporter (late-bound, optional). Set via
     /// [`Self::set_telemetry`]; defaults to a no-op when unset.
     telemetry: std::sync::OnceLock<Arc<dyn temps_core::telemetry::TelemetryReporter>>,
@@ -221,6 +227,9 @@ pub struct DeploymentService {
     /// replacement replicas would start unrecorded in an environment that
     /// records its outbound connections.
     egress_recorder: std::sync::OnceLock<Arc<temps_workload_egress::local::LocalEgressRecorder>>,
+    /// The optional last check on images, shared with the workflow path: a
+    /// promotion or rollback starts containers without a workflow.
+    image_admission: std::sync::OnceLock<Arc<dyn temps_deployer::image_admission::ImageAdmission>>,
 }
 
 impl DeploymentService {
@@ -235,9 +244,12 @@ impl DeploymentService {
         deployer: Arc<dyn temps_deployer::ContainerDeployer>,
         image_builder: Arc<dyn temps_deployer::ImageBuilder>,
         encryption_service: Arc<temps_core::EncryptionService>,
+        host_policy: temps_host_policy::LocalHostPolicy,
+        registry_logins: Arc<dyn temps_registry_logins::RegistryCredentialSource>,
     ) -> Self {
         DeploymentService {
             db,
+            host_policy,
             log_service,
             config_service,
             queue_service,
@@ -246,6 +258,7 @@ impl DeploymentService {
             deployer,
             image_builder,
             encryption_service,
+            registry_logins,
             telemetry: std::sync::OnceLock::new(),
             environment_addresses: std::sync::OnceLock::new(),
             env_resolver: std::sync::OnceLock::new(),
@@ -255,6 +268,7 @@ impl DeploymentService {
             workflow_planner: std::sync::OnceLock::new(),
             workload_plane: std::sync::OnceLock::new(),
             egress_recorder: std::sync::OnceLock::new(),
+            image_admission: std::sync::OnceLock::new(),
         }
     }
 
@@ -264,6 +278,44 @@ impl DeploymentService {
         recorder: Arc<temps_workload_egress::local::LocalEgressRecorder>,
     ) {
         let _ = self.egress_recorder.set(recorder);
+    }
+
+    /// Set the plugin asked before a container is created from an image.
+    pub fn set_image_admission(
+        &self,
+        admission: Arc<dyn temps_deployer::image_admission::ImageAdmission>,
+    ) {
+        let _ = self.image_admission.set(admission);
+    }
+
+    /// [`crate::services::image_check::check_image`] on the host a container
+    /// is about to run on.
+    pub async fn check_image_on_node(
+        &self,
+        image: &str,
+        image_use: crate::services::image_check::ImageUse,
+    ) -> Result<Option<String>, crate::services::image_check::ImageCheckError> {
+        let Some(admission) = self.image_admission.get() else {
+            return Ok(None);
+        };
+        let host = match image_use.node_id {
+            None => Ok(self.image_builder.clone()),
+            Some(node_id) => match self.container_operations_for_node(Some(node_id)).await {
+                Ok(operations) => match operations.runtime_health_remote() {
+                    Some(remote) => Ok(remote as Arc<dyn temps_deployer::ImageBuilder>),
+                    None => Err(format!("node {node_id} has no agent").into()),
+                },
+                Err(error) => Err(error.into()),
+            },
+        };
+        crate::services::image_check::check_image(
+            admission.as_ref(),
+            host,
+            Some(self.image_builder.as_ref()),
+            image,
+            image_use,
+        )
+        .await
     }
 
     /// Late-bind the environment-variable resolver (see the field docs). Called
@@ -326,5 +378,7 @@ impl DeploymentService {
     }
 }
 
+#[cfg(test)]
+mod recorded_image_tests;
 #[cfg(test)]
 pub(crate) mod tests;

@@ -22,6 +22,7 @@ import {
   getProjectStatistics,
   getResolvedEnvironmentVariableValue,
   getResolvedEnvironmentVariables,
+  previewProjectPostgresLogin,
   reinstallGithubWebhook,
   reinstallGitlabWebhook,
   setProjectPostgresLogin,
@@ -98,6 +99,12 @@ export function registerProjectsEndpoints(program: Command): void {
   endpoint(group, getProjectPostgresLogin, {
     name: 'get-postgres-login',
     description: 'Show which PostgreSQL login the project will use on its next deployment',
+    path: { project_id: 'project' },
+  })
+
+  endpoint(group, previewProjectPostgresLogin, {
+    name: 'preview-postgres-login',
+    description: 'Show what using the project PostgreSQL login would change, without changing it',
     path: { project_id: 'project' },
   })
 

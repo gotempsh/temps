@@ -258,6 +258,32 @@ fn an_image_with_another_tag_is_kept() {
     ));
 }
 
+/// The name Temps gives an image it knows by digest does not keep that image,
+/// while the same kind of name for another digest is someone else's.
+#[test]
+fn the_name_made_from_the_requested_digest_does_not_keep_the_image() {
+    let digits = "a".repeat(64);
+    let request = ImageRemovalRequest::new(format!("ghcr.io/org/app@sha256:{digits}"), None);
+    let own = format!("ghcr.io/org/app:temps-{digits}");
+    assert!(matches!(
+        decide(&request, &inspected(APP, &[&own])),
+        RemovalDecision::Remove { .. }
+    ));
+    let other = format!("ghcr.io/org/app:temps-{}", "b".repeat(64));
+    for tags in [
+        vec![other.as_str()],
+        vec![own.as_str(), "ghcr.io/org/app:v2"],
+    ] {
+        assert!(
+            matches!(
+                decide(&request, &inspected(APP, &tags)),
+                RemovalDecision::Keep(ImageRemovalStatus::OtherTags { count: 1, .. })
+            ),
+            "{tags:?}"
+        );
+    }
+}
+
 #[test]
 fn a_tag_now_naming_another_image_is_left_alone() {
     assert_eq!(

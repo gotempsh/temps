@@ -48,6 +48,7 @@ hex = { workspace = true }
 tempfile = { workspace = true }
 
 [dev-dependencies]
+temps-core = { path = "../temps-core", features = ["test-support"] }
 temps-test-utils = { path = "../temps-test-utils" }
 sea-orm = { workspace = true, features = ["mock"] }
 # `test-util` gives the paused clock used to replay unwritten usage rows

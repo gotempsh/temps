@@ -12,18 +12,28 @@
 //! root, and records the answer on the deployment row, where the API and
 //! console read it. Nothing inspects an image on an API request.
 //!
-//! The check is advisory: it never fails or delays a deploy beyond its own
+//! That check is advisory: it never fails or delays a deploy beyond its own
 //! deadline, which covers the whole step (reaching the node, the check, the
 //! log line and the row update). Anything it cannot determine (an older
 //! agent, an unreadable image, a named user the image's files do not list, a
 //! `USER` too long to be reported) is logged as such and never reported as
 //! root. A multi-architecture build is checked per architecture's image, and
 //! warned about when any of them runs as root.
+//!
+//! A project can refuse such images (`projects.refuse_root_images`). An image
+//! the first check finds to run as root then fails the deployment at once.
+//! What decides is a second check, right before each replica is created and on
+//! the node that creates it: only that node's copy, already pulled there, says
+//! what will run. The control plane may hold no copy, another architecture's,
+//! or another version of a tag that moved. There, an image whose user cannot
+//! be told is refused too. The running deployment is not touched by either.
 
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Duration;
 
 use sea_orm::{sea_query::Expr, ColumnTrait, EntityTrait, QueryFilter};
-use temps_deployer::ImageBuilder;
+use temps_deployer::{ImageBuilder, ImageInfo};
 use temps_deployment_logs::LogLevel;
 use temps_docker_util::image_user::{
     classify_image_user, collect_identity_archive, read_identity_files, FetchedPath,
@@ -32,7 +42,7 @@ use temps_docker_util::image_user::{
 
 use super::{BuildImageOutput, DeployImageJob};
 use crate::jobs::build_image::DOCKERFILE_PRESET_OUTPUT;
-use crate::workflow::WorkflowContext;
+use crate::workflow::{WorkflowContext, WorkflowError};
 
 /// Where the console and the deploy log send someone who wants the fix.
 pub(crate) const NON_ROOT_USER_DOCS_URL: &str =
@@ -46,6 +56,9 @@ const IMAGE_USER_STEP_TIMEOUT: Duration = Duration::from_secs(60);
 /// image is checked at once, within three quarters of the step; what is
 /// left of it writes the outcome.
 const IMAGE_USER_CHECK_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// How long the log line of a refused deployment may take.
+const REFUSAL_LOG_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Longest `USER` recorded on the deployment row. The daemon already drops a
 /// `USER` past `MAX_IMAGE_CONFIG_USER_BYTES` from the image configuration;
@@ -78,34 +91,56 @@ pub(super) enum ImageUserCheck {
     NotChecked { reason: String },
 }
 
+/// An image store's own copy of an image: its id, when it could be inspected,
+/// and the user it runs as.
+struct CheckedCopy {
+    id: Option<String>,
+    check: ImageUserCheck,
+}
+
 /// Resolve the user `image` runs as, through `builder`, the image store that
 /// holds it (the control plane's daemon or a worker's agent).
 pub(super) async fn check_image_user(builder: &dyn ImageBuilder, image: &str) -> ImageUserCheck {
-    match tokio::time::timeout(
+    check_image_copy(builder, image).await.check
+}
+
+async fn check_image_copy(builder: &dyn ImageBuilder, image: &str) -> CheckedCopy {
+    tokio::time::timeout(
         IMAGE_USER_CHECK_TIMEOUT,
         inspect_and_classify(builder, image),
     )
     .await
-    {
-        Ok(check) => check,
-        Err(_) => ImageUserCheck::NotChecked {
+    .unwrap_or_else(|_| CheckedCopy {
+        id: None,
+        check: ImageUserCheck::NotChecked {
             reason: format!(
                 "checking which user image '{image}' runs as took longer than {}s",
                 IMAGE_USER_CHECK_TIMEOUT.as_secs()
             ),
         },
+    })
+}
+
+async fn inspect_and_classify(builder: &dyn ImageBuilder, image: &str) -> CheckedCopy {
+    match builder.inspect_image(image).await {
+        Ok(info) => CheckedCopy {
+            id: Some(info.id.clone()).filter(|id| !id.is_empty()),
+            check: classify_inspected(builder, image, info).await,
+        },
+        Err(error) => CheckedCopy {
+            id: None,
+            check: ImageUserCheck::NotChecked {
+                reason: format!("inspecting image '{image}': {error}"),
+            },
+        },
     }
 }
 
-async fn inspect_and_classify(builder: &dyn ImageBuilder, image: &str) -> ImageUserCheck {
-    let info = match builder.inspect_image(image).await {
-        Ok(info) => info,
-        Err(error) => {
-            return ImageUserCheck::NotChecked {
-                reason: format!("inspecting image '{image}': {error}"),
-            }
-        }
-    };
+async fn classify_inspected(
+    builder: &dyn ImageBuilder,
+    image: &str,
+    info: ImageInfo,
+) -> ImageUserCheck {
     let Some(config) = info.config else {
         return ImageUserCheck::NotChecked {
             reason: format!(
@@ -180,10 +215,9 @@ async fn fetch_image_path(
 const NON_ROOT_USER_EXAMPLE: &str = "e.g. `RUN useradd -r -u 10001 app` and `USER app` \
      (on Alpine: `RUN adduser -S -u 10001 app`)";
 
-/// The deployment-log warning for an image that runs as root. `variant`
-/// names the image when the build produced one per architecture.
-pub(super) fn root_user_warning(origin: &ImageOrigin, variant: Option<&str>) -> String {
-    let advice = match origin {
+/// What to change so that the image no longer runs as root.
+fn non_root_advice(origin: &ImageOrigin) -> String {
+    match origin {
         ImageOrigin::Preset(preset) => format!(
             "The Temps '{preset}' preset that built it does not set a non-root USER. To run \
              as a non-root user, add your own Dockerfile to the repository with a non-root \
@@ -195,7 +229,13 @@ pub(super) fn root_user_warning(origin: &ImageOrigin, variant: Option<&str>) -> 
         ImageOrigin::PrebuiltImage => format!(
             "Rebuild the image with a non-root USER in its Dockerfile, {NON_ROOT_USER_EXAMPLE}"
         ),
-    };
+    }
+}
+
+/// The deployment-log warning for an image that runs as root. `variant`
+/// names the image when the build produced one per architecture.
+pub(super) fn root_user_warning(origin: &ImageOrigin, variant: Option<&str>) -> String {
+    let advice = non_root_advice(origin);
     let subject = match variant {
         Some(image) => format!("This deployment's image {image}"),
         None => "This image".to_string(),
@@ -232,6 +272,16 @@ fn image_user_note(check: &ImageUserCheck) -> Option<String> {
     }
 }
 
+fn known_non_root(check: &ImageUserCheck) -> bool {
+    matches!(
+        check,
+        ImageUserCheck::Checked {
+            verdict: ImageUserVerdict::NonRoot { .. },
+            ..
+        }
+    )
+}
+
 /// The deployment's verdict from one check per image: the first image that
 /// runs as root (so a root architecture is never hidden behind a non-root
 /// one), otherwise the primary image's check. `checks` starts with the
@@ -253,6 +303,40 @@ fn combine_checks(checks: Vec<(String, ImageUserCheck)>) -> Option<(String, Imag
     }
 }
 
+const REFUSAL_SETTING: &str = "This project refuses images that run as root (Container security)";
+
+/// Why a project that refuses images that run as root refuses this one:
+/// it does, or it cannot be told. `None` when it is known not to.
+fn root_refusal(image: &str, check: &ImageUserCheck, origin: &ImageOrigin) -> Option<String> {
+    let reason = match check {
+        ImageUserCheck::Checked { verdict, .. } => match verdict {
+            ImageUserVerdict::NonRoot { .. } => return None,
+            ImageUserVerdict::Root => {
+                return Some(format!(
+                    "{REFUSAL_SETTING}, and image '{image}' runs as root (uid 0). {}. See \
+                     {NON_ROOT_USER_DOCS_URL}",
+                    non_root_advice(origin)
+                ))
+            }
+            ImageUserVerdict::Unresolved(error) => error.to_string(),
+        },
+        ImageUserCheck::NotChecked { reason } => reason.clone(),
+    };
+    Some(format!(
+        "{REFUSAL_SETTING}, and Temps could not tell which user image '{image}' runs as: \
+         {reason}. A numeric USER, e.g. `USER 10001`, can always be told. See \
+         {NON_ROOT_USER_DOCS_URL}"
+    ))
+}
+
+/// The image a replica is created from, once its user is known not to be
+/// root, for a project that refuses the others.
+pub(super) struct NonRootImage {
+    store: Arc<dyn ImageBuilder>,
+    image: String,
+    id: String,
+}
+
 /// `USER` as stored on the deployment row: bounded, `None` when absent.
 fn recorded_image_user(declared: Option<&str>) -> Option<String> {
     declared.map(|user| user.chars().take(MAX_RECORDED_IMAGE_USER_CHARS).collect())
@@ -271,15 +355,17 @@ impl DeployImageJob {
     }
 
     /// Check which user the deployment's image runs as, log it, and record it
-    /// on the deployment row. Never fails the deployment, and never holds it
-    /// up past [`IMAGE_USER_STEP_TIMEOUT`].
+    /// on the deployment row. Fails the deployment only for a project that
+    /// refuses images that run as root, when this one is known to: what cannot
+    /// be told here is left to [`Self::require_non_root_image`]. Never holds
+    /// the deployment up past [`IMAGE_USER_STEP_TIMEOUT`].
     pub(super) async fn check_and_record_image_user(
         &self,
         image_output: &BuildImageOutput,
         context: &WorkflowContext,
-    ) {
+    ) -> Result<(), WorkflowError> {
         self.check_and_record_image_user_within(image_output, context, IMAGE_USER_STEP_TIMEOUT)
-            .await;
+            .await
     }
 
     pub(super) async fn check_and_record_image_user_within(
@@ -287,12 +373,15 @@ impl DeployImageJob {
         image_output: &BuildImageOutput,
         context: &WorkflowContext,
         deadline: Duration,
-    ) {
+    ) -> Result<(), WorkflowError> {
+        // Outside the step, so that a slow log line or row update after the
+        // checks does not lose their answer.
+        let mut refusal = None;
         // The checks get most of the step; the rest writes their outcome.
         let checks_deadline = deadline.mul_f64(0.75);
         if tokio::time::timeout(
             deadline,
-            self.check_log_and_record(image_output, context, checks_deadline),
+            self.check_log_and_record(image_output, context, checks_deadline, &mut refusal),
         )
         .await
         .is_err()
@@ -304,9 +393,117 @@ impl DeployImageJob {
                 deployment_id = context.deployment_id,
                 image = image_output.image_tag.as_str(),
                 deadline_secs = deadline.as_secs(),
-                "The image-user check did not finish in time; the deployment continues without it"
+                refuse_root_images = self.config.refuse_root_images,
+                "The image-user check did not finish in time"
             );
         }
+        let Some(message) = refusal else {
+            return Ok(());
+        };
+        tracing::info!(
+            project_id = context.project_id,
+            deployment_id = context.deployment_id,
+            image = image_output.image_tag.as_str(),
+            "Refused a deployment whose image runs as root"
+        );
+        // A log store that stalls does not hold up the refusal either.
+        let line = self.log_at(context, LogLevel::Error, format!("ERROR: {message}"));
+        match tokio::time::timeout(REFUSAL_LOG_TIMEOUT, line).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(
+                deployment_id = context.deployment_id,
+                error = %error,
+                "Failed to write the refusal of a root image to the deployment log"
+            ),
+            Err(_) => tracing::warn!(
+                deployment_id = context.deployment_id,
+                "Writing the refusal of a root image to the deployment log took too long"
+            ),
+        }
+        Err(WorkflowError::JobExecutionFailed(message))
+    }
+
+    /// For a project that refuses images that run as root: check the copy a
+    /// replica is about to be created from, in `store`, the image store of the
+    /// node that creates it, and refuse it unless its user is known not to be
+    /// root. `None` for every other project, which this costs nothing.
+    pub(super) async fn require_non_root_image(
+        &self,
+        store: Option<Arc<dyn ImageBuilder>>,
+        image: &str,
+        node_name: &str,
+        context: &WorkflowContext,
+    ) -> Result<Option<NonRootImage>, WorkflowError> {
+        if !self.config.refuse_root_images {
+            return Ok(None);
+        }
+        let copy = match store.as_ref() {
+            Some(store) => check_image_copy(store.as_ref(), image).await,
+            None => CheckedCopy {
+                id: None,
+                check: ImageUserCheck::NotChecked {
+                    reason: "this control plane has no image store to inspect the image in"
+                        .to_string(),
+                },
+            },
+        };
+        self.persist_image_user(context, &copy.check).await;
+        if let Some(message) = root_refusal(image, &copy.check, &self.image_origin(context)) {
+            tracing::info!(
+                project_id = context.project_id,
+                deployment_id = context.deployment_id,
+                image,
+                node = node_name,
+                check = ?copy.check,
+                "Refused a replica whose image runs as root, or may"
+            );
+            return Err(WorkflowError::JobExecutionFailed(format!(
+                "{message} (checked on node '{node_name}')"
+            )));
+        }
+        let (Some(store), Some(id)) = (store, copy.id) else {
+            return Err(WorkflowError::JobExecutionFailed(format!(
+                "{REFUSAL_SETTING}, and node '{node_name}' did not report the id of image \
+                 '{image}', so Temps cannot tell that the replica runs the image it checked"
+            )));
+        };
+        Ok(Some(NonRootImage {
+            store,
+            image: image.to_string(),
+            id,
+        }))
+    }
+
+    /// The container was created by tag, and another deployment can move a
+    /// tag on the same node at any time. When the tag no longer names the
+    /// image that was checked, the container may run another one: refuse it,
+    /// and remove it instead of keeping it for its logs.
+    pub(super) async fn confirm_non_root_image(
+        &self,
+        checked: &NonRootImage,
+        node_name: &str,
+    ) -> Result<(), WorkflowError> {
+        let image = checked.image.as_str();
+        let found =
+            tokio::time::timeout(IMAGE_USER_CHECK_TIMEOUT, checked.store.inspect_image(image))
+                .await;
+        let reason = match found {
+            Ok(Ok(info)) if info.id == checked.id => return Ok(()),
+            Ok(Ok(info)) => format!(
+                "the tag moved from {} to {} while the replica was created",
+                checked.id, info.id
+            ),
+            Ok(Err(error)) => format!("inspecting it again failed: {error}"),
+            Err(_) => format!(
+                "inspecting it again took longer than {}s",
+                IMAGE_USER_CHECK_TIMEOUT.as_secs()
+            ),
+        };
+        self.retention_forbidden.store(true, Ordering::Release);
+        Err(WorkflowError::JobExecutionFailed(format!(
+            "{REFUSAL_SETTING}, and Temps could not confirm that the replica on node \
+             '{node_name}' runs the image '{image}' it checked: {reason}. Deploy again"
+        )))
     }
 
     /// Check one image, through the image store that holds it.
@@ -337,6 +534,7 @@ impl DeployImageJob {
         image_output: &BuildImageOutput,
         context: &WorkflowContext,
         checks_deadline: Duration,
+        refusal: &mut Option<String>,
     ) {
         // One image per architecture the build produced, the primary first.
         let mut images = vec![image_output.image_tag.clone()];
@@ -380,18 +578,28 @@ impl DeployImageJob {
                 (image, check)
             })
             .collect();
+        let origin = self.image_origin(context);
         let several = images.len() > 1;
         let Some((image, check)) = combine_checks(checks) else {
             return;
         };
         let image = image.as_str();
 
-        let (level, message) = match image_user_note(&check) {
-            None => (
+        let line = match image_user_note(&check) {
+            // The refusal says it instead.
+            None if self.config.refuse_root_images => {
+                *refusal = root_refusal(image, &check, &origin);
+                None
+            }
+            None => Some((
                 LogLevel::Warning,
-                root_user_warning(&self.image_origin(context), several.then_some(image)),
-            ),
-            Some(note) => (LogLevel::Info, note),
+                root_user_warning(&origin, several.then_some(image)),
+            )),
+            Some(note) if self.config.refuse_root_images && !known_non_root(&check) => Some((
+                LogLevel::Info,
+                format!("{note}. Each node checks its own copy before it starts a replica"),
+            )),
+            Some(note) => Some((LogLevel::Info, note)),
         };
         tracing::info!(
             project_id = context.project_id,
@@ -400,12 +608,14 @@ impl DeployImageJob {
             check = ?check,
             "Checked which user the deployment's image runs as"
         );
-        if let Err(error) = self.log_at(context, level, message).await {
-            tracing::warn!(
-                deployment_id = context.deployment_id,
-                error = %error,
-                "Failed to write the image-user line to the deployment log"
-            );
+        if let Some((level, message)) = line {
+            if let Err(error) = self.log_at(context, level, message).await {
+                tracing::warn!(
+                    deployment_id = context.deployment_id,
+                    error = %error,
+                    "Failed to write the image-user line to the deployment log"
+                );
+            }
         }
         self.persist_image_user(context, &check).await;
     }

@@ -372,8 +372,16 @@ they come last.
 
 ## Settled while implementing D3
 
+- **The default for new projects.** `cookieless`, the column default since
+  `m20261223_000001`. In `persistent` mode the proxy sets both cookies on the
+  first page it serves, before a consent banner can ask and whether or not
+  the site loads the tracker, so a project nobody configured must not be in
+  it. Projects that existed before keep the mode they had: an upgrade does
+  not change a running site's tracking or drop its profiles. An operator
+  who wants visitors recognised across days switches the project to
+  `persistent`.
 - **Where the mode lives.** A column on `projects`,
-  `analytics_identity_mode` (`persistent` default, or `cookieless`), not on
+  `analytics_identity_mode` (`persistent` or `cookieless`), not on
   `project_analytics_settings`. The proxy decides whether to set cookies on
   every request and must not do I/O for it; the project row is already in
   its route table, and the route-change trigger now also fires on this
@@ -404,6 +412,16 @@ they come last.
   so an old tracker cannot bring stored ids back. Keyed events from a
   backend are counted by the address that sent them; the docs say to send
   cookieless events from the browser.
+- **New visitor rows.** Because the proxy writes none, ingest is the only
+  creator of a cookieless project's visitor rows. The 120 new rows a project
+  a minute that bound ids a client chooses (ADR 076) would leave every first
+  visit of a spike beyond them out of the visitor counts, so on the
+  project's own host the derived visitors have a budget of their own: 6,000
+  new rows a project a minute, the rate the Host-resolved event ingest
+  accepts writes at. One sender can still get a new derived id per request
+  by changing its user agent, which that budget bounds, for Speed samples
+  too. Requests with an ingest key keep the 120. A row refused by either
+  budget leaves its event or sample stored without a visitor.
 - **The tracker.** `cookieless: true` (`data-cookieless="true"` on the
   script tag, `<TempsAnalyticsProvider cookieless>`) writes nothing to
   `localStorage`, deletes the ids an earlier visit stored, and never starts
@@ -490,7 +508,5 @@ they come last.
   what makes `identify()` a one-line integration, and it lets a visitor claim
   any user id for their own profile. Implemented as accepted by default, with
   `accept_browser_identify` to refuse it per project; awaiting confirmation.
-- Whether new projects should default to `cookieless`. It is the safer legal
-  default and the worse product default.
 - Whether D6 should allow embedding in an iframe, which changes the framing
   headers the public route sends.

@@ -21,6 +21,7 @@ use temps_core::problemdetails::{self, Problem};
 use tracing::error;
 use utoipa::ToSchema;
 
+use crate::services::project::GitSourceGrant;
 use crate::services::types::{CreateProjectEnvVar, CreateProjectRequest, Project, SlugClaimCaller};
 use crate::ProjectService;
 use std::sync::Arc;
@@ -867,6 +868,9 @@ pub struct TemplateServiceRequest {
     /// Source for a service that builds from source; unused for image
     /// services.
     pub repository: Option<RepositoryTarget>,
+    /// Who must still be allowed to use `repository`'s connection when the
+    /// project is created.
+    pub git_source: GitSourceGrant,
     pub runtime_overrides: TemplateRuntimeOverrides,
     /// Hold the first deployment until [`TemplateServiceCreator::queue_first_deployment`].
     pub defer_initial_deployment: bool,
@@ -1048,6 +1052,7 @@ impl TemplateServiceCreator {
                 caller.slug_claim,
                 request.defer_initial_deployment,
                 request.instantiation_token.clone(),
+                request.git_source.clone(),
             )
             .await
             .inspect_err(|error| {
@@ -1151,10 +1156,12 @@ impl TemplateServiceCreator {
                 health_check_path: runtime.health_check_path,
                 command: runtime.command,
                 recovery_of_deployment_id: None,
+                continues_deployment_id: None,
                 // ADR 045: claiming a declared slug is already instance-admin-only
                 // with step-up, so the first deploy of a project that admin just
                 // created must not be refused by the planner.
                 docker_socket_authorized,
+                image_automation: None,
             });
         match self.project_service.queue_service.send(deploy_job).await {
             Ok(()) => {

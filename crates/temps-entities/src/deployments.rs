@@ -221,6 +221,25 @@ pub struct Model {
     /// The `USER` the deployment's image declares, as written; `None` when
     /// it declares none (it then runs as root) or was never checked.
     pub image_user: Option<String>,
+    /// The registry image this deployment runs, by digest:
+    /// `registry/repository@sha256:…`. `image_name` keeps the reference that
+    /// was asked for. Restarts, replicas, other nodes, rollbacks and
+    /// promotions use this one, so a tag moved later changes nothing. `None`
+    /// for an image built or uploaded here and for a deployment made before
+    /// the column existed.
+    #[serde(default)]
+    pub resolved_image: Option<String>,
+}
+
+impl Model {
+    /// The image this deployment runs: the recorded digest, or the reference
+    /// that was asked for when there is none. A tag may have moved since, so
+    /// anything that looks at the image again starts here.
+    pub fn running_image(&self) -> Option<&str> {
+        self.resolved_image
+            .as_deref()
+            .or(self.image_name.as_deref())
+    }
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -344,5 +363,27 @@ mod tests {
         .unwrap();
         assert!(!deployment.runs_as_root);
         assert_eq!(deployment.image_user, None);
+    }
+
+    #[test]
+    fn the_running_image_is_the_recorded_digest_before_the_requested_tag() {
+        let now = chrono::Utc::now();
+        let mut deployment: Model = serde_json::from_value(serde_json::json!({
+            "id": 1, "project_id": 1, "environment_id": 1, "slug": "my-app-1",
+            "state": "running", "created_at": now, "updated_at": now,
+            "docker_socket_mounted": false
+        }))
+        .unwrap();
+        assert_eq!(deployment.running_image(), None);
+
+        deployment.image_name = Some("registry.example.com/app:main".into());
+        assert_eq!(
+            deployment.running_image(),
+            Some("registry.example.com/app:main")
+        );
+
+        let digest = format!("registry.example.com/app@sha256:{}", "a".repeat(64));
+        deployment.resolved_image = Some(digest.clone());
+        assert_eq!(deployment.running_image(), Some(digest.as_str()));
     }
 }

@@ -7,8 +7,10 @@ import {
   listDeploymentTokensQueryKey,
   createDeploymentTokenMutation,
   deleteDeploymentTokenMutation,
+  getCredentialLimitsOptions,
   getEnvironmentsOptions,
   rotateDeploymentTokenMutation,
+  updateDeploymentTokenMutation,
 } from '@/api/client/@tanstack/react-query.gen'
 import { Button } from '@/components/ui/button'
 import {
@@ -55,15 +57,45 @@ import {
 } from '@/components/ui/select'
 import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Loader2, RefreshCw, Trash2, Key, Plus } from 'lucide-react'
+import { Loader2, RefreshCw, Trash2, Key, Plus, Power } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import type { DeploymentTokenResponse } from '@/api/client/types.gen'
+import { dayCount, expiryRequired } from '@/lib/credential-limits'
 import {
   DEPLOYMENT_TOKEN_PERMISSIONS,
+  deploymentTokenDeleteConsequences,
+  deploymentTokenStatus as tokenStatus,
   deploymentTokenErrorMessage,
+  activeToggleTitle,
+  canToggleActive,
+  injectedTokenNote,
+  injectedTokenTitle,
+  unusedTokenNote,
   validateDeploymentTokenInput,
 } from './deployment-token-form'
+
+/** The line under the token deploys inject, saying whether they still do. */
+function InjectedTokenNote({
+  token,
+  tokens,
+  tokensComplete,
+}: {
+  token: DeploymentTokenResponse
+  tokens: readonly DeploymentTokenResponse[]
+  tokensComplete: boolean
+}) {
+  const note = injectedTokenNote(token)
+  if (!note) return null
+  return (
+    <div
+      className="text-xs text-muted-foreground"
+      title={injectedTokenTitle(token, tokens, tokensComplete)}
+    >
+      {note}
+    </div>
+  )
+}
 
 interface DeploymentTokensSettingsProps {
   project: ProjectResponse
@@ -92,6 +124,8 @@ export function DeploymentTokensSettings({
     value: string
   } | null>(null)
 
+  const { data: limits } = useQuery(getCredentialLimitsOptions())
+  const mustExpire = expiryRequired(limits)
   const tokensQuery = useQuery({
     ...listDeploymentTokensOptions({
       path: { project_id: project.id },
@@ -140,7 +174,8 @@ export function DeploymentTokensSettings({
     const validationError = validateDeploymentTokenInput(
       tokenName,
       expiresAt,
-      permissions
+      permissions,
+      limits
     )
     if (validationError) {
       setCreateError(validationError)
@@ -207,6 +242,36 @@ export function DeploymentTokensSettings({
     },
   })
 
+  const activeMutation = useMutation({
+    ...updateDeploymentTokenMutation(),
+    onSuccess: (data) => {
+      toast.success(
+        data.is_active
+          ? 'Deployment token activated'
+          : 'Deployment token deactivated'
+      )
+      queryClient.invalidateQueries({
+        queryKey: listDeploymentTokensQueryKey({
+          path: { project_id: project.id },
+          query: { page: 1, page_size: 100 },
+        }),
+      })
+    },
+    onError: (error, variables) => {
+      if (
+        handleSensitiveActionError(error, () =>
+          activeMutation.mutate(variables)
+        )
+      ) {
+        return
+      }
+      const problem = error as { detail?: string; message?: string }
+      toast.error(
+        problem.detail || problem.message || 'Failed to update deployment token'
+      )
+    },
+  })
+
   const rotateMutation = useMutation({
     ...rotateDeploymentTokenMutation(),
     onSuccess: (data) => {
@@ -239,6 +304,8 @@ export function DeploymentTokensSettings({
   })
 
   const tokens = tokensQuery.data?.tokens ?? []
+  // Only the newest page is loaded: what is not on it is unknown.
+  const tokensComplete = tokens.length >= (tokensQuery.data?.total ?? 0)
 
   return (
     <div className="space-y-6">
@@ -319,16 +386,28 @@ export function DeploymentTokensSettings({
               <TableBody>
                 {tokens.map((token) => (
                   <TableRow key={token.id}>
-                    <TableCell className="font-medium">{token.name}</TableCell>
+                    <TableCell>
+                      <div className="font-medium [overflow-wrap:anywhere]">
+                        {token.name}
+                      </div>
+                      <InjectedTokenNote
+                        token={token}
+                        tokens={tokens}
+                        tokensComplete={tokensComplete}
+                      />
+                    </TableCell>
                     <TableCell className="hidden md:table-cell font-mono text-xs">
                       {token.token_prefix}…
                     </TableCell>
-                    <TableCell>
-                      <Badge
-                        variant={token.is_active ? 'default' : 'secondary'}
-                      >
-                        {token.is_active ? 'Active' : 'Inactive'}
+                    <TableCell className="space-y-1">
+                      <Badge variant={tokenStatus(token).variant}>
+                        {tokenStatus(token).label}
                       </Badge>
+                      {unusedTokenNote(token, limits?.unused_warning_days) && (
+                        <p className="text-xs text-warning-strong">
+                          {unusedTokenNote(token, limits?.unused_warning_days)}
+                        </p>
+                      )}
                     </TableCell>
                     <TableCell className="hidden md:table-cell text-sm text-muted-foreground">
                       {token.last_used_at
@@ -337,6 +416,40 @@ export function DeploymentTokensSettings({
                     </TableCell>
                     <TableCell className="text-right">
                       <div className="flex justify-end gap-2">
+                        {/* A disabled button gets no hover, so the reason
+                            sits on a wrapper that does. */}
+                        <span title={activeToggleTitle(token)}>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() =>
+                              activeMutation.mutate({
+                                path: {
+                                  project_id: project.id,
+                                  token_id: token.id,
+                                },
+                                body: { is_active: !token.is_active },
+                              })
+                            }
+                            disabled={
+                              !canToggleActive(token) ||
+                              (activeMutation.isPending &&
+                                activeMutation.variables?.path.token_id ===
+                                  token.id)
+                            }
+                          >
+                            {activeMutation.isPending &&
+                            activeMutation.variables?.path.token_id ===
+                              token.id ? (
+                              <Loader2 className="h-4 w-4 animate-spin" />
+                            ) : (
+                              <Power className="h-4 w-4" />
+                            )}
+                            <span className="max-sm:sr-only ml-1">
+                              {token.is_active ? 'Deactivate' : 'Activate'}
+                            </span>
+                          </Button>
+                        </span>
                         <Button
                           size="sm"
                           variant="outline"
@@ -432,14 +545,20 @@ export function DeploymentTokensSettings({
               </div>
               <div className="space-y-2">
                 <Label htmlFor="deployment-token-expiry">
-                  Expires (optional)
+                  {mustExpire ? 'Expires' : 'Expires (optional)'}
                 </Label>
                 <Input
                   id="deployment-token-expiry"
                   type="datetime-local"
                   value={expiresAt}
                   onChange={(event) => setExpiresAt(event.target.value)}
+                  required={mustExpire}
                 />
+                {limits?.max_lifetime_days != null && (
+                  <p className="text-xs text-muted-foreground">
+                    At most {dayCount(limits.max_lifetime_days)} from now
+                  </p>
+                )}
               </div>
             </div>
             <fieldset className="space-y-3">
@@ -499,7 +618,11 @@ export function DeploymentTokensSettings({
         }}
         resourceType="deployment token"
         resourceName={deleteTarget?.name ?? ''}
-        consequences="The token is permanently revoked. Any deployed application still using it will lose API access immediately."
+        consequences={deploymentTokenDeleteConsequences(
+          deleteTarget,
+          tokens,
+          tokensComplete
+        )}
         isPending={deleteMutation.isPending}
         onConfirm={() => {
           if (!deleteTarget) return

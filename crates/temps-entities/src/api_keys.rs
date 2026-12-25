@@ -24,12 +24,22 @@ pub struct Model {
     pub is_active: bool,
     pub expires_at: Option<DBDateTime>,
     pub last_used_at: Option<DBDateTime>,
+    /// When the secret was last rotated. `NULL` for a key never rotated: its
+    /// secret is as old as the key. Rotation clears `last_used_at`, so this
+    /// is what a key not used since counts from.
+    pub rotated_at: Option<DBDateTime>,
     pub created_at: DBDateTime,
     pub updated_at: DBDateTime,
     pub service_id: Option<i32>,
     /// Immutable resource confinement; absent on legacy account-wide keys.
     pub project_id: Option<i32>,
     pub environment_id: Option<i32>,
+    /// The source networks a request presenting this key must come from
+    /// (canonical IPv4/IPv6 CIDRs, ADR-137). `None` (NULL, every key from
+    /// before the column) means no restriction; a stored list is never
+    /// empty.
+    #[serde(default)]
+    pub allowed_cidrs: Option<Vec<String>>,
     /// Vault bundle an agent key (`tkv_`, role `vault_launcher`) may start
     /// access sessions from (ADR-132). Exclusive with every other scope.
     pub bundle_id: Option<String>,
