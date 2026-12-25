@@ -244,12 +244,13 @@ impl ComposeExecutor {
     pub(super) async fn stop_added_providers(
         &self,
         project_name: &str,
+        generation: &str,
         mut providers: Map<String, Value>,
     ) {
         if providers.is_empty() {
             return;
         }
-        match self.providers_in_use(project_name).await {
+        match self.providers_in_use(project_name, generation).await {
             Ok(Some(in_use)) => providers.retain(|name, _| !in_use.contains_key(name)),
             Ok(None) => {
                 warn!(project = %project_name, "The previous Compose stack is from an earlier version and does not say which providers it uses; those of the failed deployment were not stopped");
@@ -263,14 +264,18 @@ impl ComposeExecutor {
         self.stop_providers(project_name, providers).await;
     }
 
-    /// The providers of the project's containers. `None` when a container was
-    /// started by a version that did not record them.
-    async fn providers_in_use(
+    /// The providers of the stack that `generation` did not replace. `None` when
+    /// a container of it was started by a version that did not record them.
+    pub(super) async fn providers_in_use(
         &self,
         project_name: &str,
+        generation: &str,
     ) -> Result<Option<Map<String, Value>>, ComposeError> {
         let mut in_use = Map::new();
-        for container in self.project_containers(project_name).await? {
+        let previous = self
+            .containers_of_previous_stack(project_name, generation)
+            .await?;
+        for container in previous {
             let recorded = container
                 .labels
                 .as_ref()

@@ -357,7 +357,8 @@ impl ComposeExecutor {
                 .give_back(&project_name, &secret_generation, error)
                 .await;
             if previous_stack.kept() {
-                self.stop_added_providers(&project_name, providers).await;
+                self.stop_added_providers(&project_name, &secret_generation, providers)
+                    .await;
                 return Err(Box::new(ComposeDeployFailure {
                     previous_stack,
                     ..ComposeDeployFailure::without_containers(error)
