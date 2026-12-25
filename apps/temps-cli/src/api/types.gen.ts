@@ -64205,7 +64205,7 @@ export type RunExternalServiceBackupErrors = {
      */
     500: ProblemDetails;
     /**
-     * The backup tools could not be checked on the service's worker node; nothing was started, retry
+     * The backup tools could not be checked on the service's worker node (nothing was started), or the database is temporarily unavailable; retry
      */
     503: ProblemDetails;
 };
@@ -64255,7 +64255,7 @@ export type ExternalServiceBackupPreflightErrors = {
      */
     500: ProblemDetails;
     /**
-     * The backup tools could not be checked on the service's worker node; retry
+     * The backup tools could not be checked on the service's worker node, or the database is temporarily unavailable; retry
      */
     503: ProblemDetails;
 };

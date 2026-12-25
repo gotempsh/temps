@@ -131589,7 +131589,7 @@
                 }
               }
             },
-            "description": "The backup tools could not be checked on the service's worker node; nothing was started, retry"
+            "description": "The backup tools could not be checked on the service's worker node (nothing was started), or the database is temporarily unavailable; retry"
           }
         },
         "security": [
@@ -131687,7 +131687,7 @@
                 }
               }
             },
-            "description": "The backup tools could not be checked on the service's worker node; retry"
+            "description": "The backup tools could not be checked on the service's worker node, or the database is temporarily unavailable; retry"
           }
         },
         "security": [

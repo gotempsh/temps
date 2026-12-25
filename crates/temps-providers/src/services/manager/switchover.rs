@@ -468,7 +468,9 @@ impl SwitchoverRegistry {
     /// primary's refusals, dated from `since`, until a writable reading or a
     /// later switchover replaces it. A lift that succeeded leaves no fence
     /// but a later switchover's (the lift leaves those alone), so it clears
-    /// the record of this switchover or any earlier one.
+    /// the record of this switchover or any earlier one. The same goes for
+    /// the target, whose own earlier fence was lifted before the primary was
+    /// touched.
     pub fn switchover_failed_to_start(
         &self,
         service_id: i32,
@@ -477,27 +479,29 @@ impl SwitchoverRegistry {
         since: DateTime<Utc>,
         error: &SwitchoverError,
     ) {
-        let SwitchoverError::Failed {
-            stage,
-            primary,
-            primary_after,
-            ..
-        } = error
-        else {
-            return;
+        let (stage, primary, primary_after) = match error {
+            SwitchoverError::Failed {
+                stage,
+                primary,
+                primary_after,
+                ..
+            } => (stage, primary, primary_after),
+            SwitchoverError::Refused(refusal) => {
+                if let SwitchoverRefusal::OperationRefused {
+                    lifted_from: Some(member),
+                    ..
+                } = refusal
+                {
+                    self.switchover_fence_lifted_by(service_id, switchover, member);
+                }
+                return;
+            }
         };
+        self.switchover_fence_lifted_by(service_id, switchover, target);
         let kept = match primary_after {
             PrimaryAfterFailure::Untouched => return,
             PrimaryAfterFailure::WritableAgain => {
-                return self.with(service_id, |state| {
-                    if state
-                        .switchover_fences
-                        .get(primary.as_str())
-                        .is_some_and(|fence| fence.switchover <= switchover)
-                    {
-                        state.switchover_fences.remove(primary.as_str());
-                    }
-                })
+                return self.switchover_fence_lifted_by(service_id, switchover, primary);
             }
             PrimaryAfterFailure::KeptReadOnly { .. } => FenceKeptAfterFailure::Unconfirmed,
             PrimaryAfterFailure::StillReadOnly { .. } => FenceKeptAfterFailure::LiftFailed,
@@ -514,6 +518,20 @@ impl SwitchoverRegistry {
                 kept,
             },
         );
+    }
+
+    /// Record that switchover number `switchover` left `member` without the
+    /// fence it or any earlier one put there. A later one's record is kept.
+    fn switchover_fence_lifted_by(&self, service_id: i32, switchover: u64, member: &str) {
+        self.with(service_id, |state| {
+            if state
+                .switchover_fences
+                .get(member)
+                .is_some_and(|fence| fence.switchover <= switchover)
+            {
+                state.switchover_fences.remove(member);
+            }
+        })
     }
 
     /// Record that the fence switchover number `switchover` put on `member`
@@ -2331,6 +2349,65 @@ mod tests {
         );
         let cause = refusal(&registry).cause.expect("B's record stays");
         assert!(cause.contains("switchover to 'pg-3'"), "{cause}");
+    }
+
+    /// A switchover that stops after lifting an earlier fence from its target
+    /// takes that fence's record with it: were the target the primary later,
+    /// read-only by an operator's hand, Temps would not be named as the
+    /// cause. A refusal before the lift, or a record written by a later
+    /// switchover, keeps it.
+    #[tokio::test]
+    async fn a_switchover_that_stops_after_lifting_its_targets_fence_clears_the_record() {
+        let refused = |lifted_from: Option<&str>| {
+            SwitchoverError::Refused(SwitchoverRefusal::OperationRefused {
+                member: "pg-1".to_string(),
+                refusal: crate::externalsvc::postgres_switchover::command::OperationRefusal::AgentOutdated {
+                    node: "worker-1".to_string(),
+                    operation: "fence_primary",
+                },
+                lifted_from: lifted_from.map(str::to_string),
+            })
+        };
+        let failed = || SwitchoverError::Failed {
+            stage: SwitchoverStage::Fence,
+            primary: "pg-1".to_string(),
+            reason: "it never ran".to_string(),
+            primary_after: PrimaryAfterFailure::Untouched,
+        };
+        for (error, record_is_later, cleared) in [
+            (refused(Some("pg-2")), false, true),
+            (failed(), false, true),
+            (refused(None), false, false),
+            (refused(Some("pg-2")), true, false),
+        ] {
+            let registry = SwitchoverRegistry::default();
+            let switchover = registry.begin(8, "pg-2").await.expect("begun");
+            let since = registry.switchover(8).expect("status").started_at;
+            // An earlier (or a later) switchover fenced today's target.
+            registry.switchover_fence_kept(
+                8,
+                if record_is_later {
+                    switchover + 1
+                } else {
+                    switchover - 1
+                },
+                "pg-2",
+                "pg-1",
+                since,
+                SwitchoverFenceState::Promoting,
+            );
+            registry.switchover_failed_to_start(8, switchover, "pg-2", since, &error);
+            let cause = registry
+                .note_primary_access(
+                    8,
+                    Some("pg-2"),
+                    Some(PrimaryAppAccess::ReadOnly),
+                    registry.access_probe_begins(8),
+                )
+                .expect("refusing")
+                .cause;
+            assert_eq!(cause.is_none(), cleared, "{error}: {cause:?}");
+        }
     }
 
     /// A health check's writable reading of a primary that a switchover

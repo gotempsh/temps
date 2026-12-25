@@ -562,13 +562,14 @@ impl RemoteServiceClient {
         ) {
             return Err(self.operation_unsupported(operation));
         }
-        let decoded = self.decode_agent_response(response, &url).await;
-        // An agent with the route answers `404` for a missing container in its
-        // own envelope; any other `404` is a missing route.
-        if status == reqwest::StatusCode::NOT_FOUND && decoded.is_err() {
+        // A missing route is an empty `404`, read to its end: an agent with the
+        // route says in its envelope that a container is missing, and an
+        // answer that broke off says nothing about the route.
+        let body = self.read_agent_response(response, &url).await?;
+        if status == reqwest::StatusCode::NOT_FOUND && body.is_empty() {
             return Ok(AgentSupport::Unsupported);
         }
-        let (status, body) = decoded?;
+        let body = self.parse_agent_response(&body, &url)?;
         self.agent_data(status, body, SERVICE_OPERATION_PATH, &url)
             .map(AgentSupport::Supported)
     }
@@ -1568,6 +1569,16 @@ impl RemoteServiceClient {
         url: &str,
     ) -> Result<(reqwest::StatusCode, AgentResponse<T>), ExternalServiceError> {
         let status = response.status();
+        let bytes = self.read_agent_response(response, url).await?;
+        Ok((status, self.parse_agent_response(&bytes, url)?))
+    }
+
+    /// The whole body of an agent's answer, within the size limit.
+    async fn read_agent_response(
+        &self,
+        response: reqwest::Response,
+        url: &str,
+    ) -> Result<Vec<u8>, ExternalServiceError> {
         if response
             .content_length()
             .is_some_and(|length| length > MAX_AGENT_RESPONSE_BYTES as u64)
@@ -1599,16 +1610,20 @@ impl RemoteServiceClient {
             }
             bytes.extend_from_slice(&chunk);
         }
+        Ok(bytes)
+    }
 
-        let body = serde_json::from_slice(&bytes).map_err(|error| {
-            ExternalServiceError::InternalError {
-                reason: format!(
-                    "Invalid response from node {} at {}: {}",
-                    self.node_name, url, error
-                ),
-            }
-        })?;
-        Ok((status, body))
+    fn parse_agent_response<T: for<'de> Deserialize<'de>>(
+        &self,
+        body: &[u8],
+        url: &str,
+    ) -> Result<AgentResponse<T>, ExternalServiceError> {
+        serde_json::from_slice(body).map_err(|error| ExternalServiceError::InternalError {
+            reason: format!(
+                "Invalid response from node {} at {}: {}",
+                self.node_name, url, error
+            ),
+        })
     }
 }
 
@@ -2040,7 +2055,7 @@ mod tests {
             "host_policy_denied": {"capability": "container_exec", "node": "worker-1"}
         });
         type Expected = fn(&ExternalServiceError) -> bool;
-        let answers: [(u16, Option<serde_json::Value>, Expected); 9] = [
+        let answers: [(u16, Option<serde_json::Value>, Expected); 10] = [
             (403, Some(denied), |error| {
                 matches!(error, ExternalServiceError::HostPolicyDenied { source }
                     if source.node == "worker-1")
@@ -2050,6 +2065,10 @@ mod tests {
             (401, Some(refusal("bad token")), |error| !unsupported(error)),
             // The route is there; the container is not.
             (404, Some(refusal("no such container")), |error| {
+                !unsupported(error)
+            }),
+            // Not from an agent's router, which answers without a body.
+            (404, Some(serde_json::json!("not found")), |error| {
                 !unsupported(error)
             }),
             (409, Some(refusal("not a managed service")), |error| {
@@ -2076,6 +2095,48 @@ mod tests {
                 assert!(expected(&error), "{status} {step:?}: {error:?}");
                 assert!(ran.lock().unwrap().is_empty(), "{status} {step:?}");
             }
+        }
+    }
+
+    /// A `404` whose body breaks off does not say that the route is missing.
+    #[tokio::test]
+    async fn the_write_guard_sends_no_command_after_an_answer_that_broke_off() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for step in guard_steps() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let connections = std::sync::Arc::new(AtomicUsize::new(0));
+            let accepted = connections.clone();
+            let worker = tokio::spawn(async move {
+                while let Ok((mut connection, _)) = listener.accept().await {
+                    accepted.fetch_add(1, Ordering::SeqCst);
+                    let mut request = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    // The request's head is enough to answer.
+                    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        let read = connection.read(&mut chunk).await.unwrap();
+                        request.extend_from_slice(&chunk[..read]);
+                    }
+                    connection
+                        .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 64\r\n\r\n{")
+                        .await
+                        .unwrap();
+                    // Send what was written before the connection closes.
+                    connection.shutdown().await.unwrap();
+                    while connection.read(&mut chunk).await.is_ok_and(|read| read > 0) {}
+                }
+            });
+            let error = client_at(format!("http://{address}"), test_sealing())
+                .run_write_guard_step("pg-1", step)
+                .await
+                .expect_err("the answer broke off");
+            worker.abort();
+            assert!(
+                error.to_string().contains("Failed reading response"),
+                "{step:?}: {error}"
+            );
+            assert_eq!(connections.load(Ordering::SeqCst), 1, "{step:?}");
         }
     }
 

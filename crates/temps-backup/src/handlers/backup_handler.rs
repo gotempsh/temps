@@ -3747,7 +3747,7 @@ async fn update_backup_schedule(
         (status = 403, description = "Insufficient permissions, or the service's worker node denies the check in its host policy (code host_policy_denied)", body = ProblemDetails),
         (status = 404, description = "External service or S3 source not found", body = ProblemDetails),
         (status = 409, description = "The backup would restart the database and `confirm_restart` was not true (error_code RESTART_CONFIRMATION_REQUIRED), or the agent of the service's worker node is too old for the check (error_code NODE_AGENT_UPDATE_REQUIRED); nothing was started", body = ProblemDetails),
-        (status = 503, description = "The backup tools could not be checked on the service's worker node; nothing was started, retry", body = ProblemDetails),
+        (status = 503, description = "The backup tools could not be checked on the service's worker node (nothing was started), or the database is temporarily unavailable; retry", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails)
     ),
     security(
@@ -3912,7 +3912,7 @@ async fn run_external_service_backup(
         (status = 403, description = "Insufficient permissions, or the service's worker node denies the check in its host policy (code host_policy_denied)", body = ProblemDetails),
         (status = 404, description = "External service not found", body = ProblemDetails),
         (status = 409, description = "The agent of the service's worker node is too old for the check (error_code NODE_AGENT_UPDATE_REQUIRED); nothing was checked", body = ProblemDetails),
-        (status = 503, description = "The backup tools could not be checked on the service's worker node; retry", body = ProblemDetails),
+        (status = 503, description = "The backup tools could not be checked on the service's worker node, or the database is temporarily unavailable; retry", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails)
     ),
     params(("id" = i32, Path, description = "External service ID")),
