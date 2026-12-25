@@ -193,13 +193,14 @@ impl EgressProposalService {
         let days = days.unwrap_or(MAX_WINDOW_DAYS).clamp(1, MAX_WINDOW_DAYS);
         let now = Utc::now();
         let window_start = now - Duration::days(i64::from(days));
+        let query = |start_time| LogDestinationQuery {
+            workload: subject,
+            start_time,
+            // One more than is listed, to know whether there are more.
+            limit: MAX_DESTINATIONS as u32 + 1,
+        };
         let mut recorded = store
-            .destinations(LogDestinationQuery {
-                workload: subject,
-                start_time: window_start,
-                // One more than is listed, to know whether there are more.
-                limit: MAX_DESTINATIONS as u32 + 1,
-            })
+            .destinations(query(window_start))
             .await
             .map_err(unreadable)?;
         let truncated = recorded.len() > MAX_DESTINATIONS;
@@ -213,19 +214,22 @@ impl EgressProposalService {
             .collect();
         let status = self.recording.status(&workload).await?;
         let recording_since = self.recording.recording_since(&workload).await?;
+        // Recorded before recording was last turned on: it is listed, and says
+        // nothing about how well the time since is covered.
+        let mut first_seen = oldest(&recorded);
+        if let (Some(first), Some(since)) = (first_seen, recording_since) {
+            if first < since {
+                let current = store.destinations(query(since)).await;
+                first_seen = oldest(&current.map_err(unreadable)?);
+            }
+        }
         let storage_full = match workload.project_id {
             Some(project_id) => !store.admits(project_id).await.map_err(unreadable)?,
             None => false,
         };
         let destinations = destinations(&recorded, &rules);
-        let mut warnings = recording_warnings(
-            noun,
-            &status,
-            recording_since,
-            recorded.iter().map(|d| d.first_seen).min(),
-            days,
-            now,
-        );
+        let mut warnings =
+            recording_warnings(noun, &status, recording_since, first_seen, days, now);
         if storage_full {
             warnings.push(ProposalWarning::new(
                 "storage_full",
@@ -257,10 +261,17 @@ impl EgressProposalService {
             ));
         }
         warnings.extend(denied_warning(&destinations, &rules));
-        if policy.enforcing_nodes.is_empty() {
+        if !policy.enforcement.configured {
             warnings.push(ProposalWarning::new(
                 "not_enforced",
-                "No node enforces network policy yet, so rules restrict nothing until one does.",
+                format!(
+                    "Network policy is not in force everywhere this {noun} runs. {}",
+                    policy
+                        .enforcement
+                        .reason
+                        .as_deref()
+                        .unwrap_or("No node enforces its network policy.")
+                ),
             ));
         }
         warnings.extend(notes);
@@ -447,6 +458,10 @@ fn destinations(recorded: &[LogDestination], rules: &[ParsedRule]) -> Vec<Propos
     listed
 }
 
+fn oldest(recorded: &[LogDestination]) -> Option<DateTime<Utc>> {
+    recorded.iter().map(|d| d.first_seen).min()
+}
+
 /// Whether recording saw enough to trust the list.
 fn recording_warnings(
     noun: &str,
@@ -490,9 +505,13 @@ fn recording_warnings(
     }
     let trusted = Duration::days(TRUSTED_DAYS);
     // What was recorded vouches for the time it covers: a workload that was
-    // already running is recorded only from its next deployment on. A day of
-    // slack, because a week's window never holds a record a full week old.
-    let vouched = first_seen.is_some_and(|first| now - first >= trusted - Duration::days(1));
+    // already running is recorded only from its next deployment on. A week's
+    // window never holds a record a full week old, so it gets a day of slack.
+    let slack = match i64::from(window_days) <= TRUSTED_DAYS {
+        true => Duration::days(1),
+        false => Duration::zero(),
+    };
+    let vouched = first_seen.is_some_and(|first| now - first >= trusted - slack);
     match since {
         Some(since) if now - since < trusted => warnings.push(ProposalWarning::new(
             "recording_short",

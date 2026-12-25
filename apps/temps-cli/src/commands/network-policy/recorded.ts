@@ -117,6 +117,19 @@ export function outcome(
   return { ...result, already_allowed: result.already_allowed + allowed, warnings: proposal.warnings }
 }
 
+/** What is about to be allowed, one line each. */
+export function choices(destinations: DestinationToAllow[]): string[] {
+  return destinations.map(({ address, port, host }) => `${address} port ${port}${host ? ` (${host})` : ''}`)
+}
+
+/** How to restrict the environment without undoing its ingress profile. */
+export function restrictHint(id: number): string[] {
+  return [
+    `They restrict nothing yet. When the list is complete: temps network-policy profile set deployment ${id} --egress restricted`,
+    `If an ingress profile was set (temps network-policy effective deployment ${id}), pass it too with --ingress: one left out goes back to its default`,
+  ]
+}
+
 function columns(): TableColumn<ProposedDestination>[] {
   return [
     { header: 'Host', accessor: (d) => d.host ?? '(address only)', color: (v) => colors.bold(v) },
@@ -190,17 +203,20 @@ async function allowAction(idArg: string, options: AllowOptions): Promise<void> 
   const destinations = chooseDestinations(proposal, options)
   const allowed = countAllowed(proposal, options)
   // Also with --yes: that skips the question, not what the list may be missing.
-  if (!options.json) printWarnings(proposal)
+  // They go to stderr, so --json output stays clean.
+  printWarnings(proposal)
   if (destinations.length === 0) {
     if (options.json) json(outcome({ created: [], already_allowed: 0 }, allowed, proposal))
     else info(nothingToAdd(proposal, allowed))
     return
   }
   if (!options.yes) {
-    for (const d of destinations) info(`${d.address} port ${d.port}${d.host ? ` (${d.host})` : ''}`)
+    // On stderr with the question, which --json asks as well.
+    for (const line of choices(destinations)) console.error(line)
     const confirmed = await promptConfirm({
       message: `Allow environment ${id} to reach these ${destinations.length} destination(s)?`,
       default: false,
+      toStderr: options.json,
     })
     if (!confirmed) {
       cancelled()
@@ -225,7 +241,7 @@ async function allowAction(idArg: string, options: AllowOptions): Promise<void> 
   const before = result.already_allowed + allowed
   if (before > 0) info(`${before} of those chosen were already allowed`)
   if (proposal.egress_profile !== 'restricted') {
-    info(`They restrict nothing yet. When the list is complete: temps network-policy profile set deployment ${id} --egress restricted`)
+    for (const line of restrictHint(id)) info(line)
   }
 }
 

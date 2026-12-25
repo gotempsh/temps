@@ -70,7 +70,7 @@ function DestinationRow({
   const name = destinationName(destination)
   const id = `egress-destination-${destinationKey(destination)}`
   return (
-    <li className="flex items-start gap-3 p-3">
+    <li className="flex flex-wrap items-start gap-x-3 gap-y-2 p-3">
       <Checkbox
         id={id}
         className="mt-0.5"
@@ -87,7 +87,7 @@ function DestinationRow({
           {destination.connections === 1 ? '' : 's'}
         </span>
       </label>
-      <span className="flex shrink-0 flex-wrap justify-end gap-1.5">
+      <span className="flex w-full flex-wrap gap-1.5 pl-7 sm:w-auto sm:shrink-0 sm:justify-end sm:pl-0">
         {destination.host == null ? (
           <Badge variant="neutral-subtle">Address only</Badge>
         ) : null}

@@ -9,8 +9,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use tokio::sync::OwnedSemaphorePermit;
 
 use async_trait::async_trait;
-use sea_orm::sea_query::OnConflict;
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
 use serde::Serialize;
 use temps_entities::{egress_recording_changes, nodes, projects};
 use temps_network_policy::NodeRecordingStatus;
@@ -487,9 +486,6 @@ impl EgressRecordingService {
         // changes nothing, and is audited as no change.
         let changed = adapter.set_enabled(workload.workload, enabled).await?;
         let previous = if changed { !enabled } else { enabled };
-        if changed {
-            self.note_change(workload.workload, enabled).await;
-        }
         not_applied(&mut status, adapter.changed(&now).await);
         tracing::info!(
             workload = %workload.workload,
@@ -504,43 +500,9 @@ impl EgressRecordingService {
 }
 
 impl EgressRecordingService {
-    /// Remembers when recording of `workload` changed. The change itself is
-    /// stored: a failure here only leaves its time unknown, which a proposal
-    /// says, so it is logged and not returned.
-    async fn note_change(&self, workload: WorkloadRef, enabled: bool) {
-        let row = egress_recording_changes::ActiveModel {
-            workload_kind: Set(workload.kind.as_str().to_string()),
-            workload_id: Set(workload.id),
-            enabled: Set(enabled),
-            changed_at: Set(chrono::Utc::now()),
-        };
-        let stored = egress_recording_changes::Entity::insert(row)
-            .on_conflict(
-                OnConflict::columns([
-                    egress_recording_changes::Column::WorkloadKind,
-                    egress_recording_changes::Column::WorkloadId,
-                ])
-                .update_columns([
-                    egress_recording_changes::Column::Enabled,
-                    egress_recording_changes::Column::ChangedAt,
-                ])
-                .to_owned(),
-            )
-            .exec_without_returning(self.db.as_ref())
-            .await;
-        if let Err(error) = stored {
-            tracing::warn!(
-                %workload,
-                enabled,
-                %error,
-                "could not store when egress recording changed; its start will read as unknown"
-            );
-        }
-    }
-
     /// Since when `workload` has been recording, or `None` when it is not or
-    /// nothing says: it was turned on before changes were kept, or by a
-    /// release that does not keep them.
+    /// nothing says: it was turned on before changes were kept. The database
+    /// keeps them itself, in the write that changes the switch.
     pub(crate) async fn recording_since(
         &self,
         workload: &RecordedWorkload,

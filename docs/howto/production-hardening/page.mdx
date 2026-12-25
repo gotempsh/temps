@@ -115,7 +115,7 @@ On a self-hosted install you may want some of those features to reach your own n
 
 By default an app can open connections to anything. To hold an environment to a list:
 
-1. Turn on **Record outbound connections** in the environment and leave it on for at least a week, so weekly jobs are included. Recording starts with the environment's next deployment.
+1. Turn on **Record outbound connections** in the environment and redeploy: recording starts with the next deployment. Leave it on for at least a week from then, so weekly jobs are included.
 2. As an instance administrator, choose **Build allow-list** under **Outbound activity**. It lists every destination that was recorded, most used first, with warnings about what may be missing.
 3. Pick the destinations the app needs and choose **Allow**. This adds one allow rule per address and port. Nothing is picked for you, and nothing is restricted yet.
 4. Turn recording off and redeploy. While it is on, HTTPS leaves through a recorder on the host, which a restricted environment cannot rely on reaching.
@@ -125,7 +125,7 @@ To undo it, set the egress profile back to **Open**.
 
 What the list cannot tell you:
 
-- Only HTTPS from clients that use the standard proxy variables is recorded. Plain HTTP, external databases and other direct connections are not: add rules for those yourself. Linked services are always allowed.
+- Only HTTPS from clients that use the standard proxy variables is recorded. Plain HTTP, external databases and other direct connections are not: add rules for those yourself. Linked services are allowed without a rule of their own, unless a deny rule covers them.
 - Rules match addresses, not names. A host marked with several addresses, such as one behind a CDN, can stop working when its addresses change. Allow the provider's published address blocks instead.
 - A destination without a name was reached by its address directly.
 
@@ -134,8 +134,11 @@ From the CLI:
 ```bash
 temps network-policy recorded 7
 temps network-policy allow 7 --destination api.example.com
+temps network-policy effective deployment 7
 temps network-policy profile set deployment 7 --egress restricted
 ```
+
+`profile set` sets both directions: one you leave out goes back to its default. If `effective` shows an ingress profile that was set for this environment, pass it as well, for example `--ingress restricted`.
 
 ## Protect the encryption key {{ anchor: true, id: 'encryption-key' }}
 

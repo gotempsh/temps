@@ -2499,12 +2499,18 @@ impl OtelStorage for TimescaleDbStorage {
         let rows = tx
             .query_all(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                // One record can stand for several connections in a row.
+                // One record can stand for several connections in a row. An
+                // address written as IPv4 inside IPv6 is the IPv4 one, and an
+                // address asked for by itself is no host: spellings of one
+                // destination are one row, before the most used are picked.
                 "SELECT host, port, address, sum(connections)::bigint AS connections, \
                         min(timestamp) AS first_seen, max(timestamp) AS last_seen \
-                 FROM (SELECT attributes->>'server.address' AS host, \
+                 FROM (SELECT CASE WHEN attributes->>'server.address' \
+                                        !~ '^([0-9]+([.][0-9]+){3}|.*:.*)$' \
+                                   THEN attributes->>'server.address' END AS host, \
                               attributes->>'server.port' AS port, \
-                              attributes->>'network.peer.address' AS address, \
+                              regexp_replace(attributes->>'network.peer.address', \
+                                  '^::ffff:([0-9]+([.][0-9]+){3})$', '\\1') AS address, \
                               CASE WHEN attributes->>'temps.egress.count' ~ '^[1-9][0-9]{0,9}$' \
                                    THEN (attributes->>'temps.egress.count')::bigint \
                                    ELSE 1 END AS connections, \

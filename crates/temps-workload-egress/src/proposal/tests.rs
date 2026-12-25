@@ -14,7 +14,7 @@ use temps_workload_netpol::ConnectionOutcome;
 
 use super::*;
 use crate::service::EgressRecordingNode;
-use crate::tests::{batch, fixture, record, Fixture, ON_WORKER};
+use crate::tests::{batch, fixture, record, write_switch, Fixture, ON_WORKER};
 
 fn seen(host: Option<&str>, address: Option<&str>, port: Option<&str>) -> LogDestination {
     let now = Utc::now();
@@ -247,8 +247,12 @@ fn a_list_from_too_little_recording_says_so() {
             glimpse[0].message
         );
     }
-    // A week's window holds nothing that is a full week old.
+    // A week's window holds nothing that is a full week old. A longer one
+    // does, so there the week has to be full.
     assert!(within(&on, Some(20), Some(6), 7).is_empty());
+    for since in [Some(20), None] {
+        assert_eq!(codes(&within(&on, since, Some(6), 30)).len(), 1);
+    }
 
     // Started before starts were kept: the oldest record vouches for it.
     assert!(warn(&on, None, Some(8)).is_empty());
@@ -388,7 +392,13 @@ async fn recorded_connections_become_a_list_that_changes_nothing_until_applied()
     assert!(proposal.recording_since.is_some());
     let warned = codes(&proposal.warnings);
     assert!(warned.contains(&"recording_short"), "{warned:?}");
-    assert!(warned.contains(&"not_enforced"), "{warned:?}");
+    let unenforced = proposal.warnings.iter().find(|w| w.code == "not_enforced");
+    let unenforced = &unenforced.expect("nothing enforces here").message;
+    let enforcement = service.policy.effective(subject).await.unwrap().enforcement;
+    assert!(
+        unenforced.ends_with(&enforcement.reason.expect("a reason")),
+        "says what this workload lacks: {unenforced}"
+    );
     assert!(warned.contains(&"box_note"), "{warned:?}");
     assert_eq!(rule_count(&f).await, 0, "proposing writes nothing");
     let month = service.propose(subject, None).await.unwrap();
@@ -454,6 +464,114 @@ async fn recorded_connections_become_a_list_that_changes_nothing_until_applied()
     assert_eq!(rule_count(&f).await, 1);
 }
 
+/// Records from before recording was turned off are listed, and do not vouch
+/// for the time since it was turned on again.
+#[tokio::test]
+async fn an_earlier_recording_does_not_vouch_for_this_one() {
+    let Some(f) = fixture().await else { return };
+    let service = service(&f).await;
+    let recording = service.recording.clone();
+    recording
+        .set_enabled(&f.row(ON_WORKER), true)
+        .await
+        .unwrap();
+    let now = u64::try_from(Utc::now().timestamp_millis()).unwrap();
+    let days_ago = |days: u64| {
+        let mut row = record(ON_WORKER, "api.example.com", ConnectionOutcome::Allowed);
+        row.started_at_ms = now - days * 24 * 3_600_000;
+        row.last_started_at_ms = row.started_at_ms;
+        row.peer = Some("203.0.113.7".parse().unwrap());
+        row
+    };
+    recording
+        .ingest(f.worker_a, batch(vec![days_ago(20), days_ago(1)]))
+        .await
+        .unwrap();
+    let subject = crate::tests::workload(ON_WORKER);
+    let short = |proposal: EgressProposal| {
+        assert_eq!(proposal.destinations[0].connections, 2);
+        let warning = proposal
+            .warnings
+            .iter()
+            .find(|w| w.code == "recording_short");
+        warning.map(|w| w.message.clone())
+    };
+    for (started, vouched) in [(25, true), (10, false)] {
+        f.db.connection()
+            .execute_unprepared(&format!(
+                "UPDATE egress_recording_changes SET changed_at = now() - interval '{started} days'"
+            ))
+            .await
+            .unwrap();
+        let warning = short(service.propose(subject, None).await.unwrap());
+        assert_eq!(warning.is_none(), vouched, "{started} days: {warning:?}");
+        if let Some(message) = warning {
+            assert!(message.contains("1 day ago"), "{message}");
+        }
+    }
+}
+
+/// Every spelling of a destination counts towards its place in the list,
+/// which is cut after the most used.
+#[tokio::test]
+async fn spellings_of_one_destination_are_counted_together_before_the_list_is_cut() {
+    let Some(f) = fixture().await else { return };
+    let service = service(&f).await;
+    let recording = service.recording.clone();
+    recording
+        .set_enabled(&f.row(ON_WORKER), true)
+        .await
+        .unwrap();
+    let now = u64::try_from(Utc::now().timestamp_millis()).unwrap();
+    let to = |host: &str, peer: &str, count| {
+        let mut row = record(ON_WORKER, host, ConnectionOutcome::Allowed);
+        row.started_at_ms = now - 60_000;
+        row.last_started_at_ms = row.started_at_ms;
+        row.peer = Some(peer.parse().unwrap());
+        row.count = count;
+        row
+    };
+    recording
+        .ingest(
+            f.worker_a,
+            batch(vec![
+                to("203.0.113.9", "203.0.113.9", 3),
+                to("[::ffff:203.0.113.9]", "::ffff:203.0.113.9", 3),
+                to("api.example.com", "203.0.113.7", 5),
+                to("2001:db8::7", "2001:db8::7", 1),
+            ]),
+        )
+        .await
+        .unwrap();
+    let store = recording.store.as_ref().expect("a store");
+    let first = |limit| {
+        store.destinations(LogDestinationQuery {
+            workload: crate::tests::workload(ON_WORKER),
+            start_time: Utc::now() - Duration::days(1),
+            limit,
+        })
+    };
+    let listed = |rows: Vec<LogDestination>| {
+        rows.into_iter()
+            .map(|row| (row.host, row.address.unwrap(), row.connections))
+            .collect::<Vec<_>>()
+    };
+    let merged = (None, "203.0.113.9".to_string(), 6);
+    assert_eq!(listed(first(1).await.unwrap()), [merged.clone()]);
+    assert_eq!(
+        listed(first(10).await.unwrap()),
+        [
+            merged,
+            (
+                Some("api.example.com".to_string()),
+                "203.0.113.7".to_string(),
+                5
+            ),
+            (None, "2001:db8::7".to_string(), 1),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn one_bad_destination_applies_none() {
     let Some(f) = fixture().await else { return };
@@ -512,8 +630,8 @@ async fn an_unknown_workload_and_an_unrecorded_kind_are_refused() {
     ));
 }
 
-/// The start follows the switch, and a switch made by a release that does
-/// not keep it reads as unknown, never as an old start.
+/// The start follows the switch whoever writes it, also a release that knows
+/// nothing of it, and is unknown when it was on before starts were kept.
 #[tokio::test]
 async fn the_start_of_recording_is_known_only_while_it_matches_the_switch() {
     let Some(f) = fixture().await else { return };
@@ -536,16 +654,21 @@ async fn the_start_of_recording_is_known_only_while_it_matches_the_switch() {
         .await
         .unwrap();
     assert_eq!(since().await, None);
-    f.adapter
-        .rows
-        .lock()
-        .unwrap()
-        .get_mut(&ON_WORKER)
-        .unwrap()
-        .enabled = true;
-    assert_eq!(
-        since().await,
-        None,
-        "switched on without a start being kept"
-    );
+    recording
+        .set_enabled(&f.row(ON_WORKER), true)
+        .await
+        .unwrap();
+    let again = since().await.expect("a new start");
+    assert!(again > started);
+
+    // Off and on again without this service.
+    write_switch(f.db.connection(), ON_WORKER, false).await;
+    write_switch(f.db.connection(), ON_WORKER, true).await;
+    assert!(since().await.expect("the start of that") > again);
+
+    f.db.connection()
+        .execute_unprepared("DELETE FROM egress_recording_changes")
+        .await
+        .unwrap();
+    assert_eq!(since().await, None, "on before starts were kept");
 }
