@@ -196,9 +196,10 @@ mod tests {
         }
     }
 
+    /// Stored, as a sign-in is: any other session is refused.
     fn session(role: Role) -> AuthContext {
         let now = chrono::Utc::now();
-        AuthContext::new_session(
+        AuthContext::new_persisted_session(
             temps_entities::users::Model {
                 id: 42,
                 name: "Test User".to_string(),
@@ -220,6 +221,7 @@ mod tests {
                 updated_at: now,
             },
             role,
+            7,
         )
     }
 
