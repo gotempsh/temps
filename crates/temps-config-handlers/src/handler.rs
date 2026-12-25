@@ -912,7 +912,8 @@ pub struct AppSettingsResponse {
 
     /// While true, `require_mfa_for_sensitive_actions` turns on by itself once
     /// an administrator has a second factor. A new installation starts with
-    /// this. Save false to keep the rule off.
+    /// this. Save false before that to keep the rule off; true does not start
+    /// it again.
     pub second_factor_awaits_administrator: bool,
 
     /// On-demand (lazy) HTTP-01 TLS issuance (ADR-018). No sensitive content,
@@ -4428,6 +4429,8 @@ async fn save_settings(
             .value("field", "session_idle_minutes")
             .build()
     })?;
+    // As the service stores it, for the check and the audit record below.
+    settings.settle_awaited_second_factor_rule(&stored_settings);
     // Otherwise a stolen session or key could switch the rules off instead of
     // meeting them.
     if stored_settings.sign_in_rules_relaxed_by(&settings) {
@@ -9780,11 +9783,10 @@ mod tests {
         )
         .await
         .expect("the administrator who saves");
-        let mut state = Arc::into_inner(settings_test_state(
-            test_db.connection_arc(),
-            Arc::new(NoopAuditLogger),
-        ))
-        .expect("the only handle");
+        let audit = Arc::new(IdentityAudit::default());
+        let mut state =
+            Arc::into_inner(settings_test_state(test_db.connection_arc(), audit.clone()))
+                .expect("the only handle");
         state.sensitive_action_authorizer =
             Arc::new(AskBefore(temps_core::SensitiveAction::RelaxSignInRules));
         let state = Arc::new(state);
@@ -9858,8 +9860,28 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(stored().await.session_idle_minutes, Some(30));
+        // The record says what was stored: the rule is on and waits no longer.
+        let changes: Vec<serde_json::Value> = audit
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(operation, _)| operation == "SECOND_FACTOR_RULES_UPDATED")
+            .map(|(_, record)| serde_json::from_str(record).unwrap())
+            .collect();
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        for (side, waits, on) in [("previous", true, false), ("new", false, true)] {
+            let rules = &changes[0][side];
+            assert_eq!(rules["second_factor_awaits_administrator"], waits, "{side}");
+            assert_eq!(rules["require_mfa_for_sensitive_actions"], on, "{side}");
+        }
 
         for loosened in [
+            // Back to waiting would be off: nothing starts the wait again.
+            serde_json::json!({
+                "require_mfa_for_sensitive_actions": false,
+                "second_factor_awaits_administrator": true,
+            }),
             serde_json::json!({ "session_idle_minutes": null }),
             serde_json::json!({ "session_idle_minutes": 60 }),
             serde_json::json!({ "require_mfa_for_sensitive_actions": false }),

@@ -2431,11 +2431,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         // Anonymous product telemetry consent likewise has its own locked,
         // audit-logged write path (`set_anonymous_telemetry_enabled`).
         settings.anonymous_telemetry_enabled = locked_settings.anonymous_telemetry_enabled;
-        // A save can end the wait, by turning the rule on or by saying that it
-        // stays off, and never starts it: an older read says it still waits.
-        settings.second_factor_awaits_administrator &= locked_settings
-            .second_factor_awaits_administrator
-            && !settings.require_mfa_for_sensitive_actions;
+        settings.settle_awaited_second_factor_rule(&locked_settings);
         // And so has the private server setting (`set_private_server`).
         settings.private_server = locked_settings.private_server.clone();
         // CA lifecycle and join tokens have dedicated, locked write paths. Generic

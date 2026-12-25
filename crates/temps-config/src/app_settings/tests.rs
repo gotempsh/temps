@@ -1632,6 +1632,10 @@ fn only_loosening_a_sign_in_rule_counts_as_relaxing_it() {
     };
     assert!(!waiting.sign_in_rules_relaxed_by(&on));
     assert!(waiting.sign_in_rules_relaxed_by(&AppSettings::default()));
+    assert!(
+        on.sign_in_rules_relaxed_by(&waiting),
+        "waiting asks nobody yet"
+    );
 }
 
 /// A proxy section saved before the bind address existed keeps binding every

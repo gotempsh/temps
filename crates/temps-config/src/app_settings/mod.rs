@@ -415,8 +415,9 @@ pub struct AppSettings {
 
     /// While `true`, `require_mfa_for_sensitive_actions` turns on by itself as
     /// soon as an administrator has a second factor. Only a new installation
-    /// starts with this, and it ends when the rule is on. Send `false` to keep
-    /// the rule off; `true` does not start it again.
+    /// starts with this, and it ends when the rule is on. Send `false` before
+    /// that to keep the rule off. `true` does not start it again, and neither
+    /// changes a rule that is on.
     #[serde(default)]
     pub second_factor_awaits_administrator: bool,
 

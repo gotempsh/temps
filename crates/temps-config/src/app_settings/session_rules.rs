@@ -120,17 +120,23 @@ impl AppSettings {
                 next.require_mfa_for_all_users,
             )
             || turned_off(
-                self.asks_or_will_ask_before_sensitive_actions(),
-                next.asks_or_will_ask_before_sensitive_actions(),
+                self.require_mfa_for_sensitive_actions,
+                next.require_mfa_for_sensitive_actions,
+            )
+            || turned_off(
+                self.second_factor_awaits_administrator,
+                next.second_factor_awaits_administrator || next.require_mfa_for_sensitive_actions,
             )
             || next.effective_session_lifetime_hours() > self.effective_session_lifetime_hours()
             || idle(next) > idle(self)
     }
 
-    /// The rule for sensitive actions is on, or turns on once an administrator
-    /// has a second factor.
-    fn asks_or_will_ask_before_sensitive_actions(&self) -> bool {
-        self.require_mfa_for_sensitive_actions || self.second_factor_awaits_administrator
+    /// Make `second_factor_awaits_administrator` what a save over `stored`
+    /// leaves of it. A save ends the wait, by turning the rule on or by saying
+    /// that it stays off, and never starts it: an older read says it waits.
+    pub fn settle_awaited_second_factor_rule(&mut self, stored: &Self) {
+        self.second_factor_awaits_administrator &=
+            stored.second_factor_awaits_administrator && !self.require_mfa_for_sensitive_actions;
     }
 
     /// Whether somebody needs a second factor to sign in.
