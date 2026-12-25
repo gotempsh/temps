@@ -7643,7 +7643,7 @@
             "description": "Whether admins may apply a release from the console. This is the\ndatabase-backed toggle only — a server started with\n`--disable-self-update` refuses regardless of what this says, which\n`GET /settings/update` reports as the authoritative answer."
           },
           "session_idle_minutes": {
-            "description": "Minutes a console session may go unused before it ends (5 to 10080),\nor null for no limit. Applies to existing sessions at once. Use is\nrecorded once a minute, and what a page loads within a minute of the\nlast input counts, so a session can end up to two minutes late.",
+            "description": "Minutes a console session may go unused before it ends (5 to 10080),\nor null for no limit. Applies to existing sessions at once. Use is\nrecorded every 30 seconds, and what a page loads within a minute of\nthe last input counts, so a session can end up to two minutes late.",
             "format": "int32",
             "maximum": 10080,
             "minimum": 5,

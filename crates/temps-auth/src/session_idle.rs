@@ -26,7 +26,17 @@ pub const BACKGROUND_HEADER: &str = "x-temps-background";
 
 /// The least time between two writes of one session's last use. Well below
 /// the shortest idle limit, so a session in use never looks idle.
-pub(crate) const LAST_SEEN_INTERVAL: Duration = Duration::seconds(60);
+pub(crate) const LAST_SEEN_INTERVAL: Duration = Duration::seconds(30);
+
+/// The least time between two reports of input from an open console page:
+/// `REPORT_MS` in `web/src/lib/session-activity.ts`, which has to stay equal.
+const CONSOLE_REPORT_INTERVAL: Duration = Duration::seconds(30);
+
+/// How far the stored time can be behind the last use. The two intervals add
+/// up: the last request stored nothing because one was stored just before it,
+/// and the input after it was not reported because of that request.
+const LAST_SEEN_LAG: Duration =
+    Duration::seconds(LAST_SEEN_INTERVAL.num_seconds() + CONSOLE_REPORT_INTERVAL.num_seconds());
 
 /// Whether a request shows that somebody is using the session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,7 +69,7 @@ impl SessionUse {
 /// setting, so every check and the deletion agree.
 ///
 /// A value outside the allowed range is brought into it, and one of the wrong
-/// type is the shortest limit, never "no limit". [`LAST_SEEN_INTERVAL`] is
+/// type is the shortest limit, never "no limit". [`LAST_SEEN_LAG`] is
 /// added because the last use may be that much later than the stored time: a
 /// session may end that much late, never early.
 fn idle_limit_sql() -> String {
@@ -73,7 +83,7 @@ fn idle_limit_sql() -> String {
           FROM settings WHERE id = 1)",
         min = temps_config::SESSION_IDLE_MINUTES_MIN,
         max = temps_config::SESSION_IDLE_MINUTES_MAX,
-        recorded = LAST_SEEN_INTERVAL.num_seconds(),
+        recorded = LAST_SEEN_LAG.num_seconds(),
     )
 }
 
@@ -381,7 +391,7 @@ mod tests {
     /// The row says it was used a moment ago, so a second request writes
     /// nothing: the stored time does not move.
     #[tokio::test]
-    async fn use_is_written_at_most_once_a_minute() {
+    async fn use_is_written_at_most_once_per_interval() {
         let Some(fx) = Fixture::new(serde_json::json!({})).await else {
             return;
         };
@@ -401,6 +411,18 @@ mod tests {
             assert_eq!(fx.get(&cookie, &[]).await, StatusCode::OK);
         }
         assert_eq!(stored().await, first);
+
+        // One interval later it is written again: any longer and the lag the
+        // limit allows for would be too short.
+        let earlier = Utc::now() - LAST_SEEN_INTERVAL - Duration::seconds(1);
+        sessions::Entity::update_many()
+            .col_expr(sessions::Column::LastSeenAt, Expr::value(earlier))
+            .filter(sessions::Column::Id.eq(id))
+            .exec(fx.db.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(fx.get(&cookie, &[]).await, StatusCode::OK);
+        assert!(stored().await > earlier + LAST_SEEN_INTERVAL);
     }
 
     #[tokio::test]
@@ -441,7 +463,7 @@ mod tests {
             fx.store(stored.clone()).await;
             assert_eq!(
                 session_rules_on(fx.db.as_ref()).await.unwrap().idle_limit(),
-                minutes.map(|minutes| Duration::minutes(minutes) + LAST_SEEN_INTERVAL),
+                minutes.map(|minutes| Duration::minutes(minutes) + LAST_SEEN_LAG),
                 "{stored}"
             );
         }

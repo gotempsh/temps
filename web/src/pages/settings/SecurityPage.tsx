@@ -359,8 +359,9 @@ export function SecurityPage() {
               </p>
             ) : (
               <p className="text-sm text-muted-foreground">
-                Applies to every open session. A page left open does not count
-                as use.
+                Applies to every open session, and ends access to addresses for
+                signed-in people with it. A page left open does not count as
+                use.
               </p>
             )}
           </div>

@@ -17,6 +17,13 @@ export const BACKGROUND_HEADER = 'X-Temps-Background'
 /** How long after the last input a request still counts as somebody's. */
 export const IN_USE_MS = 60_000
 
+/**
+ * The least time between two reports of input. The server allows for exactly
+ * this much when it decides that a session was not used: keep it equal to
+ * `CONSOLE_REPORT_INTERVAL` in `crates/temps-auth/src/session_idle.rs`.
+ */
+export const REPORT_MS = 30_000
+
 /** Sent to the window for input this page cannot see: inside a plugin's page. */
 export const INPUT_ELSEWHERE = 'temps:input'
 
@@ -57,7 +64,7 @@ export function createSessionActivity({
     },
     input() {
       lastInput = now()
-      if (lastInput - lastReported <= IN_USE_MS) return
+      if (lastInput - lastReported <= REPORT_MS) return
       // Set first: a burst of input sends one request, not one per key.
       lastReported = lastInput
       keepAlive()

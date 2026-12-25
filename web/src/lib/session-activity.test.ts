@@ -13,6 +13,7 @@ import { jsonResponse, mockApi } from '@/test/fetch-mock'
 import {
   BACKGROUND_HEADER,
   IN_USE_MS,
+  REPORT_MS,
   createSessionActivity,
 } from './session-activity'
 
@@ -54,22 +55,54 @@ describe('telling the server which requests somebody asked for', () => {
     page.activity.input()
     expect(page.keepAlives()).toBe(0)
 
-    page.wait(IN_USE_MS + 1)
+    page.wait(REPORT_MS + 1)
     for (let key = 0; key < 20; key += 1) page.activity.input()
     expect(page.keepAlives()).toBe(1)
 
-    page.wait(IN_USE_MS + 1)
+    page.wait(REPORT_MS + 1)
     page.activity.input()
     expect(page.keepAlives()).toBe(2)
   })
 
   test('a request somebody asked for needs no report of its own', () => {
     const page = setup()
-    page.wait(IN_USE_MS - 1)
+    page.wait(REPORT_MS - 1)
     page.marked()
     page.wait(2)
     page.activity.input()
     expect(page.keepAlives()).toBe(0)
+  })
+
+  // The server stores a use at most every 30 seconds and adds 60 to the limit
+  // (`LAST_SEEN_INTERVAL` and `LAST_SEEN_LAG` in `session_idle.rs`). A request
+  // it does not store must not also hide the input that follows for longer
+  // than that.
+  test('the last input is never further from a stored use than the server allows', () => {
+    const [stores, allows] = [30_000, 60_000]
+    for (let request = 0; request <= 120_000; request += 5_000) {
+      for (let input = request; input <= 240_000; input += 5_000) {
+        let time = 0
+        let stored = -Infinity
+        const serve = () => {
+          if (time - stored >= stores) stored = time
+        }
+        const activity = createSessionActivity({
+          keepAlive: serve,
+          now: () => time,
+        })
+        const send = () => {
+          const sent = activity.mark(new Request('http://localhost/api/x'))
+          if (!sent.headers.has(BACKGROUND_HEADER)) serve()
+        }
+        send()
+        time = request
+        activity.input()
+        send()
+        time = input
+        activity.input()
+        expect(time - stored).toBeLessThanOrEqual(allows)
+      }
+    }
   })
 })
 
