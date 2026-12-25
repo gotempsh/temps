@@ -20,7 +20,7 @@ fn zero_target_schedule_run_is_skipped_not_completed() {
 /// leave a schedule that looks healthy and backs nothing up.
 #[test]
 fn a_refused_worker_check_becomes_a_failed_backup_not_a_skipped_one() {
-    let refused = ResolveEngineError::WorkerCheckRefused {
+    let refused = ResolveEngineError::WorkerCheckFailed {
         service_id: 7,
         service_type: "postgres".to_string(),
         node_id: 3,

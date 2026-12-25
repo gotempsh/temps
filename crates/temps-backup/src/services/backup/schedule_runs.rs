@@ -9,14 +9,14 @@ use crate::engines::dispatch::ResolveEngineError;
 use crate::execution::executor::REFUSED_PARAM;
 
 /// What a scheduled run does with a service: the engine to back it up with
-/// and, when its worker turned down the check that picks one, why the backup
-/// is recorded as failed instead. `Err`: the service is left out of the run.
+/// and, when its worker gave no answer to the check that picks one, why the
+/// backup is recorded as failed instead. `Err`: the service is left out of the run.
 fn scheduled_engine(
     resolved: Result<&'static str, ResolveEngineError>,
 ) -> Result<(&'static str, Option<String>), ResolveEngineError> {
     match resolved {
         Ok(engine) => Ok((engine, None)),
-        Err(error @ ResolveEngineError::WorkerCheckRefused { engine, .. }) => {
+        Err(error @ ResolveEngineError::WorkerCheckFailed { engine, .. }) => {
             Ok((engine, Some(error.to_string())))
         }
         Err(error) => Err(error),
@@ -699,8 +699,8 @@ UPDATE schedule_runs sr
         }
 
         // Resolve engine keys outside the transaction (async Docker probes).
-        // A service whose worker turned the check down keeps its place in the
-        // run with the reason, and fails there: skipping it would leave a
+        // A service whose worker gave no answer to the check keeps its place in
+        // the run with the reason, and fails there: skipping it would leave a
         // schedule that looks healthy and backs nothing up.
         let mut resolved_services: Vec<(
             temps_entities::external_services::Model,

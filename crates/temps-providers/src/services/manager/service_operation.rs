@@ -557,6 +557,16 @@ fn enable_archiving_command(username: &str, database: &str) -> Vec<String> {
     ])
 }
 
+/// What the exit code of [`ServiceOperation::CheckBackupTools`] says. `None`:
+/// nothing, a signal ended it (128 and up) or Docker has no code for it (-1).
+fn tools_installed(exit_code: i64) -> Option<bool> {
+    match exit_code {
+        0 => Some(true),
+        1..=127 => Some(false),
+        _ => None,
+    }
+}
+
 impl ExternalServiceManager {
     /// Run `operation` in `container`, on this host or, for a container on
     /// worker `node_id`, by that node's agent, which builds the command
@@ -596,7 +606,8 @@ impl ExternalServiceManager {
     }
 
     /// Whether the image of `container` on worker `node_id` bundles `tools`,
-    /// asked of that node's agent.
+    /// asked of that node's agent. `Ok(false)` only when the check itself said
+    /// so: one that was killed, as when the container stops, found nothing out.
     pub async fn worker_has_backup_tools(
         &self,
         node_id: i32,
@@ -610,7 +621,12 @@ impl ExternalServiceManager {
                 &ServiceOperation::CheckBackupTools { tools },
             )
             .await?;
-        Ok(exit_code == 0)
+        tools_installed(exit_code).ok_or_else(|| ExternalServiceError::InternalError {
+            reason: format!(
+                "The backup tool check in '{container}' on node {node_id} was stopped before it \
+                 finished (exit code {exit_code})"
+            ),
+        })
     }
 }
 

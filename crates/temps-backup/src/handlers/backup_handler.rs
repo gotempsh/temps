@@ -58,21 +58,30 @@ impl From<ResolveEngineError> for Problem {
                     .with_title("Docker Unavailable")
                     .with_detail(error.to_string())
             }
-            // The answer every endpoint gives for the refusal, with what it
-            // stopped here.
-            ResolveEngineError::WorkerCheckRefused {
+            // A refusal is the answer every endpoint gives for it, with what
+            // it stopped here. Anything else can pass; its message can name
+            // the agent's address, so it is logged and not returned.
+            ResolveEngineError::WorkerCheckFailed {
                 service_id,
                 node_id,
                 ref source,
                 ..
-            } => temps_providers::service_operation_refused(source)
-                .unwrap_or_else(|| {
-                    problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                        .with_title("Engine Detection Failed")
-                })
-                .with_value("service_id", service_id)
-                .with_value("node_id", node_id)
-                .with_detail(error.to_string()),
+            } => match temps_providers::service_operation_refused(source) {
+                Some(refused) => refused.with_detail(error.to_string()),
+                None => {
+                    warn!(service_id, node_id, error = %source, "worker gave no answer to the backup tool check");
+                    temporarily_unavailable_problem(
+                        format!(
+                            "The backup tools of service {service_id} could not be checked on \
+                             worker node {node_id}, which decides the kind of backup. Nothing was \
+                             started. Check that the node and the service are running, then retry"
+                        ),
+                        SERVICE_CONTAINER_RETRY_AFTER_SECS,
+                    )
+                }
+            }
+            .with_value("service_id", service_id)
+            .with_value("node_id", node_id),
         }
     }
 }
@@ -3594,6 +3603,7 @@ async fn update_backup_schedule(
         (status = 403, description = "Insufficient permissions, or the service's worker node denies the check in its host policy (code host_policy_denied)", body = ProblemDetails),
         (status = 404, description = "External service or S3 source not found", body = ProblemDetails),
         (status = 409, description = "The backup would restart the database and `confirm_restart` was not true (error_code RESTART_CONFIRMATION_REQUIRED), or the agent of the service's worker node is too old for the check (error_code NODE_AGENT_UPDATE_REQUIRED); nothing was started", body = ProblemDetails),
+        (status = 503, description = "The backup tools could not be checked on the service's worker node; nothing was started, retry", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails)
     ),
     security(
@@ -3758,6 +3768,7 @@ async fn run_external_service_backup(
         (status = 403, description = "Insufficient permissions, or the service's worker node denies the check in its host policy (code host_policy_denied)", body = ProblemDetails),
         (status = 404, description = "External service not found", body = ProblemDetails),
         (status = 409, description = "The agent of the service's worker node is too old for the check (error_code NODE_AGENT_UPDATE_REQUIRED); nothing was checked", body = ProblemDetails),
+        (status = 503, description = "The backup tools could not be checked on the service's worker node; retry", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails)
     ),
     params(("id" = i32, Path, description = "External service ID")),
@@ -3919,7 +3930,7 @@ mod tests {
             (denied as fn() -> E, StatusCode::FORBIDDEN),
             (outdated, StatusCode::CONFLICT),
         ] {
-            let engine = Problem::from(ResolveEngineError::WorkerCheckRefused {
+            let engine = Problem::from(ResolveEngineError::WorkerCheckFailed {
                 service_id: 7,
                 service_type: "postgres".to_string(),
                 node_id: 3,
@@ -3937,6 +3948,27 @@ mod tests {
                 assert!(detail.contains("worker-3"), "{detail}");
             }
         }
+    }
+
+    /// A worker that gave no answer is a "try again", without the address its
+    /// error names: which kind of backup to take is still unknown.
+    #[test]
+    fn an_unanswered_worker_check_asks_for_a_retry_without_the_agents_address() {
+        let problem = Problem::from(ResolveEngineError::WorkerCheckFailed {
+            service_id: 7,
+            service_type: "postgres".to_string(),
+            node_id: 3,
+            engine: "postgres_walg",
+            source: Box::new(temps_providers::ExternalServiceError::InternalError {
+                reason: "Could not reach http://10.0.0.9:3100".to_string(),
+            }),
+        });
+        assert_eq!(problem.status_code, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(problem.body["service_id"], 7);
+        assert_eq!(problem.body["node_id"], 3);
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("Nothing was started"), "{detail}");
+        assert!(!detail.contains("10.0.0.9"), "{detail}");
     }
 
     /// #2435: the per-service backup list reports the page it served.

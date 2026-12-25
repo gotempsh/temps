@@ -635,6 +635,19 @@ fn login_previews_run_read_only() {
     }
 }
 
+/// A check a signal ended says nothing about the image, so it is not "the
+/// tools are missing", which would mean a lesser backup.
+#[test]
+fn a_tool_check_that_was_killed_is_not_a_missing_tool() {
+    assert_eq!(tools_installed(0), Some(true));
+    for missing in [1, 2, 126, 127] {
+        assert_eq!(tools_installed(missing), Some(false), "{missing}");
+    }
+    for killed in [-1, 128, 137, 143, 255] {
+        assert_eq!(tools_installed(killed), None, "{killed}");
+    }
+}
+
 /// The sender names a login and its databases; the role and the access rules
 /// are this node's.
 #[test]

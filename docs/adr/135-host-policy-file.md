@@ -290,10 +290,10 @@ container, never a command or a container a caller names.
 
 Managed-service maintenance needs commands in containers too: backup tool
 detection, cluster membership, switchover and TLS, WAL-G base backups, project
-logins, restored-database checks, storage reachability. It used to go through
-one agent route, `/agent/services/exec`, which runs the command line it is
-sent, and a worker cannot tell a legitimate one from any other. Two changes
-close that:
+logins and their previews, restored-database checks, storage reachability. It
+used to go through one agent route, `/agent/services/exec`, which runs the
+command line it is sent, and a worker cannot tell a legitimate one from any
+other. Two changes close that:
 
 - **The control plane names an operation; the worker builds the command.**
   `/agent/services/operation` takes one variant of a closed set
@@ -322,12 +322,22 @@ commands:
 | new | old | The worker has no operation route. The operation fails with a typed `409` asking to update that node's agent |
 | new | older than the operation | The worker answers `501`; the same `409` |
 | old | new, `container_exec` allowed | Works as before, through `/agent/services/exec` |
-| old | new, `container_exec` denied | Typed `403` naming the worker |
+| old | new, `container_exec` denied | Typed `403` naming the worker. An older control plane reads that answer to its backup tool check as "not installed" and takes a logical dump, see below |
 
-Update the workers together with the control plane: until a worker is updated,
-the operations above fail on it, with or without a policy. A scheduled backup
-whose tool check a worker refuses is recorded as failed; it does not switch to
-another kind of backup.
+Update the control plane first, then the workers right after it: until a worker
+is updated, the operations above fail on it, with or without a policy. Deny
+`container_exec` on a worker only once the control plane is updated. An older
+one cannot be corrected from the worker's side: it takes any failed tool check
+for a missing tool.
+
+**A check without an answer is not a missing tool.** Which kind of backup a
+service gets depends on whether its image has WAL-G or the MariaDB tools. Only
+a check that ran and did not find them selects the logical dump. A worker that
+refuses, is busy, cannot be reached or stops the check half-way has not said
+so: the check is tried again when the failure can pass, and then no backup is
+started. A backup someone asked for answers `403`, `409` or `503`; a scheduled
+one is recorded as failed with the reason, so nobody finds out from a restore
+that point-in-time recovery ended.
 
 What this does not cover: the control plane holds the credentials of the
 databases it manages, so it can still do through a database connection

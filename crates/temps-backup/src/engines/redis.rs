@@ -139,7 +139,7 @@ impl BackupEngine for RedisEngine {
                 .manager
                 .worker_has_walg(*node_id, &target_container)
                 .await
-                .map_err(|error| super::dispatch::tool_check_refused(&service, &error))?,
+                .map_err(|error| super::dispatch::tool_check_failed(&service, &error))?,
         };
 
         if has_walg {
