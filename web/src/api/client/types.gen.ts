@@ -128116,7 +128116,7 @@ export type SandboxIssueRuntimeEnvironmentErrors = {
      */
     400: unknown;
     /**
-     * Plaintext secret access is not permitted
+     * Neither sandboxes:runtime_environment nor secrets:read is held, or the caller's role on the project does not include it
      */
     403: unknown;
     /**

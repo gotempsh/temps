@@ -285,6 +285,11 @@ pub enum Permission {
     SandboxesRead,
     SandboxesWrite,
     SandboxesExec,
+    /// Issue the connection settings of the services linked to a sandbox's
+    /// project, for a sandbox the caller may already run commands in. Separate
+    /// from `SecretsRead`, which reveals every plaintext value the holder can
+    /// reach, so a key that prepares workspaces needs nothing that broad.
+    SandboxesRuntimeEnvironment,
 
     // Edge rule permissions (ADR-089): read and change a project's request
     // rules. Separate from ProjectsWrite so a token can manage rules without
@@ -464,6 +469,7 @@ impl fmt::Display for Permission {
             Permission::SandboxesRead => "sandboxes:read",
             Permission::SandboxesWrite => "sandboxes:write",
             Permission::SandboxesExec => "sandboxes:exec",
+            Permission::SandboxesRuntimeEnvironment => "sandboxes:runtime_environment",
             Permission::EdgeRulesRead => "edge_rules:read",
             Permission::EdgeRulesWrite => "edge_rules:write",
             Permission::WorkflowsRead => "workflows:read",
@@ -639,6 +645,7 @@ impl Permission {
             "sandboxes:read" => Some(Permission::SandboxesRead),
             "sandboxes:write" => Some(Permission::SandboxesWrite),
             "sandboxes:exec" => Some(Permission::SandboxesExec),
+            "sandboxes:runtime_environment" => Some(Permission::SandboxesRuntimeEnvironment),
             "edge_rules:read" => Some(Permission::EdgeRulesRead),
             "edge_rules:write" => Some(Permission::EdgeRulesWrite),
             "workflows:read" => Some(Permission::WorkflowsRead),
@@ -810,6 +817,7 @@ impl Permission {
             Permission::SandboxesRead,
             Permission::SandboxesWrite,
             Permission::SandboxesExec,
+            Permission::SandboxesRuntimeEnvironment,
             Permission::EdgeRulesRead,
             Permission::EdgeRulesWrite,
             Permission::WorkflowsRead,
@@ -1045,6 +1053,7 @@ impl Role {
                 Permission::SandboxesRead,
                 Permission::SandboxesWrite,
                 Permission::SandboxesExec,
+                Permission::SandboxesRuntimeEnvironment,
                 Permission::EdgeRulesRead,
                 Permission::EdgeRulesWrite,
                 Permission::WorkflowsRead,
@@ -1323,6 +1332,7 @@ impl Role {
                 Permission::SandboxesRead,
                 Permission::SandboxesWrite,
                 Permission::SandboxesExec,
+                Permission::SandboxesRuntimeEnvironment,
                 Permission::EdgeRulesRead,
                 Permission::EdgeRulesWrite,
                 Permission::WorkflowsRead,
@@ -1706,6 +1716,24 @@ mod tests {
         assert!(Permission::all().contains(&Permission::SecretsRead));
     }
 
+    /// A user prepares workspaces for the projects they deploy, without being
+    /// able to reveal every secret they can reach.
+    #[test]
+    fn a_workspaces_runtime_environment_does_not_take_secret_access() {
+        let issue = Permission::SandboxesRuntimeEnvironment;
+        assert_eq!(issue.to_string(), "sandboxes:runtime_environment");
+        assert_eq!(
+            Permission::from_str("sandboxes:runtime_environment"),
+            Some(issue)
+        );
+        assert!(Permission::all().contains(&issue));
+        assert!(Role::Admin.has_permission(&issue));
+        assert!(Role::User.has_permission(&issue));
+        assert!(!Role::PlatformAdmin.has_permission(&issue));
+        assert!(!Role::Reader.has_permission(&issue));
+        assert!(!Role::ApiReader.has_permission(&issue));
+    }
+
     #[test]
     fn administrator_permissions_named_by_security_alerts_are_held_only_by_administrators() {
         // The admin API key alert treats a custom key carrying one of these as
@@ -1893,6 +1921,7 @@ mod tests {
         assert!(!platform_admin.contains(&Permission::ContainersExec));
         assert!(!platform_admin.contains(&Permission::SandboxesWrite));
         assert!(!platform_admin.contains(&Permission::SandboxesExec));
+        assert!(!platform_admin.contains(&Permission::SandboxesRuntimeEnvironment));
         assert!(!platform_admin.contains(&Permission::PipelinesExecute));
 
         // The Admin role still holds them (unchanged), and User keeps the two it

@@ -161,6 +161,7 @@ export const previewPermissions = {
     "sandboxes:read",
     "sandboxes:write",
     "sandboxes:exec",
+    "sandboxes:runtime_environment",
     "edge_rules:read",
     "edge_rules:write",
     "workflows:read",
