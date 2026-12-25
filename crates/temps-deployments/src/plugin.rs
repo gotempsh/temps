@@ -366,19 +366,26 @@ impl TempsPlugin for DeploymentsPlugin {
                 as Arc<dyn temps_registry_logins::RegistryCredentialSource>;
 
             // Create DeploymentService
-            let deployment_service = Arc::new(DeploymentService::new(
-                db.clone(),
-                log_service.clone(),
-                config_service.clone(),
-                queue_service.clone(),
-                docker_log_service,
-                docker_handle.clone(),
-                deployer.clone(),
-                image_builder.clone(),
-                encryption_service.clone(),
-                host_policy.clone(),
-                registry_logins.clone(),
-            ));
+            let workload_sources = context
+                .require_service::<temps_core::WorkloadSources>()
+                .as_ref()
+                .clone();
+            let deployment_service = Arc::new(
+                DeploymentService::new(
+                    db.clone(),
+                    log_service.clone(),
+                    config_service.clone(),
+                    queue_service.clone(),
+                    docker_log_service,
+                    docker_handle.clone(),
+                    deployer.clone(),
+                    image_builder.clone(),
+                    encryption_service.clone(),
+                    host_policy.clone(),
+                    registry_logins.clone(),
+                )
+                .with_workload_sources(workload_sources.clone()),
+            );
             // Wire telemetry for deploy-funnel events (rollback_triggered).
             deployment_service.set_telemetry(telemetry.clone());
             let environment_addresses =
@@ -742,27 +749,30 @@ impl TempsPlugin for DeploymentsPlugin {
             context.register_service(capture_guard.clone());
 
             // Create WorkflowExecutionService
-            let workflow_execution_service = Arc::new(WorkflowExecutionService::new(
-                db.clone(),
-                queue_service.clone(),
-                git_provider,
-                image_builder.clone(),
-                deployer,
-                static_deployer,
-                log_service.clone(),
-                cron_service,
-                alert_service,
-                context
-                    .get_service::<dyn crate::jobs::AgentSyncService>()
-                    .unwrap_or_else(|| Arc::new(crate::jobs::NoOpAgentSyncService)),
-                config_service.clone(),
-                screenshot_service,
-                capture_guard.clone(),
-                docker_handle,
-                context.require_service::<crate::services::ci_dispatch::CiDispatchService>(),
-                host_policy.clone(),
-                registry_logins.clone(),
-            ));
+            let workflow_execution_service = Arc::new(
+                WorkflowExecutionService::new(
+                    db.clone(),
+                    queue_service.clone(),
+                    git_provider,
+                    image_builder.clone(),
+                    deployer,
+                    static_deployer,
+                    log_service.clone(),
+                    cron_service,
+                    alert_service,
+                    context
+                        .get_service::<dyn crate::jobs::AgentSyncService>()
+                        .unwrap_or_else(|| Arc::new(crate::jobs::NoOpAgentSyncService)),
+                    config_service.clone(),
+                    screenshot_service,
+                    capture_guard.clone(),
+                    docker_handle,
+                    context.require_service::<crate::services::ci_dispatch::CiDispatchService>(),
+                    host_policy.clone(),
+                    registry_logins.clone(),
+                )
+                .with_workload_sources(workload_sources.clone()),
+            );
 
             // Wire SourceMapService for auto-capture during deployments (optional)
             if let Some(source_map_service) =
@@ -867,14 +877,17 @@ impl TempsPlugin for DeploymentsPlugin {
 
             // Create JobProcessor with workflow execution capability
             let job_receiver = queue_service.subscribe_durable(temps_queue::DEPLOYMENT_CONSUMER);
-            let workflow_planner = Arc::new(WorkflowPlanner::new(
-                db.clone(),
-                log_service.clone(),
-                external_service_manager.clone(),
-                config_service.clone(),
-                dsn_service.clone(),
-                encryption_service.clone(),
-            ));
+            let workflow_planner = Arc::new(
+                WorkflowPlanner::new(
+                    db.clone(),
+                    log_service.clone(),
+                    external_service_manager.clone(),
+                    config_service.clone(),
+                    dsn_service.clone(),
+                    encryption_service.clone(),
+                )
+                .with_workload_sources(workload_sources.clone()),
+            );
             deployment_service.set_workflow_planner(workflow_planner.clone());
             let source_drop_planner = workflow_planner.clone();
 
@@ -1004,6 +1017,12 @@ impl TempsPlugin for DeploymentsPlugin {
                         )
                         .with_host_policy(host_policy.policy().clone(), host_policy.node()),
                     ),
+                )
+                .with_workload_sources(
+                    context
+                        .require_service::<temps_core::WorkloadSources>()
+                        .as_ref()
+                        .clone(),
                 )
                 .with_local_workloads_enabled(
                     temps_core::policy_or_default(
@@ -1342,15 +1361,22 @@ impl TempsPlugin for DeploymentsPlugin {
         let dsn_service = context.require_service::<temps_error_tracking::DSNService>();
         let encryption_service = context.require_service::<temps_core::EncryptionService>();
 
+        let workload_sources = context
+            .require_service::<temps_core::WorkloadSources>()
+            .as_ref()
+            .clone();
         // Create WorkflowPlanner for remote deployments
-        let workflow_planner = Arc::new(WorkflowPlanner::new(
-            db.clone(),
-            log_service.clone(),
-            external_service_manager.clone(),
-            config_service.clone(),
-            dsn_service,
-            encryption_service,
-        ));
+        let workflow_planner = Arc::new(
+            WorkflowPlanner::new(
+                db.clone(),
+                log_service.clone(),
+                external_service_manager.clone(),
+                config_service.clone(),
+                dsn_service,
+                encryption_service,
+            )
+            .with_workload_sources(workload_sources.clone()),
+        );
 
         // Wire the SecretsManagerResolver into this secondary WorkflowPlanner
         // (used for the remote-deployment handlers). configure_routes runs

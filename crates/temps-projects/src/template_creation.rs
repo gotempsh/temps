@@ -943,6 +943,10 @@ impl TemplateServiceCreator {
         caller: &TemplateCreationCaller<'_>,
     ) -> Result<CreatedTemplateService, Problem> {
         let service = &request.service;
+        self.project_service
+            .check_new_template_service(service, &request.runtime_overrides)
+            .await
+            .map_err(Problem::from)?;
         let runtime = resolve_image_template_runtime(service, &request.runtime_overrides).map_err(
             |error| {
                 temps_core::error_builder::bad_request()

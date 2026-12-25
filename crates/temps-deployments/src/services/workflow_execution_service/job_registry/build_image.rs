@@ -145,7 +145,14 @@ impl FromJobRecord for BuildImageJob {
             .log_service(service.log_service.clone())
             .registry_mirror_prefix(registry_mirror_prefix)
             .registry_credentials(registry_credentials)
-            .local_workloads_enabled(local_workloads_enabled);
+            .local_workloads_enabled(local_workloads_enabled)
+            .base_image_gate(
+                service.workload_sources_for(&deployment),
+                temps_core::WorkloadSourceScope {
+                    project_id: Some(deployment.project_id),
+                    environment_id: Some(deployment.environment_id),
+                },
+            );
 
         builder = builder
             .preset(project.preset)

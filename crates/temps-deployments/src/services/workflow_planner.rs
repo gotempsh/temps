@@ -394,9 +394,18 @@ pub struct WorkflowPlanner {
     /// [`SecretsManagerResolver::resolve_secrets_for_deployment`] aborts the
     /// entire deployment (fail-closed).
     secrets_resolver: SecretsResolverSlot,
+    /// Asked where a workload comes from before it is used.
+    workload_sources: temps_core::WorkloadSources,
 }
 
 impl WorkflowPlanner {
+    /// Ask about where workloads come from through `sources`. Without this
+    /// nothing is asked.
+    pub fn with_workload_sources(mut self, sources: temps_core::WorkloadSources) -> Self {
+        self.workload_sources = sources;
+        self
+    }
+
     fn seal_sensitive_field(
         &self,
         job_config: &mut serde_json::Map<String, serde_json::Value>,
@@ -462,6 +471,7 @@ impl WorkflowPlanner {
             deployment_token_service,
             encryption_service,
             secrets_resolver: Arc::new(tokio::sync::RwLock::new(None)),
+            workload_sources: temps_core::WorkloadSources::default(),
         }
     }
 
@@ -1445,6 +1455,16 @@ impl WorkflowPlanner {
         // Determine jobs based on project configuration and deployment
         let job_definitions = self
             .plan_jobs_for_project(&project, &environment, &deployment)
+            .await?;
+
+        // Every way of deploying ends here, so a source that is not accepted
+        // is refused whoever asked, before a job exists.
+        let sources = super::deployment_sources::sources_of_jobs(
+            job_definitions
+                .iter()
+                .map(|job| (job.job_type.as_str(), job.job_config.as_ref())),
+        );
+        super::deployment_sources::check_deployment(&self.workload_sources, &deployment, &sources)
             .await?;
 
         debug!(
@@ -5533,6 +5553,111 @@ mod tests {
     /// project's non-secret variables, never a secret or a platform
     /// credential -- so the platform's own variables can neither block nor
     /// downgrade a worker build.
+    /// Uploads, builds and git are refused where a deployment gets its jobs,
+    /// so whoever asked for it (a push, a schedule, the API) is refused.
+    #[tokio::test]
+    async fn a_source_that_is_turned_off_gets_no_job() -> Result<(), Box<dyn std::error::Error>> {
+        use temps_core::{GateDecision, WorkloadSource, WorkloadSourceScope, WorkloadSources};
+        use temps_entities::deployments::DeploymentMetadata;
+        use temps_entities::source_type::SourceType;
+
+        let test_db = TestDatabase::with_migrations().await?;
+        let db = test_db.connection_arc();
+        let planner = |refused: Option<WorkloadSource>| {
+            WorkflowPlanner::new(
+                db.clone(),
+                Arc::new(LogService::new(std::env::temp_dir())),
+                create_test_external_service_manager(db.clone()),
+                create_test_config_service(db.clone()),
+                create_test_dsn_service(db.clone()),
+                create_test_encryption_service(),
+            )
+            .with_workload_sources(WorkloadSources::gated_by(Arc::new(
+                move |_: WorkloadSourceScope, sources: &[WorkloadSource]| match &refused {
+                    Some(refused) if sources.contains(refused) => GateDecision::Block {
+                        reason: format!("refused {refused:?}"),
+                    },
+                    _ => GateDecision::Allow,
+                },
+            )))
+        };
+        let pulled = WorkloadSource::Image {
+            reference: "registry.example.com/team/app:main".to_string(),
+            role: temps_core::ImageRole::Application,
+        };
+        let (_, _, first) = create_test_project(db.as_ref(), Preset::Dockerfile).await?;
+        let git = DeploymentMetadata::default();
+        let source = DeploymentMetadata {
+            source_bundle_path: Some("source-bundles/fixture.zip".to_string()),
+            deployment_source_type: Some(SourceType::UploadedSource),
+            ..Default::default()
+        };
+        let image = DeploymentMetadata {
+            external_image_ref: Some("temps.internal/project-1/app:1".to_string()),
+            image_uploaded_locally: true,
+            deployment_source_type: Some(SourceType::DockerImage),
+            ..Default::default()
+        };
+        let registry = DeploymentMetadata {
+            external_image_ref: Some("registry.example.com/team/app:main".to_string()),
+            deployment_source_type: Some(SourceType::DockerImage),
+            ..Default::default()
+        };
+        let moved = serde_json::json!({
+            crate::services::deployment_sources::CONTINUES_DEPLOYMENT_KEY: first.id
+        });
+        for (index, (metadata, context, source, refused)) in [
+            (&git, None, WorkloadSource::ImageUpload, false),
+            (&git, None, WorkloadSource::Git, true),
+            (&git, None, WorkloadSource::SourceBuild, true),
+            (&source, None, WorkloadSource::Git, false),
+            (&source, None, WorkloadSource::SourceBuild, true),
+            (&image, None, WorkloadSource::SourceBuild, false),
+            (&image, None, WorkloadSource::ImageUpload, true),
+            (&registry, None, pulled.clone(), true),
+            // Nobody asked for this image: its node was drained.
+            (&registry, Some(moved), pulled.clone(), false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let deployment = deployments::ActiveModel {
+                project_id: Set(first.project_id),
+                environment_id: Set(first.environment_id),
+                slug: Set(format!("source-{index}")),
+                state: Set("pending".to_string()),
+                metadata: Set(Some(metadata.clone())),
+                context_vars: Set(context),
+                created_at: Set(Utc::now()),
+                updated_at: Set(Utc::now()),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await?;
+            let outcome = planner(Some(source.clone()))
+                .create_deployment_jobs(
+                    deployment.id,
+                    temps_core::docker_socket_grant::DeployCaller::Platform,
+                )
+                .await;
+            if !refused {
+                outcome.map_err(|error| format!("case {index}: {error}"))?;
+                continue;
+            }
+            let error = outcome.expect_err("must be refused").to_string();
+            assert!(
+                error.contains(&format!("refused {source:?}")),
+                "case {index}: {error}"
+            );
+            let jobs = deployment_jobs::Entity::find()
+                .filter(deployment_jobs::Column::DeploymentId.eq(deployment.id))
+                .all(db.as_ref())
+                .await?;
+            assert!(jobs.is_empty(), "case {index}");
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn every_preset_plan_lets_worker_builds_receive_public_variables(
     ) -> Result<(), Box<dyn std::error::Error>> {

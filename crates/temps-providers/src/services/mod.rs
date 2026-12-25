@@ -218,6 +218,10 @@ pub struct ExternalServiceManager {
     /// The clusters a Retry is rebuilding in this process, which an
     /// in-place restore refuses to tear down. Shared by every clone.
     cluster_retries: Arc<manager::ClusterRetries>,
+    /// Asked before a service runs an image somebody chose. The processes
+    /// that build a manager without [`Self::with_workload_sources`] create no
+    /// service from a request.
+    workload_sources: temps_core::WorkloadSources,
 }
 
 impl ExternalServiceManager {
@@ -260,6 +264,7 @@ impl ExternalServiceManager {
             primary_endpoints: Arc::default(),
             switchovers: Arc::default(),
             cluster_retries: Arc::default(),
+            workload_sources: temps_core::WorkloadSources::default(),
         }
     }
 
@@ -291,6 +296,7 @@ impl ExternalServiceManager {
             primary_endpoints: Arc::default(),
             switchovers: Arc::default(),
             cluster_retries: Arc::default(),
+            workload_sources: temps_core::WorkloadSources::default(),
         }
     }
 
@@ -300,6 +306,13 @@ impl ExternalServiceManager {
         scoper: Arc<crate::worker_s3_scope::WorkerCredentialScoper>,
     ) -> Self {
         self.worker_credentials = scoper;
+        self
+    }
+
+    /// Ask the plugin behind `sources`, if there is one, about the images
+    /// named for new and changed services.
+    pub fn with_workload_sources(mut self, sources: temps_core::WorkloadSources) -> Self {
+        self.workload_sources = sources;
         self
     }
 

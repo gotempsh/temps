@@ -3,7 +3,7 @@
 
 //! Rollback to an earlier deployment of the same environment.
 
-use super::reuse::deployment_asset_origin;
+use super::reuse::{deployment_asset_origin, reuses_static_files, rollback_rebuilds};
 use super::*;
 
 /// How long a rollback waits for this control plane's image store to say
@@ -120,6 +120,7 @@ impl DeploymentService {
                 commit: target.commit_sha.clone(),
                 rollback_from_deployment_id: Some(deployment_id),
                 recovery_of_deployment_id: None,
+                continues_deployment_id: None,
                 clearance,
             },
         )
@@ -299,13 +300,7 @@ impl DeploymentService {
         // again: it stands for the project compared here.
         let rebuild = clearance.queued(|| project.built_from());
 
-        // An uploaded static bundle may use any static-capable preset (for
-        // example Vite). Its retained artifact determines how it is reused,
-        // rather than the project's framework label.
-        let is_static = target_deployment.static_dir_location.is_some()
-            || (target_deployment.image_name.is_none()
-                && (project.source_type == temps_entities::source_type::SourceType::StaticFiles
-                    || project.preset == temps_entities::preset::Preset::Static));
+        let is_static = reuses_static_files(&target_deployment, &project);
         if !is_static {
             temps_presets::get_preset_for_storage(project.preset, project.preset_config.as_ref())
                 .map_err(|error| DeploymentError::InvalidInput(error.to_string()))?
@@ -330,31 +325,9 @@ impl DeploymentService {
         // Non-git projects (docker_image / static_files / manual without a git
         // ref) have no source to rebuild: they reuse the image, or are refused
         // before any deployment is created when it is gone.
-        let has_git_ref = target_deployment
-            .commit_sha
-            .as_ref()
-            .is_some_and(|c| !c.is_empty())
-            || target_deployment
-                .branch_ref
-                .as_ref()
-                .is_some_and(|b| !b.is_empty());
         let is_git_project = project.source_type == temps_entities::source_type::SourceType::Git;
 
-        // Artifact availability is represented by durable deployment metadata.
-        // The selected worker verifies or pulls a container image; the control
-        // plane may intentionally have no Docker daemon at all.
-        let artifact_available = if is_static {
-            target_deployment
-                .static_dir_location
-                .as_ref()
-                .is_some_and(|location| !location.is_empty())
-        } else {
-            target_deployment.image_name.as_ref().is_some_and(|image| {
-                !image.is_empty() && !image.starts_with(&format!("temps-{}:", project.slug))
-            })
-        };
-
-        if is_git_project && has_git_ref && !artifact_available {
+        if rollback_rebuilds(&target_deployment, &project) {
             info!(
                 "Rollback: project {} is git-sourced and the target image is unavailable ({}) — rebuilding from source at commit {:?} (rolling back to #{})",
                 project_id,
@@ -378,6 +351,8 @@ impl DeploymentService {
                         rollback_asset_origin.deployment_id,
                         image,
                     )
+                    .await?;
+                self.check_reused_image(environment_id, &target_deployment, &provenance, image)
                     .await?;
                 if provenance.served_only_by_control_plane()
                     && self

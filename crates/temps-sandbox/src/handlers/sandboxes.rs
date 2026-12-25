@@ -413,6 +413,7 @@ impl From<SandboxError> for Problem {
                     .with_title("Sandbox Placement Settings Unavailable")
                     .with_detail(error.to_string())
             }
+            SandboxError::SourceRefused(refusal) => Problem::from(refusal),
             SandboxError::LimitSettings { .. } => {
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                     .with_title("Sandbox Limit Settings Unavailable")
@@ -1536,7 +1537,7 @@ async fn build_summary_responses(
         (status = 201, description = "Sandbox created", body = SandboxResponse),
         (status = 400, description = "Validation error, including a CPU, memory, process or disk limit outside the allowed range or above the administrator's maximum"),
         (status = 401, description = "Unauthorized"),
-        (status = 422, description = "Requested node does not exist, is not allowed to run sandboxes, is not active, or no node is eligible; or the user already has the maximum number of sandboxes an administrator allows"),
+        (status = 422, description = "Requested node does not exist, is not allowed to run sandboxes, is not active, or no node is eligible; or the user already has the maximum number of sandboxes an administrator allows; or a plugin does not allow the image or the snapshot", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error"),
         (status = 502, description = "The project's git connection could not look up the project's repository", body = temps_core::problemdetails::ProblemDetails)
     ),

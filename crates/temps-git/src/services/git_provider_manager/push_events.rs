@@ -319,6 +319,7 @@ impl GitProviderManager {
                 // Webhook: infer the target environment(s) from the branch.
                 target_environment_id: None,
                 recovery_of_deployment_id: None,
+                continues_deployment_id: None,
                 commits: commits.clone(),
                 clearance: temps_core::QueuedClearance::Settled,
             };

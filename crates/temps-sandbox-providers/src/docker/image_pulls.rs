@@ -649,6 +649,23 @@ mod provider_tests {
         let (_fake, provider) = provider().await;
         let status = provider.image_prepare_status(None, None).await.unwrap();
         assert_eq!(status.image, provider.config.resolved_image());
+        let mut config = provider.config.clone();
+        for (runtime, custom, expected) in [
+            ("python", "example/ignored:1", None),
+            ("custom", "", None),
+            ("custom", "example/sandbox:1", Some("example/sandbox:1")),
+        ] {
+            config.runtime = runtime.to_string();
+            config.custom_image = custom.to_string();
+            let default = super::super::default_image_for(runtime, custom);
+            assert_eq!(default.reference, config.resolved_image());
+            assert_eq!(
+                default
+                    .chosen_by_operator
+                    .then_some(default.reference.as_str()),
+                expected
+            );
+        }
     }
 
     #[tokio::test]

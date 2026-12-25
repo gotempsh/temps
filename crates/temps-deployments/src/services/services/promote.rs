@@ -3,7 +3,7 @@
 
 //! Promotion of a deployment's build into another environment.
 
-use super::reuse::deployment_asset_origin;
+use super::reuse::{deployment_asset_origin, reuses_static_files};
 use super::*;
 use temps_config::deployment_config::DeploymentConfigExt;
 
@@ -105,10 +105,7 @@ impl DeploymentService {
             image_name.as_deref().unwrap_or("static artifact")
         );
 
-        let is_static = source.static_dir_location.is_some()
-            || (source.image_name.is_none()
-                && (project.source_type == temps_entities::source_type::SourceType::StaticFiles
-                    || project.preset == temps_entities::preset::Preset::Static));
+        let is_static = reuses_static_files(&source, &project);
         if !is_static {
             temps_presets::get_preset_for_storage(project.preset, project.preset_config.as_ref())
                 .map_err(|error| DeploymentError::InvalidInput(error.to_string()))?
@@ -180,6 +177,23 @@ impl DeploymentService {
         });
 
         let promotion_asset_origin = deployment_asset_origin(self.db.as_ref(), &source).await?;
+        // The target environment may accept less than the source did.
+        if let Some(image) = source
+            .image_name
+            .as_deref()
+            .filter(|_| !is_static && self.workload_sources.has_gate())
+        {
+            let provenance = self
+                .reuse_image_provenance(
+                    &project,
+                    &source,
+                    promotion_asset_origin.deployment_id,
+                    image,
+                )
+                .await?;
+            self.check_reused_image(target_environment_id, &source, &provenance, image)
+                .await?;
+        }
         let new_deployment = deployments::ActiveModel {
             id: sea_orm::NotSet,
             project_id: Set(project_id),

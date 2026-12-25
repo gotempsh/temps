@@ -71122,10 +71122,16 @@ export type CreateServiceErrors = {
      */
     409: unknown;
     /**
+     * A plugin does not allow this image for a managed service; nothing was changed
+     */
+    422: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type CreateServiceError = CreateServiceErrors[keyof CreateServiceErrors];
 
 export type CreateServiceResponses = {
     /**
@@ -71643,10 +71649,16 @@ export type UpdateServiceErrors = {
      */
     409: unknown;
     /**
+     * A plugin does not allow this image for a managed service; nothing was changed
+     */
+    422: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type UpdateServiceError = UpdateServiceErrors[keyof UpdateServiceErrors];
 
 export type UpdateServiceResponses = {
     /**
@@ -73991,10 +74003,16 @@ export type UpgradeServiceErrors = {
      */
     409: unknown;
     /**
+     * A plugin does not allow this image for a managed service; nothing was changed
+     */
+    422: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type UpgradeServiceError = UpgradeServiceErrors[keyof UpgradeServiceErrors];
 
 export type UpgradeServiceResponses = {
     /**
@@ -74955,6 +74973,10 @@ export type StartPgUpgradeErrors = {
      */
     412: unknown;
     /**
+     * A plugin does not allow this image for a managed service; nothing was changed
+     */
+    422: ProblemDetails;
+    /**
      * Internal error
      */
     500: unknown;
@@ -75677,10 +75699,16 @@ export type ActivateConnectionErrors = {
      */
     404: unknown;
     /**
+     * A plugin does not allow source code from git; nothing was created or changed
+     */
+    422: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type ActivateConnectionError = ActivateConnectionErrors[keyof ActivateConnectionErrors];
 
 export type ActivateConnectionResponses = {
     /**
@@ -76122,6 +76150,10 @@ export type UpdateConnectionTokenErrors = {
      */
     404: unknown;
     /**
+     * A plugin does not allow source code from git, so a connection that is off cannot be turned on
+     */
+    422: ProblemDetails;
+    /**
      * Git provider rate limit exceeded
      */
     429: unknown;
@@ -76130,6 +76162,8 @@ export type UpdateConnectionTokenErrors = {
      */
     500: unknown;
 };
+
+export type UpdateConnectionTokenError = UpdateConnectionTokenErrors[keyof UpdateConnectionTokenErrors];
 
 export type UpdateConnectionTokenResponses = {
     /**
@@ -76228,10 +76262,16 @@ export type CreateGitProviderErrors = {
      */
     401: unknown;
     /**
+     * A plugin does not allow source code from git; nothing was created or changed
+     */
+    422: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type CreateGitProviderError = CreateGitProviderErrors[keyof CreateGitProviderErrors];
 
 export type CreateGitProviderResponses = {
     /**
@@ -76263,10 +76303,16 @@ export type CreateBitbucketProviderErrors = {
      */
     403: unknown;
     /**
+     * A plugin does not allow source code from git; nothing was created or changed
+     */
+    422: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type CreateBitbucketProviderError = CreateBitbucketProviderErrors[keyof CreateBitbucketProviderErrors];
 
 export type CreateBitbucketProviderResponses = {
     /**
@@ -76298,10 +76344,16 @@ export type CreateGenericProviderErrors = {
      */
     403: unknown;
     /**
+     * A plugin does not allow source code from git; nothing was created or changed
+     */
+    422: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type CreateGenericProviderError = CreateGenericProviderErrors[keyof CreateGenericProviderErrors];
 
 export type CreateGenericProviderResponses = {
     /**
@@ -76333,10 +76385,16 @@ export type CreateGiteaPatProviderErrors = {
      */
     403: unknown;
     /**
+     * A plugin does not allow source code from git; nothing was created or changed
+     */
+    422: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type CreateGiteaPatProviderError = CreateGiteaPatProviderErrors[keyof CreateGiteaPatProviderErrors];
 
 export type CreateGiteaPatProviderResponses = {
     /**
@@ -76395,10 +76453,16 @@ export type CreateGithubPatProviderErrors = {
      */
     401: unknown;
     /**
+     * A plugin does not allow source code from git; nothing was created or changed
+     */
+    422: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type CreateGithubPatProviderError = CreateGithubPatProviderErrors[keyof CreateGithubPatProviderErrors];
 
 export type CreateGithubPatProviderResponses = {
     /**
@@ -76426,10 +76490,16 @@ export type CreateGitlabOauthProviderErrors = {
      */
     401: unknown;
     /**
+     * A plugin does not allow source code from git; nothing was created or changed
+     */
+    422: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type CreateGitlabOauthProviderError = CreateGitlabOauthProviderErrors[keyof CreateGitlabOauthProviderErrors];
 
 export type CreateGitlabOauthProviderResponses = {
     /**
@@ -76457,10 +76527,16 @@ export type CreateGitlabPatProviderErrors = {
      */
     401: unknown;
     /**
+     * A plugin does not allow source code from git; nothing was created or changed
+     */
+    422: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type CreateGitlabPatProviderError = CreateGitlabPatProviderErrors[keyof CreateGitlabPatProviderErrors];
 
 export type CreateGitlabPatProviderResponses = {
     /**
@@ -76569,10 +76645,16 @@ export type ActivateProviderErrors = {
      */
     404: unknown;
     /**
+     * A plugin does not allow source code from git; nothing was created or changed
+     */
+    422: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type ActivateProviderError = ActivateProviderErrors[keyof ActivateProviderErrors];
 
 export type ActivateProviderResponses = {
     /**
@@ -76781,10 +76863,16 @@ export type StartGitProviderOauthErrors = {
      */
     404: unknown;
     /**
+     * A plugin does not allow source code from git; nothing was created or changed
+     */
+    422: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type StartGitProviderOauthError = StartGitProviderOauthErrors[keyof StartGitProviderOauthErrors];
 
 export type ListRepositoriesByProviderData = {
     body?: never;
@@ -88848,7 +88936,13 @@ export type ImportProjectServicesErrors = {
      * The idempotency key was used for a different request
      */
     409: unknown;
+    /**
+     * A plugin does not allow the source of one of the services; nothing was created
+     */
+    422: ProblemDetails;
 };
+
+export type ImportProjectServicesError = ImportProjectServicesErrors[keyof ImportProjectServicesErrors];
 
 export type ImportProjectServicesResponses = {
     /**
@@ -89287,6 +89381,10 @@ export type CreateProjectErrors = {
      */
     409: unknown;
     /**
+     * A plugin does not allow projects from this source, or the image of a service it asks for; nothing was created
+     */
+    422: ProblemDetails;
+    /**
      * The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)
      */
     428: unknown;
@@ -89295,6 +89393,8 @@ export type CreateProjectErrors = {
      */
     500: unknown;
 };
+
+export type CreateProjectError = CreateProjectErrors[keyof CreateProjectErrors];
 
 export type CreateProjectResponses = {
     /**
@@ -89411,6 +89511,10 @@ export type CreateProjectFromTemplateErrors = {
      */
     409: unknown;
     /**
+     * A plugin does not allow projects from this source, or the image of a service it asks for; nothing was created
+     */
+    422: ProblemDetails;
+    /**
      * The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)
      */
     428: unknown;
@@ -89419,6 +89523,8 @@ export type CreateProjectFromTemplateErrors = {
      */
     500: unknown;
 };
+
+export type CreateProjectFromTemplateError = CreateProjectFromTemplateErrors[keyof CreateProjectFromTemplateErrors];
 
 export type CreateProjectFromTemplateResponses = {
     /**
@@ -90123,10 +90229,16 @@ export type TriggerProjectPipelineErrors = {
      */
     409: unknown;
     /**
+     * A plugin does not allow this image or this way to deploy
+     */
+    422: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type TriggerProjectPipelineError = TriggerProjectPipelineErrors[keyof TriggerProjectPipelineErrors];
 
 export type TriggerProjectPipelineResponses = {
     /**
@@ -97991,10 +98103,16 @@ export type PromoteDeploymentErrors = {
      */
     409: unknown;
     /**
+     * A plugin does not allow this image or this way to deploy
+     */
+    422: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type PromoteDeploymentError = PromoteDeploymentErrors[keyof PromoteDeploymentErrors];
 
 export type PromoteDeploymentResponses = {
     /**
@@ -98083,10 +98201,16 @@ export type RollbackToDeploymentErrors = {
      */
     409: unknown;
     /**
+     * A plugin does not allow this image or this way to deploy
+     */
+    422: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type RollbackToDeploymentError = RollbackToDeploymentErrors[keyof RollbackToDeploymentErrors];
 
 export type RollbackToDeploymentResponses = {
     /**
@@ -101323,10 +101447,16 @@ export type DeployFromImageErrors = {
      */
     409: unknown;
     /**
+     * A plugin does not allow this image or this way to deploy
+     */
+    422: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type DeployFromImageError = DeployFromImageErrors[keyof DeployFromImageErrors];
 
 export type DeployFromImageResponses = {
     /**
@@ -101393,10 +101523,16 @@ export type DeployFromImageUploadErrors = {
      */
     413: unknown;
     /**
+     * A plugin does not allow this image or this way to deploy
+     */
+    422: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type DeployFromImageUploadError = DeployFromImageUploadErrors[keyof DeployFromImageUploadErrors];
 
 export type DeployFromImageUploadResponses = {
     /**
@@ -101492,7 +101628,13 @@ export type DeployFromUploadedSourceErrors = {
      * Deployment method unavailable in stateless mode, or the upload_request_id belongs to another kind of upload
      */
     409: unknown;
+    /**
+     * A plugin does not allow this image or this way to deploy
+     */
+    422: ProblemDetails;
 };
+
+export type DeployFromUploadedSourceError = DeployFromUploadedSourceErrors[keyof DeployFromUploadedSourceErrors];
 
 export type DeployFromUploadedSourceResponses = {
     /**
@@ -124143,10 +124285,16 @@ export type InstantiateTemplateErrors = {
      */
     409: unknown;
     /**
+     * A plugin does not allow the source of one of the services; nothing was created
+     */
+    422: ProblemDetails;
+    /**
      * A reserved slug requires a recently MFA-verified session
      */
     428: unknown;
 };
+
+export type InstantiateTemplateError = InstantiateTemplateErrors[keyof InstantiateTemplateErrors];
 
 export type InstantiateTemplateResponses = {
     /**
@@ -125718,9 +125866,9 @@ export type CreateSandboxErrors = {
      */
     401: unknown;
     /**
-     * Requested node does not exist, is not allowed to run sandboxes, is not active, or no node is eligible; or the user already has the maximum number of sandboxes an administrator allows
+     * Requested node does not exist, is not allowed to run sandboxes, is not active, or no node is eligible; or the user already has the maximum number of sandboxes an administrator allows; or a plugin does not allow the image or the snapshot
      */
-    422: unknown;
+    422: ProblemDetails;
     /**
      * Internal server error
      */

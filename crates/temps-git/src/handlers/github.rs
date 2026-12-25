@@ -192,6 +192,11 @@ async fn handle_manifest_conversion_with_source(
         "Processing GitHub App manifest conversion for the operator who started it"
     );
 
+    state
+        .git_provider_manager
+        .ensure_git_is_accepted()
+        .await
+        .map_err(Problem::from)?;
     let github_app_data = fetch_manifest_app(GITHUB_API_URL, &code).await?;
 
     // Create the GitHub App with source tracking (this creates both github_apps entry and git_provider)
@@ -300,6 +305,7 @@ fn app_creation_problem(error: GithubAppServiceError) -> Problem {
                 .detail(message)
                 .build()
         }
+        GithubAppServiceError::SourceRefused(refusal) => Problem::from(refusal),
         error @ (GithubAppServiceError::DatabaseError(_)
         | GithubAppServiceError::GithubApiError(_)
         | GithubAppServiceError::NotFound(_)
@@ -1152,6 +1158,7 @@ fn installation_failure_code(error: &GithubAppServiceError) -> OperationFailureC
         | GithubAppServiceError::DecryptionFailed(_) => OperationFailureCode::Authentication,
         GithubAppServiceError::InvalidConfiguration(_)
         | GithubAppServiceError::PrivateKeyCreationFailed(_)
+        | GithubAppServiceError::SourceRefused(_)
         | GithubAppServiceError::Validation(_) => OperationFailureCode::InvalidConfiguration,
         GithubAppServiceError::EncryptionFailed(_) | GithubAppServiceError::Other(_) => {
             OperationFailureCode::Unknown
