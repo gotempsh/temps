@@ -890,6 +890,24 @@ mod tests {
         source.snapshot().await.unwrap();
         source.applied(&applied).await;
         assert!(confirmed(CONTROL_PLANE_NODE_ID, WorkloadKind::Sandbox).await);
+
+        // The next change is read but not applied (that pass fails), and the
+        // one after cannot read it: it goes on with the policy in force.
+        sql("UPDATE network_policy_profiles SET egress = 'restricted' WHERE subject_id = 8101")
+            .await;
+        source.mode().await.unwrap();
+        source.snapshot().await.unwrap();
+        sql("ALTER TABLE service_members RENAME TO service_members_away").await;
+        source.mode().await.unwrap();
+        source.snapshot().await.unwrap_err();
+        source.applied(&applied).await;
+        assert!(!confirmed(CONTROL_PLANE_NODE_ID, WorkloadKind::Sandbox).await);
+        assert!(confirmed(CONTROL_PLANE_NODE_ID, WorkloadKind::Deployment).await);
+        sql("ALTER TABLE service_members_away RENAME TO service_members").await;
+        source.mode().await.unwrap();
+        source.snapshot().await.unwrap();
+        source.applied(&applied).await;
+        assert!(confirmed(CONTROL_PLANE_NODE_ID, WorkloadKind::Sandbox).await);
     }
 
     #[tokio::test]

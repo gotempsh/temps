@@ -737,6 +737,9 @@ impl NodeEnforcer {
         if self.datapath.is_some() {
             return self.reconcile_datapath(mode).await;
         }
+        if mode != NodeMode::Enforce {
+            self.enforced.forget_snapshot();
+        }
         if mode == NodeMode::Off {
             self.sync_host_ports(None).await?;
             let outcome = match self.installed {

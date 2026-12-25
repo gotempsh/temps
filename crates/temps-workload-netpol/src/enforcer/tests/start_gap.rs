@@ -263,6 +263,61 @@ async fn an_unreadable_snapshot_fails_a_pass_that_does_not_enforce() {
     assert!(h.enforcer.reconcile().await.is_err());
 }
 
+/// The rules vanish while the control plane is away, and putting them back
+/// fails once: the next pass tries again instead of waiting for a policy.
+#[tokio::test]
+async fn a_failed_repair_is_retried_while_the_policy_cannot_be_read() {
+    for snapshot_only in [false, true] {
+        let mut h = enforcing();
+        let away = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        h.enforcer.policies = Arc::new(Unreachable {
+            inner: h.policies.clone(),
+            away: away.clone(),
+            snapshot_only,
+        });
+        h.enforcer.reconcile().await.unwrap();
+        away.store(true, Ordering::Relaxed);
+        h.executor.kernel.lock().await.clear();
+        h.executor.fail_next.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            h.enforcer.reconcile().await,
+            Err(EnforcerError::Apply { .. })
+        ));
+        assert!(matches!(
+            h.enforcer.reconcile().await.unwrap(),
+            PassOutcome::Applied(_)
+        ));
+        assert_eq!(known(&h).await.len(), 3, "everyone it let through before");
+    }
+}
+
+/// A node told to stop enforcing does not start again on its own because
+/// removing the rules failed and the next pass could not read the mode.
+#[tokio::test]
+async fn a_node_told_to_stop_enforcing_never_goes_back_to_the_held_policy() {
+    for mode in [NodeMode::Off, NodeMode::Shadow] {
+        let mut h = enforcing();
+        let away = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        h.enforcer.policies = Arc::new(Unreachable {
+            inner: h.policies.clone(),
+            away: away.clone(),
+            snapshot_only: false,
+        });
+        h.enforcer.reconcile().await.unwrap();
+        h.policies.set_mode(mode);
+        h.executor.fail_next.store(true, Ordering::Relaxed);
+        h.enforcer.reconcile().await.unwrap_err();
+        away.store(true, Ordering::Relaxed);
+        assert!(
+            matches!(
+                h.enforcer.reconcile().await,
+                Err(EnforcerError::Source { .. })
+            ),
+            "{mode:?}"
+        );
+    }
+}
+
 async fn follow_containers_while_away(snapshot_only: bool) {
     let mut h = enforcing();
     let away = Arc::new(std::sync::atomic::AtomicBool::new(true));

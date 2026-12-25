@@ -13,9 +13,7 @@ use std::sync::Arc;
 use temps_workload::WorkloadRef;
 use tracing::{debug, warn};
 
-use super::{
-    container_addresses, EnforcerError, Installed, NodeEnforcer, NodePlan, Observed, PolicySnapshot,
-};
+use super::{container_addresses, EnforcerError, NodeEnforcer, NodePlan, Observed, PolicySnapshot};
 use crate::conntrack::Forget;
 use crate::hold::{known_in_listing, ObservedNetwork};
 use crate::nft::{restricts_ingress, PublishedPort, PublishedPorts};
@@ -50,6 +48,12 @@ impl Enforced {
     /// restricted again.
     pub(super) fn forget_holders(&mut self) {
         self.holders.clear();
+    }
+
+    /// The node was told to stop enforcing: no later pass may go on with the
+    /// policy it had, even if removing its rules takes several.
+    pub(super) fn forget_snapshot(&mut self) {
+        self.snapshot = None;
     }
 }
 
@@ -113,9 +117,11 @@ impl NodeEnforcer {
         holders
     }
 
-    /// The policy in force here, when passes may follow it unread.
+    /// The last policy put in force here, when passes may follow it unread.
+    /// Its rules may be gone from the kernel: that pass, and every one after
+    /// it until it works, puts them back.
     pub(super) fn held_snapshot(&self) -> Option<Arc<PolicySnapshot>> {
-        if self.datapath.is_some() || !matches!(self.installed, Installed::Enforced(_)) {
+        if self.datapath.is_some() {
             return None;
         }
         self.enforced.snapshot.clone()
