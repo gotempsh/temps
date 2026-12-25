@@ -277,9 +277,7 @@ pub fn question(
     let own: Vec<IpAddr> = ips
         .iter()
         .copied()
-        .filter(|ip| {
-            ip.is_loopback() || (targets.own.contains(ip) && address_scope(*ip).is_internal())
-        })
+        .filter(|ip| ip.is_loopback() || (targets.own.contains(ip) && is_inside(*ip)))
         .collect();
     if own.is_empty() {
         return Some(Err(
@@ -294,14 +292,12 @@ pub fn question(
     }))
 }
 
-trait Internal {
-    fn is_internal(self) -> bool;
-}
-
-impl Internal for AddressScope {
-    fn is_internal(self) -> bool {
-        matches!(self, AddressScope::Private | AddressScope::Cgnat)
-    }
+/// Whether an address is one of a private network, not of the internet.
+fn is_inside(ip: IpAddr) -> bool {
+    matches!(
+        address_scope(ip),
+        AddressScope::Private | AddressScope::Cgnat
+    )
 }
 
 /// `scheme://host[:port]/`, without the scheme's own port.
