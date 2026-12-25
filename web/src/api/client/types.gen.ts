@@ -3875,8 +3875,8 @@ export type AppSettingsResponse = {
     /**
      * Minutes a console session may go unused before it ends (5 to 10080),
      * or null for no limit. Applies to existing sessions at once. Use is
-     * recorded once a minute, and what a page loads within a minute of the
-     * last input counts, so a session can end up to two minutes late.
+     * recorded every 30 seconds, and what a page loads within a minute of
+     * the last input counts, so a session can end up to two minutes late.
      */
     session_idle_minutes?: number | null;
     /**
