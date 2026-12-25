@@ -7298,6 +7298,12 @@
               "url": ""
             }
           },
+          "second_factor_awaits_administrator": {
+            "default": false,
+            "description": "`require_mfa_for_sensitive_actions` turns on by itself as soon as an\nadministrator has a second factor. Only a new installation starts with\nthis, and it ends when the rule is on.",
+            "readOnly": true,
+            "type": "boolean"
+          },
           "security_headers": {
             "$ref": "#/components/schemas/SecurityHeadersSettings",
             "default": {
@@ -7635,6 +7641,10 @@
           "screenshots": {
             "$ref": "#/components/schemas/ScreenshotSettings"
           },
+          "second_factor_awaits_administrator": {
+            "description": "`require_mfa_for_sensitive_actions` turns on by itself once an\nadministrator has a second factor, as on every new installation.",
+            "type": "boolean"
+          },
           "security_headers": {
             "$ref": "#/components/schemas/SecurityHeadersSettings"
           },
@@ -7730,6 +7740,7 @@
           "require_mfa_for_all_users",
           "session_lifetime_hours",
           "require_mfa_for_sensitive_actions",
+          "second_factor_awaits_administrator",
           "on_demand_tls",
           "cluster_dns",
           "build_limits",

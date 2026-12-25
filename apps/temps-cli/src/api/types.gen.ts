@@ -3489,6 +3489,12 @@ export type AppSettings = {
      */
     require_mfa_for_sensitive_actions?: boolean;
     screenshots?: ScreenshotSettings;
+    /**
+     * `require_mfa_for_sensitive_actions` turns on by itself as soon as an
+     * administrator has a second factor. Only a new installation starts with
+     * this, and it ends when the rule is on.
+     */
+    readonly second_factor_awaits_administrator?: boolean;
     security_headers?: SecurityHeadersSettings;
     self_update?: SelfUpdateSettings | null;
     /**
@@ -3772,6 +3778,11 @@ export type AppSettingsResponse = {
      */
     revision: string;
     screenshots: ScreenshotSettings;
+    /**
+     * `require_mfa_for_sensitive_actions` turns on by itself once an
+     * administrator has a second factor, as on every new installation.
+     */
+    second_factor_awaits_administrator: boolean;
     security_headers: SecurityHeadersSettings;
     /**
      * Whether admins may apply a release from the console. This is the
