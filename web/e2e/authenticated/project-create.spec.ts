@@ -4,6 +4,7 @@
 import {
   expect,
   expectAppMounted,
+  pageAlert,
   test,
   uniqueSlug,
   urlForProject,
@@ -127,14 +128,21 @@ test.describe('project creation', () => {
       )
     await page.getByRole('button', { name: 'Continue with URL' }).click()
 
-    // Either an explicit error, or at minimum the form does not silently
-    // pretend it worked by advancing to the configuration step.
-    const errorMessage = page
-      .getByText(/not found|could not|failed|unable|does not exist/i)
-      .first()
+    // On the form, by the field it is about: not a toast that is gone before
+    // it has been read, nor another message elsewhere on the page.
+    const errorMessage = pageAlert(page).filter({
+      hasText: 'gotempsh/this-repository-does-not-exist-e2e',
+    })
     await expect(
       errorMessage,
       'an unreachable repository should produce a visible, actionable error rather than a silent no-op'
     ).toBeVisible({ timeout: 90_000 })
+    await expect(errorMessage).toContainText(
+      /was not found|rate limit|could not read/i
+    )
+    await expect(page.getByLabel('Public repository URL')).toHaveAttribute(
+      'aria-invalid',
+      'true'
+    )
   })
 })

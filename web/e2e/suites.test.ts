@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, test } from 'bun:test'
-import { join } from 'node:path'
+import { readdirSync } from 'node:fs'
+import { join, sep } from 'node:path'
 
 import {
   missingSmokeSpecs,
@@ -14,6 +15,18 @@ import {
 describe('e2e suites', () => {
   test('every smoke spec exists', () => {
     expect(missingSmokeSpecs(join(import.meta.dir))).toEqual([])
+  })
+
+  // playwright.config.ts reads these two folders: a spec next to them is never
+  // run, and nothing says so.
+  test('every spec is in a folder the suite reads', () => {
+    const outside = readdirSync(import.meta.dir, { recursive: true })
+      .map(String)
+      .filter((file) => file.endsWith('.spec.ts'))
+      .filter(
+        (file) => !['anonymous', 'authenticated'].includes(file.split(sep)[0])
+      )
+    expect(outside).toEqual([])
   })
 
   test('smoke specs are not listed twice', () => {
