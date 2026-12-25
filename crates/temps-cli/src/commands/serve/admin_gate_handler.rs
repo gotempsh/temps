@@ -29,7 +29,9 @@ use temps_core::{AuditContext, AuditLogger, AuditOperation, RequestMetadata};
 use tracing::error;
 use utoipa::ToSchema;
 
-use super::admin_gate::{trusted_forwarded_client_ip, AdminGateSource, InvalidForwardedFor};
+use super::admin_gate::{
+    trusted_forwarded_client_ip, AdminGateConfig, AdminGateSource, InvalidForwardedFor,
+};
 use super::admin_gate_service::{
     AdminGateCallerIps, AdminGateService, AdminGateServiceError, AdminGateSettings,
     PreviousAdminGate,
@@ -95,6 +97,22 @@ pub struct AdminGateResponse {
     /// True when the config is writable through this API. False when env
     /// vars are dictating the active config.
     pub editable: bool,
+    /// True when neither list restricts anything: anyone who reaches this
+    /// server gets the console's sign-in page.
+    pub open: bool,
+}
+
+impl AdminGateResponse {
+    fn new(cfg: &AdminGateConfig, env_overridden: bool) -> Self {
+        Self {
+            allowed_ips: cfg.allowed_nets.iter().map(|n| n.to_string()).collect(),
+            allowed_hosts: cfg.allowed_hosts.as_ref().clone(),
+            trust_forwarded_for: cfg.trust_forwarded_for,
+            source: cfg.source,
+            editable: cfg.is_editable() && !env_overridden,
+            open: cfg.is_noop(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -140,6 +158,7 @@ impl From<AdminGateServiceError> for Problem {
                     .with_title("Lockout Prevented")
                     .with_detail(err.to_string())
             }
+            ChangeRefused(refusal) => refusal.to_problem(),
             Database(_) | Serde(_) => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .with_title("Internal Server Error")
                 .with_detail(err.to_string()),
@@ -164,14 +183,10 @@ async fn get_admin_gate(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, SettingsRead);
     let cfg = state.service.snapshot();
-    let response = AdminGateResponse {
-        allowed_ips: cfg.allowed_nets.iter().map(|n| n.to_string()).collect(),
-        allowed_hosts: cfg.allowed_hosts.as_ref().clone(),
-        trust_forwarded_for: cfg.trust_forwarded_for,
-        source: cfg.source,
-        editable: cfg.is_editable() && !state.service.env_overridden(),
-    };
-    Ok(Json(response))
+    Ok(Json(AdminGateResponse::new(
+        &cfg,
+        state.service.env_overridden(),
+    )))
 }
 
 #[utoipa::path(
@@ -245,13 +260,10 @@ async fn patch_admin_gate(
         );
     }
 
-    Ok(Json(AdminGateResponse {
-        allowed_ips: cfg.allowed_nets.iter().map(|n| n.to_string()).collect(),
-        allowed_hosts: cfg.allowed_hosts.as_ref().clone(),
-        trust_forwarded_for: cfg.trust_forwarded_for,
-        source: cfg.source,
-        editable: cfg.is_editable() && !state.service.env_overridden(),
-    }))
+    Ok(Json(AdminGateResponse::new(
+        &cfg,
+        state.service.env_overridden(),
+    )))
 }
 
 #[derive(utoipa::OpenApi)]
@@ -269,6 +281,10 @@ pub fn configure_routes(state: Arc<AdminGateAppState>) -> Router {
             "/admin/gate-settings",
             get(get_admin_gate).patch(patch_admin_gate),
         )
+        // A changed gate is always audited.
+        .layer(axum::middleware::from_fn(
+            temps_core::completed_writes::run_writes_to_completion,
+        ))
         .with_state(state)
 }
 
@@ -288,6 +304,16 @@ mod tests {
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         }
+    }
+
+    #[test]
+    fn the_response_says_whether_the_console_is_open() {
+        let config = |ips: &[String], hosts: &[String]| {
+            AdminGateConfig::from_parts(ips, hosts, false, AdminGateSource::Db).unwrap()
+        };
+        assert!(AdminGateResponse::new(&config(&[], &[]), false).open);
+        assert!(!AdminGateResponse::new(&config(&["10.0.0.0/8".into()], &[]), false).open);
+        assert!(!AdminGateResponse::new(&config(&[], &["console.test".into()]), false).open);
     }
 
     fn admin_auth() -> AuthContext {

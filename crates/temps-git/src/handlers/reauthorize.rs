@@ -128,7 +128,9 @@ pub async fn complete_connection_reauthorization(
         true,
     )
     .await;
-    Ok(Json(ConnectionResponse::from(connection)))
+    Ok(Json(
+        super::base::connection_response(&state.git_provider_manager, &auth, connection).await?,
+    ))
 }
 
 pub fn configure_routes() -> Router<Arc<GitAppState>> {

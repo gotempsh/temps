@@ -14,6 +14,10 @@ import {
   parseHeaderFlags,
   withHeaderHint,
   parseProviderIds,
+  parseRouteProjects,
+  parseRouteSources,
+  routeProjectsText,
+  ROUTE_FILTER_PROBE_SOURCE,
   hasTelegramConfigChanges,
   parseTopicId,
   buildTelegramConfigUpdate,
@@ -271,6 +275,30 @@ describe('parseProviderIds', () => {
   })
 })
 
+describe('route filter flags', () => {
+  test('parses whole projects and project:environment pairs', () => {
+    expect(parseRouteProjects('3, 4:12,')).toEqual([
+      { project_id: 3 },
+      { project_id: 4, environment_id: 12 },
+    ])
+  })
+
+  test('an empty value clears the project filter', () => {
+    expect(parseRouteProjects('')).toEqual([])
+  })
+
+  test('refuses entries that are not project or project:environment IDs', () => {
+    for (const value of ['shop', '3:x', '3:4:5', '0', '-1:2']) {
+      expect(() => parseRouteProjects(value)).toThrow('Invalid --projects entry')
+    }
+  })
+
+  test('parses sources and drops empty segments', () => {
+    expect(parseRouteSources(' uptime,,error_tracking ')).toEqual(['uptime', 'error_tracking'])
+    expect(parseRouteSources('')).toEqual([])
+  })
+})
+
 describe('telegram helpers', () => {
   test('hasTelegramConfigChanges: true only when a telegram flag is present', () => {
     expect(hasTelegramConfigChanges({})).toBe(false)
@@ -389,5 +417,282 @@ describe('notifications add credential sources', () => {
       { 'POST /notification-providers/telegram': { id: 1, name: 'tg', provider_type: 'telegram', enabled: true, config: {}, created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z' } })
     expect(run.error).toBeUndefined()
     expect(JSON.stringify(credentialBody(run, 'POST /notification-providers/telegram'))).toContain(`"bot_token":"${CREDENTIAL_SENTINEL}"`)
+  })
+})
+
+describe('notifications add starting route', () => {
+  const telegram = { id: 1, name: 'tg', provider_type: 'telegram', enabled: true, config: {}, created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z' }
+  const add = async (provider: Record<string, unknown>) => {
+    const path = await credentialFile(CREDENTIAL_SENTINEL)
+    return runWithApi(registerNotificationsCommands,
+      ['notifications', 'add', '-t', 'telegram', '-n', 'tg', '--bot-token-file', path, '--chat-id', '-1001234567890', '-y'],
+      { 'POST /notification-providers/telegram': provider })
+  }
+
+  test('says what the server reports about a starting route that is not for every notification', async () => {
+    const notice = 'No route was created for this provider: you can access no project'
+    const run = await add({ ...telegram, route_notice: notice })
+    expect(run.error).toBeUndefined()
+    expect(run.stdout).toContain('created successfully')
+    expect(run.stderr).toContain(notice)
+  })
+
+  test('says nothing more when the provider got the usual route', async () => {
+    const run = await add(telegram)
+    expect(run.error).toBeUndefined()
+    expect(run.stdout).toContain('created successfully')
+    expect(run.stderr).not.toContain('route')
+  })
+})
+
+describe('notification routes against a server without route filters', () => {
+  // What a server older than route filters returns: no `projects`,
+  // `project_filter` or `sources`, because it dropped them from the request.
+  const legacyRoute = {
+    id: 5,
+    name: 'ops',
+    enabled: false,
+    min_severity: 'warning',
+    max_severity: 'emergency',
+    provider_ids: [2],
+    created_at: '2026-01-01T00:00:00Z',
+    updated_at: '2026-01-01T00:00:00Z',
+  }
+  const filteredRoute = { ...legacyRoute, projects: [{ project_id: 3, environment_id: null }], project_filter: true, sources: [] }
+
+  test('show prints a legacy route instead of crashing on the missing filters', async () => {
+    const run = await runWithApi(registerNotificationsCommands, ['notifications', 'routes', 'show', '--id', '5'], {
+      'GET /notification-routes/5': legacyRoute,
+    })
+    expect(run.error).toBeUndefined()
+    expect(run.stdout).toContain('Sources')
+    expect(run.stdout).toContain('Status')
+  })
+
+  const createArgs = ['notifications', 'routes', 'create', '-n', 'ops', '--min-severity', 'warning', '--max-severity', 'emergency', '--provider-ids', '2', '--projects', '3', '-y']
+  const output = (run: { error?: Error; stderr: string; stdout: string }) => `${run.error?.message ?? ''}${run.stderr}${run.stdout}`
+  const COVERAGE = 'GET /notification-routes/coverage'
+  const problem = (status: number, body: Record<string, unknown>) =>
+    new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/problem+json' } })
+  // How each kind of server answers the probe for an unknown source.
+  const withFilters = () =>
+    problem(400, { type: 'https://temps.sh/probs/notification-route', title: 'Invalid notification route', detail: 'Unknown notification source' })
+  const withoutFilters = { severity: 'info', configured: false, route_ids: [], provider_ids: [], cloud_delivery: false }
+  const cannotRead = () => problem(403, { type: 'https://temps.sh/probs/permission-denied', title: 'Forbidden' })
+  const sentBodies = (run: { bodies: Array<{ request: string; body: unknown }> }, request: string) =>
+    run.bodies
+      .filter((entry) => entry.request === request)
+      .map((entry) => entry.body as { enabled?: boolean; expected_updated_at?: string })
+
+  test('the probe asks coverage about a source no server accepts', async () => {
+    const run = await runWithApi(registerNotificationsCommands, createArgs, {
+      [COVERAGE]: withFilters,
+      'POST /notification-routes': { ...filteredRoute, enabled: true },
+    })
+    expect(run.requests[0]).toBe(`${COVERAGE}?severity=info&source=${ROUTE_FILTER_PROBE_SOURCE}`)
+  })
+
+  test('create on a server with filters sends the final enabled state in one call', async () => {
+    const run = await runWithApi(registerNotificationsCommands, createArgs, {
+      [COVERAGE]: withFilters,
+      'POST /notification-routes': { ...filteredRoute, enabled: true },
+    })
+    expect(run.error).toBeUndefined()
+    expect(sentBodies(run, 'POST /notification-routes')[0]?.enabled).toBe(true)
+    expect(run.requests.filter((request) => !request.startsWith('GET '))).toEqual(['POST /notification-routes'])
+    expect(run.stdout).toContain('created successfully')
+  })
+
+  for (const [server, answer] of [
+    ['that ignores the source', withoutFilters],
+    ['with no coverage endpoint', () => problem(404, { title: 'Not Found' })],
+  ] as const) {
+    test(`create on a server without filters (${server}) creates nothing`, async () => {
+      const run = await runWithApi(registerNotificationsCommands, createArgs, {
+        [COVERAGE]: answer,
+        'POST /notification-routes': { ...legacyRoute, enabled: true },
+      })
+      expect(run.requests).toEqual([`${COVERAGE}?severity=info&source=${ROUTE_FILTER_PROBE_SOURCE}`])
+      expect(output(run)).toContain('does not support filtering')
+      expect(output(run)).toContain('Nothing was created')
+      expect(run.stdout).not.toContain('created successfully')
+    })
+  }
+
+  test('create that cannot probe creates the route disabled and enables it once the filters are stored', async () => {
+    const run = await runWithApi(registerNotificationsCommands, createArgs, {
+      [COVERAGE]: cannotRead,
+      'POST /notification-routes': { ...filteredRoute, enabled: false },
+      'PUT /notification-routes/5': { ...filteredRoute, enabled: true },
+    })
+    expect(run.error).toBeUndefined()
+    expect(sentBodies(run, 'POST /notification-routes')).toEqual([expect.objectContaining({ enabled: false })])
+    // Enabled only as created: the update names the version the create returned.
+    expect(sentBodies(run, 'PUT /notification-routes/5')).toEqual([
+      { enabled: true, expected_updated_at: filteredRoute.updated_at },
+    ])
+    expect(run.stdout).toContain('created successfully')
+  })
+
+  test('create that cannot probe leaves the route disabled when it was changed before it is enabled', async () => {
+    // Someone lifted the filters between the two calls: the server refuses an
+    // update naming the older version, so nothing is enabled for every project.
+    const run = await runWithApi(registerNotificationsCommands, createArgs, {
+      [COVERAGE]: cannotRead,
+      'POST /notification-routes': { ...filteredRoute, enabled: false },
+      'PUT /notification-routes/5': () =>
+        problem(409, { title: 'Notification route changed', detail: 'Notification route 5 was changed by someone else' }),
+    })
+    expect(sentBodies(run, 'PUT /notification-routes/5')).toEqual([
+      { enabled: true, expected_updated_at: filteredRoute.updated_at },
+    ])
+    expect(output(run)).toContain('created disabled')
+    expect(output(run)).toContain('was changed by someone else')
+    expect(run.stdout).not.toContain('created successfully')
+  })
+
+  test('create that cannot probe leaves the filtered route disabled when enabling it fails', async () => {
+    const run = await runWithApi(registerNotificationsCommands, createArgs, {
+      [COVERAGE]: cannotRead,
+      'POST /notification-routes': { ...filteredRoute, enabled: false },
+      'PUT /notification-routes/5': () => problem(403, { title: 'Forbidden', detail: 'notification_providers:write is required' }),
+    })
+    expect(output(run)).toContain('created disabled')
+    // The printed retry names the version that was created, so it cannot
+    // enable the route after someone lifted its filters.
+    expect(output(run)).toContain(`--enabled true --expected-updated-at ${filteredRoute.updated_at}`)
+    // This key could not read routes, which the retry needs.
+    expect(output(run)).toContain('need a key or login that can read notification routes')
+    expect(run.stdout).not.toContain('created successfully')
+  })
+
+  test('update sends the version it is meant for', async () => {
+    const run = await runWithApi(
+      registerNotificationsCommands,
+      ['notifications', 'routes', 'update', '--id', '5', '--enabled', 'true', '--expected-updated-at', filteredRoute.updated_at],
+      { [COVERAGE]: withFilters, 'PUT /notification-routes/5': { ...filteredRoute, enabled: true } }
+    )
+    expect(run.error).toBeUndefined()
+    expect(sentBodies(run, 'PUT /notification-routes/5')).toEqual([
+      { enabled: true, expected_updated_at: filteredRoute.updated_at },
+    ])
+  })
+
+  // A server that ignores the version would apply the change to a route
+  // someone else saved since, and answer as if it had checked.
+  for (const [server, answer, message] of [
+    ['that ignores versions', withoutFilters, 'does not check --expected-updated-at'],
+    ['it cannot probe', cannotRead, 'Could not confirm that this Temps server supports --expected-updated-at'],
+  ] as const) {
+    test(`update meant for one version changes nothing on a server ${server}`, async () => {
+      const run = await runWithApi(
+        registerNotificationsCommands,
+        ['notifications', 'routes', 'update', '--id', '5', '--name', 'renamed', '--expected-updated-at', legacyRoute.updated_at],
+        { [COVERAGE]: answer, 'PUT /notification-routes/5': { ...legacyRoute, name: 'renamed' } }
+      )
+      expect(run.requests.some((request) => request.startsWith('PUT '))).toBe(false)
+      expect(output(run)).toContain(message)
+      expect(output(run)).toContain('Route 5 was not changed')
+    })
+  }
+
+  test('update without a version or filters does not probe', async () => {
+    const run = await runWithApi(
+      registerNotificationsCommands,
+      ['notifications', 'routes', 'update', '--id', '5', '--name', 'renamed'],
+      { 'PUT /notification-routes/5': { ...legacyRoute, name: 'renamed' } }
+    )
+    expect(run.error).toBeUndefined()
+    expect(run.requests).toEqual(['PUT /notification-routes/5'])
+  })
+
+  test('create that cannot probe never sends an enabled route to a server that drops the filters', async () => {
+    const run = await runWithApi(registerNotificationsCommands, createArgs, {
+      [COVERAGE]: cannotRead,
+      'POST /notification-routes': legacyRoute,
+      'DELETE /notification-routes/5': new Response(null, { status: 204 }),
+    })
+    expect(sentBodies(run, 'POST /notification-routes')).toEqual([expect.objectContaining({ enabled: false })])
+    expect(run.requests.some((request) => request.startsWith('PUT '))).toBe(false)
+    expect(run.requests).toContain('DELETE /notification-routes/5')
+    expect(output(run)).toContain('does not support filtering')
+    expect(output(run)).toContain('was removed')
+  })
+
+  test('create without filters does not probe', async () => {
+    const run = await runWithApi(
+      registerNotificationsCommands,
+      ['notifications', 'routes', 'create', '-n', 'ops', '--min-severity', 'warning', '--max-severity', 'emergency', '--provider-ids', '2', '-y'],
+      { 'POST /notification-routes': { ...legacyRoute, enabled: true } }
+    )
+    expect(run.error).toBeUndefined()
+    expect(run.requests).toEqual(['POST /notification-routes'])
+  })
+
+  const updateArgs = ['notifications', 'routes', 'update', '--id', '5', '--sources', 'uptime', '--enabled', 'true']
+
+  test('update with --sources on a server with filters probes, then sends one update', async () => {
+    const run = await runWithApi(registerNotificationsCommands, updateArgs, {
+      [COVERAGE]: withFilters,
+      'PUT /notification-routes/5': { ...filteredRoute, enabled: true, sources: ['uptime'] },
+    })
+    expect(run.error).toBeUndefined()
+    expect(run.requests.filter((request) => !request.startsWith('GET '))).toEqual(['PUT /notification-routes/5'])
+  })
+
+  for (const [server, answer, message] of [
+    ['without filters', withoutFilters, 'does not support filtering'],
+    ['it cannot probe', cannotRead, 'Could not confirm'],
+  ] as const) {
+    test(`update with --sources on a server ${server} changes nothing`, async () => {
+      const run = await runWithApi(registerNotificationsCommands, updateArgs, {
+        [COVERAGE]: answer,
+        'PUT /notification-routes/5': { ...legacyRoute, enabled: true },
+      })
+      expect(run.requests.some((request) => request.startsWith('PUT '))).toBe(false)
+      expect(output(run)).toContain(message)
+      expect(output(run)).toContain('Route 5 was not changed')
+    })
+  }
+
+  test('update with --sources disables the route when the server drops the filters after the probe', async () => {
+    let puts = 0
+    const run = await runWithApi(registerNotificationsCommands, updateArgs, {
+      [COVERAGE]: withFilters,
+      'PUT /notification-routes/5': () => {
+        puts += 1
+        return { ...legacyRoute, enabled: puts === 1 }
+      },
+    })
+    expect(sentBodies(run, 'PUT /notification-routes/5')[1]).toEqual({ enabled: false })
+    expect(output(run)).toContain('does not support filtering')
+    expect(output(run)).toContain('was disabled')
+  })
+})
+
+describe('routeProjectsText', () => {
+  test('says a route also forwards projects the caller cannot access, without their IDs', () => {
+    expect(
+      routeProjectsText({
+        project_filter: true,
+        projects: [{ project_id: 3, environment_id: null }],
+        has_hidden_projects: true,
+      }),
+    ).toBe('3, and projects you cannot access')
+  })
+
+  test('lists the projects of a route the caller sees whole', () => {
+    expect(
+      routeProjectsText({
+        project_filter: true,
+        projects: [
+          { project_id: 3, environment_id: null },
+          { project_id: 4, environment_id: 9 },
+        ],
+        has_hidden_projects: false,
+      }),
+    ).toBe('3, 4:9')
+    expect(routeProjectsText({ project_filter: false, projects: [] })).toBe('all')
+    expect(routeProjectsText({ project_filter: true, projects: [] })).toBe('(deleted: forwards nothing)')
   })
 })

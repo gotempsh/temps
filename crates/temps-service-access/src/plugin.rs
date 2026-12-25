@@ -55,11 +55,15 @@ impl ServiceAccessPlugin {
         // it drops them now.
         context
             .register_service(Arc::clone(&gateway) as Arc<dyn temps_auth::AgentKeyChangeListener>);
-        context.register_service(Arc::new(AgentAccessService::new(
-            Arc::clone(&db),
-            context.require_service::<temps_config::ConfigService>(),
-            gateway,
-        )));
+        context.register_service(Arc::new(
+            AgentAccessService::new(
+                Arc::clone(&db),
+                context.require_service::<temps_config::ConfigService>(),
+                gateway,
+            )
+            // Registered by startup before any plugin.
+            .with_credential_limits(context.require_service::<temps_core::CredentialLimitsSlot>()),
+        ));
         context.register_service(agent_slot);
         context.register_service(Arc::new(AccessLogService::new(Arc::clone(&db))));
         context.register_service(Arc::new(AccessLogRuntime::default()));

@@ -348,7 +348,7 @@ pub(super) fn default_docker_image() -> Option<String> {
 /// Operators can extend (never shrink) this set via
 /// `TEMPS_ALLOWED_POSTGRES_DOCKER_IMAGES` — see
 /// [`extra_allowed_postgres_docker_images`].
-pub(super) const ALLOWED_POSTGRES_DOCKER_IMAGES: &[&str] = &[
+pub const ALLOWED_POSTGRES_DOCKER_IMAGES: &[&str] = &[
     "gotempsh/postgres-walg:15-bookworm",
     "gotempsh/postgres-walg:16-bookworm",
     "gotempsh/postgres-walg:17-bookworm",

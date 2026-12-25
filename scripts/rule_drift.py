@@ -58,6 +58,7 @@ METRICS: dict[str, str] = {
     "reqwest_client_own_tls": "reqwest clients built with their own TLS configuration (use temps_core::http_client unless the client sets TLS options)",
     "rcgen_default_key": "certificates from rcgen::generate_simple_self_signed, whose key algorithm is rcgen's default (name one with KeyPair::generate_for, ADR-129)",
     "provider_named_outside_module": "temps-ingress code naming an ingress provider outside its module (go through the registry and the provider traits, ADR-117 D1)",
+    "settings_row_written_directly": "the settings row written without temps_config::settings_guard::store_settings_document (a plugin's guard never sees the change)",
 }
 
 SKIPPED_DIRS = frozenset({"tests", "benches", "examples", "target", "fuzz"})
@@ -88,8 +89,12 @@ class CrateCounts:
 _CHAR_LITERAL = re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]{1,6}\}|.)|[^\\'\n])'")
 
 
-def mask_source(text: str) -> str:
+def mask_source(text: str, keep_strings: bool = False) -> str:
     """Blank out comments, strings and char literals, keeping offsets.
+
+    `keep_strings` leaves string literals, for looking at the SQL in them. SQL
+    comments stay too: telling them apart takes an SQL parser, and a mistake
+    would hide a statement.
 
     Every masked character becomes a space (newlines are kept), so brace
     matching and regexes on the result see only code while line numbers and
@@ -135,15 +140,18 @@ def mask_source(text: str) -> str:
             close = '"' + hashes
             j = text.find(close, i + len(m.group(0)))
             j = n if j == -1 else j + len(close)
-            blank(i + 1, j)
+            if not keep_strings:
+                blank(i + 1, j)
             i = j
         elif c == "b" and nxt == '"' and not _is_ident_char(text, i - 1):
             j = _end_of_string(text, i + 1)
-            blank(i + 1, j)
+            if not keep_strings:
+                blank(i + 1, j)
             i = j
         elif c == '"':
             j = _end_of_string(text, i)
-            blank(i, j)
+            if not keep_strings:
+                blank(i, j)
             i = j
         elif c == "'":
             m = _CHAR_LITERAL.match(text, i)
@@ -399,6 +407,32 @@ _PROVIDER_MODULES = ("src/providers/",)
 _PROVIDER_PATH = re.compile(r"\b(?:cloudflare|tailscale)::")
 _PROVIDER_KIND_LITERAL = re.compile(r'"(?:cloudflare_tunnel|tailscale)"')
 
+# The one production file that may write the settings row.
+_SETTINGS_FUNNEL = "crates/temps-config/src/settings_guard.rs"
+# Migrations change the document's shape before any plugin exists, and the test
+# utilities are only linked into tests.
+_SETTINGS_ROW_EXEMPT_CRATES = frozenset({"temps-migrations", "temps-test-utils"})
+_SETTINGS_ROW_WRITE = re.compile(
+    r"(?<![\w])settings::(?:ActiveModel\b|Entity::(?:insert|update|delete)\w*)"
+    r"|(?<![\w])settings::\{[^}]*\bActiveModel\b"
+)
+_SETTINGS_ROW_WRITE_SQL = re.compile(
+    # A line break written as an escape ends in a letter, so `\b` alone misses
+    # the word after it.
+    r"(?:(?:\b|(?<=\\[nrt]))INSERT\s+INTO\s+(?:public\.)?\\?\"?settings\b\\?\"?\s*"
+    r"(?:\(|(?:DEFAULT|VALUES|SELECT)\b|AS\s+\w+\s*(?:\(|(?:DEFAULT|VALUES|SELECT)\b))"
+    r"|(?:\b|(?<=\\[nrt]))UPDATE\s+(?:ONLY\s+)?(?:public\.)?\\?\"?settings\b\\?\"?\s*"
+    # With an alias the assignment has to follow: "update settings and set up
+    # the server" is a message.
+    r"(?:\(|SET\b|(?:AS\s+)?\w+\s+SET\s+(?:\\?\"?\w+\\?\"?|\([^()]*\))\s*=)"
+    # Without a word that only SQL has, `DELETE` counts where a statement starts:
+    # "Failed to delete from settings" is a message. The first alternatives are
+    # the start of the string, the end of another statement, of a CTE or of a
+    # comment, and a line break written as an escape.
+    r"|(?:(?:(?<=[\"');])|(?<=\*/)|\\[nrt])\s*|^[ \t]*)DELETE\s+FROM\s+(?:public\.)?\\?\"?settings\b)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
 
 def reqwest_own_tls_pattern(text: str) -> re.Pattern[str]:
     """The calls that build a reqwest client with its own TLS configuration,
@@ -462,6 +496,17 @@ def analyze_file(source: SourceFile, text: str) -> list[Finding]:
                 _PROVIDER_KIND_LITERAL.search(line) and not line.lstrip().startswith("//")
             ):
                 findings.append(Finding("provider_named_outside_module", source.rel, idx, line.strip()[:80]))
+
+    if source.rel != _SETTINGS_FUNNEL and source.crate not in _SETTINGS_ROW_EXEMPT_CRATES:
+        code = {line_of(masked, m.start()) for m in _SETTINGS_ROW_WRITE.finditer(masked)}
+        sql = {
+            line_of(stripped_text, m.start())
+            for m in _SETTINGS_ROW_WRITE_SQL.finditer(mask_source(stripped_text, keep_strings=True))
+        }
+        for idx in sorted(code | sql):
+            findings.append(
+                Finding("settings_row_written_directly", source.rel, idx, stripped_text.split("\n")[idx - 1].strip()[:80])
+            )
 
     if is_handler_file(source.rel):
         for idx, line in enumerate(lines, start=1):

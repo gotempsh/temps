@@ -4,10 +4,10 @@
 //! Ownership-guarded DNS record management (ADR-031)
 //!
 //! [`ManagedDnsRecordService`] is the ONLY path other crates should use to
-//! create public A/AAAA/CNAME records in user zones. Unlike the raw
-//! [`crate::services::DnsRecordService`] (which upserts blindly and is kept
-//! for ACME challenge TXT records that temps unambiguously owns), every write
-//! here is guarded by the ownership scheme from [`crate::ownership`]:
+//! create public A/AAAA/CNAME records in user zones, and the only one that
+//! replaces a value. [`crate::services::DnsRecordService`] does not know who
+//! owns what is at a name, so it only adds next to it; every write here is
+//! guarded by the ownership scheme from [`crate::ownership`]:
 //!
 //! - **Create/update** refuses if a record with the target name/type exists
 //!   without a temps ownership marker, or with a marker from a different
@@ -1056,7 +1056,7 @@ impl ManagedDnsRecordService {
     ) -> Result<DnsRecord, DnsError> {
         match marker_record.id.as_deref() {
             Some(id) => provider.update_record(zone, id, request).await,
-            None => provider.set_record(zone, request).await,
+            None => provider.replace_owned_record(zone, request).await,
         }
     }
 
@@ -1258,7 +1258,7 @@ impl ManagedDnsRecordService {
         let target_result = if fresh_create {
             provider.create_record(zone, request).await
         } else {
-            provider.set_record(zone, request).await
+            provider.replace_owned_record(zone, request).await
         };
 
         match target_result {
@@ -1272,7 +1272,7 @@ impl ManagedDnsRecordService {
                     Some(marker_record) => {
                         Self::rewrite_marker(provider, zone, marker_record, committed_request).await
                     }
-                    None => provider.set_record(zone, committed_request).await,
+                    None => provider.replace_owned_record(zone, committed_request).await,
                 };
                 if let Err(source) = finalized {
                     // The record already changed, so a bare provider error
@@ -2761,6 +2761,54 @@ mod tests {
         .unwrap();
 
         assert_eq!(record.content.to_value_string(), "192.0.2.10");
+    }
+
+    /// An update of a record temps owns replaces it, and its marker, instead
+    /// of adding a second value next to either.
+    #[tokio::test]
+    async fn an_owned_record_and_its_marker_are_replaced_not_added_to() {
+        let a = |address: &str| DnsRecordContent::A {
+            address: address.to_string(),
+        };
+        let aaaa = |address: &str| DnsRecordContent::AAAA {
+            address: address.to_string(),
+        };
+        let cname = |target: &str| DnsRecordContent::CNAME {
+            target: target.to_string(),
+        };
+        for (old, new) in [
+            (a("203.0.113.1"), a("203.0.113.2")),
+            (aaaa("2001:db8::1"), aaaa("2001:db8::2")),
+            (cname("old.example.net"), cname("new.example.net")),
+        ] {
+            let record_type = old.record_type();
+            let registry_name = registry_record_name("app", record_type);
+            let provider = MockProvider::new();
+            let mut markers = Vec::new();
+            for content in [old, new.clone()] {
+                let request = DnsRecordRequest {
+                    content,
+                    ..a_request("app", false)
+                };
+                test_guarded_set(
+                    &provider,
+                    "example.com",
+                    request,
+                    &marker_for(record_type),
+                    INSTANCE,
+                )
+                .await
+                .unwrap();
+                markers.push(provider.record_value(&registry_name, DnsRecordType::TXT));
+            }
+
+            assert_eq!(
+                provider.record_value("app", record_type),
+                Some(new.to_value_string())
+            );
+            assert_ne!(markers[0], markers[1], "the marker covers the new value");
+            assert_eq!(provider.records.lock().unwrap().len(), 2, "{record_type}");
+        }
     }
 
     /// Where an update of an owned record can be interrupted.

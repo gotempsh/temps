@@ -45,6 +45,8 @@
     "Labels": {
       "sh.temps.deploy_id": "31",
       "sh.temps.environment": "production",
+      "sh.temps.kind": "",
+      "sh.temps.owner_id": "",
       "sh.temps.project_id": "7"
     }
   },

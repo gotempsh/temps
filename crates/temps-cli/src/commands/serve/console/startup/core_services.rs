@@ -21,10 +21,12 @@ pub(super) struct CoreServices {
     pub(super) retention_resolver_slot: Arc<temps_core::RetentionResolverSlot>,
     pub(super) project_ip_gate_slot: Arc<temps_core::ProjectIpGateSlot>,
     pub(super) request_policy_gate_slot: Arc<temps_core::RequestPolicyGateSlot>,
+    pub(super) control_plane_process: Arc<temps_core::topology::ControlPlaneProcess>,
     pub(super) overlay_dns_slot: temps_dns::OverlayDnsSlot,
     pub(super) dns_policy_slot: temps_dns::DnsPolicySlot,
     pub(super) update_status: Arc<temps_core::UpdateStatusSlot>,
     pub(super) self_updater: Arc<crate::commands::serve::self_update::BinarySelfUpdater>,
+    pub(super) host_policy: Arc<temps_host_policy::HostPolicy>,
     pub(super) traefik_discovery: Arc<temps_deployer::traefik_discovery::TraefikDiscoveryHandle>,
     pub(super) additional_templates: Vec<PathBuf>,
     pub(super) on_demand_waker: Option<Arc<dyn temps_core::OnDemandWaker>>,
@@ -59,10 +61,12 @@ pub(super) async fn register_core_services(
         retention_resolver_slot,
         project_ip_gate_slot,
         request_policy_gate_slot,
+        control_plane_process,
         overlay_dns_slot,
         dns_policy_slot,
         update_status,
         self_updater,
+        host_policy,
         traefik_discovery,
         additional_templates,
         on_demand_waker,
@@ -95,6 +99,9 @@ pub(super) async fn register_core_services(
         temps_core::LocalWorkloadPolicy::control_plane(docker_available)
     });
     service_context.register_service(local_workload_policy.clone());
+    // Where this process runs, next to what it may run: the topology status
+    // reads both (ADR-134).
+    service_context.register_service(control_plane_process);
     // Host or container: how a deployment container's internal address is
     // reached from this process (workflow executors, ADR-106).
     service_context.register_service(runtime_context);
@@ -115,6 +122,12 @@ pub(super) async fn register_core_services(
     // initialization.
     let dns_automation_gate_slot = Arc::new(temps_core::DnsAutomationGateSlot::new());
     service_context.register_service(dns_automation_gate_slot);
+    // The limits API keys and project tokens are held to. Registered before
+    // any plugin because the services that issue credentials are built
+    // during registration, earlier than an optional plugin can register a
+    // provider; `ApiKeyPlugin` moves one into this slot once every plugin
+    // has registered. Empty, it answers with the defaults.
+    service_context.register_service(Arc::new(temps_core::CredentialLimitsSlot::new()));
     // Pre-registered before any plugin runs so ProxyPlugin uses this exact
     // slot instance instead of creating its own — see the field doc on
     // `ConsoleApiParams::retention_resolver_slot`.
@@ -134,6 +147,11 @@ pub(super) async fn register_core_services(
     // Registered behind the trait so temps-config depends only on the
     // temps-core contract, never on the CLI crate that implements it.
     service_context.register_service(self_updater.clone() as Arc<dyn temps_core::SelfUpdater>);
+    // ADR-135: this machine's host policy, loaded from its file before the
+    // console started. Registered before any plugin runs, so each one
+    // resolves it with `require_service` and hands it to the services that
+    // perform a governed action. It is immutable; no plugin can replace it.
+    service_context.register_service(host_policy);
     // The version this binary was built as, so the commands the server
     // generates for a new worker (the pairing command) install the release
     // it runs, as the console's Add worker panel does.

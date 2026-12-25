@@ -21,6 +21,18 @@
         "Timeout": 10000000000
       },
       "HostConfig": {
+        "CapAdd": [
+          "CHOWN",
+          "DAC_OVERRIDE",
+          "FOWNER",
+          "KILL",
+          "SETGID",
+          "SETPCAP",
+          "SETUID"
+        ],
+        "CapDrop": [
+          "ALL"
+        ],
         "Init": true,
         "LogConfig": {
           "Config": {
@@ -54,6 +66,9 @@
       },
       "Image": "gotempsh/mongodb-walg:8.0",
       "Labels": {
+        "sh.temps.environment": "",
+        "sh.temps.kind": "",
+        "sh.temps.owner_id": "",
         "temps.env_overrides": "",
         "temps.name": "golden",
         "temps.service": "mongodb"

@@ -444,13 +444,16 @@ impl OtelService {
     }
 
     /// Authenticate a token (API key `tk_` or deployment token `dt_`).
+    /// `source` is the request's client address, checked against an API
+    /// key's allowed source networks (ADR-137).
     pub async fn authenticate(
         &self,
         token: &str,
         header_project_id: Option<i32>,
+        source: Option<std::net::IpAddr>,
     ) -> Result<ProjectAuth, OtelError> {
         self.auth_service
-            .authenticate(token, header_project_id)
+            .authenticate(token, header_project_id, source)
             .await
     }
 
@@ -487,9 +490,10 @@ impl OtelService {
         &self,
         token: &str,
         header_project_id: Option<i32>,
+        source: Option<std::net::IpAddr>,
     ) -> Result<IngestAuth, OtelError> {
         self.auth_service
-            .authenticate_any(token, header_project_id)
+            .authenticate_any(token, header_project_id, source)
             .await
     }
 

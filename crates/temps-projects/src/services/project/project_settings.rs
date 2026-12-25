@@ -30,48 +30,28 @@ pub(crate) fn refuse_storage_aliases_on_update(
     })
 }
 
+/// The connection a project stores for a requested `connection_id`, which must
+/// exist and be active. Zero or less detaches the project from its connection.
+async fn attachable_connection(
+    txn: &DatabaseTransaction,
+    connection_id: i32,
+) -> Result<Option<i32>, ProjectError> {
+    if connection_id <= 0 {
+        return Ok(None);
+    }
+    let connection = temps_entities::git_provider_connections::Entity::find_by_id(connection_id)
+        .one(txn)
+        .await?
+        .ok_or(ProjectError::GitProviderConnectionNotFound { connection_id })?;
+    if !connection.is_active {
+        return Err(ProjectError::Other(format!(
+            "Git provider connection {connection_id} is not active"
+        )));
+    }
+    Ok(Some(connection_id))
+}
+
 impl ProjectService {
-    pub async fn compose_security_policy(
-        &self,
-        project_id: i32,
-    ) -> Result<
-        temps_entities::compose_security::ComposeSecurityPolicy,
-        super::compose_security::ComposeSecurityError,
-    > {
-        super::compose_security::read(self.db.as_ref(), project_id).await
-    }
-
-    pub async fn compose_security_legacy_migration_pending(
-        &self,
-        project_id: i32,
-    ) -> Result<bool, super::compose_security::ComposeSecurityError> {
-        super::compose_security::legacy_migration_pending(self.db.as_ref(), project_id).await
-    }
-
-    pub async fn update_compose_security_policy(
-        &self,
-        project_id: i32,
-        actor: i32,
-        policy: temps_entities::compose_security::ComposeSecurityPolicy,
-        acknowledged: bool,
-        expected_policy: temps_entities::compose_security::ComposeSecurityPolicy,
-        acknowledge_legacy_migration: bool,
-    ) -> Result<
-        temps_entities::compose_security::ComposeSecurityPolicy,
-        super::compose_security::ComposeSecurityError,
-    > {
-        super::compose_security::update(
-            self.db.as_ref(),
-            project_id,
-            actor,
-            policy,
-            acknowledged,
-            expected_policy,
-            acknowledge_legacy_migration,
-        )
-        .await
-    }
-
     pub async fn update_project(
         &self,
         project_id: i32,
@@ -83,6 +63,7 @@ impl ProjectService {
             request,
             TopLevelBuildSettings::default(),
             caller,
+            GitSourceGrant::trusted(),
         )
         .await
     }
@@ -98,6 +79,7 @@ impl ProjectService {
         request: CreateProjectRequest,
         build_settings: TopLevelBuildSettings,
         caller: DeployCaller,
+        git_source: GitSourceGrant,
     ) -> Result<Project, ProjectError> {
         refuse_storage_aliases_on_update(project_id, &request.storage_service_env_aliases)?;
         // Find the existing project
@@ -191,7 +173,9 @@ impl ProjectService {
         apply_resolved_preset(&mut active_project, resolved)?;
         active_project.updated_at = Set(chrono::Utc::now());
 
-        let project_found = self.persist_named_project(active_project, false).await?;
+        let project_found = self
+            .persist_named_project(active_project, false, git_source)
+            .await?;
 
         // Emit ProjectUpdated before reading anything else. Everything after
         // the commit is a fresh await point, and a cancelled request (client
@@ -222,8 +206,13 @@ impl ProjectService {
         project_id: i32,
         params: UpdateProjectSettingsParams,
     ) -> Result<ProjectSettingsUpdate, ProjectError> {
-        self.update_project_settings_as(project_id, params, &SlugClaimCaller::project_writer())
-            .await
+        self.update_project_settings_as(
+            project_id,
+            params,
+            &SlugClaimCaller::project_writer(),
+            GitSourceGrant::trusted(),
+        )
+        .await
     }
 
     /// [`Self::update_project_settings`] for a caller whose authority is known.
@@ -236,6 +225,7 @@ impl ProjectService {
         project_id: i32,
         params: UpdateProjectSettingsParams,
         caller: &SlugClaimCaller<'_>,
+        git_source: GitSourceGrant,
     ) -> Result<ProjectSettingsUpdate, ProjectError> {
         let UpdateProjectSettingsParams {
             name: new_name,
@@ -577,8 +567,19 @@ impl ProjectService {
             }
         }
 
-        // Update git_provider_connection_id if provided
-        if let Some(connection_id) = git_provider_connection_id {
+        // Whether git-related fields or the preset change. They are written
+        // together below, with the connection when the request changes that
+        // too: a refusal must not leave the project on the new connection
+        // with its old repository.
+        let needs_git_update = main_branch.is_some()
+            || repo_owner.is_some()
+            || repo_name.is_some()
+            || preset.is_some()
+            || preset_config.is_some()
+            || directory.is_some();
+
+        // Only the connection changes.
+        if let Some(requested) = git_provider_connection_id.filter(|_| !needs_git_update) {
             let txn = self.db.begin().await?;
             let project = self
                 .lock_project_for_source_write(
@@ -589,31 +590,19 @@ impl ProjectService {
                 )
                 .await?;
 
-            // Verify connection exists and is active if non-zero
-            if connection_id > 0 {
-                use temps_entities::git_provider_connections;
-                let connection = git_provider_connections::Entity::find_by_id(connection_id)
-                    .one(self.db.as_ref())
-                    .await?
-                    .ok_or(ProjectError::GitProviderConnectionNotFound { connection_id })?;
-
-                if !connection.is_active {
-                    return Err(ProjectError::Other(format!(
-                        "Git provider connection {} is not active",
-                        connection_id
-                    )));
-                }
-
-                // Update the project with the new connection ID
-                let mut active_project: projects::ActiveModel = project.into();
-                active_project.git_provider_connection_id = Set(Some(connection_id));
-                active_project.update(&txn).await?;
-            } else {
-                // Setting to 0 or negative means remove the connection
-                let mut active_project: projects::ActiveModel = project.into();
-                active_project.git_provider_connection_id = Set(None);
-                active_project.update(&txn).await?;
-            }
+            git_source
+                .check(
+                    &txn,
+                    &project,
+                    Some(requested),
+                    &project.repo_owner,
+                    &project.repo_name,
+                )
+                .await?;
+            let connection_id = attachable_connection(&txn, requested).await?;
+            let mut active_project: projects::ActiveModel = project.into();
+            active_project.git_provider_connection_id = Set(connection_id);
+            active_project.update(&txn).await?;
             txn.commit().await?;
         }
 
@@ -771,13 +760,6 @@ impl ProjectService {
 
         // Update git-related fields and preset configuration atomically so a
         // config submitted with a new preset is parsed against that new preset.
-        let needs_git_update = main_branch.is_some()
-            || repo_owner.is_some()
-            || repo_name.is_some()
-            || preset.is_some()
-            || preset_config.is_some()
-            || directory.is_some();
-
         if needs_git_update {
             let txn = self.db.begin().await?;
             let project = self
@@ -786,6 +768,15 @@ impl ProjectService {
                     project_id,
                     "the source repository, branch, directory or build preset",
                     DeployCaller::from_instance_admin(caller.authority.may_claim_reserved_slug()),
+                )
+                .await?;
+            git_source
+                .check(
+                    &txn,
+                    &project,
+                    git_provider_connection_id.or(project.git_provider_connection_id),
+                    repo_owner.as_deref().unwrap_or(&project.repo_owner),
+                    repo_name.as_deref().unwrap_or(&project.repo_name),
                 )
                 .await?;
             let initial_public_ports = compose_public_ports(project.preset_config.as_ref());
@@ -821,6 +812,10 @@ impl ProjectService {
             let previous_branch = project.main_branch.clone();
             let mut active_project: projects::ActiveModel = project.into();
 
+            if let Some(requested) = git_provider_connection_id {
+                active_project.git_provider_connection_id =
+                    Set(attachable_connection(&txn, requested).await?);
+            }
             if let Some(branch) = main_branch {
                 active_project.main_branch = Set(branch);
             }

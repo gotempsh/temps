@@ -31,22 +31,31 @@ use crate::auth_service::PasswordTokenPurpose;
 use crate::oidc_errors::OidcError;
 
 mod cloud_sessions;
+mod identity;
+mod provider_change;
+mod role_elevation;
 use crate::oidc_types::{
     derive_provider_slug, role_mapping_to_response, CreateOidcProviderRequest,
     CreateOidcRoleMappingRequest, OidcProviderSummary, OidcRoleMappingResponse,
-    UpdateOidcProviderRequest,
 };
 use crate::user_service::UserService;
 pub use cloud_sessions::{
     CloudLogoutApplied, CloudLogoutRefusal, CloudSessionCheck, CloudSessionStatus,
     CLOUD_SESSION_CHECK_INTERVAL, CLOUD_SESSION_STALE_AFTER,
 };
+pub use identity::{
+    LinkedIdentity, OidcResolution, OidcResolvedUser, SignInCredential, SsoLinkReset,
+    SsoLinkStatus, WithheldLink, SSO_LINK_PERMIT_MINUTES,
+};
+pub use provider_change::{ProviderAccessEnded, ProviderEditAuthority, ProviderUpdate};
+pub(crate) use role_elevation::withdraw_role_request;
+pub use role_elevation::{PendingElevation, ResolvedElevation, RoleElevationView};
 use temps_core::EncryptionService;
 use temps_entities::oidc_login_states;
 use temps_entities::oidc_providers;
 use temps_entities::oidc_role_mappings;
 use temps_entities::types::RoleType;
-use temps_entities::users;
+use temps_entities::{user_oidc_identities, users};
 
 pub(crate) const LOGIN_STATE_TTL_MINUTES: i64 = 10;
 const DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(3600);
@@ -254,10 +263,6 @@ pub struct OidcLoginState {
     pub return_to: Option<String>,
 }
 
-pub struct OidcResolvedUser {
-    pub user: users::Model,
-}
-
 pub struct OidcExchangeResult {
     pub claims: CoreIdTokenClaims,
     pub raw_claims: serde_json::Value,
@@ -441,7 +446,7 @@ impl OidcService {
         // pair, but logins through it skip the role gate entirely. Only
         // `upsert_managed_cloud_provider` may ever create or touch the row
         // for this issuer.
-        self.assert_issuer_not_shadowing_managed_cloud_provider(&issuer_url)
+        Self::assert_issuer_not_shadowing_managed_cloud_provider(self.db.as_ref(), &issuer_url)
             .await?;
         let encrypted_secret = self
             .encryption_service
@@ -464,6 +469,7 @@ impl OidcService {
             role_claim: Set(normalize_claim_name(&request.role_claim, "roles")),
             default_role: Set(parse_sso_role(&request.default_role)?.as_str().to_string()),
             trust_idp_email: Set(request.trust_idp_email),
+            confirm_privileged_roles: Set(request.confirm_privileged_roles),
             ..Default::default()
         }
         .insert(self.db.as_ref())
@@ -471,100 +477,6 @@ impl OidcService {
 
         self.invalidate_discovery(provider.id).await;
         Ok(provider)
-    }
-
-    pub async fn update_provider(
-        &self,
-        provider_id: i32,
-        request: UpdateOidcProviderRequest,
-    ) -> Result<oidc_providers::Model, OidcError> {
-        let provider = self.get_provider(provider_id).await?;
-        // ADR-045 §4: the Cloud-managed console-access provider's credentials
-        // are rotated by Cloud's own provisioning path
-        // (`ConsoleOidcConfig`/`upsert_managed_cloud_provider`), not by an
-        // operator editing this row by hand — mirrors
-        // `s3_sources.managed_by_cloud`'s edit guard in `temps-backup`.
-        if provider.managed_by_cloud {
-            return Err(OidcError::ManagedByCloudEdit {
-                provider_id: provider.id,
-                name: provider.name,
-            });
-        }
-        let mut active: oidc_providers::ActiveModel = provider.into();
-
-        if let Some(name) = request.name {
-            active.name = Set(name.trim().to_string());
-        }
-        if let Some(issuer_url) = request.issuer_url {
-            let issuer_url = normalize_issuer_url(&issuer_url)?;
-            // SECURITY: same guard as `create_provider` -- an ordinary
-            // provider's issuer must never be edited to shadow the
-            // Cloud-managed provider's issuer either.
-            self.assert_issuer_not_shadowing_managed_cloud_provider(&issuer_url)
-                .await?;
-            active.issuer_url = Set(issuer_url);
-        }
-        if let Some(client_id) = request.client_id {
-            active.client_id = Set(client_id.trim().to_string());
-        }
-        if let Some(client_secret) = request.client_secret {
-            let encrypted_secret = self
-                .encryption_service
-                .encrypt_string(client_secret.expose())
-                .map_err(|e| OidcError::DiscoveryFailed {
-                    issuer: "local".into(),
-                    reason: format!("failed to encrypt client secret: {e}"),
-                })?;
-            active.client_secret_encrypted = Set(encrypted_secret);
-        }
-        if let Some(scopes) = request.scopes {
-            // Mirror create_provider: a PATCH that sets scopes to "" or
-            // whitespace gets the OIDC-minimum default instead of silently
-            // persisting an empty string (which then makes start_login send
-            // an empty scopes vector and breaks login on strict IdPs).
-            active.scopes = Set(normalize_scopes(&scopes));
-        }
-        if let Some(jit_provisioning) = request.jit_provisioning {
-            active.jit_provisioning = Set(jit_provisioning);
-        }
-        // Track whether this PATCH is *disabling* a previously-enabled
-        // provider so we can revoke active sessions after the update.
-        // Same reasoning as `delete_provider`: an admin disabling a
-        // provider in an incident expects the SSO-linked users to
-        // lose access right away, not at session-cookie expiry.
-        let was_enabled = matches!(active.enabled, sea_orm::ActiveValue::Unchanged(true));
-        let disabling = matches!(request.enabled, Some(false)) && was_enabled;
-        if let Some(enabled) = request.enabled {
-            active.enabled = Set(enabled);
-        }
-        if let Some(template) = request.template {
-            active.template = Set(normalize_template(&template));
-        }
-        if let Some(group_claim) = request.group_claim {
-            active.group_claim = Set(normalize_claim_name(&group_claim, "groups"));
-        }
-        if let Some(role_claim) = request.role_claim {
-            active.role_claim = Set(normalize_claim_name(&role_claim, "roles"));
-        }
-        if let Some(default_role) = request.default_role {
-            active.default_role = Set(parse_sso_role(&default_role)?.as_str().to_string());
-        }
-        if let Some(trust_idp_email) = request.trust_idp_email {
-            active.trust_idp_email = Set(trust_idp_email);
-        }
-
-        // One transaction: a provider is never disabled while what it issued
-        // stays usable. The update locks the provider row before any user or
-        // session row, the order sign-in takes them in.
-        let txn = self.db.begin().await?;
-        let updated = active.update(&txn).await?;
-        if disabling {
-            Self::revoke_sessions_for_provider(&txn, provider_id).await?;
-        }
-        txn.commit().await?;
-        self.invalidate_discovery(provider_id).await;
-
-        Ok(updated)
     }
 
     /// Delete every active `sessions` row owned by a user linked to
@@ -583,43 +495,76 @@ impl OidcService {
     async fn revoke_sessions_for_provider<C: ConnectionTrait>(
         conn: &C,
         provider_id: i32,
-    ) -> Result<(), OidcError> {
+    ) -> Result<u64, OidcError> {
         let password_changes_revoked =
             Self::clear_first_login_credentials(conn, provider_id, None).await?;
 
-        // Single-statement: DELETE … WHERE user_id IN (SELECT …).
-        // Sea-ORM has no first-class subquery DELETE; raw SQL is
-        // both safer (one round-trip, one lock) and clearer here.
-        // Parameterised via $1 — no injection surface even though
-        // the input is an i32.
-        let result = conn
-            .execute(Statement::from_sql_and_values(
+        // Raw SQL, parameterised via $1 and $2, because the user IDs stay in
+        // the database: a provider can have issued any number of sessions.
+        //
+        // Every session is locked before any grant is touched, the order
+        // other session sweeps use, so this cannot deadlock with one. The
+        // lock waits for grants being issued from these sessions and stops
+        // new ones. It is a statement of its own because the next one has to
+        // start after that wait: its snapshot then includes those grants,
+        // which a delete that did the waiting itself would miss.
+        let params = || vec![provider_id.into(), format!("oidc:{provider_id}").into()];
+        conn.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*) FROM (SELECT id FROM sessions WHERE user_id IN \
+             (SELECT id FROM users WHERE oidc_provider_id = $1 AND deleted_at IS NULL) \
+             OR mfa_pending_origin = $2 FOR UPDATE) AS locked",
+            params(),
+        ))
+        .await?;
+
+        // The grants of everyone whose session is deleted go, not only of
+        // the provider's current users: a full session keeps the origin it
+        // was issued by, so the `mfa_pending_origin` arm also ends sessions
+        // of users since linked to another provider. A pending MFA challenge
+        // never minted a grant, so deleting one revokes nothing. Both sets of
+        // users go in this one update, so it does not hold the grants of one
+        // while it waits for those of the other.
+        let ended = conn
+            .query_one(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "DELETE FROM sessions WHERE user_id IN \
+                "WITH ended AS (DELETE FROM sessions WHERE user_id IN \
                  (SELECT id FROM users WHERE oidc_provider_id = $1 AND deleted_at IS NULL) \
-                 OR mfa_pending_origin = $2",
-                vec![provider_id.into(), format!("oidc:{provider_id}").into()],
+                 OR mfa_pending_origin = $2 RETURNING user_id, mfa_pending), \
+                 revoked AS (UPDATE ingress_login_grants SET revoked_at = now() \
+                 WHERE revoked_at IS NULL AND expires_at > now() \
+                 AND (user_id IN (SELECT user_id FROM ended WHERE NOT mfa_pending) \
+                 OR user_id IN (SELECT id FROM users \
+                 WHERE oidc_provider_id = $1 AND deleted_at IS NULL)) RETURNING id) \
+                 SELECT (SELECT count(*) FROM ended) AS sessions, \
+                 (SELECT count(*) FROM revoked) AS grants",
+                params(),
             ))
             .await?;
+        let (sessions_revoked, grants_revoked) = match ended {
+            Some(row) => (
+                row.try_get::<i64>("", "sessions")?,
+                row.try_get::<i64>("", "grants")?,
+            ),
+            None => (0, 0),
+        };
 
-        // The Temps-login ingress grants those sessions minted would keep
-        // opening protected environments for up to twelve hours otherwise.
-        // Same user set as the session delete above (pending MFA challenges
-        // never mint a grant, so the `mfa_pending_origin` arm has no
-        // counterpart here).
-        let grants_revoked =
+        // One of the provider's current users may have started a session, and
+        // a grant from it, between the two statements above. This one starts
+        // after that session is gone, so it sees the grant.
+        let late_grants =
             crate::ingress_grants::revoke_for_oidc_provider(conn, provider_id).await?;
 
         tracing::info!(
             target: "temps_auth::oidc",
             provider_id = provider_id,
-            sessions_revoked = result.rows_affected(),
-            ingress_grants_revoked = grants_revoked,
+            sessions_revoked,
+            ingress_grants_revoked = grants_revoked.unsigned_abs() + late_grants,
             password_changes_revoked,
             "Revoked SSO sessions, ingress login grants and pending first-login password changes for provider"
         );
 
-        Ok(())
+        Ok(sessions_revoked.unsigned_abs())
     }
 
     /// Clear the first-login password-change credential of the users linked
@@ -659,27 +604,31 @@ impl OidcService {
         Ok(clear.exec(conn).await?.rows_affected)
     }
 
-    /// Users that have logged in via this provider (matched by
-    /// `users.oidc_provider_id`). Returns soft-deleted users filtered out.
-    /// One page of the active users who sign in through a provider, newest
-    /// first, with the total.
+    /// One page of the active users linked to an identity at a provider,
+    /// newest first, each with their subject there, and the total: the users
+    /// who would link again if the provider changed to another issuer.
     pub async fn list_users_for_provider(
         &self,
         provider_id: i32,
         page: temps_core::PageQuery,
-    ) -> Result<(Vec<users::Model>, u64), OidcError> {
-        use sea_orm::PaginatorTrait;
-
+    ) -> Result<(Vec<(users::Model, String)>, u64), OidcError> {
         self.get_provider(provider_id).await?;
         let (_, page_size) = page.normalize();
-        let paginator = users::Entity::find()
-            .filter(users::Column::OidcProviderId.eq(provider_id))
+        let paginator = user_oidc_identities::Entity::find()
+            .find_also_related(users::Entity)
+            .filter(user_oidc_identities::Column::ProviderId.eq(provider_id))
             .filter(users::Column::DeletedAt.is_null())
             .order_by_desc(users::Column::CreatedAt)
             .order_by_desc(users::Column::Id)
             .paginate(self.db.as_ref(), page_size);
         let total = paginator.num_items().await?;
-        Ok((paginator.fetch_page(page.page_index()).await?, total))
+        let users = paginator
+            .fetch_page(page.page_index())
+            .await?
+            .into_iter()
+            .filter_map(|(identity, user)| Some((user?, identity.subject)))
+            .collect();
+        Ok((users, total))
     }
 
     pub async fn delete_provider(&self, provider_id: i32) -> Result<(), OidcError> {
@@ -706,12 +655,12 @@ impl OidcService {
         // All of it in one transaction that takes an exclusive lock on the
         // provider row first, so a login already in flight for this provider
         // cannot slip a freshly-created session past the session delete —
-        // see [`Self::assert_provider_live_for_session`] for the other half
+        // see [`Self::assert_provider_live_for_credential`] for the other half
         // of that handshake.
         let txn = self.db.begin().await?;
         Self::lock_provider_for_write(&txn, provider_id).await?;
-        Self::purge_provider_login_states(&txn, provider_id).await?;
-        Self::revoke_sessions_for_provider(&txn, provider_id).await?;
+        // The row's own dependants (identities, role mappings) go with it.
+        provider_change::end_provider_access(&txn, provider_id).await?;
         oidc_providers::Entity::delete_by_id(provider.id)
             .exec(&txn)
             .await?;
@@ -777,10 +726,15 @@ impl OidcService {
     /// is guaranteed to observe the session just committed — or it is gone /
     /// disabled, and the freshly-created session is deleted again before the
     /// cookie ever reaches the browser.
-    pub async fn assert_provider_live_for_session(
+    ///
+    /// The same holds for every credential the callback issues
+    /// ([`SignInCredential`]), the first-login password change included: it
+    /// sets the account's password, so a provider revoked mid-login must not
+    /// leave one behind either.
+    pub async fn assert_provider_live_for_credential(
         &self,
         provider_id: i32,
-        session_token: &str,
+        credential: SignInCredential<'_>,
     ) -> Result<(), OidcError> {
         let txn = self.db.begin().await?;
         let live = oidc_providers::Entity::find_by_id(provider_id)
@@ -793,20 +747,14 @@ impl OidcService {
             return Ok(());
         }
 
-        txn.execute(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            // The column holds the token's digest, never the token (see
-            // `auth_service::stored_session_token`).
-            "DELETE FROM sessions WHERE session_token = $1",
-            vec![crate::auth_service::stored_session_token(session_token).into()],
-        ))
-        .await?;
+        credential.discard(&txn).await?;
         txn.commit().await?;
 
         tracing::warn!(
             target: "temps_auth::oidc::abuse",
             provider_id = provider_id,
-            "Discarded a session created by a login that completed while its OIDC provider was \
+            credential = credential.kind(),
+            "Discarded a credential issued by a login that completed while its OIDC provider was \
              being revoked or disabled"
         );
         Err(OidcError::ProviderRevokedDuringLogin { provider_id })
@@ -848,11 +796,11 @@ impl OidcService {
     /// issuer conservatively without a trailing slash closes that gap
     /// regardless of the provider name or template. OIDC discovery still
     /// preserves the exact issuer required for metadata verification.
-    async fn assert_issuer_not_shadowing_managed_cloud_provider(
-        &self,
+    async fn assert_issuer_not_shadowing_managed_cloud_provider<C: ConnectionTrait>(
+        conn: &C,
         issuer_url: &str,
     ) -> Result<(), OidcError> {
-        if let Some(managed) = self.managed_cloud_provider().await? {
+        if let Some(managed) = Self::managed_cloud_provider_on(conn).await? {
             if managed.issuer_url.trim_end_matches('/') == issuer_url.trim_end_matches('/') {
                 return Err(OidcError::IssuerMatchesManagedCloudProvider {
                     issuer_url: issuer_url.to_string(),
@@ -929,6 +877,8 @@ impl OidcService {
 
         let provider = match existing {
             Some(existing) => {
+                let provider_id = existing.id;
+                let previous = existing.clone();
                 // SECURITY: only ever converges the row that is *already*
                 // `managed_by_cloud` — an ordinary provider is never adopted
                 // into managed status (that would silently take an operator's
@@ -940,7 +890,14 @@ impl OidcService {
                 active.client_secret_encrypted = Set(encrypted_secret);
                 active.enabled = Set(true);
                 active.trust_idp_email = Set(false);
-                active.update(&txn).await?
+                let updated = active.update(&txn).await?;
+                // Cloud moved console access to another issuer: a subject
+                // bound at the old one is not the same person at the new
+                // one. Rotating the client or its secret changes nobody.
+                if !provider_change::vouches_for_same_people(&previous, &updated) {
+                    provider_change::unlink_provider(&txn, provider_id).await?;
+                }
+                updated
             }
             None => {
                 oidc_providers::ActiveModel {
@@ -976,6 +933,7 @@ impl OidcService {
                     trust_idp_email: Set(false),
                     managed_by_cloud: Set(true),
                     admin_only_role_required: Set(true),
+                    confirm_privileged_roles: Set(false),
                     ..Default::default()
                 }
                 .insert(&txn)
@@ -1033,7 +991,7 @@ impl OidcService {
         // whole duration. SECURITY: this is what makes revocation win against
         // a login that is already in flight — a concurrent upsert blocks on
         // the same lock, and a callback that completes mid-revocation is
-        // rejected by `assert_provider_live_for_session`, which waits on this
+        // rejected by `assert_provider_live_for_credential`, which waits on this
         // lock before deciding whether its session may live. Committing the
         // session delete and the row delete together also removes the window
         // where sessions were gone but the provider row was still usable.
@@ -1050,11 +1008,10 @@ impl OidcService {
         // In-flight login attempts die with the provider: a state row that
         // outlived its provider would let a callback already redirected to
         // the IdP come back and complete after revocation.
-        Self::purge_provider_login_states(&txn, provider.id).await?;
         // Session revocation before the row delete, same ordering
         // `delete_provider` uses and for the same reason: an admin account
         // whose provider just disappeared must not keep a live session.
-        Self::revoke_sessions_for_provider(&txn, provider.id).await?;
+        provider_change::end_provider_access(&txn, provider.id).await?;
         oidc_role_mappings::Entity::delete_many()
             .filter(oidc_role_mappings::Column::ProviderId.eq(provider.id))
             .exec(&txn)
@@ -1384,190 +1341,6 @@ impl OidcService {
         Ok(OidcExchangeResult { claims, raw_claims })
     }
 
-    pub async fn resolve_user(
-        &self,
-        provider_id: i32,
-        claims: &CoreIdTokenClaims,
-        raw_claims: &serde_json::Value,
-    ) -> Result<OidcResolvedUser, OidcError> {
-        let provider = self.get_provider(provider_id).await?;
-        // A persisted older managed row may still carry the former trust
-        // exception until reconnect. Enforce this at use, before the existing
-        // subject fast path, role mutation, linking or JIT provisioning.
-        if provider.managed_by_cloud && claims.email_verified() != Some(true) {
-            return Err(OidcError::EmailNotVerified {
-                email: "<redacted>".into(),
-            });
-        }
-        let mappings = self.load_role_mappings(provider_id).await?;
-        let group_claim_name = claim_name_or_default(&provider.group_claim, "groups");
-        // SECURITY (fixed post-audit): `admin_only_role_required` providers
-        // extract their group/role claim strictly -- see
-        // `strict_string_claim`'s doc comment for why an ordinary provider's
-        // multi-value `groups` semantics must not apply to Cloud's
-        // single-string `temps_cloud_instance_role` claim.
-        let groups = if provider.admin_only_role_required {
-            strict_string_claim(raw_claims, group_claim_name)
-        } else {
-            string_slice_claim(raw_claims, group_claim_name)
-        };
-        let role = evaluate_role(&provider, &mappings, &groups, raw_claims);
-        enforce_admin_only_role(provider_id, provider.admin_only_role_required, &role)?;
-
-        let sub = claims.subject().as_str();
-        let email = claims
-            .email()
-            .ok_or(OidcError::EmailClaimMissing)?
-            .as_str()
-            .trim()
-            .to_lowercase();
-
-        if let Some(user) = users::Entity::find()
-            .filter(users::Column::OidcProviderId.eq(provider_id))
-            .filter(users::Column::OidcSubject.eq(sub))
-            .filter(users::Column::DeletedAt.is_null())
-            .one(self.db.as_ref())
-            .await?
-        {
-            self.sync_user_sso_role(user.id, role).await?;
-            return Ok(OidcResolvedUser { user });
-        }
-
-        if let Some(user) = users::Entity::find()
-            .filter(users::Column::Email.eq(email.clone()))
-            .filter(users::Column::DeletedAt.is_null())
-            .one(self.db.as_ref())
-            .await?
-        {
-            // SECURITY: only link an IdP identity onto an existing
-            // local account if the IdP asserts the email is verified.
-            // Without this, an attacker who can sign up at a
-            // configured IdP with `victim@example.com` (unverified)
-            // could take over the victim's pre-existing Temps account
-            // (password-based account) on first SSO login.
-            // The OIDC spec's `email_verified` claim is exactly the
-            // signal we need; if the IdP doesn't set it (or sets
-            // false), refuse to link and fall through to the
-            // not-provisioned path so the admin can resolve manually.
-            //
-            // `trust_idp_email` lets an admin opt out per-provider
-            // when the IdP is corporate (admin-controlled
-            // provisioning, no self-signup) and the gate is purely
-            // noise — e.g. Okta Org AS, which doesn't emit
-            // `email_verified` at all. We still warn-log every bypass
-            // so it's visible in operations and reviewable from logs.
-            if claims.email_verified() != Some(true) {
-                if provider.trust_idp_email {
-                    tracing::warn!(
-                        target: "temps_auth::oidc::trust_bypass",
-                        provider_id = provider_id,
-                        email = %email,
-                        sub = %sub,
-                        "Linking OIDC identity without verified email (trust_idp_email=true)"
-                    );
-                } else {
-                    tracing::warn!(
-                        target: "temps_auth::oidc::abuse",
-                        provider_id = provider_id,
-                        email = %email,
-                        sub = %sub,
-                        "Refusing to link OIDC identity to existing account: email_verified is not true"
-                    );
-                    return Err(OidcError::EmailNotVerified { email });
-                }
-            }
-
-            // Only mark the local user as email-verified when the IdP
-            // actually asserted it. Under `trust_idp_email=true` we
-            // accept the login without the claim, but we should not
-            // silently elevate the user's verification state — leave
-            // `email_verified` untouched so the DB still records the
-            // truth as we observed it from the IdP.
-            let idp_verified = claims.email_verified() == Some(true);
-            let mut active: users::ActiveModel = user.clone().into();
-            active.oidc_provider_id = Set(Some(provider_id));
-            active.oidc_subject = Set(Some(sub.to_string()));
-            if idp_verified {
-                active.email_verified = Set(true);
-            }
-            let linked = active.update(self.db.as_ref()).await?;
-            self.sync_user_sso_role(linked.id, role).await?;
-            return Ok(OidcResolvedUser { user: linked });
-        }
-
-        if !provider.jit_provisioning {
-            return Err(OidcError::UserNotProvisioned { email });
-        }
-
-        // SECURITY: JIT-provisioning also requires a verified email.
-        // The DB has a UNIQUE(email) constraint, so a JIT-created
-        // unverified account would otherwise squat on an email the
-        // real owner might later try to register or use for SSO. Same
-        // attacker scenario as the link path above.
-        //
-        // `trust_idp_email` lets an admin opt out per-provider for
-        // corporate IdPs — same rationale as the linking gate above.
-        if claims.email_verified() != Some(true) {
-            if provider.trust_idp_email {
-                tracing::warn!(
-                    target: "temps_auth::oidc::trust_bypass",
-                    provider_id = provider_id,
-                    email = %email,
-                    sub = %sub,
-                    "JIT-provisioning account without verified email (trust_idp_email=true)"
-                );
-            } else {
-                tracing::warn!(
-                    target: "temps_auth::oidc::abuse",
-                    provider_id = provider_id,
-                    email = %email,
-                    sub = %sub,
-                    "Refusing to JIT-provision account: email_verified is not true"
-                );
-                return Err(OidcError::EmailNotVerified { email });
-            }
-        }
-
-        let display_name = claims
-            .name()
-            .and_then(|n| n.get(None))
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| email.split('@').next().unwrap_or("user").to_string());
-
-        let created = self
-            .user_service
-            .create_user(display_name, email.clone(), None, vec![role.clone()], false)
-            .await
-            .map_err(|e| OidcError::DiscoveryFailed {
-                issuer: provider.issuer_url.clone(),
-                reason: format!("JIT user creation failed: {e}"),
-            })?;
-
-        let user = users::Entity::find_by_id(created.user.id)
-            .one(self.db.as_ref())
-            .await?
-            .ok_or(OidcError::DiscoveryFailed {
-                issuer: provider.issuer_url.clone(),
-                reason: format!("JIT user {} not found after creation", created.user.id),
-            })?;
-
-        // Same rule as the link path above: only flip
-        // `email_verified` to true when the IdP actually asserted it.
-        // Under `trust_idp_email=true` the gate is bypassed but the
-        // local state should still reflect what the IdP said.
-        let idp_verified = claims.email_verified() == Some(true);
-        let mut active: users::ActiveModel = user.into();
-        active.oidc_provider_id = Set(Some(provider_id));
-        active.oidc_subject = Set(Some(sub.to_string()));
-        if idp_verified {
-            active.email_verified = Set(true);
-        }
-        let user = active.update(self.db.as_ref()).await?;
-        self.sync_user_sso_role(user.id, role).await?;
-
-        Ok(OidcResolvedUser { user })
-    }
-
     async fn load_role_mappings(
         &self,
         provider_id: i32,
@@ -1578,45 +1351,6 @@ impl OidcService {
             .order_by_asc(oidc_role_mappings::Column::Id)
             .all(self.db.as_ref())
             .await?)
-    }
-
-    async fn sync_user_sso_role(&self, user_id: i32, role: RoleType) -> Result<(), OidcError> {
-        let user = self
-            .user_service
-            .get_user_with_roles(user_id)
-            .await
-            .map_err(|e| OidcError::DiscoveryFailed {
-                issuer: "local".into(),
-                reason: format!("failed to load user roles for SSO sync: {e}"),
-            })?;
-
-        let has_role = user
-            .roles
-            .iter()
-            .any(|existing| existing.name == role.as_str());
-
-        for existing in &user.roles {
-            if let Ok(existing_role) = RoleType::from_str(&existing.name) {
-                if existing_role != role {
-                    let _ = self
-                        .user_service
-                        .remove_role_from_user(user_id, existing_role)
-                        .await;
-                }
-            }
-        }
-
-        if !has_role {
-            self.user_service
-                .assign_role_by_type(user_id, role)
-                .await
-                .map_err(|e| OidcError::DiscoveryFailed {
-                    issuer: "local".into(),
-                    reason: format!("failed to assign SSO role: {e}"),
-                })?;
-        }
-
-        Ok(())
     }
 
     pub async fn cleanup_expired_login_states(&self) -> Result<(), OidcError> {
@@ -2222,6 +1956,7 @@ fn enforce_admin_only_role(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::oidc_types::UpdateOidcProviderRequest;
 
     #[test]
     fn sanitize_return_to_rejects_open_redirect() {
@@ -2573,6 +2308,7 @@ mod tests {
             trust_idp_email: false,
             managed_by_cloud: false,
             admin_only_role_required: false,
+            confirm_privileged_roles: false,
             cloud_sessions_confirmed_at: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
@@ -2634,6 +2370,7 @@ mod tests {
             trust_idp_email: false,
             managed_by_cloud: false,
             admin_only_role_required: false,
+            confirm_privileged_roles: false,
             cloud_sessions_confirmed_at: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
@@ -2672,6 +2409,7 @@ mod tests {
             trust_idp_email: true,
             managed_by_cloud: true,
             admin_only_role_required: true,
+            confirm_privileged_roles: false,
             cloud_sessions_confirmed_at: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
@@ -2870,10 +2608,11 @@ mod tests {
     async fn test_oidc_service() -> Option<(temps_test_utils::TestDatabase, OidcService)> {
         let db = match temps_test_utils::TestDatabase::with_migrations().await {
             Ok(db) => db,
-            Err(e) => {
+            Err(e) if temps_test_utils::is_container_runtime_unavailable(&e.to_string()) => {
                 println!("Docker not available, skipping test: {e}");
                 return None;
             }
+            Err(e) => panic!("failed to create the OIDC service test database: {e}"),
         };
         let encryption = Arc::new(temps_core::EncryptionService::new_from_password(
             "oidc-service-managed-cloud-tests",
@@ -3187,7 +2926,10 @@ mod tests {
                     role_claim: None,
                     default_role: None,
                     trust_idp_email: None,
+                    confirm_privileged_roles: None,
+                    unlink_users: None,
                 },
+                ProviderEditAuthority::SignInRules,
             )
             .await
             .expect_err("editing the Cloud-managed provider manually must be refused");
@@ -3248,6 +2990,7 @@ mod tests {
                 role_claim: "roles".to_string(),
                 default_role: "user".to_string(),
                 trust_idp_email: false,
+                confirm_privileged_roles: true,
             })
             .await
             .expect_err(
@@ -3298,6 +3041,7 @@ mod tests {
                 role_claim: "roles".to_string(),
                 default_role: "user".to_string(),
                 trust_idp_email: false,
+                confirm_privileged_roles: true,
             })
             .await
             .expect("creating the ordinary provider must succeed");
@@ -3318,7 +3062,10 @@ mod tests {
                     role_claim: None,
                     default_role: None,
                     trust_idp_email: None,
+                    confirm_privileged_roles: None,
+                    unlink_users: None,
                 },
+                ProviderEditAuthority::SignInRules,
             )
             .await
             .expect_err(
@@ -3384,6 +3131,7 @@ mod tests {
             role_claim: "roles".to_string(),
             default_role: "user".to_string(),
             trust_idp_email: false,
+            confirm_privileged_roles: true,
         }
     }
 
@@ -3666,7 +3414,10 @@ mod tests {
         .await
         .expect("session must insert");
         service
-            .assert_provider_live_for_session(provider.id, "live-session")
+            .assert_provider_live_for_credential(
+                provider.id,
+                SignInCredential::Session("live-session"),
+            )
             .await
             .expect("a login completing against a live provider must keep its session");
         assert!(sessions::Entity::find()
@@ -3698,7 +3449,10 @@ mod tests {
         .expect("session must insert");
 
         let err = service
-            .assert_provider_live_for_session(provider.id, "raced-session")
+            .assert_provider_live_for_credential(
+                provider.id,
+                SignInCredential::Session("raced-session"),
+            )
             .await
             .expect_err("a login completing against a revoked provider must fail closed");
         assert!(matches!(
@@ -3719,413 +3473,470 @@ mod tests {
         );
     }
 
-    /// An account with a temporary password and a password-change credential
-    /// of `purpose`, linked to `provider_id` with its name as the subject.
-    async fn user_changing_password(
-        db: &DatabaseConnection,
-        name: &str,
-        provider_id: Option<i32>,
-        purpose: PasswordTokenPurpose,
-    ) -> i32 {
-        users::ActiveModel {
-            name: Set(name.to_string()),
-            email: Set(format!("{name}@example.com")),
-            email_verified: Set(true),
-            must_change_password: Set(true),
-            password_reset_token: Set(Some(purpose.stored_value(name))),
-            password_reset_expires: Set(Some(Utc::now() + ChronoDuration::minutes(15))),
-            oidc_provider_id: Set(provider_id),
-            oidc_subject: Set(provider_id.map(|_| name.to_string())),
-            ..Default::default()
-        }
-        .insert(db)
-        .await
-        .expect("test user must insert")
-        .id
-    }
-
-    async fn holds_credential(db: &DatabaseConnection, user_id: i32) -> bool {
-        let user = users::Entity::find_by_id(user_id)
-            .one(db)
-            .await
-            .expect("query must succeed")
-            .expect("user must exist");
-        assert_eq!(
-            user.password_reset_token.is_some(),
-            user.password_reset_expires.is_some()
-        );
-        user.password_reset_token.is_some()
-    }
-
-    /// Every way of ending a provider's access ends the first-login password
-    /// changes its users have pending. Another provider's user, a local user
-    /// and an email reset keep theirs.
+    /// The first-login password-change credential an SSO callback issues to
+    /// an account with a temporary password sets that account's password, so
+    /// a provider revoked mid-login discards it like a session. Another
+    /// account's credential is untouched.
     #[tokio::test]
-    async fn ending_a_providers_access_ends_pending_first_login_password_changes() {
-        use PasswordTokenPurpose::{EmailReset, FirstLogin};
+    async fn a_password_change_issued_after_revocation_is_discarded() {
         let Some((db, service)) = test_oidc_service().await else {
             return;
         };
-        let conn = db.db.as_ref();
-        let other = service
-            .create_provider(ordinary_provider_request(
-                "Other",
-                "https://other.example.com",
-            ))
-            .await
-            .expect("provider must insert");
-        let elsewhere = user_changing_password(conn, "elsewhere", Some(other.id), FirstLogin).await;
-        let local = user_changing_password(conn, "local", None, FirstLogin).await;
-
-        for ending in ["disable", "delete", "revoke", "cloud-logout", "cloud-all"] {
-            let managed = matches!(ending, "revoke" | "cloud-logout" | "cloud-all");
-            let provider = if managed {
-                service
-                    .upsert_managed_cloud_provider(managed_config("https://cloud.example.com"))
-                    .await
-            } else {
-                service
-                    .create_provider(ordinary_provider_request(
-                        ending,
-                        &format!("https://{ending}.example.com"),
-                    ))
-                    .await
-            }
-            .expect("provider must be created");
-            let name = |kind: &str| format!("{kind}-{ending}");
-            let first_login =
-                user_changing_password(conn, &name("first"), Some(provider.id), FirstLogin).await;
-            let colleague =
-                user_changing_password(conn, &name("colleague"), Some(provider.id), FirstLogin)
-                    .await;
-            let email_reset =
-                user_changing_password(conn, &name("reset"), Some(provider.id), EmailReset).await;
-
-            match ending {
-                "disable" => {
-                    service
-                        .update_provider(
-                            provider.id,
-                            UpdateOidcProviderRequest {
-                                enabled: Some(false),
-                                ..Default::default()
-                            },
-                        )
-                        .await
-                        .expect("disable must succeed");
-                }
-                "delete" => service
-                    .delete_provider(provider.id)
-                    .await
-                    .expect("delete must succeed"),
-                "revoke" => assert!(service
-                    .revoke_managed_cloud_provider()
-                    .await
-                    .expect("revoke must succeed")),
-                // No session behind any of them: the credential is all a
-                // sign-in to such an account gets.
-                "cloud-logout" => {
-                    service
-                        .end_cloud_sessions(provider.id, Some(&[name("first")]))
-                        .await
-                        .expect("logout must succeed");
-                }
-                _ => {
-                    service
-                        .end_all_cloud_sessions()
-                        .await
-                        .expect("ending all must succeed");
-                }
-            }
-
-            assert!(!holds_credential(conn, first_login).await, "{ending}");
-            assert_eq!(
-                holds_credential(conn, colleague).await,
-                ending == "cloud-logout",
-                "{ending}: a logout names one user"
-            );
-            assert!(holds_credential(conn, email_reset).await, "{ending}");
-            assert!(holds_credential(conn, elsewhere).await, "{ending}");
-            assert!(holds_credential(conn, local).await, "{ending}");
-        }
-    }
-
-    /// A Cloud logout clears the credentials it can see. One issued right
-    /// after it, by a sign-in that was already in progress, is discarded.
-    #[tokio::test]
-    async fn a_password_change_issued_across_a_cloud_logout_is_discarded() {
-        use PasswordTokenPurpose::FirstLogin;
-        let Some((db, service)) = test_oidc_service().await else {
-            return;
-        };
-        let conn = db.db.as_ref();
         let provider = service
             .upsert_managed_cloud_provider(managed_config("https://cloud.example.com"))
             .await
             .expect("upsert must succeed");
-        let before = service.cloud_logouts();
-        let leaver = user_changing_password(conn, "leaver", Some(provider.id), FirstLogin).await;
-        let colleague =
-            user_changing_password(conn, "colleague", Some(provider.id), FirstLogin).await;
-        service
-            .assert_no_cloud_logout_since(before, provider.id, leaver, "leaver")
-            .await
-            .expect("no logout happened during this sign-in");
-        assert!(holds_credential(conn, leaver).await);
-
-        service
-            .end_cloud_sessions(provider.id, Some(&["leaver".to_string()]))
-            .await
-            .expect("logout must succeed");
-        assert!(!holds_credential(conn, leaver).await);
-        users::ActiveModel {
-            id: Set(leaver),
-            password_reset_token: Set(Some(FirstLogin.stored_value("overlapping"))),
-            password_reset_expires: Set(Some(Utc::now() + ChronoDuration::minutes(15))),
-            ..Default::default()
+        let first_login = |token: &str| {
+            Some(crate::auth_service::PasswordTokenPurpose::FirstLogin.stored_value(token))
+        };
+        let mut accounts = Vec::new();
+        for (email, token) in [
+            ("temporary@example.com", "raced-change"),
+            ("neighbour@example.com", "neighbour-change"),
+        ] {
+            accounts.push(
+                users::ActiveModel {
+                    name: Set("Temporary Password".to_string()),
+                    email: Set(email.to_string()),
+                    email_verified: Set(true),
+                    must_change_password: Set(true),
+                    password_reset_token: Set(first_login(token)),
+                    password_reset_expires: Set(Some(Utc::now() + ChronoDuration::minutes(15))),
+                    ..Default::default()
+                }
+                .insert(db.db.as_ref())
+                .await
+                .expect("test user must insert"),
+            );
         }
-        .update(conn)
-        .await
-        .expect("the overlapping sign-in issues its credential");
 
-        assert!(matches!(
-            service
-                .assert_no_cloud_logout_since(before, provider.id, leaver, "overlapping")
-                .await,
-            Err(OidcError::ProviderRevokedDuringLogin { provider_id }) if provider_id == provider.id
-        ));
-        assert!(!holds_credential(conn, leaver).await);
-        assert!(holds_credential(conn, colleague).await);
-        service
-            .assert_no_cloud_logout_since(service.cloud_logouts(), provider.id, colleague, "x")
+        assert!(service
+            .revoke_managed_cloud_provider()
             .await
-            .expect("a sign-in that starts after the logout is unaffected");
+            .expect("revoke must succeed"));
+        let err = service
+            .assert_provider_live_for_credential(
+                provider.id,
+                SignInCredential::RequiredPasswordChange("raced-change"),
+            )
+            .await
+            .expect_err("a password change issued against a revoked provider must fail closed");
+        assert!(matches!(
+            err,
+            OidcError::ProviderRevokedDuringLogin { provider_id } if provider_id == provider.id
+        ));
+
+        let reload = |id: i32| {
+            let db = db.db.clone();
+            async move {
+                users::Entity::find_by_id(id)
+                    .one(db.as_ref())
+                    .await
+                    .expect("query must succeed")
+                    .expect("user exists")
+            }
+        };
+        let raced = reload(accounts[0].id).await;
+        assert_eq!(
+            raced.password_reset_token, None,
+            "the issued credential is discarded"
+        );
+        assert_eq!(raced.password_reset_expires, None);
+        assert!(
+            raced.must_change_password,
+            "the account still has to change its password"
+        );
+        let neighbour = reload(accounts[1].id).await;
+        assert_eq!(
+            neighbour.password_reset_token,
+            first_login("neighbour-change"),
+            "another account's credential is untouched"
+        );
     }
 
-    /// Disabling and ending access are one change: when the second half
-    /// fails the provider is still enabled, so the administrator sees the
-    /// failure and nothing is half done.
+    /// A full session keeps the provider it was issued by, so removing that
+    /// provider ends it even after the user was linked to another one. The
+    /// ingress grants minted from it end too. A user who only left a sign-in
+    /// through it unfinished keeps the grants of their other session.
     #[tokio::test]
-    async fn a_provider_is_not_disabled_when_ending_its_access_fails() {
+    async fn revoking_a_provider_ends_the_grants_of_users_linked_elsewhere_since() {
+        use temps_entities::sessions;
+
         let Some((db, service)) = test_oidc_service().await else {
             return;
         };
         let provider = service
-            .create_provider(ordinary_provider_request(
-                "Atomic",
-                "https://atomic.example.com",
+            .upsert_managed_cloud_provider(managed_config("https://cloud.example.com"))
+            .await
+            .expect("upsert must succeed");
+        let mut grants = Vec::new();
+        for (name, origin) in [
+            ("relinked", Some(format!("oidc:{}", provider.id))),
+            ("unrelated", Some(format!("oidc:{}", provider.id + 1))),
+        ] {
+            let user = users::ActiveModel {
+                name: Set(name.to_string()),
+                email: Set(format!("{name}@example.com")),
+                email_verified: Set(true),
+                ..Default::default()
+            }
+            .insert(db.db.as_ref())
+            .await
+            .expect("test user must insert");
+            sessions::ActiveModel {
+                user_id: Set(user.id),
+                session_token: Set(format!("session-of-{name}")),
+                expires_at: Set(Utc::now() + ChronoDuration::hours(1)),
+                mfa_pending: Set(false),
+                mfa_pending_origin: Set(origin),
+                ..Default::default()
+            }
+            .insert(db.db.as_ref())
+            .await
+            .expect("test session must insert");
+            grants.push(crate::ingress_grants::test_support::live_grant(&db.db, user.id).await);
+        }
+        db.execute_sql(&format!(
+            "INSERT INTO sessions (user_id, session_token, expires_at, mfa_pending, \
+             mfa_pending_origin) SELECT user_id, 'unfinished', expires_at, true, 'oidc:{}' \
+             FROM sessions WHERE session_token = 'session-of-unrelated'",
+            provider.id
+        ))
+        .await
+        .expect("pending challenge must insert");
+        assert!(service
+            .revoke_managed_cloud_provider()
+            .await
+            .expect("revoke must succeed"));
+
+        assert!(
+            crate::ingress_grants::test_support::is_revoked(&db.db, grants[0]).await,
+            "the grant must end with the session the provider issued"
+        );
+        assert!(!crate::ingress_grants::test_support::is_revoked(&db.db, grants[1]).await);
+        let left = sessions::Entity::find()
+            .all(db.db.as_ref())
+            .await
+            .expect("query must succeed");
+        assert_eq!(
+            left.iter()
+                .map(|session| session.session_token.as_str())
+                .collect::<Vec<_>>(),
+            ["session-of-unrelated"]
+        );
+    }
+
+    /// A user linked to no provider any more, with a full session issued by
+    /// provider `issued_by`. Returns `(user_id, session_id)`.
+    async fn relinked_user(db: &DatabaseConnection, issued_by: i32) -> (i32, i32) {
+        let user = users::ActiveModel {
+            name: Set("Relinked".to_string()),
+            email: Set("relinked@example.com".to_string()),
+            email_verified: Set(true),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("test user must insert");
+        let session = temps_entities::sessions::ActiveModel {
+            user_id: Set(user.id),
+            session_token: Set("session-of-relinked".to_string()),
+            expires_at: Set(Utc::now() + ChronoDuration::hours(1)),
+            mfa_pending: Set(false),
+            mfa_pending_origin: Set(Some(format!("oidc:{issued_by}"))),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("test session must insert");
+        (user.id, session.id)
+    }
+
+    /// Waits until another connection is blocked by `holder`'s locks.
+    async fn wait_until_blocked_by(db: &DatabaseConnection, holder: &sea_orm::DatabaseTransaction) {
+        let pid = holder
+            .query_one(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT pg_backend_pid() AS pid",
             ))
             .await
-            .expect("provider must insert");
-        let user = user_changing_password(
-            db.db.as_ref(),
-            "atomic",
-            Some(provider.id),
-            PasswordTokenPurpose::FirstLogin,
-        )
-        .await;
-        db.db
-            .execute_unprepared("ALTER TABLE ingress_login_grants RENAME TO unavailable_grants")
-            .await
-            .expect("rename must succeed");
+            .expect("query must succeed")
+            .expect("one row")
+            .try_get::<i32>("", "pid")
+            .expect("pid");
+        for _ in 0..500 {
+            let blocked = db
+                .query_one(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "SELECT 1 AS n FROM pg_stat_activity \
+                     WHERE $1 = ANY(pg_blocking_pids(pid)) LIMIT 1",
+                    vec![pid.into()],
+                ))
+                .await
+                .expect("query must succeed");
+            if blocked.is_some() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("nothing waited for the held locks");
+    }
 
+    /// A grant being issued while the provider is removed is waited for, and
+    /// then revoked with the session it came from.
+    #[tokio::test]
+    async fn revoking_a_provider_revokes_a_grant_being_issued() {
+        use temps_entities::{ingress_login_grants, sessions};
+
+        let Some((db, service)) = test_oidc_service().await else {
+            return;
+        };
+        let provider = service
+            .upsert_managed_cloud_provider(managed_config("https://cloud.example.com"))
+            .await
+            .expect("upsert must succeed");
+        let (user_id, session_id) = relinked_user(&db.db, provider.id).await;
+
+        // What issuing a grant does, held before its commit.
+        let issuing = db.db.begin().await.expect("begin");
+        sessions::Entity::find_by_id(session_id)
+            .lock(sea_orm::sea_query::LockType::KeyShare)
+            .one(&issuing)
+            .await
+            .expect("lock session")
+            .expect("session is alive");
+        let grant = ingress_login_grants::ActiveModel {
+            user_id: Set(user_id),
+            owner_kind: Set("environment".to_string()),
+            owner_id: Set(1),
+            host: Set("app.example.test".to_string()),
+            permission: Set("projects:read".to_string()),
+            expires_at: Set(Utc::now() + ChronoDuration::hours(12)),
+            ..Default::default()
+        }
+        .insert(&issuing)
+        .await
+        .expect("insert grant");
+
+        let teardown = tokio::spawn(async move { service.revoke_managed_cloud_provider().await });
+        wait_until_blocked_by(&db.db, &issuing).await;
+        issuing.commit().await.expect("commit grant");
+
+        assert!(teardown.await.expect("task").expect("revoke must succeed"));
+        assert!(
+            crate::ingress_grants::test_support::is_revoked(&db.db, grant.id).await,
+            "the grant outlived the session it was issued from"
+        );
+    }
+
+    /// Another sweep of the same user's sessions, such as MFA enrolment,
+    /// deletes sessions and then revokes grants. Provider removal holds no
+    /// grant while it waits for a session, so the two cannot deadlock.
+    #[tokio::test]
+    async fn revoking_a_provider_does_not_deadlock_with_another_session_sweep() {
+        use temps_entities::sessions;
+
+        let Some((db, service)) = test_oidc_service().await else {
+            return;
+        };
+        let provider = service
+            .upsert_managed_cloud_provider(managed_config("https://cloud.example.com"))
+            .await
+            .expect("upsert must succeed");
+        let (user_id, _) = relinked_user(&db.db, provider.id).await;
+        db.execute_sql(
+            "INSERT INTO sessions (user_id, session_token, expires_at, mfa_pending, \
+             mfa_pending_origin) SELECT s.user_id, 'extra-' || n, s.expires_at, false, \
+             s.mfa_pending_origin FROM sessions s, generate_series(1, 1000) n",
+        )
+        .await
+        .expect("extra sessions must insert");
+        let grant = crate::ingress_grants::test_support::live_grant(&db.db, user_id).await;
+
+        let sweep = db.db.begin().await.expect("begin");
+        sessions::Entity::delete_many()
+            .filter(sessions::Column::SessionToken.eq("extra-1000"))
+            .exec(&sweep)
+            .await
+            .expect("delete a session");
+        let teardown = tokio::spawn(async move { service.revoke_managed_cloud_provider().await });
+        wait_until_blocked_by(&db.db, &sweep).await;
+        crate::ingress_grants::revoke_for_user(&sweep, user_id)
+            .await
+            .expect("the other sweep must not deadlock");
+        sweep.commit().await.expect("commit the other sweep");
+
+        assert!(teardown
+            .await
+            .expect("task")
+            .expect("provider removal must not deadlock"));
+        assert!(crate::ingress_grants::test_support::is_revoked(&db.db, grant).await);
+        assert!(sessions::Entity::find()
+            .one(db.db.as_ref())
+            .await
+            .expect("query must succeed")
+            .is_none());
+    }
+
+    async fn example_provider(db: &DatabaseConnection, enabled: bool) -> oidc_providers::Model {
+        oidc_providers::ActiveModel {
+            name: Set("Example IdP".to_string()),
+            issuer_url: Set("https://idp.example.com".to_string()),
+            client_id: Set("client".to_string()),
+            client_secret_encrypted: Set("sealed".to_string()),
+            scopes: Set("openid".to_string()),
+            jit_provisioning: Set(true),
+            enabled: Set(enabled),
+            template: Set("generic".to_string()),
+            group_claim: Set("groups".to_string()),
+            role_claim: Set("roles".to_string()),
+            default_role: Set(RoleType::User.as_str().to_string()),
+            trust_idp_email: Set(false),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("provider must insert")
+    }
+
+    fn disable_request() -> UpdateOidcProviderRequest {
+        UpdateOidcProviderRequest {
+            name: None,
+            issuer_url: None,
+            client_id: None,
+            client_secret: None,
+            scopes: None,
+            jit_provisioning: None,
+            enabled: Some(false),
+            template: None,
+            group_claim: None,
+            role_claim: None,
+            default_role: None,
+            trust_idp_email: None,
+            confirm_privileged_roles: None,
+            unlink_users: None,
+        }
+    }
+
+    /// Whether a disable ends sessions is decided from the row as it is when
+    /// the disable takes effect, not as it was when the request arrived.
+    #[tokio::test]
+    async fn a_provider_enabled_while_it_is_being_disabled_ends_its_sessions() {
+        use temps_entities::sessions;
+
+        let Some((db, service)) = test_oidc_service().await else {
+            return;
+        };
+        let provider = example_provider(&db.db, false).await;
+        relinked_user(&db.db, provider.id).await;
+
+        // Another admin enables it, held before the commit.
+        let enabling = db.db.begin().await.expect("begin");
+        let mut enabled: oidc_providers::ActiveModel = provider.clone().into();
+        enabled.enabled = Set(true);
+        enabled.update(&enabling).await.expect("enable");
+        let disable = tokio::spawn(async move {
+            service
+                .update_provider(
+                    provider.id,
+                    disable_request(),
+                    ProviderEditAuthority::LabelsOnly,
+                )
+                .await
+        });
+        wait_until_blocked_by(&db.db, &enabling).await;
+        enabling.commit().await.expect("commit enable");
+
+        assert!(
+            !disable
+                .await
+                .expect("task")
+                .expect("disable")
+                .provider
+                .enabled
+        );
+        assert!(
+            sessions::Entity::find()
+                .one(db.db.as_ref())
+                .await
+                .expect("query must succeed")
+                .is_none(),
+            "a session issued while the provider was enabled must end with it"
+        );
+    }
+
+    /// Disabling a provider is one transaction: when the ingress grants
+    /// cannot be revoked the provider stays enabled, so trying again ends the
+    /// sessions instead of finding nothing to do.
+    #[tokio::test]
+    async fn a_failed_provider_disable_can_be_retried() {
+        use temps_entities::sessions;
+
+        let Some((db, service)) = test_oidc_service().await else {
+            return;
+        };
+        let provider = example_provider(&db.db, true).await;
+        let user = users::ActiveModel {
+            name: Set("Member".to_string()),
+            email: Set("member@example.com".to_string()),
+            email_verified: Set(true),
+            oidc_provider_id: Set(Some(provider.id)),
+            oidc_subject: Set(Some("member-1".to_string())),
+            ..Default::default()
+        }
+        .insert(db.db.as_ref())
+        .await
+        .expect("test user must insert");
+        sessions::ActiveModel {
+            user_id: Set(user.id),
+            session_token: Set("member-session".to_string()),
+            expires_at: Set(Utc::now() + ChronoDuration::hours(1)),
+            mfa_pending: Set(false),
+            ..Default::default()
+        }
+        .insert(db.db.as_ref())
+        .await
+        .expect("test session must insert");
+        let grant = crate::ingress_grants::test_support::live_grant(&db.db, user.id).await;
+
+        db.execute_sql("ALTER TABLE ingress_login_grants RENAME TO unavailable_grants")
+            .await
+            .expect("hide the grants table");
         service
             .update_provider(
                 provider.id,
-                UpdateOidcProviderRequest {
-                    enabled: Some(false),
-                    ..Default::default()
-                },
+                disable_request(),
+                ProviderEditAuthority::LabelsOnly,
             )
             .await
-            .expect_err("the failure must reach the caller");
-
-        let provider = service.get_provider(provider.id).await.expect("provider");
-        assert!(provider.enabled);
-        assert!(holds_credential(db.db.as_ref(), user).await);
-    }
-
-    fn discovered(provider: &oidc_providers::Model) -> CachedClient {
-        use openidconnect::core::{
-            CoreJwsSigningAlgorithm, CoreResponseType, CoreSubjectIdentifierType,
-        };
-        let issuer = &provider.issuer_url;
-        CachedClient {
-            metadata: CoreProviderMetadata::new(
-                IssuerUrl::new(issuer.clone()).unwrap(),
-                openidconnect::AuthUrl::new(format!("{issuer}/authorize")).unwrap(),
-                openidconnect::JsonWebKeySetUrl::new(format!("{issuer}/jwks")).unwrap(),
-                vec![openidconnect::ResponseTypes::new(vec![
-                    CoreResponseType::Code,
-                ])],
-                vec![CoreSubjectIdentifierType::Public],
-                vec![CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256],
-                openidconnect::EmptyAdditionalProviderMetadata {},
-            ),
-            issuer_url: issuer.clone(),
-            client_secret: "secret".to_string(),
-            client_secret_ciphertext: provider.client_secret_encrypted.clone(),
-            cached_at: Instant::now(),
-        }
-    }
-
-    async fn is_cached(service: &OidcService, provider_id: i32) -> bool {
-        service
-            .discovery_cache
-            .lock()
+            .expect_err("grants cannot be revoked");
+        db.execute_sql("ALTER TABLE unavailable_grants RENAME TO ingress_login_grants")
             .await
-            .entries
-            .contains_key(&provider_id)
-    }
-
-    /// A discovery that was running while the provider changed holds the row
-    /// from before the change. What it fetched is not stored.
-    #[tokio::test]
-    async fn metadata_of_an_old_issuer_is_not_stored_for_a_changed_provider() {
-        let Some((_db, service)) = test_oidc_service().await else {
-            return;
-        };
-        let before = service
-            .create_provider(ordinary_provider_request(
-                "Moved",
-                "https://old.example.com",
-            ))
-            .await
-            .expect("provider must insert");
-        service
-            .store_discovery(&before, discovered(&before))
-            .await
-            .expect("store must succeed");
-        assert!(is_cached(&service, before.id).await);
-
-        let after = service
-            .update_provider(
-                before.id,
-                UpdateOidcProviderRequest {
-                    issuer_url: Some("https://new.example.com".to_string()),
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("update must succeed");
-        assert!(!is_cached(&service, before.id).await);
-        service
-            .store_discovery(&before, discovered(&before))
-            .await
-            .expect("store must succeed");
-        assert!(!is_cached(&service, before.id).await);
-        service
-            .store_discovery(&after, discovered(&after))
-            .await
-            .expect("store must succeed");
-        assert!(is_cached(&service, after.id).await);
-
-        service
-            .delete_provider(after.id)
-            .await
-            .expect("delete must succeed");
-        service
-            .store_discovery(&after, discovered(&after))
-            .await
-            .expect("store must succeed");
-        assert!(!is_cached(&service, after.id).await);
-
-        // The Cloud-managed provider changes through its own path.
-        let before = service
-            .upsert_managed_cloud_provider(managed_config("https://cloud-old.example.com"))
-            .await
-            .expect("upsert must succeed");
-        service
-            .store_discovery(&before, discovered(&before))
-            .await
-            .expect("store must succeed");
-        service
-            .upsert_managed_cloud_provider(managed_config("https://cloud-new.example.com"))
-            .await
-            .expect("upsert must succeed");
-        assert!(!is_cached(&service, before.id).await);
-        service
-            .store_discovery(&before, discovered(&before))
-            .await
-            .expect("store must succeed");
-        assert!(!is_cached(&service, before.id).await);
-    }
-
-    /// The change commits after the discovery's last look at the row: the
-    /// row still looked right, and only the invalidation shows the change.
-    #[tokio::test]
-    async fn a_change_between_the_last_look_and_storing_keeps_the_old_metadata_out() {
-        let Some((db, service)) = test_oidc_service().await else {
-            return;
-        };
-        let provider = service
-            .create_provider(ordinary_provider_request(
-                "Raced",
-                "https://old.example.com",
-            ))
-            .await
-            .expect("provider must insert");
-        let service = Arc::new(service);
-
-        // Hold up the discovery's read of the row.
-        let hold = db.db.begin().await.expect("transaction must start");
-        hold.execute_unprepared("LOCK TABLE oidc_providers IN ACCESS EXCLUSIVE MODE")
-            .await
-            .expect("lock must succeed");
-        let mut storing = {
-            let (service, provider) = (service.clone(), provider.clone());
-            tokio::spawn(async move {
-                service
-                    .store_discovery(&provider, discovered(&provider))
-                    .await
-            })
-        };
+            .expect("restore the grants table");
         assert!(
-            tokio::time::timeout(Duration::from_millis(300), &mut storing)
+            service
+                .get_provider(provider.id)
                 .await
-                .is_err(),
-            "the discovery must be waiting to read the row"
+                .expect("provider exists")
+                .enabled,
+            "a disable that failed must not look done"
         );
-        service.invalidate_discovery(provider.id).await;
-        hold.rollback().await.expect("rollback must succeed");
 
-        storing
+        let disabled = service
+            .update_provider(
+                provider.id,
+                disable_request(),
+                ProviderEditAuthority::LabelsOnly,
+            )
             .await
-            .expect("task must finish")
-            .expect("store must succeed");
-        assert!(!is_cached(&service, provider.id).await);
-    }
-
-    /// An entry left by a change that skipped this process's invalidation is
-    /// not served for the new issuer.
-    #[tokio::test]
-    async fn cached_metadata_is_only_served_for_the_issuer_it_came_from() {
-        let Some((_db, service)) = test_oidc_service().await else {
-            return;
-        };
-        let mut provider = service
-            .create_provider(ordinary_provider_request(
-                "Served",
-                "https://old.example.com",
-            ))
+            .expect("disable again");
+        assert!(!disabled.provider.enabled);
+        assert!(sessions::Entity::find()
+            .one(db.db.as_ref())
             .await
-            .expect("provider must insert");
-        service
-            .store_discovery(&provider, discovered(&provider))
-            .await
-            .expect("store must succeed");
-        service
-            .fetch_provider_metadata(&provider, false)
-            .await
-            .expect("the issuer's own metadata is served from the cache");
-
-        // An address discovery refuses to contact, so only the cache could
-        // answer.
-        provider.issuer_url = "https://127.0.0.1".to_string();
-        assert!(service
-            .fetch_provider_metadata(&provider, false)
-            .await
-            .is_err());
+            .expect("query must succeed")
+            .is_none());
+        assert!(crate::ingress_grants::test_support::is_revoked(&db.db, grant).await);
     }
 
     /// SECURITY: a login that already redirected to the IdP must not be able
@@ -4269,11 +4080,15 @@ mod tests {
             users::Entity::find().count(db.db.as_ref()).await.unwrap(),
             0
         );
-        let user = service
+        let created = service
             .resolve_user(provider.id, &claims(Some(true)), &owner)
             .await
-            .unwrap()
-            .user;
+            .unwrap();
+        // Created by this sign-in, with its role: the caller audits both.
+        assert_eq!(created.resolution, OidcResolution::Provisioned);
+        assert_eq!(created.granted_role, Some(RoleType::Admin));
+        assert!(created.removed_roles.is_empty());
+        let user = created.user;
         assert!(user.email_verified);
         // Simulate a row written by an older binary before it reconnects.
         let mut legacy: oidc_providers::ActiveModel = provider.clone().into();
@@ -4314,6 +4129,57 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(returning.user.id, user.id);
+        // Already held, so nothing was granted.
+        assert_eq!(returning.resolution, OidcResolution::Returning);
+        assert_eq!(returning.granted_role, None);
+
+        // Another administrator, so this one is not the last, whose role is
+        // never taken away.
+        service
+            .user_service
+            .create_user(
+                "Other".to_string(),
+                "other-admin@example.test".to_string(),
+                None,
+                vec![RoleType::Admin],
+                false,
+            )
+            .await
+            .unwrap();
+        // Lowered locally; the next sign-in's role mapping raises it back,
+        // and says so.
+        service
+            .user_service
+            .remove_role_from_user(user.id, RoleType::Admin)
+            .await
+            .unwrap();
+        let raised = service
+            .resolve_user(provider.id, &claims(Some(true)), &owner)
+            .await
+            .unwrap();
+        assert_eq!(raised.resolution, OidcResolution::Returning);
+        assert_eq!(raised.granted_role, Some(RoleType::Admin));
+        assert!(raised.removed_roles.is_empty());
+
+        // A role the mapping does not give is taken away, and reported.
+        service
+            .user_service
+            .assign_role_by_type(user.id, RoleType::User)
+            .await
+            .unwrap();
+        let narrowed = service
+            .resolve_user(provider.id, &claims(Some(true)), &owner)
+            .await
+            .unwrap();
+        assert_eq!(narrowed.granted_role, None);
+        assert_eq!(narrowed.removed_roles, vec![RoleType::User]);
+        // An administrator mapped to a lower role loses the administrator one.
+        let lowered =
+            role_elevation::apply_sso_role_on(db.db.as_ref(), &provider, user.id, RoleType::User)
+                .await
+                .unwrap();
+        assert_eq!(lowered.granted, Some(RoleType::User));
+        assert_eq!(lowered.removed, vec![RoleType::Admin]);
         println!("PASS: real Postgres managed Cloud identity requires verified email for new/returning subjects, rejects viewer roles, reuses stable identity and removes the legacy trust exception on reconnect");
     }
     #[tokio::test]
@@ -4387,5 +4253,418 @@ mod tests {
         assert!(!error.to_string().contains(expired));
         let problem: temps_core::problemdetails::Problem = error.into();
         assert!(!format!("{problem:?}").contains(expired));
+    }
+
+    /// An account with a temporary password and a password-change credential
+    /// of `purpose`, linked to `provider_id` with its name as the subject.
+    async fn user_changing_password(
+        db: &DatabaseConnection,
+        name: &str,
+        provider_id: Option<i32>,
+        purpose: PasswordTokenPurpose,
+    ) -> i32 {
+        users::ActiveModel {
+            name: Set(name.to_string()),
+            email: Set(format!("{name}@example.com")),
+            email_verified: Set(true),
+            must_change_password: Set(true),
+            password_reset_token: Set(Some(purpose.stored_value(name))),
+            password_reset_expires: Set(Some(Utc::now() + ChronoDuration::minutes(15))),
+            oidc_provider_id: Set(provider_id),
+            oidc_subject: Set(provider_id.map(|_| name.to_string())),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("test user must insert")
+        .id
+    }
+
+    async fn holds_credential(db: &DatabaseConnection, user_id: i32) -> bool {
+        let user = users::Entity::find_by_id(user_id)
+            .one(db)
+            .await
+            .expect("query must succeed")
+            .expect("user must exist");
+        assert_eq!(
+            user.password_reset_token.is_some(),
+            user.password_reset_expires.is_some()
+        );
+        user.password_reset_token.is_some()
+    }
+
+    /// Every way of ending a provider's access ends the first-login password
+    /// changes its users have pending. Another provider's user, a local user
+    /// and an email reset keep theirs.
+    #[tokio::test]
+    async fn ending_a_providers_access_ends_pending_first_login_password_changes() {
+        use PasswordTokenPurpose::{EmailReset, FirstLogin};
+        let Some((db, service)) = test_oidc_service().await else {
+            return;
+        };
+        let conn = db.db.as_ref();
+        let other = service
+            .create_provider(ordinary_provider_request(
+                "Other",
+                "https://other.example.com",
+            ))
+            .await
+            .expect("provider must insert");
+        let elsewhere = user_changing_password(conn, "elsewhere", Some(other.id), FirstLogin).await;
+        let local = user_changing_password(conn, "local", None, FirstLogin).await;
+
+        for ending in ["disable", "delete", "revoke", "cloud-logout", "cloud-all"] {
+            let managed = matches!(ending, "revoke" | "cloud-logout" | "cloud-all");
+            let provider = if managed {
+                service
+                    .upsert_managed_cloud_provider(managed_config("https://cloud.example.com"))
+                    .await
+            } else {
+                service
+                    .create_provider(ordinary_provider_request(
+                        ending,
+                        &format!("https://{ending}.example.com"),
+                    ))
+                    .await
+            }
+            .expect("provider must be created");
+            let name = |kind: &str| format!("{kind}-{ending}");
+            let first_login =
+                user_changing_password(conn, &name("first"), Some(provider.id), FirstLogin).await;
+            let colleague =
+                user_changing_password(conn, &name("colleague"), Some(provider.id), FirstLogin)
+                    .await;
+            let email_reset =
+                user_changing_password(conn, &name("reset"), Some(provider.id), EmailReset).await;
+
+            match ending {
+                "disable" => {
+                    service
+                        .update_provider(
+                            provider.id,
+                            UpdateOidcProviderRequest {
+                                enabled: Some(false),
+                                ..Default::default()
+                            },
+                            ProviderEditAuthority::LabelsOnly,
+                        )
+                        .await
+                        .expect("disable must succeed");
+                }
+                "delete" => service
+                    .delete_provider(provider.id)
+                    .await
+                    .expect("delete must succeed"),
+                "revoke" => assert!(service
+                    .revoke_managed_cloud_provider()
+                    .await
+                    .expect("revoke must succeed")),
+                // No session behind any of them: the credential is all a
+                // sign-in to such an account gets.
+                "cloud-logout" => {
+                    service
+                        .end_cloud_sessions(provider.id, Some(&[name("first")]))
+                        .await
+                        .expect("logout must succeed");
+                }
+                _ => {
+                    service
+                        .end_all_cloud_sessions()
+                        .await
+                        .expect("ending all must succeed");
+                }
+            }
+
+            assert!(!holds_credential(conn, first_login).await, "{ending}");
+            assert_eq!(
+                holds_credential(conn, colleague).await,
+                ending == "cloud-logout",
+                "{ending}: a logout names one user"
+            );
+            assert!(holds_credential(conn, email_reset).await, "{ending}");
+            assert!(holds_credential(conn, elsewhere).await, "{ending}");
+            assert!(holds_credential(conn, local).await, "{ending}");
+        }
+    }
+
+    /// A Cloud logout clears the credentials it can see. One issued right
+    /// after it, by a sign-in that was already in progress, is discarded.
+    #[tokio::test]
+    async fn a_password_change_issued_across_a_cloud_logout_is_discarded() {
+        use PasswordTokenPurpose::FirstLogin;
+        let Some((db, service)) = test_oidc_service().await else {
+            return;
+        };
+        let conn = db.db.as_ref();
+        let provider = service
+            .upsert_managed_cloud_provider(managed_config("https://cloud.example.com"))
+            .await
+            .expect("upsert must succeed");
+        let before = service.cloud_logouts();
+        let leaver = user_changing_password(conn, "leaver", Some(provider.id), FirstLogin).await;
+        let colleague =
+            user_changing_password(conn, "colleague", Some(provider.id), FirstLogin).await;
+        service
+            .assert_no_cloud_logout_since(before, provider.id, leaver, "leaver")
+            .await
+            .expect("no logout happened during this sign-in");
+        assert!(holds_credential(conn, leaver).await);
+
+        service
+            .end_cloud_sessions(provider.id, Some(&["leaver".to_string()]))
+            .await
+            .expect("logout must succeed");
+        assert!(!holds_credential(conn, leaver).await);
+        users::ActiveModel {
+            id: Set(leaver),
+            password_reset_token: Set(Some(FirstLogin.stored_value("overlapping"))),
+            password_reset_expires: Set(Some(Utc::now() + ChronoDuration::minutes(15))),
+            ..Default::default()
+        }
+        .update(conn)
+        .await
+        .expect("the overlapping sign-in issues its credential");
+
+        assert!(matches!(
+            service
+                .assert_no_cloud_logout_since(before, provider.id, leaver, "overlapping")
+                .await,
+            Err(OidcError::ProviderRevokedDuringLogin { provider_id }) if provider_id == provider.id
+        ));
+        assert!(!holds_credential(conn, leaver).await);
+        assert!(holds_credential(conn, colleague).await);
+        service
+            .assert_no_cloud_logout_since(service.cloud_logouts(), provider.id, colleague, "x")
+            .await
+            .expect("a sign-in that starts after the logout is unaffected");
+    }
+
+    /// Disabling and ending access are one change: when the second half
+    /// fails the provider is still enabled, so the administrator sees the
+    /// failure and nothing is half done.
+    #[tokio::test]
+    async fn a_provider_is_not_disabled_when_ending_its_access_fails() {
+        let Some((db, service)) = test_oidc_service().await else {
+            return;
+        };
+        let provider = service
+            .create_provider(ordinary_provider_request(
+                "Atomic",
+                "https://atomic.example.com",
+            ))
+            .await
+            .expect("provider must insert");
+        let user = user_changing_password(
+            db.db.as_ref(),
+            "atomic",
+            Some(provider.id),
+            PasswordTokenPurpose::FirstLogin,
+        )
+        .await;
+        db.db
+            .execute_unprepared("ALTER TABLE ingress_login_grants RENAME TO unavailable_grants")
+            .await
+            .expect("rename must succeed");
+
+        service
+            .update_provider(
+                provider.id,
+                UpdateOidcProviderRequest {
+                    enabled: Some(false),
+                    ..Default::default()
+                },
+                ProviderEditAuthority::LabelsOnly,
+            )
+            .await
+            .expect_err("the failure must reach the caller");
+
+        let provider = service.get_provider(provider.id).await.expect("provider");
+        assert!(provider.enabled);
+        assert!(holds_credential(db.db.as_ref(), user).await);
+    }
+
+    fn discovered(provider: &oidc_providers::Model) -> CachedClient {
+        use openidconnect::core::{
+            CoreJwsSigningAlgorithm, CoreResponseType, CoreSubjectIdentifierType,
+        };
+        let issuer = &provider.issuer_url;
+        CachedClient {
+            metadata: CoreProviderMetadata::new(
+                IssuerUrl::new(issuer.clone()).unwrap(),
+                openidconnect::AuthUrl::new(format!("{issuer}/authorize")).unwrap(),
+                openidconnect::JsonWebKeySetUrl::new(format!("{issuer}/jwks")).unwrap(),
+                vec![openidconnect::ResponseTypes::new(vec![
+                    CoreResponseType::Code,
+                ])],
+                vec![CoreSubjectIdentifierType::Public],
+                vec![CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256],
+                openidconnect::EmptyAdditionalProviderMetadata {},
+            ),
+            issuer_url: issuer.clone(),
+            client_secret: "secret".to_string(),
+            client_secret_ciphertext: provider.client_secret_encrypted.clone(),
+            cached_at: Instant::now(),
+        }
+    }
+
+    async fn is_cached(service: &OidcService, provider_id: i32) -> bool {
+        service
+            .discovery_cache
+            .lock()
+            .await
+            .entries
+            .contains_key(&provider_id)
+    }
+
+    /// A discovery that was running while the provider changed holds the row
+    /// from before the change. What it fetched is not stored.
+    #[tokio::test]
+    async fn metadata_of_an_old_issuer_is_not_stored_for_a_changed_provider() {
+        let Some((_db, service)) = test_oidc_service().await else {
+            return;
+        };
+        let before = service
+            .create_provider(ordinary_provider_request(
+                "Moved",
+                "https://old.example.com",
+            ))
+            .await
+            .expect("provider must insert");
+        service
+            .store_discovery(&before, discovered(&before))
+            .await
+            .expect("store must succeed");
+        assert!(is_cached(&service, before.id).await);
+
+        let after = service
+            .update_provider(
+                before.id,
+                UpdateOidcProviderRequest {
+                    issuer_url: Some("https://new.example.com".to_string()),
+                    ..Default::default()
+                },
+                ProviderEditAuthority::SignInRules,
+            )
+            .await
+            .expect("update must succeed")
+            .provider;
+        assert!(!is_cached(&service, before.id).await);
+        service
+            .store_discovery(&before, discovered(&before))
+            .await
+            .expect("store must succeed");
+        assert!(!is_cached(&service, before.id).await);
+        service
+            .store_discovery(&after, discovered(&after))
+            .await
+            .expect("store must succeed");
+        assert!(is_cached(&service, after.id).await);
+
+        service
+            .delete_provider(after.id)
+            .await
+            .expect("delete must succeed");
+        service
+            .store_discovery(&after, discovered(&after))
+            .await
+            .expect("store must succeed");
+        assert!(!is_cached(&service, after.id).await);
+
+        // The Cloud-managed provider changes through its own path.
+        let before = service
+            .upsert_managed_cloud_provider(managed_config("https://cloud-old.example.com"))
+            .await
+            .expect("upsert must succeed");
+        service
+            .store_discovery(&before, discovered(&before))
+            .await
+            .expect("store must succeed");
+        service
+            .upsert_managed_cloud_provider(managed_config("https://cloud-new.example.com"))
+            .await
+            .expect("upsert must succeed");
+        assert!(!is_cached(&service, before.id).await);
+        service
+            .store_discovery(&before, discovered(&before))
+            .await
+            .expect("store must succeed");
+        assert!(!is_cached(&service, before.id).await);
+    }
+
+    /// The change commits after the discovery's last look at the row: the
+    /// row still looked right, and only the invalidation shows the change.
+    #[tokio::test]
+    async fn a_change_between_the_last_look_and_storing_keeps_the_old_metadata_out() {
+        let Some((db, service)) = test_oidc_service().await else {
+            return;
+        };
+        let provider = service
+            .create_provider(ordinary_provider_request(
+                "Raced",
+                "https://old.example.com",
+            ))
+            .await
+            .expect("provider must insert");
+        let service = Arc::new(service);
+
+        // Hold up the discovery's read of the row.
+        let hold = db.db.begin().await.expect("transaction must start");
+        hold.execute_unprepared("LOCK TABLE oidc_providers IN ACCESS EXCLUSIVE MODE")
+            .await
+            .expect("lock must succeed");
+        let mut storing = {
+            let (service, provider) = (service.clone(), provider.clone());
+            tokio::spawn(async move {
+                service
+                    .store_discovery(&provider, discovered(&provider))
+                    .await
+            })
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut storing)
+                .await
+                .is_err(),
+            "the discovery must be waiting to read the row"
+        );
+        service.invalidate_discovery(provider.id).await;
+        hold.rollback().await.expect("rollback must succeed");
+
+        storing
+            .await
+            .expect("task must finish")
+            .expect("store must succeed");
+        assert!(!is_cached(&service, provider.id).await);
+    }
+
+    /// An entry left by a change that skipped this process's invalidation is
+    /// not served for the new issuer.
+    #[tokio::test]
+    async fn cached_metadata_is_only_served_for_the_issuer_it_came_from() {
+        let Some((_db, service)) = test_oidc_service().await else {
+            return;
+        };
+        let mut provider = service
+            .create_provider(ordinary_provider_request(
+                "Served",
+                "https://old.example.com",
+            ))
+            .await
+            .expect("provider must insert");
+        service
+            .store_discovery(&provider, discovered(&provider))
+            .await
+            .expect("store must succeed");
+        service
+            .fetch_provider_metadata(&provider, false)
+            .await
+            .expect("the issuer's own metadata is served from the cache");
+
+        // An address discovery refuses to contact, so only the cache could
+        // answer.
+        provider.issuer_url = "https://127.0.0.1".to_string();
+        assert!(service
+            .fetch_provider_metadata(&provider, false)
+            .await
+            .is_err());
     }
 }

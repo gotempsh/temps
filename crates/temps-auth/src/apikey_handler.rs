@@ -10,7 +10,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use temps_core::problemdetails::Problem;
-use temps_core::{AuditContext, RequestMetadata};
+use temps_core::{AuditContext, CredentialLimits, RequestMetadata};
 use tracing::error;
 use utoipa::{OpenApi, ToSchema};
 
@@ -27,7 +27,7 @@ use crate::audit::{
     ApiKeyCreatedAudit, ApiKeyDeletedAudit, ApiKeyRotatedAudit, ApiKeyUpdatedAudit,
 };
 use crate::{
-    apikey_service::ApiKeyService,
+    apikey_service::{ApiKeyService, KeyCaller},
     apikey_types::{get_available_permissions, AvailablePermissions},
 };
 
@@ -129,7 +129,7 @@ fn agent_key_cut_problem(error: &crate::apikey_service::AgentKeyCutError, change
 }
 
 /// Agent keys are issued by administrators (ADR-132 §1), so only an
-/// administrator rotates one or moves its expiry.
+/// administrator rotates one, moves its expiry or changes its networks.
 fn require_admin_for_agent_key(
     auth: &temps_authz::AuthContext,
     role_type: &str,
@@ -235,9 +235,9 @@ fn permission_ceiling_exceeded(perm_str: &str) -> Problem {
     request_body = CreateApiKeyRequest,
     responses(
         (status = 201, description = "API key created successfully", body = CreateApiKeyResponse),
-        (status = 400, description = "Bad request: a blank name, an expiry in the past, invalid permissions or scope, or an inactive owner"),
+        (status = 400, description = "Bad request: a blank name, an expiry in the past, invalid permissions or scope, an inactive owner, or an allowed_cidrs entry that is not an IP address or CIDR (or more than 32 of them)"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden: only instance admins can issue a key for another user, and the permissions must be held by the caller and owner"),
+        (status = 403, description = "Forbidden: only instance admins can issue a key for another user, the permissions must be held by the caller and owner, and an API key cannot issue one with wider allowed networks or a later expiry than its own"),
         (status = 404, description = "API key owner does not exist"),
         (status = 428, description = "Recent MFA verification required"),
         (status = 409, description = "Conflict - API key name already exists"),
@@ -278,6 +278,8 @@ pub async fn create_api_key(
     )
     .await?;
 
+    // An API key issues only keys held to its own networks and lifetime.
+    let caller = KeyCaller::from_auth(&auth);
     // Capture audit fields before request is moved into the service call.
     let role_type = request.role_type.clone();
     let permissions = request.permissions.clone();
@@ -285,12 +287,12 @@ pub async fn create_api_key(
     let api_key = if issuing_for_another_user {
         state
             .api_key_service
-            .create_api_key_for_user(owner_user_id, actor_user_id, request.into())
+            .create_api_key_for_user(owner_user_id, actor_user_id, request.into(), caller)
             .await
     } else {
         state
             .api_key_service
-            .create_api_key(actor_user_id, request.into())
+            .create_api_key_as(actor_user_id, request.into(), caller)
             .await
     }
     .map_err(|e| e.to_problem())?;
@@ -308,6 +310,7 @@ pub async fn create_api_key(
         environment_id: api_key.environment_id,
         role_type,
         permissions,
+        allowed_cidrs: api_key.allowed_cidrs.clone(),
     };
     if let Err(e) = state.audit_service.create_audit_log(&audit).await {
         error!(
@@ -409,11 +412,12 @@ pub async fn get_api_key(
     request_body = UpdateApiKeyRequest,
     responses(
         (status = 200, description = "API key updated successfully", body = ApiKeyResponse),
-        (status = 400, description = "Bad request: a blank name, a new expiry in the past (the key's current expiry may be sent back unchanged), a removed expiry, or permissions that differ from the key's (they cannot change after creation)"),
+        (status = 400, description = "Bad request: a blank name, a new expiry in the past (the key's current expiry may be sent back unchanged), a removed expiry, permissions that differ from the key's (they cannot change after creation), or an allowed_cidrs entry that is not an IP address or CIDR (or more than 32 of them)"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden"),
+        (status = 403, description = "Forbidden: also when an API key widens or clears a list of allowed networks, or moves an expiry past its own"),
         (status = 404, description = "Not found"),
         (status = 409, description = "Conflict - API key name already exists"),
+        (status = 428, description = "Recent MFA verification is required to widen or clear the allowed networks"),
         (status = 503, description = "The change is saved, but the agent proxy did not confirm in time that the sessions it ended for this agent key are cut; they stop within 30 seconds at the latest"),
         (status = 500, description = "Internal server error")
     ),
@@ -437,18 +441,36 @@ pub async fn update_api_key(
         ("name", request.name.is_some()),
         ("is_active", request.is_active.is_some()),
         ("expires_at", matches!(request.expires_at, Some(Some(_)))),
+        ("allowed_cidrs", request.allowed_cidrs.is_some()),
     ]
     .into_iter()
     .filter_map(|(field, set)| set.then_some(field))
     .collect::<Vec<_>>();
 
-    // The service decides whether the expiry changes against the row it
-    // locks and writes, and refuses a non-administrator there.
-    let api_key = state
-        .api_key_service
-        .update_api_key(auth.user_id(), api_key_id, request.into(), auth.is_admin())
-        .await
-        .map_err(|e| e.to_problem())?;
+    // The service decides what changes against the row it locks and writes,
+    // and refuses there what this caller may not change. A session that
+    // widens the allowed networks verifies itself first, then tries again.
+    let caller = KeyCaller::from_auth(&auth);
+    let change: crate::apikey_service::UpdateApiKeyRequest = request.into();
+    let update = |caller| {
+        state
+            .api_key_service
+            .update_api_key(auth.user_id(), api_key_id, change.clone(), caller)
+    };
+    let mut updated = update(caller).await;
+    if matches!(
+        updated,
+        Err(crate::apikey_service::ApiKeyServiceError::NetworksWideningUnconfirmed { .. })
+    ) {
+        crate::require_sensitive_action(
+            state.sensitive_action_authorizer.as_ref(),
+            &auth,
+            temps_core::SensitiveAction::WidenApiKeyNetworks { api_key_id },
+        )
+        .await?;
+        updated = update(caller.with_widening_confirmed()).await;
+    }
+    let api_key = updated.map_err(|e| e.to_problem())?;
     let cut = state.start_agent_key_cut(&api_key.role_type, api_key.id);
 
     audit_api_key_update(&state, &auth, &metadata, &api_key, changed_fields).await;
@@ -476,6 +498,7 @@ async fn audit_api_key_update(
         changed_fields,
         is_active: api_key.is_active,
         expires_at: api_key.expires_at,
+        allowed_cidrs: api_key.allowed_cidrs.clone(),
     };
     if let Err(e) = state.audit_service.create_audit_log(&audit).await {
         error!(
@@ -625,7 +648,7 @@ pub async fn activate_api_key(
     responses(
         (status = 200, description = "API key rotated successfully; the response contains the new plaintext secret, shown only once. For an agent key whose ended sessions the agent proxy did not confirm are cut in time, `warning` says so", body = CreateApiKeyResponse),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden"),
+        (status = 403, description = "Forbidden: also when the key shares no allowed network with the API key rotating it"),
         (status = 404, description = "Not found"),
         (status = 428, description = "Recent MFA verification required"),
         (status = 500, description = "Internal server error")
@@ -670,7 +693,7 @@ pub async fn rotate_api_key(
 
     let mut rotated = state
         .api_key_service
-        .rotate_api_key(auth.user_id(), api_key_id)
+        .rotate_api_key_as(auth.user_id(), api_key_id, KeyCaller::from_auth(&auth))
         .await
         .map_err(|e| e.to_problem())?;
     let cut = state.start_agent_key_cut(&rotated.role_type, rotated.id);
@@ -683,6 +706,10 @@ pub async fn rotate_api_key(
         },
         api_key_id: rotated.id,
         api_key_name: rotated.name.clone(),
+        role_type: rotated.role_type.clone(),
+        permissions: rotated.permissions.clone(),
+        expires_at: rotated.expires_at,
+        allowed_cidrs: rotated.allowed_cidrs.clone(),
     };
     if let Err(e) = state.audit_service.create_audit_log(&audit).await {
         error!(
@@ -695,7 +722,11 @@ pub async fn rotate_api_key(
     // confirm cannot fail the response, which is the only copy of the new
     // secret: it is reported in `warning` instead.
     if let Err(error) = cut.confirmed().await {
-        rotated.warning = Some(agent_key_cut_message(&error, "rotated"));
+        let uncut = agent_key_cut_message(&error, "rotated");
+        rotated.warning = Some(match rotated.warning.take() {
+            Some(limited) => format!("{limited} {uncut}"),
+            None => uncut,
+        });
     }
 
     // The new secret is shown this once, like a created key's.
@@ -756,6 +787,41 @@ pub async fn get_ai_harness_status(
     Ok(Json(status))
 }
 
+/// The limits a new API key or project token has to meet, and after how
+/// long without use one is pointed out.
+///
+/// The create forms read it to offer only lifetimes the server accepts.
+/// This server sets no limit of its own, so without a plugin that supplies
+/// limits the answer is always the same: no longest lifetime, no required
+/// expiry, and a warning after 90 unused days.
+#[utoipa::path(
+    get,
+    path = "/api-keys/limits",
+    responses(
+        (status = 200, description = "The limits in force", body = CredentialLimits),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Insufficient permissions"),
+        (status = 500, description = "The limits could not be read; no credential is issued until they can")
+    ),
+    tag = "API Keys",
+    security(
+        ("bearer_auth" = [])
+    )
+)]
+pub async fn get_credential_limits(
+    RequireAuth(auth): RequireAuth,
+    State(state): State<Arc<ApiKeyState>>,
+) -> Result<impl IntoResponse, Problem> {
+    permission_guard!(auth, ApiKeysRead);
+
+    let limits = state
+        .api_key_service
+        .credential_limits()
+        .await
+        .map_err(|e| e.to_problem())?;
+    Ok(Json(limits))
+}
+
 #[derive(OpenApi)]
 #[openapi(
     paths(
@@ -769,6 +835,7 @@ pub async fn get_ai_harness_status(
         rotate_api_key,
         get_api_key_permissions,
         get_ai_harness_status,
+        get_credential_limits,
     ),
     components(
         schemas(
@@ -785,6 +852,7 @@ pub async fn get_ai_harness_status(
             AiHarnessState,
             AiHarnessCredential,
             AiHarnessCredentialKind,
+            CredentialLimits,
         )
     ),
     tags(
@@ -964,6 +1032,7 @@ mod tests {
             permissions: None,
             is_active: true,
             expires_at: Some(now + chrono::Duration::days(30)),
+            rotated_at: None,
             last_used_at: None,
             created_at: now,
             updated_at: now,
@@ -971,6 +1040,7 @@ mod tests {
             project_id: None,
             environment_id: None,
             bundle_id: Some("bundle_fixture".to_string()),
+            allowed_cidrs: None,
         }
     }
 
@@ -990,9 +1060,16 @@ mod tests {
     }
 
     fn agent_key_state() -> Arc<ApiKeyState> {
+        agent_key_state_reading([agent_key_row()])
+    }
+
+    /// State whose database answers each read with the next of `rows`.
+    fn agent_key_state_reading(
+        rows: impl IntoIterator<Item = temps_entities::api_keys::Model>,
+    ) -> Arc<ApiKeyState> {
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results([vec![agent_key_row()]])
+                .append_query_results(rows.into_iter().map(|row| vec![row]))
                 .into_connection(),
         );
         Arc::new(ApiKeyState {
@@ -1041,13 +1118,18 @@ mod tests {
     async fn moving_an_agent_key_s_expiry_takes_an_administrator() {
         let error = match update_api_key(
             RequireAuth(key_manager_auth()),
-            State(agent_key_state()),
+            // The calling key, then the agent key it asks to change.
+            State(agent_key_state_reading([
+                calling_key(None, 30),
+                agent_key_row(),
+            ])),
             Extension(request_metadata()),
             Path(123),
             Json(UpdateApiKeyRequest {
                 name: None,
                 is_active: None,
                 permissions: None,
+                allowed_cidrs: None,
                 expires_at: Some(Some(Utc::now() + chrono::Duration::days(1))),
             }),
         )
@@ -1283,6 +1365,7 @@ mod tests {
 
     fn custom_request(permissions: Vec<&str>) -> CreateApiKeyRequest {
         CreateApiKeyRequest {
+            allowed_cidrs: None,
             owner_user_id: None,
             project_id: None,
             environment_id: None,
@@ -1324,6 +1407,7 @@ mod tests {
 
     fn predefined_request(role_type: &str) -> CreateApiKeyRequest {
         CreateApiKeyRequest {
+            allowed_cidrs: None,
             owner_user_id: None,
             project_id: None,
             environment_id: None,
@@ -1654,7 +1738,7 @@ mod tests {
         assert_eq!(key.created_by_user_id, Some(admin.id));
 
         let auth = service
-            .validate_api_key_with_scope(&key.api_key)
+            .validate_api_key_with_scope(&key.api_key, None)
             .await
             .unwrap()
             .into_auth_context();
@@ -1702,13 +1786,14 @@ mod tests {
         .unwrap();
         assert_eq!(revoked.status(), StatusCode::OK);
         assert!(service
-            .validate_api_key_with_scope(&key.api_key)
+            .validate_api_key_with_scope(&key.api_key, None)
             .await
             .is_err());
     }
 
     fn update_request(permissions: Option<Vec<&str>>) -> UpdateApiKeyRequest {
         UpdateApiKeyRequest {
+            allowed_cidrs: None,
             name: None,
             is_active: None,
             permissions: permissions.map(|p| p.into_iter().map(String::from).collect()),
@@ -1750,6 +1835,7 @@ mod tests {
     fn harness_key_model(last_used: bool) -> temps_entities::api_keys::Model {
         let now = Utc::now();
         temps_entities::api_keys::Model {
+            allowed_cidrs: None,
             id: 12,
             name: crate::ai_harness::AI_HARNESS_KEY_NAME.to_string(),
             key_hash: "stored-hash-never-returned".to_string(),
@@ -1760,6 +1846,7 @@ mod tests {
             permissions: None,
             is_active: true,
             expires_at: None,
+            rotated_at: None,
             last_used_at: last_used.then_some(now),
             created_at: now,
             updated_at: now,
@@ -1911,6 +1998,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn changing_a_keys_allowed_networks_is_returned_and_audit_logged() {
+        let stored = harness_key_model(false);
+        let mut updated = stored.clone();
+        updated.allowed_cidrs = Some(vec!["203.0.113.0/24".to_string()]);
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![stored]])
+            .append_query_results([vec![updated]])
+            .into_connection();
+        let (state, audit) = state_over(db);
+
+        let response = update_api_key(
+            RequireAuth(user_auth(Role::Admin)),
+            State(state),
+            Extension(request_metadata()),
+            Path(12),
+            Json(UpdateApiKeyRequest {
+                allowed_cidrs: Some(vec!["203.0.113.9/24".to_string()]),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("update succeeds"))
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: ApiKeyResponse = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body.allowed_cidrs, Some(vec!["203.0.113.0/24".to_string()]));
+
+        let entries = audit.entries.lock().unwrap();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].0, "API_KEY_UPDATED");
+        let payload: serde_json::Value = serde_json::from_str(&entries[0].1).unwrap();
+        assert_eq!(
+            payload["changed_fields"],
+            serde_json::json!(["allowed_cidrs"])
+        );
+        assert_eq!(
+            payload["allowed_cidrs"],
+            serde_json::json!(["203.0.113.0/24"])
+        );
+        assert!(!entries[0].1.contains("stored-hash"));
+    }
+
+    #[tokio::test]
+    async fn an_allowed_network_that_is_not_a_cidr_is_a_400_and_is_not_audited() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![harness_key_model(false)]])
+            .into_connection();
+        let (state, audit) = state_over(db);
+
+        let error = match update_api_key(
+            RequireAuth(user_auth(Role::Admin)),
+            State(state),
+            Extension(request_metadata()),
+            Path(12),
+            Json(UpdateApiKeyRequest {
+                allowed_cidrs: Some(vec!["the office".to_string()]),
+                ..Default::default()
+            }),
+        )
+        .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("an entry that is not a network must not report success"),
+        };
+        assert_eq!(error.status_code, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            error.body.get("error_code"),
+            Some(&serde_json::json!("VALIDATION_ERROR"))
+        );
+        let detail = error.body.get("detail").and_then(|detail| detail.as_str());
+        assert!(
+            detail.is_some_and(|detail| detail.contains("the office")),
+            "{detail:?}"
+        );
+        assert!(audit.entries.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn activating_or_deactivating_a_key_is_audit_logged_without_its_secret() {
         for active in [false, true] {
             let stored = harness_key_model(false);
@@ -2025,4 +2195,371 @@ mod tests {
         assert_eq!(error.status_code, StatusCode::NOT_FOUND);
         assert!(audit.entries.lock().unwrap().is_empty());
     }
+
+    /// State whose policy lets sensitive actions through, over `db`, which
+    /// the test keeps to read what was written.
+    fn permissive_state(db: &Arc<sea_orm::DatabaseConnection>) -> Arc<ApiKeyState> {
+        Arc::new(ApiKeyState {
+            api_key_service: Arc::new(ApiKeyService::new(db.clone())),
+            telemetry: Arc::new(temps_core::telemetry::NoopTelemetryReporter),
+            audit_service: Arc::new(NoopAuditLogger),
+            sensitive_action_authorizer: Arc::new(AllowAuthorizer),
+            agent_key_listener: None,
+        })
+    }
+
+    /// Every statement run on `db`, with its values.
+    fn statements(db: Arc<sea_orm::DatabaseConnection>) -> Vec<String> {
+        Arc::try_unwrap(db)
+            .expect("the state released the database")
+            .into_transaction_log()
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .map(|statement| format!("{} {:?}", statement.sql, statement.values))
+            .collect()
+    }
+
+    /// Key 7, the one [`api_key_auth`] authenticates as.
+    fn calling_key(networks: Option<&[&str]>, days: i64) -> temps_entities::api_keys::Model {
+        temps_entities::api_keys::Model {
+            id: 7,
+            name: "caller".to_string(),
+            allowed_cidrs: networks.map(|list| list.iter().map(|n| n.to_string()).collect()),
+            expires_at: Some(Utc::now() + chrono::Duration::days(days)),
+            ..harness_key_model(false)
+        }
+    }
+
+    fn networks(list: &[&str]) -> UpdateApiKeyRequest {
+        UpdateApiKeyRequest {
+            allowed_cidrs: Some(list.iter().map(|n| n.to_string()).collect()),
+            ..Default::default()
+        }
+    }
+
+    fn assert_exceeds_caller(error: &Problem, detail: &str) {
+        assert_eq!(error.status_code, StatusCode::FORBIDDEN, "{:?}", error.body);
+        assert_eq!(
+            error.body.get("error_code"),
+            Some(&serde_json::json!("API_KEY_EXCEEDS_CALLER"))
+        );
+        let found = error.body.get("detail").and_then(|d| d.as_str());
+        assert!(found.is_some_and(|d| d.contains(detail)), "{found:?}");
+    }
+
+    async fn update_with(
+        db: &Arc<sea_orm::DatabaseConnection>,
+        auth: AuthContext,
+        api_key_id: i32,
+        request: UpdateApiKeyRequest,
+    ) -> Result<axum::response::Response, Problem> {
+        update_api_key(
+            RequireAuth(auth),
+            State(permissive_state(db)),
+            Extension(request_metadata()),
+            Path(api_key_id),
+            Json(request),
+        )
+        .await
+        .map(IntoResponse::into_response)
+    }
+
+    /// One request from an allowed address must not turn a restricted key
+    /// into one usable from anywhere, on the key itself or on another.
+    #[tokio::test]
+    async fn an_api_key_cannot_widen_or_clear_a_list_of_allowed_networks() {
+        for target in [7, 12] {
+            for requested in [&[][..], &["203.0.112.0/23"], &["0.0.0.0/0", "::/0"]] {
+                let mut stored = calling_key(Some(&["203.0.113.0/24"]), 30);
+                stored.id = target;
+                let db = Arc::new(
+                    MockDatabase::new(DatabaseBackend::Postgres)
+                        .append_query_results([vec![stored]])
+                        .into_connection(),
+                );
+                let error =
+                    update_with(&db, api_key_auth(Role::Admin), target, networks(requested))
+                        .await
+                        .expect_err("an API key must not widen a list");
+                assert_exceeds_caller(&error, &format!("API key {target}"));
+                assert!(
+                    !statements(db)
+                        .iter()
+                        .any(|sql| sql.contains("UPDATE \"api_keys\"")),
+                    "nothing is written"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_api_key_may_narrow_its_own_networks() {
+        let stored = calling_key(Some(&["203.0.113.0/24"]), 30);
+        let narrowed = calling_key(Some(&["203.0.113.16/28"]), 30);
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![stored]])
+                .append_query_results([vec![narrowed]])
+                .into_connection(),
+        );
+        // The IPv4-mapped spelling of a part of the list.
+        let response = update_with(
+            &db,
+            api_key_auth(Role::Admin),
+            7,
+            networks(&["::ffff:203.0.113.16/124"]),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("narrowing succeeds: {:?}", error.body));
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(statements(db)
+            .iter()
+            .any(|sql| sql.contains("UPDATE \"api_keys\"") && sql.contains("203.0.113.16/28")));
+    }
+
+    #[tokio::test]
+    async fn an_api_key_cannot_extend_itself_or_another_key_past_its_own_expiry() {
+        for (target, stored_days) in [(7, 30), (12, 5)] {
+            let mut stored = calling_key(None, stored_days);
+            stored.id = target;
+            // Rows are locked in id order, and a key changing itself once.
+            let locked = if target == 7 {
+                vec![vec![stored]]
+            } else {
+                vec![vec![calling_key(None, 30)], vec![stored]]
+            };
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results(locked)
+                    .into_connection(),
+            );
+            let error = update_with(
+                &db,
+                api_key_auth(Role::Admin),
+                target,
+                UpdateApiKeyRequest {
+                    expires_at: Some(Some(Utc::now() + chrono::Duration::days(60))),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("a key must not outlive the one extending it");
+            assert_exceeds_caller(&error, "API key 7 expires at");
+            assert!(
+                error.body.contains_key("latest_expires_at"),
+                "the CLI offers the longest life instead"
+            );
+            assert!(!statements(db)
+                .iter()
+                .any(|sql| sql.contains("UPDATE \"api_keys\"")));
+        }
+    }
+
+    /// A person may widen a list, after the verification any other sensitive
+    /// action asks for; narrowing one asks for nothing.
+    #[tokio::test]
+    async fn a_session_widens_a_list_only_after_step_up() {
+        let restricted = || {
+            let mut key = harness_key_model(false);
+            key.allowed_cidrs = Some(vec!["203.0.113.0/24".to_string()]);
+            key
+        };
+        for requested in [&[][..], &["203.0.112.0/23"]] {
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![restricted()]])
+                .into_connection();
+            let (state, audit) = state_over(db);
+            let error = update_api_key(
+                RequireAuth(persisted_admin_auth()),
+                State(state),
+                Extension(request_metadata()),
+                Path(12),
+                Json(networks(requested)),
+            )
+            .await
+            .map(|_| ())
+            .expect_err("widening asks for a verification");
+            assert_eq!(error.status_code, StatusCode::PRECONDITION_REQUIRED);
+            assert_eq!(
+                error.body.get("action"),
+                Some(&serde_json::json!("widen_api_key_networks"))
+            );
+            assert!(audit.entries.lock().unwrap().is_empty());
+        }
+
+        // Verified: decided again on the row, then written.
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![restricted()]])
+                .append_query_results([vec![restricted()]])
+                .append_query_results([vec![harness_key_model(false)]])
+                .into_connection(),
+        );
+        update_with(&db, persisted_admin_auth(), 12, networks(&[]))
+            .await
+            .unwrap_or_else(|error| panic!("widening succeeds: {:?}", error.body));
+        assert!(statements(db)
+            .iter()
+            .any(|sql| sql.contains("UPDATE \"api_keys\"")));
+
+        let mut narrowed = restricted();
+        narrowed.allowed_cidrs = Some(vec!["203.0.113.9/32".to_string()]);
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![restricted()]])
+            .append_query_results([vec![narrowed]])
+            .into_connection();
+        let (state, _) = state_over(db);
+        update_api_key(
+            RequireAuth(persisted_admin_auth()),
+            State(state),
+            Extension(request_metadata()),
+            Path(12),
+            Json(networks(&["203.0.113.9"])),
+        )
+        .await
+        .map(|_| ())
+        .unwrap_or_else(|error| panic!("narrowing asks for nothing: {:?}", error.body));
+    }
+
+    async fn create_with(
+        db: &Arc<sea_orm::DatabaseConnection>,
+        request: CreateApiKeyRequest,
+    ) -> Result<axum::response::Response, Problem> {
+        create_api_key(
+            RequireAuth(api_key_auth(Role::Admin)),
+            State(permissive_state(db)),
+            Extension(request_metadata()),
+            Json(request),
+        )
+        .await
+        .map(IntoResponse::into_response)
+    }
+
+    #[tokio::test]
+    async fn a_key_created_by_a_restricted_key_is_held_to_its_limits() {
+        // Neither networks nor an expiry asked for: both are the caller's.
+        let caller = calling_key(Some(&["203.0.113.0/24"]), 10);
+        let expires_at = caller.expires_at.unwrap();
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![caller]])
+                .append_query_results([
+                    Vec::<temps_entities::api_keys::Model>::new(),
+                    vec![calling_key(Some(&["203.0.113.0/24"]), 10)],
+                ])
+                .into_connection(),
+        );
+        create_with(&db, custom_request(vec!["projects:read"]))
+            .await
+            .unwrap_or_else(|error| panic!("creation succeeds: {:?}", error.body));
+        let inserted = statements(db)
+            .into_iter()
+            .find(|sql| sql.contains("INSERT"))
+            .expect("the key is inserted");
+        assert!(inserted.contains("203.0.113.0/24"), "{inserted}");
+        let stamp = expires_at.format("%Y-%m-%dT%H:%M:%S").to_string();
+        assert!(inserted.contains(&stamp), "{stamp} not in {inserted}");
+
+        // Asking for more is refused, not quietly cut down.
+        for (request, detail) in [
+            (
+                CreateApiKeyRequest {
+                    allowed_cidrs: Some(vec![]),
+                    ..custom_request(vec!["projects:read"])
+                },
+                "203.0.113.0/24",
+            ),
+            (
+                CreateApiKeyRequest {
+                    allowed_cidrs: Some(vec!["203.0.113.4".into(), "198.51.100.4".into()]),
+                    ..custom_request(vec!["projects:read"])
+                },
+                "203.0.113.0/24",
+            ),
+            (
+                CreateApiKeyRequest {
+                    expires_at: Some(Utc::now() + chrono::Duration::days(11)),
+                    ..custom_request(vec!["projects:read"])
+                },
+                "API key 7 expires at",
+            ),
+        ] {
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([vec![calling_key(Some(&["203.0.113.0/24"]), 10)]])
+                    .into_connection(),
+            );
+            let error = create_with(&db, request)
+                .await
+                .expect_err("a key must not issue one with fewer limits");
+            assert_exceeds_caller(&error, detail);
+            assert!(!statements(db).iter().any(|sql| sql.contains("INSERT")));
+        }
+    }
+
+    /// Rotating returns a secret, so an unrestricted key rotated by a
+    /// restricted one takes on that one's limits, and the response says so.
+    #[tokio::test]
+    async fn a_key_rotated_by_a_restricted_key_takes_on_its_limits() {
+        let caller = calling_key(Some(&["203.0.113.0/24"]), 10);
+        let expires_at = caller.expires_at;
+        let mut limited = harness_key_model(false);
+        limited.allowed_cidrs = caller.allowed_cidrs.clone();
+        limited.expires_at = caller.expires_at;
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                // read for its role, the caller locked, then the key (rows
+                // are locked in id order), the update
+                .append_query_results([vec![harness_key_model(false)]])
+                .append_query_results([vec![caller]])
+                .append_query_results([vec![harness_key_model(false)]])
+                .append_query_results([vec![limited]])
+                .into_connection(),
+        );
+        let audit = Arc::new(RecordingAuditLogger::default());
+        let state = Arc::new(ApiKeyState {
+            api_key_service: Arc::new(ApiKeyService::new(db.clone())),
+            telemetry: Arc::new(temps_core::telemetry::NoopTelemetryReporter),
+            audit_service: audit.clone(),
+            sensitive_action_authorizer: Arc::new(AllowAuthorizer),
+            agent_key_listener: None,
+        });
+        let response = rotate_api_key(
+            RequireAuth(api_key_auth(Role::Admin)),
+            State(state),
+            Extension(request_metadata()),
+            Path(12),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("rotation succeeds: {:?}", error.body))
+        .into_response();
+        let body: CreateApiKeyResponse = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let warning = body.warning.expect("the change is reported");
+        assert!(warning.contains("203.0.113.0/24"), "{warning}");
+        // The audit entry says what the key is left with, not only that its
+        // secret changed.
+        let entries = audit.entries.lock().unwrap().clone();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].0, "API_KEY_ROTATED");
+        let entry: serde_json::Value = serde_json::from_str(&entries[0].1).unwrap();
+        assert_eq!(
+            entry["allowed_cidrs"],
+            serde_json::json!(["203.0.113.0/24"])
+        );
+        assert_eq!(entry["expires_at"], serde_json::json!(expires_at));
+        let updated = statements(db)
+            .into_iter()
+            .find(|sql| sql.contains("UPDATE \"api_keys\""))
+            .expect("the key is updated");
+        assert!(updated.contains("203.0.113.0/24"), "{updated}");
+        assert!(updated.contains("\"expires_at\" ="), "{updated}");
+    }
 }
+
+#[cfg(test)]
+mod limits_tests;

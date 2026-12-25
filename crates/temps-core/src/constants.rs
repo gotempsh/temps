@@ -15,14 +15,17 @@ pub const CONTROL_PLANE_NODE_ID: i32 = 0;
 /// id; a person deletion purges the replica once more after it (ADR-126 D3).
 pub const PROXY_ID_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
 
+/// What [`NETWORK_NAME`] is when `TEMPS_NETWORK_NAME` is not set.
+pub const DEFAULT_APP_NETWORK_NAME: &str = "temps-app-network";
+
 /// Docker network name - configurable via TEMPS_NETWORK_NAME environment variable
-/// Defaults to "temps-app-network" if not set
+/// Defaults to [`DEFAULT_APP_NETWORK_NAME`] if not set
 #[allow(
     clippy::disallowed_methods,
     reason = "legacy runtime env config; follow-up: move to a DB-backed setting (P0.7 follow-up). TEMPS_NETWORK_NAME"
 )]
 pub static NETWORK_NAME: Lazy<String> = Lazy::new(|| {
-    std::env::var("TEMPS_NETWORK_NAME").unwrap_or_else(|_| "temps-app-network".to_string())
+    std::env::var("TEMPS_NETWORK_NAME").unwrap_or_else(|_| DEFAULT_APP_NETWORK_NAME.to_string())
 });
 
 /// Deprecated compatibility view of [`crate::ExecutionEnvironment`].

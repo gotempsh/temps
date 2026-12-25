@@ -347,3 +347,36 @@ mod credential_audit_tests {
         assert!(json.get("action").is_none());
     }
 }
+
+/// Who may use a git connection changed: shared with the team, or taken back
+/// to its owner only.
+#[derive(Debug, Clone, Serialize)]
+pub struct GitConnectionScopeChangedAudit {
+    pub context: AuditContext,
+    pub connection_id: i32,
+    pub account_name: String,
+    pub previous_scope: String,
+    pub scope: String,
+}
+
+impl AuditOperation for GitConnectionScopeChangedAudit {
+    fn operation_type(&self) -> String {
+        "GIT_CONNECTION_SCOPE_CHANGED".to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}

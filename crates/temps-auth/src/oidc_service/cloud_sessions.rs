@@ -36,10 +36,9 @@ use sea_orm::{
 };
 use uuid::Uuid;
 
-use super::{check_request_target, normalize_issuer_url, OidcService};
-use crate::auth_service::PasswordTokenPurpose;
+use super::{check_request_target, normalize_issuer_url, OidcService, SignInCredential};
 use crate::oidc_errors::OidcError;
-use temps_entities::{oidc_providers, users};
+use temps_entities::oidc_providers;
 
 /// `events` member that makes a JWT a logout token.
 pub const BACKCHANNEL_LOGOUT_EVENT: &str = "http://schemas.openid.net/event/backchannel-logout";
@@ -374,21 +373,8 @@ impl OidcService {
         if self.cloud_logouts() == logouts_before {
             return Ok(());
         }
-        users::Entity::update_many()
-            .col_expr(
-                users::Column::PasswordResetToken,
-                Expr::value(Option::<String>::None),
-            )
-            .col_expr(
-                users::Column::PasswordResetExpires,
-                Expr::value(Option::<chrono::DateTime<Utc>>::None),
-            )
-            .filter(users::Column::Id.eq(user_id))
-            .filter(
-                users::Column::PasswordResetToken
-                    .eq(PasswordTokenPurpose::FirstLogin.stored_value(token)),
-            )
-            .exec(self.db.as_ref())
+        SignInCredential::RequiredPasswordChange(token)
+            .discard(self.db.as_ref())
             .await?;
         tracing::warn!(
             target: "temps_auth::oidc",
