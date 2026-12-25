@@ -6,6 +6,7 @@ import {
   deleteEnvironmentMutation,
   getEnvironmentOptions,
   getEnvironmentQueryKey,
+  getEnvironmentReachabilityQueryKey,
   getEnvironmentsQueryKey,
   updateEnvironmentSubdomainMutation,
 } from '@/api/client/@tanstack/react-query.gen'
@@ -391,6 +392,12 @@ export function EnvironmentDetail({
         onUpdate={() => {
           queryClient.invalidateQueries({ queryKey: ['environment'] })
           queryClient.invalidateQueries({ queryKey: ['environments'] })
+          // The line above the field names the address that was renamed.
+          queryClient.invalidateQueries({
+            queryKey: getEnvironmentReachabilityQueryKey({
+              path: { project_id: project.id, environment_id: environment.id },
+            }),
+          })
         }}
       />
 

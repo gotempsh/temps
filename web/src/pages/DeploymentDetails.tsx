@@ -83,9 +83,10 @@ import { useScreenshotsEnabled } from '@/hooks/useScreenshotsEnabled'
 import { writeToClipboard } from '@/lib/clipboard'
 import { formatMicrocores } from '@/lib/cpu-format'
 import {
+  buildUrlEntries,
   displayUrl,
-  normalizeUrl,
   resolvePrimaryUrl,
+  type UrlEntry,
 } from '@/lib/deployment-url'
 import { cn } from '@/lib/utils'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -113,8 +114,6 @@ import { useEffect, useState, type ReactNode } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
 import { toast } from 'sonner'
 import { announceOperation } from '@/components/operations/operations-tray-store'
-import { isOnServerComputer } from '@/lib/reach-summary'
-import { isLocalOnlyUrl } from '@/lib/reachability'
 import { ReachabilityWarningBanner } from '@/components/reachability/ReachabilityWarningBanner'
 import { RootUserBadge } from '@/components/deployments/RootUserBadge'
 
@@ -151,67 +150,6 @@ function formatRange(start: string, end: string): string {
   const minutes = Math.floor(totalSeconds / 60)
   const seconds = totalSeconds % 60
   return `${minutes}m ${seconds}s`
-}
-
-interface UrlEntry {
-  url: string
-  display: string
-  kind: 'primary' | 'preview' | 'service'
-  /** Compose service and port, for `service` entries. */
-  service?: { name: string; port: number }
-}
-
-function buildUrlEntries(
-  deployment: DeploymentResponse,
-  primaryUrl: string | null
-): UrlEntry[] {
-  const entries: UrlEntry[] = []
-  const seen = new Set<string>()
-  // A name that opens only on the server's own computer is no link here
-  // unless the reader sits at it.
-  const opensHere = (url: string) =>
-    isOnServerComputer() || !isLocalOnlyUrl(url)
-  if (primaryUrl) {
-    entries.push({
-      url: primaryUrl,
-      display: displayUrl(primaryUrl),
-      kind: 'primary',
-    })
-    seen.add(primaryUrl)
-  }
-  deployment.environment.domains?.forEach((domain) => {
-    // Same scheme validation as the primary URL. These entries are rendered as
-    // links too, and custom domains reach this array as raw user-supplied
-    // strings, so the weaker `startsWith('http')` test used to let
-    // `httpfoo://` and `//evil.com` through to an href.
-    const url = normalizeUrl(domain)
-    if (!url || seen.has(url) || !opensHere(url)) return
-    seen.add(url)
-    entries.push({ url, display: displayUrl(domain), kind: 'preview' })
-  })
-  // Public Docker Compose service ports. The first one is normally served at
-  // the environment URL itself (already listed above); every other public port
-  // has its own hostname and is only reachable through these links.
-  deployment.environment.service_urls?.forEach((route) => {
-    const url = normalizeUrl(route.url)
-    if (!url || !opensHere(url)) return
-    if (seen.has(url)) {
-      // Name the service behind an already-listed URL (normally the primary).
-      const existing = entries.find((entry) => entry.url === url)
-      if (existing && !existing.service) {
-        existing.service = { name: route.service, port: route.port }
-      }
-      return
-    }
-    seen.add(url)
-    entries.push({
-      url,
-      display: displayUrl(route.url),
-      kind: 'service',
-      service: { name: route.service, port: route.port },
-    })
-  })
-  return entries
 }
 
 interface StatItem {

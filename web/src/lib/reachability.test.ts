@@ -1183,5 +1183,22 @@ describe('an address that only opens inside', () => {
         })
       )
     ).toMatchObject({ kind: 'lost_internet', opens: 'network' })
+    // A private address that works does not make up for it; a public one does.
+    const lost = inside('network', { lost_internet_at: '2026-12-01T10:00:00Z' })
+    const headline = (audience: AddressReachability['audience']) =>
+      reachabilityHeadline(
+        environment({
+          addresses: [
+            lost,
+            address({
+              address: 'tools.example.com',
+              state: 'reachable',
+              audience,
+            }),
+          ],
+        })
+      ).kind
+    expect(headline('private')).toBe('lost_internet')
+    expect(headline('public')).toBe('public')
   })
 })

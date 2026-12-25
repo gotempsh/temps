@@ -283,7 +283,11 @@ function EnvironmentAddresses({
   const internalOnly =
     !reachable &&
     addresses.some(worksInside) &&
-    addresses.every((address) => worksInside(address) || isLocalOnly(address))
+    addresses.every(
+      (address) =>
+        worksInside(address) ||
+        (isLocalOnly(address) && !address.lost_internet_at)
+    )
   const shown = new Set(
     addresses.flatMap((address) => domainOf(address, byId)?.id ?? [])
   )

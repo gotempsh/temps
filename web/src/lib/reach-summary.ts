@@ -139,27 +139,42 @@ export function reachStatus(
         reach.reason
       ),
     }
-  // Nothing else is wrong: every address opens for the people it is for,
-  // some from the internet and the rest on the network.
+  // `reachable` counts the addresses that open for the people each is for,
+  // private ones too; `internal` the others that open inside only.
+  const internal = reach?.internal ?? 0
+  const opens = (reach?.reachable ?? 0) + internal
   if (
     reach?.state === 'partly_reachable' &&
+    reach.extent === 'internet' &&
     !reach.lost_internet &&
-    reach.reachable + (reach.internal ?? 0) >= reach.total
+    opens >= reach.total
   )
     return {
       tone: 'ok',
       label: 'Reachable',
-      detail: `${reach.reachable} of its addresses ${reach.reachable === 1 ? 'opens' : 'open'} from the internet, and ${reach.internal} on your network only.`,
+      detail: `Every address it has opens: ${internal} of ${reach.total} on your network only, not from the internet.`,
     }
-  if (
-    reach?.state === 'not_reachable' &&
-    reach.extent === 'network' &&
-    (reach.internal ?? 0) < reach.total
-  )
+  if (reach?.extent === 'network' && opens < reach.total)
     return {
       tone: 'warn',
-      label: `${reach.internal ?? 0} of ${reach.total} reachable on your network`,
-      detail: withReason('The rest open for nobody.', reach.reason),
+      label: `${opens} of ${reach.total} reachable on your network`,
+      detail: withReason(
+        reach.state === 'not_reachable'
+          ? 'The rest open for nobody.'
+          : 'The rest are not known to open for anyone.',
+        reach.reason
+      ),
+    }
+  // It has an address for others, which is broken. That the local one beside
+  // it opens on the server is no use to them.
+  if (reach?.state === 'not_reachable' && reach.extent === 'this_computer')
+    return {
+      tone: 'bad',
+      label: 'Not reachable',
+      detail: withReason(
+        'It opens on the computer Temps runs on only.',
+        reach.reason
+      ),
     }
   if (reach && inside)
     return {

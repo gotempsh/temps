@@ -161,3 +161,74 @@ export function normalizeUrl(value: string): string | null {
 export function displayUrl(url: string): string {
   return url.replace(/^https?:\/\//i, '').replace(/\/$/, '')
 }
+
+/** One link of a deployment, as its page lists them. */
+export interface UrlEntry {
+  url: string
+  display: string
+  kind: 'primary' | 'preview' | 'service'
+  /** Compose service and port, for `service` entries. */
+  service?: { name: string; port: number }
+}
+
+/** Every link of a deployment that opens for this reader, `primaryUrl` first. */
+export function buildUrlEntries(
+  deployment: DeploymentResponse,
+  primaryUrl: string | null,
+  onServer: boolean = isOnServerComputer()
+): UrlEntry[] {
+  const entries: UrlEntry[] = []
+  const seen = new Set<string>()
+  // An address that opens only on the server's own computer is no link here
+  // unless the reader sits at it. The name says so for some; for the
+  // environment's own address, which may be any name, the backend does.
+  const environment = deployment.environment
+  const environmentUrl = environment.primary_url ?? environment.domains?.[0]
+  const serverOnlyHost =
+    environmentUrl && opensOnServerOnly(deployment, onServer)
+      ? displayUrl(environmentUrl)
+      : null
+  const opensHere = (url: string) =>
+    onServer || (!isLocalOnlyUrl(url) && displayUrl(url) !== serverOnlyHost)
+  if (primaryUrl) {
+    entries.push({
+      url: primaryUrl,
+      display: displayUrl(primaryUrl),
+      kind: 'primary',
+    })
+    seen.add(primaryUrl)
+  }
+  deployment.environment.domains?.forEach((domain) => {
+    // Same scheme validation as the primary URL. These entries are rendered as
+    // links too, and custom domains reach this array as raw user-supplied
+    // strings, so the weaker `startsWith('http')` test used to let
+    // `httpfoo://` and `//evil.com` through to an href.
+    const url = normalizeUrl(domain)
+    if (!url || seen.has(url) || !opensHere(url)) return
+    seen.add(url)
+    entries.push({ url, display: displayUrl(domain), kind: 'preview' })
+  })
+  // Public Docker Compose service ports. The first one is normally served at
+  // the environment URL itself (already listed above); every other public port
+  // has its own hostname and is only reachable through these links.
+  deployment.environment.service_urls?.forEach((route) => {
+    const url = normalizeUrl(route.url)
+    if (!url || !opensHere(url)) return
+    if (seen.has(url)) {
+      // Name the service behind an already-listed URL (normally the primary).
+      const existing = entries.find((entry) => entry.url === url)
+      if (existing && !existing.service) {
+        existing.service = { name: route.service, port: route.port }
+      }
+      return
+    }
+    seen.add(url)
+    entries.push({
+      url,
+      display: displayUrl(route.url),
+      kind: 'service',
+      service: { name: route.service, port: route.port },
+    })
+  })
+  return entries
+}
