@@ -1072,20 +1072,29 @@ impl GitProviderManager {
         // The caller's read is older than the validation request. The scope
         // the connection had is read from the row as locked by this write, so
         // a change made meanwhile is not misreported in the audit log.
-        let txn = self.db.begin().await?;
         let not_found = || {
             GitProviderManagerError::ConnectionNotFound(format!(
                 "no git connection with id {connection_id} to store its new token on"
             ))
         };
-        let locked = git_provider_connections::Entity::find_by_id(connection_id)
-            .lock_exclusive()
-            .one(&txn)
-            .await?
-            .ok_or_else(not_found)?;
         // This turns the connection on. It may have been turned off since the
-        // token was checked.
-        self.ensure_may_become_active(&locked).await?;
+        // token was checked; then whether git is accepted is asked again, with
+        // no transaction open, as the answer can take a while.
+        let mut may_become_active = false;
+        let (txn, locked) = loop {
+            let txn = self.db.begin().await?;
+            let locked = git_provider_connections::Entity::find_by_id(connection_id)
+                .lock_exclusive()
+                .one(&txn)
+                .await?
+                .ok_or_else(not_found)?;
+            if locked.is_active || may_become_active {
+                break (txn, locked);
+            }
+            txn.rollback().await?;
+            self.ensure_may_become_active(&locked).await?;
+            may_become_active = true;
+        };
 
         // Clear installation_id if switching from GitHub App to PAT
         if clear_installation_id {
