@@ -237,7 +237,7 @@ export const EMPTY_OPERATIONS_PAGE_NAV: OperationsPageNav = {
 export function operationsPageNav(
   response: OperationsListResponse | undefined
 ): OperationsPageNav {
-  if (!response) return EMPTY_OPERATIONS_PAGE_NAV
+  if (!response?.operations) return EMPTY_OPERATIONS_PAGE_NAV
   const offset = (response.page - 1) * response.page_size
   const count = response.operations.length
   return {
@@ -266,7 +266,8 @@ export function operationsClampPage(
   requestedPage: number,
   response: OperationsListResponse | undefined
 ): number {
-  if (requestedPage <= 1 || !response) return Math.max(1, requestedPage)
+  if (requestedPage <= 1 || !response?.operations)
+    return Math.max(1, requestedPage)
   if (response.page !== requestedPage || response.operations.length > 0) {
     return requestedPage
   }
