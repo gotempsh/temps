@@ -944,6 +944,7 @@ pub(super) fn create_deployment_service_for_test_with(
         image_admission: std::sync::OnceLock::new(),
         workflow_planner: std::sync::OnceLock::new(),
         workload_plane: std::sync::OnceLock::new(),
+        workload_sources: temps_core::WorkloadSources::default(),
     }
 }
 
@@ -1037,6 +1038,7 @@ pub(crate) fn create_cleanup_service_for_test(
         image_admission: std::sync::OnceLock::new(),
         workflow_planner: std::sync::OnceLock::new(),
         workload_plane: std::sync::OnceLock::new(),
+        workload_sources: temps_core::WorkloadSources::default(),
     }
 }
 
@@ -5198,6 +5200,7 @@ fn create_deployment_service_for_rebuild(
         image_admission: std::sync::OnceLock::new(),
         workflow_planner: std::sync::OnceLock::new(),
         workload_plane: std::sync::OnceLock::new(),
+        workload_sources: temps_core::WorkloadSources::default(),
     }
 }
 

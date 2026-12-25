@@ -116,6 +116,7 @@ impl SandboxService {
         config: SandboxCreateConfig,
     ) -> Result<temps_sandbox_providers::SandboxHandle, SandboxError> {
         let run_id = config.run_id;
+        self.check_image_source(config.image.as_deref()).await?;
 
         // A run can recreate its sandbox after a dead container — retire
         // any previous non-destroyed row for the same run first so the API

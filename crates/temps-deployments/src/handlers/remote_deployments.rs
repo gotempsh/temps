@@ -35,7 +35,7 @@ use temps_auth::{
     AuthContext, HeldJson, RequireAuth,
 };
 use temps_core::problemdetails::{self, Problem};
-use temps_core::{ApprovedChange, AuditContext, RequestMetadata, UtcDateTime};
+use temps_core::{ApprovedChange, AuditContext, RequestMetadata, UtcDateTime, WorkloadSource};
 use temps_entities::deployments::DeploymentMetadata;
 use temps_entities::source_type::SourceType;
 use temps_entities::{deployments, environments, projects, source_bundles};
@@ -331,7 +331,8 @@ async fn load_deployment_environment(
         (status = 400, description = "Invalid source archive or upload_request_id"),
         (status = 409, description = "Deployment method unavailable in stateless mode, or the upload_request_id belongs to another kind of upload"),
         (status = 403, description = "Insufficient permissions, or `APPROVAL_NOT_AVAILABLE`: the environment is protected, approvals are on, and an upload cannot be held for approval"),
-        (status = 404, description = "Project or environment not found")
+        (status = 404, description = "Project or environment not found"),
+        (status = 422, description = "A plugin does not allow this image or this way to deploy"),
     ),
     security(("bearer_auth" = []))
 )]
@@ -410,6 +411,14 @@ pub async fn deploy_from_uploaded_source(
     // ADR-136: an upload cannot be held for a second person.
     protected_environment::refuse_upload(&state, &auth, &environment, Upload::Source).await?;
 
+    // Before the archive is read. A project that builds nothing here, or whose
+    // Compose file decides, is judged when it is planned and when it starts.
+    if temps_presets::builds_an_image(project.preset, project.preset_config.as_ref()) {
+        state
+            .deployment_service
+            .check_sources(project_id, environment_id, &[WorkloadSource::SourceBuild])
+            .await?;
+    }
     // Taken only now: a replay above reads no archive, so a retry of a
     // committed upload is answered even while four other uploads stream.
     let upload_permit = ArchiveUploadPermit::acquire()?;
@@ -1379,7 +1388,8 @@ pub struct PaginatedStaticBundlesResponse {
         (status = 403, description = "Insufficient permissions, or `APPROVAL_REQUIRED`: the environment is protected and the deployment now waits for a second person's approval"),
         (status = 404, description = "Project or environment not found"),
         (status = 409, description = "Claiming a local daemon image needs a local Docker daemon, which this process has none of, or `APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again"),
-        (status = 500, description = "Internal server error")
+        (status = 500, description = "Internal server error"),
+        (status = 422, description = "A plugin does not allow this image or this way to deploy"),
     ),
     security(("bearer_auth" = []))
 )]
@@ -1499,10 +1509,18 @@ pub async fn deploy_from_image(
                 .with_title("Invalid Local Image Claim")
                 .with_detail("A local image claim cannot use an external_image_id"));
         }
+        state
+            .deployment_service
+            .check_sources(project_id, environment_id, &[WorkloadSource::ImageUpload])
+            .await?;
         let (internal_ref, image_id) =
             claim_local_image(&state, project_id, environment_id, &image_ref).await?;
         (internal_ref, Some(image_id))
     } else {
+        state
+            .deployment_service
+            .check_requested_image(project_id, environment_id, &image_ref)
+            .await?;
         (image_ref, None)
     };
 
@@ -1807,7 +1825,8 @@ pub async fn deploy_from_static(
         (status = 404, description = "Project or environment not found"),
         (status = 409, description = "Deployment method unavailable in stateless mode, or the upload_request_id belongs to a source upload"),
         (status = 413, description = "Image tarball too large"),
-        (status = 500, description = "Internal server error")
+        (status = 500, description = "Internal server error"),
+        (status = 422, description = "A plugin does not allow this image or this way to deploy"),
     ),
     security(("bearer_auth" = []))
 )]
@@ -1917,6 +1936,12 @@ pub async fn deploy_from_image_upload(
 
     // ADR-136: an uploaded tarball cannot be held for a second person.
     protected_environment::refuse_upload(&state, &auth, &environment, Upload::ImageTarball).await?;
+
+    // Before the archive is read: it can be several gigabytes.
+    state
+        .deployment_service
+        .check_sources(project_id, environment_id, &[WorkloadSource::ImageUpload])
+        .await?;
 
     // 3. Stream the uploaded image tarball to disk
     let staged_image = stage_image_tarball(

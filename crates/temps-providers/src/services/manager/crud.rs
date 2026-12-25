@@ -140,6 +140,8 @@ impl ExternalServiceManager {
             backend_selection,
             mut parameters,
         } = Self::plan_creation(&request)?;
+        self.check_image_parameter(&request.service_type.to_string(), &parameters)
+            .await?;
         strategy
             .auto_generate_missing(&mut parameters)
             .map_err(|reason| ExternalServiceError::InternalError { reason })?;
@@ -901,6 +903,11 @@ impl ExternalServiceManager {
         }
         self.ensure_unambiguous_service_name(&service).await?;
         let old_parameters = self.get_service_parameters(service_id).await?;
+        self.check_service_image(
+            &Self::update_strategy_key(&service.service_type, &old_parameters),
+            &new_docker_image,
+        )
+        .await?;
 
         // Get old configuration
         let old_config = ServiceConfig {
@@ -1089,6 +1096,8 @@ impl ExternalServiceManager {
         // or stopping the service when that container would not see the
         // current one's data (#1415).
         if existing_params.get("docker_image") != previous_image.as_ref() {
+            self.check_image_parameter(&strategy_key, &existing_params)
+                .await?;
             self.ensure_recreate_keeps_data(&service, &existing_params, "changing its image")
                 .await?;
         } else {

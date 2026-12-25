@@ -21,6 +21,7 @@ impl GitProviderManager {
         metadata: Option<serde_json::Value>,
         expires_at: Option<UtcDateTime>,
     ) -> Result<git_provider_connections::Model, GitProviderManagerError> {
+        self.ensure_git_is_accepted().await?;
         // Encrypt tokens if provided
         let encrypted_access = if let Some(token) = access_token {
             Some(self.encrypt_string(&token).await?)
@@ -261,6 +262,7 @@ impl GitProviderManager {
             )));
         }
 
+        self.ensure_git_is_accepted().await?;
         // Activate the connection
         let mut active_model: git_provider_connections::ActiveModel = connection.into();
         active_model.is_active = Set(true);

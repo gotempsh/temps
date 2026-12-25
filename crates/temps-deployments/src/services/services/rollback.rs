@@ -379,6 +379,8 @@ impl DeploymentService {
                         image,
                     )
                     .await?;
+                self.check_reused_image(environment_id, &target_deployment, &provenance, image)
+                    .await?;
                 if provenance.served_only_by_control_plane()
                     && self
                         .control_plane_image_is_gone(image, project_id, deployment_id)

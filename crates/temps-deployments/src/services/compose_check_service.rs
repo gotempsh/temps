@@ -19,7 +19,7 @@ use sea_orm::{
     ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
 };
 use serde::Serialize;
-use temps_core::EncryptionService;
+use temps_core::{EncryptionService, WorkloadSourceScope};
 use temps_deployer::compose::{
     redact_variable_text, ComposeExecutor, ComposeSupport, MIN_COMPOSE_VERSION,
 };
@@ -39,6 +39,8 @@ use temps_presets::compose_check::{
 use thiserror::Error;
 use tracing::{info, warn};
 use utoipa::ToSchema;
+
+use super::deployment_sources::check_stack;
 
 /// File names tried, in order, when a project has no configured Compose path
 /// (the same list and order the deploy job uses).
@@ -197,6 +199,8 @@ pub struct ComposeCheckService {
     encryption_service: Arc<EncryptionService>,
     git_provider_manager: Arc<GitProviderManager>,
     executor: Arc<ComposeExecutor>,
+    /// Asked where a workload comes from before it is used.
+    workload_sources: temps_core::WorkloadSources,
     /// Written once by the startup probe; read by the status endpoint.
     host_status: RwLock<Option<(ComposeSupport, DateTime<Utc>)>>,
     /// Whether this process may run Compose workloads at all. Off for a
@@ -216,9 +220,17 @@ impl ComposeCheckService {
             encryption_service,
             git_provider_manager,
             executor,
+            workload_sources: temps_core::WorkloadSources::default(),
             host_status: RwLock::new(None),
             local_workloads_enabled: true,
         }
+    }
+
+    /// Ask about where workloads come from through `sources`. Without this
+    /// nothing is asked.
+    pub fn with_workload_sources(mut self, sources: temps_core::WorkloadSources) -> Self {
+        self.workload_sources = sources;
+        self
     }
 
     /// Declare whether this process runs workloads itself. When it does not,
@@ -545,19 +557,26 @@ impl ComposeCheckService {
             }),
             ComposeSource::Inline(_) => None,
         };
+        let scope = WorkloadSourceScope {
+            project_id: Some(project_id),
+            environment_id: context.environment_id,
+        };
         let (mut report, complete) = self
-            .check_with_references(ComposeCheckRequest {
-                project_name: context.project_name,
-                compose_file,
-                content,
-                compose_override: context.compose_override,
-                excluded_services: context.excluded_services,
-                policy: context.policy,
-                environment: context.environment,
-                repository_env,
-                repository,
-                reference_files: BTreeMap::new(),
-            })
+            .check_with_references(
+                ComposeCheckRequest {
+                    project_name: context.project_name,
+                    compose_file,
+                    content,
+                    compose_override: context.compose_override,
+                    excluded_services: context.excluded_services,
+                    policy: context.policy,
+                    environment: context.environment,
+                    repository_env,
+                    repository,
+                    reference_files: BTreeMap::new(),
+                },
+                scope,
+            )
             .await;
         report.notes.extend(notes);
         let complete = complete && unread.is_empty();
@@ -570,6 +589,7 @@ impl ComposeCheckService {
     async fn check_with_references(
         &self,
         mut request: ComposeCheckRequest,
+        scope: WorkloadSourceScope,
     ) -> (ComposeCheckReport, bool) {
         let mut fetched = ReferenceFiles::default();
         if let Some(repository) = &request.repository {
@@ -579,7 +599,14 @@ impl ComposeCheckService {
             }
         }
         let complete = fetched.inconclusive.is_empty();
-        let mut report = self.executor.check_report(request).await;
+        let (mut report, checked) = self.executor.check_report_with_configuration(request).await;
+        if let Some(checked) = checked {
+            if let Err(refusal) = check_stack(&self.workload_sources, scope, &checked).await {
+                report.passed = false;
+                report.error_class = Some(ComposeCheckErrorClass::PolicyViolation);
+                report.error = Some(refusal.to_string());
+            }
+        }
         report.notes.extend(fetched.missing);
         report.notes.extend(fetched.inconclusive);
         (report, complete)
@@ -1291,7 +1318,10 @@ fn repository_path(directory: &str, file: &str) -> String {
 #[async_trait]
 impl ComposeConfigurationChecker for ComposeCheckService {
     async fn check(&self, request: ComposeCheckRequest) -> ComposeCheckReport {
-        self.check_with_references(request).await.0
+        // A preview: neither the project nor the environment has to exist.
+        self.check_with_references(request, WorkloadSourceScope::default())
+            .await
+            .0
     }
 
     async fn load_project_context(
@@ -1484,6 +1514,49 @@ mod tests {
         let statements = statements(log);
         assert_eq!(statements.len(), 1);
         assert!(statements[0].starts_with("SELECT"));
+    }
+
+    /// The check says no where the deployment would, and shows no value of a
+    /// variable.
+    #[tokio::test]
+    async fn a_stack_the_gate_refuses_fails_the_check() {
+        use temps_core::{GateDecision, ImageRole, WorkloadSource, WorkloadSources};
+
+        let request = |content: &str| reference_request(content, &[("RELEASE", "private-release")]);
+        let image = "services:\n  web:\n    image: registry.example.com/team/app:${RELEASE}\n";
+        let built = "services:\n  web:\n    build: .\n";
+        let new = || service(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        assert!(new().check(request(image)).await.passed);
+
+        let gated = new().with_workload_sources(WorkloadSources::gated_by(Arc::new(
+            |_: WorkloadSourceScope, sources: &[WorkloadSource]| GateDecision::Block {
+                reason: match sources {
+                    [WorkloadSource::Image {
+                        reference,
+                        role: ImageRole::ComposeService { service },
+                    }] => format!("{service} runs {reference}"),
+                    // Its Dockerfile is not read here, so its base images are unknown.
+                    [WorkloadSource::SourceBuild, WorkloadSource::UnlistedBaseImages { .. }] => {
+                        "nothing is built here".to_string()
+                    }
+                    other => panic!("{other:?}"),
+                },
+            },
+        )));
+        for (content, expected) in [
+            (image, "web runs registry.example.com/team/app"),
+            (built, "nothing is built here"),
+        ] {
+            let report = gated.check(request(content)).await;
+            assert!(!report.passed);
+            assert_eq!(
+                report.error_class,
+                Some(ComposeCheckErrorClass::PolicyViolation)
+            );
+            let error = report.error.expect("a reason");
+            assert!(error.contains(expected), "{error}");
+            assert!(!error.contains("private-release"), "{error}");
+        }
     }
 
     fn reference_request(content: &str, environment: &[(&str, &str)]) -> ComposeCheckRequest {

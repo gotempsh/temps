@@ -196,6 +196,7 @@ impl From<GitProviderManagerError> for Problem {
                     .with_detail(e.to_string())
             }
             GitProviderManagerError::ConnectionAccess(e) => Problem::from(e),
+            GitProviderManagerError::SourceRefused(refusal) => Problem::from(refusal),
             GitProviderManagerError::ProviderError(e) => Problem::from(e),
             GitProviderManagerError::ProviderNotFound(msg) => problem_new(StatusCode::NOT_FOUND)
                 .with_title("Provider Not Found")

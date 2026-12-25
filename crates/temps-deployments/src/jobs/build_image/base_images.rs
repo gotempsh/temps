@@ -1,0 +1,147 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Asks the optional [`temps_core::WorkloadSourceGate`] about the images a
+//! build pulls, right before it is handed to a builder. The Dockerfile and
+//! its arguments are final then, a generated one included, and it is the same
+//! on this server, on a worker and in CI.
+
+use temps_core::WorkloadSource;
+
+use super::registry_credentials::{dockerfile_args, read_dockerfile, MAX_DOCKERFILE_BYTES};
+use super::*;
+
+/// The images `dockerfile` makes a builder pull, or why they are not known.
+fn base_images(dockerfile: &str, args: &HashMap<String, String>) -> Vec<WorkloadSource> {
+    match temps_deployer::build_protocol::dockerfile_pulled_images(dockerfile, args).all() {
+        Ok(images) => images
+            .into_iter()
+            .map(|reference| WorkloadSource::BaseImage { reference })
+            .collect(),
+        Err(reason) => vec![unlisted(reason)],
+    }
+}
+
+fn unlisted(reason: impl std::fmt::Display) -> WorkloadSource {
+    WorkloadSource::UnlistedBaseImages {
+        reason: format!("the Dockerfile's base images are not known: {reason}"),
+    }
+}
+
+impl BuildImageJob {
+    /// Refuse the build when one of its base images may not be used. Nothing
+    /// has been pulled yet.
+    pub(super) async fn check_base_images(
+        &self,
+        context: &WorkflowContext,
+        dockerfile_path: &Path,
+        build_args: &HashMap<String, String>,
+        buildkit_args: &HashMap<String, String>,
+    ) -> Result<(), WorkflowError> {
+        let (gate, scope) = &self.base_image_gate;
+        if !gate.has_gate() {
+            return Ok(());
+        }
+        let sources = match read_dockerfile(dockerfile_path) {
+            Ok(Some(contents)) => {
+                base_images(&contents, &dockerfile_args(build_args, buildkit_args))
+            }
+            Ok(None) => vec![unlisted(format!(
+                "it is larger than {MAX_DOCKERFILE_BYTES} bytes"
+            ))],
+            Err(error) => vec![unlisted(format!("it could not be read ({error})"))],
+        };
+        let Err(refusal) = gate.check(*scope, &sources).await else {
+            return Ok(());
+        };
+        let refusal = refusal.to_string();
+        self.log_with_level(context, LogLevel::Error, refusal.clone())
+            .await?;
+        Err(WorkflowError::JobExecutionFailed(refusal))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    }
+
+    fn named(images: &[&str]) -> Vec<WorkloadSource> {
+        images
+            .iter()
+            .map(|reference| WorkloadSource::BaseImage {
+                reference: reference.to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_image_a_build_pulls_is_named() {
+        let dockerfile = "# syntax=docker/dockerfile:1\n\
+            ARG BASE=node:22\n\
+            FROM --platform=$BUILDPLATFORM $BASE AS build\n\
+            RUN --mount=type=bind,from=tools:1,target=/t true\n\
+            FROM build AS test\n\
+            FROM scratch\n\
+            COPY --from=0 /a /a\n\
+            COPY --from=build /b /b\n\
+            COPY --from=registry.example.com/files:2 /c /c\n";
+        assert_eq!(
+            base_images(dockerfile, &args(&[])),
+            named(&[
+                "docker/dockerfile:1",
+                "node:22",
+                "registry.example.com/files:2",
+                "tools:1"
+            ])
+        );
+        assert_eq!(
+            base_images(
+                "ARG BASE=node:22\nFROM $BASE\n",
+                &args(&[("BASE", "evil:1")])
+            ),
+            named(&["evil:1"])
+        );
+    }
+
+    /// `FROM` takes no stage index, so a number there is an image's name.
+    #[test]
+    fn a_number_is_a_stage_only_where_docker_takes_an_index() {
+        assert_eq!(
+            base_images("FROM node:22\nFROM 0\n", &args(&[])),
+            named(&["0", "node:22"])
+        );
+        assert_eq!(
+            base_images(
+                "FROM node:22\nRUN --mount=type=bind,from=0,target=/t true\n",
+                &args(&[])
+            ),
+            named(&["0", "node:22"])
+        );
+    }
+
+    #[test]
+    fn a_name_that_is_not_known_before_the_build_is_said_to_be_unknown() {
+        for dockerfile in [
+            "FROM node:22-$TARGETARCH\n",
+            "FROM --platform=linux/amd64 registry-$TARGETARCH.example.com/app\n",
+            "FROM node:22\nENV A=evil\nCOPY --from=$A /a /a\n",
+            "FROM node:22\nRUN <<EOT\nFROM evil\n",
+        ] {
+            let sources = base_images(dockerfile, &args(&[]));
+            assert!(
+                matches!(
+                    sources.as_slice(),
+                    [WorkloadSource::UnlistedBaseImages { .. }]
+                ),
+                "{dockerfile}: {sources:?}"
+            );
+        }
+    }
+}

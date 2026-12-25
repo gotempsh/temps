@@ -244,6 +244,16 @@ impl ProjectService {
             ));
         }
 
+        self.workload_sources
+            .check(
+                temps_core::WorkloadSourceScope {
+                    project_id: Some(project_id),
+                    environment_id: Some(environment_id),
+                },
+                &temps_git::sources_of_git_deployment(&project),
+            )
+            .await?;
+
         // Use provided branch/commit or fall back to project defaults
         let branch_to_use = branch.unwrap_or(project.main_branch.clone());
 

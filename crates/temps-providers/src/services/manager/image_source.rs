@@ -1,0 +1,146 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Asking whether a managed service may run the image somebody chose for it.
+//!
+//! The images Temps itself picks for an engine are not asked about, in any
+//! version: a plugin must not stop someone from creating a database by
+//! accident. A service that exists keeps its image: only a request that sets
+//! or changes it is asked about.
+
+use std::collections::HashMap;
+
+use temps_core::{ImageRole, WorkloadSource};
+use temps_docker_util::image_reference::ImageReference;
+
+use crate::parameter_strategies;
+use crate::services::{ExternalServiceError, ExternalServiceManager};
+
+const IMAGE_PARAMETER: &str = "docker_image";
+
+impl ExternalServiceManager {
+    /// May a service of the type `strategy_key` names run `image`? Asked by
+    /// every request that names one, before anything is stored.
+    pub async fn check_service_image(
+        &self,
+        strategy_key: &str,
+        image: &str,
+    ) -> Result<(), ExternalServiceError> {
+        if !self.workload_sources.has_gate()
+            || image.is_empty()
+            || is_image_of_engine(strategy_key, image)
+        {
+            return Ok(());
+        }
+        Ok(self
+            .workload_sources
+            .check_for_server(&[WorkloadSource::Image {
+                reference: image.to_string(),
+                role: ImageRole::ManagedService {
+                    service_type: strategy_key.to_string(),
+                },
+            }])
+            .await?)
+    }
+
+    pub(super) async fn check_image_parameter(
+        &self,
+        strategy_key: &str,
+        parameters: &HashMap<String, serde_json::Value>,
+    ) -> Result<(), ExternalServiceError> {
+        let image = parameters
+            .get(IMAGE_PARAMETER)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        self.check_service_image(strategy_key, image).await
+    }
+}
+
+/// Whether `image` is from the repository Temps takes this engine from.
+fn is_image_of_engine(strategy_key: &str, image: &str) -> bool {
+    let Some(strategy) = parameter_strategies::get_strategy(strategy_key) else {
+        return false;
+    };
+    let mut defaults = HashMap::new();
+    if strategy.auto_generate_missing(&mut defaults).is_err() {
+        return false;
+    }
+    let repository = |image: &str| ImageReference::parse(image).ok().map(|image| image.name());
+    let engine = defaults
+        .get(IMAGE_PARAMETER)
+        .and_then(serde_json::Value::as_str)
+        .and_then(repository);
+    engine.is_some() && engine == repository(image)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use sea_orm::{DatabaseBackend, MockDatabase};
+    use temps_core::{GateDecision, WorkloadSourceError, WorkloadSourceScope, WorkloadSources};
+
+    use super::*;
+    use crate::services::test_support::control_plane_manager_with_db;
+
+    /// Everything that is asked about is refused, and named in the refusal.
+    fn manager_that_refuses() -> ExternalServiceManager {
+        let db = MockDatabase::new(DatabaseBackend::Postgres).into_connection();
+        control_plane_manager_with_db(Arc::new(db)).with_workload_sources(
+            WorkloadSources::gated_by(Arc::new(
+                |_: WorkloadSourceScope, sources: &[WorkloadSource]| GateDecision::Block {
+                    reason: format!("{sources:?}"),
+                },
+            )),
+        )
+    }
+
+    #[tokio::test]
+    async fn the_image_of_an_engine_is_not_asked_about_in_any_version() {
+        let manager = manager_that_refuses();
+        for engine in ["postgres", "redis", "mongodb", "mariadb", "rustfs"] {
+            let mut defaults = HashMap::new();
+            parameter_strategies::get_strategy(engine)
+                .expect("a strategy")
+                .auto_generate_missing(&mut defaults)
+                .expect("defaults");
+            manager
+                .check_image_parameter(engine, &defaults)
+                .await
+                .unwrap_or_else(|error| panic!("{engine}: {error}"));
+        }
+        manager
+            .check_service_image("postgres", "gotempsh/postgres-walg:17-bookworm")
+            .await
+            .expect("another version of the same image");
+        manager
+            .check_image_parameter("postgres", &HashMap::new())
+            .await
+            .expect("no image named");
+    }
+
+    #[tokio::test]
+    async fn an_image_somebody_chose_is_asked_about() {
+        let manager = manager_that_refuses();
+        for image in [
+            "postgres:18",
+            "evil.example.com/gotempsh/postgres-walg:18-bookworm",
+            "gotempsh/postgres-walg-other:18",
+            "gotempsh/redis-walg:8-bookworm",
+        ] {
+            let error = manager
+                .check_service_image("postgres", image)
+                .await
+                .unwrap_err();
+            let ExternalServiceError::SourceRefused(WorkloadSourceError::Refused { reason }) =
+                &error
+            else {
+                panic!("{image}: {error}");
+            };
+            assert!(
+                reason.contains(image) && reason.contains("postgres"),
+                "{reason}"
+            );
+        }
+    }
+}

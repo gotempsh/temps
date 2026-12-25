@@ -82,6 +82,10 @@ pub struct PulledImages {
     /// it stopped. `images` is empty then, even if some were found before: a
     /// caller handing out credentials sends none.
     pub over_limit: bool,
+    /// Docker may read the file differently than this does, and so pull an
+    /// image that is not listed. Only a caller that has to know every image
+    /// ([`Self::all`]) cares: the ones listed are pulled all the same.
+    uncertain: bool,
 }
 
 /// Why a word has no expanded value.
@@ -111,6 +115,12 @@ fn scan(contents: &str, build_args: &HashMap<String, String>) -> Result<PulledIm
     let mut pulled = PulledImages::default();
     let contents = contents.trim_start_matches('\u{feff}');
 
+    // BuildKit also finds a frontend after a `#!` line, in a `//syntax=` line
+    // and in a JSON file. None of these starts an ordinary Dockerfile.
+    pulled.uncertain = ["#!", "//", "{"]
+        .iter()
+        .any(|start| contents.trim_start().starts_with(start));
+
     // The frontend image. The build argument replaces the directive.
     let syntax = build_args.get(SYNTAX_BUILD_ARG).cloned().or_else(|| {
         contents
@@ -136,6 +146,7 @@ fn scan(contents: &str, build_args: &HashMap<String, String>) -> Result<PulledIm
     let mut stage: Option<Scope> = None;
     let mut stage_names: Vec<Option<String>> = Vec::new();
     while let Some(instruction) = instructions.next_instruction() {
+        pulled.uncertain |= !heredocs_are_plain(&instruction, escape);
         if !instructions.skip_heredocs(&instruction) {
             // The rest of the file was swallowed by a heredoc that never
             // ends: whatever it pulls cannot be seen.
@@ -158,7 +169,7 @@ fn scan(contents: &str, build_args: &HashMap<String, String>) -> Result<PulledIm
                 _ => None,
             };
             let base = expander.expand(base, &|name| global.lookup_global(name));
-            pulled.add_expanded(base, &stage_names)?;
+            pulled.add_expanded(base, &stage_names, false)?;
             stage_names.push(name);
             stage = Some(Scope::default());
         } else if keyword.eq_ignore_ascii_case("ARG") {
@@ -181,8 +192,10 @@ fn scan(contents: &str, build_args: &HashMap<String, String>) -> Result<PulledIm
                 .iter()
                 .filter_map(|flag| pulled_source(flag, is_copy))
             {
+                // The base image can set a variable of the same name.
+                pulled.uncertain |= source.contains('$');
                 let source = expander.expand(&source, &|name| scope.lookup_stage(name));
-                pulled.add_expanded(source, &stage_names)?;
+                pulled.add_expanded(source, &stage_names, is_copy)?;
             }
         }
     }
@@ -190,15 +203,34 @@ fn scan(contents: &str, build_args: &HashMap<String, String>) -> Result<PulledIm
 }
 
 impl PulledImages {
+    /// Every image the build pulls, for a caller that has to know all of them
+    /// exactly. An error says what could not be told.
+    pub fn all(self) -> Result<BTreeSet<String>, &'static str> {
+        if self.over_limit {
+            return Err("its ARG values expand to more than is followed");
+        }
+        if self.uncertain
+            || self.unresolved > 0
+            || self.images.iter().any(|image| image.contains(UNKNOWN))
+        {
+            return Err(
+                "an image name in it depends on a value that is known only while it is built, or \
+                 cannot be read",
+            );
+        }
+        Ok(self.images)
+    }
+
     /// Record what a reference expanded to, unless it names an earlier stage.
     /// An unreadable one is counted; one over a limit is passed on.
     fn add_expanded(
         &mut self,
         reference: Result<String, ExpandError>,
         stage_names: &[Option<String>],
+        by_index: bool,
     ) -> Result<(), ExpandError> {
         match reference {
-            Ok(image) if !is_stage(&image, stage_names) => self.add(image),
+            Ok(image) if !is_stage(&image, stage_names, by_index) => self.add(image),
             Ok(_) => {}
             Err(ExpandError::Unreadable) => self.unresolved += 1,
             Err(ExpandError::OverLimit) => return Err(ExpandError::OverLimit),
@@ -219,6 +251,64 @@ impl PulledImages {
     }
 }
 
+/// Whether every heredoc `instruction` may open is one that Docker and
+/// [`DockerfileInstructions::skip_heredocs`] agree on. A body one of them
+/// skips and the other reads could hide an instruction. They agree on a word
+/// of its own, outside quotes and `${...}`, with a plain terminator.
+fn heredocs_are_plain(instruction: &str, escape: char) -> bool {
+    if !instruction.contains("<<") {
+        return true;
+    }
+    let mut quote = None;
+    let mut braces = 0usize;
+    let mut word_start = true;
+    let mut chars = instruction.char_indices().peekable();
+    while let Some((at, ch)) = chars.next() {
+        let starts_word = std::mem::replace(&mut word_start, ch.is_whitespace());
+        if starts_word && !ch.is_whitespace() {
+            let word = instruction[at..].split_whitespace().next().unwrap_or("");
+            let (before, after) = word.split_once("<<").unwrap_or((word, "<"));
+            let opens = !after.contains('<');
+            let number = before.chars().all(|c| c.is_ascii_digit());
+            // `$A<<EOT` opens one if `$A` is empty.
+            let variable = before.starts_with('$') && !before.starts_with("$(");
+            if opens
+                && (variable
+                    || number && (quote.is_some() || braces > 0 || !plain_terminator(after)))
+            {
+                return false;
+            }
+        }
+        match quote {
+            Some('\'') if ch != '\'' => {}
+            _ if ch == escape => {
+                chars.next();
+            }
+            Some(open) if ch == open => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == '$' && chars.peek().is_some_and(|(_, next)| *next == '{') => braces += 1,
+            None if ch == '}' => braces = braces.saturating_sub(1),
+            None => {}
+        }
+    }
+    // Docker drops the words of an instruction it cannot split.
+    quote.is_none() && braces == 0
+}
+
+/// `EOT`, `-EOT`, `"EOT"` or `'EOT'`.
+fn plain_terminator(text: &str) -> bool {
+    let text = text.strip_prefix('-').unwrap_or(text);
+    let bare = ['"', '\'']
+        .iter()
+        .find_map(|quote| text.strip_prefix(*quote)?.strip_suffix(*quote))
+        .unwrap_or(text);
+    !bare.is_empty()
+        && bare
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
 /// The image (or stage) a `COPY` or `RUN` flag reads from: `--from=` on
 /// `COPY`, a mount's `from=` field on `RUN`.
 fn pulled_source(flag: &str, is_copy: bool) -> Option<String> {
@@ -233,9 +323,10 @@ fn pulled_source(flag: &str, is_copy: bool) -> Option<String> {
         })
 }
 
-/// Whether `reference` names an earlier stage, by name or by index.
-fn is_stage(reference: &str, stage_names: &[Option<String>]) -> bool {
-    if !reference.is_empty() && reference.bytes().all(|byte| byte.is_ascii_digit()) {
+/// Whether `reference` names an earlier stage: by name, or, where BuildKit
+/// takes one (`COPY --from`), by index. `FROM 5` is the image `5`.
+fn is_stage(reference: &str, stage_names: &[Option<String>], by_index: bool) -> bool {
+    if by_index && !reference.is_empty() && reference.bytes().all(|byte| byte.is_ascii_digit()) {
         return true;
     }
     let reference = reference.to_ascii_lowercase();
@@ -557,6 +648,40 @@ mod tests {
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect();
         dockerfile_pulled_images(contents, &args)
+    }
+
+    /// A caller that must know every image is told when Docker might read the
+    /// file another way. The credentials of what is listed are not affected.
+    #[test]
+    fn a_file_docker_may_read_differently_names_no_image_for_certain() {
+        for hidden in [
+            // Frontends BuildKit finds and `# syntax=` alone does not show.
+            "//syntax=evil:1\nFROM good\n",
+            "// syntax=evil:1\nanything\n",
+            "{\"syntax\": \"evil:1\"}",
+            "#!/usr/bin/env docker\n# syntax=evil:1\nFROM good\n",
+            // No heredoc for Docker, so it reads the lines in between.
+            "FROM good\nRUN echo \"a <<EOT b\"\nCOPY --from=evil:1 /x /x\nRUN true \\\nEOT\n",
+            "FROM good\nRUN echo ${A:- <<EOT}\nCOPY --from=evil:1 /x /x\nRUN true \\\nEOT}\n",
+            "FROM good\nRUN echo it's <<EOT\nCOPY --from=evil:1 /x /x\nRUN true \\\nEOT\n",
+            // Another terminator than the one read here.
+            "FROM good\nRUN <<E\"O\"T\nEOT\nCOPY --from=evil:1 /x /x\nRUN true \\\nE\"O\"T\n",
+            // A heredoc for Docker once the variable is empty.
+            "FROM good\nRUN $A<<EOT\nFROM good AS evil\nEOT\nCOPY --from=evil /x /x\n",
+            // The base image may set A.
+            "FROM good\nARG A=good\nCOPY --from=$A /x /x\n",
+        ] {
+            assert!(images(hidden, &[]).all().is_err(), "{hidden}");
+        }
+        for plain in [
+            "FROM good\nRUN <<EOT\nFROM nothing\nEOT\n",
+            "FROM good\nRUN bash -c \"it's\" <<-'E_1'\nFROM nothing\n\tE_1\n",
+            "FROM good\nCOPY <<\"EOT\" /etc/x\nFROM nothing\nEOT\n",
+            "FROM good\nRUN echo $((1<<3)) && cat <<<\"${A:-x}\"\n",
+            "# a note\nFROM \\\n  # another\n\n  good\n",
+        ] {
+            assert_eq!(images(plain, &[]).all(), Ok(set(&["good"])), "{plain}");
+        }
     }
 
     fn set(images: &[&str]) -> BTreeSet<String> {

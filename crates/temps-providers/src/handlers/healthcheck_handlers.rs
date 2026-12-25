@@ -116,6 +116,7 @@ fn healthcheck_specific_problem(error: &ExternalServiceError) -> Option<Problem>
         | E::NodeNotFound { .. }
         | E::InitializationFailed { .. }
         | E::UpgradeRejected { .. }
+        | E::SourceRefused(_)
         | E::EncryptionFailed { .. }
         | E::DecryptionFailed { .. }
         | E::InvalidServiceType { .. }

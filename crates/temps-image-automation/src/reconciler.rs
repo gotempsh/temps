@@ -335,6 +335,11 @@ impl ImageReconciler {
             undo("the environment needs a second person, or that could not be read").await;
             return Err(error);
         }
+        // Released too, so the digest is deployed once it may be.
+        if let Err(error) = self.sources.refuse_disallowed(source, &image_ref).await {
+            undo("the image may not be deployed there").await;
+            return Err(error);
+        }
 
         let job = Job::DeployImageRequested(DeployImageRequestedJob {
             project_id: source.project_id,

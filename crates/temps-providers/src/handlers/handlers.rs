@@ -67,6 +67,9 @@ pub(crate) fn external_service_problem(
     error: &crate::services::ExternalServiceError,
     detail: String,
 ) -> Problem {
+    if let crate::services::ExternalServiceError::SourceRefused(refusal) = error {
+        return Problem::from(refusal);
+    }
     engine_problem(error)
         .or_else(|| worker_node_required(error))
         .or_else(|| missing_resource_problem(error))
@@ -183,6 +186,7 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
         | E::NodeNotFound { .. }
         | E::InitializationFailed { .. }
         | E::UpgradeRejected { .. }
+        | E::SourceRefused(_)
         | E::EncryptionFailed { .. }
         | E::DecryptionFailed { .. }
         | E::InvalidServiceType { .. }
@@ -262,6 +266,7 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
         | E::NodeNotFound { .. }
         | E::InitializationFailed { .. }
         | E::UpgradeRejected { .. }
+        | E::SourceRefused(_)
         | E::EncryptionFailed { .. }
         | E::DecryptionFailed { .. }
         | E::InvalidServiceType { .. }
@@ -385,6 +390,7 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         | E::NodeNotFound { .. }
         | E::InitializationFailed { .. }
         | E::UpgradeRejected { .. }
+        | E::SourceRefused(_)
         | E::EncryptionFailed { .. }
         | E::DecryptionFailed { .. }
         | E::InvalidServiceType { .. }
@@ -1659,6 +1665,7 @@ pub(crate) fn upgrade_error_problem(e: &crate::services::ExternalServiceError) -
     use crate::services::ExternalServiceError as E;
     match e {
         E::Engine { .. } => engine_problem(e),
+        E::SourceRefused(refusal) => Some(Problem::from(refusal)),
         E::UpgradeRejected { .. } => Some(bad_request().detail(e.to_string()).build()),
         E::ServiceNotFound { .. } => Some(not_found().detail(e.to_string()).build()),
         E::UpgradeInProgress { .. } => Some(conflict().detail(e.to_string()).build()),

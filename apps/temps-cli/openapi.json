@@ -173423,6 +173423,9 @@
           "409": {
             "description": "The project changed after the pipeline was held (`error_code` `APPROVED_CHANGE_STALE`); nothing was queued, make the request again"
           },
+          "422": {
+            "description": "A plugin does not allow this image or this way to deploy"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -186219,6 +186222,9 @@
           "409": {
             "description": "`APPROVED_CHANGE_STALE`: what an approved request would run changed since it was held, or `APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again"
           },
+          "422": {
+            "description": "A plugin does not allow this image or this way to deploy"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -186331,6 +186337,9 @@
           },
           "409": {
             "description": "The deployment's image is no longer on this server and it records no commit to rebuild it from, `APPROVED_CHANGE_STALE`: what an approved request would run changed since it was held, or `APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again"
+          },
+          "422": {
+            "description": "A plugin does not allow this image or this way to deploy"
           },
           "500": {
             "description": "Internal server error"
@@ -191606,6 +191615,9 @@
           "409": {
             "description": "Claiming a local daemon image needs a local Docker daemon, which this process has none of, or `APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again"
           },
+          "422": {
+            "description": "A plugin does not allow this image or this way to deploy"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -191709,6 +191721,9 @@
           },
           "413": {
             "description": "Image tarball too large"
+          },
+          "422": {
+            "description": "A plugin does not allow this image or this way to deploy"
           },
           "500": {
             "description": "Internal server error"
@@ -191862,6 +191877,9 @@
           },
           "409": {
             "description": "Deployment method unavailable in stateless mode, or the upload_request_id belongs to another kind of upload"
+          },
+          "422": {
+            "description": "A plugin does not allow this image or this way to deploy"
           }
         },
         "security": [

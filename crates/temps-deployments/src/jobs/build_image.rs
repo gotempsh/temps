@@ -24,6 +24,7 @@ use temps_entities::preset::{Preset as StoredPreset, PresetConfig as StoredPrese
 use temps_presets;
 use tokio::time::{sleep, Duration};
 
+mod base_images;
 mod identical_build;
 mod registry_credentials;
 pub use identical_build::{IdenticalBuildSettings, REUSED_IMAGE_FROM_DEPLOYMENT_OUTPUT};
@@ -1145,6 +1146,8 @@ pub struct BuildImageJob {
     /// instead of reaching `ImageBuilder::build_image_with_callback` and
     /// surfacing a raw `BuilderError::DockerUnavailable`.
     local_workloads_enabled: bool,
+    /// Asked about the Dockerfile's base images, for this scope.
+    base_image_gate: (temps_core::WorkloadSources, temps_core::WorkloadSourceScope),
     /// Untrusted CI execution: apply worker secret policy and fail every rejected platform.
     external_build: bool,
     /// Node whose agent owns the produced image; None means the local daemon.
@@ -1310,6 +1313,7 @@ impl BuildImageJob {
             preset_config: None,
             registry_mirror_prefix: None,
             local_workloads_enabled: true,
+            base_image_gate: Default::default(),
             external_build: false,
             remote_builder_node_id: None,
             remote_builder_node_name: None,
@@ -2712,6 +2716,9 @@ impl BuildImageJob {
 
         let build_args_buildkit: HashMap<String, String> = buildkit_args.into_iter().collect();
 
+        self.check_base_images(context, &dockerfile_path, &build_args, &build_args_buildkit)
+            .await?;
+
         // Only the registries this Dockerfile pulls from get their
         // credentials, so a build that pulls nothing from the configured
         // registry is never handed its account.
@@ -3769,6 +3776,7 @@ pub struct BuildImageJobBuilder {
     preset_config: Option<StoredPresetConfig>,
     registry_mirror_prefix: Option<String>,
     local_workloads_enabled: bool,
+    base_image_gate: (temps_core::WorkloadSources, temps_core::WorkloadSourceScope),
     external_build: bool,
     remote_builder_node_id: Option<i32>,
     remote_builder_node_name: Option<String>,
@@ -3793,6 +3801,7 @@ impl BuildImageJobBuilder {
             preset_config: None,
             registry_mirror_prefix: None,
             local_workloads_enabled: true,
+            base_image_gate: Default::default(),
             external_build: false,
             remote_builder_node_id: None,
             remote_builder_node_name: None,
@@ -3843,6 +3852,17 @@ impl BuildImageJobBuilder {
     /// profile explicitly disables it. See `BuildImageJob`'s field doc.
     pub fn local_workloads_enabled(mut self, enabled: bool) -> Self {
         self.local_workloads_enabled = enabled;
+        self
+    }
+
+    /// Who is asked whether the build's base images may be used. Without
+    /// this call nobody is.
+    pub fn base_image_gate(
+        mut self,
+        gate: temps_core::WorkloadSources,
+        scope: temps_core::WorkloadSourceScope,
+    ) -> Self {
+        self.base_image_gate = (gate, scope);
         self
     }
 
@@ -3994,6 +4014,7 @@ impl BuildImageJobBuilder {
         job = job.with_registry_mirror_prefix(self.registry_mirror_prefix);
         job = job.with_local_workloads_enabled(self.local_workloads_enabled);
         job.external_build = self.external_build;
+        job.base_image_gate = self.base_image_gate;
         if let Some(node_id) = self.remote_builder_node_id {
             job = job
                 .with_remote_builder_node_id(node_id)

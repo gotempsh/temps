@@ -248,6 +248,9 @@ pub(super) async fn deployment_asset_origin(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ReuseImageProvenance {
     pub(super) source: crate::jobs::DeployImageSource,
+    /// Whether an image that came from no registry was uploaded here rather
+    /// than built.
+    uploaded: bool,
     pub(super) expected_identity: Option<crate::jobs::ExpectedImageIdentity>,
     /// The workers holding the reused image, when the origin built it on
     /// workers and the control plane cannot serve it itself.
@@ -391,9 +394,36 @@ impl DeploymentService {
 
         Ok(ReuseImageProvenance {
             source,
+            uploaded: crate::jobs::image_source::is_reserved_local_image_ref(image_name)
+                || metadata.is_some_and(|metadata| metadata.image_uploaded_locally),
             expected_identity,
             worker_build,
         })
+    }
+
+    /// Whether the image `deployment` ran may be used again in
+    /// `environment_id`, by the rules as they are now. Asked before a rollback
+    /// or promotion creates anything.
+    pub(super) async fn check_reused_image(
+        &self,
+        environment_id: i32,
+        deployment: &deployments::Model,
+        provenance: &ReuseImageProvenance,
+        image_name: &str,
+    ) -> Result<(), DeploymentError> {
+        if provenance.source == crate::jobs::DeployImageSource::Registry {
+            let reference = deployment.resolved_image.as_deref().unwrap_or(image_name);
+            return self
+                .check_requested_image(deployment.project_id, environment_id, reference)
+                .await;
+        }
+        let source = if provenance.uploaded {
+            temps_core::WorkloadSource::ImageUpload
+        } else {
+            temps_core::WorkloadSource::SourceBuild
+        };
+        self.check_sources(deployment.project_id, environment_id, &[source])
+            .await
     }
 
     /// What the origin deployment's build recorded about the workers holding

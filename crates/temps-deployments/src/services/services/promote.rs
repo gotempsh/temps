@@ -180,6 +180,23 @@ impl DeploymentService {
         });
 
         let promotion_asset_origin = deployment_asset_origin(self.db.as_ref(), &source).await?;
+        // The target environment may accept less than the source did.
+        if let Some(image) = source
+            .image_name
+            .as_deref()
+            .filter(|_| !is_static && self.workload_sources.has_gate())
+        {
+            let provenance = self
+                .reuse_image_provenance(
+                    &project,
+                    &source,
+                    promotion_asset_origin.deployment_id,
+                    image,
+                )
+                .await?;
+            self.check_reused_image(target_environment_id, &source, &provenance, image)
+                .await?;
+        }
         let new_deployment = deployments::ActiveModel {
             id: sea_orm::NotSet,
             project_id: Set(project_id),

@@ -265,6 +265,10 @@ pub enum SensitiveAction {
         project_id: i32,
         environment_id: i32,
     },
+    /// Change the rules a plugin holds for the whole server about where
+    /// workloads may come from (`WorkloadSourceGate`): lifting one lets an
+    /// image from anywhere run on every host.
+    ChangeWorkloadSourceRules,
 }
 
 impl SensitiveAction {
@@ -335,6 +339,7 @@ impl SensitiveAction {
             Self::PromoteToProtectedEnvironment { .. } => "promote_to_protected_environment",
             Self::RollbackProtectedEnvironment { .. } => "rollback_protected_environment",
             Self::UnprotectEnvironment { .. } => "unprotect_environment",
+            Self::ChangeWorkloadSourceRules => "change_workload_source_rules",
         }
     }
 
@@ -631,6 +636,10 @@ mod tests {
                     environment_id: 2,
                 },
                 "unprotect_environment",
+            ),
+            (
+                SensitiveAction::ChangeWorkloadSourceRules,
+                "change_workload_source_rules",
             ),
         ] {
             assert_eq!(action.as_str(), name);

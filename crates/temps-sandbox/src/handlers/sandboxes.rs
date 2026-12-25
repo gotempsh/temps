@@ -406,6 +406,12 @@ impl From<SandboxError> for Problem {
                     .with_title("Sandbox Placement Settings Unavailable")
                     .with_detail(error.to_string())
             }
+            SandboxError::SourceRefused(refusal) => Problem::from(refusal),
+            SandboxError::ImageSettings { .. } => {
+                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("Sandbox Image Settings Unavailable")
+                    .with_detail(error.to_string())
+            }
             SandboxError::LimitSettings { .. } => {
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                     .with_title("Sandbox Limit Settings Unavailable")

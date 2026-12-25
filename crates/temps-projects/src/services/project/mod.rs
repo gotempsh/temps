@@ -184,6 +184,8 @@ pub struct ProjectService {
     env_var_service: Arc<EnvVarService>,
     environment_service: Arc<temps_environments::EnvironmentService>,
     encryption_service: Arc<temps_core::EncryptionService>,
+    /// Asked before a deployment from git is started.
+    workload_sources: temps_core::WorkloadSources,
     /// This control plane's own host Docker socket grant (ADR 045).
     ///
     /// Snapshotted from the process-wide grant at construction rather than
@@ -222,9 +224,17 @@ impl ProjectService {
             env_var_service,
             environment_service,
             encryption_service,
+            workload_sources: temps_core::WorkloadSources::default(),
             docker_socket_grant: temps_core::docker_socket_grant::process_grant().clone(),
             environment_addresses: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Ask the plugin behind `sources`, if there is one, before a deployment
+    /// from git is started.
+    pub fn with_workload_sources(mut self, sources: temps_core::WorkloadSources) -> Self {
+        self.workload_sources = sources;
+        self
     }
 
     /// Wire the ADR 068 D5 reachability warning.

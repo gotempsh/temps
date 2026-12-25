@@ -1452,6 +1452,7 @@ pub struct CreateEnvironmentRequest {
 impl From<ProjectError> for Problem {
     fn from(error: ProjectError) -> Self {
         match error {
+            ProjectError::SourceRefused(refusal) => Problem::from(refusal),
             ProjectError::PipelineEnvironmentNotFound { project_id, environment_id } => problemdetails::new(StatusCode::NOT_FOUND)
                 .with_title("Environment Not Found").with_detail(format!("Active environment {environment_id} in project {project_id} was not found")),
             ProjectError::PipelineEnvironmentLookup { project_id, environment_id, source } => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)

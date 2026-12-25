@@ -90885,6 +90885,10 @@ export type TriggerProjectPipelineErrors = {
      */
     409: unknown;
     /**
+     * A plugin does not allow this image or this way to deploy
+     */
+    422: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -98707,6 +98711,10 @@ export type PromoteDeploymentErrors = {
      */
     409: unknown;
     /**
+     * A plugin does not allow this image or this way to deploy
+     */
+    422: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -98798,6 +98806,10 @@ export type RollbackToDeploymentErrors = {
      * The deployment's image is no longer on this server and it records no commit to rebuild it from, `APPROVED_CHANGE_STALE`: what an approved request would run changed since it was held, or `APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again
      */
     409: unknown;
+    /**
+     * A plugin does not allow this image or this way to deploy
+     */
+    422: unknown;
     /**
      * Internal server error
      */
@@ -102039,6 +102051,10 @@ export type DeployFromImageErrors = {
      */
     409: unknown;
     /**
+     * A plugin does not allow this image or this way to deploy
+     */
+    422: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -102108,6 +102124,10 @@ export type DeployFromImageUploadErrors = {
      * Image tarball too large
      */
     413: unknown;
+    /**
+     * A plugin does not allow this image or this way to deploy
+     */
+    422: unknown;
     /**
      * Internal server error
      */
@@ -102208,6 +102228,10 @@ export type DeployFromUploadedSourceErrors = {
      * Deployment method unavailable in stateless mode, or the upload_request_id belongs to another kind of upload
      */
     409: unknown;
+    /**
+     * A plugin does not allow this image or this way to deploy
+     */
+    422: unknown;
 };
 
 export type DeployFromUploadedSourceResponses = {

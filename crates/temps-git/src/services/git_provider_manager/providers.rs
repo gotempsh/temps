@@ -57,6 +57,7 @@ impl GitProviderManager {
         webhook_secret: Option<String>,
         is_default: bool,
     ) -> Result<git_providers::Model, GitProviderManagerError> {
+        self.ensure_git_is_accepted().await?;
         // If setting as default, unset other defaults
         if is_default {
             let _ = self.unset_default_providers().await;
@@ -191,6 +192,7 @@ impl GitProviderManager {
         pat_token: String,
         user_id: i32,
     ) -> Result<git_providers::Model, GitProviderManagerError> {
+        self.ensure_git_is_accepted().await?;
         let auth_method = AuthMethod::PersonalAccessToken {
             token: pat_token.clone(),
         };
@@ -260,6 +262,7 @@ impl GitProviderManager {
         user_id: i32,
         base_url: Option<String>,
     ) -> Result<git_providers::Model, GitProviderManagerError> {
+        self.ensure_git_is_accepted().await?;
         let auth_method = AuthMethod::PersonalAccessToken {
             token: pat_token.clone(),
         };
@@ -343,6 +346,7 @@ impl GitProviderManager {
         user_id: i32,
         base_url: String,
     ) -> Result<git_providers::Model, GitProviderManagerError> {
+        self.ensure_git_is_accepted().await?;
         // MUST-FIX 4: validate the base_url with HTTPS-only validate_git_url,
         // not validate_external_url (which permits plaintext http).
         temps_core::url_validation::validate_git_url(&base_url).map_err(|e| {
@@ -427,6 +431,7 @@ impl GitProviderManager {
         auth_method: AuthMethod,
         user_id: i32,
     ) -> Result<git_providers::Model, GitProviderManagerError> {
+        self.ensure_git_is_accepted().await?;
         let provider = self
             .create_provider(
                 name,
@@ -513,6 +518,7 @@ impl GitProviderManager {
         base_url_opt: Option<String>,
         user_id: i32,
     ) -> Result<git_providers::Model, GitProviderManagerError> {
+        self.ensure_git_is_accepted().await?;
         // MUST-FIX 4: validate clone_url with HTTPS-only validate_git_url
         // at create time.
         temps_core::url_validation::validate_git_url(&clone_url).map_err(|e| {
@@ -598,6 +604,7 @@ impl GitProviderManager {
         redirect_uri: String,
         base_url: Option<String>,
     ) -> Result<git_providers::Model, GitProviderManagerError> {
+        self.ensure_git_is_accepted().await?;
         let auth_method = AuthMethod::OAuth {
             client_id,
             client_secret,
@@ -781,6 +788,7 @@ impl GitProviderManager {
             return Ok(()); // Already activated
         }
 
+        self.ensure_git_is_accepted().await?;
         // Activate the provider
         let mut active_model: git_providers::ActiveModel = provider.into();
         active_model.is_active = Set(true);

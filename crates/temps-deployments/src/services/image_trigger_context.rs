@@ -4,6 +4,8 @@
 //! What a deployment created from a queued image job records about why it
 //! exists.
 
+use super::deployment_sources::CONTINUES_DEPLOYMENT_KEY;
+
 /// Why a queued image deployment exists, as stored in the deployment's
 /// `context_vars`. A failover names the deployment it recovers, an
 /// image-source scan (ADR-140) names the source and what it resolved, and
@@ -36,6 +38,8 @@ pub(super) fn image_deployment_trigger_context(
             "trigger": "template_image",
             "source": "docker_image",
             "durable_job_id": durable_job_id,
+            // The deployment whose workload this one moves to another node.
+            CONTINUES_DEPLOYMENT_KEY: job.continues_deployment_id,
         }),
     }
 }

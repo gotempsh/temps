@@ -3680,6 +3680,7 @@ fn authorize_pipeline_scope(
         (status = 404, description = "Project not found"),
         (status = 409, description = "The project changed after the pipeline was held (`error_code` `APPROVED_CHANGE_STALE`); nothing was queued, make the request again"),
         (status = 400, description = "Invalid request"),
+        (status = 422, description = "A plugin does not allow this image or this way to deploy"),
         (status = 500, description = "Internal server error")
     ),
     tag = "Projects"

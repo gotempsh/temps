@@ -673,6 +673,7 @@ pub async fn get_deployment(
         (status = 403, description = "Missing permission or project access, or `APPROVAL_REQUIRED`: the environment is protected and the rollback now waits for a second person's approval"),
         (status = 404, description = "Project or deployment not found"),
         (status = 409, description = "The deployment's image is no longer on this server and it records no commit to rebuild it from, `APPROVED_CHANGE_STALE`: what an approved request would run changed since it was held, or `APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again"),
+        (status = 422, description = "A plugin does not allow this image or this way to deploy"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -814,6 +815,7 @@ where
         (status = 403, description = "Missing permission or project access, or `APPROVAL_REQUIRED`: the target environment is protected and the promotion now waits for a second person's approval"),
         (status = 404, description = "Project, deployment, or target environment not found"),
         (status = 409, description = "`APPROVED_CHANGE_STALE`: what an approved request would run changed since it was held, or `APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again"),
+        (status = 422, description = "A plugin does not allow this image or this way to deploy"),
         (status = 500, description = "Internal server error")
     ),
     params(

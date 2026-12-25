@@ -42,6 +42,7 @@ impl From<crate::services::services::DeploymentError> for Problem {
                     .with_title("Database Error")
                     .with_detail(reason)
             }
+            DeploymentError::SourceRefused(refusal) => refusal.into(),
             DeploymentError::InvalidInput(msg) => problemdetails::new(StatusCode::BAD_REQUEST)
                 .with_title("Invalid Input")
                 .with_detail(msg),
