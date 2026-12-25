@@ -964,11 +964,15 @@ impl WorkflowPlanner {
                     },
                 };
                 let telemetry_token = match token_access {
-                    DeploymentTokenAccess::MintIfMissing => self
-                        .deployment_token_service
-                        .get_or_create_telemetry_token(project.id, environment.id)
+                    DeploymentTokenAccess::MintIfMissing => {
+                        super::env_resolver::telemetry_token_for_deploy(
+                            &self.deployment_token_service,
+                            &injected,
+                            project.id,
+                            environment.id,
+                        )
                         .await
-                        .map(Some),
+                    }
                     DeploymentTokenAccess::ExistingOnly => {
                         self.deployment_token_service
                             .find_telemetry_token(project.id, environment.id)

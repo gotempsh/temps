@@ -224,7 +224,7 @@ temps projects deployment-access --project my-app --mode none
 
 The choice applies to running apps at once, so a feature you left out stops working right away and works again as soon as you add it. After `none`, the variable itself disappears on the next deploy. A token you revoked stays revoked. Changing one token by hand still works, and lasts until you save the project's choice again.
 
-Traces, metrics and logs do not depend on it. Every environment has a second token for them, which can only send telemetry. It is in `OTEL_EXPORTER_OTLP_HEADERS` from the next deploy, and is listed among the project's deployment tokens, where you can deactivate it.
+Traces, metrics and logs do not depend on it. Every environment has a second token for them, which can only send telemetry. It is in `OTEL_EXPORTER_OTLP_HEADERS` from the next deploy, and is listed among the project's deployment tokens, where you can deactivate it. A project whose own API token you had deactivated gets none, so it keeps the exporter headers you set.
 
 Temps can tell from its own records that a project uses feature flags, email or the AI gateway. Check the code for the others (visitors, analytics, errors, KV and Blob) before you limit them. Uploading source maps during a build needs full access. Without it, set `SENTRY_AUTH_TOKEN` in the project to a full-access token you made for that.
 

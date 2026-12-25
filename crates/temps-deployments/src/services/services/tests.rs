@@ -7689,6 +7689,14 @@ async fn a_variable_marked_secret_is_a_file_on_every_delivery_path(
     );
     assert!(!config.to_string().contains(MARKED), "names only");
     assert!(!config.to_string().contains("manual-token"), "names only");
+    assert_eq!(
+        temps_entities::deployment_tokens::Entity::find()
+            .all(db.as_ref())
+            .await?
+            .len(),
+        1,
+        "no telemetry token is minted to replace the project's own headers"
+    );
 
     // A job run beside the container.
     let mut service = create_deployment_service_for_test(db.clone());
@@ -7876,6 +7884,10 @@ async fn setup_test_deployment(
         ..Default::default()
     };
     let project = project.insert(db.as_ref()).await?;
+    // As a project from before the choice of API access: full access.
+    temps_entities::project_deployment_api_access::Entity::delete_by_id(project.id)
+        .exec(db.as_ref())
+        .await?;
 
     let environment = environments::ActiveModel {
         project_id: Set(project.id),
