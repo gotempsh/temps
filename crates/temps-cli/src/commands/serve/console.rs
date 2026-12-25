@@ -3065,6 +3065,50 @@ mod initial_admin_tests {
         ));
     }
 
+    /// Only the first administrator brings the sign-in rules of a new
+    /// installation: one created later changes nothing that is stored.
+    #[tokio::test]
+    async fn the_first_administrator_brings_the_sign_in_rules() {
+        let test = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Docker unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("test database setup failed: {error}"),
+        };
+        let db = test.db.as_ref();
+        let encryption = temps_core::EncryptionService::new_from_password("test");
+        temps_auth::UserService::new(test.db.clone(), Arc::new(encryption))
+            .initialize_roles()
+            .await
+            .unwrap();
+        let password = Some("tT3!0123456789abcdef");
+        let idle = || async {
+            temps_entities::settings::Entity::find_by_id(1)
+                .one(db)
+                .await
+                .unwrap()
+                .map(|row| row.data["session_idle_minutes"].clone())
+        };
+        create_initial_admin_user(db, "first@example.com", password)
+            .await
+            .unwrap();
+        assert_eq!(
+            idle().await,
+            Some(temps_config::NEW_INSTALLATION_SESSION_IDLE_MINUTES.into())
+        );
+
+        use sea_orm::ConnectionTrait;
+        db.execute_unprepared("DELETE FROM settings").await.unwrap();
+        create_initial_admin_user(db, "second@example.com", password)
+            .await
+            .unwrap();
+        assert_eq!(idle().await, None);
+    }
+
     #[tokio::test]
     async fn role_assignment_failure_rolls_back_initial_user_transaction() {
         let now = chrono::Utc::now();
