@@ -10,7 +10,7 @@
 //! observes is scripted.
 //!
 //! It loads nftables rules into the network namespace it runs in, so it
-//! refuses to run in the host's. `network-kernel-tests.yml` runs it with
+//! refuses to run in the host's. `rust-tests.yml` runs it with
 //! `sudo unshare --net --mount <test binary> --ignored`.
 
 #![cfg(target_os = "linux")]
@@ -335,7 +335,7 @@ fn container(workload: WorkloadRef, address: &str, published: Option<u16>) -> Ob
 }
 
 #[tokio::test]
-#[ignore = "loads firewall rules: network-kernel-tests.yml runs it as root in a network namespace of its own"]
+#[ignore = "loads firewall rules: rust-tests.yml runs it as root in a network namespace of its own"]
 async fn a_starting_container_has_no_gap_and_the_host_is_never_cut_off() {
     lay_out_the_host();
     let sandbox = WorkloadRef::new(WorkloadKind::Sandbox, 1);

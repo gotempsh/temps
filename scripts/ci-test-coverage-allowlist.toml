@@ -56,4 +56,4 @@ reason = "changes host firewall rules (nftables) as root; CI runs tests as an un
 
 [[binary]]
 id = "temps-workload-netpol::kernel_rules"
-reason = "runs in network-kernel-tests.yml, as root in a network namespace of its own"
+reason = "runs in a step of the build-test-binaries job, as root in a network namespace of its own"
