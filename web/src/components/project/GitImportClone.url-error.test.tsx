@@ -2,9 +2,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, expect, test } from 'bun:test'
-import { cleanup, fireEvent, render } from '@testing-library/react'
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { MemoryRouter } from 'react-router'
+import { MemoryRouter, useNavigate, type NavigateFunction } from 'react-router'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
 import { GitImportClone } from './GitImportClone'
@@ -25,9 +31,16 @@ function renderAt(path: string, routes: Parameters<typeof mockApi>[0]) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
+  let navigate!: NavigateFunction
+  function Navigation() {
+    navigate = useNavigate()
+    return null
+  }
+  const go = (to: string) => act(async () => void navigate(to))
   const view = render(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={[path]}>
+        <Navigation />
         <GitImportClone />
       </MemoryRouter>
     </QueryClientProvider>
@@ -36,7 +49,7 @@ function renderAt(path: string, routes: Parameters<typeof mockApi>[0]) {
     view.getByLabelText('Public repository URL') as HTMLInputElement
   const submit = () =>
     fireEvent.click(view.getByRole('button', { name: 'Continue with URL' }))
-  return { api, view, field, submit }
+  return { api, view, field, submit, go }
 }
 
 for (const [status, body, message] of [
@@ -100,4 +113,63 @@ test('a link to a repository that is gone shows its URL next to the reason', asy
     'example/missing was not found'
   )
   expect(field().value).toBe(URL_TYPED)
+})
+
+/** Lookups that stay open until the test answers them, in the order sent. */
+function heldLookups() {
+  const answers: ((response: Response) => void)[] = []
+  const handler = () =>
+    new Promise<Response>((resolve) => {
+      answers.push(resolve)
+    })
+  const answer = (index: number, response: Response) =>
+    act(async () => {
+      answers[index](response)
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+  return { answers, handler, answer }
+}
+
+const LINKED = `/projects/new?source=git-url&repo=${encodeURIComponent(URL_TYPED)}`
+
+test('a lookup overtaken by a newer one neither reports nor frees the field', async () => {
+  const { answers, handler, answer } = heldLookups()
+  const { view, field, go } = renderAt(LINKED, { [LOOKUP]: handler })
+  await waitFor(() => expect(answers).toHaveLength(1))
+  await go('/projects/new?source=browse')
+  await go(LINKED)
+  await waitFor(() => expect(answers).toHaveLength(2))
+
+  await answer(0, jsonResponse({ title: 'Not Found' }, 404))
+  expect(view.queryByRole('alert')).toBeNull()
+  expect(field().disabled).toBe(true)
+
+  await answer(1, jsonResponse({ title: 'Not Found' }, 404))
+  expect((await view.findByRole('alert')).textContent).toContain(
+    'example/missing was not found'
+  )
+  expect(field().disabled).toBe(false)
+})
+
+test('a lookup left behind for another source changes nothing there', async () => {
+  const { answers, handler, answer } = heldLookups()
+  const { view, field, go } = renderAt(LINKED, { [LOOKUP]: handler })
+  await waitFor(() => expect(answers).toHaveLength(1))
+  await go('/projects/new?source=browse')
+  const before = view.container.innerHTML
+  await answer(
+    0,
+    jsonResponse({
+      name: 'missing',
+      full_name: 'example/missing',
+      owner: 'example',
+      default_branch: 'main',
+      stars: 0,
+      forks: 0,
+    })
+  )
+  expect(view.container.innerHTML).toBe(before)
+
+  await go('/projects/new?source=git-url')
+  expect(field().disabled).toBe(false)
 })

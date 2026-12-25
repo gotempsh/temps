@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { dockerfileCreationConfig } from '@/lib/container-runtime-overrides'
-import { useEffect, useState, useCallback } from 'react'
+import { useEffect, useRef, useState, useCallback } from 'react'
 import { useNavigate, useSearchParams } from 'react-router'
 import { useQuery, useMutation } from '@tanstack/react-query'
 import {
@@ -162,6 +162,9 @@ export function GitImportClone({
   // Stays on the form until the URL changes or is tried again: a toast alone
   // is gone before a slow lookup's result has been read.
   const [gitUrlError, setGitUrlError] = useState<string | null>(null)
+  // The lookup whose result the form waits for. One that was overtaken, by a
+  // newer lookup or by leaving for another source, must not change the form.
+  const gitUrlLookup = useRef(0)
   const [isInitialLoad, setIsInitialLoad] = useState(true)
 
   // When the URL `source` param changes (e.g. user hits browser back), clear
@@ -184,6 +187,14 @@ export function GitImportClone({
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedSource, mode])
+
+  useEffect(() => {
+    if (selectedSource === 'git-url') return
+    queueMicrotask(() => {
+      gitUrlLookup.current += 1
+      setIsValidatingUrl(false)
+    })
+  }, [selectedSource])
 
   // Templates fetched at this level so we can resolve `?template=<slug>` from
   // the URL into a `TemplateResponse` (used to hydrate the configurator on
@@ -422,17 +433,21 @@ export function GitImportClone({
       urlOverride?: string,
       options: { silent?: boolean; pushToUrl?: boolean } = {}
     ) => {
+      const lookup = ++gitUrlLookup.current
+      const overtaken = () => gitUrlLookup.current !== lookup
       const url = (urlOverride ?? gitUrl).trim()
       // From a link's `?repo=`: shown in the field, so that an error under it
       // is about something the user can see and correct.
       if (urlOverride) setGitUrl(url)
       if (!url) {
+        setIsValidatingUrl(false)
         setGitUrlError('Enter a repository URL.')
         return
       }
 
       const parsed = parseGitUrl(url)
       if (!parsed) {
+        setIsValidatingUrl(false)
         setGitUrlError(
           'This is not a GitHub or GitLab repository URL. Use one like https://github.com/owner/repository.'
         )
@@ -454,6 +469,7 @@ export function GitImportClone({
           query: { base_url: parsed.instanceUrl },
           throwOnError: false,
         })
+        if (overtaken()) return
 
         if (!result.data) {
           const status = result.response?.status
@@ -498,12 +514,13 @@ export function GitImportClone({
           updateSearchParams({ repo: url })
         }
       } catch (error) {
+        if (overtaken()) return
         setGitUrlError(
           `Could not read ${fullName}: ${getErrorMessage(error, 'the request failed')}`
         )
         setParsedPublicRepo(null)
       } finally {
-        setIsValidatingUrl(false)
+        if (!overtaken()) setIsValidatingUrl(false)
       }
     },
     [gitUrl, mode, updateSearchParams]
