@@ -1184,6 +1184,8 @@ fn classify_lowercase(raw: &str) -> DeploymentFailureClassification {
     }
     if failed_job_id(raw) == Some("deploy_container")
         && super::root_only_image::is_annotated(executor_error)
+        // Docker's own word on why it stopped is the stronger one.
+        && !executor_error.contains("oomkilled")
     {
         return make(S::Runtime, C::ImageNeedsRoot);
     }
@@ -3376,6 +3378,9 @@ mod tests {
         let inner = "Container keeps restarting during startup [image_needs_root] (restarted 6 times; last exit: exit code 1)";
         let reason = wrapped("deploy_container", inner);
         assert_class(&reason, S::Runtime, C::ImageNeedsRoot);
+        // Out of memory is Docker's own finding, and the stronger one.
+        let killed = reason.replace("exit code 1)", "OOMKilled (exit code 137))");
+        assert_class(&killed, S::Resource, C::OutOfMemory);
         let info = describe_failure(Some(&reason), Some(7)).unwrap();
         assert_eq!(info.title, "Image needs to start as root");
         assert!(info.remediation.contains("nginxinc/nginx-unprivileged"));

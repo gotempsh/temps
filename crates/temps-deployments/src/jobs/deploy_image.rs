@@ -1589,7 +1589,7 @@ impl DeployImageJob {
                 .await;
         }
         let Some(binary) = detect_exec_eperm(exit_code, &logs) else {
-            if !root_only_image::needs_root_to_start(&logs) {
+            if !root_only_image::needs_root_to_start(exit_code, &logs) {
                 return None;
             }
             let _ = self

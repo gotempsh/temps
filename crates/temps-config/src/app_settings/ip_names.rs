@@ -77,12 +77,46 @@ pub fn respelled_in_zone(zone: &str, host: &str) -> Option<String> {
 /// Whether `domain` is a name of one of the services for an address the
 /// internet cannot reach (`192-168-1-20.sslip.io`): a private network, a
 /// tailnet, this computer. It resolves everywhere and opens only inside.
+///
+/// What counts is the address the service answers with, which is not always
+/// the one the name was written for (`apps-1.10.0.0.4.sslip.io` is
+/// `1.10.0.0`).
 pub fn names_inside_address(domain: &str) -> bool {
     let address = ip_name_service(domain)
         .and_then(|service| domain.strip_suffix(service)?.strip_suffix('.'))
-        .and_then(trailing_address)
-        .map(|(_, address, _)| address);
+        .and_then(answered_address);
     address.is_some_and(|ip| address_scope(IpAddr::V4(ip)) != AddressScope::Public)
+}
+
+/// The address the services answer `name` with: the leftmost four numbers
+/// from 0 to 255 joined by dots only, or by dashes only.
+fn answered_address(name: &str) -> Option<Ipv4Addr> {
+    std::iter::once(0)
+        .chain(name.match_indices(['.', '-']).map(|(at, _)| at + 1))
+        .filter_map(|start| name.get(start..))
+        .find_map(|rest| four_numbers(rest, '.').or_else(|| four_numbers(rest, '-')))
+}
+
+/// The four numbers `text` starts with, joined by `separator`.
+fn four_numbers(text: &str, separator: char) -> Option<Ipv4Addr> {
+    let mut parts = text.splitn(4, separator);
+    let mut octet = |last: bool| -> Option<u8> {
+        let part = parts.next()?;
+        let part = if last {
+            part.split(['.', '-']).next()?
+        } else {
+            part
+        };
+        // `parse` alone would take `+1`.
+        (part.len() <= 3 && part.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| part.parse().ok())?
+    };
+    Some(Ipv4Addr::new(
+        octet(false)?,
+        octet(false)?,
+        octet(false)?,
+        octet(true)?,
+    ))
 }
 
 /// How the names of the services end.
@@ -123,6 +157,10 @@ mod tests {
             "apps.172-16-0-9.nip.io",
             "100-64-0-7.sslip.io",
             "127-0-0-1.sslip.io",
+            "app-10-9-8-7.traefik.me",
+            "apps-1.10-9-8-7.sslip.io",
+            "10-9-8-7.apps.sslip.io",
+            "10-9-8-7.203.0.113.7.sslip.io",
         ] {
             assert!(names_inside_address(inside), "{inside}");
         }
@@ -132,6 +170,11 @@ mod tests {
             "apps.example.com",
             "192-168-1-20.example.com",
             "x.sslip.io",
+            // The services read the leftmost numbers: 1.192.168.1.
+            "apps-1.192.168.1.20.sslip.io",
+            "10.0.0.sslip.io",
+            "10.0-0.4.sslip.io",
+            "10.0.0.400.sslip.io",
         ] {
             assert!(!names_inside_address(other), "{other}");
         }

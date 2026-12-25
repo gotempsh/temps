@@ -17,8 +17,9 @@ use super::entrypoint_capability::FAILURE_PREFIXES;
 
 const MARKER: &str = "[image_needs_root]";
 
-/// The refusal is what ended the container, so it is among its last words.
-const LAST_LINES: usize = 10;
+/// How the kernel ends a container that ran out of memory (128 + SIGKILL):
+/// nothing it printed is why it stopped.
+const KILLED: i32 = 137;
 
 /// What a program that hands over to another user was refused. All of them
 /// need a capability only root with the default set has.
@@ -39,17 +40,21 @@ pub const LOG_LINE: &str = "The image starts as root to change file ownership or
      nginxinc/nginx-unprivileged instead of nginx), or set the ownership and a USER in the image.";
 
 /// Whether the container stopped because it was refused changing file
-/// ownership or switching user.
-pub fn needs_root_to_start(logs: &str) -> bool {
-    logs.lines()
-        .rev()
-        .filter(|line| !line.trim().is_empty())
-        .take(LAST_LINES)
-        .map(str::to_ascii_lowercase)
-        .any(|line| {
-            line.contains("operation not permitted")
-                && REFUSED.iter().any(|refused| line.contains(refused))
-        })
+/// ownership or switching user: the refusal is the last thing it said. An
+/// entrypoint may ignore one and go on, and what it says after that is why
+/// it stopped.
+pub fn needs_root_to_start(exit_code: Option<i32>, logs: &str) -> bool {
+    exit_code != Some(KILLED)
+        && logs
+            .lines()
+            .rev()
+            .map(|line| line.trim().to_ascii_lowercase())
+            // Apache adds a notice with its command line after the error.
+            .find(|line| !line.is_empty() && !line.contains("notice]"))
+            .is_some_and(|line| {
+                line.contains("operation not permitted")
+                    && REFUSED.iter().any(|refused| line.contains(refused))
+            })
 }
 
 /// Put the annotation right after the fixed failure prefix, ahead of any text
@@ -88,7 +93,7 @@ mod tests {
             "chmod: /run/postgresql: Operation not permitted\nerror: failed switching to 'postgres': operation not permitted\n\n",
             "[unixd:alert] (1)Operation not permitted: AH02156: setgid: unable to set group id to Group 82\n[core:notice] Command line: 'httpd -D FOREGROUND'",
         ] {
-            assert!(needs_root_to_start(logs), "{logs}");
+            assert!(needs_root_to_start(Some(1), logs), "{logs}");
         }
     }
 
@@ -102,15 +107,16 @@ mod tests {
             "sh: /app/server: Operation not permitted",
             // Mentioned, not refused.
             "chown: done",
+            // Ignored by the entrypoint: something else ended it.
+            "chown: /data: Operation not permitted\nDATABASE_URL is required",
         ] {
-            assert!(!needs_root_to_start(logs), "{logs}");
+            assert!(!needs_root_to_start(Some(1), logs), "{logs}");
         }
-        // It went on for long after the refusal: something else ended it.
-        let later = format!(
-            "chown: /data: Operation not permitted\n{}",
-            "listening\n".repeat(LAST_LINES)
-        );
-        assert!(!needs_root_to_start(&later));
+        // Killed for its memory, whatever it said last.
+        assert!(!needs_root_to_start(
+            Some(137),
+            "chown: /data: Operation not permitted"
+        ));
     }
 
     #[test]
