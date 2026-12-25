@@ -244,7 +244,7 @@ The command waits for the deployment to finish, which also needs the `deployment
 | Code | Meaning |
 |------|---------|
 | `0` | The deployment succeeded, or was started with `--no-wait` |
-| `1` | It failed, it was still running when the wait timed out, or it was never started |
+| `1` | It failed or was never started, or the wait timed out: the last status that could be read was not a final one, or a triggered Git deployment had not appeared yet. After a timeout it may still finish: check it before you deploy again |
 | `3` | It was started, but its status could not be read, so its outcome is unknown. It may still succeed: check it before you deploy again. Usually the API key lacks `deployments:read`, or an older server refuses it to a key limited to one environment |
 
 ---
