@@ -89,8 +89,9 @@ pub fn database_preview_sql(owner: &str) -> String {
     let objects = ADOPT_DATABASE_OBJECTS
         .trim_end()
         .trim_end_matches(';')
-        .replace("$1", &literal(owner))
-        .replace("$2", "'preview'");
+        .replace("$2", "'preview'")
+        // Last, so nothing in the owner's name is replaced again.
+        .replace("$1", &literal(owner));
     // An extension the login installed itself is its own to update, which can
     // only be in a database it already owns.
     let previous = literal(owner);
@@ -126,6 +127,12 @@ mod tests {
         assert_eq!(literal("it's"), "E'it\\'s'");
         assert_eq!(literal("back\\'slash"), "E'back\\\\\\'slash'");
         assert!(server_preview_sql(&["a", "b'c"]).contains("ARRAY[E'a', E'b\\'c']::text[]"));
+        // A name that looks like one of the query's own placeholders.
+        let placeholder = database_preview_sql("a $2 $1");
+        assert_eq!(
+            placeholder,
+            database_preview_sql("benign").replace("E'benign'", "E'a $2 $1'")
+        );
     }
 
     #[test]

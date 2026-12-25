@@ -209,7 +209,7 @@ fn operations() -> Vec<(Value, BTreeMap<&'static str, Handling>)> {
 
 /// Text that would do something if a shell, psql, libpq or `docker exec`
 /// interpreted any of it.
-const PAYLOADS: [&str; 15] = [
+const PAYLOADS: [&str; 16] = [
     "$(touch pwned)",
     "`touch pwned`",
     "x'; touch pwned; '",
@@ -218,6 +218,8 @@ const PAYLOADS: [&str; 15] = [
     "\\! touch pwned",
     // Ends an `E''` literal that escapes only one of the two.
     "x\\'; SELECT 1 --",
+    // A statement's own placeholders.
+    "$1 $2; SELECT 1 --",
     "-c",
     "--command=SELECT 1",
     "x\ntouch pwned",
