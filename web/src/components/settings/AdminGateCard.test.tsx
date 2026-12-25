@@ -5,12 +5,17 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
+  act,
   cleanup,
   fireEvent,
   render as mount,
   screen,
+  waitFor,
+  within,
 } from '@testing-library/react'
+import { MemoryRouter } from 'react-router'
 import { installBrowserWindow } from '@/test/dom'
+import { jsonResponse, mockApi } from '@/test/fetch-mock'
 import { getAdminGateOptions } from '@/api/client/@tanstack/react-query.gen'
 import type { AdminGateResponse } from '@/api/client/types.gen'
 import { AdminGateCard } from './AdminGateCard'
@@ -123,7 +128,9 @@ describe('AdminGateCard hostname shortcut', () => {
     queryClient.setQueryData(getAdminGateOptions().queryKey, gate)
     return mount(
       <QueryClientProvider client={queryClient}>
-        <AdminGateCard />
+        <MemoryRouter>
+          <AdminGateCard />
+        </MemoryRouter>
       </QueryClientProvider>
     )
   }
@@ -157,5 +164,54 @@ describe('AdminGateCard hostname shortcut', () => {
       (screen.getByLabelText('Allowed IPs / CIDRs') as HTMLTextAreaElement)
         .value
     ).toBe('10.0.0.0/8')
+  })
+
+  test('asks for the second factor when the server wants one, then saves', async () => {
+    setUrl('https://console.example.com/settings/security')
+    const saves: unknown[] = []
+    let verified = false
+    mockApi({
+      'POST /auth/step-up': () => {
+        verified = true
+        return jsonResponse({ expires_at: '2030-01-01T00:00:00Z' })
+      },
+      'PATCH /admin/gate-settings': async (request: Request) => {
+        const body = (await request.json()) as Record<string, unknown>
+        saves.push(body)
+        return verified
+          ? jsonResponse({ ...openGate, ...body, source: 'db' })
+          : jsonResponse(
+              {
+                title: 'Additional Verification Required',
+                error_code: 'STEP_UP_REQUIRED',
+                mfa_setup_required: false,
+              },
+              428
+            )
+      },
+    })
+    mountCard(openGate)
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole('button', {
+          name: 'Only answer on console.example.com',
+        })
+      )
+    })
+    const dialog = await waitFor(() => screen.getByRole('dialog'))
+    await act(async () => {
+      fireEvent.change(dialog.querySelector('input')!, {
+        target: { value: '123456' },
+      })
+    })
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole('button', { name: /verify/i }))
+    })
+    await waitFor(() => expect(saves).toHaveLength(2))
+    expect(saves[1]).toEqual({
+      allowed_ips: [],
+      allowed_hosts: ['console.example.com'],
+      trust_forwarded_for: false,
+    })
   })
 })

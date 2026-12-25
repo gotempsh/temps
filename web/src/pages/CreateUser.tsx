@@ -43,6 +43,7 @@ import {
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { isApprovalRequired } from '@/lib/approvals'
+import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
 import {
   PASSWORD_REQUIREMENTS,
   generateCompliantPassword,
@@ -50,6 +51,7 @@ import {
   passwordSchema,
 } from '@/lib/password-policy'
 import { Callout } from '@temps-sdk/ds'
+import { problemDetail } from '@/lib/api-problem'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -194,9 +196,18 @@ export function CreateUser() {
     },
   })
 
+  const { handleSensitiveActionError, verificationDialog } =
+    useSensitiveActionVerification()
   const createUser = useMutation({
     ...createUserMutation(),
     meta: { errorTitle: 'Failed to create user' },
+    onError: (error, variables) => {
+      if (handleSensitiveActionError(error, () => createUser.mutate(variables)))
+        return
+      toast.error('Failed to create user', {
+        description: problemDetail(error, 'Check the details and try again.'),
+      })
+    },
     onSuccess: async (createdUser) => {
       const teamAssignment = pendingTeamAssignment.current
       if (teamAssignment) {
@@ -285,6 +296,8 @@ export function CreateUser() {
 
   return (
     <div className="space-y-6">
+      {/* Outside the form: the dialog submits a form of its own. */}
+      {verificationDialog}
       <div className="space-y-1">
         <Button type="button" variant="ghost" size="sm" asChild>
           <Link to="/settings/users">

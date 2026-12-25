@@ -309,6 +309,34 @@ describe('BlobClient', () => {
       );
     });
 
+    it('should keep a numeric first folder of a pathname', async () => {
+      const client = new BlobClient();
+      mockFetch.mockResolvedValueOnce(createMockResponse({}));
+
+      await client.del('2024/q1.csv');
+
+      expect(mockFetch).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          body: JSON.stringify({ pathnames: ['2024/q1.csv'] }),
+        })
+      );
+    });
+
+    it('should strip the project id from a blob URL', async () => {
+      const client = new BlobClient();
+      mockFetch.mockResolvedValueOnce(createMockResponse({}));
+
+      await client.del(['/api/blob/123/2024/q1.csv', `${TEST_API_URL}/api/blob/123/2024/q1.csv`]);
+
+      expect(mockFetch).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          body: JSON.stringify({ pathnames: ['2024/q1.csv', '2024/q1.csv'] }),
+        })
+      );
+    });
+
     it('should handle empty array gracefully', async () => {
       const client = new BlobClient();
 
@@ -388,6 +416,19 @@ describe('BlobClient', () => {
         `${TEST_API_URL}/api/blob/folder/file.txt`,
         expect.any(Object)
       );
+    });
+
+    it('should keep a numeric first folder of a pathname', async () => {
+      const client = new BlobClient({ projectId: 7 });
+      mockFetch.mockResolvedValueOnce(createHeadResponse({ 'content-type': 'text/csv' }));
+
+      const result = await client.head('2024/q1.csv');
+
+      expect(mockFetch).toHaveBeenCalledWith(
+        `${TEST_API_URL}/api/blob/7/2024/q1.csv`,
+        expect.any(Object)
+      );
+      expect(result.pathname).toBe('2024/q1.csv');
     });
   });
 
@@ -538,6 +579,18 @@ describe('BlobClient', () => {
         expect((error as BlobError).code).toBe('NOT_FOUND');
         expect((error as BlobError).status).toBe(404);
       }
+    });
+
+    it('should keep a numeric first folder of a pathname', async () => {
+      const client = new BlobClient({ projectId: 7 });
+      mockFetch.mockResolvedValueOnce(createMockResponse('a,b'));
+
+      await client.download('2024/q1.csv');
+
+      expect(mockFetch).toHaveBeenCalledWith(
+        `${TEST_API_URL}/api/blob/7/2024/q1.csv`,
+        expect.any(Object)
+      );
     });
   });
 

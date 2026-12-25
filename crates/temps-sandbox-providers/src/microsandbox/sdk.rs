@@ -1679,6 +1679,13 @@ impl SandboxProvider for MicrosandboxSandboxProvider {
         self.probe().is_ok()
     }
 
+    async fn default_image(
+        &self,
+        _config: &SandboxCreateConfig,
+    ) -> Result<Option<crate::DefaultImage>, AgentError> {
+        Ok(Some(crate::DefaultImage::of_release(DEFAULT_IMAGE)))
+    }
+
     async fn image_status(&self) -> Result<(bool, String), AgentError> {
         // Images are pulled per sandbox by the SDK; there is no build step.
         Ok((self.is_available().await, DEFAULT_IMAGE.to_string()))

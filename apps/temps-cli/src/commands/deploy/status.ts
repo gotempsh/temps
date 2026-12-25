@@ -2,12 +2,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { requireAuth } from '../../config/store.js'
-import { setupClient, client } from '../../lib/api-client.js'
-import { requireProjectSlug } from '../../config/resolve-project.js'
-import { getDeployment, getProjectBySlug } from '../../api/sdk.gen.js'
+import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
+import { resolveProjectFlag } from '../../lib/project-id.js'
+import { getDeployment } from '../../api/sdk.gen.js'
 import type { DeploymentResponse } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
-import { newline, header, icons, json, colors, info, formatDate } from '../../ui/output.js'
+import { newline, header, icons, json, colors, formatDate } from '../../ui/output.js'
 import { detailsTable, statusBadge } from '../../ui/table.js'
 
 interface StatusOptions {
@@ -20,27 +20,11 @@ export async function status(options: StatusOptions): Promise<void> {
   await requireAuth()
   await setupClient()
 
-  const resolved = await requireProjectSlug(options.project)
-
-  if (resolved.source !== 'flag') {
-    info(`Using project ${colors.bold(resolved.slug)} (from ${resolved.source})`)
-  }
-
   if (!options.deploymentId) {
     throw new Error('Deployment ID is required. Use: temps deployments status --deployment-id <id>')
   }
 
-  // Get project ID from slug
-  const { data: projectData, error: projectError } = await getProjectBySlug({
-    client,
-    path: { slug: resolved.slug },
-  })
-
-  if (projectError || !projectData) {
-    throw new Error(`Project "${resolved.slug}" not found`)
-  }
-
-  const projectId = projectData.id
+  const { id: projectId } = await resolveProjectFlag(options.project)
   const depId = parseInt(options.deploymentId, 10)
 
   if (isNaN(depId)) {
@@ -48,11 +32,14 @@ export async function status(options: StatusOptions): Promise<void> {
   }
 
   const deployment = await withSpinner('Fetching deployment status...', async () => {
-    const { data, error } = await getDeployment({
+    const { data, error, response } = await getDeployment({
       client,
       path: { project_id: projectId, deployment_id: depId },
     })
 
+    if (response?.status === 403) {
+      throw new Error(`Could not read deployment #${depId}: ${getErrorMessage(error)}`)
+    }
     if (error || !data) {
       throw new Error(`Deployment #${depId} not found`)
     }

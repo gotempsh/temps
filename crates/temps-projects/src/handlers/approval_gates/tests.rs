@@ -72,6 +72,10 @@ fn default_gate(enabled: Option<bool>, asks: usize) -> (ApprovalGate, Arc<Record
     for _ in 0..asks {
         db = db.append_query_results([enabled.map(settings_row).into_iter().collect::<Vec<_>>()]);
     }
+    gate_over(db)
+}
+
+fn gate_over(db: MockDatabase) -> (ApprovalGate, Arc<Recorded>) {
     let authorizer: Arc<dyn SensitiveActionAuthorizer> = Arc::new(
         DefaultSensitiveActionAuthorizer::new(Arc::new(db.into_connection())),
     );
@@ -281,7 +285,17 @@ fn code(problem: &Problem) -> Option<&str> {
 async fn with_approvals_off_the_compose_policy_change_is_let_through_for_every_caller() {
     for stored in [None, Some(false)] {
         for (who, auth, _) in callers() {
-            let (gate, recorded) = default_gate(stored, 1);
+            // A credential without a person also needs
+            // `require_mfa_for_sensitive_actions` off, which a fresh install
+            // has: it stores no settings.
+            let (gate, recorded) = gate_over(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([stored
+                        .map(settings_row)
+                        .into_iter()
+                        .collect::<Vec<_>>()])
+                    .append_query_results([Vec::<temps_entities::settings::Model>::new()]),
+            );
             let _: temps_core::Clearance = compose_security_policy(
                 call(
                     &gate,
@@ -1182,6 +1196,21 @@ fn every_gated_handler_asks_after_its_guards_and_before_it_writes() {
     }
 }
 
+/// Nobody is asked to approve a deployment that a plugin refuses.
+#[test]
+fn a_pipeline_is_checked_for_its_sources_before_it_is_held() {
+    let handlers = include_str!("../handlers.rs");
+    let start = handlers
+        .find("pub async fn trigger_project_pipeline(")
+        .expect("the handler");
+    let body = &handlers[start..];
+    let checked = body.find(".check_pipeline_sources(").expect("the check");
+    let held = body
+        .find("approval_gates::deploy_to_protected_environment(")
+        .expect("the approval");
+    assert!(checked < held);
+}
+
 /// The two handlers that can hold a creation tell the project service the
 /// gate let it through; nothing else does.
 #[test]
@@ -1321,6 +1350,24 @@ fn an_approved_request_uses_its_requesters_databases_and_git_account() {
     ] {
         let body = body_of(handler);
         assert!(body.find(ATTACH) < body.find(gate), "{handler}");
+    }
+    // So is an image that may not run.
+    for (handler, check, gate) in [
+        (
+            "create_project",
+            ".check_new_managed_services(&requested_services).await.map_err(Problem::from)?;",
+            "approval_gates::create_project(",
+        ),
+        (
+            "create_project_from_template",
+            ".check_new_template_service(&service,&TemplateRuntimeOverrides::from(&request))\
+             .await.map_err(Problem::from)?;",
+            "approval_gates::create_project_from_template(",
+        ),
+    ] {
+        let body = body_of(handler);
+        let checked = body.find(check);
+        assert!(checked.is_some() && checked < body.find(gate), "{handler}");
     }
     // A template is forked with the connection, which takes writing through it.
     let body = body_of("create_project_from_template");

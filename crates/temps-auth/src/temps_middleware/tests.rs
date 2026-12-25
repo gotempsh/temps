@@ -1095,7 +1095,7 @@ mod page_ticket_http {
         let token = state.cookie_crypto.decrypt(&sealed).expect("session token");
         let session = state
             .auth_service
-            .verify_session_details(&token)
+            .verify_session_details(&token, crate::session_idle::SessionUse::Person)
             .await
             .expect("the session is valid");
         let page = page_path(

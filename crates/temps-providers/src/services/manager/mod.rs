@@ -19,6 +19,7 @@ mod env_overrides;
 mod env_vars;
 mod health;
 mod healthcheck;
+mod image_source;
 #[cfg(test)]
 pub(crate) use healthcheck::HEALTHCHECK_REGISTRY_TEST_LOCK;
 pub(crate) use healthcheck::{HEALTHCHECK_CHANNEL, HEALTHCHECK_WRITES};

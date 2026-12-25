@@ -323,6 +323,13 @@ impl ProjectService {
         } = creation;
         // Input that is invalid on its face is refused before anything is read.
         validate_storage_aliases(&request)?;
+        self.check_new_git_project(
+            &request.source_type,
+            request.hosting,
+            &request.preset,
+            request.preset_config.as_ref(),
+        )
+        .await?;
         super::creation_clearance::require_creation_clearance(
             self.db.as_ref(),
             &request.name,
@@ -1123,7 +1130,13 @@ impl ProjectService {
                 .map_err(|error| invalid(error.to_string()))?;
             self.external_service_manager
                 .validate_create_request(request)
-                .map_err(|error| invalid(error.to_string()))?;
+                .await
+                .map_err(|error| match error {
+                    temps_providers::ExternalServiceError::SourceRefused(refusal) => {
+                        ProjectError::SourceRefused(refusal)
+                    }
+                    error => invalid(error.to_string()),
+                })?;
             match self
                 .external_service_manager
                 .get_service_by_name(&request.name)
@@ -1588,6 +1601,7 @@ impl ProjectService {
             // environment tracks main_branch).
             target_environment_id: None,
             recovery_of_deployment_id: None,
+            continues_deployment_id: None,
             commits: Vec::new(),
             clearance: temps_core::QueuedClearance::Settled,
         };
@@ -1613,7 +1627,8 @@ impl ProjectService {
 /// The project error for a managed service that could not be created for
 /// project `project_id`. A name another request took after the check made
 /// before the project was created is the same 409 conflict that check
-/// reports; anything else is a failed creation.
+/// reports, and an image that may not run is refused as it is anywhere else;
+/// anything else is a failed creation.
 pub(super) fn managed_service_creation_error(
     project_id: i32,
     project_name: &str,
@@ -1629,6 +1644,9 @@ pub(super) fn managed_service_creation_error(
             service_name: service_name.to_string(),
             existing_service_id,
         },
+        temps_providers::ExternalServiceError::SourceRefused(refusal) => {
+            ProjectError::SourceRefused(refusal)
+        }
         error => ProjectError::ManagedServiceCreationFailed {
             project_id,
             service_name: service_name.to_string(),

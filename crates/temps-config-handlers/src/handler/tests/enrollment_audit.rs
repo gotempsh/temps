@@ -129,7 +129,7 @@ async fn minting_an_enrollment_token_is_recorded_without_the_token() {
     let (status, body) = send(
         db.clone(),
         audit.clone(),
-        temps_auth::AuthContext::new_session(user.clone(), temps_auth::Role::Admin),
+        temps_auth::AuthContext::new_persisted_session(user.clone(), temps_auth::Role::Admin, 1),
         "POST",
         "/settings/enrollment-tokens",
         r#"{"max_uses":3,"ttl_secs":600,"bound_node_name":"worker-7"}"#,

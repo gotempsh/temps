@@ -175,6 +175,7 @@ impl PostgresUpgradeService {
                     reason,
                 })?;
         validate_configured_source_image(&req, &configured_image)?;
+        self.lifecycle.check_target_image(&req.to_image).await?;
 
         // 4. Defensive concurrency check. The partial-unique index is the
         //    real lock; this just turns the race into a typed 409.
@@ -659,6 +660,7 @@ fn pg_upgrade_failure_code(error: &PostgresUpgradeError) -> OperationFailureCode
         | PostgresUpgradeError::WrongServiceType { .. }
         | PostgresUpgradeError::ServiceConfiguration { .. }
         | PostgresUpgradeError::ImportedService { .. }
+        | PostgresUpgradeError::SourceRefused(_)
         | PostgresUpgradeError::WorkerNodeService { .. }
         | PostgresUpgradeError::NoDefaultS3Source { .. } => {
             OperationFailureCode::InvalidConfiguration
@@ -718,6 +720,13 @@ mod tests {
 
     #[async_trait]
     impl PostgresContainerLifecycle for StubLifecycle {
+        async fn check_target_image(
+            &self,
+            _image: &str,
+        ) -> Result<(), temps_core::WorkloadSourceError> {
+            Ok(())
+        }
+
         async fn container_name(&self, service_id: i32) -> Result<String, String> {
             Ok(format!("postgres-{service_id}"))
         }
@@ -1179,6 +1188,13 @@ mod tests {
 
     #[async_trait]
     impl PostgresContainerLifecycle for ImportedLifecycle {
+        async fn check_target_image(
+            &self,
+            _image: &str,
+        ) -> Result<(), temps_core::WorkloadSourceError> {
+            Ok(())
+        }
+
         async fn container_name(&self, service_id: i32) -> Result<String, String> {
             StubLifecycle.container_name(service_id).await
         }
@@ -1213,6 +1229,13 @@ mod tests {
 
     #[async_trait]
     impl PostgresContainerLifecycle for UpgradedLifecycle {
+        async fn check_target_image(
+            &self,
+            _image: &str,
+        ) -> Result<(), temps_core::WorkloadSourceError> {
+            Ok(())
+        }
+
         async fn container_name(&self, service_id: i32) -> Result<String, String> {
             StubLifecycle.container_name(service_id).await
         }
@@ -1387,6 +1410,78 @@ mod tests {
                 .status_code
                 .as_u16(),
             409
+        );
+    }
+
+    /// The new image is asked about before anything is written: this mock
+    /// answers the lookup of the service and nothing else.
+    #[tokio::test]
+    async fn an_upgrade_to_an_image_a_plugin_refuses_writes_nothing() {
+        struct RefusesImage;
+
+        #[async_trait]
+        impl PostgresContainerLifecycle for RefusesImage {
+            async fn check_target_image(
+                &self,
+                image: &str,
+            ) -> Result<(), temps_core::WorkloadSourceError> {
+                Err(temps_core::WorkloadSourceError::Refused {
+                    reason: format!("{image} is not approved"),
+                })
+            }
+            async fn container_name(&self, service_id: i32) -> Result<String, String> {
+                StubLifecycle.container_name(service_id).await
+            }
+            async fn connection_params(
+                &self,
+                service_id: i32,
+            ) -> Result<PostgresConnection, String> {
+                StubLifecycle.connection_params(service_id).await
+            }
+            async fn docker_image(&self, service_id: i32) -> Result<String, String> {
+                StubLifecycle.docker_image(service_id).await
+            }
+            async fn stop_and_remove(&self, service_id: i32) -> Result<(), String> {
+                panic!("service {service_id} must keep its container")
+            }
+            async fn create_and_start(&self, service_id: i32, _: &str) -> Result<(), String> {
+                panic!("service {service_id} must not get a new container")
+            }
+            async fn set_docker_image(&self, service_id: i32, _: &str) -> Result<(), String> {
+                panic!("service {service_id} must keep its image")
+            }
+        }
+
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![postgres_row(None, None)]])
+                .into_connection(),
+        );
+        let logs = tempfile::tempdir().expect("create log tempdir");
+        let service = PostgresUpgradeService::new(
+            db,
+            Arc::new(DockerHandle::available(Arc::new(
+                bollard::Docker::connect_with_local_defaults()
+                    .expect("construct Docker client without contacting daemon"),
+            ))),
+            Arc::new(StubProvider),
+            Arc::new(RefusesImage),
+            Arc::new(LogService::new(logs.path().to_path_buf())),
+        );
+        let error = service
+            .start_major_upgrade(sample_request())
+            .await
+            .expect_err("the image must be refused");
+        assert!(
+            matches!(&error, PostgresUpgradeError::SourceRefused(refusal)
+                if refusal.to_string() == "gotempsh/postgres-walg:17-bookworm is not approved"),
+            "{error}"
+        );
+        assert_eq!(
+            temps_core::problemdetails::Problem::from(error)
+                .status_code
+                .as_u16(),
+            422
         );
     }
 

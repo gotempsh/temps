@@ -53,7 +53,13 @@ impl TempsPlugin for ImageAutomationPlugin {
     ) -> Pin<Box<dyn Future<Output = Result<(), PluginError>> + Send + 'a>> {
         Box::pin(async move {
             let db = context.require_service::<DatabaseConnection>();
-            context.register_service(Arc::new(ImageSourceService::new(db)));
+            let workload_sources = context
+                .require_service::<temps_core::WorkloadSources>()
+                .as_ref()
+                .clone();
+            context.register_service(Arc::new(
+                ImageSourceService::new(db).with_workload_sources(workload_sources),
+            ));
 
             debug!("Image automation plugin services registered successfully");
             Ok(())

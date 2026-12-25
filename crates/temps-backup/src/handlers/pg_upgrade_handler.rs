@@ -179,6 +179,7 @@ pub struct PgUpgradeLogResponse {
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 409, description = "An upgrade is already running for this service"),
         (status = 412, description = "No default S3 source configured"),
+        (status = 422, description = "A plugin does not allow this image for a managed service; nothing was changed", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal error")
     ),
     security(("bearer_auth" = []))
