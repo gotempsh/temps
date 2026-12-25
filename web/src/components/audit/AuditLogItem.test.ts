@@ -109,3 +109,27 @@ describe('project group audit presentation', () => {
     expect(deleted).not.toContain('href="/p/commerce"')
   })
 })
+
+describe('container access audit presentation', () => {
+  test('shows a refused command as a container event, by the token that asked', () => {
+    const rendered = renderRow({
+      id: 5,
+      operation_type: 'CONTAINER_COMMAND',
+      audit_date: '1970-01-01T00:00:00Z',
+      data: {
+        auth_source: 'deployment_token',
+        credential_id: 4,
+        container_id: 'replica-1',
+        outcome: 'refused',
+        reason: 'Container Exec Disabled',
+      },
+    })
+    expect(categorize('CONTAINER_COMMAND')).toBe('container')
+    expect(categorize('CONTAINER_TERMINAL')).toBe('container')
+    expect(rendered).toContain(
+      'Was refused a command in container replica-1 (Container Exec Disabled)'
+    )
+    expect(rendered).toContain('Deployment token')
+    expect(rendered).toContain('Token #4')
+  })
+})
