@@ -118,6 +118,7 @@ const FAILURE_STATUSES = ['failed', 'error', 'cancelled', 'stopped']
 const SUCCESS_STATUSES = ['success', 'completed', 'deployed']
 const TERMINAL_STATUSES = [...SUCCESS_STATUSES, ...FAILURE_STATUSES]
 const FAILED_JOB_STATUSES = ['failure', 'cancelled']
+const REQUEST_TIMEOUT_MS = 30_000
 
 /** The answer's own explanation: a Problem's `detail`, or the start of the body. */
 function apiError(status: number, body: string): string {
@@ -354,12 +355,19 @@ export function DeploymentWatcher({
     return () => clearTimeout(timer)
   }, [result, onComplete])
 
+  // One read of the deployment. A connection that stops answering ends with
+  // the time left to wait, or sooner, so that the next poll can ask again.
+  const read = useCallback((path = '') => {
+    const left = startTime + timeoutSecs * 1000 - Date.now()
+    return fetch(`${apiUrl}/projects/${projectId}/deployments/${deploymentId}${path}`, {
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal: AbortSignal.timeout(Math.max(1, Math.min(REQUEST_TIMEOUT_MS, left))),
+    })
+  }, [apiUrl, apiKey, projectId, deploymentId, startTime, timeoutSecs])
+
   // Fetch jobs helper
   const fetchJobs = useCallback(async (currentJobStates: Map<string, JobState>): Promise<Map<string, JobState>> => {
-    const jobsRes = await fetch(
-      `${apiUrl}/projects/${projectId}/deployments/${deploymentId}/jobs`,
-      { headers: { Authorization: `Bearer ${apiKey}` } }
-    )
+    const jobsRes = await read('/jobs')
 
     if (!jobsRes.ok) return currentJobStates
 
@@ -380,10 +388,7 @@ export function DeploymentWatcher({
       // Fetch logs for jobs that have started
       if (job.status !== 'pending' && job.status !== 'queued') {
         try {
-          const logsRes = await fetch(
-            `${apiUrl}/projects/${projectId}/deployments/${deploymentId}/jobs/${job.id}/logs`,
-            { headers: { Authorization: `Bearer ${apiKey}` } }
-          )
+          const logsRes = await read(`/jobs/${job.id}/logs`)
 
           if (logsRes.ok) {
             const logsText = await logsRes.text()
@@ -411,7 +416,7 @@ export function DeploymentWatcher({
     }
 
     return newJobStates
-  }, [apiUrl, apiKey, projectId, deploymentId])
+  }, [read])
 
   // Main polling effect
   useEffect(() => {
@@ -423,10 +428,7 @@ export function DeploymentWatcher({
       while (!cancelled && Date.now() - startTime < timeoutMs) {
         try {
           // 1. Fetch deployment status
-          const deploymentRes = await fetch(
-            `${apiUrl}/projects/${projectId}/deployments/${deploymentId}`,
-            { headers: { Authorization: `Bearer ${apiKey}` } }
-          )
+          const deploymentRes = await read()
 
           let dep: DeploymentResponse | null = null
 

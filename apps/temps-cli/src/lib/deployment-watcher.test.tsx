@@ -6,7 +6,9 @@ import { PassThrough } from 'node:stream'
 import { render } from 'ink'
 import { DeploymentWatcher, fetchControlPlaneReach, formatDuration } from './deployment-watcher.js'
 
-async function watch(response: () => Response, jobs = () => Response.json({ jobs: [] })) {
+type Answer = () => Response | Promise<Response>
+
+async function watch(response: Answer, jobs: Answer = () => Response.json({ jobs: [] }), timeoutSecs = 4) {
   const paths: string[] = []
   const server = Bun.serve({
     port: 0,
@@ -26,7 +28,7 @@ async function watch(response: () => Response, jobs = () => Response.json({ jobs
   try {
     const result = await new Promise<{ success: boolean; error?: string; statusUnknown?: boolean }>((resolve) => {
       instance = render(<DeploymentWatcher projectId={7} deploymentId={42}
-        timeoutSecs={4} apiUrl={`http://127.0.0.1:${server.port}/api`}
+        timeoutSecs={timeoutSecs} apiUrl={`http://127.0.0.1:${server.port}/api`}
         apiKey="test-token" onComplete={resolve} />,
       { stdout: output as unknown as NodeJS.WriteStream, stderr: output as unknown as NodeJS.WriteStream, stdin: new PassThrough() as unknown as NodeJS.ReadStream, exitOnCtrlC: false, patchConsole: false })
     })
@@ -72,6 +74,17 @@ describe('deployment watcher HTTP polling', () => {
     )
     expect(result.error).toBe('Archive validation failed')
   })
+
+  test('a connection that stops answering does not outlast the timeout', async () => {
+    const silent = () => new Promise<Response>(() => {})
+    const stalledBody = () => new Response(new ReadableStream({ start: (body) => body.enqueue(new TextEncoder().encode('{')) }))
+    for (const status of [silent, stalledBody]) {
+      const { result } = await watch(status, undefined, 1)
+      expect(result).toEqual({ success: false, error: 'Timeout waiting for deployment to complete' })
+    }
+    const { result } = await watch(() => Response.json({ id: 42, status: 'completed' }), silent, 1)
+    expect(result.success).toBe(true)
+  }, 15_000)
 
   test('retries transient server errors and completes successfully', async () => {
     let attempts = 0
