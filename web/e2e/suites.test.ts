@@ -22,7 +22,7 @@ describe('e2e suites', () => {
   test('every spec is in a folder the suite reads', () => {
     const outside = readdirSync(import.meta.dir, { recursive: true })
       .map(String)
-      .filter((file) => file.endsWith('.spec.ts'))
+      .filter((file) => /\.spec\.tsx?$/.test(file))
       .filter(
         (file) => !['anonymous', 'authenticated'].includes(file.split(sep)[0])
       )

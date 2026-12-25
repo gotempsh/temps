@@ -122,7 +122,9 @@ test('analytics metric errors offer retry and recover', async ({ page }) => {
       ? route.fulfill({ status: 403, json: { detail: 'Metrics unavailable' } })
       : route.fulfill({ json: summary(42) })
   )
-  await page.goto(`/projects/${project.slug}/analytics`)
+  // Every environment, from the start: otherwise the page asks again by itself
+  // once it knows the environments, and recovers without the button.
+  await page.goto(`/projects/${project.slug}/analytics?env=all`)
   const traffic = page.getByRole('region', { name: 'Traffic', exact: true })
   const failure = traffic
     .getByRole('alert')
