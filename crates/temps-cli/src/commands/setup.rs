@@ -1834,6 +1834,11 @@ impl SetupCommand {
                 .map_err(|e| anyhow::anyhow!("Failed to create encryption service: {}", e))?,
         );
 
+        rt.block_on(crate::key_providers::store_first_data_key(
+            &data_dir,
+            db.clone(),
+            encryption_service.clone(),
+        ))?;
         print_success("Encryption key configured");
 
         let existing_app_settings = rt.block_on(load_existing_app_settings(db.as_ref()))?;
