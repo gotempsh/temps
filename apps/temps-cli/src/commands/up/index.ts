@@ -75,18 +75,21 @@ async function up(projectArg: string | undefined, options: UpOptions): Promise<v
   // Resolve project — check if already linked
   const resolved = await resolveProjectSlug(projectArg ?? options.project)
 
+  const wizardOptions = {
+    name: options.name,
+    preset: options.preset,
+    branch: options.branch,
+    manual: options.manual,
+    static: options.static,
+    staticDir: options.staticDir,
+    noServices: options.noServices,
+    wait: options.wait,
+    yes: options.yes,
+  }
+
   if (!resolved) {
     // No project linked — run the setup wizard
-    const result = await runSetupWizard({
-      name: options.name,
-      preset: options.preset,
-      branch: options.branch,
-      manual: options.manual,
-      static: options.static,
-      staticDir: options.staticDir,
-      noServices: options.noServices,
-      yes: options.yes,
-    })
+    const result = await runSetupWizard(wizardOptions)
 
     if (!result) {
       // Wizard was cancelled
@@ -141,14 +144,7 @@ async function up(projectArg: string | undefined, options: UpOptions): Promise<v
       info('Setting up a new project instead...')
       newline()
 
-      const result = await runSetupWizard({
-        name: options.name,
-        preset: options.preset,
-        branch: options.branch,
-        manual: options.manual,
-        noServices: options.noServices,
-        yes: options.yes,
-      })
+      const result = await runSetupWizard(wizardOptions)
 
       // Wizard (when not cancelled) already triggered the deploy and saved config.
       void result

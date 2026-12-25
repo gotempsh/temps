@@ -10,6 +10,7 @@ import { setupClient } from '../../lib/api-client.js'
 import { runWithApi, type MockRoute } from '../../lib/mock-api.js'
 import * as prompts from '../../ui/prompts.js'
 import * as localImage from '../deploy/deploy-local-image.js'
+import * as staticSite from '../deploy/deploy-static.js'
 import { registerUpCommand } from './index.js'
 import { detectPackageManager, matchesConnectionHost, runSetupWizard } from './setup-wizard.js'
 
@@ -158,7 +159,7 @@ describe('a setup that deploys nothing', () => {
 
 describe('the first deployment of a project the wizard creates', () => {
   /** Set up a project from a Git checkout; `status` answers for its deployment. */
-  async function setUp(status: MockRoute, extra: Record<string, MockRoute> = {}, staleProject?: string) {
+  async function setUp(status: MockRoute, extra: Record<string, MockRoute> = {}, staleProject?: string, args?: string[]) {
     const checkout = await mkdtemp(join(tmpdir(), 'temps-wizard-'))
     const before = process.cwd()
     try {
@@ -178,8 +179,8 @@ describe('the first deployment of a project the wizard creates', () => {
             await runSetupWizard({ name: 'shop', preset: 'nextjs', branch: 'main', noServices: true, yes: true })
           })
         },
-        staleProject
-          ? ['up', '--yes', '--name', 'shop', '--preset', 'nextjs', '--branch', 'main', '--no-services']
+        staleProject || args
+          ? ['up', '--yes', '--name', 'shop', '--preset', 'nextjs', '--branch', 'main', '--no-services', ...(args ?? [])]
           : ['wizard'],
         {
           'GET /git-connections': { connections: [{ id: 3, account_type: 'github', account_name: 'acme' }], total_count: 1 },
@@ -237,6 +238,39 @@ describe('the first deployment of a project the wizard creates', () => {
     expect((await setUp({ id: 42, status: 'failed' }, missing, 'old-shop')).exitCode).toBe(1)
     const unread = await setUp({ id: 42 }, { ...missing, 'GET /projects/7/last-deployment': forbidden }, 'old-shop')
     expect(unread.exitCode).toBe(3)
+  })
+
+  test('is only started with --no-wait, for a new and for a stale saved project', async () => {
+    const routes = {
+      'GET /projects/7/last-deployment': forbidden,
+      'GET /projects/by-slug/old-shop': () => Response.json({ title: 'Not Found' }, { status: 404 }),
+    }
+    for (const saved of [undefined, 'old-shop']) {
+      const run = await setUp(forbidden, routes, saved, ['--no-wait'])
+      expect(run.requests).toContain('POST /projects/7/trigger-pipeline')
+      expect(run.requests).not.toContain('GET /projects/7/last-deployment')
+      expect(run.stdout).toContain('Deployment running in background')
+      expect(run.exitCode).toBe(0)
+    }
+  })
+
+  test('hands --no-wait to the static and the local image deploy', async () => {
+    const site = spyOn(staticSite, 'deployStatic').mockResolvedValue(undefined)
+    const image = spyOn(localImage, 'deployLocalImage').mockResolvedValue(undefined)
+    const stale = { 'GET /projects/by-slug/old-shop': () => Response.json({ title: 'Not Found' }, { status: 404 }) }
+    try {
+      for (const saved of [undefined, 'old-shop']) {
+        await setUp(forbidden, stale, saved, ['--static', '--static-dir', '.', '--no-wait'])
+        expect(site.mock.lastCall?.[0]).toMatchObject({ project: 'shop', wait: false })
+        await setUp(forbidden, stale, saved, ['--manual', '--preset', 'dockerfile', '--no-wait'])
+        expect(image.mock.lastCall?.[0]).toMatchObject({ project: 'shop', wait: false })
+      }
+      expect(site).toHaveBeenCalledTimes(2)
+      expect(image).toHaveBeenCalledTimes(2)
+    } finally {
+      site.mockRestore()
+      image.mockRestore()
+    }
   })
 
   test('exits 1 when it never appears', async () => {

@@ -63,6 +63,8 @@ interface SetupWizardOptions {
   /** Directory to upload as the static bundle (defaults to auto-detected). */
   staticDir?: string
   noServices?: boolean
+  /** False to return once the first deployment is started. */
+  wait?: boolean
   yes?: boolean
 }
 
@@ -410,6 +412,7 @@ export async function runSetupWizard(options: SetupWizardOptions): Promise<Setup
       await deployStatic({
         path: staticDir,
         project: project.slug,
+        wait: options.wait,
         yes: true,
       })
     } catch {
@@ -438,6 +441,12 @@ export async function runSetupWizard(options: SetupWizardOptions): Promise<Setup
         success('Deployment triggered!')
         info(pipelineData.message ?? 'Pipeline started')
         newline()
+
+        if (options.wait === false) {
+          info('Deployment running in background')
+          info(`Check status: ${colors.muted('bunx @temps-sdk/cli status')}`)
+          return { projectSlug: project.slug, projectId: project.id, isGitBased }
+        }
 
         // The project is new, so its first deployment is the one just triggered.
         const started = await waitForTriggeredDeployment(
@@ -538,6 +547,7 @@ export async function runSetupWizard(options: SetupWizardOptions): Promise<Setup
         project: project.slug,
         dockerfile: dockerfilePath,
         buildArg: buildArgsList,
+        wait: options.wait,
         yes: true,
       })
     } catch {
