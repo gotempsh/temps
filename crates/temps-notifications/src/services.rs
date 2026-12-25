@@ -3,8 +3,8 @@
 
 use crate::delivery::{
     BoundedProvider, Deadline, DeliveryTimeout, HttpLimits, ADMIN_LOOKUP_TIMEOUT,
-    CLOUD_DELIVERY_TIMEOUT, CLOUD_PROVIDER_TYPE, DELIVERY_TIMEOUT, MAX_CONCURRENT_DELIVERIES,
-    RECIPIENTS_TIMEOUT, RESOLVE_TIMEOUT,
+    CLOUD_DELIVERY_TIMEOUT, CLOUD_PROVIDER_TYPE, DELIVERY_TIMEOUT, HOLD_REPEATS_TIMEOUT,
+    MAX_CONCURRENT_DELIVERIES, RECIPIENTS_TIMEOUT, RESOLVE_TIMEOUT,
 };
 use crate::error::{
     config_parse_reason, retry_after, webhook_url_display, NotificationError, RequestFailure,
@@ -2743,6 +2743,38 @@ async fn admin_addresses(db: &DatabaseConnection, within: std::time::Duration) -
     }
 }
 
+/// Hold back repeats of the notification recorded as row `id` until
+/// `next_allowed`. When this cannot be saved `within` the time allowed, the
+/// short gap the row was recorded with stays, so a repeat goes out early rather
+/// than never.
+async fn hold_repeats_until(
+    db: &DatabaseConnection,
+    id: i32,
+    next_allowed: DateTime<Utc>,
+    within: std::time::Duration,
+) {
+    let update = notifications::Entity::update_many()
+        .col_expr(
+            notifications::Column::NextAllowedAt,
+            sea_orm::sea_query::Expr::value(next_allowed),
+        )
+        .filter(notifications::Column::Id.eq(id))
+        .exec(db);
+    match tokio::time::timeout(within, update).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => warn!(
+            notification_row = id,
+            error = %e,
+            "Could not record when a notification may be repeated; a repeat may be sent early"
+        ),
+        Err(_) => warn!(
+            notification_row = id,
+            limit = ?within,
+            "Recording when a notification may be repeated took too long; a repeat may be sent early"
+        ),
+    }
+}
+
 pub struct NotificationService {
     db: Arc<DatabaseConnection>,
     encryption_service: Arc<temps_core::EncryptionService>,
@@ -3187,7 +3219,7 @@ impl NotificationService {
         })?;
         let next_allowed = Self::get_next_allowed_time(&notification.priority, previous_attempts);
         // Repeats are held back for the whole gap only once a destination
-        // accepted this one ([`Self::hold_repeats_until`]). Until then a
+        // accepted this one ([`hold_repeats_until`]). Until then a
         // short gap applies, also when every destination fails or the caller
         // gives up waiting: an alert nobody received must not keep its own
         // retry quiet for a day.
@@ -3247,14 +3279,14 @@ impl NotificationService {
             .map_err(|source| NotificationError::ProviderResolution { source })?;
         if providers.is_empty() {
             // Nothing was tried, so there is nothing to retry soon.
-            self.hold_repeats_until(inserted.id, next_allowed).await;
+            hold_repeats_until(&self.db, inserted.id, next_allowed, HOLD_REPEATS_TIMEOUT).await;
         }
         let providers: Vec<&dyn NotificationProvider> =
             providers.iter().map(|provider| provider.as_ref()).collect();
         let accepted = send_to_all(
             &providers,
             &notification,
-            self.hold_repeats_until(inserted.id, next_allowed),
+            hold_repeats_until(&self.db, inserted.id, next_allowed, HOLD_REPEATS_TIMEOUT),
         )
         .await;
 
@@ -3262,27 +3294,6 @@ impl NotificationService {
             row: Box::new(inserted),
             accepted,
         })
-    }
-
-    /// Hold back repeats of the notification recorded as row `id` until
-    /// `next_allowed`. When this cannot be saved the short gap the row was
-    /// recorded with stays, so a repeat goes out early rather than never.
-    async fn hold_repeats_until(&self, id: i32, next_allowed: DateTime<Utc>) {
-        if let Err(e) = notifications::Entity::update_many()
-            .col_expr(
-                notifications::Column::NextAllowedAt,
-                sea_orm::sea_query::Expr::value(next_allowed),
-            )
-            .filter(notifications::Column::Id.eq(id))
-            .exec(self.db.as_ref())
-            .await
-        {
-            warn!(
-                notification_row = id,
-                error = %e,
-                "Could not record when a notification may be repeated; a repeat may be sent early"
-            );
-        }
     }
 
     pub async fn is_configured(&self) -> Result<bool> {

@@ -313,20 +313,46 @@ async fn a_provider_that_gives_up_soon_does_not_wait_longer_for_the_name() {
     assert_eq!(HttpLimits::default().resolve(), RESOLVE_TIMEOUT);
 }
 
-/// A database that does not answer costs the administrators' copies, not the
-/// whole delivery, whose own limit would say the message may have arrived.
-#[tokio::test]
-async fn a_database_that_does_not_answer_leaves_the_administrators_out() {
-    let server = SilentServer::start().await;
+/// A database whose server takes the connection and never answers.
+async fn silent_db(server: &SilentServer) -> DatabaseConnection {
     let mut options = sea_orm::ConnectOptions::new(format!(
         "postgres://temps@127.0.0.1:{}/temps?sslmode=disable",
         server.port
     ));
     options.connect_lazy(true).acquire_timeout(LONG);
-    let db = sea_orm::Database::connect(options).await.unwrap();
+    sea_orm::Database::connect(options).await.unwrap()
+}
+
+/// A database that does not answer costs the administrators' copies, not the
+/// whole delivery, whose own limit would say the message may have arrived.
+#[tokio::test]
+async fn a_database_that_does_not_answer_leaves_the_administrators_out() {
+    let server = SilentServer::start().await;
+    let db = silent_db(&server).await;
     let started = tokio::time::Instant::now();
     assert!(admin_addresses(&db, SHORT).await.is_empty());
     assert!(started.elapsed() < LONG / 2, "{:?}", started.elapsed());
+    assert_eq!(server.connections(), 1, "the database was asked");
+}
+
+/// Every send can be over before the update that holds back repeats is, so a
+/// database that does not answer must not keep the caller waiting for it.
+#[tokio::test]
+async fn a_database_that_does_not_answer_does_not_hold_up_an_accepted_notification() {
+    let server = SilentServer::start().await;
+    let db = silent_db(&server).await;
+    let quick = CountingProvider::default();
+    let providers: [&dyn NotificationProvider; 1] = [&quick];
+    let alert = alert();
+    let sending = send_to_all(
+        &providers,
+        &alert,
+        hold_repeats_until(&db, 7, Utc::now(), SHORT),
+    );
+    let accepted = tokio::time::timeout(LONG / 2, sending)
+        .await
+        .expect("the update has its own limit");
+    assert_eq!(accepted, 1, "the acceptance still counts");
     assert_eq!(server.connections(), 1, "the database was asked");
 }
 
@@ -335,16 +361,9 @@ async fn a_database_that_does_not_answer_leaves_the_administrators_out() {
 #[tokio::test]
 async fn a_confirmed_email_does_not_wait_for_the_goodbye() {
     let stub = SmtpStub::start(&[Behaviour::StallOn("QUIT")]).await;
-    let provider = email_provider(
-        stub.port,
-        &["ops@example.com"],
-        SmtpLimits {
-            courtesy: LONG,
-            ..Default::default()
-        },
-    );
+    let provider = email_provider(stub.port, &["ops@example.com"], SmtpLimits::default());
     let alert = alert();
-    tokio::time::timeout(LONG / 2, provider.send(&alert))
+    tokio::time::timeout(StdDuration::from_secs(4), provider.send(&alert))
         .await
         .expect("the goodbye is not waited for")
         .expect("the server confirmed the message");

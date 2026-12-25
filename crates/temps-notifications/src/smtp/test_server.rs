@@ -3,6 +3,7 @@
 
 //! A local SMTP server that goes silent where a test tells it to.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -41,6 +42,8 @@ pub(crate) struct SmtpStub {
     /// The recipient of every message taken in full, answered or not.
     received: Arc<Mutex<Vec<String>>>,
     connections: Arc<Mutex<usize>>,
+    /// How often a client said QUIT.
+    goodbyes: Arc<AtomicUsize>,
     /// One permit for every connection the client closed.
     closed: Arc<Semaphore>,
 }
@@ -54,12 +57,14 @@ impl SmtpStub {
             port: listener.local_addr().unwrap().port(),
             received: Arc::default(),
             connections: Arc::default(),
+            goodbyes: Arc::default(),
             closed: Arc::new(Semaphore::new(0)),
         };
         let behaviours = behaviours.to_vec();
-        let (received, connections, closed) = (
+        let (received, connections, goodbyes, closed) = (
             stub.received.clone(),
             stub.connections.clone(),
+            stub.goodbyes.clone(),
             stub.closed.clone(),
         );
         tokio::spawn(async move {
@@ -70,9 +75,10 @@ impl SmtpStub {
                     *connections - 1
                 };
                 let behaviour = behaviours[index.min(behaviours.len() - 1)];
-                let (received, closed) = (received.clone(), closed.clone());
+                let (received, goodbyes, closed) =
+                    (received.clone(), goodbyes.clone(), closed.clone());
                 tokio::spawn(async move {
-                    serve(Box::new(stream), behaviour, &received).await;
+                    serve(Box::new(stream), behaviour, &received, &goodbyes).await;
                     closed.add_permits(1);
                 });
             }
@@ -86,6 +92,10 @@ impl SmtpStub {
 
     pub fn connections(&self) -> usize {
         *self.connections.lock().unwrap()
+    }
+
+    pub fn goodbyes(&self) -> usize {
+        self.goodbyes.load(Ordering::SeqCst)
     }
 
     /// Wait until the client has closed `count` connections.
@@ -111,7 +121,12 @@ fn self_signed() -> TlsAcceptor {
     TlsAcceptor::from(Arc::new(config))
 }
 
-async fn serve(stream: Box<dyn Stream>, behaviour: Behaviour, received: &Mutex<Vec<String>>) {
+async fn serve(
+    stream: Box<dyn Stream>,
+    behaviour: Behaviour,
+    received: &Mutex<Vec<String>>,
+    goodbyes: &AtomicUsize,
+) {
     let mut stream = BufReader::new(stream);
     let mut encrypted = false;
     if behaviour == Behaviour::ImplicitTls {
@@ -133,6 +148,9 @@ async fn serve(stream: Box<dyn Stream>, behaviour: Behaviour, received: &Mutex<V
             return;
         }
         let line = line.trim_end();
+        if line == "QUIT" && !in_message {
+            goodbyes.fetch_add(1, Ordering::SeqCst);
+        }
         let reply = if in_message {
             if line != "." {
                 continue;

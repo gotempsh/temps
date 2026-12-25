@@ -195,22 +195,19 @@ async fn the_deadline_covers_every_recipient_together() {
     assert_eq!(stub.connections(), 1);
 }
 
+/// The connection is closed at once, not kept for the answer: a server that
+/// allows only a few would refuse the next recipient's.
 #[tokio::test]
-async fn an_accepted_message_does_not_wait_for_a_silent_goodbye() {
+async fn a_finished_session_says_goodbye_and_closes_without_the_answer() {
     let stub = SmtpStub::start(&[Behaviour::StallOn("QUIT")]).await;
-    let mailer = mailer(
-        &stub,
-        SmtpLimits {
-            courtesy: SHORT,
-            ..patient()
-        },
-    );
+    let mailer = mailer(&stub, patient());
     let mut session = mailer.session();
     within_test_limit(session.send(&message_to("a@example.com")))
         .await
         .expect("the server accepted the message");
     session.finish();
     stub.wait_for_closed(1).await;
+    assert_eq!(stub.goodbyes(), 1);
 }
 
 #[tokio::test]

@@ -13,6 +13,7 @@
 //! recipients, and closes it as soon as a step runs out of time.
 
 use crate::delivery::{Deadline, DeliveryTimeout, RECIPIENTS_TIMEOUT};
+use futures::FutureExt;
 use lettre::transport::smtp::{
     authentication::{Credentials, DEFAULT_MECHANISMS},
     client::{AsyncSmtpConnection, Tls},
@@ -35,8 +36,8 @@ pub(crate) struct SmtpLimits {
     pub open: Duration,
     /// One message, from MAIL FROM to the answer that accepts it.
     pub message: Duration,
-    /// Commands whose answer changes nothing for a message: the NOOP before
-    /// a connection is reused and the QUIT after the last recipient.
+    /// The NOOP before a connection is reused, whose answer changes nothing
+    /// for a message.
     pub courtesy: Duration,
     /// Every recipient of one delivery together.
     pub delivery: Duration,
@@ -222,15 +223,15 @@ impl SmtpSession<'_> {
         Ok(())
     }
 
-    /// Say goodbye to the server, without waiting for it: what became of the
-    /// messages is known, and a caller whose own time runs out during the QUIT
-    /// would lose that. The task ends within the short limit.
+    /// Say goodbye to the server and close the connection, without waiting for
+    /// the answer. What became of the messages is known, and a caller whose own
+    /// time runs out during the QUIT would lose that. Kept open for the answer,
+    /// the connection would count against a server that allows only a few when
+    /// the next recipient's is opened.
     pub fn finish(mut self) {
         if let Some(mut connection) = self.connection.take() {
-            let limit = self.mailer.limits.courtesy;
-            tokio::spawn(async move {
-                let _ = tokio::time::timeout(limit, connection.abort()).await;
-            });
+            // One poll writes the QUIT, unless the socket has no room for it.
+            let _ = connection.abort().now_or_never();
         }
     }
 

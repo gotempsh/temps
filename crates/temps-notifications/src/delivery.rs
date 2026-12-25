@@ -45,6 +45,11 @@ pub(crate) const RECIPIENTS_TIMEOUT: Duration = Duration::from_secs(150);
 /// that may have been delivered.
 pub(crate) const ADMIN_LOOKUP_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Longest recording that a notification was accepted may take, which holds
+/// back its repeats. The last send can end first, so whoever waits for the
+/// notification may wait this much longer for a stalled database.
+pub(crate) const HOLD_REPEATS_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Longest a delivery through Temps Cloud may take. Its client makes up to
 /// three attempts of 10 seconds each, under one id Cloud accepts only once.
 pub(crate) const CLOUD_DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
