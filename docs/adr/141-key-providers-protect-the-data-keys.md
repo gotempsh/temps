@@ -90,8 +90,12 @@ something that is not there. Reading a mistake as "use the installation key"
 would switch the protection off without anyone noticing.
 
 Naming a provider does not move an installation to it. An installation whose data
-keys are not wrapped by the named provider does not start with it. Moving is a
-step of its own, which an administrator takes and which is audited.
+keys are not wrapped by the named provider does not start with it. The same holds
+for one that is upgraded with the file already there: it has users and no data
+keys yet, so it refuses before its migrations run. Only a new installation gets
+its first data key wrapped by the provider the file names, at its first start or
+in `temps setup`. Moving is a step of its own, which an administrator takes and
+which is audited.
 
 ### The interface for providers outside core
 

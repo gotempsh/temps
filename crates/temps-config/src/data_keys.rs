@@ -40,7 +40,7 @@ use tracing::{error, info, warn};
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
 /// When to give up on a provider that ignores its own limit.
-const PROVIDER_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const PROVIDER_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, thiserror::Error)]
 pub enum DataKeyError {
@@ -97,6 +97,13 @@ pub enum DataKeyError {
         purpose: &'static str,
         key_ref: KeyRef,
     },
+
+    #[error(
+        "{key_ref} does not protect the keys of this installation: it was in use before the key \
+         provider file named a provider, and naming one does not move it. Remove the key provider \
+         file to start with the installation key, as before"
+    )]
+    NotMoved { key_ref: KeyRef },
 }
 
 fn database(operation: &'static str) -> impl Fn(DbErr) -> DataKeyError {
@@ -167,6 +174,7 @@ impl DataKeys {
         if exists {
             return Ok(());
         }
+        refuse_unasked_move(self.db.as_ref(), self.provider.as_ref()).await?;
         let id = KeyId::generate().map_err(|source| DataKeyError::Create {
             purpose: purpose.as_str(),
             source,
@@ -265,6 +273,7 @@ async fn open_stored(
     provider: &dyn KeyProvider,
 ) -> Result<OpenedKeys, DataKeyError> {
     let Some(stored) = stored(db, provider.key_ref()).await? else {
+        refuse_unasked_move(db, provider).await?;
         return Ok(OpenedKeys::default());
     };
     let (result, mut failures) = open_missing(provider, encryption, &stored).await;
@@ -282,6 +291,39 @@ fn report(failures: &[DataKeyError]) {
             "A data key is not open, so values it encrypted cannot be read here"
         );
     }
+}
+
+/// An installation somebody already uses, without stored keys, comes from a
+/// release before data keys. A provider named there protects nothing: that is a
+/// move, which an administrator asks for. Checked before the migrations as
+/// well, so that a start that refuses changed nothing.
+async fn refuse_unasked_move(
+    db: &DatabaseConnection,
+    provider: &dyn KeyProvider,
+) -> Result<(), DataKeyError> {
+    if provider.key_ref().is_local() || !is_in_use(db).await.map_err(database("looking for"))? {
+        return Ok(());
+    }
+    Err(DataKeyError::NotMoved {
+        key_ref: provider.key_ref().clone(),
+    })
+}
+
+/// Whether the installation has a user. Its migrations add none, so a first
+/// start that failed half way is still a first start.
+async fn is_in_use(db: &DatabaseConnection) -> Result<bool, DbErr> {
+    for query in [
+        "SELECT to_regclass('users') IS NOT NULL AS found",
+        "SELECT EXISTS (SELECT 1 FROM users) AS found",
+    ] {
+        let row = db
+            .query_one(Statement::from_string(DatabaseBackend::Postgres, query))
+            .await?;
+        if !row.map_or(Ok(false), |row| row.try_get("", "found"))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Whether the tables exist: a separate proxy can be newer than the control

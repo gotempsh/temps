@@ -24,6 +24,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::data_keys::PROVIDER_TIMEOUT;
 use temps_core::key_provider::{
     KeyProvider, KeyProviderError, KeyProviderFactory, KeyProviderRegistry, KeyProviderSettings,
     LOCAL_KEY_PROVIDER,
@@ -169,15 +170,19 @@ impl ChosenKeyProvider {
         else {
             return Ok(Arc::new(encryption.local_key_provider()));
         };
-        let provider =
-            factory
-                .build(settings)
-                .await
-                .map_err(|source| KeyProviderFileError::Build {
-                    path: path.clone(),
-                    name: factory.name().to_string(),
-                    source: Box::new(source),
-                })?;
+        let provider = tokio::time::timeout(PROVIDER_TIMEOUT, factory.build(settings))
+            .await
+            .unwrap_or_else(|_| {
+                Err(KeyProviderError::Unavailable {
+                    provider: factory.name().to_string(),
+                    reason: format!("no answer within {} seconds", PROVIDER_TIMEOUT.as_secs()),
+                })
+            })
+            .map_err(|source| KeyProviderFileError::Build {
+                path: path.clone(),
+                name: factory.name().to_string(),
+                source: Box::new(source),
+            })?;
         // The name decides which wrapped keys the provider is handed.
         if provider.key_ref().provider() != factory.name() {
             return Err(KeyProviderFileError::ForeignKeyRef {
@@ -333,6 +338,8 @@ mod tests {
         key: String,
         #[serde(default)]
         calls_itself: Option<String>,
+        #[serde(default)]
+        never_answers: bool,
     }
 
     struct ExampleFactory;
@@ -348,6 +355,9 @@ mod tests {
             settings: &KeyProviderSettings,
         ) -> Result<Arc<dyn KeyProvider>, KeyProviderError> {
             let settings: ExampleSettings = settings.parse(self.name())?;
+            if settings.never_answers {
+                std::future::pending::<()>().await;
+            }
             let name = settings.calls_itself.as_deref().unwrap_or(self.name());
             Ok(Arc::new(Example {
                 key_ref: KeyRef::new(name, &settings.key),
@@ -467,6 +477,21 @@ mod tests {
         let message = wrong.to_string();
         assert!(message.contains("`kye`"), "{message}");
         assert!(!message.contains("s3cret"), "{message}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_provider_that_never_answers_stops_the_start_with_an_error() {
+        let error = read(
+            "version = 1\nprovider = \"example\"\n[settings]\nkey = \"one\"\nnever_answers = true\n",
+        )
+        .unwrap()
+        .build(&EncryptionService::new(KEY).unwrap())
+        .await
+        .err()
+        .expect("the wait ends");
+        assert!(matches!(&error, KeyProviderFileError::Build { source, .. }
+            if matches!(source.as_ref(), KeyProviderError::Unavailable { .. })));
+        assert!(error.to_string().contains("30 seconds"), "{error}");
     }
 
     #[tokio::test]

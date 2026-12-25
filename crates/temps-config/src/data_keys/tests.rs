@@ -380,6 +380,51 @@ async fn a_named_provider_protects_the_first_key_and_the_installation_key_still_
 }
 
 #[tokio::test]
+async fn an_installation_in_use_is_not_moved_by_naming_a_provider() {
+    let Some(database) = migrated().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    database
+        .execute_sql("INSERT INTO users (name, email) VALUES ('Example', 'user@example.com')")
+        .await
+        .expect("a user is stored");
+    let provider = Example::new();
+    let keys = DataKeys::new(db.clone(), service(KEY), provider.clone());
+    for refused in [
+        keys.open().await.map(|_| ()),
+        keys.ensure_derivation_key().await,
+    ] {
+        let error = refused.unwrap_err();
+        assert!(matches!(error, DataKeyError::NotMoved { .. }), "{error}");
+        assert!(error.to_string().contains("example:one"), "{error}");
+    }
+    assert_eq!(provider.unwraps(), 0);
+    let stored = encryption_data_keys::Entity::find()
+        .count(db.as_ref())
+        .await
+        .expect("the keys are counted");
+    assert_eq!(stored, 0);
+
+    // Without the file it upgrades as before.
+    let local = local_keys(db.clone(), service(KEY));
+    local.open().await.expect("the installation key opens");
+    local
+        .ensure_derivation_key()
+        .await
+        .expect("the key is kept");
+    assert_eq!(local.open().await.expect("the key opens").opened, 1);
+
+    // The same before the migrations that add the tables.
+    database
+        .execute_sql("DROP TABLE encryption_data_key_wraps, encryption_data_keys")
+        .await
+        .expect("the tables are dropped");
+    let error = keys.open().await.unwrap_err();
+    assert!(matches!(error, DataKeyError::NotMoved { .. }), "{error}");
+}
+
+#[tokio::test]
 async fn nothing_is_stored_when_the_provider_fails_or_gives_back_another_key() {
     let Some(database) = migrated().await else {
         return;
