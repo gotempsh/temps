@@ -183,3 +183,48 @@ async fn a_sign_in_waits_for_an_administrator_being_removed() {
     assert_eq!(kept.last_admin_kept, Some(RoleType::User));
     assert_eq!(fx.active_admins().await, vec![staying.id]);
 }
+
+/// The same when the administrator is given another role instead, in one
+/// request.
+#[tokio::test]
+async fn a_sign_in_waits_for_an_administrator_being_given_another_role() {
+    let Some(fx) = fixture().await else {
+        return;
+    };
+    let provider = fx.provider("directory").await;
+    let staying = fx.user("staying@example.test", RoleType::Admin).await;
+    let leaving = fx.user("leaving@example.test", RoleType::Admin).await;
+
+    // A sign-in in progress that holds the lock: giving the other
+    // administrator another role waits for it.
+    let sign_in = fx.db.db.begin().await.unwrap();
+    assert!(
+        crate::user_service::another_active_admin(&sign_in, staying.id)
+            .await
+            .unwrap()
+    );
+    let sign_in_pid = crate::test_locks::backend_pid(&sign_in).await;
+    let (removed, ()) = tokio::join!(
+        fx.service.user_service.replace_roles_returning_user(
+            leaving.id,
+            RoleType::User,
+            &temps_core::Clearance::Settled
+        ),
+        async {
+            crate::test_locks::wait_until_blocked_by(
+                fx.db.db.as_ref(),
+                sign_in_pid,
+                crate::test_locks::REACHES_LOCK_WITHIN,
+            )
+            .await;
+            sign_in.rollback().await.unwrap();
+        }
+    );
+    removed.unwrap();
+
+    let kept = fx
+        .sign_in_without_claims(&provider, "subject-staying", "staying@example.test")
+        .await;
+    assert_eq!(kept.last_admin_kept, Some(RoleType::User));
+    assert_eq!(fx.active_admins().await, vec![staying.id]);
+}

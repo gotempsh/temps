@@ -90,6 +90,21 @@ pub enum ImageAutomationError {
         environment_id: i32,
     },
 
+    /// A scan found an image to deploy to an environment where a second
+    /// person has to agree to that (ADR-136), and there is nobody behind a
+    /// scan to ask one for.
+    #[error(
+        "'{image}' was not deployed: environment '{environment_name}' ({environment_id}) of \
+         project {project_id} is protected and second-person approvals are on, so nothing is \
+         deployed there by itself. Deploy the image by hand to have it held for approval"
+    )]
+    NeedsSecondPerson {
+        project_id: i32,
+        environment_id: i32,
+        environment_name: String,
+        image: String,
+    },
+
     #[error("Database error while trying to {operation}: {source}")]
     Database {
         operation: &'static str,

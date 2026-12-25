@@ -109,6 +109,7 @@ impl ApiKeyScope {
     pub fn allows_request(&self, method: &Method, path: &str) -> bool {
         let path = relative_api_path(path);
         self.allows_path(path)
+            || follows_own_approvals(method, path)
             || (matches!(*method, Method::GET | Method::HEAD) && self.allows_project_read(path))
     }
 
@@ -225,6 +226,23 @@ impl ApiKeyScope {
 
     pub fn allows_environment(&self, project_id: i32, environment_id: i32) -> bool {
         self.project_id == project_id && self.environment_id.is_none_or(|id| id == environment_id)
+    }
+}
+
+/// Following and withdrawing approval requests (ADR-136): what a pipeline
+/// needs after its deployment was held for a second person. The approval
+/// service shows a scoped key only the requests that key made, within its
+/// project and environment. Deciding a request and the approval settings
+/// stay closed.
+fn follows_own_approvals(method: &Method, path: &str) -> bool {
+    let segments: Vec<&str> = path.split('/').collect();
+    match (method, segments.as_slice()) {
+        (&Method::GET | &Method::HEAD, ["approvals", "requests"]) => true,
+        (&Method::GET | &Method::HEAD, ["approvals", "requests", id])
+        | (&Method::POST, ["approvals", "requests", id, "cancel"]) => {
+            id.parse::<i32>().is_ok_and(|id| id > 0)
+        }
+        _ => false,
     }
 }
 
@@ -371,6 +389,38 @@ mod tests {
         assert_eq!(ApiKeyScope::from_ids(None, None).unwrap(), None);
         for (project, env) in [(None, Some(1)), (Some(0), None), (Some(1), Some(-1))] {
             assert!(ApiKeyScope::from_ids(project, env).is_err());
+        }
+    }
+
+    #[test]
+    fn scoped_keys_follow_and_withdraw_approvals_but_decide_none() {
+        for environment_id in [None, Some(9)] {
+            let scope = ApiKeyScope {
+                project_id: 7,
+                environment_id,
+            };
+            for (method, path) in [
+                (Method::GET, "/api/approvals/requests"),
+                (Method::GET, "/api/approvals/requests/12"),
+                (Method::POST, "/api/approvals/requests/12/cancel"),
+            ] {
+                assert!(scope.allows_request(&method, path), "{method} {path}");
+            }
+            for (method, path) in [
+                (Method::POST, "/api/approvals/requests/12/approve"),
+                (Method::POST, "/api/approvals/requests/12/reject"),
+                (Method::GET, "/api/approvals/requests/12/cancel"),
+                (Method::POST, "/api/approvals/requests"),
+                (Method::DELETE, "/api/approvals/requests/12"),
+                (Method::GET, "/api/approvals/requests/settings"),
+                (Method::GET, "/api/approvals/requests/"),
+                (Method::GET, "/api/approvals/requests/12/anything"),
+                (Method::GET, "/api/approvals/settings"),
+                (Method::PUT, "/api/approvals/settings"),
+                (Method::GET, "/api/approvals/status"),
+            ] {
+                assert!(!scope.allows_request(&method, path), "{method} {path}");
+            }
         }
     }
 

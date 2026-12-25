@@ -4,6 +4,7 @@
 import type {
   CreateOidcProviderRequest,
   OidcProviderResponse,
+  UpdateOidcProviderRequest,
 } from '@/api/client/types.gen'
 import type { OidcProviderFormValues } from '@/components/settings/OidcProviderForm'
 
@@ -275,6 +276,22 @@ export function oidcProviderUpdateBody(
       ? { confirm_privileged_roles: form.confirm_privileged_roles }
       : {}),
   }
+}
+
+/**
+ * What saving the edit form sends. Disabling a provider and changing nothing
+ * else is sent as only that: the server runs it at once, while a request that
+ * sets anything more can wait for a second person.
+ */
+export function oidcProviderUpdate(
+  form: OidcProviderFormValues,
+  loaded: OidcProviderFormValues
+): UpdateOidcProviderRequest {
+  const update = oidcProviderUpdateBody(form, loaded)
+  const disabled = oidcProviderUpdateBody({ ...loaded, enabled: false }, loaded)
+  const onlyDisables =
+    loaded.enabled && JSON.stringify(update) === JSON.stringify(disabled)
+  return onlyDisables ? { enabled: false } : update
 }
 
 export function isOidcEditFormValid(form: OidcProviderFormValues): boolean {

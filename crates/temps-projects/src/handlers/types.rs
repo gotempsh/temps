@@ -50,6 +50,10 @@ pub struct AppState {
     /// in the handler, so the challenge cannot drift away from the guard it
     /// protects. See [`temps_core::SensitiveActionAuthorizer`].
     pub sensitive_action_authorizer: Arc<dyn temps_core::SensitiveActionAuthorizer>,
+    /// The gate in front of the changes that can wait for a second person's
+    /// approval (ADR-136): creating a project, changing its source and
+    /// changing its Compose security policy.
+    pub approval_gate: temps_auth::ApprovalGate,
     /// Hooks run right after the deletion fence commits and before the
     /// project's rows are deleted, so features that serve project data
     /// publicly stop doing so before cleanup starts, and features that run
@@ -1226,6 +1230,8 @@ impl From<UpdateProjectSettingsRequest> for crate::services::types::UpdateProjec
             image_retention_hours: request.image_retention_hours,
             log_ingest_lines_per_sec: request.log_ingest_lines_per_sec,
             log_ingest_kib_per_sec: request.log_ingest_kib_per_sec,
+            // Set by the handler from what its approval gate read.
+            checked_source: Default::default(),
         }
     }
 }
@@ -1467,6 +1473,15 @@ impl From<ProjectError> for Problem {
                     "The requested project could not be found: {}",
                     reason
                 )),
+            ProjectError::CreationNeedsSecondPerson { .. } => {
+                temps_core::error_builder::ErrorBuilder::new(StatusCode::FORBIDDEN)
+                    .type_("https://temps.sh/probs/approval-not-available")
+                    .title("Approval Not Available")
+                    .detail(error.to_string())
+                    .value("error_code", "APPROVAL_NOT_AVAILABLE")
+                    .value("action", "create_project")
+                    .build()
+            }
             ProjectError::GitConnectionAccess(error) => Problem::from(error),
             ProjectError::GitSourceChangedMeanwhile { .. } => {
                 problemdetails::new(StatusCode::CONFLICT)
@@ -1499,6 +1514,22 @@ impl From<ProjectError> for Problem {
                 problemdetails::new(StatusCode::CONFLICT)
                     .with_title("Project Name Already Exists")
                     .with_detail(err.to_string())
+            }
+
+            err @ ProjectError::SourceChangedWhileSaving { .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_title("Project Source Changed While Saving")
+                    .with_detail(err.to_string())
+                    .with_value("error_code", "PROJECT_SOURCE_CHANGED")
+            }
+
+            ProjectError::Clearance(refused) => Problem::from(refused),
+
+            err @ ProjectError::SourceNeedsSecondPerson { .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_title("Change Now Needs Approval")
+                    .with_detail(err.to_string())
+                    .with_value("error_code", "APPROVAL_NOW_REQUIRED")
             }
 
             ProjectError::SlugConflict { slug } => problemdetails::new(StatusCode::CONFLICT)

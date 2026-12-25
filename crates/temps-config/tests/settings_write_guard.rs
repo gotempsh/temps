@@ -493,6 +493,7 @@ async fn a_refused_change_of_a_security_setting_is_not_recorded() {
                 TrustedProxyRangesIntent::Unchanged,
                 None,
                 Some(recorder(&recorded)),
+                &temps_core::Clearance::Settled,
             )
             .await;
 

@@ -95,6 +95,8 @@ pub mod release_images {
     pub const LOCAL_PREVIEW_GATEWAY_IMAGE: &str = "ghcr.io/gotempsh/temps-preview-gateway@sha256:b056d295c95489fd8d7fbaedec01aba51006f4161d80b0108b1d72ff58ce225a";
     include!(concat!(env!("OUT_DIR"), "/release_images.rs"));
 }
+pub mod change_approval;
+pub mod clearance;
 pub mod docker_handle;
 /// Host-level grant of `/var/run/docker.sock` to named projects (ADR 045).
 pub mod docker_socket_grant;
@@ -176,6 +178,12 @@ pub mod utils;
 pub mod workload_api_address;
 // Re-export commonly used types
 pub use audit::*;
+pub use change_approval::{
+    state_fingerprint, ApprovalDetail, ApprovedChange, ChangeApprovalError, ChangeApprovals,
+    ChangeRequestTicket, ChangeRequester, ChangeRequesterKind, IssuedCredential, NewChangeRequest,
+    NoChangeApprovals, ReplayableRequest, RequesterRights, MAX_HELD_REQUEST_BYTES,
+};
+pub use clearance::{Clearance, ClearanceRefused, QueuedClearance};
 pub use clickhouse_compression::{ClickHouseCompression, ParseClickHouseCompressionError};
 pub use client_ip::{resolve_client_ip, resolve_client_ip_addr};
 pub use cloud_telemetry_activation::{

@@ -50,7 +50,12 @@ fn issuer(issuer_url: &str) -> UpdateOidcProviderRequest {
 impl Fixture {
     async fn edit(&self, provider_id: i32, edit: UpdateOidcProviderRequest) -> ProviderAccessEnded {
         self.service
-            .update_provider(provider_id, edit, ProviderEditAuthority::SignInRules)
+            .update_provider(
+                provider_id,
+                edit,
+                ProviderEditAuthority::SignInRules,
+                &Clearance::Settled,
+            )
             .await
             .unwrap()
             .ended
@@ -125,7 +130,7 @@ async fn disabling_a_provider_withdraws_its_role_requests() {
     assert!(open_elevation(&fx, person).await.is_none());
     assert_eq!(fx.session_count(person).await, 0);
     assert!(matches!(
-        fx.service.confirm_role_elevation(person, request_id).await,
+        fx.service.confirm_role_elevation(person, request_id, &Clearance::Settled).await,
         Err(OidcError::RoleElevationNotFound { user_id }) if user_id == person
     ));
     assert_eq!(fx.role_names(person).await, vec!["user".to_string()]);
@@ -210,7 +215,8 @@ async fn a_confirmation_racing_the_provider_being_disabled_grants_nothing() {
     let disabling_pid = crate::test_locks::backend_pid(&disabling).await;
 
     let (confirmed, ()) = tokio::join!(
-        fx.service.confirm_role_elevation(person, request_id),
+        fx.service
+            .confirm_role_elevation(person, request_id, &Clearance::Settled),
         async {
             crate::test_locks::wait_until_blocked_by(
                 fx.db.db.as_ref(),
@@ -285,7 +291,8 @@ async fn a_confirmation_racing_the_provider_being_deleted_grants_nothing() {
         .unwrap();
     let deleting_pid = crate::test_locks::backend_pid(&deleting).await;
     let (confirmed, ()) = tokio::join!(
-        fx.service.confirm_role_elevation(person, request_id),
+        fx.service
+            .confirm_role_elevation(person, request_id, &Clearance::Settled),
         async {
             crate::test_locks::wait_until_blocked_by(
                 fx.db.db.as_ref(),
@@ -355,6 +362,7 @@ async fn another_issuer_unlinks_the_providers_users() {
                 ..issuer("https://new-idp.example.test")
             },
             ProviderEditAuthority::SignInRules,
+            &Clearance::Settled,
         )
         .await;
     assert!(matches!(
@@ -460,8 +468,12 @@ async fn an_issuer_change_never_leaves_the_instance_without_an_administrator() {
     fx.session(admin, Some(&format!("oidc:{}", provider.id)))
         .await;
     let attempt = |edit: UpdateOidcProviderRequest| {
-        fx.service
-            .update_provider(provider.id, edit, ProviderEditAuthority::SignInRules)
+        fx.service.update_provider(
+            provider.id,
+            edit,
+            ProviderEditAuthority::SignInRules,
+            &Clearance::Settled,
+        )
     };
     let new_issuer = || issuer("https://new-idp.example.test");
     let locked_out = |outcome: Result<crate::oidc_service::ProviderUpdate, OidcError>| {

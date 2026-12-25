@@ -465,6 +465,29 @@ pub enum ApiKeyServiceError {
     #[error("A key for user {owner_user_id} must use role_type custom with explicit permissions")]
     OwnerRequiresCustomRole { owner_user_id: i32 },
 
+    #[error(
+        "API key {api_key_id} records that user {key_creator_id} issued it, and API key \
+         {calling_key_id}, used to rotate it, was issued by user {caller_creator_id}; the key \
+         records one of them, so rotate it from your session or with a key you made yourself"
+    )]
+    RotationDropsKeyCreator {
+        api_key_id: i32,
+        key_creator_id: i32,
+        calling_key_id: i32,
+        caller_creator_id: i32,
+    },
+
+    #[error(
+        "API key {calling_key_id} was issued by user {key_creator_id}, so a key made with it for \
+         user {owner_user_id} would have two people behind it besides its owner, and a key \
+         records one; use your session or a key you made yourself"
+    )]
+    CallingKeyIssuedByAnother {
+        calling_key_id: i32,
+        key_creator_id: i32,
+        owner_user_id: i32,
+    },
+
     #[error("Cannot grant permission '{permission}': API key owner user {owner_user_id} does not hold it")]
     OwnerPermissionExceeded {
         owner_user_id: i32,
@@ -630,6 +653,14 @@ impl ApiKeyServiceError {
                 ErrorBuilder::new(StatusCode::BAD_REQUEST)
                     .type_("https://temps.sh/probs/api-key-owner-requires-custom-role")
                     .title("Custom Role Required")
+                    .detail(self.to_string())
+                    .build()
+            }
+            ApiKeyServiceError::CallingKeyIssuedByAnother { .. }
+            | ApiKeyServiceError::RotationDropsKeyCreator { .. } => {
+                ErrorBuilder::new(StatusCode::FORBIDDEN)
+                    .type_("https://temps.sh/probs/api-key-issued-by-another-user")
+                    .title("Use A Key You Made Yourself")
                     .detail(self.to_string())
                     .build()
             }
@@ -879,6 +910,11 @@ impl ApiKeyService {
 
     /// Create a key for `user_id` on `caller`'s request. An API key issues
     /// only keys limited to its own networks and lifetime.
+    ///
+    /// Somebody who issued the calling key holds its secret, so they may be
+    /// the one asking and may keep the new secret too: the new key records
+    /// the same creator, and nobody approves what their own keys ask for
+    /// (ADR-136).
     pub(crate) async fn create_api_key_as(
         &self,
         user_id: i32,
@@ -890,6 +926,11 @@ impl ApiKeyService {
     }
 
     /// Issue a custom key for another user after the caller passes the instance admin guard.
+    ///
+    /// The key records the caller, who receives its secret. A caller using a
+    /// key a third person issued is refused: that person may be the one
+    /// asking, the key has room for one of the two, and the one left out
+    /// could approve what the new key asks for (ADR-136).
     pub(crate) async fn create_api_key_for_user(
         &self,
         owner_user_id: i32,
@@ -1033,6 +1074,10 @@ impl ApiKeyService {
         if let Some(expires_at) = request.expires_at {
             require_allowed_expiry(&limits, caller.as_ref(), &request.name, now, expires_at)?;
         }
+        let created_by_user_id = match &caller {
+            Some(caller) => caller.creator_of_issued(user_id, created_by_user_id)?,
+            None => created_by_user_id,
+        };
         // Check if name is unique for this user
         let existing_key = ApiKeyEntity::find()
             .filter(temps_entities::api_keys::Column::UserId.eq(user_id))
@@ -1771,6 +1816,15 @@ impl ApiKeyService {
     /// [`Self::rotate_api_key`] on `caller`'s request. An API key receives
     /// the new secret, so the rotated key is held to the caller's networks
     /// and expiry; `warning` says so when that changed them.
+    ///
+    /// The rotated key keeps the creator it records, except when the calling
+    /// key was issued by somebody else: they may be the one asking and may
+    /// learn the new secret, so the key records them from now on. When it
+    /// already records a third person the rotation is refused, because a
+    /// request that person made with the old secret may be on its way: with
+    /// nothing naming them any more, they could approve it (ADR-136).
+    ///
+    /// What was asked with the old secret and still waits is withdrawn.
     pub(crate) async fn rotate_api_key_as(
         &self,
         user_id: i32,
@@ -1797,6 +1851,10 @@ impl ApiKeyService {
         let txn = self.db.begin().await?;
         let (api_key, bounds) =
             lock_target_and_caller(&txn, user_id, api_key_id, caller_key_id).await?;
+        let created_by_user_id = match &bounds {
+            Some(bounds) => bounds.creator_of_rotated(&api_key)?,
+            None => api_key.created_by_user_id,
+        };
 
         // An agent key keeps its bundle and gets a new tkv_ secret. Its
         // sessions run on the old secret's authority, so the hash change ends
@@ -1855,10 +1913,12 @@ impl ApiKeyService {
         // against it no longer means anything for the new secret. Until the
         // new one is used, the key counts as unused from this rotation.
         api_key_active.last_used_at = Set(None);
+        api_key_active.created_by_user_id = Set(created_by_user_id);
         api_key_active.rotated_at = Set(Some(now));
         api_key_active.updated_at = Set(now);
 
         let updated = api_key_active.update(&txn).await?;
+        crate::approvals::withdraw::withdraw_requests_of_key(&txn, api_key_id).await?;
         txn.commit().await?;
 
         Ok(CreateApiKeyResponse {

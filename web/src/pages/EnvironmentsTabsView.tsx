@@ -23,6 +23,7 @@ import {
   resolveEnvironmentSelection,
   updateEnvironmentSearchParams,
 } from '@/lib/environment-navigation'
+import { isApprovalRequired, unlessHeldForApproval } from '@/lib/approvals'
 
 export function EnvironmentsTabsView({
   project,
@@ -55,9 +56,9 @@ export function EnvironmentsTabsView({
       refetchEnvironments()
       setIsCreateDialogOpen(false)
     },
-    onError: (error: Error) => {
+    onError: unlessHeldForApproval((error: Error) => {
       toast.error(error.message || 'Failed to create environment')
-    },
+    }),
   })
 
   const activeEnvId =
@@ -92,10 +93,17 @@ export function EnvironmentsTabsView({
           onOpenChange={setIsCreateDialogOpen}
           project={project}
           onSubmit={async (values) => {
-            await createEnv.mutateAsync({
-              path: { project_id: project.id || 0 },
-              body: values,
-            })
+            try {
+              await createEnv.mutateAsync({
+                path: { project_id: project.id || 0 },
+                body: values,
+              })
+            } catch (error) {
+              // Bringing back a deleted environment on another branch may
+              // wait for a second person. The app-wide notice has said so,
+              // and there is nothing left to do in this dialog.
+              if (!isApprovalRequired(error)) throw error
+            }
           }}
         />
       </div>

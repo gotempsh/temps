@@ -138,6 +138,10 @@ If the environment already runs exactly that image and no other deployment is on
 
 Both act on the saved image. While the form in the console has unsaved changes, the two buttons are disabled and the section names the image they would read: save or discard the changes first.
 
+### Protected environments with approvals on
+
+While **Settings → Approvals** is on, a scan does not deploy to a protected environment: nobody is there to ask for an approval. The scan is shown as failed and names the image it found. Deploy that image by hand to have it held for a second administrator.
+
 ---
 
 ## Private registries {{ anchor: true, id: 'private-registries' }}

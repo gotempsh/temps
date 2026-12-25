@@ -13,6 +13,7 @@ import { Link, useNavigate } from 'react-router'
 import { PageHeader } from '@/components/layout/PageContainer'
 import { ProviderLogo } from '@/components/git/ProviderLogo'
 import { FolderUp, ArrowRight, Loader2 } from 'lucide-react'
+import { isApprovalRequired } from '@/lib/approvals'
 
 export function AddProjectHosting({ project }: { project: ProjectResponse }) {
   const queryClient = useQueryClient()
@@ -126,7 +127,7 @@ export function AddProjectHosting({ project }: { project: ProjectResponse }) {
           </div>
         ))}
       </div>
-      {enable.isError && (
+      {enable.isError && !isApprovalRequired(enable.error) && (
         <Alert variant="destructive">
           <AlertDescription>
             We could not add hosting. Try again. If it still fails, ask your

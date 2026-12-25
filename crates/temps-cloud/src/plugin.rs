@@ -171,6 +171,7 @@ impl TempsPlugin for CloudPlugin {
         Some(PluginRoutes::new(cloud_routes(
             context.require_service::<CloudService>(),
             context.require_service::<dyn temps_core::AuditLogger>(),
+            temps_auth::ApprovalGate::from_context(context),
             context.require_service::<dyn temps_core::security_events::CloudSecurityDestination>(),
             // ADR-042 P3, and deliberately `get_service`: a build with no OTel
             // plugin, or an instance with no local span source, has nothing to

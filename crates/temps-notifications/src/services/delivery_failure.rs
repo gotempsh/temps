@@ -148,6 +148,8 @@ pub(super) fn outcome_of(error: &NotificationError) -> DeliveryOutcome {
         | NotificationError::InvalidSlackWebhook
         | NotificationError::InvalidWebhookMethod { .. }
         | NotificationError::EmailProviderNotInitialized
+        // Of a provider change, never of a send.
+        | NotificationError::Clearance(_)
         | NotificationError::InvalidSender { .. }
         | NotificationError::EmailBuild { .. }
         | NotificationError::SmtpTransport { .. }

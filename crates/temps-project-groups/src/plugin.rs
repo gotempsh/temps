@@ -121,6 +121,7 @@ impl TempsPlugin for ProjectGroupsPlugin {
             routes: Arc::new(GroupRouteService::new(db.clone())),
             audit: audit.clone(),
             project_access_checker: context.get_service::<dyn temps_core::ProjectAccessChecker>(),
+            sensitive_action_authorizer: sensitive_action_authorizer.clone(),
         });
 
         let creator = temps_projects::template_creation::TemplateServiceCreator {
