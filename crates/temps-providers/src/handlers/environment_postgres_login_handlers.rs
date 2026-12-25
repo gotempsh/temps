@@ -309,6 +309,28 @@ mod tests {
     use temps_auth::Role;
     use tower::ServiceExt;
 
+    /// The status of an error, after checking that a client can read it: every
+    /// one is Problem Details with a title and a detail.
+    async fn problem_status(response: axum::response::Response) -> StatusCode {
+        let status = response.status();
+        assert_eq!(
+            response.headers()[axum::http::header::CONTENT_TYPE],
+            "application/problem+json",
+            "{status}"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        for field in ["title", "detail"] {
+            assert!(
+                body[field].as_str().is_some_and(|text| !text.is_empty()),
+                "{field}: {body}"
+            );
+        }
+        status
+    }
+
     #[tokio::test]
     async fn every_route_requires_authentication() {
         let state = state(
@@ -342,7 +364,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(
-                response.status(),
+                problem_status(response).await,
                 StatusCode::UNAUTHORIZED,
                 "{method} {path}"
             );
@@ -367,7 +389,7 @@ mod tests {
                 .await
                 .unwrap_err()
                 .into_response();
-        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        assert_eq!(problem_status(refused).await, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -385,7 +407,7 @@ mod tests {
             .await
             .unwrap_err()
             .into_response();
-            assert_eq!(switched.status(), StatusCode::FORBIDDEN);
+            assert_eq!(problem_status(switched).await, StatusCode::FORBIDDEN);
             let previewed = preview_environment_postgres_login(
                 State(state.clone()),
                 RequireAuth(auth(role)),
@@ -394,7 +416,7 @@ mod tests {
             .await
             .unwrap_err()
             .into_response();
-            assert_eq!(previewed.status(), StatusCode::FORBIDDEN);
+            assert_eq!(problem_status(previewed).await, StatusCode::FORBIDDEN);
         }
         assert!(audit.operations.lock().unwrap().is_empty());
     }
@@ -414,7 +436,7 @@ mod tests {
         .await
         .unwrap_err()
         .into_response();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(problem_status(response).await, StatusCode::NOT_FOUND);
         assert!(audit.operations.lock().unwrap().is_empty());
     }
 
