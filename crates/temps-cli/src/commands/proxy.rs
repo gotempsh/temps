@@ -304,6 +304,7 @@ impl ProxyCommand {
         )?);
 
         let cookie_crypto = Arc::new(temps_core::CookieCrypto::new(&serve_config.auth_secret)?);
+        let key_provider = crate::key_providers::chosen(&serve_config.data_dir)?;
         let encryption_service = Arc::new(temps_core::EncryptionService::new(
             &serve_config.encryption_key,
         )?);
@@ -322,6 +323,14 @@ impl ProxyCommand {
         let db = rt.block_on(temps_schema::establish_connection(&database_url))?;
         // Before anything that refreshes a list or a database starts.
         rt.block_on(temps_config::private_server::publish_stored(&db))?;
+        // Certificates and the gate's key can be sealed with a data key.
+        let data_keys = temps_config::data_keys::DataKeys::new(
+            db.clone(),
+            encryption_service.clone(),
+            rt.block_on(key_provider.build(&encryption_service))?,
+        );
+        rt.block_on(data_keys.open())?;
+        rt.spawn(data_keys.keep_open());
 
         // Services are now available for use
         debug!("Cookie crypto and encryption services initialized");
