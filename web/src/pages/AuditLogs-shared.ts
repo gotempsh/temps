@@ -75,6 +75,10 @@ export const OPERATION_GROUPS: OperationGroup[] = [
     operations: [
       { value: 'MFA_SETUP_STARTED', label: 'MFA setup started' },
       { value: 'MFA_ENABLED', label: 'MFA enabled' },
+      {
+        value: 'SECOND_FACTOR_RULE_TURNED_ON',
+        label: 'Second factor rule turned on',
+      },
       { value: 'MFA_DISABLED', label: 'MFA disabled' },
       { value: 'MFA_VERIFIED', label: 'MFA verified' },
       { value: 'MFA_VERIFICATION_FAILED', label: 'MFA verification failed' },

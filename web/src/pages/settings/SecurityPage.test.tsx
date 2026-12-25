@@ -158,6 +158,27 @@ test('asking again before sensitive actions is saved on its own', async () => {
   expect(saves[0].require_mfa_for_admins).toBeUndefined()
 })
 
+test('a new installation says when the rule for sensitive actions turns on', async () => {
+  const hint = 'Turns on once an administrator has a second factor.'
+  for (const waiting of [true, false]) {
+    mockApi({
+      'GET /settings': () =>
+        jsonResponse({
+          preview_domain: 'apps.example.test',
+          session_lifetime_hours: 168,
+          require_mfa_for_sensitive_actions: false,
+          second_factor_awaits_administrator: waiting,
+        }),
+    })
+    const view = renderPage()
+    await waitFor(() =>
+      view.getByRole('switch', { name: 'Again before sensitive actions' })
+    )
+    expect(view.container.textContent?.includes(hint)).toBe(waiting)
+    view.unmount()
+  }
+})
+
 test('requiring it from everybody waits for your own second factor', async () => {
   let required = false
   mockApi({

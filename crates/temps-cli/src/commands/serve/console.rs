@@ -588,6 +588,12 @@ async fn create_initial_admin_user(
             source,
         }
     })?;
+    temps_config::store_new_installation_rules(&transaction, user.id)
+        .await
+        .map_err(|source| InitialAdminBootstrapError::StoreSignInRules {
+            email: email_lower.clone(),
+            source,
+        })?;
     transaction
         .commit()
         .await
@@ -736,6 +742,12 @@ enum InitialAdminBootstrapError {
         role_id: i32,
         #[source]
         source: sea_orm::DbErr,
+    },
+    #[error("failed to store the sign-in rules of the new installation with initial admin '{email}': {source}")]
+    StoreSignInRules {
+        email: String,
+        #[source]
+        source: temps_config::settings_guard::StoreSettingsError,
     },
     #[error("failed to commit initial-admin transaction for '{email}': {source}")]
     CommitTransaction {

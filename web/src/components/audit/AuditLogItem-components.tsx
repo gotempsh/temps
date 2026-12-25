@@ -305,6 +305,8 @@ function describe(
       return `${user?.name ?? 'User'} started multi-factor authentication setup`
     case 'MFA_ENABLED':
       return `${user?.name ?? 'User'} enabled multi-factor authentication`
+    case 'SECOND_FACTOR_RULE_TURNED_ON':
+      return `Sensitive actions need a second factor since ${user?.name ?? 'an administrator'} set one up`
     case 'MFA_DISABLED':
       return `${user?.name ?? 'User'} disabled multi-factor authentication`
     case 'MFA_VERIFIED':

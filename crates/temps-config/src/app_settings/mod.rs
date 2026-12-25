@@ -413,6 +413,13 @@ pub struct AppSettings {
     #[serde(default)]
     pub require_mfa_for_sensitive_actions: bool,
 
+    /// `require_mfa_for_sensitive_actions` turns on by itself as soon as an
+    /// administrator has a second factor. Only a new installation starts with
+    /// this, and it ends when the rule is on.
+    #[serde(default)]
+    #[schema(read_only)]
+    pub second_factor_awaits_administrator: bool,
+
     /// Share verified external-plugin installation counts with the official
     /// registry. Defaults to off; each plugin receives an unlinkable ID.
     #[serde(default)]
@@ -2725,6 +2732,7 @@ impl Default for AppSettings {
             session_lifetime_hours: DEFAULT_SESSION_LIFETIME_HOURS,
             session_idle_minutes: None,
             require_mfa_for_sensitive_actions: false,
+            second_factor_awaits_administrator: false,
             plugin_installation_reporting_enabled: false,
             anonymous_telemetry_enabled: None,
             private_server: PrivateServerSettings::default(),

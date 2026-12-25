@@ -1,0 +1,68 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! A new installation asks for a second factor before sensitive actions as
+//! soon as an administrator has one.
+
+use serde::Serialize;
+use temps_core::{AuditContext, AuditOperation};
+use tracing::{error, info};
+
+use crate::state::AuthState;
+
+/// `SECOND_FACTOR_RULE_TURNED_ON`: the rule of a new installation that waited
+/// for an administrator with a second factor (`context` names who set theirs
+/// up) is on. Nobody saved it, so it does not look like a save.
+#[derive(Debug, Clone, Serialize)]
+struct SecondFactorRuleTurnedOnAudit {
+    context: AuditContext,
+}
+
+impl AuditOperation for SecondFactorRuleTurnedOnAudit {
+    fn operation_type(&self) -> String {
+        "SECOND_FACTOR_RULE_TURNED_ON".to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
+/// After somebody set up a second factor or signed in with one. A failure is
+/// logged and not returned: their factor holds, and the next sign-in with one
+/// tries again.
+pub(crate) async fn turn_on(state: &AuthState, context: AuditContext) {
+    match state
+        .user_service
+        .turn_on_awaited_second_factor_rule()
+        .await
+    {
+        Ok(false) => {}
+        Ok(true) => {
+            info!(
+                user_id = context.user_id,
+                "An administrator has a second factor: it is now required before sensitive actions"
+            );
+            let audit = SecondFactorRuleTurnedOnAudit { context };
+            if let Err(error) = state.audit_service.create_audit_log(&audit).await {
+                error!("Failed to create the second factor rule audit log: {error}");
+            }
+        }
+        Err(error) => error!(
+            user_id = context.user_id,
+            "Failed to turn on the second factor rule that waits for an administrator: {error}"
+        ),
+    }
+}

@@ -471,6 +471,13 @@ async fn create_admin_user(
     };
 
     user_role.insert(&txn).await?;
+    temps_config::store_new_installation_rules(&txn, user.id)
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "Failed to store the sign-in rules of the new installation for {email_lower}: {error}"
+            )
+        })?;
     txn.commit().await?;
 
     debug!("Created admin user: {}", email_lower);

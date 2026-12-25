@@ -370,6 +370,9 @@ export function SecurityPage() {
           control={control}
           setValue={setValue}
           saving={isSubmitting}
+          awaitsAdministrator={
+            settings?.second_factor_awaits_administrator ?? false
+          }
         />
         <SettingsSection
           id="setting-response-branding"

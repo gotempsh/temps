@@ -18,7 +18,12 @@ use tracing::{debug, info, warn};
 
 mod cloud_external_url;
 mod hostname_claim;
+mod new_installation;
 mod second_factor_rule;
+pub use new_installation::{
+    store_new_installation_rules, turn_on_awaited_second_factor_rule,
+    NEW_INSTALLATION_SESSION_IDLE_MINUTES,
+};
 pub use second_factor_rule::another_administrator_has_mfa;
 
 pub use cloud_external_url::{rebase_on_cloud_external_url, CloudExternalUrl};
@@ -163,7 +168,8 @@ pub struct SettingsRevisionCheck {
 /// Sections a generic settings write takes from the locked row whatever the
 /// caller sent (their dedicated writers own them), so a change to them since
 /// the caller's merge base cannot be reverted and does not make it stale.
-const KEPT_FROM_LOCKED_ROW: [&str; 12] = [
+const KEPT_FROM_LOCKED_ROW: [&str; 13] = [
+    "second_factor_awaits_administrator",
     PRIVATE_SERVER_KEY,
     "plugin_installation_reporting_enabled",
     "anonymous_telemetry_enabled",
@@ -2423,6 +2429,11 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         // Anonymous product telemetry consent likewise has its own locked,
         // audit-logged write path (`set_anonymous_telemetry_enabled`).
         settings.anonymous_telemetry_enabled = locked_settings.anonymous_telemetry_enabled;
+        // Kept until the rule it waits for is on: the page that saves does not
+        // decide it.
+        settings.second_factor_awaits_administrator = locked_settings
+            .second_factor_awaits_administrator
+            && !settings.require_mfa_for_sensitive_actions;
         // And so has the private server setting (`set_private_server`).
         settings.private_server = locked_settings.private_server.clone();
         // CA lifecycle and join tokens have dedicated, locked write paths. Generic

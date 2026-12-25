@@ -905,6 +905,10 @@ pub struct AppSettingsResponse {
     /// still rotate itself.
     pub require_mfa_for_sensitive_actions: bool,
 
+    /// `require_mfa_for_sensitive_actions` turns on by itself once an
+    /// administrator has a second factor, as on every new installation.
+    pub second_factor_awaits_administrator: bool,
+
     /// On-demand (lazy) HTTP-01 TLS issuance (ADR-018). No sensitive content,
     /// passed through as-is so operators can see whether on-demand
     /// certificates are enabled and for which zone.
@@ -1619,6 +1623,7 @@ impl From<AppSettings> for AppSettingsResponse {
             session_lifetime_hours: settings.session_lifetime_hours,
             session_idle_minutes: settings.session_idle_minutes,
             require_mfa_for_sensitive_actions: settings.require_mfa_for_sensitive_actions,
+            second_factor_awaits_administrator: settings.second_factor_awaits_administrator,
             on_demand_tls: settings.on_demand_tls,
             cluster_dns: settings.cluster_dns,
             build_limits: settings.build_limits,

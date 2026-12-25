@@ -63,6 +63,7 @@ pub(super) fn readable_sign_in_rules(settings: &serde_json::Value) -> AppSetting
         require_mfa_for_admins: mfa_rule("require_mfa_for_admins"),
         require_mfa_for_all_users: mfa_rule("require_mfa_for_all_users"),
         require_mfa_for_sensitive_actions: mfa_rule("require_mfa_for_sensitive_actions"),
+        second_factor_awaits_administrator: mfa_rule("second_factor_awaits_administrator"),
         session_idle_minutes: readable_idle_limit(settings),
         ..AppSettings::default()
     }

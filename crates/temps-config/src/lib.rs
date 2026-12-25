@@ -84,5 +84,7 @@ pub use service::{
 };
 // Used by the settings handlers in `temps-config-handlers`.
 pub use service::{
-    another_administrator_has_mfa, preserve_provider_credential_proof, rebase_on_cloud_external_url,
+    another_administrator_has_mfa, preserve_provider_credential_proof,
+    rebase_on_cloud_external_url, store_new_installation_rules, turn_on_awaited_second_factor_rule,
+    NEW_INSTALLATION_SESSION_IDLE_MINUTES,
 };
