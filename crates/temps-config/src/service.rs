@@ -90,6 +90,7 @@ pub struct SecuritySettingValues {
     pub require_mfa_for_admins: bool,
     pub require_mfa_for_all_users: bool,
     pub require_mfa_for_sensitive_actions: bool,
+    pub second_factor_awaits_administrator: bool,
     pub require_mtls: bool,
     pub legacy_shared_token_enabled: bool,
 }
@@ -100,6 +101,7 @@ impl SecuritySettingValues {
             require_mfa_for_admins: settings.require_mfa_for_admins,
             require_mfa_for_all_users: settings.require_mfa_for_all_users,
             require_mfa_for_sensitive_actions: settings.require_mfa_for_sensitive_actions,
+            second_factor_awaits_administrator: settings.second_factor_awaits_administrator,
             require_mtls: settings.multi_node.require_mtls,
             legacy_shared_token_enabled: settings.multi_node.legacy_shared_token_enabled,
         }
@@ -2429,9 +2431,9 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         // Anonymous product telemetry consent likewise has its own locked,
         // audit-logged write path (`set_anonymous_telemetry_enabled`).
         settings.anonymous_telemetry_enabled = locked_settings.anonymous_telemetry_enabled;
-        // Kept until the rule it waits for is on: the page that saves does not
-        // decide it.
-        settings.second_factor_awaits_administrator = locked_settings
+        // A save can end the wait, by turning the rule on or by saying that it
+        // stays off, and never starts it: an older read says it still waits.
+        settings.second_factor_awaits_administrator &= locked_settings
             .second_factor_awaits_administrator
             && !settings.require_mfa_for_sensitive_actions;
         // And so has the private server setting (`set_private_server`).

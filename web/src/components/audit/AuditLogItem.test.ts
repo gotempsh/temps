@@ -21,6 +21,11 @@ describe('permission-denial audit presentation', () => {
     expect(categorize('OIDC_PROVIDER_CREATED')).toBe('auth')
   })
 
+  test('categorizes the second factor rules as MFA, like their filter', () => {
+    expect(categorize('SECOND_FACTOR_RULE_TURNED_ON')).toBe('mfa')
+    expect(categorize('SECOND_FACTOR_RULES_UPDATED')).toBe('mfa')
+  })
+
   test('categorizes visitor enrichment as analytics, not "other"', () => {
     expect(categorize('VISITOR_ENRICHED')).toBe('analytics')
   })

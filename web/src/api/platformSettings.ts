@@ -495,6 +495,8 @@ export function buildPlatformSettingsUpdateBody(
       require_mfa_for_admins: changed.require_mfa_for_admins,
       require_mfa_for_sensitive_actions:
         changed.require_mfa_for_sensitive_actions,
+      second_factor_awaits_administrator:
+        changed.second_factor_awaits_administrator,
       session_idle_minutes: changed.session_idle_minutes,
     }
   return body

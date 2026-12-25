@@ -51,16 +51,24 @@ pub async fn store_new_installation_rules(
         .session_idle_minutes
         .get_or_insert(NEW_INSTALLATION_SESSION_IDLE_MINUTES);
     rules.second_factor_awaits_administrator = !rules.require_mfa_for_sensitive_actions;
-    match store(transaction, stored, &rules).await {
+    // The check of a plugin may leave a transaction that cannot commit, and the
+    // account in `transaction` has to: it gets one inside.
+    let attempt = transaction.begin().await?;
+    match store(&attempt, stored, &rules).await {
         // The installation still needs its first administrator.
         Err(StoreSettingsError::Refused(refusal)) => {
+            attempt.rollback().await?;
             tracing::warn!(
                 %refusal,
                 "The new installation starts without an idle limit and second factor rule"
             );
             Ok(false)
         }
-        stored => stored.map(|()| true),
+        Err(error) => Err(error),
+        Ok(()) => {
+            attempt.commit().await?;
+            Ok(true)
+        }
     }
 }
 
@@ -192,6 +200,38 @@ mod tests {
         assert!(!rules(&db).await.1);
     }
 
+    /// Somebody who keeps the rule off before it starts is not asked again, and
+    /// no other save ends or restarts the wait.
+    #[tokio::test]
+    async fn the_wait_ends_with_a_save_that_says_so() {
+        let Some(db) = database().await else { return };
+        let config = crate::ServerConfig::new(
+            "127.0.0.1:3000".to_string(),
+            "postgresql://test".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+        let service = crate::ConfigService::new(std::sync::Arc::new(config), db.db.clone());
+        let admin = person(&db, "admin", RoleType::Admin, false, false).await;
+        assert!(first_account(&db, admin).await);
+        let read_before = service.get_settings_uncached().await.unwrap();
+        service.update_settings(read_before.clone()).await.unwrap();
+        assert!(rules(&db).await.2, "another setting was saved");
+
+        let keep_off = AppSettings {
+            second_factor_awaits_administrator: false,
+            ..read_before.clone()
+        };
+        service.update_settings(keep_off).await.unwrap();
+        assert!(!rules(&db).await.2);
+        service.update_settings(read_before).await.unwrap();
+        assert!(!rules(&db).await.2, "saved from an older read");
+        person(&db, "admin-with", RoleType::Admin, true, false).await;
+        assert!(!turn_on(&db).await);
+        assert!(!rules(&db).await.1);
+    }
+
     /// An installation somebody uses already, also one whose accounts were all
     /// removed, keeps what it has.
     #[tokio::test]
@@ -205,8 +245,8 @@ mod tests {
         assert_eq!(stored(&db).await, None);
     }
 
-    /// What was chosen before the first account, and what this release does not
-    /// know, stays.
+    /// Stricter rules stored before the first account, and what this release
+    /// does not know, stay.
     #[tokio::test]
     async fn stored_choices_are_kept() {
         let Some(db) = database().await else { return };

@@ -11,8 +11,9 @@ use tracing::{error, info};
 use crate::state::AuthState;
 
 /// `SECOND_FACTOR_RULE_TURNED_ON`: the rule of a new installation that waited
-/// for an administrator with a second factor (`context` names who set theirs
-/// up) is on. Nobody saved it, so it does not look like a save.
+/// for an administrator with a second factor is on. `context` names whose
+/// request found one, who may be somebody else. Nobody saved it, so it does not
+/// look like a save.
 #[derive(Debug, Clone, Serialize)]
 struct SecondFactorRuleTurnedOnAudit {
     context: AuditContext,
@@ -40,9 +41,10 @@ impl AuditOperation for SecondFactorRuleTurnedOnAudit {
     }
 }
 
-/// After somebody set up a second factor or signed in with one. A failure is
-/// logged and not returned: their factor holds, and the next sign-in with one
-/// tries again.
+/// After what can make somebody an administrator with a second factor: they set
+/// one up or signed in with it, or were given a role or restored. A failure is
+/// logged and not returned: what they did holds, and the next sign-in with a
+/// second factor tries again.
 pub(crate) async fn turn_on(state: &AuthState, context: AuditContext) {
     match state
         .user_service

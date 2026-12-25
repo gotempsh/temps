@@ -24,7 +24,7 @@ interface SecondFactorSettingsProps {
   /** A save is in flight: an edit made now would be lost by its reset. */
   saving: boolean
   /** The rule for sensitive actions turns on by itself once an administrator
-   * has a second factor. */
+   * has a second factor. Its switch is on, and switching it off keeps it off. */
   awaitsAdministrator: boolean
 }
 
@@ -138,9 +138,9 @@ export function SecondFactorSettings({
               Creating keys, giving roles, deleting environments and more. API
               keys can no longer create keys or users.
             </p>
-            {awaitsAdministrator && !sensitiveActions ? (
+            {awaitsAdministrator && sensitiveActions ? (
               <p className="text-sm">
-                Turns on once an administrator has a second factor.{' '}
+                Starts once an administrator has a second factor.{' '}
                 {me.data?.mfa_enabled === false ? (
                   <Link to="/account" className="underline">
                     Set up yours

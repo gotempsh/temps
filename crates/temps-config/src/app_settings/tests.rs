@@ -1619,6 +1619,19 @@ fn only_loosening_a_sign_in_rule_counts_as_relaxing_it() {
         assert!(strict.sign_in_rules_relaxed_by(&next), "change {index}");
         assert!(!next.sign_in_rules_relaxed_by(&strict), "change {index}");
     }
+
+    // A rule that waits for an administrator is one too: it may turn on, not
+    // go away.
+    let waiting = AppSettings {
+        second_factor_awaits_administrator: true,
+        ..AppSettings::default()
+    };
+    let on = AppSettings {
+        require_mfa_for_sensitive_actions: true,
+        ..AppSettings::default()
+    };
+    assert!(!waiting.sign_in_rules_relaxed_by(&on));
+    assert!(waiting.sign_in_rules_relaxed_by(&AppSettings::default()));
 }
 
 /// A proxy section saved before the bind address existed keeps binding every

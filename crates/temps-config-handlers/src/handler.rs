@@ -580,6 +580,11 @@ fn security_setting_changes(
             next.require_mfa_for_sensitive_actions,
         ),
         (
+            "second_factor_awaits_administrator",
+            previous.second_factor_awaits_administrator,
+            next.second_factor_awaits_administrator,
+        ),
+        (
             "multi_node.require_mtls",
             previous.require_mtls,
             next.require_mtls,
@@ -905,8 +910,9 @@ pub struct AppSettingsResponse {
     /// still rotate itself.
     pub require_mfa_for_sensitive_actions: bool,
 
-    /// `require_mfa_for_sensitive_actions` turns on by itself once an
-    /// administrator has a second factor, as on every new installation.
+    /// While true, `require_mfa_for_sensitive_actions` turns on by itself once
+    /// an administrator has a second factor. A new installation starts with
+    /// this. Save false to keep the rule off.
     pub second_factor_awaits_administrator: bool,
 
     /// On-demand (lazy) HTTP-01 TLS issuance (ADR-018). No sensitive content,
@@ -9822,6 +9828,29 @@ mod tests {
         };
         let stored = || async { state.config_service.get_settings_uncached().await.unwrap() };
 
+        // The rule of a new installation, which waits for an administrator with
+        // a second factor: a save that says nothing about it changes nothing.
+        sea_orm::ActiveModelTrait::insert(
+            temps_entities::settings::ActiveModel {
+                id: sea_orm::Set(1),
+                data: sea_orm::Set(
+                    serde_json::json!({ "second_factor_awaits_administrator": true }),
+                ),
+                created_at: sea_orm::Set(chrono::Utc::now()),
+                updated_at: sea_orm::Set(chrono::Utc::now()),
+            },
+            test_db.connection_arc().as_ref(),
+        )
+        .await
+        .expect("the settings of a new installation");
+        let (status, body) = save(serde_json::json!({ "session_lifetime_hours": 24 })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(stored().await.second_factor_awaits_administrator);
+        let keep_off = serde_json::json!({ "second_factor_awaits_administrator": false });
+        let (status, body) = save(keep_off).await;
+        assert_eq!(status, StatusCode::PRECONDITION_REQUIRED, "{body}");
+        assert!(stored().await.second_factor_awaits_administrator);
+
         let (status, body) = save(serde_json::json!({
             "session_idle_minutes": 30,
             "require_mfa_for_sensitive_actions": true,
@@ -9846,6 +9875,7 @@ mod tests {
         let unchanged = stored().await;
         assert_eq!(unchanged.session_idle_minutes, Some(30));
         assert!(unchanged.require_mfa_for_sensitive_actions);
+        assert!(!unchanged.second_factor_awaits_administrator);
 
         let (status, body) = save(serde_json::json!({ "session_idle_minutes": 4 })).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");

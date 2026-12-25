@@ -158,10 +158,16 @@ test('asking again before sensitive actions is saved on its own', async () => {
   expect(saves[0].require_mfa_for_admins).toBeUndefined()
 })
 
-test('a new installation says when the rule for sensitive actions turns on', async () => {
-  const hint = 'Turns on once an administrator has a second factor.'
+test('the rule a new installation waits to start can be kept off', async () => {
+  const hint = 'Starts once an administrator has a second factor.'
   for (const waiting of [true, false]) {
+    const saves: Array<Record<string, unknown>> = []
     mockApi({
+      'PUT /settings': async (request) => {
+        const body = (await request.json()) as Record<string, unknown>
+        saves.push(body)
+        return jsonResponse({ preview_domain: 'apps.example.test', ...body })
+      },
       'GET /settings': () =>
         jsonResponse({
           preview_domain: 'apps.example.test',
@@ -171,10 +177,25 @@ test('a new installation says when the rule for sensitive actions turns on', asy
         }),
     })
     const view = renderPage()
-    await waitFor(() =>
+    const again = await waitFor(() =>
       view.getByRole('switch', { name: 'Again before sensitive actions' })
     )
+    await waitFor(() =>
+      expect(again.getAttribute('aria-checked')).toBe(String(waiting))
+    )
     expect(view.container.textContent?.includes(hint)).toBe(waiting)
+    if (waiting) {
+      await act(async () => {
+        fireEvent.click(again)
+      })
+      expect(view.container.textContent?.includes(hint)).toBe(false)
+      await act(async () => {
+        fireEvent.click(view.getByRole('button', { name: 'Save' }))
+      })
+      await waitFor(() => expect(saves).toHaveLength(1))
+      expect(saves[0].require_mfa_for_sensitive_actions).toBe(false)
+      expect(saves[0].second_factor_awaits_administrator).toBe(false)
+    }
     view.unmount()
   }
 })

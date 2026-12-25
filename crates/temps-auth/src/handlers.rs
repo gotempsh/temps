@@ -2098,7 +2098,7 @@ async fn assign_role(
     }
 
     let role_audit = RoleAssignedAudit {
-        context: audit_context,
+        context: audit_context.clone(),
         target_user_id,
         role: assign_req.role_type.clone(),
         username: user_to_update.name.clone(),
@@ -2109,6 +2109,8 @@ async fn assign_role(
     if let Err(e) = app_state.audit_service.create_audit_log(&role_audit).await {
         error!("Failed to create audit log: {}", e);
     }
+    // They may be the first administrator with a second factor.
+    crate::awaited_second_factor_rule::turn_on(&app_state, audit_context).await;
 
     Ok((StatusCode::OK, Json(RouteUserWithRoles::from(updated))).into_response())
 }
@@ -2658,7 +2660,7 @@ async fn restore_user(
     };
 
     let user_audit = UserRestoredAudit {
-        context: audit_context,
+        context: audit_context.clone(),
         target_user_id: user_id,
         username: restored_user.user.name.clone(),
         email: restored_user.user.email.clone(),
@@ -2669,6 +2671,7 @@ async fn restore_user(
     if let Err(e) = app_state.audit_service.create_audit_log(&user_audit).await {
         error!("Failed to create audit log: {}", e);
     }
+    crate::awaited_second_factor_rule::turn_on(&app_state, audit_context).await;
 
     Ok(Json(RouteUserWithRoles::from(restored_user)).into_response())
 }
@@ -5015,6 +5018,44 @@ mod tests {
                     .map(|event| event.user_id)
                     .collect();
                 assert_eq!(recorded, if on { vec![Some(person.id)] } else { vec![] });
+            }
+        }
+
+        /// Giving the admin role to somebody who has a second factor already
+        /// turns the waiting rule on at once, not at their next sign-in.
+        #[tokio::test]
+        async fn a_promotion_can_bring_the_first_administrator_with_a_second_factor() {
+            use sea_orm::TransactionTrait;
+            let Some(test) = test_db().await else { return };
+            let db = test.connection_arc();
+            let state = auth_state(db.clone());
+            let app = router(state.clone(), db.clone());
+            let admin =
+                insert_user(&db, &format!("admin-{}@example.com", uuid::Uuid::new_v4())).await;
+            let transaction = db.begin().await.unwrap();
+            temps_config::store_new_installation_rules(&transaction, admin.id)
+                .await
+                .unwrap();
+            transaction.commit().await.unwrap();
+            make_admin(&state, &db, admin.id).await;
+            let cookie = session_cookie(&state, admin.id).await;
+            let (without, _) = mfa_user(&db, false, &[]).await;
+            let (with, _) = mfa_user(&db, true, &[]).await;
+
+            for (person, on) in [(without, false), (with, true)] {
+                let (status, body) = send(
+                    &app,
+                    "POST",
+                    &format!("/users/{}/roles", person.id),
+                    Some(("cookie", &cookie)),
+                    Some(serde_json::json!({"role_type": "admin"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                let settings = crate::auth_service::get_settings_on(db.as_ref())
+                    .await
+                    .unwrap();
+                assert_eq!(settings.require_mfa_for_sensitive_actions, on);
             }
         }
 

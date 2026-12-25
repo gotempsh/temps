@@ -120,11 +120,17 @@ impl AppSettings {
                 next.require_mfa_for_all_users,
             )
             || turned_off(
-                self.require_mfa_for_sensitive_actions,
-                next.require_mfa_for_sensitive_actions,
+                self.asks_or_will_ask_before_sensitive_actions(),
+                next.asks_or_will_ask_before_sensitive_actions(),
             )
             || next.effective_session_lifetime_hours() > self.effective_session_lifetime_hours()
             || idle(next) > idle(self)
+    }
+
+    /// The rule for sensitive actions is on, or turns on once an administrator
+    /// has a second factor.
+    fn asks_or_will_ask_before_sensitive_actions(&self) -> bool {
+        self.require_mfa_for_sensitive_actions || self.second_factor_awaits_administrator
     }
 
     /// Whether somebody needs a second factor to sign in.

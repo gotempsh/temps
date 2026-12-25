@@ -17,6 +17,7 @@ pub(crate) struct SecondFactorRules {
     require_mfa_for_all_users: bool,
     require_mfa_for_admins: bool,
     require_mfa_for_sensitive_actions: bool,
+    second_factor_awaits_administrator: bool,
 }
 
 impl From<&AppSettings> for SecondFactorRules {
@@ -25,6 +26,7 @@ impl From<&AppSettings> for SecondFactorRules {
             require_mfa_for_all_users: settings.require_mfa_for_all_users,
             require_mfa_for_admins: settings.require_mfa_for_admins,
             require_mfa_for_sensitive_actions: settings.require_mfa_for_sensitive_actions,
+            second_factor_awaits_administrator: settings.second_factor_awaits_administrator,
         }
     }
 }
