@@ -6125,6 +6125,42 @@ export const listScheduleRunJobsOptions = (options: Options<ListScheduleRunJobsD
     queryKey: listScheduleRunJobsQueryKey(options)
 });
 
+export const listScheduleRunJobsInfiniteQueryKey = (options: Options<ListScheduleRunJobsData>): QueryKey<Options<ListScheduleRunJobsData>> => createQueryKey('listScheduleRunJobs', options, true);
+
+/**
+ * List the individual backup jobs for a single scheduler run.
+ *
+ * Returns each child `backups` row joined with its external service name and
+ * the most-recent `backup_jobs` engine key. Used by the schedule detail
+ * accordion to show per-job detail on row expand.
+ *
+ * `page_size` defaults to 50 and is capped at 200.
+ */
+export const listScheduleRunJobsInfiniteOptions = (options: Options<ListScheduleRunJobsData>) => {
+    const opts = infiniteQueryOptions<ListScheduleRunJobsResponse, ListScheduleRunJobsError, InfiniteData<ListScheduleRunJobsResponse>, QueryKey<Options<ListScheduleRunJobsData>>, number | Pick<QueryKey<Options<ListScheduleRunJobsData>>[0], 'body' | 'headers' | 'path' | 'query'>>(
+    // @ts-ignore
+    {
+        queryFn: async ({ pageParam, queryKey, signal }) => {
+            // @ts-ignore
+            const page: Pick<QueryKey<Options<ListScheduleRunJobsData>>[0], 'body' | 'headers' | 'path' | 'query'> = typeof pageParam === 'object' ? pageParam : {
+                query: {
+                    page: pageParam
+                }
+            };
+            const params = createInfiniteParams(queryKey, page);
+            const { data } = await listScheduleRunJobs({
+                ...options,
+                ...params,
+                signal,
+                throwOnError: true
+            });
+            return data;
+        },
+        queryKey: listScheduleRunJobsInfiniteQueryKey(options)
+    });
+    return opts as Omit<typeof opts, 'initialData'>;
+};
+
 export const listBackupSchedulesQueryKey = (options?: Options<ListBackupSchedulesData>) => createQueryKey('listBackupSchedules', options);
 
 /**

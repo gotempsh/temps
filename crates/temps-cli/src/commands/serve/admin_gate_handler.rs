@@ -23,9 +23,9 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use temps_auth::{permission_guard, RequireAuth};
+use temps_auth::{permission_guard, require_sensitive_action, RequireAuth};
 use temps_core::problemdetails::{self, Problem};
-use temps_core::{AuditContext, AuditLogger, AuditOperation, RequestMetadata};
+use temps_core::{AuditContext, AuditLogger, AuditOperation, RequestMetadata, SensitiveAction};
 use tracing::error;
 use utoipa::ToSchema;
 
@@ -42,6 +42,8 @@ use super::admin_gate_service::{
 pub struct AdminGateAppState {
     pub service: AdminGateService,
     pub audit_service: Arc<dyn AuditLogger>,
+    /// Decides whether changing the rules needs the second factor again.
+    pub sensitive_action_authorizer: Arc<dyn temps_core::SensitiveActionAuthorizer>,
 }
 
 /// Audit record for a change to who may reach the console. Carries the rules
@@ -199,7 +201,8 @@ async fn get_admin_gate(
         (status = 400, description = "Invalid IP/CIDR/host"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions"),
-        (status = 409, description = "Env-overridden or would lock out caller")
+        (status = 409, description = "Env-overridden or would lock out caller"),
+        (status = 428, description = "This installation asks for the second factor before the rules change; nothing was saved")
     ),
     security(("bearer_auth" = []))
 )]
@@ -212,6 +215,12 @@ async fn patch_admin_gate(
     Json(request): Json<UpdateAdminGateRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, SettingsWrite);
+    require_sensitive_action(
+        state.sensitive_action_authorizer.as_ref(),
+        &auth,
+        SensitiveAction::ChangeConsoleAccess,
+    )
+    .await?;
 
     let caller_host = headers
         .get(header::HOST)
@@ -295,6 +304,7 @@ mod tests {
     use std::net::IpAddr;
     use temps_auth::{AuthContext, Role};
     use temps_core::admin_gate::{AdminGateConfig, AdminGateSource};
+    use temps_core::SensitiveActionDecision;
     use temps_entities::{settings, users};
 
     fn settings_row(data: serde_json::Value) -> settings::Model {
@@ -338,7 +348,7 @@ mod tests {
             created_at: now,
             updated_at: now,
         };
-        AuthContext::new_session(user, Role::Admin)
+        AuthContext::new_persisted_session(user, Role::Admin, 11)
     }
 
     /// Records every audit operation type it is handed.
@@ -444,6 +454,7 @@ mod tests {
         let state = Arc::new(AdminGateAppState {
             service,
             audit_service: audit.clone(),
+            sensitive_action_authorizer: Arc::new(Decides(SensitiveActionDecision::Allow)),
         });
 
         let response = patch_admin_gate(
@@ -486,6 +497,65 @@ mod tests {
         assert_eq!(body["new_trust_forwarded_for"], serde_json::json!(true));
     }
 
+    /// Answers every sensitive action the same way.
+    struct Decides(SensitiveActionDecision);
+
+    #[async_trait::async_trait]
+    impl temps_core::SensitiveActionAuthorizer for Decides {
+        async fn authorize(
+            &self,
+            action: &SensitiveAction,
+            _principal: &temps_core::SensitiveActionPrincipal,
+        ) -> Result<SensitiveActionDecision, temps_core::SensitiveActionAuthorizationError>
+        {
+            assert_eq!(*action, SensitiveAction::ChangeConsoleAccess);
+            Ok(self.0.clone())
+        }
+    }
+
+    /// Where the second factor is asked for first, nothing is saved or
+    /// recorded until it is given.
+    #[tokio::test]
+    async fn patch_waits_for_the_second_factor() {
+        // Only the read at start-up: a save would run out of answers.
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![Vec::<settings::Model>::new()])
+            .into_connection();
+        let (service, _handle) = AdminGateService::new(Arc::new(db), &[], &[], false)
+            .await
+            .unwrap();
+        let audit = Arc::new(RecordingAuditLogger::default());
+        let state = Arc::new(AdminGateAppState {
+            service,
+            audit_service: audit.clone(),
+            sensitive_action_authorizer: Arc::new(Decides(
+                SensitiveActionDecision::RequireVerification {
+                    mfa_setup_required: false,
+                },
+            )),
+        });
+        let result = patch_admin_gate(
+            RequireAuth(admin_auth()),
+            State(Arc::clone(&state)),
+            ConnectInfo("127.0.0.1:43210".parse().unwrap()),
+            Extension(test_request_metadata()),
+            request_headers("100.100.1.2"),
+            Json(UpdateAdminGateRequest {
+                allowed_ips: Vec::new(),
+                allowed_hosts: vec!["admin.example.com".to_string()],
+                trust_forwarded_for: false,
+            }),
+        )
+        .await;
+        let problem = match result {
+            Ok(_) => panic!("the rules changed without the second factor"),
+            Err(problem) => problem,
+        };
+        assert_eq!(problem.status_code, StatusCode::PRECONDITION_REQUIRED);
+        assert!(state.service.snapshot().is_noop());
+        assert!(audit.entries.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn patch_rejects_loopback_only_candidate_that_denies_edge_caller() {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
@@ -498,6 +568,7 @@ mod tests {
         let state = Arc::new(AdminGateAppState {
             service,
             audit_service: audit.clone(),
+            sensitive_action_authorizer: Arc::new(Decides(SensitiveActionDecision::Allow)),
         });
 
         let result = patch_admin_gate(

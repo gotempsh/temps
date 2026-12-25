@@ -1528,8 +1528,12 @@ fn session_settings_survive_a_malformed_sibling_section() {
         "session_lifetime_hours": 1,
         "require_mfa_for_admins": true,
         "require_mfa_for_all_users": true,
+        "require_mfa_for_sensitive_actions": true,
+        "session_idle_minutes": 15,
         "trusted_proxy_cidrs": 42
     }));
+    assert!(stored.require_mfa_for_sensitive_actions);
+    assert_eq!(stored.session_idle_minutes, Some(15));
     assert_eq!(stored.session_lifetime_hours, 1);
     assert!(stored.require_mfa_for_admins);
     assert!(stored.require_mfa_for_all_users);
@@ -1563,6 +1567,57 @@ fn session_settings_survive_a_malformed_sibling_section() {
             settings.session_lifetime_hours, SESSION_LIFETIME_HOURS_MIN,
             "{unreadable}"
         );
+    }
+}
+
+#[test]
+fn the_idle_limit_is_off_by_default_and_validated() {
+    let mut settings: AppSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+    assert_eq!(settings.session_idle_minutes, None);
+    assert!(settings.validate_session_idle().is_ok());
+    for (minutes, accepted) in [
+        (4, false),
+        (5, true),
+        (7 * 24 * 60, true),
+        (7 * 24 * 60 + 1, false),
+    ] {
+        settings.session_idle_minutes = Some(minutes);
+        let outcome = settings.validate_session_idle();
+        assert_eq!(outcome.is_ok(), accepted, "{minutes}: {outcome:?}");
+    }
+    // One that is not a number is the shortest, never "no limit".
+    let unreadable = AppSettings::from_json(serde_json::json!({ "session_idle_minutes": "soon" }));
+    assert_eq!(
+        unreadable.session_idle_minutes,
+        Some(SESSION_IDLE_MINUTES_MIN)
+    );
+}
+
+#[test]
+fn only_loosening_a_sign_in_rule_counts_as_relaxing_it() {
+    let strict = AppSettings {
+        require_mfa_for_admins: true,
+        require_mfa_for_all_users: true,
+        require_mfa_for_sensitive_actions: true,
+        session_lifetime_hours: 12,
+        session_idle_minutes: Some(30),
+        ..AppSettings::default()
+    };
+    assert!(!strict.sign_in_rules_relaxed_by(&strict));
+    type Change = fn(&mut AppSettings);
+    let loosened: [Change; 6] = [
+        |s| s.require_mfa_for_admins = false,
+        |s| s.require_mfa_for_all_users = false,
+        |s| s.require_mfa_for_sensitive_actions = false,
+        |s| s.session_lifetime_hours = 13,
+        |s| s.session_idle_minutes = Some(31),
+        |s| s.session_idle_minutes = None,
+    ];
+    for (index, change) in loosened.into_iter().enumerate() {
+        let mut next = strict.clone();
+        change(&mut next);
+        assert!(strict.sign_in_rules_relaxed_by(&next), "change {index}");
+        assert!(!next.sign_in_rules_relaxed_by(&strict), "change {index}");
     }
 }
 

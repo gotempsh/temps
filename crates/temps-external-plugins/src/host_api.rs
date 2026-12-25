@@ -147,8 +147,8 @@ impl RouterHostApi {
         match verified.principal {
             ActorPrincipal::Session { session_id } => {
                 // Same shape session middleware checks: the row must exist,
-                // belong to this user, not be expired, and not be a
-                // first-factor-only MFA challenge. Logging out, an admin
+                // belong to this user, not be expired or idle for too long,
+                // and not be a first-factor-only MFA challenge. Logging out, an admin
                 // force-expiring a session, or the session simply expiring
                 // all show up here as "no matching row" — the token alone can
                 // never outlive the session it was minted from.
@@ -156,6 +156,7 @@ impl RouterHostApi {
                     .filter(temps_entities::sessions::Column::UserId.eq(user_id))
                     .filter(temps_entities::sessions::Column::ExpiresAt.gt(chrono::Utc::now()))
                     .filter(temps_entities::sessions::Column::MfaPending.eq(false))
+                    .filter(temps_auth::session_not_idle(chrono::Utc::now()))
                     .one(self.db.as_ref())
                     .await
                     .map_err(|e| {
@@ -694,6 +695,7 @@ mod tests {
             mfa_pending_origin: None,
             mfa_failed_attempts: 0,
             created_at: None,
+            last_seen_at: Utc::now(),
         }
     }
 
@@ -900,6 +902,7 @@ mod tests {
         let sql = transaction_sql(db);
         assert!(sql.contains("\"sessions\".\"expires_at\" >"), "{sql}");
         assert!(sql.contains("\"sessions\".\"mfa_pending\" ="), "{sql}");
+        assert!(sql.contains("sessions.last_seen_at >"), "{sql}");
     }
 
     #[tokio::test]

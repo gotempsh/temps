@@ -24,6 +24,7 @@ import {
 } from '@/components/ui/card'
 import { ResponsivePagination } from '@/components/ui/responsive-pagination'
 import { Skeleton } from '@/components/ui/skeleton'
+import { TimeAgo } from '@/components/utils/TimeAgo'
 import { useClampedPage } from '@/hooks/useClampedPage'
 import { problemDetail } from '@/lib/api-problem'
 import { sessionIssued, sessionOrigin } from './session-text'
@@ -33,6 +34,15 @@ const PAGE_SIZE = 20
 /** The sign-out waiting for confirmation: one other session, or all of them. */
 type PendingSignOut =
   { kind: 'one'; session: UserSessionResponse } | { kind: 'others' }
+
+const DAY_MS = 24 * 60 * 60 * 1000
+
+/** Relative within a day, then the date; the exact time is in the tooltip. */
+function LastUsed({ at, now }: { at: string; now: number }) {
+  const date = new Date(at)
+  if (now - date.getTime() < DAY_MS) return <TimeAgo date={date} />
+  return <span title={date.toLocaleString()}>{date.toLocaleDateString()}</span>
+}
 
 /** The caller's console sessions, with sign-out for each and for the rest. */
 export function SessionsCard() {
@@ -117,6 +127,13 @@ export function SessionsCard() {
                   <div className="text-muted-foreground">
                     {sessionIssued(session)} · expires{' '}
                     {new Date(session.expires_at).toLocaleString()}
+                  </div>
+                  <div className="text-muted-foreground">
+                    Last used{' '}
+                    <LastUsed
+                      at={session.last_seen_at}
+                      now={sessions.dataUpdatedAt}
+                    />
                   </div>
                 </div>
                 {session.current ? null : (

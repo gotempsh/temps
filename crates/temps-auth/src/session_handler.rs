@@ -31,6 +31,11 @@ pub struct UserSessionResponse {
     pub created_at: Option<UtcDateTime>,
     #[schema(value_type = String, format = DateTime, example = "2026-01-22T10:30:00Z")]
     pub expires_at: UtcDateTime,
+    /// When somebody last used the session, to the minute. What an open page
+    /// loads by itself does not count. For a session issued before this was
+    /// recorded and not used since, the time of the update that added it.
+    #[schema(value_type = String, format = DateTime, example = "2026-01-15T12:05:00Z")]
+    pub last_seen_at: UtcDateTime,
     /// The single sign-on provider the session was opened through, if any.
     pub sso_provider_id: Option<i32>,
     pub sso_provider_name: Option<String>,
@@ -44,6 +49,7 @@ impl From<UserSessionView> for UserSessionResponse {
             id: view.id,
             created_at: view.created_at,
             expires_at: view.expires_at,
+            last_seen_at: view.last_seen_at,
             sso_provider_id: view.sso_provider_id,
             sso_provider_name: view.sso_provider_name,
             current: view.current,

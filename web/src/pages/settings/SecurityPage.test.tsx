@@ -9,6 +9,7 @@ import {
   fireEvent,
   render,
   waitFor,
+  within,
 } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
 import type { UserResponse } from '@/api/client/types.gen'
@@ -124,6 +125,39 @@ test('requiring a second factor from everybody is saved on its own', async () =>
   expect(saves[0].require_mfa_for_admins).toBeUndefined()
 })
 
+test('asking again before sensitive actions is saved on its own', async () => {
+  const stored = {
+    preview_domain: 'apps.example.test',
+    session_lifetime_hours: 168,
+    require_mfa_for_sensitive_actions: false,
+  }
+  const saves: Record<string, unknown>[] = []
+  mockApi({
+    'GET /settings': () => jsonResponse(stored),
+    'PUT /settings': async (request: Request) => {
+      const body = (await request.json()) as Record<string, unknown>
+      saves.push(body)
+      return jsonResponse({ ...stored, ...body })
+    },
+  })
+  const view = renderPage()
+  const again = await waitFor(() =>
+    view.getByRole('switch', { name: 'Again before sensitive actions' })
+  )
+  expect(again.getAttribute('aria-checked')).toBe('false')
+  await act(async () => {
+    fireEvent.click(again)
+  })
+  expect(again.getAttribute('aria-checked')).toBe('true')
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: 'Save' }))
+  })
+  await waitFor(() => expect(saves).toHaveLength(1))
+  expect(saves[0].require_mfa_for_sensitive_actions).toBe(true)
+  expect(saves[0].require_mfa_for_all_users).toBeUndefined()
+  expect(saves[0].require_mfa_for_admins).toBeUndefined()
+})
+
 test('requiring it from everybody waits for your own second factor', async () => {
   let required = false
   mockApi({
@@ -156,4 +190,61 @@ test('requiring it from everybody waits for your own second factor', async () =>
   expect(
     on.queryByRole('link', { name: 'Set up your own second factor' })
   ).toBeNull()
+})
+
+test('loosening a sign-in rule asks for the second factor and saves again', async () => {
+  const stored = {
+    preview_domain: 'apps.example.test',
+    session_lifetime_hours: 168,
+    session_idle_minutes: 30,
+  }
+  const saves: Record<string, unknown>[] = []
+  let verified = false
+  mockApi({
+    'GET /settings': () => jsonResponse(stored),
+    'POST /auth/step-up': () => {
+      verified = true
+      return jsonResponse({ expires_at: '2030-01-01T00:00:00Z' })
+    },
+    'PUT /settings': async (request: Request) => {
+      saves.push((await request.json()) as Record<string, unknown>)
+      return verified
+        ? jsonResponse({ message: 'saved' })
+        : jsonResponse(
+            {
+              title: 'Additional Verification Required',
+              detail: 'Requires recent MFA verification',
+              error_code: 'STEP_UP_REQUIRED',
+              mfa_setup_required: false,
+            },
+            428
+          )
+    },
+  })
+  const view = renderPage()
+  const idle = () =>
+    view.container.querySelector<HTMLInputElement>('#session-idle-minutes')!
+  await waitFor(() => expect(idle().value).toBe('30'))
+  await act(async () => {
+    fireEvent.change(idle(), { target: { value: '' } })
+  })
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: 'Save' }))
+  })
+  await waitFor(() => expect(saves).toHaveLength(1))
+  expect(saves[0].session_idle_minutes).toBeNull()
+
+  // The edit survives the refusal, and verifying sends it again.
+  const dialog = await waitFor(() => view.getByRole('dialog'))
+  expect(idle().value).toBe('')
+  await act(async () => {
+    fireEvent.change(dialog.querySelector('input')!, {
+      target: { value: '123456' },
+    })
+  })
+  await act(async () => {
+    fireEvent.click(within(dialog).getByRole('button', { name: /verify/i }))
+  })
+  await waitFor(() => expect(saves).toHaveLength(2))
+  expect(saves[1].session_idle_minutes).toBeNull()
 })

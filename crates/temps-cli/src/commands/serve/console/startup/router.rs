@@ -153,6 +153,8 @@ pub(super) async fn build_router(
         crate::commands::serve::admin_gate_handler::AdminGateAppState {
             service: admin_gate_service,
             audit_service: service_context.require_service::<dyn temps_core::AuditLogger>(),
+            sensitive_action_authorizer: service_context
+                .require_service::<dyn temps_core::SensitiveActionAuthorizer>(),
         },
     );
     // Re-apply the plugin middleware stack (auth, request metadata, audit)
