@@ -153,8 +153,14 @@ impl From<ImageAutomationError> for Problem {
                     .with_detail("An internal database error occurred")
             }
 
-            // Only the reconciler queues deployments; no handler produces
-            // this, but the mapping stays explicit.
+            // Only a scan deploys; no handler produces this one or the next,
+            // but the mapping stays explicit.
+            ImageAutomationError::NeedsSecondPerson { .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_title("Environment Needs Approval")
+                    .with_detail(error.to_string())
+            }
+
             ImageAutomationError::Queue { .. } => {
                 error!("Image deployment could not be queued: {}", error);
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)

@@ -62,7 +62,7 @@ impl ProjectService {
         pull_only_root_directory: Option<bool>,
         caller: DeployCaller,
     ) -> Result<Project, ProjectError> {
-        self.update_git_settings_as(
+        self.update_git_settings_checked(
             project_id,
             git_provider_connection_id,
             main_branch,
@@ -76,17 +76,20 @@ impl ProjectService {
             pull_only_root_directory,
             caller,
             GitSourceGrant::trusted(),
+            &super::SourceCheck::NotGated,
         )
         .await
     }
 
     /// [`Self::update_git_settings`] on behalf of a request, holding the
-    /// project to what the request was authorized for.
+    /// project to what the request was authorized for: `git_source` is what its
+    /// caller may attach, and `checked_source` what the approval gate decided
+    /// from (ADR-136).
     #[allow(
         clippy::too_many_arguments,
-        reason = "takes what `update_git_settings` takes, whose many callers name every argument, plus the grant"
+        reason = "takes what `update_git_settings` takes, whose many callers name every argument, plus the grant and what was checked"
     )]
-    pub async fn update_git_settings_as(
+    pub async fn update_git_settings_checked(
         &self,
         project_id: i32,
         git_provider_connection_id: Option<i32>,
@@ -101,6 +104,7 @@ impl ProjectService {
         pull_only_root_directory: Option<bool>,
         caller: DeployCaller,
         git_source: GitSourceGrant,
+        checked_source: &super::SourceCheck,
     ) -> Result<Project, ProjectError> {
         // Get the current project
         let project = projects::Entity::find_by_id(project_id)
@@ -110,6 +114,13 @@ impl ProjectService {
                 "Project {} not found",
                 project_id
             )))?;
+        // Refused before the Git host is asked anything when already stale;
+        // compared again under the row lock below, which is what makes it hold.
+        super::source_check::ensure_source_unchanged(
+            checked_source,
+            &project,
+            super::source_check::SourceParts::All,
+        )?;
         // ADR 045: the other half of the source-definition gate (see
         // `update_project_settings_as`). This endpoint owns `git_url` — the
         // URL the deployment actually clones — and always rewrites the owner,
@@ -248,12 +259,18 @@ impl ProjectService {
         // the reload on the transaction that carries the write, so a failure to
         // signal leaves nothing persisted.
         let txn = self.db.begin().await?;
+        super::source_check::order_with_protection(&txn, checked_source, project_id).await?;
         let locked_project = projects::Entity::find_by_id(project_id)
             .lock_exclusive()
             .one(&txn)
             .await?
             .ok_or_else(|| ProjectError::NotFound(format!("Project {project_id} not found")))?;
         self.guard_granted_project_write(&locked_project.slug, "the source repository", caller)?;
+        super::source_check::ensure_source_unchanged(
+            checked_source,
+            &locked_project,
+            super::source_check::SourceParts::All,
+        )?;
         // An omitted connection is not written, so the one the row holds now is
         // what the repository would be read with.
         git_source
@@ -303,6 +320,13 @@ impl ProjectService {
             webhooks::clear_webhooks(&mut active_project);
         }
         let updated_project = active_project.update(&txn).await?;
+        super::source_check::ensure_nobody_to_ask(
+            &txn,
+            checked_source,
+            &locked_project,
+            &updated_project,
+        )
+        .await?;
         if enable_hosting {
             self.activate_hosting_domains(&txn, project_id).await?;
             // Telemetry environments start without a repository. Attach the

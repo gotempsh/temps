@@ -1,16 +1,48 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use sea_orm::{ConnectionTrait, EntityTrait, PaginatorTrait};
+use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait};
+use temps_core::Clearance;
 use temps_entities::{
     compose_security::{ComposeSecurityCheck, ComposeSecurityPolicy},
     compose_security_policies, compose_security_policy_changes,
 };
 use temps_migrations::{Migrator, MigratorTrait, SchemaManager};
 use temps_projects::services::compose_security::{
-    legacy_migration_pending, read, update, ComposeSecurityError,
+    self, legacy_migration_pending, read, ComposeSecurityError, PolicyChange,
 };
 use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "names the parts of a change in one call"
+)]
+async fn update(
+    db: &DatabaseConnection,
+    project_id: i32,
+    actor: i32,
+    policy: ComposeSecurityPolicy,
+    acknowledged: bool,
+    expected_policy: ComposeSecurityPolicy,
+    acknowledge_legacy_migration: bool,
+    host_policy: &temps_host_policy::LocalHostPolicy,
+) -> Result<ComposeSecurityPolicy, ComposeSecurityError> {
+    let change = PolicyChange {
+        policy,
+        acknowledged,
+        expected_policy,
+        acknowledge_legacy_migration,
+    };
+    compose_security::update(
+        db,
+        project_id,
+        actor,
+        change,
+        host_policy,
+        &Clearance::Settled,
+    )
+    .await
+}
 
 #[tokio::test]
 async fn compose_policy_migration_persistence_rollback_and_project_deletion() {

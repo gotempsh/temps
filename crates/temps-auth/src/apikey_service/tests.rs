@@ -2741,6 +2741,260 @@ async fn resending_the_stored_expiry_does_not_write_it() {
     assert!(!set.contains("expires_at"), "{update}");
 }
 
+/// Who issued a key also holds its secret. A key made, or rotated, with that
+/// key may be in their hands too, so it records them: nobody approves what
+/// their own keys ask for (ADR-136).
+#[tokio::test]
+async fn a_key_made_or_rotated_with_somebody_elses_key_records_that_person() {
+    let (db, service, owner) = setup_test_env().await;
+    let issuer = users::ActiveModel {
+        email: Set(format!("issuer_{}@example.com", uuid::Uuid::new_v4())),
+        name: Set("Issuer".to_string()),
+        email_verified: Set(true),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        mfa_enabled: Set(false),
+        ..Default::default()
+    }
+    .insert(db.db.as_ref())
+    .await
+    .unwrap();
+    let request = |name: &str| CreateApiKeyRequest {
+        allowed_cidrs: None,
+        project_id: None,
+        environment_id: None,
+        name: name.to_string(),
+        role_type: "custom".to_string(),
+        permissions: Some(vec!["projects:create".to_string()]),
+        expires_at: None,
+    };
+    let creator_of = |key_id: i32| {
+        let db = db.db.clone();
+        async move {
+            api_keys::Entity::find_by_id(key_id)
+                .one(db.as_ref())
+                .await
+                .unwrap()
+                .unwrap()
+                .created_by_user_id
+        }
+    };
+
+    // The issuer makes a key for the owner, then uses it to make another,
+    // and that one to make a third.
+    let issued = service
+        .create_api_key_for_user(owner.id, issuer.id, request("issued"), called_with(None))
+        .await
+        .unwrap();
+    let second = service
+        .create_api_key_as(owner.id, request("second"), called_with(Some(issued.id)))
+        .await
+        .unwrap();
+    let third = service
+        .create_api_key_as(owner.id, request("third"), called_with(Some(second.id)))
+        .await
+        .unwrap();
+    assert_eq!(creator_of(second.id).await, Some(issuer.id));
+    assert_eq!(creator_of(third.id).await, Some(issuer.id));
+
+    // Made in the owner's own session, and with a key of their own making,
+    // a key records nobody else.
+    let own = service
+        .create_api_key_as(owner.id, request("own"), called_with(None))
+        .await
+        .unwrap();
+    let from_own = service
+        .create_api_key_as(owner.id, request("from own"), called_with(Some(own.id)))
+        .await
+        .unwrap();
+    assert_eq!(creator_of(from_own.id).await, None);
+
+    // Rotated by its owner, a key keeps the creator it records.
+    service
+        .rotate_api_key_as(owner.id, second.id, called_with(None))
+        .await
+        .unwrap();
+    assert_eq!(creator_of(second.id).await, Some(issuer.id));
+    // Rotated with the issuer's key, the new secret is in the issuer's
+    // hands, so an own key is not the owner's alone any more.
+    service
+        .rotate_api_key_as(owner.id, own.id, called_with(Some(issued.id)))
+        .await
+        .unwrap();
+    assert_eq!(creator_of(own.id).await, Some(issuer.id));
+
+    // With the issuer's key, the owner cannot make one for a third person:
+    // it would record the owner, and the issuer could approve what it asks.
+    let third_person = users::ActiveModel {
+        email: Set(format!("third_{}@example.com", uuid::Uuid::new_v4())),
+        name: Set("Third".to_string()),
+        email_verified: Set(true),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        mfa_enabled: Set(false),
+        ..Default::default()
+    }
+    .insert(db.db.as_ref())
+    .await
+    .unwrap();
+    crate::user_service::UserService::new(
+        db.db.clone(),
+        crate::mfa_guard::test_support::encryption(),
+    )
+    .assign_role_by_type(third_person.id, temps_entities::types::RoleType::Admin)
+    .await
+    .unwrap();
+    let error = service
+        .create_api_key_for_user(
+            third_person.id,
+            owner.id,
+            request("for a third person"),
+            called_with(Some(issued.id)),
+        )
+        .await
+        .expect_err("the issuer would be left out");
+    assert!(
+        matches!(
+            error,
+            ApiKeyServiceError::CallingKeyIssuedByAnother { calling_key_id, .. }
+                if calling_key_id == issued.id
+        ),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_key_is_not_made_with_a_calling_key_that_is_gone() {
+    let service = ApiKeyService::new(Arc::new(
+        sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            // The key to rotate, then the calling key.
+            .append_query_results([vec![stored_key(2, 1, None)], Vec::new()])
+            .into_connection(),
+    ));
+    let error = service
+        .rotate_api_key_as(1, 2, called_with(Some(77)))
+        .await
+        .expect_err("nobody can say who holds the new secret");
+    assert!(
+        matches!(&error, ApiKeyServiceError::Unauthorized(reason) if reason.contains("77")),
+        "{error:?}"
+    );
+}
+
+/// A request made with API key `key_id`, or in a browser session.
+fn called_with(key_id: Option<i32>) -> KeyCaller {
+    KeyCaller {
+        is_admin: true,
+        credential: key_id.map_or(
+            CallerCredential::Session {
+                widening_confirmed: false,
+            },
+            CallerCredential::ApiKey,
+        ),
+    }
+}
+
+fn stored_key(id: i32, user_id: i32, created_by_user_id: Option<i32>) -> api_keys::Model {
+    let now = Utc::now();
+    api_keys::Model {
+        id,
+        name: format!("key-{id}"),
+        key_hash: "hash".to_string(),
+        key_prefix: "tk_abcde".to_string(),
+        user_id,
+        created_by_user_id,
+        role_type: "admin".to_string(),
+        permissions: None,
+        is_active: true,
+        expires_at: None,
+        rotated_at: None,
+        last_used_at: None,
+        created_at: now,
+        updated_at: now,
+        service_id: None,
+        project_id: None,
+        environment_id: None,
+        bundle_id: None,
+        allowed_cidrs: None,
+    }
+}
+
+/// Rotating a key replaces the secret, not the row: a request the old secret
+/// made would from then on be read as asked by whoever the key records now.
+#[tokio::test]
+async fn rotating_a_key_withdraws_what_its_old_secret_asked_for() {
+    let key = stored_key(41, 2, Some(1));
+    let db = Arc::new(
+        sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![key.clone()], vec![key]])
+            .append_exec_results([sea_orm::MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
+            .into_connection(),
+    );
+    let service = ApiKeyService::new(db.clone());
+
+    service
+        .rotate_api_key_as(2, 41, called_with(None))
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
+
+    drop(service);
+    let log = Arc::try_unwrap(db)
+        .unwrap_or_else(|_| panic!("the service was dropped"))
+        .into_transaction_log();
+    // One transaction: neither happens without the other.
+    assert_eq!(log.len(), 1, "{log:?}");
+    let withdrawn = log[0]
+        .statements()
+        .iter()
+        .find(|statement| statement.sql.contains(r#"UPDATE "approval_requests""#))
+        .unwrap_or_else(|| panic!("nothing was withdrawn: {log:?}"));
+    let values = format!("{:?}", withdrawn.values);
+    assert!(
+        withdrawn.sql.contains(r#""requester_credential_id" ="#),
+        "{}",
+        withdrawn.sql
+    );
+    for value in ["Int(Some(41))", "pending", "api_key", "unattended"] {
+        assert!(values.contains(value), "{value} in {values}");
+    }
+}
+
+#[tokio::test]
+async fn a_rotation_does_not_replace_the_person_a_key_records_with_another() {
+    const ISSUER: i32 = 1;
+    const OWNER: i32 = 2;
+    const SOMEBODY_ELSE: i32 = 3;
+    // The key to rotate, then the calling key.
+    let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+        .append_query_results([
+            vec![stored_key(41, OWNER, Some(ISSUER))],
+            vec![stored_key(77, OWNER, Some(SOMEBODY_ELSE))],
+        ])
+        .into_connection();
+
+    let error = ApiKeyService::new(Arc::new(db))
+        .rotate_api_key_as(OWNER, 41, called_with(Some(77)))
+        .await
+        .expect_err("the issuer could then approve what they asked for");
+
+    assert!(
+        matches!(
+            error,
+            ApiKeyServiceError::RotationDropsKeyCreator {
+                api_key_id: 41,
+                key_creator_id: ISSUER,
+                calling_key_id: 77,
+                caller_creator_id: SOMEBODY_ELSE,
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(error.to_problem().status_code, StatusCode::FORBIDDEN);
+}
+
 // ---- credential limits ------------------------------------------------------
 
 /// Keep whole seconds: Postgres stores microseconds, `Utc::now()` has more.
@@ -3330,6 +3584,8 @@ async fn rotation_reads_the_key_under_its_row_lock() {
         MockDatabase::new(DatabaseBackend::Postgres)
             // The locked read, then the row the UPDATE returns.
             .append_query_results([vec![stored.clone()], vec![stored.clone()]])
+            // Withdrawing what the old secret asked for (ADR-136).
+            .append_exec_results([sea_orm::MockExecResult::default()])
             .into_connection(),
     );
     let limits = TestLimits::new();

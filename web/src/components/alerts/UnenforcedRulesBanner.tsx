@@ -39,7 +39,7 @@ export function UnenforcedRulesBanner() {
     retry: false,
     enabled: isAdmin,
   })
-  if (!isAdmin || !data?.rules.length) return null
+  if (!isAdmin || !data?.rules?.length) return null
 
   return (
     <div

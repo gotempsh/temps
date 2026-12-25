@@ -1118,6 +1118,57 @@ async fn a_project_that_stopped_being_deployable_is_not_deployed() {
     assert_eq!(reload(&h.db, source.id).await.last_attempted_digest, None);
 }
 
+/// Nobody is behind a scan, so it deploys nothing where a second person has
+/// to agree (ADR-136), says why on the source, and deploys the image once
+/// that is no longer needed.
+#[tokio::test]
+async fn a_scan_does_not_deploy_to_a_protected_environment_while_approvals_are_on() {
+    let Some(test) = database().await else { return };
+    let h = harness(
+        test.connection_arc(),
+        ScriptedRegistry::serving("latest", &digest('a')),
+        RecordingQueue::new(),
+    );
+    let source = saved_source(&h.sources).await;
+    h.db.execute_unprepared(&format!(
+        "UPDATE environments SET protected = true WHERE id = {ENVIRONMENT}; \
+         UPDATE approval_settings SET enabled = true"
+    ))
+    .await
+    .unwrap();
+
+    for _ in 0..2 {
+        let claimed = claim(&h.sources, &h.db, source.id).await;
+        let outcome = h.reconciler.scan(&claimed).await;
+        assert!(
+            matches!(
+                &outcome,
+                ScanOutcome::Failed { message }
+                    if message.contains("second-person approvals are on")
+                        && message.contains(&digest('a'))
+            ),
+            "{outcome:?}"
+        );
+    }
+    assert!(h.queue.image_jobs().is_empty());
+    assert!(h.audit.entries().is_empty(), "no deployment was asked for");
+    let stored = reload(&h.db, source.id).await;
+    assert_eq!(stored.last_attempted_digest, None);
+    assert!(stored
+        .last_scan_error
+        .is_some_and(|error| error.contains("Deploy the image by hand")));
+
+    h.db.execute_unprepared("UPDATE approval_settings SET enabled = false")
+        .await
+        .unwrap();
+    let claimed = claim(&h.sources, &h.db, source.id).await;
+    assert!(matches!(
+        h.reconciler.scan(&claimed).await,
+        ScanOutcome::Deployed { .. }
+    ));
+    assert_eq!(h.queue.image_jobs().len(), 1);
+}
+
 /// A source saved while its project could be deployed stays when the project
 /// no longer can. Its scans then fail with that reason whatever the registry
 /// answers, also when it answers what was already deployed or nothing that

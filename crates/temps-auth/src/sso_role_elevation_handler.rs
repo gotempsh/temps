@@ -14,15 +14,15 @@ use axum::http::StatusCode;
 use axum::{Extension, Json};
 use serde::Serialize;
 use temps_core::problemdetails::Problem;
-use temps_core::{AuditContext, RequestMetadata, SensitiveAction, UtcDateTime};
+use temps_core::{ApprovedChange, AuditContext, RequestMetadata, UtcDateTime};
 use tracing::{error, info};
 use utoipa::ToSchema;
 
-use crate::handlers::authorize_admin_target;
+use crate::handlers::{account_approval, authorize_admin_target};
 use crate::oidc_service::{ResolvedElevation, RoleElevationView};
 use crate::sso_audit::{SsoRoleElevationConfirmedAudit, SsoRoleElevationDismissedAudit};
 use crate::state::AuthState;
-use crate::{permission_guard, RequireAuth};
+use crate::{permission_guard, HeldTarget, RequireAuth};
 
 /// One privileged role waiting for an administrator.
 #[derive(Debug, Serialize, ToSchema)]
@@ -142,7 +142,8 @@ fn audit_context(auth: &crate::context::AuthContext, metadata: &RequestMetadata)
 /// Grant the privileged role a user's single sign-on asked for (admin only).
 ///
 /// Gated like `POST /users/{user_id}/roles`: `users:manage`, not on yourself,
-/// and a recent step-up for an MFA-enrolled administrator. The decision is
+/// and a recent step-up for an MFA-enrolled administrator, or while approvals
+/// are on a second person's approval. The decision is
 /// for the request named by `request_id`; if a later sign-in replaced it,
 /// nothing is granted and the call answers 409.
 #[utoipa::path(
@@ -157,9 +158,9 @@ fn audit_context(auth: &crate::context::AuthContext, metadata: &RequestMetadata)
     responses(
         (status = 200, description = "The role was granted", body = SsoRoleElevationResolvedResponse),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "users:manage required, or attempted on yourself"),
+        (status = 403, description = "users:manage required, attempted on yourself, or a second person must approve it first (`APPROVAL_REQUIRED`)"),
         (status = 404, description = "User not found, or no request is waiting for them"),
-        (status = 409, description = "The request was replaced by a later sign-in, its provider is disabled, or the user is deleted"),
+        (status = 409, description = "The request was replaced by a later sign-in, its provider is disabled, the user is deleted, the account is no longer the one the approval was for (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again; nothing was changed"),
         (status = 428, description = "Recent identity verification (step-up) required"),
         (status = 500, description = "Internal server error")
     ),
@@ -169,13 +170,21 @@ pub(crate) async fn confirm_sso_role_elevation(
     State(app_state): State<Arc<AuthState>>,
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
+    approved: Option<Extension<ApprovedChange>>,
     Path((user_id, request_id)): Path<(i32, uuid::Uuid)>,
+    held: HeldTarget,
 ) -> Result<Json<SsoRoleElevationResolvedResponse>, Problem> {
     admin_gate(&auth, user_id, "confirmation")?;
-    crate::require_sensitive_action(
-        app_state.sensitive_action_authorizer.as_ref(),
-        &auth,
-        SensitiveAction::AssignRole { user_id },
+    let clearance = account_approval::require_for_role_request(
+        account_approval::Call {
+            gate: &app_state.approval_gate,
+            auth: &auth,
+            metadata: &metadata,
+            approved: approved.as_deref(),
+            held: held.without_body(),
+        },
+        user_id,
+        app_state.oidc_service.role_elevation(user_id, request_id),
     )
     .await?;
 
@@ -191,7 +200,7 @@ pub(crate) async fn confirm_sso_role_elevation(
                 sessions_revoked,
             } = app_state
                 .oidc_service
-                .confirm_role_elevation(user_id, request_id)
+                .confirm_role_elevation(user_id, request_id, &clearance)
                 .await?;
             info!(
                 "Admin {admin_id} confirmed the SSO role elevation of user {user_id} to {requested_role} ({sessions_revoked} session(s) ended)"

@@ -89,6 +89,7 @@ import { AlertRuleForm } from '@/pages/AlertRuleForm'
 import { ErrorAlert } from '@/components/utils/ErrorAlert'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
+import { PendingApprovalsBanner } from '@/components/approvals/PendingApprovalsBanner'
 import { ReachabilityWarningBanner } from '@/components/reachability/ReachabilityWarningBanner'
 import { selectLastDeployment } from '@/lib/empty-state-selectors'
 import { legacyDatabasesRedirectPath } from '@/lib/project-detail-routes'
@@ -809,6 +810,7 @@ export function ProjectDetail() {
               projectId={project.id}
               className="mb-4"
             />
+            <PendingApprovalsBanner projectId={project.id} className="mb-4" />
             <ProjectTour />
             <ProjectSectionChrome project={project}>
               <Routes>

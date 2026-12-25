@@ -63,6 +63,14 @@ pub struct GitPushEventJob {
     /// `#[serde(default)]` keeps jobs queued by older versions compatible.
     #[serde(default)]
     pub commits: Vec<PushedCommit>,
+    /// What the approval gate answered for a deployment asked for by hand
+    /// (ADR-136). The consumer confirms it where it creates the deployment:
+    /// the environment may be protected, or the project changed, while the
+    /// job waits.
+    ///
+    /// `#[serde(default)]` keeps jobs queued by older versions compatible.
+    #[serde(default)]
+    pub clearance: crate::QueuedClearance,
 }
 
 impl GitPushEventJob {

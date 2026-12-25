@@ -212,6 +212,7 @@ impl TempsPlugin for ProjectsPlugin {
                     .require_service::<crate::services::compose_security::ComposeSecurityService>(
                 ),
                 audit_service: audit_service.clone(),
+                approval_gate: temps_auth::ApprovalGate::from_context(context),
                 project_access_checker: project_access_checker.clone(),
             });
         let identical_builds_state = Arc::new(
@@ -237,6 +238,7 @@ impl TempsPlugin for ProjectsPlugin {
             telemetry,
             project_access_checker,
             sensitive_action_authorizer,
+            approval_gate: temps_auth::ApprovalGate::from_context(context),
             // Registered (possibly empty) by `register_services`, so always
             // present; plugins add their hooks to the same list.
             project_deletion_hooks: context.require_service::<temps_core::ProjectDeletionHooks>(),

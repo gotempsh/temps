@@ -1168,7 +1168,11 @@ mod tests {
             enrolled.update(fx.db.as_ref()).await.unwrap();
             people.push(person.id);
         }
-        let reset = |user_id: i32| fx.state.user_service.admin_reset_mfa(user_id);
+        let reset = |user_id: i32| {
+            fx.state
+                .user_service
+                .admin_reset_mfa(user_id, &temps_core::Clearance::Settled)
+        };
 
         reset(people[0]).await.expect("another one can sign in");
         let refused = reset(people[1]).await;

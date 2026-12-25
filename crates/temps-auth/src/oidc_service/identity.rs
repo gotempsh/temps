@@ -41,6 +41,8 @@ use super::{
     string_slice_claim, OidcService,
 };
 use crate::oidc_errors::OidcError;
+use crate::user_service::owner_fingerprint;
+use temps_core::Clearance;
 
 /// How long a decision to let the next sign-in link an identity stays open.
 /// Long enough to finish a sign-in started right after it, short enough that
@@ -649,6 +651,24 @@ impl OidcService {
         })
     }
 
+    /// The account and the provider [`Self::reset_user_sso_link`] is about to
+    /// open to each other, as an approver reads them.
+    pub(crate) async fn link_to_reset(
+        &self,
+        user_id: i32,
+        provider_id: i32,
+    ) -> Result<(users::Model, oidc_providers::Model), OidcError> {
+        let provider = self.get_provider(provider_id).await?;
+        let user = users::Entity::find_by_id(user_id)
+            .one(self.db.as_ref())
+            .await?
+            .ok_or(OidcError::UserNotFound { user_id })?;
+        if user.deleted_at.is_some() {
+            return Err(OidcError::UserDeleted { user_id });
+        }
+        Ok((user, provider))
+    }
+
     /// Remove the identity `user_id` signs in with at `provider_id`, end all
     /// of the user's sessions, any pending first-login password change and
     /// any role request waiting for an administrator, and let their next
@@ -661,10 +681,15 @@ impl OidcService {
     /// no longer signs them in. One transaction under the user's row lock: a
     /// sign-in in flight either linked before it and is undone here, or runs
     /// after it and links under the decision this opens.
+    ///
+    /// `clearance` is what the second-person gate answered, confirmed under
+    /// both locks: the account and the provider an approver read about are
+    /// the ones this opens to each other.
     pub async fn reset_user_sso_link(
         &self,
         user_id: i32,
         provider_id: i32,
+        clearance: &Clearance,
     ) -> Result<SsoLinkReset, OidcError> {
         let txn = self.db.begin().await?;
         let provider = lock_provider(&txn, provider_id).await?;
@@ -676,6 +701,10 @@ impl OidcService {
         if user.deleted_at.is_some() {
             return Err(OidcError::UserDeleted { user_id });
         }
+        temps_entities::approval_settings::confirm::<_, OidcError>(clearance, &txn, || {
+            link_reset_fingerprint(&user, &provider)
+        })
+        .await?;
 
         let identities_removed = user_oidc_identities::Entity::delete_many()
             .filter(user_oidc_identities::Column::UserId.eq(user_id))
@@ -901,6 +930,21 @@ async fn lock_provider<C: ConnectionTrait>(
         .one(txn)
         .await?
         .ok_or(OidcError::ProviderNotFound { provider_id })
+}
+
+/// What an approver reads about before the link of `user` at `provider` is
+/// reset: the next sign-in there may take the account over, so both have to
+/// be the ones it was approved for. Not the provider's client secret, which
+/// decides nothing about who signs in: Temps Cloud delivers its own again at
+/// every reconnect, and it is sealed anew each time.
+pub(crate) fn link_reset_fingerprint(
+    user: &users::Model,
+    provider: &oidc_providers::Model,
+) -> String {
+    temps_core::state_fingerprint(&(
+        owner_fingerprint(user),
+        super::provider_configuration(provider),
+    ))
 }
 
 /// Bind `sub` at `provider_id` to `user_id` and return the new row's id. The

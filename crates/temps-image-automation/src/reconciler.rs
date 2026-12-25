@@ -364,6 +364,13 @@ impl ImageReconciler {
             return Ok(ScanOutcome::AlreadyRunning);
         }
 
+        // Released, so the digest is deployed by the first scan after
+        // approvals or the protection are turned off.
+        if let Err(error) = self.sources.refuse_unapproved(source, &image_ref).await {
+            undo("the environment needs a second person, or that could not be read").await;
+            return Err(error);
+        }
+
         // Nothing new is started over a paused environment or over somebody
         // else's deployment. The consumer looks again under the environment's
         // lock; asking here first keeps a request that has to wait out of the

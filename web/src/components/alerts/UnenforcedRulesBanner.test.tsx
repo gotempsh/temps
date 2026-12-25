@@ -4,6 +4,7 @@
 import { afterEach, expect, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
+import type { GetUnenforcedRulesResponse } from '@/api/client'
 import { getUnenforcedRulesOptions } from '@/api/client/@tanstack/react-query.gen'
 import { AuthContext } from '@/contexts/AuthContext-shared'
 import { installBrowserWindow } from '@/test/dom'
@@ -19,11 +20,18 @@ const RULE = {
   since: '2026-01-15T12:30:00Z',
 }
 
-function banner({ rules = [RULE], role = 'admin' } = {}) {
+function banner({
+  rules = [RULE],
+  role = 'admin',
+  answer = { rules } as unknown,
+} = {}) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: Infinity } },
   })
-  client.setQueryData(getUnenforcedRulesOptions().queryKey, { rules })
+  client.setQueryData(
+    getUnenforcedRulesOptions().queryKey,
+    answer as GetUnenforcedRulesResponse
+  )
   return render(
     <QueryClientProvider client={client}>
       <AuthContext.Provider value={{ user: { role } } as never}>
@@ -43,6 +51,14 @@ test('shows nothing when every rule is enforced, or to anybody else', () => {
   expect(banner({ rules: [] }).container.textContent).toBe('')
   cleanup()
   expect(banner({ role: 'user' }).container.textContent).toBe('')
+})
+
+// The banner is outside every error boundary: what it throws blanks the page.
+test('shows nothing when the answer has no list of rules', () => {
+  for (const answer of [{}, [], { rules: null }]) {
+    expect(banner({ answer }).container.textContent).toBe('')
+    cleanup()
+  }
 })
 
 test('dismisses one rule only after asking', async () => {
