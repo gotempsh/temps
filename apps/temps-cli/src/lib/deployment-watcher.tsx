@@ -92,7 +92,8 @@ interface WatchDeploymentResult {
   error?: string
   /**
    * The deployment was started and the server refused to say how it is
-   * going: it may still succeed or fail. `error` is the refusal.
+   * going, or never did before the timeout: it may still succeed or fail.
+   * `error` says why.
    */
   statusUnknown?: boolean
 }
@@ -423,6 +424,10 @@ export function DeploymentWatcher({
     let cancelled = false
     const timeoutMs = timeoutSecs * 1000
     let latestJobStates = jobStates
+    // Whether any poll said how the deployment is going, and why the last one
+    // that did not.
+    let answered = false
+    let unread = ''
 
     async function poll() {
       while (!cancelled && Date.now() - startTime < timeoutMs) {
@@ -434,11 +439,14 @@ export function DeploymentWatcher({
 
           if (deploymentRes.ok) {
             dep = (await deploymentRes.json()) as DeploymentResponse
+            answered = true
             setDeployment(dep)
             setError(null)
           } else {
-            const errorText = await deploymentRes.text()
+            // A refusal is one even when its explanation never arrives.
+            const errorText = await deploymentRes.text().catch(() => '')
             const message = apiError(deploymentRes.status, errorText)
+            unread = `: ${message}`
             setError(message)
             if (isRefusedStatus(deploymentRes.status)) {
               setResult({ success: false, statusUnknown: true, error: message })
@@ -481,14 +489,20 @@ export function DeploymentWatcher({
 
           await new Promise((r) => setTimeout(r, 1500))
         } catch (err) {
-          setError(`Exception: ${err instanceof Error ? err.message : String(err)}`)
+          const reason = err instanceof Error ? err.message : String(err)
+          unread = `: ${reason}`
+          setError(`Exception: ${reason}`)
           await new Promise((r) => setTimeout(r, 2000))
         }
       }
 
       // Timeout
       if (!cancelled) {
-        setResult({ success: false, error: 'Timeout waiting for deployment to complete' })
+        setResult(
+          answered
+            ? { success: false, error: 'Timeout waiting for deployment to complete' }
+            : { success: false, statusUnknown: true, error: `The server did not say how it is going before the timeout${unread}` }
+        )
       }
     }
 

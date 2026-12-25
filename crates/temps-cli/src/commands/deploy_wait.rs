@@ -348,21 +348,26 @@ pub(crate) async fn wait_for_deployment(
 }
 
 /// The timeout error of a status wait: the last status seen, or, when no read
-/// succeeded, why the deployment could not be read.
+/// succeeded, that the outcome is unknown and why nothing was read.
 fn status_wait_timed_out(
     timeout_secs: u64,
+    project_id: i32,
     deployment_id: i32,
     last_seen: Option<String>,
     last_error: Option<String>,
 ) -> anyhow::Error {
-    let detail = match (last_seen, last_error) {
-        (Some(status), _) => format!(" (last status: {status})"),
-        (None, Some(error)) => {
-            format!(": deployment {deployment_id} could not be read ({error})")
-        }
-        (None, None) => format!(": no time was left to read deployment {deployment_id}"),
-    };
-    anyhow::anyhow!("Deployment timed out after {timeout_secs}s{detail}")
+    if let Some(status) = last_seen {
+        return anyhow::anyhow!(
+            "Deployment timed out after {timeout_secs}s (last status: {status})"
+        );
+    }
+    let error = last_error.unwrap_or_else(|| "no time was left to ask".to_string());
+    OutcomeUnknown::Status {
+        project_id,
+        deployment_id,
+        reason: format!("timed out after {timeout_secs}s ({error})"),
+    }
+    .into()
 }
 
 /// [`wait_for_deployment`] against an absolute deadline, so the wait after a
@@ -393,6 +398,7 @@ async fn wait_for_deployment_until(
             println!();
             return Err(status_wait_timed_out(
                 timeout_secs,
+                project_id,
                 deployment_id,
                 last_seen,
                 last_error,
@@ -444,6 +450,7 @@ async fn wait_for_deployment_until(
             println!();
             return Err(status_wait_timed_out(
                 timeout_secs,
+                project_id,
                 deployment_id,
                 last_seen,
                 last_error,
@@ -630,13 +637,14 @@ pub(crate) async fn wait_for_triggered_deployment(
                     refresh
                 ));
             }
-            return Err(anyhow::anyhow!(
-                "Deployment timed out after {}s: the pipeline was triggered but the deployments of project {} environment {} could not be read to find it ({})",
-                timeout_secs,
+            let error = last_error.unwrap_or_else(|| "no time was left to ask".to_string());
+            return Err(OutcomeUnknown::Triggered {
                 project_id,
-                environment_id,
-                last_error.unwrap_or_else(|| "no time was left to ask".to_string())
-            ));
+                reason: format!(
+                    "timed out after {timeout_secs}s looking for the new one in environment {environment_id} ({error})"
+                ),
+            }
+            .into());
         }
         tokio::time::sleep(POLL_INTERVAL).await;
     };
@@ -1212,10 +1220,10 @@ mod tests {
         );
         let message = error.to_string();
         assert!(
-            message.starts_with("Deployment timed out after 3s"),
+            message.contains("could not be read: timed out after 3s"),
             "{message}"
         );
-        assert!(message.contains("could not be read"), "{message}");
+        assert!(error.is::<OutcomeUnknown>(), "{message}");
         assert_eq!(
             reads.load(Ordering::SeqCst),
             2,
@@ -1266,12 +1274,7 @@ mod tests {
             "the wait ran {:?}, past its 3s deadline",
             started.elapsed()
         );
-        assert!(
-            error
-                .to_string()
-                .starts_with("Deployment timed out after 3s"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("timed out after 3s"), "{error}");
         assert_eq!(
             status_reads.load(Ordering::SeqCst),
             0,
@@ -1445,6 +1448,37 @@ mod tests {
             "{message}"
         );
         assert!(!message.contains("no new deployment appeared"), "{message}");
+        assert!(error.is::<OutcomeUnknown>(), "{message}");
+    }
+
+    /// A deadline that passes without one readable status leaves the outcome
+    /// unknown; one that passes on a deployment still rolling out is a
+    /// timeout, which fails the command.
+    #[tokio::test]
+    async fn a_timeout_is_unknown_only_when_no_status_was_read() {
+        let client = reqwest::Client::new();
+        let api = serve_script(|_| Reply::Status(404)).await;
+        let error = wait_for_deployment(&client, &api, "tk_test", 2, 7, 1)
+            .await
+            .expect_err("the status is never readable");
+        assert!(error.is::<OutcomeUnknown>(), "{error}");
+        let message = error.to_string();
+        assert!(
+            message.starts_with(
+                "Deployment 7 was started, but its status could not be read: timed out after 1s"
+            ) && message.contains("404"),
+            "{message}"
+        );
+
+        let api = serve(deployment_route("running", None)).await;
+        let error = wait_for_deployment(&client, &api, "tk_test", 2, 7, 1)
+            .await
+            .expect_err("the deployment never finishes");
+        assert!(!error.is::<OutcomeUnknown>(), "{error}");
+        assert_eq!(
+            error.to_string(),
+            "Deployment timed out after 1s (last status: running)"
+        );
     }
 
     /// A list that was read but holds nothing newer than the baseline keeps

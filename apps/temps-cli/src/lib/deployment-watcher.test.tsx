@@ -78,13 +78,27 @@ describe('deployment watcher HTTP polling', () => {
   test('a connection that stops answering does not outlast the timeout', async () => {
     const silent = () => new Promise<Response>(() => {})
     const stalledBody = () => new Response(new ReadableStream({ start: (body) => body.enqueue(new TextEncoder().encode('{')) }))
-    for (const status of [silent, stalledBody]) {
+    for (const status of [silent, stalledBody, () => new Response('restarting', { status: 503 })]) {
       const { result } = await watch(status, undefined, 1)
-      expect(result).toEqual({ success: false, error: 'Timeout waiting for deployment to complete' })
+      // Nothing was ever read, so it may have succeeded.
+      expect(result).toMatchObject({ success: false, statusUnknown: true })
+      expect(result.error).toContain('did not say how it is going before the timeout: ')
     }
+    const running = await watch(() => Response.json({ id: 42, status: 'running' }), undefined, 1)
+    expect(running.result).toEqual({ success: false, error: 'Timeout waiting for deployment to complete' })
     const { result } = await watch(() => Response.json({ id: 42, status: 'completed' }), silent, 1)
     expect(result.success).toBe(true)
   }, 15_000)
+
+  test('a refusal whose explanation never arrives is still a refusal', async () => {
+    const { result } = await watch(
+      () => new Response(new ReadableStream({ start: (body) => body.enqueue(new TextEncoder().encode('{')) }), { status: 403 }),
+      undefined,
+      1,
+    )
+    expect(result).toMatchObject({ success: false, statusUnknown: true })
+    expect(result.error).toContain('API Error 403')
+  })
 
   test('retries transient server errors and completes successfully', async () => {
     let attempts = 0
@@ -152,11 +166,16 @@ describe('what a deployment whose status is refused says', () => {
     Response.json({ title: 'API Key Scope Denied', detail }, { status })
 
   test('it was started, its status is unknown and why, never that it failed', async () => {
-    const written = await summary(refused(403, 'This API key is confined to project 7 environment 9'), false)
+    const written = await summary(refused(403, `This API key is confined to project 7 environment 9 ${'.'.repeat(500)}`), false)
     expect(written).toContain('Deployment #42 was started, but its status could not be read')
     expect(written).toContain('API Error 403: This API key is confined to project 7 environment 9')
     expect(written).toContain('deployments:read')
     expect(written).toContain('older Temps server')
+    expect(written).toContain('use a key for the whole project, or pass --no-wait')
+    expect(written).toContain('It may still succeed or fail. Check it before you deploy again.')
+    expect(written.replace(/\s/g, '')).not.toContain('.'.repeat(400))
+    // The last frame, which stays on the screen, is not still connecting.
+    expect(written.slice(written.lastIndexOf('🚀'))).not.toContain('Connecting')
     expect(written).not.toContain('Deployment failed')
   })
 

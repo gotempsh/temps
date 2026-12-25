@@ -440,7 +440,7 @@ Every command exits non-zero when it fails, so a CI step or script can stop on i
 |------|---------|
 | `0` | The command did what was asked. Also `--help` and `--version`. |
 | `1` | It failed: an API or network error, an invalid flag, a missing project, environment or other resource, a prompt that could not be answered because stdin is not a terminal, or a declined confirmation (nothing was changed). |
-| `3` | A deployment was started, but the server refused to say how it is going, so its outcome is unknown: it may still succeed or fail. Check it before you deploy again. Usually the API key lacks `deployments:read`, or an older server refuses it to a key limited to one environment. |
+| `3` | A deployment was started, but the server refused to say how it is going, or never did before the timeout, so its outcome is unknown: it may still succeed or fail. Check it before you deploy again. Usually the API key lacks `deployments:read`, or an older server refuses it to a key limited to one environment. |
 | `130` | Interrupted with Ctrl+C at an interactive prompt. |
 
 The deploy commands (`deploy`, `deploy:static`, `deploy:image`, `deploy:local-image`, `up`) exit `1` when the deployment ends `failed`, `cancelled` or `stopped` (superseded), or does not finish before the wait times out (`--timeout` where the command has it). With `--no-wait` they exit `0` once the deployment is started and do not report how it ends.
