@@ -824,6 +824,11 @@ impl ServeCommand {
             None
         };
         let db = rt.block_on(connect_server_database(&database_url))?;
+        // Before the first encrypted value is read, which stateless mode does
+        // to check this installation's identity.
+        let data_keys =
+            temps_config::data_keys::DataKeys::new(db.clone(), encryption_service.clone());
+        rt.block_on(data_keys.open())?;
         let persisted_mode = rt.block_on(temps_config::installation_mode(db.as_ref()))?;
         if persisted_mode.is_stateless() && !bootstrap_stateless {
             rt.block_on(stateless::reject_local_mode_for_managed_database(
@@ -890,6 +895,12 @@ impl ServeCommand {
                 &storage_identity,
             ))?;
         }
+        // A successor writes nothing until it is released (ADR-130), so the
+        // process it replaces, or the next ordinary start, stores this key.
+        if !handoff_gates.is_successor() {
+            rt.block_on(data_keys.ensure_derivation_key())?;
+        }
+        rt.spawn(data_keys.keep_open());
         // From this point onward runtime behavior follows only the durable
         // database binding. The environment value above was consumed solely
         // to bootstrap or authenticate adoption/replacement.
