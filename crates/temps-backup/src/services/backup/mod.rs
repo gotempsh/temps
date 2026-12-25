@@ -106,7 +106,8 @@ use retention::{retention_cutoff, retention_expiry, validate_retention_period};
 pub use retention::{
     RetentionCleanupFailure, RetentionCleanupReport, MAX_RETENTION_DAYS_FOR_SQL_ARITHMETIC,
 };
-pub use s3_sources::{PromotedDefaultSource, S3SourceDeletion};
+pub use s3_sources::{DefaultS3SourceChange, PromotedDefaultSource, S3SourceDeletion};
+pub use schedule_runs::BackupCancellation;
 use schedules::exclude_source_backing_services;
 pub use schedules::SCHEDULE_BACKUP_TYPE;
 pub use types::{

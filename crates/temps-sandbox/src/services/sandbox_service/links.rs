@@ -6,6 +6,14 @@
 
 use super::*;
 
+/// The environment variables issued to a sandbox, and the project whose linked
+/// services they open.
+pub struct IssuedRuntimeEnvironment {
+    pub project_id: i32,
+    /// Secret values: never log or persist them.
+    pub variables: HashMap<String, String>,
+}
+
 impl SandboxService {
     /// Resolve the runtime variables available to this sandbox's attached
     /// project. This is a sandbox primitive: application workspaces and
@@ -14,13 +22,21 @@ impl SandboxService {
     /// The sandbox row is the authorization boundary. A caller cannot pass a
     /// different project ID and use sandbox ownership to reveal that project's
     /// credentials. Application workspaces keep `project_id` synchronized to
-    /// their primary project when they are prepared.
+    /// their primary project when they are prepared, so the attached project
+    /// can change: `authorized_project` is the one the caller was checked
+    /// against, and nothing is issued for any other.
     pub async fn runtime_environment(
         &self,
         user_id: i32,
         sandbox_public_id: &str,
-    ) -> Result<HashMap<String, String>, SandboxError> {
+        authorized_project: Option<i32>,
+    ) -> Result<IssuedRuntimeEnvironment, SandboxError> {
         let row = self.find_by_public_id(sandbox_public_id, user_id).await?;
+        if row.project_id != authorized_project {
+            return Err(SandboxError::ProjectChanged {
+                sandbox_id: sandbox_public_id.to_string(),
+            });
+        }
         let project_id = row.project_id.ok_or_else(|| SandboxError::Validation {
             message: format!(
                 "sandbox {sandbox_public_id} is not attached to a project; attach a project before requesting database runtime variables"
@@ -31,7 +47,7 @@ impl SandboxService {
         // the same behavior as application workspaces, including services
         // linked after the sandbox itself was created.
         let containers = self
-            .synchronize_data_network(user_id, sandbox_public_id, &[project_id])
+            .synchronize_attached_project_network(user_id, sandbox_public_id, project_id)
             .await?;
         let environment = self
             .attached_environment(project_id)
@@ -105,7 +121,10 @@ impl SandboxService {
             })),
         )
         .await;
-        Ok(variables)
+        Ok(IssuedRuntimeEnvironment {
+            project_id,
+            variables,
+        })
     }
 
     /// The services `sandbox_public_id` is linked to (ADR-051), oldest first.
