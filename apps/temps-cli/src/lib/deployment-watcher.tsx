@@ -6,6 +6,7 @@ import { render, Box, Text, Newline } from 'ink'
 import Spinner from 'ink-spinner'
 import { config, credentials } from '../config/store.js'
 import { normalizeApiUrl, getWebUrl } from './api-client.js'
+import { isRefusedStatus } from './refused-status.js'
 import { EXIT_FAILURE, EXIT_OUTCOME_UNKNOWN, markFailed } from '../utils/exit-status.js'
 import {
   primaryEnvironmentUrl,
@@ -117,7 +118,6 @@ const FAILURE_STATUSES = ['failed', 'error', 'cancelled', 'stopped']
 const SUCCESS_STATUSES = ['success', 'completed', 'deployed']
 const TERMINAL_STATUSES = [...SUCCESS_STATUSES, ...FAILURE_STATUSES]
 const FAILED_JOB_STATUSES = ['failure', 'cancelled']
-const RETRYABLE_CLIENT_STATUSES = new Set([408, 425, 429])
 
 /** The answer's own explanation: a Problem's `detail`, or the start of the body. */
 function apiError(status: number, body: string): string {
@@ -438,8 +438,7 @@ export function DeploymentWatcher({
             const errorText = await deploymentRes.text()
             const message = apiError(deploymentRes.status, errorText)
             setError(message)
-            if (deploymentRes.status >= 400 && deploymentRes.status < 500 &&
-                !RETRYABLE_CLIENT_STATUSES.has(deploymentRes.status)) {
+            if (isRefusedStatus(deploymentRes.status)) {
               setResult({ success: false, statusUnknown: true, error: message })
               setRefusedStatus(deploymentRes.status)
               return

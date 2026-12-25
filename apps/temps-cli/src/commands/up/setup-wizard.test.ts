@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, spyOn, test } from 'bun:test'
 import { execFileSync } from 'node:child_process'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -133,6 +133,33 @@ describe('the first deployment of a project the wizard creates', () => {
     expect(run.stdout + run.stderr).toContain('its status could not be read')
     expect(run.stdout + run.stderr).toContain('not allowed')
     expect(run.exitCode).toBe(3)
+  })
+
+  test('looks again after a temporary error', async () => {
+    let asked = 0
+    const run = await setUp(
+      { id: 42, status: 'completed' },
+      {
+        'GET /projects/7/last-deployment': () =>
+          ++asked === 1 ? new Response('restarting', { status: 503 }) : { deployment: { id: 42 } },
+      }
+    )
+    expect(asked).toBe(2)
+    expect(run.exitCode).toBe(0)
+  })
+
+  test('exits 1 when it never appears', async () => {
+    const realSetTimeout = globalThis.setTimeout
+    // Do not wait out the two seconds between the lookups.
+    const timers = spyOn(globalThis, 'setTimeout').mockImplementation(((run: () => void, ms?: number) =>
+      realSetTimeout(run, ms === 2000 ? 0 : ms)) as typeof setTimeout)
+    try {
+      const run = await setUp({ id: 42, status: 'completed' }, { 'GET /projects/7/last-deployment': { deployment: null } })
+      expect(run.stdout + run.stderr).toContain('Could not locate the deployment to track')
+      expect(run.exitCode).toBe(1)
+    } finally {
+      timers.mockRestore()
+    }
   })
 
   test('exits 3 when its outcome is unknown, 1 when it failed and 0 when it completed', async () => {

@@ -329,7 +329,7 @@ async function up(projectArg: string | undefined, options: UpOptions): Promise<v
       startSpinner('Waiting for deployment to start...')
       const waitResult = await waitForTriggeredDeployment(
         async () => {
-          const { data: deployList, error: deployError } = await getProjectDeployments({
+          const { data: deployList, error: deployError, response } = await getProjectDeployments({
             client,
             path: { id: project.id },
             query: {
@@ -337,7 +337,7 @@ async function up(projectArg: string | undefined, options: UpOptions): Promise<v
               ...(environmentId ? { environment_id: environmentId } : {}),
             },
           })
-          return { deployments: deployList?.deployments, error: deployError }
+          return { deployments: deployList?.deployments, error: deployError, status: response?.status }
         },
         { afterId },
       )

@@ -442,11 +442,11 @@ export async function runSetupWizard(options: SetupWizardOptions): Promise<Setup
         // The project is new, so its first deployment is the one just triggered.
         const started = await waitForTriggeredDeployment(
           async () => {
-            const { data: last, error: lastError } = await getLastDeployment({
+            const { data: last, error, response } = await getLastDeployment({
               client,
               path: { id: project.id },
             })
-            return { deployments: last?.deployment ? [last.deployment] : [], error: lastError }
+            return { deployments: last?.deployment ? [last.deployment] : [], error, status: response?.status }
           },
           { afterId: 0, maxAttempts: 30 },
         )
