@@ -320,6 +320,7 @@ impl OidcService {
         // Before anything is cleared, until it is committed or has failed.
         let _logout = self.cloud_logouts.start();
         let txn = self.db.begin().await?;
+        super::provider_change::lock_provider_users(&txn, provider_id, subjects).await?;
         Self::clear_first_login_credentials(&txn, provider_id, subjects).await?;
         let session_origin = origin(provider_id);
         let users: Vec<i32> = match subjects {
@@ -378,11 +379,11 @@ impl OidcService {
         self.cloud_logouts.finished.load(Ordering::SeqCst)
     }
 
-    /// Discard the first-login password change `token` just issued to
-    /// `user_id` if Cloud was ending anyone's access when the sign-in read
-    /// `logouts_before`, or did since. A logout leaves the provider enabled and the user
-    /// linked, so nothing else tells that sign-in it is over, and unlike a
-    /// session the credential is not covered by the periodic re-check.
+    /// Discard the `credential` just issued to `user_id` if Cloud was ending
+    /// anyone's access when the sign-in read `logouts_before`, or did since. A
+    /// logout leaves the provider enabled and the user linked, so nothing else
+    /// tells that sign-in it is over. The periodic re-check would end a session
+    /// only at its next pass, and never a password change.
     ///
     /// Called after the credential is committed. A logout counts as started
     /// before it clears, so it is either seen here or clears what it finds
@@ -393,19 +394,18 @@ impl OidcService {
         logouts_before: u64,
         provider_id: i32,
         user_id: i32,
-        token: &str,
+        credential: SignInCredential<'_>,
     ) -> Result<(), OidcError> {
         if self.cloud_logouts.started.load(Ordering::SeqCst) == logouts_before {
             return Ok(());
         }
-        SignInCredential::RequiredPasswordChange(token)
-            .discard(self.db.as_ref())
-            .await?;
+        credential.discard(self.db.as_ref()).await?;
         tracing::warn!(
             target: "temps_auth::oidc",
             provider_id,
             user_id,
-            "Discarded a first-login password change issued while Temps Cloud was ending access"
+            credential = credential.kind(),
+            "Discarded a credential issued by a sign-in that overlapped Temps Cloud ending access"
         );
         Err(OidcError::ProviderRevokedDuringLogin { provider_id })
     }

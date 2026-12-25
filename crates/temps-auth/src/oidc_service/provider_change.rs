@@ -212,18 +212,20 @@ pub(super) async fn lock_verified_provider<C: ConnectionTrait>(
         })
 }
 
-/// Lock every user the provider signs in, in id order, and return their ids.
+/// Lock every user the provider signs in, or only those it knows by one of
+/// `subjects`, in id order, and return their ids.
 /// Everything that ends one user's access locks that user and then deletes
 /// their sessions and role request; doing the same here first means the two
 /// queue instead of each holding a row the other needs.
-async fn lock_provider_users<C: ConnectionTrait>(
+pub(super) async fn lock_provider_users<C: ConnectionTrait>(
     txn: &C,
     provider_id: i32,
+    subjects: Option<&[String]>,
 ) -> Result<Vec<i32>, sea_orm::DbErr> {
     users::Entity::find()
         .select_only()
         .column(users::Column::Id)
-        .filter(provider_users(provider_id))
+        .filter(provider_users(provider_id, subjects))
         .order_by_asc(users::Column::Id)
         .lock_exclusive()
         .into_tuple::<i32>()
@@ -232,20 +234,32 @@ async fn lock_provider_users<C: ConnectionTrait>(
 }
 
 /// The users `provider_id` signs in: those with an identity bound there, and
-/// those whose last sign-in there only `users` records.
-fn provider_users(provider_id: i32) -> Condition {
+/// those whose last sign-in there only `users` records. With `subjects`, only
+/// those the provider knows by one of them.
+pub(super) fn provider_users(provider_id: i32, subjects: Option<&[String]>) -> Condition {
+    let mut last_used = Condition::all().add(users::Column::OidcProviderId.eq(provider_id));
+    if let Some(subjects) = subjects {
+        last_used = last_used.add(users::Column::OidcSubject.is_in(subjects));
+    }
     Condition::any()
-        .add(users::Column::OidcProviderId.eq(provider_id))
-        .add(users::Column::Id.in_subquery(linked_user_ids(provider_id)))
+        .add(last_used)
+        .add(users::Column::Id.in_subquery(linked_user_ids(provider_id, subjects)))
 }
 
-/// The users with an identity bound at `provider_id`.
-fn linked_user_ids(provider_id: i32) -> sea_orm::sea_query::SelectStatement {
-    user_oidc_identities::Entity::find()
+/// The users with an identity bound at `provider_id`, or only those bound by
+/// one of `subjects`.
+fn linked_user_ids(
+    provider_id: i32,
+    subjects: Option<&[String]>,
+) -> sea_orm::sea_query::SelectStatement {
+    let mut linked = user_oidc_identities::Entity::find()
         .select_only()
         .column(user_oidc_identities::Column::UserId)
-        .filter(user_oidc_identities::Column::ProviderId.eq(provider_id))
-        .into_query()
+        .filter(user_oidc_identities::Column::ProviderId.eq(provider_id));
+    if let Some(subjects) = subjects {
+        linked = linked.filter(user_oidc_identities::Column::Subject.is_in(subjects));
+    }
+    linked.into_query()
 }
 
 /// The users holding any of `role_names`.
@@ -315,7 +329,7 @@ pub(super) async fn end_provider_access<C: ConnectionTrait>(
     txn: &C,
     provider_id: i32,
 ) -> Result<ProviderAccessEnded, OidcError> {
-    let users = lock_provider_users(txn, provider_id).await?;
+    let users = lock_provider_users(txn, provider_id, None).await?;
     OidcService::purge_provider_login_states(txn, provider_id).await?;
     let sessions_revoked = OidcService::revoke_sessions_for_provider(txn, provider_id).await?;
     // A grant does not record which provider's session it came from, so
@@ -413,10 +427,10 @@ impl OidcService {
             // links an identity takes shared: nobody links in between. The
             // users' own locks come before the one on the admin role, the
             // order every path that takes an administrator away uses.
-            let linked_users = lock_provider_users(&txn, provider_id).await?.len() as u64;
+            let linked_users = lock_provider_users(&txn, provider_id, None).await?.len() as u64;
             let held_admins = if after.confirm_privileged_roles {
                 users::Entity::find()
-                    .filter(provider_users(provider_id))
+                    .filter(provider_users(provider_id, None))
                     .filter(users::Column::DeletedAt.is_null())
                     .filter(users::Column::Id.in_subquery(holders_of(&PRIVILEGED_ROLE_NAMES)))
                     .count(&txn)

@@ -698,7 +698,9 @@ fn login_error_code_for(err: &OidcError) -> &'static str {
 }
 
 /// Keep a credential the callback just issued only while its provider is
-/// live and the identity that earned it is still bound to the account. On
+/// live, the identity that earned it is still bound to the account, and Temps
+/// Cloud has not ended access since `cloud_logouts` was read. That one is
+/// `None` for every other provider: Cloud ends access only through its own. On
 /// failure the credential is already discarded and the error says why, so
 /// the caller returns it without writing a cookie.
 async fn keep_credential(
@@ -706,6 +708,7 @@ async fn keep_credential(
     provider_id: i32,
     user_id: i32,
     identity_id: i32,
+    cloud_logouts: Option<u64>,
     credential: SignInCredential<'_>,
 ) -> Result<(), OidcError> {
     state
@@ -715,7 +718,14 @@ async fn keep_credential(
     state
         .oidc_service
         .assert_identity_bound_for_credential(user_id, provider_id, identity_id, credential)
-        .await
+        .await?;
+    if let Some(before) = cloud_logouts {
+        state
+            .oidc_service
+            .assert_no_cloud_logout_since(before, provider_id, user_id, credential)
+            .await?;
+    }
+    Ok(())
 }
 
 async fn complete_oidc_login(
@@ -747,7 +757,9 @@ async fn complete_oidc_login(
         metadata.base_url.trim_end_matches('/')
     );
 
-    let cloud_logouts = state.oidc_service.cloud_logouts();
+    let cloud_logouts = provider
+        .managed_by_cloud
+        .then(|| state.oidc_service.cloud_logouts());
     let claims = state
         .oidc_service
         .exchange_code(&provider, &redirect_uri, code, &login_state)
@@ -764,8 +776,9 @@ async fn complete_oidc_login(
     // three credentials this callback can issue (the required password
     // change, the pending MFA challenge and the session) goes through
     // `keep_credential`, which keeps it only while the provider is live and
-    // this identity is still bound to the account, so a provider revocation
-    // or a link reset that lands while this request runs ends it too.
+    // this identity is still bound to the account, so a provider revocation,
+    // a link reset or a Temps Cloud logout that lands while this request runs
+    // ends it too.
     let identity_id = resolved.identity_id;
     let user = resolved.user;
 
@@ -795,16 +808,10 @@ async fn complete_oidc_login(
             provider.id,
             user.id,
             identity_id,
+            cloud_logouts,
             SignInCredential::RequiredPasswordChange(&reset_token),
         )
         .await?;
-        // Cloud ends access only through its own provider.
-        if provider.managed_by_cloud {
-            state
-                .oidc_service
-                .assert_no_cloud_logout_since(cloud_logouts, provider.id, user.id, &reset_token)
-                .await?;
-        }
         let encrypted_token = state.cookie_crypto.encrypt(&reset_token).map_err(|error| {
             OidcError::DiscoveryFailed {
                 issuer: provider.issuer_url.clone(),
@@ -880,6 +887,7 @@ async fn complete_oidc_login(
             provider.id,
             user.id,
             identity_id,
+            cloud_logouts,
             SignInCredential::Session(&mfa_token),
         )
         .await?;
@@ -971,6 +979,7 @@ async fn complete_oidc_login(
         provider.id,
         user.id,
         identity_id,
+        cloud_logouts,
         SignInCredential::Session(&session_token),
     )
     .await?;
@@ -2277,16 +2286,18 @@ mod login_binding_http_tests {
     }
 
     /// Temps Cloud ends the person's access while the provider is still
-    /// answering their sign-in, before there is a password change to clear.
-    /// The one this sign-in then issues must not reach the browser. A sign-in
+    /// answering their sign-in, before there is anything to clear. Whatever
+    /// this sign-in then issues (a password change, a second-factor challenge
+    /// or a session) must not reach the browser, nor stay behind. A sign-in
     /// through another provider is not Cloud's to end.
     #[tokio::test]
-    async fn a_password_change_is_not_handed_out_when_cloud_ends_access_during_the_sign_in() {
+    async fn no_credential_is_handed_out_when_cloud_ends_access_during_the_sign_in() {
+        use crate::auth_cookies::{MFA_SESSION, PASSWORD_CHANGE_SESSION, SESSION};
         use crate::http_test_support::{jwt, rsa_key};
         use crate::oidc_service::{test_provider, ManagedCloudOidcConfig};
         use openidconnect::core::CoreJsonWebKeySet;
         use openidconnect::{PrivateSigningKey, TokenUrl};
-        use temps_entities::users;
+        use temps_entities::{sessions, users};
 
         let Some(db) = test_db().await else {
             return;
@@ -2321,16 +2332,24 @@ mod login_binding_http_tests {
                 .await;
         }
 
-        for (name, provider, access_ends, expected) in [
+        let cases = [
             ("quiet", &cloud, false, true),
             ("ended", &cloud, true, false),
             ("elsewhere", &ordinary, true, true),
-        ] {
+        ];
+        for (credential, (case, provider, access_ends, expected)) in
+            [PASSWORD_CHANGE_SESSION, MFA_SESSION, SESSION]
+                .into_iter()
+                .flat_map(|credential| cases.map(|case| (credential, case)))
+        {
+            let name = format!("{credential}-{case}");
+            let name = name.as_str();
             let user = users::ActiveModel {
                 name: Set(name.to_string()),
                 email: Set(format!("{name}@example.com")),
                 email_verified: Set(true),
-                must_change_password: Set(true),
+                must_change_password: Set(credential == PASSWORD_CHANGE_SESSION),
+                mfa_enabled: Set(credential == MFA_SESSION),
                 ..Default::default()
             }
             .insert(db.db.as_ref())
@@ -2358,13 +2377,15 @@ mod login_binding_http_tests {
             }))
             .unwrap();
             let (cloud_service, cloud_id) = (service.clone(), cloud.id);
+            let subject = name.to_string();
             let _answering = test_provider::answer_with(move || {
                 let service = cloud_service.clone();
                 let body = token_response.clone();
+                let subject = subject.clone();
                 tokio::spawn(async move {
                     if access_ends {
                         service
-                            .end_cloud_sessions(cloud_id, Some(&[name.to_string()]))
+                            .end_cloud_sessions(cloud_id, Some(&[subject]))
                             .await
                             .unwrap();
                     }
@@ -2386,8 +2407,7 @@ mod login_binding_http_tests {
             .await;
 
             let handed_out = set_cookies.iter().any(|cookie| {
-                cookie.starts_with(crate::auth_cookies::PASSWORD_CHANGE_SESSION)
-                    && !cookie.contains("Max-Age=0")
+                cookie.starts_with(&format!("{credential}=")) && !cookie.contains("Max-Age=0")
             });
             assert_eq!(handed_out, expected, "{name}: {location} {set_cookies:?}");
             let stored = users::Entity::find_by_id(user.id)
@@ -2395,9 +2415,27 @@ mod login_binding_http_tests {
                 .await
                 .unwrap()
                 .unwrap();
+            let sessions = sessions::Entity::find()
+                .filter(sessions::Column::UserId.eq(user.id))
+                .all(db.db.as_ref())
+                .await
+                .unwrap();
+            let changes = credential == PASSWORD_CHANGE_SESSION;
             assert_eq!(
                 stored.password_reset_token.is_some(),
-                expected,
+                expected && changes,
+                "{name}: {location}"
+            );
+            assert_eq!(
+                sessions
+                    .iter()
+                    .map(|session| session.mfa_pending)
+                    .collect::<Vec<_>>(),
+                if expected && !changes {
+                    vec![credential == MFA_SESSION]
+                } else {
+                    vec![]
+                },
                 "{name}: {location}"
             );
         }

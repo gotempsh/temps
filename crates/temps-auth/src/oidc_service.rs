@@ -20,9 +20,9 @@ use openidconnect::{
 };
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait, DatabaseBackend,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseBackend,
     DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
-    QueryTrait, Statement, TransactionTrait,
+    Statement, TransactionTrait,
 };
 use tokio::sync::Mutex;
 
@@ -617,22 +617,14 @@ impl OidcService {
     /// email-reset token proves control of the mailbox, not of the provider,
     /// and is kept.
     ///
-    /// Call it before deleting sessions in the same transaction: user rows
-    /// are locked before session rows everywhere.
+    /// Call it after [`provider_change::lock_provider_users`] and before
+    /// deleting sessions in the same transaction: user rows are locked in id
+    /// order, and before session rows, everywhere.
     async fn clear_first_login_credentials<C: ConnectionTrait>(
         conn: &C,
         provider_id: i32,
         subjects: Option<&[String]>,
     ) -> Result<u64, OidcError> {
-        let mut last_used = Condition::all().add(users::Column::OidcProviderId.eq(provider_id));
-        let mut linked = user_oidc_identities::Entity::find()
-            .select_only()
-            .column(user_oidc_identities::Column::UserId)
-            .filter(user_oidc_identities::Column::ProviderId.eq(provider_id));
-        if let Some(subjects) = subjects {
-            last_used = last_used.add(users::Column::OidcSubject.is_in(subjects));
-            linked = linked.filter(user_oidc_identities::Column::Subject.is_in(subjects));
-        }
         let cleared = users::Entity::update_many()
             .col_expr(
                 users::Column::PasswordResetToken,
@@ -647,11 +639,7 @@ impl OidcService {
                     .starts_with(PasswordTokenPurpose::FirstLogin.prefix()),
             )
             // `users` names only the identity of the latest sign-in.
-            .filter(
-                Condition::any()
-                    .add(last_used)
-                    .add(users::Column::Id.in_subquery(linked.into_query())),
-            )
+            .filter(provider_change::provider_users(provider_id, subjects))
             .exec(conn)
             .await?;
         Ok(cleared.rows_affected)
@@ -4480,7 +4468,12 @@ mod tests {
         let colleague =
             user_changing_password(conn, "colleague", Some(provider.id), FirstLogin).await;
         service
-            .assert_no_cloud_logout_since(before, provider.id, leaver, "leaver")
+            .assert_no_cloud_logout_since(
+                before,
+                provider.id,
+                leaver,
+                SignInCredential::RequiredPasswordChange("leaver"),
+            )
             .await
             .expect("no logout happened during this sign-in");
         assert!(holds_credential(conn, leaver).await);
@@ -4502,14 +4495,19 @@ mod tests {
 
         assert!(matches!(
             service
-                .assert_no_cloud_logout_since(before, provider.id, leaver, "overlapping")
+                .assert_no_cloud_logout_since(before, provider.id, leaver, SignInCredential::RequiredPasswordChange("overlapping"))
                 .await,
             Err(OidcError::ProviderRevokedDuringLogin { provider_id }) if provider_id == provider.id
         ));
         assert!(!holds_credential(conn, leaver).await);
         assert!(holds_credential(conn, colleague).await);
         service
-            .assert_no_cloud_logout_since(service.cloud_logouts(), provider.id, colleague, "x")
+            .assert_no_cloud_logout_since(
+                service.cloud_logouts(),
+                provider.id,
+                colleague,
+                SignInCredential::RequiredPasswordChange("x"),
+            )
             .await
             .expect("a sign-in that starts after the logout is unaffected");
 
@@ -4519,7 +4517,12 @@ mod tests {
         for running in [Some(running), None] {
             assert!(
                 service
-                    .assert_no_cloud_logout_since(during, provider.id, colleague, "x")
+                    .assert_no_cloud_logout_since(
+                        during,
+                        provider.id,
+                        colleague,
+                        SignInCredential::RequiredPasswordChange("x")
+                    )
                     .await
                     .is_err(),
                 "still running: {}",
@@ -4527,9 +4530,68 @@ mod tests {
             );
         }
         service
-            .assert_no_cloud_logout_since(service.cloud_logouts(), provider.id, colleague, "x")
+            .assert_no_cloud_logout_since(
+                service.cloud_logouts(),
+                provider.id,
+                colleague,
+                SignInCredential::RequiredPasswordChange("x"),
+            )
             .await
             .expect("the logout is over");
+    }
+
+    /// A logout takes its users' rows in id order, whatever order PostgreSQL
+    /// finds them in, so it queues behind another path that ends access
+    /// instead of each holding a row the other needs. Nobody else is locked.
+    #[tokio::test]
+    async fn a_cloud_logout_locks_its_users_in_id_order() {
+        use crate::test_locks::{backend_pid, wait_until_blocked_by, REACHES_LOCK_WITHIN};
+        use PasswordTokenPurpose::FirstLogin;
+        let Some((db, service)) = test_oidc_service().await else {
+            return;
+        };
+        let conn = db.db.as_ref();
+        let provider = service
+            .upsert_managed_cloud_provider(managed_config("https://cloud.example.com"))
+            .await
+            .expect("upsert must succeed");
+        let first = user_changing_password(conn, "first", Some(provider.id), FirstLogin).await;
+        let second = user_changing_password(conn, "second", Some(provider.id), FirstLogin).await;
+        let colleague =
+            user_changing_password(conn, "colleague", Some(provider.id), FirstLogin).await;
+        assert!(first < second);
+        // Rewriting a row moves it behind the others in the table, so a scan
+        // now meets the second user first.
+        users::ActiveModel {
+            id: Set(first),
+            name: Set("first, renamed".to_string()),
+            ..Default::default()
+        }
+        .update(conn)
+        .await
+        .expect("rename must succeed");
+
+        let lock = |user_id| users::Entity::find_by_id(user_id).lock_exclusive();
+        let other = conn.begin().await.expect("begin");
+        // The other path may hold a user the logout does not name.
+        lock(colleague).one(&other).await.expect("lock colleague");
+        lock(first).one(&other).await.expect("lock the first user");
+        let pid = backend_pid(&other).await;
+        let subjects = ["second".to_string(), "first".to_string()];
+        let logout = service.end_cloud_sessions(provider.id, Some(&subjects));
+        let rest = async {
+            wait_until_blocked_by(conn, pid, REACHES_LOCK_WITHIN).await;
+            tokio::time::timeout(Duration::from_secs(5), lock(second).one(&other))
+                .await
+                .expect("the waiting logout must not hold the second user")
+                .expect("no deadlock");
+            other.commit().await.expect("commit");
+        };
+        let (ended, ()) = tokio::join!(logout, rest);
+        ended.expect("the logout runs once the other path is done");
+        assert!(!holds_credential(conn, first).await);
+        assert!(!holds_credential(conn, second).await);
+        assert!(holds_credential(conn, colleague).await);
     }
 
     /// Disabling and ending access are one change: when the second half
