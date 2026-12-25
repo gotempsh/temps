@@ -12768,7 +12768,8 @@ export const getImageSource = <ThrowOnError extends boolean = false>(options: Op
  *
  * Changing the repository or the policy forgets the scan state: the next
  * scan deploys what it resolves. Changing only the interval or `paused`
- * keeps it.
+ * keeps it, so resuming a source that was paused after a rollback does not
+ * undo the rollback.
  *
  * Send the `version` of the source the change was made from to have it
  * refused with `409`, and nothing written, when somebody else changed the

@@ -5,13 +5,14 @@
 //!
 //! One scan is one [`Session`]: a client pinned to the addresses the registry
 //! host resolved to, and whatever authorization the registry's challenge led
-//! to. Nothing is cached between scans; a source is scanned every few minutes
-//! and a token exchange is one request.
+//! to. Only pull tokens outlive a scan, in the [`TokenCache`]; addresses are
+//! resolved and checked again every time.
 //!
 //! Every read is capped and every request times out. No error carries text
 //! the registry sent.
 
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -23,6 +24,7 @@ use temps_core::url_validation::{resolve_and_validate_domain, validate_outbound_
 use url::Url;
 
 use super::challenge::{self, Challenge};
+use super::token_cache::{TokenCache, TokenKey};
 use super::{ImageRegistry, RegistryAccess, RegistryError, ResolvedImage};
 use crate::image_ref::{is_valid_digest, is_valid_tag, ImageRepository};
 use crate::policy::Policy;
@@ -69,12 +71,14 @@ enum Origin {
 #[derive(Debug, Clone)]
 pub struct HttpImageRegistry {
     origin: Origin,
+    tokens: Arc<TokenCache>,
 }
 
 impl HttpImageRegistry {
     pub fn new() -> Self {
         Self {
             origin: Origin::Https,
+            tokens: Arc::default(),
         }
     }
 
@@ -84,6 +88,7 @@ impl HttpImageRegistry {
     pub(crate) fn for_test_server(base: &str) -> Self {
         Self {
             origin: Origin::Fixed(Url::parse(base).expect("valid mock registry URL")),
+            tokens: Arc::default(),
         }
     }
 }
@@ -102,7 +107,7 @@ impl ImageRegistry for HttpImageRegistry {
         access: &RegistryAccess,
         policy: &Policy,
     ) -> Result<Option<ResolvedImage>, RegistryError> {
-        let mut session = Session::open(&self.origin, repository, access).await?;
+        let mut session = Session::open(&self.origin, &self.tokens, repository, access).await?;
         let tag = match policy.fixed_tag() {
             Some(tag) => tag.to_string(),
             None => {
@@ -148,11 +153,16 @@ struct Session<'a> {
     base: Url,
     client: reqwest::Client,
     authorization: Authorization,
+    tokens: &'a TokenCache,
+    token_key: TokenKey,
+    /// `authorization` is a token an earlier scan was given.
+    reused_token: bool,
 }
 
 impl<'a> Session<'a> {
     async fn open(
         origin: &'a Origin,
+        tokens: &'a TokenCache,
         repository: &'a ImageRepository,
         access: &'a RegistryAccess,
     ) -> Result<Session<'a>, RegistryError> {
@@ -168,6 +178,10 @@ impl<'a> Session<'a> {
             Origin::Fixed(base) => base.clone(),
         };
         let client = build_client(origin, &base, access, &host).await?;
+        let token_key = TokenKey::new(&host, &repository.repository, access.credentials.as_ref());
+        let token = tokens.get(&token_key);
+        let reused_token = token.is_some();
+        let authorization = token.map_or(Authorization::Anonymous, Authorization::Bearer);
         Ok(Session {
             origin,
             repository,
@@ -175,7 +189,10 @@ impl<'a> Session<'a> {
             host,
             base,
             client,
-            authorization: Authorization::Anonymous,
+            authorization,
+            tokens,
+            token_key,
+            reused_token,
         })
     }
 
@@ -423,8 +440,24 @@ impl<'a> Session<'a> {
                 .await
                 .map_err(|error| self.transport(operation, &error))?;
 
+            if matches!(
+                response.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ) {
+                // Also after a 403: the token may have been issued before
+                // access was granted, and must not outlive the refusal.
+                self.tokens.remove(&self.token_key);
+            }
+            if response.status() == StatusCode::FORBIDDEN && self.reused_token {
+                // Reusing a token must not fail a scan that would have
+                // passed without it: start over as a first scan does.
+                self.reused_token = false;
+                self.authorization = Authorization::Anonymous;
+                continue;
+            }
             if response.status() == StatusCode::UNAUTHORIZED && !challenged {
                 challenged = true;
+                self.reused_token = false;
                 self.authorization = self.answer_challenge(response.headers()).await?;
                 continue;
             }
@@ -563,6 +596,7 @@ impl<'a> Session<'a> {
         struct TokenResponse {
             token: Option<String>,
             access_token: Option<String>,
+            expires_in: Option<u64>,
         }
         let unusable = |reason: &str| RegistryError::InvalidResponse {
             host: self.host.clone(),
@@ -581,6 +615,8 @@ impl<'a> Session<'a> {
         if token.len() > MAX_TOKEN_LENGTH || !token.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
             return Err(unusable("the token is not a usable bearer token"));
         }
+        self.tokens
+            .put(self.token_key.clone(), &token, parsed.expires_in);
         Ok(token)
     }
 
@@ -675,16 +711,18 @@ fn split_outside_quotes(value: &str, separator: char) -> impl Iterator<Item = &s
     })
 }
 
-/// `Retry-After` in seconds. The HTTP-date form is ignored; the caller's own
-/// backoff applies then.
+/// How many seconds from now `Retry-After` asks to wait: the header holds a
+/// number of seconds or a date. A date in the past, or anything else, is no
+/// answer; the caller's own wait applies then.
 fn retry_after_seconds(headers: &HeaderMap) -> Option<u64> {
-    headers
-        .get(RETRY_AFTER)?
-        .to_str()
-        .ok()?
-        .trim()
-        .parse::<u64>()
+    let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(seconds);
+    }
+    let until = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    u64::try_from((until.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_seconds())
         .ok()
+        .filter(|seconds| *seconds > 0)
 }
 
 /// A client for `url`'s host. In production the host is resolved, every

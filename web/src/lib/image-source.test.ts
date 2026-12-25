@@ -5,13 +5,16 @@ import { expect, test } from 'bun:test'
 import type { ImageSourceResponse } from '@/api/client'
 import {
   EMPTY_IMAGE_SOURCE,
+  describeDeployment,
   describeFollowed,
   formValuesOf,
   imageSourceSchema,
   intervalOptions,
+  isPausedByRollback,
   isSourceChanged,
   nextPoll,
   requestOf,
+  requestedOutcome,
   scanIsDue,
   scanSummary,
   shortDigest,
@@ -412,4 +415,43 @@ test('a card left open wakes up for every later scan', () => {
     nextPoll(source({ next_scan_at: '2026-12-23T10:05:00Z' }), null, later)
       .interval
   ).toBe(5000)
+})
+
+test('an image that waits says what for', () => {
+  expect(
+    scanSummary(
+      source({
+        last_scan_status: 'held',
+        last_seen_tag: 'v2',
+        last_scan_error: 'Deployment 9 is paused.',
+      })
+    )
+  ).toEqual({
+    tone: 'warning',
+    text: 'Found v2, not deployed yet. Deployment 9 is paused.',
+  })
+})
+
+test('only a rollback pause is reported as one', () => {
+  expect(isPausedByRollback(null)).toBe(false)
+  expect(isPausedByRollback(source({ paused: true }))).toBe(false)
+  expect(
+    isPausedByRollback(source({ paused: true, pause_reason: 'rollback' }))
+  ).toBe(true)
+})
+
+test('the outcome of the image that was asked for last', () => {
+  const last_deployment = {
+    deployment_id: 41,
+    state: 'failed',
+    tag: 'v1',
+    digest: DIGEST,
+  }
+  expect(
+    requestedOutcome(source({ last_attempted_digest: DIGEST, last_deployment }))
+  ).toEqual({ tone: 'error', text: '#41 failed' })
+  expect(requestedOutcome(source())).toBeNull()
+  expect(describeDeployment({ deployment_id: 7, state: 'completed' })).toBe(
+    '#7'
+  )
 })

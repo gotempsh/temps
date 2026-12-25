@@ -13,6 +13,7 @@ import {
   syncImageSource,
 } from '../../api/sdk.gen.js'
 import type {
+  ImageSourceDeploymentResponse,
   ImageSourceResponse,
   ImageSourceStatusResponse,
   PolicyKind,
@@ -82,7 +83,7 @@ export function registerEnvironmentImageSourceCommands(environments: Command): v
     .option('--semver-range <range>', 'Version requirement, e.g. ">=1.0.0, <2.0.0" (policy semver)')
     .option('--tag-pattern <regex>', 'Only tags matching this expression count; its first group is what is compared (not with policy tag)')
     .option('--interval <seconds>', 'Seconds between scans, 60 to 86400 (default 300)')
-    .option('--paused', 'Save the configuration without scanning')
+    .option('--paused', 'Save the configuration without scanning; left out, a paused source stays paused until it is resumed')
     .option('--json', 'Output in JSON format')
     .addHelpText('after', SET_EXAMPLES)
     .action(setCmd)
@@ -167,7 +168,9 @@ export function buildImageSourceRequest(options: SetOptions): PutImageSourceRequ
     tag_pattern: policy === 'tag' ? null : (tagPattern ?? null),
     interval_seconds:
       options.interval === undefined ? undefined : parseIntegerFlag(options.interval, '--interval', 60, 86400),
-    paused: options.paused ?? false,
+    // Left out, a source that is paused stays paused: changing what is
+    // followed must not resume one that a rollback paused.
+    ...(options.paused ? { paused: true } : {}),
   }
 }
 
@@ -213,13 +216,38 @@ function describePolicy(source: ImageSourceResponse): string {
   }
 }
 
-function describeScan(source: ImageSourceResponse): string {
+/** How a paused source came to be paused, and what resuming it does. */
+export function describePause(source: ImageSourceResponse): string {
+  return source.pause_reason === 'rollback'
+    ? 'paused after a rollback; resume it to deploy the next new image (the rollback stays)'
+    : 'paused'
+}
+
+function describeDeployment(deployment: ImageSourceDeploymentResponse): string {
+  return [`#${deployment.deployment_id}`, deployment.tag, deployment.digest].filter(Boolean).join(' ')
+}
+
+/**
+ * The last image a deployment was asked for, and how that went once there is
+ * one.
+ */
+export function describeRequested(source: ImageSourceResponse): string {
+  if (!source.last_attempted_digest) return 'nothing yet'
+  const when = source.last_attempted_at ? ` (${formatRelativeTime(source.last_attempted_at)})` : ''
+  const deployment = source.last_deployment
+  const outcome = deployment ? `, #${deployment.deployment_id} ${deployment.state}` : ''
+  return `${source.last_attempted_tag ?? ''} ${source.last_attempted_digest}`.trim() + when + outcome
+}
+
+export function describeScan(source: ImageSourceResponse): string {
   const when = source.last_scan_at ? ` (${formatRelativeTime(source.last_scan_at)})` : ''
   switch (source.last_scan_status) {
     case 'ok':
       return `found ${source.last_seen_tag ?? '?'} ${source.last_seen_digest ?? ''}`.trimEnd() + when
     case 'no_match':
       return `no tag matches the policy${when}`
+    case 'held':
+      return `found ${source.last_seen_tag ?? '?'}, not deployed yet: ${source.last_scan_error ?? 'it is looked at again soon'}${when}`
     case 'failed':
       return `failed: ${source.last_scan_error ?? 'unknown error'}${when}` +
         (source.consecutive_failures > 1 ? `, ${source.consecutive_failures} in a row` : '')
@@ -233,15 +261,11 @@ function printSource(name: string, source: ImageSourceResponse): void {
   keyValue('Environment', name)
   keyValue('Image', source.image)
   keyValue('Deploys', describePolicy(source))
-  keyValue('Scans', source.paused ? 'paused' : `every ${source.interval_seconds}s, next ${describeNextScan(source.next_scan_at)}`)
+  keyValue('Scans', source.paused ? describePause(source) : `every ${source.interval_seconds}s, next ${describeNextScan(source.next_scan_at)}`)
   keyValue('Last scan', describeScan(source))
-  keyValue(
-    'Deploy requested',
-    source.last_attempted_digest
-      ? `${source.last_attempted_tag ?? ''} ${source.last_attempted_digest}`.trim() +
-          (source.last_attempted_at ? ` (${formatRelativeTime(source.last_attempted_at)})` : '')
-      : 'nothing yet',
-  )
+  keyValue('Deploy requested', describeRequested(source))
+  if (source.last_deployed) keyValue('Last went live', describeDeployment(source.last_deployed))
+  if (source.last_failed) keyValue('Last failed', describeDeployment(source.last_failed))
   newline()
 }
 

@@ -114,6 +114,8 @@ The interval is how often the registry is read: 60 seconds to one day, 5 minutes
 
 The deployment is pinned to the digest, so what runs is exactly what the scan saw even if the tag moves again while it is being deployed. It is an ordinary deployment: it appears in the deployment list, runs the same health checks, replaces the previous one without downtime, and can be rolled back.
 
+An update gives way to people and to recovery. While the environment is paused, or while a deployment that somebody else started, a rollback or a failover recovery is in progress, the image waits. The Image source section says what it waits for, and Temps looks again within five minutes.
+
 If the environment already runs exactly that image and no other deployment is on its way, nothing is deployed. When a tag moves to another image and back while the other one is still being deployed, the image it moved back to is deployed again and replaces it.
 
 When the tag moves several times in a row, only the request for the newest image creates a deployment. A request for an older one that arrives late is dropped, and so is one for a source that was paused, removed or pointed at another image in the meantime. Deployment numbers can skip when that happens.
@@ -122,9 +124,10 @@ When the tag moves several times in a row, only the request for the newest image
 
 ## Rollbacks and failed deployments {{ anchor: true, id: 'rollbacks-and-failed-deployments' }}
 
-A scan deploys only when the registry shows a digest other than the one it last asked a deployment for, whether that deployment succeeded or not. Two consequences:
+A scan deploys only when the registry shows a digest other than the one it last asked a deployment for, whether that deployment succeeded or not. This has consequences:
 
-- **A rollback stays.** After you roll back, the next scans find the same digest as before and do nothing. The environment moves forward again when a new image is pushed.
+- **A rollback stays.** After you roll back, the next scans find the same digest as before and do nothing. An update that was already queued is dropped. The environment moves forward again when a new image is pushed.
+- **A rollback of a protected or production environment also pauses the source** when it starts, so the next push is not deployed while you find out what went wrong. A rollback that waits for an approval changes nothing until it is approved. This applies to environments marked as protected and to those named `production`. The Image source section shows **Paused after a rollback**. When you are ready for new images, click **Resume**, or run `temps environments image-source resume`. Resuming does not bring back the image you rolled back from: the next different image is deployed.
 - **A failed deployment is not retried in a loop.** An image that fails its health check is not deployed again every interval.
 - **A deployment that was asked for and never started is asked for once more.** If Temps restarts between asking for a deployment and giving it its jobs, the request is lost, and a deployment that was already created stays pending and is never run. A scan that finds the same image ten minutes or more after the request asks again, one time, and the new deployment cancels the one left behind. If that is lost too, the Image source section still shows the image that was asked for, and **Deploy again** asks once more.
 
@@ -175,6 +178,8 @@ temps environments image-source pause production --project web
 temps environments image-source resume production --project web
 ```
 
+A request to the API that leaves `paused` out keeps the source paused or running as it is, and so does `temps environments image-source set` without `--paused`.
+
 Removing the source leaves the environment running its current deployment:
 
 ```bash
@@ -187,11 +192,12 @@ Deleting an environment removes its image source. An environment created later w
 
 ## Troubleshooting {{ anchor: true, id: 'troubleshooting' }}
 
-The Image source section and `temps environments image-source show` report the last scan and the image a deployment was last requested for. How that deployment went is in the deployment list.
+The Image source section and `temps environments image-source show` report the last scan, the image a deployment was last requested for and how that deployment went, and the last images that went live and that failed.
 
 | Last scan | Meaning | What to do |
 |---|---|---|
 | No tag matches the policy | The registry was read, and no tag is in the range or matches the pattern | Check the range and the pattern against the tags that exist |
+| `not deployed yet` | There is a new image, and the environment is paused or another deployment is in progress | Nothing: it is deployed after that ends. Resume the environment if it should run |
 | `refused access to repository` | The registry answered 401 or 403 | Add a login for the registry that this project may use, under **Settings → Docker registry**, or make the image public |
 | `has no '<tag>' in repository` | The repository or the tag does not exist on that registry | Check the image name and the tag |
 | `is rate limiting requests` | The registry asked Temps to slow down | Nothing: the next scan of every source on that registry waits as long as the registry asked, up to one hour (five minutes when it named no time), whatever the interval is changed to, and so does a scan asked for with **Scan now**. A registry that asks for longer is read again after the hour. A longer interval avoids it |
@@ -200,3 +206,5 @@ The Image source section and `temps environments image-source show` report the l
 | `sent an unusable response` | The registry answered with something that is not a tag list or an image manifest: an empty body, an error page, a tag list that never ends, or a manifest that does not match its digest | Check the registry, or a proxy in front of it. Nothing is deployed from such an answer |
 
 After repeated failures scans slow down, up to once every six hours, and return to the configured interval after the first success. **Scan now** scans immediately at any time, except while a wait the registry asked for lasts (one hour at most): then it scans when the wait ends.
+
+When scans fail five times in a row, Temps sends a notification to the channels that receive the project's deployment notifications, and again after 10, 20, 40 failures and so on. Set the channels up under **Alerts → Channels**.

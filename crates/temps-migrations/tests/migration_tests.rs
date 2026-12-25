@@ -16341,6 +16341,31 @@ async fn test_environment_image_sources_is_created_checked_and_reverses() -> any
         );
     }
 
+    // Why it is paused is a later column without a default or a backfill:
+    // taking it away and adding it again leaves a paused source paused, for
+    // no stated reason, which reads as "a person did".
+    const PAUSE_REASON: &str = "m20261225_000029_image_source_pause_reason";
+    db.execute_unprepared(
+        "UPDATE environment_image_sources SET paused = true, pause_reason = 'rollback' \
+         WHERE environment_id = 9811",
+    )
+    .await?;
+    roll_back_through(&db, PAUSE_REASON).await?;
+    assert!(!column_exists(&db, "environment_image_sources", "pause_reason").await?);
+    Migrator::up(&db, None).await?;
+    assert!(column_is_nullable(&db, "environment_image_sources", "pause_reason").await?);
+    let row = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT paused, pause_reason FROM environment_image_sources \
+             WHERE environment_id = 9811"
+                .to_string(),
+        ))
+        .await?
+        .expect("the source");
+    assert!(row.try_get::<bool>("", "paused")?);
+    assert_eq!(row.try_get::<Option<String>>("", "pause_reason")?, None);
+
     // The source belongs to its environment and goes with it.
     db.execute_unprepared("DELETE FROM environments WHERE id = 9811")
         .await?;

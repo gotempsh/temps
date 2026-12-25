@@ -23779,6 +23779,20 @@ export type ImageRuntimeConfig = {
 };
 
 /**
+ * A deployment an image source asked for.
+ */
+export type ImageSourceDeploymentResponse = {
+    deployment_id: number;
+    digest?: string | null;
+    /**
+     * The deployment's state now (`pending`, `running`, `completed`,
+     * `failed`, ...).
+     */
+    state: string;
+    tag?: string | null;
+};
+
+/**
  * An environment's image source and the state of its last scan.
  */
 export type ImageSourceResponse = {
@@ -23802,14 +23816,18 @@ export type ImageSourceResponse = {
      * only when the registry resolves to a different digest.
      */
     last_attempted_tag?: string | null;
+    last_deployed?: ImageSourceDeploymentResponse | null;
+    last_deployment?: ImageSourceDeploymentResponse | null;
+    last_failed?: ImageSourceDeploymentResponse | null;
     last_scan_at?: string | null;
     /**
-     * Why the last scan failed.
+     * Why the last scan failed, or what the image waits for.
      */
     last_scan_error?: string | null;
     /**
-     * `ok`, `no_match` (the registry was read and no tag qualifies) or
-     * `failed`. Absent before the first scan.
+     * `ok`, `no_match` (the registry was read and no tag qualifies), `held`
+     * (there is an image to deploy and it waits) or `failed`. Absent before
+     * the first scan.
      */
     last_scan_status?: string | null;
     last_seen_digest?: string | null;
@@ -23818,6 +23836,12 @@ export type ImageSourceResponse = {
      */
     last_seen_tag?: string | null;
     next_scan_at: string;
+    /**
+     * `rollback` when Temps paused the source because its protected or
+     * production environment was rolled back. Absent when a person paused
+     * it, and while it is not paused.
+     */
+    pause_reason?: string | null;
     paused: boolean;
     policy: PolicyKind;
     project_id: number;
@@ -37083,9 +37107,11 @@ export type PutImageSourceRequest = {
      */
     interval_seconds?: number | null;
     /**
-     * Keep the configuration but stop scanning.
+     * Keep the configuration but stop scanning. When left out, a source
+     * stays paused or running as it is and a new one starts running, so
+     * editing a source that was paused after a rollback does not resume it.
      */
-    paused?: boolean;
+    paused?: boolean | null;
     policy: PolicyKind;
     /**
      * Version requirement. Required for policy `semver`, refused otherwise.

@@ -23,12 +23,13 @@ use temps_authz::{
 };
 use temps_core::problemdetails::{self, Problem};
 use temps_core::RequestMetadata;
+use temps_entities::environment_image_sources as sources;
 use tracing::{error, warn};
 use utoipa::OpenApi;
 
 use super::types::{
-    DeleteImageSourceQuery, ImageAutomationAppState, ImageSourceResponse,
-    ImageSourceStatusResponse, PutImageSourceRequest, SyncImageSourceRequest,
+    DeleteImageSourceQuery, ImageAutomationAppState, ImageSourceDeploymentResponse,
+    ImageSourceResponse, ImageSourceStatusResponse, PutImageSourceRequest, SyncImageSourceRequest,
 };
 use crate::audit::{
     AuditContext, ImageSourceDeletedAudit, ImageSourceSavedAudit, ImageSourceSnapshot,
@@ -36,6 +37,7 @@ use crate::audit::{
 };
 use crate::error::ImageAutomationError;
 use crate::policy::PolicyKind;
+use crate::services::{ImageSourceService, SourceHistory};
 
 #[derive(OpenApi)]
 #[openapi(
@@ -49,6 +51,7 @@ use crate::policy::PolicyKind;
         PutImageSourceRequest,
         SyncImageSourceRequest,
         ImageSourceResponse,
+        ImageSourceDeploymentResponse,
         ImageSourceStatusResponse,
         PolicyKind,
     )),
@@ -263,11 +266,22 @@ pub async fn get_image_source(
     Ok(Json(ImageSourceStatusResponse::from(status)))
 }
 
+/// The answer to a write that is already stored. Not being able to read how
+/// the source's deployments went does not turn it into a failure.
+async fn after_write(service: &ImageSourceService, source: sources::Model) -> ImageSourceResponse {
+    let history = service.history(&source).await.unwrap_or_else(|error| {
+        warn!(source_id = source.id, %error, "Could not load the deployments of an image source");
+        SourceHistory::default()
+    });
+    ImageSourceResponse::new(source, history)
+}
+
 /// Make an environment follow an image, or change what it follows.
 ///
 /// Changing the repository or the policy forgets the scan state: the next
 /// scan deploys what it resolves. Changing only the interval or `paused`
-/// keeps it.
+/// keeps it, so resuming a source that was paused after a rollback does not
+/// undo the rollback.
 ///
 /// Send the `version` of the source the change was made from to have it
 /// refused with `409`, and nothing written, when somebody else changed the
@@ -312,6 +326,7 @@ pub async fn put_image_source(
 
     let context = audit_context(&auth, &metadata);
     let configured_by = auth.user_id_opt();
+    let service = state.source_service.clone();
     let saved = run_to_completion("save of an image source", async move {
         let expected_version = request.version.clone();
         let saved = state
@@ -340,7 +355,7 @@ pub async fn put_image_source(
     })
     .await?;
 
-    Ok(Json(ImageSourceResponse::from(saved)))
+    Ok(Json(after_write(&service, saved).await))
 }
 
 /// Stop an environment following an image. Its deployments are untouched.
@@ -471,6 +486,7 @@ pub async fn sync_image_source(
     })?;
 
     let context = audit_context(&auth, &metadata);
+    let service = state.source_service.clone();
     let source = run_to_completion("scan request for an image source", async move {
         let source = state
             .source_service
@@ -498,7 +514,7 @@ pub async fn sync_image_source(
 
     Ok((
         StatusCode::ACCEPTED,
-        Json(ImageSourceResponse::from(source)),
+        Json(after_write(&service, source).await),
     ))
 }
 

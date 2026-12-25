@@ -308,7 +308,7 @@ async fn changing_only_the_schedule_keeps_the_scan_state_and_retargeting_forgets
 
     let mut slower = follow_tag("ghcr.io/org/app", "latest");
     slower.interval_seconds = Some(900);
-    slower.paused = true;
+    slower.paused = Some(true);
     let saved = service
         .put(PROJECT, ENVIRONMENT, slower, None, Some(USER))
         .await
@@ -564,7 +564,7 @@ async fn a_sync_makes_the_source_due_and_redeploy_forgets_the_attempt() {
     );
 
     let mut paused = follow_tag("ghcr.io/org/app", "latest");
-    paused.paused = true;
+    paused.paused = Some(true);
     service
         .put(PROJECT, ENVIRONMENT, paused, None, Some(USER))
         .await
@@ -764,10 +764,13 @@ async fn a_scan_that_read_an_older_configuration_stores_nothing() {
         .unwrap()
         .is_none());
     assert!(!service.record_seen(&stale, Some(&image)).await.unwrap());
-    assert!(!service
-        .record_failure(&stale, "boom", Duration::from_secs(600))
-        .await
-        .unwrap());
+    assert_eq!(
+        service
+            .record_failure(&stale, "boom", Duration::from_secs(600))
+            .await
+            .unwrap(),
+        None
+    );
     assert!(!service
         .defer_registry(&stale, Duration::from_secs(600))
         .await
@@ -831,10 +834,13 @@ async fn a_failure_is_counted_bounded_and_scheduled() {
         .record_failure(&source, &long_and_dirty, Duration::from_secs(1200))
         .await
         .unwrap();
-    assert!(service
-        .record_failure(&source, "again", Duration::from_secs(1200))
-        .await
-        .unwrap());
+    assert_eq!(
+        service
+            .record_failure(&source, "again", Duration::from_secs(1200))
+            .await
+            .unwrap(),
+        Some(2)
+    );
 
     let stored = reload(&db, source.id).await;
     assert_eq!(stored.consecutive_failures, 2);
@@ -919,7 +925,7 @@ async fn a_registrys_wait_holds_on_every_path_that_schedules_a_scan() {
     let service = ImageSourceService::new(db.clone());
     let failing = saved_source(&service).await;
     let mut paused_config = follow_tag("ghcr.io/org/api", "latest");
-    paused_config.paused = true;
+    paused_config.paused = Some(true);
     let paused = service
         .put(PROJECT, OTHER_ENVIRONMENT, paused_config, None, Some(USER))
         .await
@@ -1054,10 +1060,13 @@ async fn only_the_latest_claim_of_a_source_stores_anything() {
         "the withdrawn digest is not attempted"
     );
     assert!(!service.record_seen(&older, Some(&withdrawn)).await.unwrap());
-    assert!(!service
-        .record_failure(&older, "timed out", Duration::from_secs(3600))
-        .await
-        .unwrap());
+    assert_eq!(
+        service
+            .record_failure(&older, "timed out", Duration::from_secs(3600))
+            .await
+            .unwrap(),
+        None
+    );
     assert!(!service
         .defer_registry(&older, Duration::from_secs(3600))
         .await
@@ -1369,7 +1378,7 @@ async fn a_write_made_for_a_configuration_that_changed_writes_nothing() {
     assert_ne!(config_version(&current), shown_version);
 
     let mut pause = follow_tag("ghcr.io/org/app", "latest");
-    pause.paused = true;
+    pause.paused = Some(true);
     let stale_put = service
         .put(PROJECT, ENVIRONMENT, pause, Some(&shown_version), None)
         .await
@@ -1615,7 +1624,7 @@ async fn of_two_writes_made_for_the_same_version_one_applies() {
         let mut slower = follow_tag("ghcr.io/org/app", "latest");
         slower.interval_seconds = Some(600 + round);
         let mut paused = follow_tag("ghcr.io/org/app", "latest");
-        paused.paused = true;
+        paused.paused = Some(true);
 
         let (first, second, removal) = tokio::join!(
             service.put(PROJECT, ENVIRONMENT, slower, Some(&version), Some(USER)),
@@ -1814,6 +1823,205 @@ async fn a_save_that_fails_part_way_changes_nothing() {
     }
 }
 
+/// What the source asked for last, what went live last and what failed last
+/// are read from its own deployments, not from its neighbours'.
+#[tokio::test]
+async fn the_history_is_that_of_the_sources_own_deployments() {
+    let Some(test) = database().await else { return };
+    let db = test.connection_arc();
+    let service = ImageSourceService::new(db.clone());
+    let source = saved_source(&service).await;
+    assert_eq!(
+        service.history(&source).await.unwrap(),
+        crate::services::SourceHistory::default()
+    );
+
+    // Every deployment is of the same image; `id - 9000` is its attempt.
+    let deployment = |id: i32, environment: i32, state: &str, source_id: i32| {
+        format!(
+            "INSERT INTO deployments (id, project_id, environment_id, slug, state, metadata, \
+                 context_vars, created_at, updated_at) \
+             VALUES ({id}, {PROJECT}, {environment}, 'shop-{id}', '{state}', '{{}}'::jsonb, \
+                 '{{\"image_source_id\": {source_id}, \"image_tag\": \"v{id}\", \
+                    \"image_digest\": \"sha256:x\", \"image_attempt\": {}}}'::jsonb, \
+                 now(), now())",
+            id - 9000
+        )
+    };
+    for statement in [
+        deployment(9001, ENVIRONMENT, "stopped", source.id),
+        deployment(9002, ENVIRONMENT, "completed", source.id),
+        deployment(9003, ENVIRONMENT, "failed", source.id),
+        deployment(9004, ENVIRONMENT, "running", source.id),
+        deployment(9005, ENVIRONMENT, "failed", source.id + 1),
+        deployment(9006, OTHER_ENVIRONMENT, "completed", source.id),
+    ] {
+        db.execute_unprepared(&statement).await.unwrap();
+    }
+
+    let requested = |attempt: &str, digest: &str| {
+        format!(
+            "UPDATE environment_image_sources SET last_attempt_seq = {attempt}, \
+                 last_attempted_digest = '{digest}' WHERE id = {}",
+            source.id
+        )
+    };
+    db.execute_unprepared(&requested("4", "sha256:x"))
+        .await
+        .unwrap();
+    let status = service.status(PROJECT, ENVIRONMENT).await.unwrap();
+    let history = status.history;
+    let newest = history.last_deployment.expect("the last request's");
+    assert_eq!(
+        (newest.deployment_id, newest.state.as_str()),
+        (9004, "running")
+    );
+    assert_eq!(newest.tag.as_deref(), Some("v9004"));
+    assert_eq!(history.last_deployed.expect("live").deployment_id, 9002);
+    assert_eq!(history.last_failed.expect("failed").deployment_id, 9003);
+
+    // Stopped: cancelled on its way, torn down after it failed, or replaced
+    // after it went live. Only its jobs tell which.
+    db.execute_unprepared(&deployment(9007, ENVIRONMENT, "stopped", source.id))
+        .await
+        .unwrap();
+    let live_and_failed = || async {
+        let status = service.status(PROJECT, ENVIRONMENT).await.unwrap();
+        (
+            status.history.last_deployed.expect("live").deployment_id,
+            status.history.last_failed.expect("failed").deployment_id,
+        )
+    };
+    let job = |job_id: &str, status: i32| {
+        format!(
+            "INSERT INTO deployment_jobs (deployment_id, job_id, job_type, name, status, \
+                 log_id, created_at, updated_at) \
+             VALUES (9007, '{job_id}', 'Job', 'Job', {status}, 'log-{job_id}', now(), now())"
+        )
+    };
+    assert_eq!(live_and_failed().await, (9002, 9003));
+    db.execute_unprepared(&job("deploy_container", 4))
+        .await
+        .unwrap();
+    assert_eq!(live_and_failed().await, (9002, 9007));
+    // One that went live and whose later, optional work failed did go live.
+    db.execute_unprepared(&job("mark_deployment_complete", 3))
+        .await
+        .unwrap();
+    assert_eq!(live_and_failed().await, (9007, 9003));
+    db.execute_unprepared(
+        "DELETE FROM deployment_jobs WHERE deployment_id = 9007; \
+         DELETE FROM deployments WHERE id = 9007",
+    )
+    .await
+    .unwrap();
+
+    // The same image was asked for again and has no deployment yet: how the
+    // earlier one went is not how this one did.
+    db.execute_unprepared(&requested("5", "sha256:x"))
+        .await
+        .unwrap();
+    let history = service.status(PROJECT, ENVIRONMENT).await.unwrap().history;
+    assert_eq!(history.last_deployment, None);
+    assert_eq!(history.last_deployed.expect("live").deployment_id, 9002);
+
+    // After a rollback no request is on its way, and the image tells.
+    for (digest, shown) in [("sha256:x", Some(9004)), ("sha256:y", None)] {
+        db.execute_unprepared(&requested("NULL", digest))
+            .await
+            .unwrap();
+        let history = service.status(PROJECT, ENVIRONMENT).await.unwrap().history;
+        assert_eq!(history.last_deployment.map(|d| d.deployment_id), shown);
+    }
+}
+
+/// A rollback pauses the source of a protected environment and of the one
+/// named production, and no other. Everywhere it retires the attempt whose
+/// deployment may still be on its way. A source a person paused keeps being
+/// theirs, and the neighbour is untouched.
+#[tokio::test]
+async fn a_rollback_pauses_only_where_people_depend_on_it() {
+    let Some(test) = database().await else { return };
+    let db = test.connection_arc();
+    let service = ImageSourceService::new(db.clone());
+    let source = saved_source(&service).await;
+    let neighbour = service
+        .put(
+            PROJECT,
+            OTHER_ENVIRONMENT,
+            follow_tag("ghcr.io/org/app", "latest"),
+            None,
+            Some(USER),
+        )
+        .await
+        .unwrap()
+        .after;
+
+    for (name, protected, paused, reason, pauses) in [
+        ("staging", false, false, None, false),
+        ("staging", true, false, Some("rollback"), true),
+        ("Production", false, false, Some("rollback"), true),
+        ("Production", true, true, None, false),
+    ] {
+        db.execute_unprepared(&format!(
+            "UPDATE environments SET name = '{name}', slug = lower('{name}'), \
+                 protected = {protected} WHERE id = {ENVIRONMENT}; \
+             UPDATE environment_image_sources SET paused = {paused}, pause_reason = NULL, \
+                 last_attempt_seq = 3, last_attempted_digest = 'sha256:x' WHERE id = {}",
+            source.id
+        ))
+        .await
+        .unwrap();
+        let before = reload(&db, source.id).await;
+
+        let paused_now = sources::stop_for_rollback(db.as_ref(), PROJECT, ENVIRONMENT)
+            .await
+            .unwrap();
+
+        let what = format!("{name}, protected {protected}, paused {paused}");
+        assert_eq!(paused_now, pauses.then_some(source.id), "{what}");
+        let after = reload(&db, source.id).await;
+        assert_eq!(after.paused, paused || pauses, "{what}");
+        assert_eq!(after.pause_reason.as_deref(), reason, "{what}");
+        assert_eq!(after.generation, before.generation + i32::from(pauses));
+        assert_eq!(after.claim_seq, before.claim_seq + 1, "{what}");
+        assert_eq!(after.last_attempt_seq, None, "{what}");
+        assert_eq!(after.last_attempted_digest.as_deref(), Some("sha256:x"));
+    }
+    assert_eq!(reload(&db, neighbour.id).await, neighbour);
+
+    // The request was given back because something was in its way, and the
+    // rollback came next. The image was asked for before the rollback all the
+    // same, so resuming does not deploy it.
+    db.execute_unprepared(&format!(
+        "UPDATE environment_image_sources SET last_attempt_seq = NULL, \
+             last_attempted_tag = NULL, last_attempted_digest = NULL, \
+             last_seen_tag = 'v2', last_seen_digest = 'sha256:y' WHERE id = {}",
+        source.id
+    ))
+    .await
+    .unwrap();
+    sources::stop_for_rollback(db.as_ref(), PROJECT, ENVIRONMENT)
+        .await
+        .unwrap();
+    let after = reload(&db, source.id).await;
+    assert_eq!(after.last_attempted_tag.as_deref(), Some("v2"));
+    assert_eq!(after.last_attempted_digest.as_deref(), Some("sha256:y"));
+
+    // An environment that follows nothing, and one of another project.
+    service
+        .delete(PROJECT, ENVIRONMENT, &shown_version(&service).await)
+        .await
+        .unwrap();
+    for (project, environment) in [(PROJECT, ENVIRONMENT), (PROJECT + 1, OTHER_ENVIRONMENT)] {
+        let paused = sources::stop_for_rollback(db.as_ref(), project, environment)
+            .await
+            .unwrap();
+        assert_eq!(paused, None);
+    }
+    assert_eq!(reload(&db, neighbour.id).await, neighbour);
+}
+
 /// What a scan is told before it asks for a deployment (ADR-136): refused
 /// only where the environment is protected and approvals are on, and an
 /// unprotected one never reads the settings.
@@ -1870,6 +2078,7 @@ async fn an_image_needs_a_second_person_only_where_a_deployment_by_hand_does() {
         tag_pattern: None,
         interval_seconds: 300,
         paused: false,
+        pause_reason: None,
         generation: 0,
         claim_seq: 1,
         next_scan_at: now,

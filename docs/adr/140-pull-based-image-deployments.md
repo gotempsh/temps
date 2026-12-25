@@ -5,7 +5,9 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 # ADR-140: An environment can follow an image in a registry
 
-**Status:** Proposed
+**Status:** Proposed. D1 to D12 describe the image source as it was first
+merged; D10 was amended, and D13 to D17 added, by the change that makes a source
+give way to operators and to recovery.
 **Date:** 2026-12-23
 
 ## Context
@@ -86,6 +88,9 @@ resolved digest differs from it. Two consequences, both intended:
   deploys nothing when the environment already runs exactly that reference
   and no other deployment is on its way there.
 
+An image that has to wait (D14) is not remembered as attempted, so it is found
+again and deployed when nothing stands in its way.
+
 The first scan of a new source deploys the resolved digest unless the
 environment's current deployment already runs exactly that reference and no
 other deployment is on its way there. A tag that moves from A to B and back to
@@ -116,7 +121,7 @@ claim, scheduled or requested, therefore takes the next value of `claim_seq` on
 the row, and every write a scan makes (what it saw, the attempt, a failure, a
 wait the registry asked for) applies only while the row still carries the
 number that scan claimed. A scan that outlived its claim stores nothing and
-queues nothing, whatever it found.
+queues nothing, whatever it found. A rollback takes a number too (D13).
 
 ### D6. The registry client is bounded and pinned
 
@@ -152,7 +157,8 @@ queues nothing, whatever it found.
 - `429` and `Retry-After` push back every source on that registry host, paused
   ones included, and each remembers until when (`registry_wait_until`). The
   wait is capped at one hour, and is five minutes when the registry named
-  none, so a registry cannot switch a source off by asking for a day. No
+  none, so a registry cannot switch a source off by asking for a day. A second
+  answer that asks for less does not shorten a wait. No
   source is claimed before its wait ends, whatever scheduled it meanwhile: a
   shorter interval, a failure's own backoff, a requested scan or a resume. A
   source already claimed when the registry said so is not sent there either,
@@ -217,10 +223,17 @@ creates nothing when:
 - the source is gone, or belongs to another environment;
 - the source is paused;
 - the number is not the source's latest attempt: a newer scan recorded another
-  one, or the source was pointed at another image or asked to deploy again,
-  both of which forget the attempt;
+  one, the source was pointed at another image or asked to deploy again, or its
+  environment was rolled back (D13), all of which forget the attempt;
 - that attempt already has a deployment, unless a restart cut that deployment
-  short (below).
+  short (below);
+- the environment is protected and second-person approvals are on (ADR-136):
+  nobody is behind a scan who could ask for one;
+- the image has to wait for something in the environment (D14).
+
+The consumer also holds the environment's lifecycle lock, which pausing and
+resuming an environment hold while they write and stop containers. A pause that
+is in progress is therefore finished before the consumer looks, and is seen.
 
 The job is then settled as superseded, with a log line that says which of these
 it was. Otherwise the deployment is created. A request for an older
@@ -248,15 +261,18 @@ same digest sends the request again under the same number, once per attempt
 the "already has a deployment" check and one deployment is created.
 
 A request that finds its attempt's deployment cut short by a restart creates
-another, unless something newer took effect on the environment since. Cut
-short means cancelled or failed with the restart as the reason, or still
-`pending` two minutes after it was created while its attempt is not settled.
-Settled is the record that planning finished; that a job exists is not,
-because the jobs are written one by one and planning can stop after any of
-them. Two minutes is far longer than planning takes, so a second delivery does
-not take a deployment away from the delivery that is still planning it; a
-deployment that is planned and waits, for an approval for instance, is never
-replaced. Creating the new deployment cancels the one left behind.
+another, unless something newer took effect on the environment since. A failover
+recovery of a deployment older than the interrupted one is not something newer:
+it put back what ran before the update, so the update is still wanted once the
+recovery has finished. Cut short means cancelled or failed with the restart as
+the reason, or still `pending` two minutes after it was created while its
+attempt is not settled. Settled is the record that planning finished; that a job
+exists is not, because the jobs are written one by one and planning can stop
+after any of them. Two minutes is far longer than planning takes, so a second
+delivery does not take a deployment away from the delivery that is still
+planning it; a deployment that is planned and waits, for an approval for
+instance, is never replaced. Creating the new deployment cancels the one left
+behind.
 
 ### D11. A write names the configuration it was made for
 
@@ -288,6 +304,107 @@ environment starts without one. `PUT` locks the environment row and refuses a
 deleted environment, so a save that races the deletion cannot leave a source
 behind.
 
+### D13. A rollback stops the source first
+
+A rollback says that what the source deployed is not wanted. D4 keeps the same
+digest from coming back, but not the next push, and not a request that was
+already queued.
+
+When the rollback's deployment is admitted to run (`pending` to `running`),
+whichever way the rollback is made (reusing the image or building the commit
+again), the source forgets which attempt is its latest. Its digest stays
+recorded as attempted. A request that is still queued, late or lost is then
+refused by D10 and is not sent again, on every environment. An image that was
+waiting (D14) counts as asked for too when nothing else is recorded: the one
+the source saw last is taken. The rollback also takes the next `claim_seq`, so
+a scan in progress stores nothing (D5). Its copy of the source still has the
+number that was taken away, and it would restore it when it gives back an
+attempt of its own.
+
+On an environment that is protected, or whose name or slug is `production`, the
+source is also paused, with the reason `rollback` (`pause_reason`). Those are
+the environments where the next push going out unattended, while people are
+still finding out what went wrong, costs most. Elsewhere the next push is
+usually the fix, and it is deployed. The pause bumps `generation`, so a form
+that was open is refused (D11).
+
+- Admission is where every rollback passes after whatever could hold it: a
+  second person's approval (ADR-136) or a deployment gate. A rollback that is
+  refused, or that still waits, has rolled nothing back, and the source goes on
+  as it was. Until then the rollback's deployment holds updates back like any
+  other (D14), so there is no moment in which it exists and an update can
+  replace it.
+- The source is stopped in the transaction that admits the rollback, under the
+  environment lock. If it cannot be stopped, the rollback does not run. If the
+  rollback fails later, the source stays paused, with its reason.
+- Resuming does not undo the rollback: the digest that was rolled back is still
+  the one last attempted, so only a different image is deployed. **Deploy
+  again** is the way to ask for the same one.
+- A `PUT` that does not send `paused` leaves the source as it is, so a client
+  that changes the interval does not resume it by accident.
+- The pause is audited as `IMAGE_SOURCE_PAUSED_FOR_ROLLBACK` with no actor. It
+  names the rollback's deployment. Who rolled back is in the rollback's own
+  entry.
+
+### D14. An update waits for people and for recovery
+
+Creating a deployment cancels the ones in progress in its environment. That is
+right for a person who deploys and wrong for a poller. No image is deployed
+while:
+
+- the deployment the environment runs is paused; or
+- a deployment the source did not ask for is on its way: one a person started, a
+  rollback, or a failover recovery. One that already serves is still on its way
+  while a job of it runs. A recovery that an update cancels leaves the
+  environment without a running deployment if the update then fails, so the
+  recovery goes first.
+
+A deployment the source asked for earlier is not waited for: the newer image
+replaces it (D4). Neither is a deployment that has been `pending` for more than
+two minutes without a job, because a restart left it there and nothing will run
+it.
+
+The scan checks this before it queues a request. The consumer checks it again
+under the environment lock and the lifecycle lock (D10), and gives the attempt
+back in the same transaction. Either way the source shows the status `held` and
+what it waits for, and is scanned again within five minutes, or when a wait the
+registry asked for ends.
+
+A held image is not a failure: it does not count towards the backoff or a
+notification.
+
+### D15. What became of the images is read from the deployments
+
+The source reports the deployment of its last request, the last one that went
+live and the last one that failed. They are found through the source's id in
+the deployments' trigger context, and the first through the attempt's number
+too: while a request has no deployment yet there is none to report, even when
+an earlier request for the same image failed. Nothing is copied to the source, so nothing
+can disagree with the deployment list.
+
+### D16. A registry is asked no more than needed
+
+- A pull token is reused until shortly before it expires, and for an hour at
+  most. It is kept in memory only, for one registry host, repository and login;
+  a changed password is another login. Any `401` or `403` drops it, so a login
+  that was revoked is not read past on the strength of an old token for longer
+  than the registry itself accepts it. A scan that reused a token starts over
+  once without it when it is refused, so reuse never fails a scan. At most 512 tokens are kept.
+- Two scans of one registry host run at once, of the four that run in total, so
+  a slow registry does not hold up sources on another one.
+- `Retry-After` is also read as a date, the other form HTTP allows.
+
+### D17. People are told when a source keeps failing
+
+The fifth failed scan in a row sends a notification through whatever the
+project's deployment notifications are routed to, and so do the tenth, the
+twentieth, the fortieth and so on: a source nobody repairs is mentioned less
+and less. Which failure it is comes from the count that the failure's own
+statement increased, so several processes do not send it twice and no further
+column is needed. An instance without notifications configured shows the state on
+the source only. A notice that a restart prevents is not sent later: the state is
+on the source, and the next step of the series is told.
+
 ## Consequences
 
 - A CI pipeline needs only push access to its registry. The instance needs
@@ -299,6 +416,11 @@ behind.
 - The push path is unchanged and still works beside a source.
 - Additive only: one new table, one optional field on a queue job
   (`#[serde(default)]`, so jobs queued by an older binary still deserialize).
+  D13 adds one nullable column, `pause_reason`, without a backfill. A binary
+  that does not know it keeps working on the migrated table and sees a source
+  paused for a rollback as paused.
+- An environment that is always busy with somebody else's deployments holds its
+  updates back for as long as that lasts. The source says so.
 - A request that is superseded has already been given a deployment number by
   the time it is refused, so deployment numbers of an environment that follows
   a fast-moving tag can skip.
@@ -310,5 +432,5 @@ behind.
   sends it again once). The source shows what was asked for, and a sync with
   `redeploy` asks again.
 - Signature and provenance verification.
-- A notification when a source keeps failing; the state is on the source.
+- Rolling back by itself when an update turns out to be bad after it went live.
 - Disabling the push path instance-wide.

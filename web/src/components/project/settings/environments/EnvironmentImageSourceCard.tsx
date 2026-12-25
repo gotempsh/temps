@@ -42,14 +42,17 @@ import { TimeAgo } from '@/components/utils/TimeAgo'
 import { problemDetail } from '@/lib/api-problem'
 import {
   POLICIES,
+  describeDeployment,
   describeFollowed,
   formValuesOf,
   imageSourceSchema,
   intervalOptions,
+  isPausedByRollback,
   isSourceChanged,
   NO_SOURCE_VERSION,
   nextPoll,
   requestOf,
+  requestedOutcome,
   scanSummary,
   shortDigest,
   type ImageSourceFormValues,
@@ -284,6 +287,39 @@ function ImageSourceForm({
           <AlertTitle>This environment cannot follow an image</AlertTitle>
           <AlertDescription className="[overflow-wrap:anywhere]">
             {status.unavailable_reason}
+          </AlertDescription>
+        </Alert>
+      )}
+
+      {source && isPausedByRollback(source) && (
+        <Alert variant="warning">
+          <AlertTriangle className="h-4 w-4" />
+          <AlertTitle>Paused after a rollback</AlertTitle>
+          <AlertDescription className="space-y-2 [overflow-wrap:anywhere]">
+            <p>
+              This environment was rolled back, so new images are not deployed.
+              Resuming does not undo the rollback: the next new image is
+              deployed.
+            </p>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={!editable || busy || dirty}
+              title={
+                dirty
+                  ? 'Save or discard your changes first'
+                  : 'Check the registry again and deploy the next new image'
+              }
+              onClick={() =>
+                save.mutate({ ...formValuesOf(source), paused: false })
+              }
+            >
+              {save.isPending && (
+                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+              )}
+              Resume
+            </Button>
           </AlertDescription>
         </Alert>
       )}
@@ -608,11 +644,13 @@ function ImageSourceForm({
 }
 
 /**
- * What the source resolved last, the image it last asked to be deployed (the
- * deployment list says how that went), and when it is read next.
+ * What the source resolved last, the image it last asked to be deployed and
+ * how that went, what went live and what failed last, and when it is read
+ * next.
  */
 function ImageSourceState({ source }: { source: ImageSourceResponse }) {
   const summary = scanSummary(source)
+  const outcome = requestedOutcome(source)
   return (
     <section
       aria-label="Image source state"
@@ -659,7 +697,31 @@ function ImageSourceState({ source }: { source: ImageSourceResponse }) {
           ) : (
             <span className="text-muted-foreground">Nothing yet</span>
           )}
+          {outcome && (
+            <span className={TONE[outcome.tone]}>
+              {' · '}
+              {outcome.text}
+            </span>
+          )}
         </dd>
+
+        {source.last_deployed && (
+          <>
+            <dt className="text-muted-foreground">Last went live</dt>
+            <dd className="min-w-0 [overflow-wrap:anywhere]">
+              {describeDeployment(source.last_deployed)}
+            </dd>
+          </>
+        )}
+
+        {source.last_failed && (
+          <>
+            <dt className="text-muted-foreground">Last failed</dt>
+            <dd className="min-w-0 [overflow-wrap:anywhere]">
+              {describeDeployment(source.last_failed)}
+            </dd>
+          </>
+        )}
 
         <dt className="text-muted-foreground">Next scan</dt>
         <dd className="min-w-0">

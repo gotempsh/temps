@@ -3,7 +3,14 @@
 
 import { describe, expect, spyOn, test } from 'bun:test'
 import { registerEnvironmentsCommands } from './index.js'
-import { buildImageSourceRequest, describeNextScan, withPaused } from './image-source.js'
+import {
+  buildImageSourceRequest,
+  describeNextScan,
+  describePause,
+  describeRequested,
+  describeScan,
+  withPaused,
+} from './image-source.js'
 import type { ImageSourceResponse } from '../../api/types.gen.js'
 import { runWithApi } from '../../lib/mock-api.js'
 import * as prompts from '../../ui/prompts.js'
@@ -62,7 +69,6 @@ describe('buildImageSourceRequest', () => {
       semver_range: null,
       tag_pattern: null,
       interval_seconds: undefined,
-      paused: false,
     })
   })
 
@@ -160,7 +166,7 @@ describe('temps environments image-source', () => {
         request: `PUT ${SOURCE}`,
         // A first save names "nothing is followed", so it does not replace a
         // source somebody else created since the read.
-        body: { version: 'none', image: 'ghcr.io/org/app', policy: 'tag', tag: 'latest', semver_range: null, tag_pattern: null, interval_seconds: 120, paused: false },
+        body: { version: 'none', image: 'ghcr.io/org/app', policy: 'tag', tag: 'latest', semver_range: null, tag_pattern: null, interval_seconds: 120 },
       },
     ])
     expect(run.stdout).toContain('follows ghcr.io/org/app')
@@ -181,7 +187,7 @@ describe('temps environments image-source', () => {
     expect(run.bodies).toEqual([
       {
         request: `PUT ${SOURCE}`,
-        body: { version: '1.6', image: 'ghcr.io/org/api', policy: 'tag', tag: 'stable', semver_range: null, tag_pattern: null, paused: false },
+        body: { version: '1.6', image: 'ghcr.io/org/api', policy: 'tag', tag: 'stable', semver_range: null, tag_pattern: null },
       },
     ])
   })
@@ -483,4 +489,23 @@ describe('temps environments image-source', () => {
     )
     expect(run.requests.some(request => request.startsWith('DELETE '))).toBe(false)
   })
+})
+
+test('a pause after a rollback says so, and an ordinary one does not', () => {
+  expect(describePause(source({ paused: true, pause_reason: 'rollback' }))).toContain('after a rollback')
+  expect(describePause(source({ paused: true }))).toBe('paused')
+})
+
+test('an image that waits says what for', () => {
+  expect(
+    describeScan(source({ last_scan_status: 'held', last_seen_tag: 'v2', last_scan_error: 'Deployment 9 is paused' })),
+  ).toBe('found v2, not deployed yet: Deployment 9 is paused')
+})
+
+test('the image that was asked for last shows how its deployment went, once there is one', () => {
+  const last_deployment = { deployment_id: 41, state: 'failed', tag: 'v1', digest: DIGEST }
+  const requested = { last_attempted_tag: 'v1', last_attempted_digest: DIGEST, last_deployment }
+  expect(describeRequested(source(requested))).toBe(`v1 ${DIGEST}, #41 failed`)
+  expect(describeRequested(source({ ...requested, last_deployment: null }))).toBe(`v1 ${DIGEST}`)
+  expect(describeRequested(source({ last_deployment }))).toBe('nothing yet')
 })
