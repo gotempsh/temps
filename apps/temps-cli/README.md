@@ -443,7 +443,7 @@ Every command exits non-zero when it fails, so a CI step or script can stop on i
 | `3` | A deployment was started, but the server refused to say how it is going, or never did before the timeout, so its outcome is unknown: it may still succeed or fail. Check it before you deploy again. Usually the API key lacks `deployments:read`, or an older server refuses it to a key limited to one environment. |
 | `130` | Interrupted with Ctrl+C at an interactive prompt. |
 
-The deploy commands (`deploy`, `deploy:static`, `deploy:image`, `deploy:local-image`, `up`) exit `1` when the deployment ends `failed`, `cancelled` or `stopped` (superseded), or does not finish before the wait times out (`--timeout` where the command has it). With `--no-wait` they exit `0` once the deployment is started and do not report how it ends.
+The deploy commands (`deploy`, `deploy:static`, `deploy:image`, `deploy:local-image`, `up`) exit `1` when the deployment ends `failed`, `cancelled` or `stopped` (superseded), or is still running when the wait times out (`--timeout` where the command has it). When not one status could be read before that, they exit `3`. With `--no-wait` they exit `0` once the deployment is started and do not report how it ends.
 
 With an API key limited to one environment, name the project and the environment by numeric ID, because such a key may not look them up by name: `--project 7 --environment-id 9` (`deploy:image`, `deploy:static`, `deploy:local-image`).
 

@@ -623,25 +623,23 @@ pub(crate) async fn wait_for_triggered_deployment(
             }
         }
         if Instant::now() + POLL_INTERVAL > deadline {
-            if listed {
-                // A list read after the last good one failed: that good read
-                // only shows nothing new had appeared by then.
-                let refresh = last_error
-                    .map(|error| format!(" when the list was last read, and it could not be refreshed after that ({error})"))
-                    .unwrap_or_default();
+            if listed && last_error.is_none() {
                 return Err(anyhow::anyhow!(
-                    "Deployment timed out after {}s: the pipeline was triggered but no new deployment appeared for project {} environment {}{}",
-                    timeout_secs,
-                    project_id,
-                    environment_id,
-                    refresh
+                    "Deployment timed out after {timeout_secs}s: the pipeline was triggered but no new deployment appeared for project {project_id} environment {environment_id}"
                 ));
             }
+            // An earlier good read only shows nothing new had appeared by
+            // then: the deployment may exist unseen.
+            let when = if listed {
+                "when the list was last read there was no new one, and it could not be refreshed after that"
+            } else {
+                "the list was never readable"
+            };
             let error = last_error.unwrap_or_else(|| "no time was left to ask".to_string());
             return Err(OutcomeUnknown::Triggered {
                 project_id,
                 reason: format!(
-                    "timed out after {timeout_secs}s looking for the new one in environment {environment_id} ({error})"
+                    "timed out after {timeout_secs}s looking for the new one in environment {environment_id}: {when} ({error})"
                 ),
             }
             .into());
@@ -1415,6 +1413,7 @@ mod tests {
             message.contains("could not be refreshed") && message.contains("503"),
             "{message}"
         );
+        assert!(error.is::<OutcomeUnknown>(), "{message}");
     }
 
     /// `--timeout 18446744073709551615` is accepted by the argument parser;
@@ -1444,7 +1443,7 @@ mod tests {
 
         let message = error.to_string();
         assert!(
-            message.contains("could not be read") && message.contains("503"),
+            message.contains("never readable") && message.contains("503"),
             "{message}"
         );
         assert!(!message.contains("no new deployment appeared"), "{message}");
@@ -1503,6 +1502,7 @@ mod tests {
             error.to_string().contains("no new deployment appeared"),
             "{error}"
         );
+        assert!(!error.is::<OutcomeUnknown>(), "{error}");
     }
 
     /// The budget of a read is the time left, capped at the request timeout,
