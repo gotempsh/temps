@@ -70,8 +70,8 @@ const DEPLOYER_ADDITIONS: &[Permission] = &[
     // created stays with project admins (it needs `ProjectsWrite`).
     Permission::SandboxesWrite,
     Permission::SandboxesExec,
-    // The databases and storage of the project, inside those workspaces. A
-    // deployer can already read them from any code they deploy.
+    // Connect a workspace of their own to the project's development data: the
+    // `<project>_sandbox` namespace all of its sandboxes share (ADR-084).
     Permission::SandboxesRuntimeEnvironment,
     // Back up the project's own database on a shared server now. Choosing
     // how often, restoring and downloading need `BackupsWrite` (admins).
