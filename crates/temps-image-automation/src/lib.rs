@@ -13,7 +13,6 @@ pub mod access;
 pub mod audit;
 pub mod error;
 pub mod handlers;
-mod host_limits;
 pub mod image_ref;
 pub mod plugin;
 pub mod policy;
@@ -33,7 +32,4 @@ pub use registry::{
     HttpImageRegistry, ImageRegistry, RegistryAccess, RegistryCredentials, RegistryError,
     ResolvedImage,
 };
-pub use services::{
-    DeploymentTarget, ImageSourceConfig, ImageSourceService, SavedImageSource, SourceDeployment,
-    SourceHistory,
-};
+pub use services::{DeploymentTarget, ImageSourceConfig, ImageSourceService, SavedImageSource};

@@ -22,6 +22,7 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 - [`environments recording`](#environments-recording)
 - [`environments outbound`](#environments-outbound)
 - [`environments image-source`](#environments-image-source)
+- [`environments credential-delivery`](#environments-credential-delivery)
 - [`environments crons`](#environments-crons)
 - [`environments reachability`](#environments-reachability)
 - [`environments create-ingress-login-grant`](#environments-create-ingress-login-grant)
@@ -52,6 +53,7 @@ Manage environments and environment variables
 - `recording` - Show or set whether the environment's deployments record their outbound connections (destination, outcome, bytes; never headers or bodies). Takes effect on the next deployment
 - `outbound` - List the outbound connections a recording environment's deployments made, newest first
 - `image-source` - The image an environment follows in a registry and redeploys when it changes
+- `credential-delivery` - Show or set how the environment's containers receive credentials: `env` (environment variables) or `file` (only files under /run/secrets, with NAME_FILE holding the path). Takes effect on the next deployment
 - `crons` - Manage cron jobs
 - `reachability` - Reachability commands
 - `create-ingress-login-grant` - Create ingress login grant
@@ -619,7 +621,7 @@ Follow an image, or replace what the environment follows
 | `--semver-range <range>` | Version requirement, e.g. ">=1.0.0, <2.0.0" (policy semver) | - | No |
 | `--tag-pattern <regex>` | Only tags matching this expression count; its first group is what is compared (not with policy tag) | - | No |
 | `--interval <seconds>` | Seconds between scans, 60 to 86400 (default 300) | - | No |
-| `--paused` | Save the configuration without scanning (without this flag a paused source stays paused; see resume) | - | No |
+| `--paused` | Save the configuration without scanning | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `environments image-source sync`
@@ -633,7 +635,7 @@ Scan the registry now instead of waiting for the next interval
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
-| `--redeploy` | Deploy what the registry serves even if it was deployed before (after a failed deployment or a rollback); nothing is deployed if the environment already runs it | - | No |
+| `--redeploy` | Deploy what the registry serves even if it was deployed before (after a failed deployment or a rollback); nothing is deployed if the environment already runs it and no other deployment is on its way | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `environments image-source pause`
@@ -676,6 +678,20 @@ Stop following the image; the environment keeps its current deployment
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
 | `-y, --yes` | Skip confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `environments credential-delivery`
+
+Show or set how the environment's containers receive credentials: `env` (environment variables) or `file` (only files under /run/secrets, with NAME_FILE holding the path). Takes effect on the next deployment
+
+**Usage:** `environments credential-delivery <environment> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--mode <mode>` | env or file | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `environments crons`

@@ -17,5 +17,7 @@ pub use preset_configs::*;
 pub use types::*;
 
 pub mod compose_security;
+#[cfg(test)]
+mod compose_security_host_policy_tests;
 pub mod container_security;
 pub mod identical_builds;

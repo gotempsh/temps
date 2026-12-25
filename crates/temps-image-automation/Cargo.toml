@@ -15,6 +15,7 @@ temps-core = { path = "../temps-core" }
 temps-authz = { path = "../temps-authz" }
 temps-entities = { path = "../temps-entities" }
 temps-config = { path = "../temps-config" }
+temps-registry-logins = { path = "../temps-registry-logins" }
 
 # Web framework
 axum.workspace = true
@@ -29,9 +30,6 @@ tracing.workspace = true
 
 # Date/Time
 chrono.workspace = true
-
-# Attempt ids, shared by the source, the queued job and the deployment
-uuid.workspace = true
 
 # API Documentation
 utoipa.workspace = true

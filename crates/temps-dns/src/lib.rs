@@ -50,6 +50,8 @@ pub mod plugin;
 pub mod providers;
 pub mod proxy_sync;
 pub mod services;
+pub mod spf;
+pub mod tag_list;
 
 // Re-export main types
 pub use cp_dns_report::{control_plane_report, ControlPlaneDnsReporter, CP_REPORT_INTERVAL};

@@ -5,13 +5,13 @@ import { expect, test } from 'bun:test'
 import type { ImageSourceResponse } from '@/api/client'
 import {
   EMPTY_IMAGE_SOURCE,
-  deploymentOutcome,
+  describeFollowed,
   formValuesOf,
   imageSourceSchema,
   intervalOptions,
+  isSourceChanged,
   nextPoll,
   requestOf,
-  rollbackPause,
   scanIsDue,
   scanSummary,
   shortDigest,
@@ -24,6 +24,7 @@ function source(
 ): ImageSourceResponse {
   return {
     id: 1,
+    version: '1.0',
     project_id: 3,
     environment_id: 8,
     image: 'ghcr.io/org/app',
@@ -45,12 +46,6 @@ function source(
     last_attempted_tag: null,
     last_attempted_digest: null,
     last_attempted_at: null,
-    last_deployment: null,
-    last_deployed: null,
-    last_failed: null,
-    pause_reason: null,
-    paused_at: null,
-    paused_by_deployment_id: null,
     configured_by: 1,
     created_at: '2026-12-23T10:00:00Z',
     updated_at: '2026-12-23T10:00:00Z',
@@ -143,7 +138,7 @@ test('the request carries only the fields of the chosen policy', () => {
     semver_range: '>=1.0.0, <2.0.0',
     tag_pattern: null,
     interval_seconds: 300,
-    paused: undefined,
+    paused: false,
   })
 
   expect(
@@ -192,6 +187,49 @@ test('a saved source fills the form, and saving it unchanged sends it back', () 
     paused: true,
   })
   expect(formValuesOf(null)).toEqual(EMPTY_IMAGE_SOURCE)
+})
+
+test('a change names the saved source it was made on, and a first save names none', () => {
+  const values = formValuesOf(source())
+  expect(requestOf(values, '1.0')).toEqual({
+    ...requestOf(values),
+    version: '1.0',
+  })
+  for (const none of [undefined, null, '']) {
+    expect('version' in requestOf(values, none)).toBe(false)
+  }
+})
+
+test('only the refusal for a source that changed is told apart from other conflicts', () => {
+  expect(
+    isSourceChanged({ status: 409, title: 'Image Source Changed', detail: '…' })
+  ).toBe(true)
+  // A paused source also answers 409, and is not a reason to reload.
+  expect(
+    isSourceChanged({ status: 409, title: 'Image Source Is Paused' })
+  ).toBe(false)
+  expect(isSourceChanged({ status: 403, title: 'Image Source Changed' })).toBe(
+    false
+  )
+  expect(isSourceChanged(new Error('offline'))).toBe(false)
+  expect(isSourceChanged(null)).toBe(false)
+})
+
+test('what a saved source follows is named with its image and its policy', () => {
+  expect(describeFollowed(source())).toBe('ghcr.io/org/app:latest')
+  expect(
+    describeFollowed(
+      source({ policy: 'semver', tag: null, semver_range: '>=1.0.0, <2.0.0' })
+    )
+  ).toBe('ghcr.io/org/app, highest version in >=1.0.0, <2.0.0')
+  expect(
+    describeFollowed(
+      source({ policy: 'numerical', tag: null, tag_pattern: 'build-(\\d+)' })
+    )
+  ).toBe('ghcr.io/org/app, highest number, tags matching build-(\\d+)')
+  expect(describeFollowed(source({ policy: 'alphabetical', tag: null }))).toBe(
+    'ghcr.io/org/app, last in order'
+  )
 })
 
 test('an interval set through the API stays selectable', () => {
@@ -374,72 +412,4 @@ test('a card left open wakes up for every later scan', () => {
     nextPoll(source({ next_scan_at: '2026-12-23T10:05:00Z' }), null, later)
       .interval
   ).toBe(5000)
-})
-
-test('saving something else never resumes a source a rollback paused', () => {
-  const paused = source({ paused: true, pause_reason: 'rollback' })
-  // The form was opened before the rollback, so it still says "not paused".
-  const opened = formValuesOf(source())
-  expect(requestOf(opened, source()).paused).toBeUndefined()
-
-  // Left alone, and changed on purpose, both ways.
-  expect(requestOf(formValuesOf(paused), paused).paused).toBeUndefined()
-  expect(
-    requestOf({ ...formValuesOf(paused), paused: false }, paused).paused
-  ).toBe(false)
-  expect(requestOf({ ...opened, paused: true }, source()).paused).toBe(true)
-})
-
-test('a pause names the rollback only when a rollback caused it', () => {
-  expect(rollbackPause(source())).toBeNull()
-  expect(
-    rollbackPause(source({ paused: true, pause_reason: 'manual' }))
-  ).toBeNull()
-  expect(
-    rollbackPause(
-      source({
-        paused: true,
-        pause_reason: 'rollback',
-        paused_by_deployment_id: 41,
-      })
-    )
-  ).toContain('Deployment #41 rolled this environment back')
-  // The rollback's record may be gone.
-  expect(
-    rollbackPause(source({ paused: true, pause_reason: 'rollback' }))
-  ).toContain('This environment was rolled back')
-})
-
-test('an image that was held back says why', () => {
-  expect(
-    scanSummary(
-      source({
-        last_scan_status: 'held',
-        last_seen_tag: 'v2',
-        last_scan_error: 'Deployment 7 of this image failed.',
-      })
-    )
-  ).toEqual({
-    tone: 'warning',
-    text: 'Found v2. Deployment 7 of this image failed.',
-  })
-})
-
-test('the last deployment shows its state, and stands out when it failed', () => {
-  const deployment = {
-    deployment_id: 7,
-    state: 'completed',
-    tag: 'v2',
-    digest: DIGEST,
-  }
-  expect(deploymentOutcome(source())).toEqual({ tone: 'neutral', text: '' })
-  expect(deploymentOutcome(source({ last_deployment: deployment }))).toEqual({
-    tone: 'neutral',
-    text: '#7 completed',
-  })
-  expect(
-    deploymentOutcome(
-      source({ last_deployment: { ...deployment, state: 'failed' } })
-    )
-  ).toEqual({ tone: 'error', text: '#7 failed' })
 })

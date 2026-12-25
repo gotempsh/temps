@@ -97,6 +97,19 @@ impl TempsPlugin for ProjectsPlugin {
             );
             context.register_service(container_security_service);
 
+            // Which Compose security checks a project switched off
+            // ADR-135: the host policy file is loaded before any plugin runs,
+            // so a missing registration is a wiring bug, not "no restrictions".
+            let host_policy = temps_host_policy::LocalHostPolicy::control_plane(
+                context.require_service::<temps_host_policy::HostPolicy>(),
+            );
+            context.register_service(Arc::new(
+                crate::services::compose_security::ComposeSecurityService::new(
+                    db.clone(),
+                    host_policy,
+                ),
+            ));
+
             // How a project's builds coordinate with identical builds (ADR 114)
             let identical_build_settings_service = Arc::new(
                 crate::services::identical_builds::IdenticalBuildSettingsService::new(db.clone()),
@@ -193,6 +206,14 @@ impl TempsPlugin for ProjectsPlugin {
                 sensitive_action_authorizer: sensitive_action_authorizer.clone(),
             },
         );
+        let compose_security_state =
+            Arc::new(crate::handlers::compose_security::ComposeSecurityAppState {
+                compose_security_service: context
+                    .require_service::<crate::services::compose_security::ComposeSecurityService>(
+                ),
+                audit_service: audit_service.clone(),
+                project_access_checker: project_access_checker.clone(),
+            });
         let identical_builds_state = Arc::new(
             crate::handlers::identical_builds::IdenticalBuildsAppState {
                 identical_build_settings_service: context
@@ -233,6 +254,10 @@ impl TempsPlugin for ProjectsPlugin {
             .merge(
                 crate::handlers::container_security::configure_container_security_routes()
                     .with_state(container_security_state),
+            )
+            .merge(
+                crate::handlers::compose_security::configure_compose_security_routes()
+                    .with_state(compose_security_state),
             )
             .merge(
                 crate::handlers::identical_builds::configure_identical_builds_routes()

@@ -76,6 +76,7 @@ LAYERS: dict[str, str] = {
     "temps-config-handlers": "foundation",
     "temps-auth": "foundation",
     "temps-authz": "foundation",
+    "temps-host-policy": "foundation",
     "temps-clickhouse": "foundation",
     # library
     "libsqlite3-sys": "library",
@@ -85,6 +86,7 @@ LAYERS: dict[str, str] = {
     "temps-credential-checks": "library",
     "temps-docker-util": "library",
     "temps-file-store": "library",
+    "temps-image-pins": "library",
     "temps-memory": "library",
     "temps-netpol-ebpf-common": "library",
     "temps-plugin-protocol": "library",
@@ -164,6 +166,7 @@ LAYERS: dict[str, str] = {
     "temps-providers-mariadb": "domain",
     "temps-providers-mongodb": "domain",
     "temps-providers-redis": "domain",
+    "temps-registry-logins": "domain",
     "temps-revenue": "domain",
     "temps-sandbox": "domain",
     "temps-workload-egress": "domain",

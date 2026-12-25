@@ -6,12 +6,11 @@
 //! A source decides what an environment deploys, with no push and no person
 //! at the moment it happens. The configuration writes record who pointed the
 //! environment at which image; the deployment event records what the
-//! reconciler resolved. Its actor is the system user, like other actions
-//! Temps takes on its own, and it names who configured the source.
+//! reconciler resolved and that nobody was behind it.
 
 use serde::Serialize;
 pub use temps_core::AuditContext;
-use temps_core::{AuditOperation, SYSTEM_USER_ID};
+use temps_core::AuditOperation;
 
 /// User agent recorded for deployments the reconciler queued.
 pub const AUTOMATION_USER_AGENT: &str = "temps-image-automation";
@@ -52,8 +51,6 @@ pub struct ImageSourceSnapshot {
     pub tag_pattern: Option<String>,
     pub interval_seconds: i32,
     pub paused: bool,
-    /// `manual` or `rollback` while it is paused.
-    pub pause_reason: Option<String>,
 }
 
 impl From<&temps_entities::environment_image_sources::Model> for ImageSourceSnapshot {
@@ -66,7 +63,6 @@ impl From<&temps_entities::environment_image_sources::Model> for ImageSourceSnap
             tag_pattern: source.tag_pattern.clone(),
             interval_seconds: source.interval_seconds,
             paused: source.paused,
-            pause_reason: source.pause_reason.clone(),
         }
     }
 }
@@ -106,7 +102,7 @@ impl_audit_operation!(ImageSourceSavedAudit, "IMAGE_SOURCE_SAVED");
 impl_audit_operation!(ImageSourceDeletedAudit, "IMAGE_SOURCE_DELETED");
 impl_audit_operation!(ImageSourceSyncRequestedAudit, "IMAGE_SOURCE_SYNC_REQUESTED");
 
-/// The reconciler queued a deployment, as the system user: `configured_by` is
+/// The reconciler queued a deployment. There is no user: `configured_by` is
 /// who pointed the environment at this image, not who deployed it.
 #[derive(Debug, Clone, Serialize)]
 pub struct ImageAutomationDeploymentRequestedAudit {
@@ -126,7 +122,7 @@ impl AuditOperation for ImageAutomationDeploymentRequestedAudit {
     }
 
     fn user_id(&self) -> Option<i32> {
-        Some(SYSTEM_USER_ID)
+        None
     }
 
     fn ip_address(&self) -> Option<String> {
@@ -147,7 +143,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_automated_deployment_is_the_system_users() {
+    fn an_automated_deployment_has_no_actor() {
         let audit = ImageAutomationDeploymentRequestedAudit {
             project_id: 1,
             environment_id: 2,
@@ -159,7 +155,7 @@ mod tests {
             configured_by: Some(7),
         };
 
-        assert_eq!(audit.user_id(), Some(0));
+        assert_eq!(audit.user_id(), None);
         assert_eq!(audit.ip_address(), None);
         assert_eq!(audit.user_agent(), "temps-image-automation");
         assert_eq!(

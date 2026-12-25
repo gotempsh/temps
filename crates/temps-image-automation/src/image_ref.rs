@@ -175,13 +175,17 @@ pub fn normalize_registry_host(host: &str) -> Result<String, String> {
     if name.starts_with(['.', '-']) || name.ends_with(['.', '-']) || name.contains("..") {
         return Err("labels must not be empty or start or end with '-'".to_string());
     }
-    if let Some(port) = port {
-        match port.parse::<u16>() {
-            Ok(port) if port != 0 => {}
+    let port = match port {
+        Some(port) => match port.parse::<u16>() {
+            Ok(number) if number != 0 => Some(number),
             _ => return Err(format!("'{port}' is not a port between 1 and 65535")),
-        }
-    }
-    if port.is_none() && DOCKER_HUB_ALIASES.contains(&name) {
+        },
+        None => None,
+    };
+    // `docker.io:443` is Docker Hub too: left as written it would keep its
+    // port, miss the `library/` namespace and be asked at a host that
+    // answers with a redirect, which is not followed.
+    if matches!(port, None | Some(443)) && DOCKER_HUB_ALIASES.contains(&name) {
         return Ok(DOCKER_HUB_HOST.to_string());
     }
     Ok(host)
@@ -273,6 +277,20 @@ mod tests {
         assert_eq!(
             parsed("docker.io/nginx"),
             ("docker.io".into(), "library/nginx".into())
+        );
+        // The default HTTPS port names the same registry.
+        assert_eq!(
+            parsed("docker.io:443/nginx"),
+            ("docker.io".into(), "library/nginx".into())
+        );
+        assert_eq!(
+            parsed("index.docker.io:443/org/app"),
+            ("docker.io".into(), "org/app".into())
+        );
+        // Another port is somebody's own registry behind that name.
+        assert_eq!(
+            parsed("docker.io:5000/nginx"),
+            ("docker.io:5000".into(), "nginx".into())
         );
     }
 
@@ -391,6 +409,15 @@ mod tests {
             normalize_registry_host("ghcr.io"),
             Ok("ghcr.io".to_string())
         );
+        assert_eq!(
+            normalize_registry_host("registry-1.docker.io:443"),
+            Ok("docker.io".to_string())
+        );
+        assert_eq!(
+            normalize_registry_host("ghcr.io:443"),
+            Ok("ghcr.io:443".to_string())
+        );
+        assert!(normalize_registry_host("docker.io:0").is_err());
         assert!(normalize_registry_host("").is_err());
     }
 }

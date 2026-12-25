@@ -13,14 +13,16 @@
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ActiveModelTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, QuerySelect, Set,
-    TransactionTrait,
+    ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, QuerySelect, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use thiserror::Error;
 use tracing::warn;
 use utoipa::ToSchema;
+
+use crate::settings_guard::{store_settings_document, StoreSettingsError};
+use temps_core::settings_refusal::SettingsWriteRefusal;
 
 /// Key of the onboarding sub-document on the `settings` row.
 pub const ONBOARDING_KEY: &str = "onboarding";
@@ -186,8 +188,20 @@ pub enum OnboardingError {
     #[error("Failed to read or write the onboarding record on settings row 1: {0}")]
     Database(#[from] DbErr),
 
+    #[error(transparent)]
+    ChangeRefused(#[from] SettingsWriteRefusal),
+
     #[error("Failed to serialize the onboarding record for settings row 1: {0}")]
     Serialization(#[from] serde_json::Error),
+}
+
+impl From<StoreSettingsError> for OnboardingError {
+    fn from(error: StoreSettingsError) -> Self {
+        match error {
+            StoreSettingsError::Refused(refusal) => Self::ChangeRefused(refusal),
+            StoreSettingsError::Database(error) => Self::Database(error),
+        }
+    }
 }
 
 fn invalid(field: &'static str, reason: impl Into<String>) -> OnboardingError {
@@ -511,31 +525,14 @@ impl OnboardingService {
         let after = before.clone().apply(patch, now)?;
         let value = serde_json::to_value(&after)?;
 
-        match row {
-            Some(existing) => {
-                let mut data = existing.data.clone();
-                match data.as_object_mut() {
-                    Some(map) => {
-                        map.insert(ONBOARDING_KEY.to_string(), value);
-                    }
-                    None => data = serde_json::json!({ ONBOARDING_KEY: value }),
-                }
-                let mut am: temps_entities::settings::ActiveModel = existing.into();
-                am.data = Set(data);
-                am.updated_at = Set(now);
-                am.update(&txn).await?;
-            }
-            None => {
-                temps_entities::settings::ActiveModel {
-                    id: Set(1),
-                    data: Set(serde_json::json!({ ONBOARDING_KEY: value })),
-                    created_at: Set(now),
-                    updated_at: Set(now),
-                }
-                .insert(&txn)
-                .await?;
-            }
+        let mut document = row
+            .as_ref()
+            .map_or_else(|| serde_json::json!({}), |row| row.data.clone());
+        if !document.is_object() {
+            document = serde_json::json!({});
         }
+        document[ONBOARDING_KEY] = value;
+        store_settings_document(&txn, row, document).await?;
         txn.commit().await?;
         Ok((before, after))
     }

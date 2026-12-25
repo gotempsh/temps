@@ -221,6 +221,25 @@ pub struct Model {
     /// The `USER` the deployment's image declares, as written; `None` when
     /// it declares none (it then runs as root) or was never checked.
     pub image_user: Option<String>,
+    /// The registry image this deployment runs, by digest:
+    /// `registry/repository@sha256:…`. `image_name` keeps the reference that
+    /// was asked for. Restarts, replicas, other nodes, rollbacks and
+    /// promotions use this one, so a tag moved later changes nothing. `None`
+    /// for an image built or uploaded here and for a deployment made before
+    /// the column existed.
+    #[serde(default)]
+    pub resolved_image: Option<String>,
+}
+
+impl Model {
+    /// The image this deployment runs: the recorded digest, or the reference
+    /// that was asked for when there is none. A tag may have moved since, so
+    /// anything that looks at the image again starts here.
+    pub fn running_image(&self) -> Option<&str> {
+        self.resolved_image
+            .as_deref()
+            .or(self.image_name.as_deref())
+    }
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -272,26 +291,6 @@ impl Related<super::deployment_containers::Entity> for Entity {
 impl Related<super::deployment_domains::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::Domains.def()
-    }
-}
-
-/// `cancelled_reason` of a deployment a server restart cut short.
-pub const SERVER_RESTART_CANCELLED_REASON: &str = "Server restarted";
-/// The same, found by the startup reconciliation of a control plane.
-pub const CONTROL_PLANE_RESTART_FAILED_REASON: &str = "Control plane restarted during deployment";
-
-/// States in which a deployment is still being built or rolled out.
-pub const IN_FLIGHT_STATES: [&str; 5] = ["pending", "running", "deploying", "built", "ready"];
-
-impl Model {
-    /// Whether a restart of the control plane ended this deployment before
-    /// its own work did: it says nothing about the artifact it was deploying.
-    pub fn interrupted_by_restart(&self) -> bool {
-        matches!(self.state.as_str(), "cancelled" | "failed")
-            && matches!(
-                self.cancelled_reason.as_deref(),
-                Some(SERVER_RESTART_CANCELLED_REASON | CONTROL_PLANE_RESTART_FAILED_REASON)
-            )
     }
 }
 
@@ -364,5 +363,27 @@ mod tests {
         .unwrap();
         assert!(!deployment.runs_as_root);
         assert_eq!(deployment.image_user, None);
+    }
+
+    #[test]
+    fn the_running_image_is_the_recorded_digest_before_the_requested_tag() {
+        let now = chrono::Utc::now();
+        let mut deployment: Model = serde_json::from_value(serde_json::json!({
+            "id": 1, "project_id": 1, "environment_id": 1, "slug": "my-app-1",
+            "state": "running", "created_at": now, "updated_at": now,
+            "docker_socket_mounted": false
+        }))
+        .unwrap();
+        assert_eq!(deployment.running_image(), None);
+
+        deployment.image_name = Some("registry.example.com/app:main".into());
+        assert_eq!(
+            deployment.running_image(),
+            Some("registry.example.com/app:main")
+        );
+
+        let digest = format!("registry.example.com/app@sha256:{}", "a".repeat(64));
+        deployment.resolved_image = Some(digest.clone());
+        assert_eq!(deployment.running_image(), Some(digest.as_str()));
     }
 }

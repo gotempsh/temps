@@ -6,6 +6,7 @@
 //! reuse completion, and the failure paths.
 
 use super::*;
+use crate::jobs::pull_external_image::remote_pull_credentials;
 use temps_config::deployment_config::DeploymentConfigExt;
 use temps_entities::deployment_jobs;
 
@@ -37,6 +38,51 @@ fn resolve_reused_health(
         })?;
     }
     Ok(health)
+}
+
+/// How many times the row of a failed promotion or rollback is read before
+/// its `DeploymentFailed` is given up on.
+const FAILED_REUSE_LOOKUP_ATTEMPTS: u32 = 3;
+
+/// The retries of [`load_failed_reuse_deployment`]: short, because the
+/// request that started the promotion or rollback waits for them.
+fn failed_reuse_lookup_retry() -> temps_core::retry::RetryConfig {
+    temps_core::retry::RetryConfig::new(FAILED_REUSE_LOOKUP_ATTEMPTS)
+        .with_base_delay(std::time::Duration::from_millis(200))
+        .with_max_delay(std::time::Duration::from_secs(2))
+}
+
+/// What a promotion or rollback knows of the deployment it failed without
+/// reading it again: enough to announce the failure when every read of the
+/// deployment fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FailedReuse {
+    pub(super) deployment_id: i32,
+    pub(super) project_id: i32,
+    pub(super) environment_id: i32,
+}
+
+/// Read a failed promotion's or rollback's deployment and its environment
+/// for the `DeploymentFailed` event, trying again when the read fails.
+///
+/// The failed state is committed before this read and is announced only
+/// once: a later call for the same deployment finds it failed and publishes
+/// nothing. One read that fails (a dropped connection, a pool with no free
+/// connection) would otherwise leave the failure without its alarm,
+/// webhooks and pull request comment for good.
+pub(super) async fn load_failed_reuse_deployment(
+    db: &sea_orm::DatabaseConnection,
+    deployment_id: i32,
+    retry: &temps_core::retry::RetryConfig,
+) -> Result<Option<(deployments::Model, Option<environments::Model>)>, DbErr> {
+    retry
+        .retry(|| async {
+            deployments::Entity::find_by_id(deployment_id)
+                .find_also_related(environments::Entity)
+                .one(db)
+                .await
+        })
+        .await
 }
 
 /// Run a failed mark-complete job's cleanup and describe both outcomes.
@@ -246,9 +292,11 @@ impl DeploymentService {
     /// own. An uploaded or control-plane-built image must be streamed to the
     /// worker; only a registry image can be pulled there.
     ///
-    /// For a registry image, the expected identity is the digest recorded on
-    /// the origin's registered external image, when one was recorded. Without
-    /// it the deploy job never substitutes the control plane's copy of the tag
+    /// For a registry image, the expected identity is the digest `target`
+    /// resolved and ran, which is also what the reuse starts. For a deployment
+    /// that recorded none it is the digest on the origin's registered external
+    /// image, when there is one; the tag can have moved between that
+    /// registration and the deployment. Without either the deploy job never substitutes the control plane's copy of the tag
     /// for a failed worker pull.
     pub(super) async fn reuse_image_provenance(
         &self,
@@ -286,10 +334,15 @@ impl DeploymentService {
             image_name,
         );
 
+        let resolved = target
+            .resolved_image
+            .as_deref()
+            .and_then(crate::jobs::ExpectedImageIdentity::repo_digest);
         let expected_identity = match (
             source,
             metadata.and_then(|metadata| metadata.external_image_id),
         ) {
+            (crate::jobs::DeployImageSource::Registry, _) if resolved.is_some() => resolved,
             (crate::jobs::DeployImageSource::Registry, Some(external_image_id)) => {
                 temps_entities::external_images::Entity::find_by_id(external_image_id)
                     .filter(temps_entities::external_images::Column::ProjectId.eq(project.id))
@@ -394,8 +447,8 @@ impl DeploymentService {
         project: &projects::Model,
         environment: &environments::Model,
         image_name: &str,
-        local_environment_variables: &HashMap<String, String>,
-    ) -> crate::jobs::DeployImageJobBuilder {
+        variables: &crate::services::credential_delivery::RuntimeVariables,
+    ) -> Result<crate::jobs::DeployImageJobBuilder, DeploymentError> {
         if let Some(scheduler) = self.node_scheduler.get() {
             builder = builder.node_scheduler(scheduler.clone());
         }
@@ -407,7 +460,27 @@ impl DeploymentService {
                 environment,
                 self.egress_recorder.get().map(Arc::as_ref),
             ))
-            .egress_recorder(self.egress_recorder.get().cloned());
+            .egress_recorder(self.egress_recorder.get().cloned())
+            .image_admission(self.image_admission.get().cloned());
+        // And its credential delivery: a promoted or rolled-back image's
+        // replicas receive credentials the way a fresh deployment's would.
+        // Under `file` that takes the declared secrets too: a variable that
+        // contains one moves into a file only when the delivery rule is
+        // given what to search for, and they are files beside it. Under
+        // `env` a reused image's replicas get none, as before.
+        builder = builder
+            .credential_delivery(environment.credential_delivery)
+            .secret_variables(variables.secret_names.clone());
+        let declared = self
+            .file_delivery_secrets(
+                project,
+                environment,
+                &format!("the replicas of reused image {image_name}"),
+            )
+            .await?;
+        if !declared.is_empty() {
+            builder = builder.secrets(declared);
+        }
         builder = builder
             .encryption_service(self.encryption_service.clone())
             .config_service(self.config_service.clone())
@@ -450,7 +523,7 @@ impl DeploymentService {
 
         if let Some(planner) = self.workflow_planner.get() {
             let remote_plan = planner
-                .build_remote_environment_variables(project, local_environment_variables)
+                .build_remote_environment_variables(project, &variables.values)
                 .await;
             // A replica on the control plane reaches a linked service on a
             // worker by its internal DNS name, not its container name.
@@ -468,42 +541,174 @@ impl DeploymentService {
                 settings.container_logs.max_size.clone(),
                 settings.container_logs.max_file,
             ));
-            let registry = &settings.docker_registry;
-            if registry.enabled {
-                if let (Some(username), Some(password), Some(registry_url)) = (
-                    registry.username.clone(),
-                    registry.password.clone(),
-                    registry.registry_url.clone(),
-                ) {
-                    let image_registry =
-                        crate::jobs::PullExternalImageJob::registry_from_image_ref(image_name);
-                    let configured_registry =
-                        crate::jobs::PullExternalImageJob::registry_host_from_url(&registry_url);
-                    if matches!(
-                        (&image_registry, &configured_registry),
-                        (Some(image_registry), Some(configured_registry))
-                            if image_registry == configured_registry
-                    ) {
-                        builder = builder.registry_credentials(
-                            temps_deployer::remote::RemotePullCredentials {
-                                username: Some(username),
-                                password: Some(password),
-                                identity_token: None,
-                                server_address: Some(registry_url),
-                            },
-                        );
-                    } else {
-                        warn!(
-                            image_registry = ?image_registry,
-                            configured_registry = ?configured_registry,
-                            "Skipping Docker registry credentials for reused image because the registry does not match"
-                        );
-                    }
-                }
-            }
+        }
+        if let Some(credentials) = self
+            .registry_logins
+            .credentials(project.id, image_name)
+            .await
+        {
+            builder = builder.registry_credentials(remote_pull_credentials(credentials));
         }
 
-        builder
+        Ok(builder)
+    }
+
+    /// What a promotion or rollback does when its completion job fails:
+    /// publish the failure when the job itself marked the deployment failed,
+    /// then run the job's cleanup ([`clean_up_failed_completion`]), whose
+    /// message it returns.
+    ///
+    /// A route confirmation or worker propagation that does not complete
+    /// marks the deployment failed in the transaction that restores the
+    /// previous route, before the job's error gets here. The caller's
+    /// [`Self::fail_reuse_deployment`] then finds nothing left to mark and
+    /// publishes nothing, so this is where that failure is announced: once,
+    /// and only when this job made the transition. A deployment cancelled or
+    /// superseded while the job waited keeps its state and publishes no
+    /// failure.
+    pub(super) async fn end_failed_completion(
+        &self,
+        job: &crate::jobs::MarkDeploymentCompleteJob,
+        context: &crate::workflow::WorkflowContext,
+        error: &crate::workflow::WorkflowError,
+        operation: &str,
+    ) -> String {
+        if job.marked_deployment_failed() {
+            let failed = FailedReuse {
+                deployment_id: context.deployment_id,
+                project_id: context.project_id,
+                environment_id: context.environment_id,
+            };
+            self.publish_reuse_failure(failed, &error.to_string()).await;
+        }
+        clean_up_failed_completion(job, context, error, operation).await
+    }
+
+    /// Publish `DeploymentFailed` for a promotion or rollback that failed,
+    /// as the build pipeline does for its deployments, so the failure
+    /// reaches the alarm listener, webhooks and pull request comments. Call
+    /// it once, where the deployment is marked failed. The event carries
+    /// the classified cause, not the reason: that can hold container output
+    /// or a probed URL with a credential, and webhooks and plugins forward
+    /// the event as it is. The cause is the one stored on the deployment,
+    /// which the console shows; `reason` stands in for a row without one.
+    /// The deployment is already failed when this runs and nothing announces
+    /// it again, so a lookup that fails is retried
+    /// ([`load_failed_reuse_deployment`]). When it keeps failing the failure
+    /// is announced all the same, with what `failed` holds: no environment
+    /// name, and the classified cause of `reason`. The listeners read the
+    /// deployment themselves and leave one that is not failed alone; an
+    /// event nobody sent is one they cannot make up for. A queue failure is
+    /// logged: the deployment still shows as failed.
+    pub(super) async fn publish_reuse_failure(&self, failed: FailedReuse, reason: &str) {
+        let deployment_id = failed.deployment_id;
+        let found = load_failed_reuse_deployment(
+            self.db.as_ref(),
+            deployment_id,
+            &failed_reuse_lookup_retry(),
+        )
+        .await;
+        let event = match found {
+            Ok(Some((deployment, environment))) => temps_core::DeploymentFailedJob {
+                deployment_id,
+                project_id: deployment.project_id,
+                environment_id: deployment.environment_id,
+                environment_name: environment
+                    .map(|environment| environment.name)
+                    .unwrap_or_default(),
+                error_message: crate::services::failure_classifier::describe_failure(
+                    Some(
+                        deployment
+                            .cancelled_reason
+                            .as_deref()
+                            .filter(|stored| !stored.trim().is_empty())
+                            .unwrap_or(reason),
+                    ),
+                    Some(deployment.project_id),
+                )
+                .map(|failure| failure.title),
+            },
+            Ok(None) => {
+                warn!(
+                    deployment_id,
+                    "Failed promotion or rollback deployment disappeared; DeploymentFailed not published"
+                );
+                return;
+            }
+            Err(error) => {
+                error!(
+                    deployment_id,
+                    error = %error,
+                    attempts = FAILED_REUSE_LOOKUP_ATTEMPTS,
+                    "Could not load the failed promotion or rollback deployment; DeploymentFailed published without its environment's name"
+                );
+                temps_core::DeploymentFailedJob {
+                    deployment_id,
+                    project_id: failed.project_id,
+                    environment_id: failed.environment_id,
+                    environment_name: String::new(),
+                    error_message: crate::services::failure_classifier::describe_failure(
+                        Some(reason),
+                        Some(failed.project_id),
+                    )
+                    .map(|failure| failure.title),
+                }
+            }
+        };
+        let event = temps_core::Job::DeploymentFailed(event);
+        if let Err(error) = self.queue_service.send(event).await {
+            warn!(
+                deployment_id,
+                error = %error,
+                "Failed to publish DeploymentFailed for a failed promotion or rollback"
+            );
+        }
+    }
+
+    /// Mark an unfinished promotion or rollback failed with `reason` and
+    /// publish its `DeploymentFailed`. Returns whether it did: a deployment
+    /// that already ended keeps its state and publishes nothing. One the
+    /// user cancelled is not a failure, whether the deploy step stopped for
+    /// the cancellation or failed before it noticed.
+    pub(super) async fn record_reuse_failure(
+        &self,
+        deployment_id: i32,
+        reason: &str,
+    ) -> Result<bool, DbErr> {
+        let now = chrono::Utc::now();
+        let written = deployments::Entity::update_many()
+            .col_expr(
+                deployments::Column::State,
+                sea_orm::sea_query::Expr::value("failed"),
+            )
+            .col_expr(
+                deployments::Column::FinishedAt,
+                sea_orm::sea_query::Expr::value(Some(now)),
+            )
+            .col_expr(
+                deployments::Column::UpdatedAt,
+                sea_orm::sea_query::Expr::value(now),
+            )
+            .col_expr(
+                deployments::Column::CancelledReason,
+                sea_orm::sea_query::Expr::value(Some(reason.to_string())),
+            )
+            .filter(deployments::Column::Id.eq(deployment_id))
+            .filter(deployments::Column::State.is_in(["pending", "running", "creating"]))
+            .exec_with_returning(self.db.as_ref())
+            .await?;
+        // The row this write returns is what the announcement falls back on
+        // when the deployment cannot be read afterwards.
+        let Some(recorded) = written.into_iter().next() else {
+            return Ok(false);
+        };
+        let failed = FailedReuse {
+            deployment_id,
+            project_id: recorded.project_id,
+            environment_id: recorded.environment_id,
+        };
+        self.publish_reuse_failure(failed, reason).await;
+        Ok(true)
     }
 
     /// End a rollback or promotion that cannot go on: the deployment becomes
@@ -516,23 +721,7 @@ impl DeploymentService {
         error: impl std::fmt::Display,
     ) -> DeploymentError {
         let reason = format!("{operation} for deployment {deployment_id}: {error}");
-        let update = deployments::Entity::update_many()
-            .col_expr(
-                deployments::Column::State,
-                sea_orm::sea_query::Expr::value("failed"),
-            )
-            .col_expr(
-                deployments::Column::FinishedAt,
-                sea_orm::sea_query::Expr::value(Some(chrono::Utc::now())),
-            )
-            .col_expr(
-                deployments::Column::CancelledReason,
-                sea_orm::sea_query::Expr::value(Some(reason.clone())),
-            )
-            .filter(deployments::Column::Id.eq(deployment_id))
-            .filter(deployments::Column::State.is_in(["pending", "running", "creating"]))
-            .exec(self.db.as_ref())
-            .await;
+        let recorded = self.record_reuse_failure(deployment_id, &reason).await;
 
         if let Err(error) = crate::services::job_tracker::close_unfinished_jobs_of_ended_deployment(
             self.db.as_ref(),
@@ -548,9 +737,9 @@ impl DeploymentService {
             );
         }
 
-        match update {
-            Ok(result) if result.rows_affected == 1 => DeploymentError::Other(reason),
-            Ok(_) => match deployments::Entity::find_by_id(deployment_id)
+        match recorded {
+            Ok(true) => DeploymentError::Other(reason),
+            Ok(false) => match deployments::Entity::find_by_id(deployment_id)
                 .one(self.db.as_ref())
                 .await
             {
@@ -560,6 +749,11 @@ impl DeploymentService {
                         "cancelled" | "stopped" | "completed" | "deployed" | "failed"
                     ) =>
                 {
+                    // Whoever recorded the terminal state published it: a
+                    // failed deploy step does, a completion job that
+                    // rejected the deployment does through
+                    // `end_failed_completion`, and so does an earlier call
+                    // of this function for the same promotion or rollback.
                     DeploymentError::Other(format!(
                         "{reason}; terminal state '{}' was preserved{}",
                         deployment.state,
@@ -687,6 +881,20 @@ impl DeploymentService {
         match job.execute(context).await {
             Ok(_) => Ok(()),
             Err(error) => {
+                // A job that rejected the deployment already marked it
+                // failed and restored the previous route. The
+                // reconciliation below then finds another deployment
+                // selected, and the caller's `fail_reuse_deployment`
+                // nothing left to mark, so the failure is published here,
+                // as `end_failed_completion` does for a reused image.
+                if job.marked_deployment_failed() {
+                    let failed = FailedReuse {
+                        deployment_id: deployment.id,
+                        project_id: project.id,
+                        environment_id: environment.id,
+                    };
+                    self.publish_reuse_failure(failed, &error.to_string()).await;
+                }
                 self.reconcile_static_completion_error(
                     environment.id,
                     deployment.id,

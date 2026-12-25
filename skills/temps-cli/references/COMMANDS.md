@@ -94,6 +94,7 @@ Use this index or search for a top-level command heading to load only the releva
 - [`scans`](#scans-alias-scan) - Manage vulnerability scans
 - [`custom-domains`](#custom-domains-alias-cdom) - Manage project custom domains
 - [`dns-provider`](#dns-provider-alias-dnsp) - Manage DNS providers and managed domains
+- [`registry-logins`](#registry-logins) - Accounts used to pull private images from container registries
 - [`delivery-profiles`](#delivery-profiles-alias-delivery-profile) - Manage traffic delivery profiles (Cloudflare proxy, Bunny CDN) used by project domains
 - [`delivery`](#delivery) - Route project domains through a delivery provider (Cloudflare proxy, Bunny CDN)
 - [`ip-access`](#ip-access-alias-ipa) - Manage instance-wide IP access control rules, and per-project lists (ip-access project)
@@ -118,6 +119,7 @@ Use this index or search for a top-level command heading to load only the releva
 - [`analytics`](#analytics-alias-stats) - View project analytics
 - [`funnels`](#funnels-alias-funnel) - Manage analytics funnels for projects
 - [`notification-preferences`](#notification-preferences-alias-notif-prefs) - Manage notification preferences
+- [`security-notifications`](#security-notifications-alias-security-alerts) - Notify administrators when security-relevant changes happen
 - [`skills`](#skills-alias-skill) - Manage AI skill definitions (global or project-scoped)
 - [`mcp-servers`](#mcp-servers) - Manage MCP server definitions (global or project-scoped)
 - [`mcp`](#mcp) - Configure this Temps instance as an MCP server for AI clients (Claude Code, Claude Desktop, Codex, Cursor, VS Code, Windsurf, Zed)
@@ -320,7 +322,7 @@ Manage services: each one deployable app (the console calls these Services). To 
 - `git` - Update git repository settings
 - `source` - Show or change how a service is deployed (primary source, and whether it also accepts `drop` uploads)
 - `hosting` - Show or set whether Temps runs the app (hosted) or it runs elsewhere (external, labelled External and never deployed)
-- `container-security` - Show or change which Linux capabilities the project's deployment containers get back (only NET_BIND_SERVICE can be allowed; Compose services and microVMs are not affected)
+- `container-security` - Show or change what the project's deployment containers may do: the Linux capabilities they get back (only NET_BIND_SERVICE can be allowed; microVMs are not affected), a read-only root filesystem, and whether an image that runs as root is refused (Compose services are not affected)
 - `identical-builds` - Show or change what the project's builds do when an identical build (same repository, commit, build path and build-time values) is already running: build in parallel, queue, or build once and share the image
 - `config` - Update deployment configuration (resources, replicas)
 - `delete` (`rm`) - Delete a service
@@ -655,7 +657,7 @@ Show or set whether Temps runs the app (hosted) or it runs elsewhere (external, 
 
 ### `projects container-security`
 
-Show or change which Linux capabilities the project's deployment containers get back (only NET_BIND_SERVICE can be allowed; Compose services and microVMs are not affected)
+Show or change what the project's deployment containers may do: the Linux capabilities they get back (only NET_BIND_SERVICE can be allowed; microVMs are not affected), a read-only root filesystem, and whether an image that runs as root is refused (Compose services are not affected)
 
 **Options:**
 
@@ -664,6 +666,11 @@ Show or change which Linux capabilities the project's deployment containers get 
 | `-p, --project <project>` | Project slug or ID | - | No |
 | `--allow <capabilities...>` | Allow these capabilities, e.g. NET_BIND_SERVICE (asks for confirmation) | - | No |
 | `--remove <capabilities...>` | Stop allowing these capabilities | - | No |
+| `--read-only-root` | Make the root filesystem read-only, except /tmp and volumes (a deployment that runs in a microVM is refused while this is on) | - | No |
+| `--no-read-only-root` | Make the root filesystem writable again | - | No |
+| `--writable-path <paths...>` | Read-only root filesystem with these folders writable too, e.g. /run (replaces the saved ones) | - | No |
+| `--refuse-root-images` | Fail a deployment whose image runs as root, or whose user cannot be told | - | No |
+| `--no-refuse-root-images` | Deploy images that run as root again, with a warning | - | No |
 | `--json` | Output in JSON format | - | No |
 | `-y, --yes` | Skip the confirmation (for automation) | - | No |
 
@@ -2232,6 +2239,7 @@ Manage environments and environment variables
 - `recording` - Show or set whether the environment's deployments record their outbound connections (destination, outcome, bytes; never headers or bodies). Takes effect on the next deployment
 - `outbound` - List the outbound connections a recording environment's deployments made, newest first
 - `image-source` - The image an environment follows in a registry and redeploys when it changes
+- `credential-delivery` - Show or set how the environment's containers receive credentials: `env` (environment variables) or `file` (only files under /run/secrets, with NAME_FILE holding the path). Takes effect on the next deployment
 - `crons` - Manage cron jobs
 - `reachability` - Reachability commands
 - `create-ingress-login-grant` - Create ingress login grant
@@ -2799,7 +2807,7 @@ Follow an image, or replace what the environment follows
 | `--semver-range <range>` | Version requirement, e.g. ">=1.0.0, <2.0.0" (policy semver) | - | No |
 | `--tag-pattern <regex>` | Only tags matching this expression count; its first group is what is compared (not with policy tag) | - | No |
 | `--interval <seconds>` | Seconds between scans, 60 to 86400 (default 300) | - | No |
-| `--paused` | Save the configuration without scanning (without this flag a paused source stays paused; see resume) | - | No |
+| `--paused` | Save the configuration without scanning | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `environments image-source sync`
@@ -2813,7 +2821,7 @@ Scan the registry now instead of waiting for the next interval
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
-| `--redeploy` | Deploy what the registry serves even if it was deployed before (after a failed deployment or a rollback); nothing is deployed if the environment already runs it | - | No |
+| `--redeploy` | Deploy what the registry serves even if it was deployed before (after a failed deployment or a rollback); nothing is deployed if the environment already runs it and no other deployment is on its way | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `environments image-source pause`
@@ -2856,6 +2864,20 @@ Stop following the image; the environment keeps its current deployment
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
 | `-y, --yes` | Skip confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `environments credential-delivery`
+
+Show or set how the environment's containers receive credentials: `env` (environment variables) or `file` (only files under /run/secrets, with NAME_FILE holding the path). Takes effect on the next deployment
+
+**Usage:** `environments credential-delivery <environment> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--mode <mode>` | env or file | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `environments crons`
@@ -3707,6 +3729,7 @@ Manage Git provider connections
 - `sync` - Sync repositories for a Git connection
 - `update-token` - Update access token for a Git connection
 - `validate` - Validate a Git connection
+- `update` - Change who may use a git connection: only its owner, or everyone on this Temps
 - `run-health-check` - Run an on-demand health check for a git connection
 - `create-repository` - Create an empty repository through one of your git connections
 - `commit-repository-files` - Commit files to a repository through one of your git connections
@@ -3818,6 +3841,21 @@ Validate a Git connection
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--id <id>` | Connection ID | - | Yes |
+| `--json` | Output in JSON format | - | No |
+
+#### `providers connections update`
+
+Change who may use a git connection: only its owner, or everyone on this Temps
+
+**Usage:** `providers connections update <connection-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--scope <value>` | `team` lets everyone act with this connection's credential; only its owner may share it. An administrator may set it back to `personal` (one of: personal, team) | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `providers connections run-health-check`
@@ -5096,6 +5134,8 @@ Create a notification route
 | `--min-severity <severity>` | Minimum severity: debug, info, warning, error, critical, emergency | - | No |
 | `--max-severity <severity>` | Maximum severity: debug, info, warning, error, critical, emergency | - | No |
 | `--provider-ids <ids>` | Comma-separated notification provider IDs | - | No |
+| `--projects <projects>` | Comma-separated project IDs to forward, each optionally narrowed to an environment as <project_id>:<environment_id> (default: every project) | - | No |
+| `--sources <sources>` | Comma-separated notification kinds to forward: uptime, http_check, cron_monitor, error_tracking, metric_alert, deployment, platform (default: every kind) | - | No |
 | `--enabled <enabled>` | Enable or disable (true/false, default: true) | - | No |
 | `--json` | Output in JSON format | - | No |
 | `-y, --yes` | Skip confirmation prompts (for automation) | - | No |
@@ -5113,7 +5153,10 @@ Update a notification route
 | `--min-severity <severity>` | Minimum severity: debug, info, warning, error, critical, emergency | - | No |
 | `--max-severity <severity>` | Maximum severity: debug, info, warning, error, critical, emergency | - | No |
 | `--provider-ids <ids>` | Comma-separated notification provider IDs (replaces the current set) | - | No |
+| `--projects <projects>` | Comma-separated project IDs to forward, each optionally narrowed to an environment as <project_id>:<environment_id>; replaces the current filter, "" forwards every project | - | No |
+| `--sources <sources>` | Comma-separated notification kinds to forward: uptime, http_check, cron_monitor, error_tracking, metric_alert, deployment, platform; replaces the current filter, "" forwards every kind | - | No |
 | `--enabled <enabled>` | Enable or disable (true/false) | - | No |
+| `--expected-updated-at <time>` | Change the route only if it was last saved at this time (its updated_at in `routes show --json`); refused when someone saved it since | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `notifications routes remove` (alias: `rm`)
@@ -5139,6 +5182,11 @@ Check whether a notification of the given severity would be delivered
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--severity <value>` | Severity of the notification to check: debug, info, warning, error, critical or emergency [required] | - | No |
+| `--project-id <n>` | Project the notification would be about; absent, it carries no project and routes filtered by project do not cover it | - | No |
+| `--environment-id <n>` | Environment of the project the notification would be about | - | No |
+| `--without-environment` | The notification carries no environment (a metric rule saved without one, a platform alarm), so routes narrowed to an environment do not cover it | - | No |
+| `--no-without-environment` | Set without_environment to false | - | No |
+| `--source <value>` | Kind of notification: uptime, http_check, cron_monitor, error_tracking, metric_alert, deployment or platform | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `notifications routes test`
@@ -5507,6 +5555,7 @@ Manage external services (databases, caches, storage)
 - `update-tls` - Update service tls
 - `get-managed-ca-certificate` - Get managed ca certificate
 - `test-wal-archive-target` - Test wal archive target
+- `wal-alarm-coverage` - Check whether a PostgreSQL service's WAL archiving alarms would notify anyone, at the severities its alert rules use now and for every project linked to it
 - `get-workload-mode` - Get a database's workload mode (internal, operator-only)
 - `update-workload-mode` - Change a database's workload mode (internal, operator-only)
 - `get-workload-pending-changes` - List what a recreate from the workload spec would change (internal, operator-only)
@@ -6619,6 +6668,18 @@ Test wal archive target
 |------|-------------|---------|----------|
 | `--json` | Output in JSON format | - | No |
 
+### `services wal-alarm-coverage`
+
+Check whether a PostgreSQL service's WAL archiving alarms would notify anyone, at the severities its alert rules use now and for every project linked to it
+
+**Usage:** `services wal-alarm-coverage <id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
 ### `services get-workload-mode`
 
 Get a database's workload mode (internal, operator-only)
@@ -6875,6 +6936,8 @@ Manage platform settings
 - `public-ingress` - Show where third parties (webhooks, email tracking) call back into Temps, and whether it is reachable
 - `refresh-routes` - Rebuild the proxy route table now instead of waiting for the next change
 - `weekly-digest` - Generate and send the weekly digest now
+- `outbound` - List every address this server contacts and what stops it, or make the server private
+- `unenforced-rules` - List rules that are set on this server while the plugin that enforces them is not running
 - `onboarding` - Onboarding commands
 - `oidc` - Oidc commands
 
@@ -7085,6 +7148,32 @@ Generate and send the weekly digest now
 |------|-------------|---------|----------|
 | `--json` | Output in JSON format | - | No |
 
+### `settings outbound`
+
+List every address this server contacts and what stops it, or make the server private
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--allowlist` | Print only host and ports, for a firewall | - | No |
+| `--private` | Stop the calls Temps makes on its own (updates, usage data, downloaded lists, address lookups) | - | No |
+| `--public` | Allow them again | - | No |
+| `--public-address <ip>` | Address DNS records should point at, instead of asking a third party | - | No |
+| `--clear-public-address` | Forget the address | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `settings unenforced-rules`
+
+List rules that are set on this server while the plugin that enforces them is not running
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--dismiss <key>` | Stop the warning about one of them, for every administrator | - | No |
+| `--json` | Output in JSON format | - | No |
+
 ### `settings onboarding`
 
 Onboarding commands
@@ -7131,7 +7220,7 @@ Oidc commands
 - `create-provider` - Create oidc provider
 - `get-provider` - Show one oidc provider
 - `delete-provider` - Delete oidc provider
-- `update-provider` - Update oidc provider
+- `update-provider` - Update oidc provider. Another issuer (or, for Microsoft Entra ID, another client ID) signs in other people: its linked users are unlinked and signed out, so that change is refused, with their number, until you add --unlink-users
 - `list-role-mappings` - List oidc role mappings
 - `create-role-mapping` - Create oidc role mapping
 - `test-provider` - Test oidc provider
@@ -7170,6 +7259,8 @@ Create oidc provider
 | `--role-claim <value>` | Body field role_claim | - | No |
 | `--scopes <value>` | Body field scopes | - | No |
 | `--template <value>` | Body field template | - | No |
+| `--confirm-privileged-roles` | A sign-in never gains admin access by itself: a privileged role from its claims waits for an administrator, and it links to an existing admin account only once that account allows it (defaults true) | - | No |
+| `--no-confirm-privileged-roles` | Set confirm_privileged_roles to false | - | No |
 | `--trust-idp-email` | Defaults false | - | No |
 | `--no-trust-idp-email` | Set trust_idp_email to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
@@ -7205,7 +7296,9 @@ Delete oidc provider
 
 #### `settings oidc update-provider`
 
-Update oidc provider
+Update oidc provider. Another issuer (or, for Microsoft Entra ID, another client ID) signs in other people: its linked users are unlinked and signed out, so that change is refused, with their number, until you add --unlink-users
+
+**With `--unlink-users`, run by the person, not the agent.** It then removes or overwrites what is there. Follow the rules for destructive operations, and never add a flag that skips a confirmation.
 
 **Usage:** `settings oidc update-provider <provider-id> [options]`
 
@@ -7227,8 +7320,12 @@ Update oidc provider
 | `--role-claim <value>` | Body field role_claim | - | No |
 | `--scopes <value>` | Body field scopes | - | No |
 | `--template <value>` | Body field template | - | No |
+| `--confirm-privileged-roles` | Body field confirm_privileged_roles | - | No |
+| `--no-confirm-privileged-roles` | Set confirm_privileged_roles to false | - | No |
 | `--trust-idp-email` | Body field trust_idp_email | - | No |
 | `--no-trust-idp-email` | Set trust_idp_email to false | - | No |
+| `--unlink-users` | Accept that this change unlinks and signs out every linked user, who link again at their next sign-in. Administrators of a provider that confirms admin access link again only once they or another administrator allow it | - | No |
+| `--no-unlink-users` | Set unlink_users to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -7324,6 +7421,9 @@ Manage platform users
 - `verify-and-enable-mfa` - Verify and enable mfa
 - `change-password-self` - Change password self
 - `update` - Update user information (admin only)
+- `sessions` - Sessions commands
+- `sso-link` - Sso link commands
+- `role-requests` - Role requests commands
 
 ### `users get`
 
@@ -7530,6 +7630,101 @@ Update user information (admin only)
 | `--username <value>` | The new username, as in 'CreateUserRequest' | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `users sessions`
+
+Sessions commands
+
+**Subcommands:**
+
+- `revoke` - Sign a user out everywhere: end every console session they have and any pending role request (admin only; their password, second factor, roles and API keys are kept)
+
+#### `users sessions revoke`
+
+Sign a user out everywhere: end every console session they have and any pending role request (admin only; their password, second factor, roles and API keys are kept)
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Usage:** `users sessions revoke <user-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-y, --yes` | Do not ask for confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `users sso-link`
+
+Sso link commands
+
+**Subcommands:**
+
+- `reset` - Unlink the identity a user signs in with at one provider and end their sessions and any pending role request, so their next sign-in through that provider links an identity again (admin only; `settings oidc list-providers` shows the ids). The next sign-in must come within an hour to link an admin account through a provider that confirms admin access, so reset when the user is ready to sign in
+
+#### `users sso-link reset`
+
+Unlink the identity a user signs in with at one provider and end their sessions and any pending role request, so their next sign-in through that provider links an identity again (admin only; `settings oidc list-providers` shows the ids). The next sign-in must come within an hour to link an admin account through a provider that confirms admin access, so reset when the user is ready to sign in
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Usage:** `users sso-link reset <user-id> <provider-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-y, --yes` | Do not ask for confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `users role-requests`
+
+Role requests commands
+
+**Subcommands:**
+
+- `list` - List privileged roles single sign-on asked for and is holding for an administrator to confirm
+- `confirm` - Grant the privileged role a user's single sign-on asked for. It replaces the user's roles: every other role they hold is removed, any change to their roles revokes their ingress login grants, and a newly granted role signs them out of every session so their next sign-in meets the requirements for it. Give the request_id from `role-requests list`: a request that was replaced since is refused (409)
+- `dismiss` - Dismiss a user's pending role request; they keep the role they hold. Give the request_id from `role-requests list`: a request that was replaced since is refused (409)
+
+#### `users role-requests list`
+
+List privileged roles single sign-on asked for and is holding for an administrator to confirm
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--page <n>` | Query parameter page | - | No |
+| `--page-size <n>` | Query parameter page_size | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `users role-requests confirm`
+
+Grant the privileged role a user's single sign-on asked for. It replaces the user's roles: every other role they hold is removed, any change to their roles revokes their ingress login grants, and a newly granted role signs them out of every session so their next sign-in meets the requirements for it. Give the request_id from `role-requests list`: a request that was replaced since is refused (409)
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Usage:** `users role-requests confirm <user-id> <request-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-y, --yes` | Do not ask for confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `users role-requests dismiss`
+
+Dismiss a user's pending role request; they keep the role they hold. Give the request_id from `role-requests list`: a request that was replaced since is refused (409)
+
+**Usage:** `users role-requests dismiss <user-id> <request-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
 | `--json` | Output in JSON format | - | No |
 
 ## `teams`
@@ -8245,7 +8440,9 @@ Manage API keys for programmatic access
 - `remove` (`rm`) - Delete an API key
 - `activate` - Activate a deactivated API key
 - `deactivate` - Deactivate an API key
+- `networks` - Narrow the source networks an API key is accepted from (widen or clear them in the console)
 - `permissions` - List available API key permissions
+- `limits` - Show how long a new API key or project token may live on this server
 - `get-ai-harness-status` - Whether the caller's external AI harness has connected
 - `update-api-key` - Update api key
 - `rotate-api-key` - Rotate api key
@@ -8274,7 +8471,8 @@ Create a new API key
 |------|-------------|---------|----------|
 | `-n, --name <name>` | API key name | - | No |
 | `-r, --role <role>` | Role type (admin, platform_admin, user, reader, api_reader, custom, metrics_ingest) | - | No |
-| `-e, --expires-in <days>` | Expires in N days (7, 30, 90, 365) | - | No |
+| `-e, --expires-in <days>` | Expires in N days (default: 90, or when this login expires if that is sooner) | - | No |
+| `--allowed-cidrs <cidrs>` | Comma-separated IP addresses or CIDRs the key is accepted from (default: those of the key you sign in with, or any address) | - | No |
 | `-p, --permissions <permissions>` | Comma-separated list of the key's exact permissions (the key uses the custom role) | - | No |
 | `--owner-user-id <id>` | Issue for another active user (instance admin and explicit permissions required) | - | No |
 | `--project-id <id>` | Confine to one project’s deployment and environment APIs | - | No |
@@ -8326,9 +8524,31 @@ Deactivate an API key
 |------|-------------|---------|----------|
 | `--id <id>` | API key ID | - | Yes |
 
+### `apikeys networks`
+
+Narrow the source networks an API key is accepted from (widen or clear them in the console)
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--id <id>` | API key ID | - | Yes |
+| `--set <cidrs>` | Comma-separated IP addresses or CIDRs, all within the ones it has now | - | Yes |
+| `--json` | Output in JSON format | - | No |
+
 ### `apikeys permissions`
 
 List available API key permissions
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `apikeys limits`
+
+Show how long a new API key or project token may live on this server
 
 **Options:**
 
@@ -8356,6 +8576,7 @@ Update api key
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
+| `--allowed-cidrs <value>` | Body field allowed_cidrs (repeatable) | - | No |
 | `--expires-at <value>` | Body field expires_at | - | No |
 | `--is-active` | Body field is_active | - | No |
 | `--no-is-active` | Set is_active to false | - | No |
@@ -8679,6 +8900,8 @@ Update cron monitor
 | `--config <json>` | Body field config (JSON) | - | No |
 | `--enabled` | Body field enabled | - | No |
 | `--no-enabled` | Set enabled to false | - | No |
+| `--expect-unconfigured` | Body field expect_unconfigured | - | No |
+| `--no-expect-unconfigured` | Set expect_unconfigured to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -9508,11 +9731,13 @@ Worker nodes and workload placement
 **Subcommands:**
 
 - `capability` - Show whether this install can run workloads at all — local workloads plus joined worker nodes — so a deploy that could never be scheduled is visible before it is queued
+- `transport` - Show which nodes the control plane reaches without mutual TLS and whether the shared join token is still accepted, with the setting that closes each
 - `mesh` - WireGuard mesh: lets nodes that only share the internet with the control plane join it, encrypted. Shows whether it is on and how each node is connected
 - `pair` - Pair nodes this control plane dials: for a control plane nodes cannot reach (a laptop, a server behind NAT). Lists recent pairings and their progress
 - `ssh` - Add servers over SSH: the control plane logs in, installs temps if needed, pairs the server and starts its agent. Lists recent ones and their progress
 - `resources` - What the scheduler keeps for the OS and Temps on a node, and whether a placement that does not fit the remaining capacity is refused
 - `state-status` - Show the workload plane's desired-state stream: whether it runs here, its lag and counters
+- `host-policy` - Show what each machine's host policy file refuses whatever the API is asked. Read-only: edit the file on the machine and restart Temps there to change it
 - `list` (`ls`) - List the nodes of the cluster with the ids the other node commands take
 - `show` - Show one node: status, addresses, labels and capacity
 - `approve-labels` - Approve the scheduling labels a worker asks for (it asks with `temps agent labels`)
@@ -9527,6 +9752,16 @@ Worker nodes and workload placement
 ### `nodes capability`
 
 Show whether this install can run workloads at all — local workloads plus joined worker nodes — so a deploy that could never be scheduled is visible before it is queued
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `nodes transport`
+
+Show which nodes the control plane reaches without mutual TLS and whether the shared join token is still accepted, with the setting that closes each
 
 **Options:**
 
@@ -9770,6 +10005,16 @@ Change a node's resource policy or reservation. Giving only one of --reserve-cpu
 ### `nodes state-status`
 
 Show the workload plane's desired-state stream: whether it runs here, its lag and counters
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `nodes host-policy`
+
+Show what each machine's host policy file refuses whatever the API is asked. Read-only: edit the file on the machine and restart Temps there to change it
 
 **Options:**
 
@@ -15355,6 +15600,115 @@ Preview the impact of switching a managed domain's hostname mode
 | `--no-sync` | Set sync to false | - | No |
 | `--json` | Output in JSON format | - | No |
 
+## `registry-logins`
+
+Accounts used to pull private images from container registries
+
+**Subcommands:**
+
+- `list` (`ls`) - List registry logins
+- `show` - Show a registry login, without its password
+- `add` - Add a login for a registry, such as ghcr.io or docker.io, and try it
+- `update` - Change a registry login; what is not given stays as it is
+- `check` - Ask the registry whether it accepts a login
+- `remove` (`rm`) - Delete a registry login; running containers are not touched
+
+### `registry-logins list` (alias: `ls`)
+
+List registry logins
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--page <n>` | Page number | - | No |
+| `--per-page <n>` | Logins per page (at most 100) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `registry-logins show`
+
+Show a registry login, without its password
+
+**Usage:** `registry-logins show <id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `registry-logins add`
+
+Add a login for a registry, such as ghcr.io or docker.io, and try it
+
+**Usage:** `registry-logins add <registry> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-u, --username <username>` | Username at the registry | - | Yes |
+| `--password <password>` | Password or access token (prefer --password-stdin) (a secret: agents use `--password-file` or `--password-stdin`, never this flag) | - | No |
+| `-n, --name <name>` | Name to recognise it by (default: the registry) | - | No |
+| `-p, --project <projects...>` | Only these projects may use it: slugs or IDs (default: every project) | - | No |
+| `--expires <date>` | When the password stops working, to be warned a week before | - | No |
+| `--json` | Output in JSON format | - | No |
+| `--password-file <path>` | Read the registry password from a file (- reads stdin) instead of --password | - | No |
+| `--password-stdin` | Read the registry password from stdin instead of --password | - | No |
+| `--trim-trailing-newline` | Drop exactly one trailing newline (\n or \r\n) from a value read from a file or stdin (kept byte-for-byte by default) | - | No |
+
+### `registry-logins update`
+
+Change a registry login; what is not given stays as it is
+
+**Usage:** `registry-logins update <id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-n, --name <name>` | New name | - | No |
+| `--registry <registry>` | Move it to another registry (needs the password again) | - | No |
+| `-u, --username <username>` | New username | - | No |
+| `--password <password>` | New password or access token (prefer --password-stdin) (a secret: agents use `--password-file` or `--password-stdin`, never this flag) | - | No |
+| `-p, --project <projects...>` | Only these projects may use it: slugs or IDs | - | No |
+| `--all-projects` | Every project may use it | - | No |
+| `--expires <date>` | When the password stops working, or "never" | - | No |
+| `--enable` | Use it again | - | No |
+| `--disable` | Keep it without using it | - | No |
+| `--expected-revision <revision>` | Refuse the change if the login is no longer at this revision (from show --json) | - | No |
+| `--json` | Output in JSON format | - | No |
+| `--password-file <path>` | Read the registry password from a file (- reads stdin) instead of --password | - | No |
+| `--password-stdin` | Read the registry password from stdin instead of --password | - | No |
+| `--trim-trailing-newline` | Drop exactly one trailing newline (\n or \r\n) from a value read from a file or stdin (kept byte-for-byte by default) | - | No |
+
+### `registry-logins check`
+
+Ask the registry whether it accepts a login
+
+**Usage:** `registry-logins check <id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `registry-logins remove` (alias: `rm`)
+
+Delete a registry login; running containers are not touched
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Usage:** `registry-logins remove <id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-y, --yes` | Skip the confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
 ## `delivery-profiles` (alias: `delivery-profile`)
 
 Manage traffic delivery profiles (Cloudflare proxy, Bunny CDN) used by project domains
@@ -16098,6 +16452,8 @@ Manage network policy for workloads: rules, egress/ingress profiles and the effe
 - `rules` - Manage network policy rules
 - `effective` - Show the policy in force for a workload: profile, rules, inbound links and where it is enforced. <kind> is one of deployment, sandbox, service, function, job; <id> is the environment id for a deployment
 - `profile` - Manage a workload's egress and ingress profile
+- `environment` - Show an environment's egress and ingress profile, its rules and whether the nodes it runs on enforce them (readable with access to the project)
+- `settings` - Instance-wide network policy settings
 - `list-node-modes` - List node modes
 - `set-node-mode` - Set node mode
 
@@ -16206,6 +16562,48 @@ Set a workload's profile. Each direction is open, restricted, none; a direction 
 |------|-------------|---------|----------|
 | `--egress <profile>` | Outbound profile (open, restricted, none). Omit for the kind's default | - | No |
 | `--ingress <profile>` | Inbound profile (open, restricted, none). Omit for the kind's default | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `network-policy environment`
+
+Show an environment's egress and ingress profile, its rules and whether the nodes it runs on enforce them (readable with access to the project)
+
+**Usage:** `network-policy environment <projectId> <environmentId> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `network-policy settings`
+
+Instance-wide network policy settings
+
+**Subcommands:**
+
+- `show` - Show the egress profile new environments start with, and whether every node enforces it
+- `set` - Set the egress profile new environments start with; existing environments keep theirs
+
+#### `network-policy settings show`
+
+Show the egress profile new environments start with, and whether every node enforces it
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+#### `network-policy settings set`
+
+Set the egress profile new environments start with; existing environments keep theirs
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--default-environment-egress <profile>` | Egress profile of a newly created environment (open, restricted) | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
 ### `network-policy list-node-modes`
@@ -18968,6 +19366,7 @@ View platform and server information
 
 **Subcommands:**
 
+- `topology` - Show which roles run on which machines, and whether applications and builds are placed on the machine that holds the installation key
 - `host-facts` - What Temps reads about the control plane's machine: processor, memory, swap, disk, Docker, ports 80 and 443, its addresses and Tailscale
 - `operations` (`ops`) - List recent and in-flight operations: deployments, rollbacks, promotions, restores, backups, autofixes
 - `maturity` - Show the compatibility promise (stable, beta, experimental) for every feature
@@ -18976,12 +19375,23 @@ View platform and server information
 - `info` - Get platform information
 - `version` - Show the version of the Temps server you are signed in to
 - `features` - Show which capabilities the server process actually provides
+- `images` - List the database and helper images this release runs, by digest
 - `access` - Get access and networking information
 - `reach` - Check whether deployed apps can reach Temps at the address they are given (TEMPS_API_URL). The connection is tried from one container on the control-plane host; apps on worker nodes are not tried
 - `private-ip` - Get the server private IP address
 - `public-ip` - Get the server public IP address
 - `update` - Check for and apply temps releases on the server
 - `alert-rules` - Inspect and retune the control-plane's own monitoring alert rules
+
+### `platform topology`
+
+Show which roles run on which machines, and whether applications and builds are placed on the machine that holds the installation key
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
 
 ### `platform host-facts`
 
@@ -19070,6 +19480,17 @@ Show which capabilities the server process actually provides
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `platform images`
+
+List the database and helper images this release runs, by digest
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--plain` | Print one image reference per line, to feed a mirroring script | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `platform access`
@@ -21558,6 +21979,54 @@ Reset notification preferences to defaults
 |------|-------------|---------|----------|
 | `-f, --force` | Skip confirmation | - | No |
 | `-y, --yes` | Skip confirmation prompts (alias for --force) | - | No |
+
+## `security-notifications` (alias: `security-alerts`)
+
+Notify administrators when security-relevant changes happen
+
+**Subcommands:**
+
+- `show` (`get`) - List security notifications, whether each is sent and which destinations receive them
+- `enable` - Send the given security notifications (keys from `show`)
+- `disable` - Stop sending the given security notifications (keys from `show`)
+- `approve` - Send security notifications to the given destinations (keys from `show`)
+- `remove` - Stop sending security notifications to the given destinations (keys from `show`)
+
+### `security-notifications show` (alias: `get`)
+
+List security notifications, whether each is sent and which destinations receive them
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `security-notifications enable`
+
+Send the given security notifications (keys from `show`)
+
+**Usage:** `security-notifications enable <keys...>`
+
+### `security-notifications disable`
+
+Stop sending the given security notifications (keys from `show`)
+
+**Usage:** `security-notifications disable <keys...>`
+
+### `security-notifications approve`
+
+Send security notifications to the given destinations (keys from `show`)
+
+**Usage:** `security-notifications approve <destinations...>`
+
+### `security-notifications remove`
+
+Stop sending security notifications to the given destinations (keys from `show`)
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Usage:** `security-notifications remove <destinations...>`
 
 ## `skills` (alias: `skill`)
 

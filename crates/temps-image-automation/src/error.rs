@@ -80,6 +80,16 @@ pub enum ImageAutomationError {
         environment_id: i32,
     },
 
+    #[error(
+        "The image source of environment {environment_id} in project {project_id} is not the \
+         one this request was made for: it was changed, replaced or removed since it was read. \
+         Nothing was written; read it again and repeat the change if it still applies"
+    )]
+    SourceChanged {
+        project_id: i32,
+        environment_id: i32,
+    },
+
     #[error("Database error while trying to {operation}: {source}")]
     Database {
         operation: &'static str,

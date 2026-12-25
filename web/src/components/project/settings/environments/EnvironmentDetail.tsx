@@ -27,11 +27,13 @@ import { useParams } from 'react-router'
 import { toast } from 'sonner'
 import { EnvironmentConfigurationCard } from './EnvironmentConfigurationCard'
 import { EnvironmentContainerExecCard } from './EnvironmentContainerExecCard'
+import { EnvironmentEgressCard } from './EnvironmentEgressCard'
 import { EnvironmentImageSourceCard } from './EnvironmentImageSourceCard'
 import { EnvironmentIngressCard } from './EnvironmentIngressCard'
 import { EnvironmentVolumesCard } from './EnvironmentVolumesCard'
 import { PurgeAssetCacheCard } from './PurgeAssetCacheCard'
 import { InternalAccessCard } from '../InternalAccessCard'
+import { CredentialDeliveryCard } from '@/components/workloads/CredentialDeliveryCard'
 import { environmentEgress } from '@/components/workloads/egress-recording'
 import { OutboundActivityCard } from '@/components/workloads/OutboundActivityCard'
 import { OutboundRecordingCard } from '@/components/workloads/OutboundRecordingCard'
@@ -307,9 +309,11 @@ export function EnvironmentDetail({
         onUpdate={storeSavedEnvironment}
       />
 
-      {/* Previews and projects hosted elsewhere cannot follow an image, so
-          the card is not even asked for; the server decides the rest. */}
-      {!environment.is_preview && project.hosting !== 'external' && (
+      {/* A preview cannot follow an image, so the card is not even asked
+          for; the server decides the rest. A project hosted elsewhere is
+          asked: it may still hold the source it had before it moved, and the
+          card is where that is said and removed. */}
+      {!environment.is_preview && (
         <EnvironmentImageSourceCard
           key={`image-source:${environment.id}`}
           projectId={project.id}
@@ -337,6 +341,18 @@ export function EnvironmentDetail({
 
       <EnvironmentIngressCard
         key={`ingress:${environment.id}`}
+        projectId={project.id}
+        environmentId={environment.id}
+      />
+
+      <CredentialDeliveryCard
+        key={`credential-delivery:${environment.id}`}
+        projectId={project.id}
+        environmentId={environment.id}
+      />
+
+      <EnvironmentEgressCard
+        key={`egress-profile:${environment.id}`}
         projectId={project.id}
         environmentId={environment.id}
       />

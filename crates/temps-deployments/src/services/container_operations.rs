@@ -51,7 +51,38 @@ pub trait ContainerOperations: Send + Sync {
         timeout_seconds: u64,
     ) -> Result<ContainerExecResult, DeploymentError>;
 
-    async fn serve_terminal(&self, socket: WebSocket, container_id: String);
+    /// Reach the far end of a terminal before the caller's WebSocket is
+    /// accepted, so that whatever refuses it is still answered over HTTP.
+    async fn open_terminal(&self, container_id: String)
+        -> Result<TerminalSession, DeploymentError>;
+}
+
+/// A terminal ready to be joined to the caller's WebSocket.
+pub struct TerminalSession(TerminalBackend);
+
+enum TerminalBackend {
+    Local {
+        docker: Arc<bollard::Docker>,
+        container_id: String,
+    },
+    /// The worker accepted the terminal: its own host policy allows it.
+    Remote(Box<AgentTerminalStream>),
+}
+
+type AgentTerminalStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+impl TerminalSession {
+    /// Relay between `socket` and the container until either side ends.
+    pub async fn serve(self, socket: WebSocket) {
+        match self.0 {
+            TerminalBackend::Local {
+                docker,
+                container_id,
+            } => serve_local_terminal(socket, docker, container_id).await,
+            TerminalBackend::Remote(agent) => relay_remote_terminal(socket, *agent).await,
+        }
+    }
 }
 
 pub struct LocalContainerOperations {
@@ -207,8 +238,14 @@ impl ContainerOperations for LocalContainerOperations {
         })
     }
 
-    async fn serve_terminal(&self, socket: WebSocket, container_id: String) {
-        serve_local_terminal(socket, self.docker.clone(), container_id).await;
+    async fn open_terminal(
+        &self,
+        container_id: String,
+    ) -> Result<TerminalSession, DeploymentError> {
+        Ok(TerminalSession(TerminalBackend::Local {
+            docker: self.docker.clone(),
+            container_id,
+        }))
     }
 }
 
@@ -218,6 +255,8 @@ pub struct RemoteContainerOperations {
     deployer: Arc<temps_deployer::remote::RemoteNodeDeployer>,
     http_client: reqwest::Client,
     terminal_connector: Option<tokio_tungstenite::Connector>,
+    /// Always [`AGENT_TERMINAL_CONNECT_TIMEOUT`] outside tests, which shorten it.
+    terminal_connect_timeout: std::time::Duration,
 }
 
 impl RemoteContainerOperations {
@@ -234,6 +273,7 @@ impl RemoteContainerOperations {
             deployer,
             http_client,
             terminal_connector,
+            terminal_connect_timeout: AGENT_TERMINAL_CONNECT_TIMEOUT,
         }
     }
 
@@ -241,17 +281,31 @@ impl RemoteContainerOperations {
         format!("worker {} ({})", self.node_name, self.node_id)
     }
 
+    /// A failed operation on this worker, as the caller is told of it.
+    ///
+    /// The cause often quotes the address the worker's agent was dialled at
+    /// (a request error names its URL). That address stays in this server's
+    /// log: the answer names the worker by name and id, never where it is.
     fn operation_error(
         &self,
         container_id: &str,
         operation: &'static str,
         reason: impl ToString,
     ) -> DeploymentError {
+        let reason = reason.to_string();
+        error!(
+            node_id = self.node_id,
+            node = %self.node_name,
+            container_id,
+            operation,
+            reason = %reason,
+            "Container operation on a worker failed"
+        );
         DeploymentError::ContainerOperation {
             container_id: container_id.to_string(),
             operation,
             location: self.location(),
-            reason: reason.to_string(),
+            reason: without_agent_address(&reason, self.deployer.agent_url()),
         }
     }
 
@@ -286,16 +340,51 @@ impl RemoteContainerOperations {
     fn terminal_url(&self, container_id: &str) -> Result<String, DeploymentError> {
         let base = self.deployer.agent_url().trim_end_matches('/');
         let ws_base = terminal_base(base).ok_or_else(|| {
+            // Which address it is goes to the log only, like any other.
+            error!(
+                node_id = self.node_id,
+                node = %self.node_name,
+                agent_url = %base,
+                "The worker's registered address is not an http:// or https:// URL"
+            );
             self.operation_error(
                 container_id,
                 "terminal setup",
-                format!("agent URL has unsupported scheme: {base}"),
+                "the address this server has for the worker's agent is not an http:// or \
+                 https:// URL, so no terminal can be opened through it; correct the node's \
+                 address",
             )
         })?;
         Ok(format!(
             "{ws_base}/agent/containers/{container_id}/terminal"
         ))
     }
+}
+
+/// What stands in an answer where a cause quoted the worker's address.
+const AGENT_ADDRESS_WITHHELD: &str = "[the worker's agent address]";
+
+/// `reason` without the address a worker's agent is dialled at: the whole
+/// `agent_url`, its `host:port`, and its host when that is an IP address (a
+/// host name is left alone, since a worker is often named after it).
+fn without_agent_address(reason: &str, agent_url: &str) -> String {
+    let base = agent_url.trim().trim_end_matches('/');
+    let authority = base.split_once("://").map_or(base, |(_, rest)| rest);
+    let authority = authority.split('/').next().unwrap_or(authority);
+    let host = match authority.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or(bracketed),
+        None => authority
+            .rsplit_once(':')
+            .map_or(authority, |(host, _)| host),
+    };
+    let ip_host = host.parse::<std::net::IpAddr>().is_ok().then_some(host);
+    let mut shown = reason.to_string();
+    for part in [Some(base), Some(authority), ip_host].into_iter().flatten() {
+        if !part.is_empty() {
+            shown = shown.replace(part, AGENT_ADDRESS_WITHHELD);
+        }
+    }
+    shown
 }
 
 fn terminal_base(base: &str) -> Option<String> {
@@ -340,16 +429,20 @@ impl ContainerOperations for RemoteContainerOperations {
             ));
         }
 
+        // A stream that breaks is told to the reader too, without the URL its
+        // request error quotes.
+        let agent_url = self.deployer.agent_url().to_string();
         let stream = response
             .bytes_stream()
-            .map(|chunk| match chunk {
+            .map(move |chunk| match chunk {
                 Ok(bytes) => Ok(bytes
                     .iter()
                     .copied()
                     .filter(|byte| *byte != 0)
                     .collect::<Vec<_>>()),
-                Err(error) => Err(std::io::Error::other(format!(
-                    "Remote log stream error: {error}"
+                Err(error) => Err(std::io::Error::other(without_agent_address(
+                    &format!("Remote log stream error: {error}"),
+                    &agent_url,
                 ))),
             })
             .filter_map(|result| async move {
@@ -372,7 +465,13 @@ impl ContainerOperations for RemoteContainerOperations {
             .deployer
             .exec_command(container_id, command, Some(timeout_seconds))
             .await
-            .map_err(|error| self.operation_error(container_id, "exec", error))?;
+            .map_err(|error| match error {
+                // ADR-135: the worker's own host policy denies exec there.
+                temps_deployer::DeployerError::HostPolicyDenied { source } => {
+                    DeploymentError::HostPolicyDenied { source }
+                }
+                error => self.operation_error(container_id, "exec", error),
+            })?;
         Ok(ContainerExecResult {
             exit_code: result.exit_code,
             stdout: result.stdout,
@@ -380,63 +479,124 @@ impl ContainerOperations for RemoteContainerOperations {
         })
     }
 
-    async fn serve_terminal(&self, socket: WebSocket, container_id: String) {
-        let url = match self.terminal_url(&container_id) {
-            Ok(url) => url,
+    async fn open_terminal(
+        &self,
+        container_id: String,
+    ) -> Result<TerminalSession, DeploymentError> {
+        let url = self.terminal_url(&container_id)?;
+        let connecting =
+            connect_agent_terminal(&url, self.deployer.token(), self.terminal_connector.clone());
+        let connected = tokio::time::timeout(self.terminal_connect_timeout, connecting)
+            .await
+            .map_err(|_| {
+                error!(url = %url, "Agent terminal connection timed out");
+                DeploymentError::WorkerTerminalTimeout {
+                    container_id: container_id.clone(),
+                    node: self.node_name.clone(),
+                    timeout_seconds: self.terminal_connect_timeout.as_secs(),
+                }
+            })?;
+        match connected {
+            Ok(agent) => Ok(TerminalSession(TerminalBackend::Remote(Box::new(agent)))),
             Err(error) => {
-                error!(%error, "Could not resolve remote terminal URL");
-                return;
+                // The address stays in the log: the caller's answer names the
+                // worker and what went wrong, never where it was dialled.
+                error!(url = %url, %error, "Agent terminal connection failed");
+                Err(match worker_host_policy_refusal(&error) {
+                    // ADR-135: the worker's own host policy denies exec
+                    // there. The caller gets the same typed 403 as for an
+                    // exec, naming the worker.
+                    Some(WorkerTerminalRefusal::Denied(source)) => {
+                        DeploymentError::HostPolicyDenied { source }
+                    }
+                    Some(WorkerTerminalRefusal::Unreadable) => {
+                        DeploymentError::WorkerTerminalRefused {
+                            container_id,
+                            node: self.node_name.clone(),
+                        }
+                    }
+                    None => DeploymentError::WorkerTerminalUnavailable {
+                        container_id,
+                        node: self.node_name.clone(),
+                        reason: terminal_failure_reason(&error),
+                    },
+                })
             }
-        };
-        serve_remote_terminal(
-            socket,
-            url,
-            self.deployer.token().to_string(),
-            self.terminal_connector.clone(),
-        )
-        .await;
+        }
     }
 }
 
-async fn serve_remote_terminal(
-    mut browser_socket: WebSocket,
-    agent_ws_url: String,
-    agent_token: String,
+/// Why a worker's terminal could not be opened, for the caller: the kind of
+/// failure only. The error's own text can hold the address that was dialled.
+fn terminal_failure_reason(error: &tokio_tungstenite::tungstenite::Error) -> String {
+    use tokio_tungstenite::tungstenite::Error;
+    match error {
+        Error::Http(response) => format!("its agent answered {}", response.status()),
+        Error::Io(error) => format!("the connection failed ({})", error.kind()),
+        Error::Tls(_) => "the TLS handshake with its agent failed".to_string(),
+        _ => "the terminal handshake with its agent failed".to_string(),
+    }
+}
+
+/// How long a worker's agent may take to accept a terminal. The caller's
+/// request waits for it, so a worker that does not answer fails the request
+/// instead of holding it open.
+const AGENT_TERMINAL_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// A worker's answer to a terminal its host policy (ADR-135) refuses.
+#[derive(Debug, PartialEq, Eq)]
+enum WorkerTerminalRefusal {
+    /// The capability and the worker, as the worker named them.
+    Denied(temps_host_policy::HostPolicyDenied),
+    /// A `403` whose reason this binary cannot read (a capability it does
+    /// not know). On the agent's terminal route a `403` comes only from its
+    /// host policy gate (bad credentials are `401`), so it is still a refusal.
+    Unreadable,
+}
+
+/// The refusal of a worker's host policy in a failed terminal handshake. It
+/// is read from a header: the client keeps only the body bytes that arrived
+/// with the headers.
+fn worker_host_policy_refusal(
+    error: &tokio_tungstenite::tungstenite::Error,
+) -> Option<WorkerTerminalRefusal> {
+    let tokio_tungstenite::tungstenite::Error::Http(response) = error else {
+        return None;
+    };
+    if response.status() != axum::http::StatusCode::FORBIDDEN {
+        return None;
+    }
+    Some(
+        temps_host_policy::HostPolicyDenialBody::from_headers(response.headers())
+            .and_then(temps_host_policy::HostPolicyDenialBody::into_denied)
+            .map_or(
+                WorkerTerminalRefusal::Unreadable,
+                WorkerTerminalRefusal::Denied,
+            ),
+    )
+}
+
+/// Open the terminal WebSocket of a worker's agent.
+async fn connect_agent_terminal(
+    agent_ws_url: &str,
+    agent_token: &str,
     connector: Option<tokio_tungstenite::Connector>,
-) {
+) -> Result<AgentTerminalStream, tokio_tungstenite::tungstenite::Error> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
-    use tokio_tungstenite::tungstenite::protocol::Message as AgentMessage;
 
-    let mut request = match agent_ws_url.as_str().into_client_request() {
-        Ok(request) => request,
-        Err(error) => {
-            error!(url = %agent_ws_url, %error, "Invalid agent terminal URL");
-            let _ = browser_socket.close().await;
-            return;
-        }
-    };
-    let authorization = match format!("Bearer {agent_token}").parse() {
-        Ok(value) => value,
-        Err(error) => {
-            error!(%error, "Invalid agent terminal authorization header");
-            let _ = browser_socket.close().await;
-            return;
-        }
-    };
+    let mut request = agent_ws_url.into_client_request()?;
+    let authorization = format!("Bearer {agent_token}")
+        .parse()
+        .map_err(tokio_tungstenite::tungstenite::http::Error::from)?;
     request.headers_mut().insert(AUTHORIZATION, authorization);
-
     let (agent_stream, _) =
-        match tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector)
-            .await
-        {
-            Ok(connection) => connection,
-            Err(error) => {
-                error!(url = %agent_ws_url, %error, "Agent terminal connection failed");
-                let _ = browser_socket.close().await;
-                return;
-            }
-        };
+        tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector).await?;
+    Ok(agent_stream)
+}
+
+async fn relay_remote_terminal(browser_socket: WebSocket, agent_stream: AgentTerminalStream) {
+    use tokio_tungstenite::tungstenite::protocol::Message as AgentMessage;
 
     let (mut agent_tx, mut agent_rx) = agent_stream.split();
     let (mut browser_tx, mut browser_rx) = browser_socket.split();
@@ -634,6 +794,247 @@ struct TerminalControl {
 mod tests {
     use super::*;
 
+    /// A worker's agent that answers one terminal handshake with `status_line`
+    /// and, when given, the host policy denial header. The body follows the
+    /// headers only once the client has given up on it, as it can on a real
+    /// network: the handshake error then does not hold it.
+    async fn refusing_worker(
+        status_line: &'static str,
+        denial: Option<&'static str>,
+    ) -> (
+        std::net::SocketAddr,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let body = r#"{"success":false,"error":"no"}"#;
+        let header = denial
+            .map(|denial| {
+                format!(
+                    "{}: {denial}\r\n",
+                    temps_host_policy::HOST_POLICY_DENIED_HEADER
+                )
+            })
+            .unwrap_or_default();
+        let head = format!(
+            "HTTP/1.1 {status_line}\r\n{header}content-length: {}\r\n\r\n",
+            body.len()
+        );
+        let (client_done, wait_for_client) = tokio::sync::oneshot::channel::<()>();
+        let worker = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await.unwrap();
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.flush().await.unwrap();
+            let _ = wait_for_client.await;
+            let _ = socket.write_all(body.as_bytes()).await;
+        });
+        (address, client_done, worker)
+    }
+
+    const WORKER_DENIES_EXEC: &str = r#"{"capability":"container_exec","node":"worker-1"}"#;
+    const NEWER_CAPABILITY: &str = r#"{"capability":"something_newer","node":"worker-1"}"#;
+
+    /// ADR-135: a worker that refuses a terminal because of its host policy
+    /// is recognised however the response reaches the client. Any other
+    /// failed handshake is not a refusal.
+    #[tokio::test]
+    async fn a_worker_host_policy_refusal_is_read_from_the_terminal_handshake() {
+        async fn refused_with(
+            status_line: &'static str,
+            denial: Option<&'static str>,
+        ) -> Option<WorkerTerminalRefusal> {
+            let (address, client_done, worker) = refusing_worker(status_line, denial).await;
+            let error = tokio_tungstenite::connect_async(format!("ws://{address}/"))
+                .await
+                .unwrap_err();
+            let _ = client_done.send(());
+            worker.await.unwrap();
+            worker_host_policy_refusal(&error)
+        }
+
+        assert_eq!(
+            refused_with("403 Forbidden", Some(WORKER_DENIES_EXEC)).await,
+            Some(WorkerTerminalRefusal::Denied(
+                temps_host_policy::HostPolicyDenied {
+                    capability: temps_host_policy::HostCapability::ContainerExec,
+                    node: "worker-1".to_string(),
+                }
+            ))
+        );
+
+        // Bad credentials are not a policy refusal.
+        assert_eq!(refused_with("401 Unauthorized", None).await, None);
+
+        // A capability only a newer worker knows, or no reason at all: still
+        // a refusal.
+        for unreadable in [Some(NEWER_CAPABILITY), Some("not json"), None] {
+            assert_eq!(
+                refused_with("403 Forbidden", unreadable).await,
+                Some(WorkerTerminalRefusal::Unreadable)
+            );
+        }
+    }
+
+    fn remote_operations(agent: std::net::SocketAddr) -> RemoteContainerOperations {
+        RemoteContainerOperations::new(
+            7,
+            "worker-1".to_string(),
+            Arc::new(
+                temps_deployer::remote::RemoteNodeDeployer::new(
+                    format!("http://{agent}"),
+                    "token".to_string(),
+                    "worker-1".to_string(),
+                )
+                .expect("building the client does not connect"),
+            ),
+            reqwest::Client::new(),
+            None,
+        )
+    }
+
+    /// ADR-135: when only the worker's host policy denies `container_exec`,
+    /// opening a terminal fails with the typed refusal naming that worker,
+    /// before the caller's WebSocket exists. The handler opens the terminal
+    /// before it upgrades, so the caller gets the same `403` as for an exec.
+    #[tokio::test]
+    async fn a_terminal_the_worker_refuses_is_a_typed_refusal_before_any_upgrade() {
+        async fn opened_against(
+            status_line: &'static str,
+            denial: Option<&'static str>,
+        ) -> DeploymentError {
+            let (address, client_done, worker) = refusing_worker(status_line, denial).await;
+            let outcome = remote_operations(address)
+                .open_terminal("replica-1".to_string())
+                .await;
+            let _ = client_done.send(());
+            worker.await.unwrap();
+            match outcome {
+                Ok(_) => panic!("a refused handshake must not yield a terminal"),
+                Err(error) => error,
+            }
+        }
+
+        match opened_against("403 Forbidden", Some(WORKER_DENIES_EXEC)).await {
+            DeploymentError::HostPolicyDenied { source } => {
+                assert_eq!(
+                    source.capability,
+                    temps_host_policy::HostCapability::ContainerExec
+                );
+                assert_eq!(source.node, "worker-1");
+            }
+            other => panic!("expected the worker's host policy refusal, got {other:?}"),
+        }
+
+        // A refusal whose reason cannot be read is still a refusal by that
+        // worker.
+        match opened_against("403 Forbidden", Some(NEWER_CAPABILITY)).await {
+            DeploymentError::WorkerTerminalRefused { container_id, node } => {
+                assert_eq!(container_id, "replica-1");
+                assert_eq!(node, "worker-1");
+            }
+            other => panic!("expected a refused terminal, got {other:?}"),
+        }
+
+        // Bad credentials and a missing container are a worker that could
+        // not open the terminal, not a policy refusal.
+        for (status_line, status) in [("401 Unauthorized", "401"), ("404 Not Found", "404")] {
+            match opened_against(status_line, None).await {
+                DeploymentError::WorkerTerminalUnavailable { node, reason, .. } => {
+                    assert_eq!(node, "worker-1");
+                    assert!(reason.contains(status), "{reason}");
+                }
+                other => panic!("expected an unavailable worker, got {other:?}"),
+            }
+        }
+    }
+
+    /// What the caller is told about a worker that could not be reached
+    /// names the worker and the kind of failure, never the address that was
+    /// dialled or the token sent to it.
+    #[tokio::test]
+    async fn an_unreachable_worker_is_reported_without_its_address_or_token() {
+        // A port nothing listens on: bound, then released.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+
+        let error = match remote_operations(address)
+            .open_terminal("replica-1".to_string())
+            .await
+        {
+            Ok(_) => panic!("nothing listens there"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, DeploymentError::WorkerTerminalUnavailable { .. }),
+            "{error:?}"
+        );
+        let told = error.to_string();
+        assert!(told.contains("worker-1"), "{told}");
+        assert!(!told.contains(&address.port().to_string()), "{told}");
+        assert!(!told.contains("127.0.0.1"), "{told}");
+        assert!(!told.contains("token"), "{told}");
+    }
+
+    /// A worker that accepts the connection and then says nothing fails the
+    /// request at the deadline instead of holding it open.
+    #[tokio::test]
+    async fn a_worker_that_never_answers_the_handshake_times_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let silent = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            // Held open, never answered.
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            drop(socket);
+        });
+        let mut operations = remote_operations(address);
+        operations.terminal_connect_timeout = std::time::Duration::from_millis(200);
+
+        let error = match operations.open_terminal("replica-1".to_string()).await {
+            Ok(_) => panic!("the worker never answered"),
+            Err(error) => error,
+        };
+        silent.abort();
+        match error {
+            DeploymentError::WorkerTerminalTimeout { node, .. } => assert_eq!(node, "worker-1"),
+            other => panic!("expected a timeout, got {other:?}"),
+        }
+    }
+
+    /// A worker that accepts the handshake yields a terminal to relay.
+    #[tokio::test]
+    async fn a_terminal_the_worker_accepts_is_opened() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let worker = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut path = String::new();
+            let callback =
+                |request: &tokio_tungstenite::tungstenite::handshake::server::Request, response| {
+                    path = request.uri().path().to_string();
+                    Ok(response)
+                };
+            let _stream = tokio_tungstenite::accept_hdr_async(socket, callback)
+                .await
+                .unwrap();
+            path
+        });
+        let opened = remote_operations(address)
+            .open_terminal("replica-1".to_string())
+            .await;
+        assert!(opened.is_ok(), "{:?}", opened.err());
+        assert_eq!(
+            worker.await.unwrap(),
+            "/agent/containers/replica-1/terminal"
+        );
+    }
+
     fn local_operations(docker: bollard::Docker) -> LocalContainerOperations {
         let docker = Arc::new(docker);
         LocalContainerOperations::new(
@@ -766,5 +1167,42 @@ mod tests {
     #[test]
     fn terminal_url_rejects_unknown_scheme() {
         assert!(terminal_base("ftp://worker.example.test").is_none());
+        assert!(terminal_base("10.0.0.2:3100").is_none());
+    }
+
+    /// A cause that quotes where the worker was dialled is told without it,
+    /// in each form an address takes: the URL, `host:port`, and a bare IP.
+    #[test]
+    fn a_cause_is_told_without_the_workers_address() {
+        for (agent_url, reason) in [
+            (
+                "http://10.0.0.2:3100",
+                "Failed to reach agent on node w1 at http://10.0.0.2:3100/agent/containers/c/exec: \
+                 error sending request for url (http://10.0.0.2:3100/agent/containers/c/exec)",
+            ),
+            (
+                "http://10.0.0.2:3100/",
+                "tcp connect error to 10.0.0.2:3100: connection refused",
+            ),
+            ("10.0.0.2:3100", "no route to host 10.0.0.2"),
+            ("https://[fd00::2]:3100", "handshake with fd00::2 failed"),
+            ("https://[fd00::2]", "handshake with fd00::2 failed"),
+        ] {
+            let shown = without_agent_address(reason, agent_url);
+            assert!(!shown.contains("10.0.0.2"), "{shown}");
+            assert!(!shown.contains("fd00::2"), "{shown}");
+            assert!(!shown.contains("3100"), "{shown}");
+            assert!(shown.contains(AGENT_ADDRESS_WITHHELD), "{shown}");
+        }
+        // A host name is not an address to hide on its own: workers are
+        // named after it, and the answer names the worker.
+        assert_eq!(
+            without_agent_address(
+                "worker-1 answered 500",
+                "https://worker-1.example.test:3100"
+            ),
+            "worker-1 answered 500"
+        );
+        assert_eq!(without_agent_address("it timed out", ""), "it timed out");
     }
 }

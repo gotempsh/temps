@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::services::continued_deployment::continued_image;
 use crate::services::workflow_execution_service::WorkflowExecutionService;
 use crate::services::workflow_planner::WorkflowPlanner;
 use sea_orm::{
@@ -15,10 +16,6 @@ use std::sync::Arc;
 use temps_config::deployment_config::DeploymentConfigExt;
 use temps_core::{Job, JobQueue, JobReceiver};
 use temps_database::DbConnection;
-use temps_entities::deployments::IN_FLIGHT_STATES as IN_FLIGHT_DEPLOYMENT_STATES;
-pub(crate) use temps_entities::deployments::{
-    CONTROL_PLANE_RESTART_FAILED_REASON, SERVER_RESTART_CANCELLED_REASON,
-};
 use temps_entities::{
     deployments, environments,
     prelude::{DeploymentConfigSnapshot, DeploymentMetadata, GitPushEvent},
@@ -27,61 +24,11 @@ use temps_entities::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, error, info, trace, warn};
 
-use super::deployment_generation::{
-    image_deployment_duplicate_key, newer_generation, DeploymentCreationOutcome,
-    DeploymentDuplicateKey,
-};
+mod push_targets;
+mod supersede;
+use push_targets::resolve_target_environments;
 
-#[derive(Debug)]
-pub enum JobProcessorError {
-    QueueError(String),
-    PipelineError(String),
-    DatabaseError(String),
-    FailoverRecoverySemaphoreClosed {
-        project_id: i32,
-        environment_id: Option<i32>,
-        recovery_kind: &'static str,
-        reason: String,
-    },
-    DeploymentCreationFailed {
-        project_id: i32,
-        environment_id: i32,
-        operation: &'static str,
-        reason: String,
-    },
-    Other(String),
-}
-
-impl std::fmt::Display for JobProcessorError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            JobProcessorError::QueueError(msg) => write!(f, "Queue error: {}", msg),
-            JobProcessorError::PipelineError(msg) => write!(f, "Pipeline error: {}", msg),
-            JobProcessorError::DatabaseError(msg) => write!(f, "Database error: {}", msg),
-            JobProcessorError::FailoverRecoverySemaphoreClosed {
-                project_id,
-                environment_id,
-                recovery_kind,
-                reason,
-            } => write!(
-                f,
-                "Failover {recovery_kind} recovery for project {project_id}, environment {environment_id:?} could not acquire its deployment slot: {reason}"
-            ),
-            JobProcessorError::DeploymentCreationFailed {
-                project_id,
-                environment_id,
-                operation,
-                reason,
-            } => write!(
-                f,
-                "Failed to {operation} deployment for project {project_id}, environment {environment_id}: {reason}"
-            ),
-            JobProcessorError::Other(msg) => write!(f, "Other error: {}", msg),
-        }
-    }
-}
-
-impl std::error::Error for JobProcessorError {}
+pub use super::job_processor_error::JobProcessorError;
 
 /// Commit information fetched from Git provider
 #[derive(Debug, Clone)]
@@ -116,7 +63,60 @@ pub(crate) fn source_bundle_lineage(
     ))
 }
 
+pub(super) enum DeploymentDuplicateKey {
+    Manual,
+    Commit(String),
+    Image(String),
+    /// A deployment an image-source scan asked for (ADR-140), keyed by the
+    /// attempt it belongs to: created at most once per attempt, and only
+    /// while that is still the source's latest (`image_attempt`).
+    ImageAttempt(temps_core::ImageAutomationTrigger),
+    /// Uploaded-source redeploy, keyed by the retained archive path.
+    SourceBundle(String),
+    DurableCommand(uuid::Uuid),
+    /// Uploaded-source redeploy delivered as a durable queue job. Both keys
+    /// apply: a replay of the same job is detected by its id, and a second job
+    /// for the same archive (a concurrent drain, or a retried partial drain)
+    /// by the in-flight rebuild of that archive. The durable id alone would
+    /// let the second job cancel the first rebuild and start another.
+    DurableSourceBundle {
+        job_id: uuid::Uuid,
+        bundle_path: String,
+    },
+}
+
+/// States in which a deployment is still being built or rolled out.
+const IN_FLIGHT_DEPLOYMENT_STATES: [&str; 5] =
+    ["pending", "running", "deploying", "built", "ready"];
+
+pub(super) enum DeploymentCreationOutcome {
+    Created {
+        deployment: Box<deployments::Model>,
+        cancellation_events: Vec<Job>,
+    },
+    Duplicate {
+        deployment_id: i32,
+        state: String,
+    },
+    StaleRecovery {
+        source_deployment_id: i32,
+        current_deployment_id: Option<i32>,
+        newer_deployment_id: Option<i32>,
+    },
+}
+
+pub(crate) const SERVER_RESTART_CANCELLED_REASON: &str = "Server restarted";
 const CONTROL_PLANE_RESTART_JOB_REASON: &str = "Control plane restarted while this job was running";
+pub(crate) const CONTROL_PLANE_RESTART_FAILED_REASON: &str =
+    "Control plane restarted during deployment";
+
+pub(super) fn is_restart_interrupted_durable_deployment(deployment: &deployments::Model) -> bool {
+    matches!(deployment.state.as_str(), "cancelled" | "failed")
+        && matches!(
+            deployment.cancelled_reason.as_deref(),
+            Some(SERVER_RESTART_CANCELLED_REASON | CONTROL_PLANE_RESTART_FAILED_REASON)
+        )
+}
 
 /// Shared slot for the optional [`temps_core::DeploymentGate`] — see the
 /// `deployment_gate` field doc on [`JobProcessorService`] for why this is
@@ -277,7 +277,7 @@ impl JobProcessorService {
     /// Serialize deployment generation changes on the environment row. Every
     /// caller, including ordinary webhooks and manual deploys, takes the same
     /// lock so the order in which jobs supersede each other is deterministic.
-    async fn create_deployment_with_generation_fence(
+    pub(super) async fn create_deployment_with_generation_fence(
         db: &DbConnection,
         project_id: i32,
         environment_id: i32,
@@ -345,31 +345,22 @@ impl JobProcessorService {
             }
         }
 
-        if let DeploymentDuplicateKey::ImageAutomation {
-            source_id,
-            attempt_id,
-        } = &duplicate_key
-        {
-            let stale = super::image_trigger_context::stale_image_attempt(
-                &transaction,
-                &environment,
-                *source_id,
-                *attempt_id,
-            )
-            .await
-            .map_err(|error| {
-                creation_error("check the image source attempt before creating", error)
-            })?;
-            if let Some(reason) = stale {
-                transaction.commit().await.map_err(|error| {
-                    creation_error("finish image source attempt validation for", error)
-                })?;
-                return Ok(DeploymentCreationOutcome::StaleAutomation { reason });
-            }
-        }
+        super::image_attempt::refuse_superseded(
+            &transaction,
+            project_id,
+            environment_id,
+            &duplicate_key,
+        )
+        .await?;
 
-        let should_check_duplicate =
-            recovery_of_deployment_id.is_some() || duplicate_key.applies_to_every_delivery();
+        let should_check_duplicate = recovery_of_deployment_id.is_some()
+            || matches!(
+                &duplicate_key,
+                DeploymentDuplicateKey::Commit(_)
+                    | DeploymentDuplicateKey::SourceBundle(_)
+                    | DeploymentDuplicateKey::DurableCommand(_)
+                    | DeploymentDuplicateKey::DurableSourceBundle { .. }
+            );
         if let DeploymentDuplicateKey::DurableSourceBundle { bundle_path, .. } = &duplicate_key {
             // Checked before the durable-id replay logic below, which may
             // deliberately create a fresh generation: that must never happen
@@ -440,6 +431,14 @@ impl JobProcessorService {
                         "ready",
                     ]))
                     .filter(deployments::Column::ImageName.eq(image.clone())),
+                // Only reached for a recovery, which never carries this key;
+                // an attempt's own duplicate was refused above.
+                DeploymentDuplicateKey::ImageAttempt(trigger) => duplicate_query
+                    .filter(deployments::Column::State.is_in(IN_FLIGHT_DEPLOYMENT_STATES))
+                    .filter(Expr::cust_with_values(
+                        "context_vars ->> 'image_source_id' = $1 AND context_vars ->> 'image_attempt' = $2",
+                        [trigger.source_id.to_string(), trigger.attempt.to_string()],
+                    )),
                 DeploymentDuplicateKey::SourceBundle(bundle_path) => duplicate_query
                     .filter(deployments::Column::State.is_in(vec![
                         "pending",
@@ -458,11 +457,6 @@ impl JobProcessorService {
                         "context_vars ->> 'durable_job_id' = $1",
                         [job_id.to_string()],
                     )),
-                DeploymentDuplicateKey::ImageAutomation { attempt_id, .. } => duplicate_query
-                    .filter(Expr::cust_with_values(
-                        "context_vars ->> 'image_attempt_id' = $1",
-                        [attempt_id.to_string()],
-                    )),
             };
             if let Some(existing) = duplicate_query
                 .order_by_desc(deployments::Column::CreatedAt)
@@ -478,16 +472,48 @@ impl JobProcessorService {
                 // as history and create a fresh generation with fresh jobs. If
                 // a retry is already active or completed, it sorts first and
                 // remains an ordinary duplicate, preventing two workflows.
-                if duplicate_key.is_replayed() && existing.interrupted_by_restart() {
-                    let newer_generation =
-                        newer_generation(&transaction, &existing, &duplicate_key)
-                            .await
-                            .map_err(|error| {
-                                creation_error(
-                                    "check newer generations before replaying interrupted command",
-                                    error,
-                                )
-                            })?;
+                if matches!(
+                    duplicate_key,
+                    DeploymentDuplicateKey::DurableCommand(_)
+                        | DeploymentDuplicateKey::DurableSourceBundle { .. }
+                ) && is_restart_interrupted_durable_deployment(&existing)
+                {
+                    let newer_generation = deployments::Entity::find()
+                        .filter(deployments::Column::ProjectId.eq(project_id))
+                        .filter(deployments::Column::EnvironmentId.eq(environment_id))
+                        // Active work, successful generations, and an
+                        // operator-paused healthy generation all supersede an
+                        // older command. Failed/cancelled/stopped attempts do
+                        // not prove that the newer requested state was applied.
+                        .filter(deployments::Column::State.is_in(vec![
+                            "pending",
+                            "running",
+                            "deploying",
+                            "built",
+                            "ready",
+                            "completed",
+                            "deployed",
+                            "paused",
+                        ]))
+                        .filter(
+                            Condition::any()
+                                .add(deployments::Column::CreatedAt.gt(existing.created_at))
+                                .add(
+                                    Condition::all()
+                                        .add(deployments::Column::CreatedAt.eq(existing.created_at))
+                                        .add(deployments::Column::Id.gt(existing.id)),
+                                ),
+                        )
+                        .order_by_desc(deployments::Column::CreatedAt)
+                        .order_by_desc(deployments::Column::Id)
+                        .one(&transaction)
+                        .await
+                        .map_err(|error| {
+                            creation_error(
+                                "check newer generations before replaying interrupted command",
+                                error,
+                            )
+                        })?;
                     if let Some(newer) = newer_generation {
                         let outcome = DeploymentCreationOutcome::Duplicate {
                             deployment_id: newer.id,
@@ -1264,18 +1290,14 @@ WHERE d.id = a.deployment_id
 
             // Snapshot the merged project+env deployment config (port, resources)
             // so the planner/deployer resolve the routed container port.
-            let merged_config = if let Some(project_config) = &project.deployment_config {
-                if let Some(env_config) = &environment.deployment_config {
-                    Some(project_config.merge(env_config))
-                } else {
-                    Some(project_config.clone())
-                }
-            } else {
-                environment.deployment_config.clone()
+            let merged_config = match (&project.deployment_config, &environment.deployment_config) {
+                (Some(project_config), Some(env_config)) => Some(project_config.merge(env_config)),
+                (project_config, env_config) => project_config.clone().or(env_config.clone()),
             };
             let deployment_config_snapshot = merged_config
                 .map(|config| DeploymentConfigSnapshot::from_config(&config, HashMap::new()));
 
+            let resolved_image = continued_image(db.as_ref(), environment.id, &job).await?;
             let trigger_context = super::image_trigger_context::image_deployment_trigger_context(
                 &job,
                 durable_job_id,
@@ -1288,6 +1310,7 @@ WHERE d.id = a.deployment_id
                 metadata: Set(Some(metadata)),
                 context_vars: Set(Some(trigger_context)),
                 image_name: Set(Some(job.image_ref.clone())),
+                resolved_image: Set(resolved_image),
                 deployment_config: Set(deployment_config_snapshot),
                 created_at: Set(Utc::now()),
                 updated_at: Set(Utc::now()),
@@ -1300,11 +1323,28 @@ WHERE d.id = a.deployment_id
                     project.id,
                     environment.id,
                     job.recovery_of_deployment_id,
-                    image_deployment_duplicate_key(&job, durable_job_id),
+                    super::image_attempt::duplicate_key(&job, durable_job_id),
                     new_deployment,
                 )
                 .await
                 {
+                    Err(JobProcessorError::ImageAttemptSuperseded {
+                        source_id,
+                        attempt,
+                        reason,
+                        ..
+                    }) => {
+                        info!(
+                            project_id = project.id,
+                            environment_id = environment.id,
+                            source_id,
+                            attempt,
+                            image_ref = %job.image_ref,
+                            reason = %reason,
+                            "Image deployment asked for by a scan was superseded; nothing created"
+                        );
+                        continue;
+                    }
                     Ok(DeploymentCreationOutcome::Created {
                         deployment,
                         cancellation_events,
@@ -1336,15 +1376,6 @@ WHERE d.id = a.deployment_id
                             newer_deployment_id = ?newer_deployment_id,
                             recovery_kind = "image",
                             "Skipping stale failover recovery generation"
-                        );
-                        continue;
-                    }
-                    Ok(DeploymentCreationOutcome::StaleAutomation { reason }) => {
-                        info!(
-                            project_id = project.id,
-                            environment_id = environment.id,
-                            %reason,
-                            "Skipping a queued image update that no longer applies"
                         );
                         continue;
                     }
@@ -1381,11 +1412,13 @@ WHERE d.id = a.deployment_id
             } else {
                 temps_core::docker_socket_grant::DeployCaller::ProjectWriter
             };
+            let attempt_key = super::image_attempt::duplicate_key(&job, durable_job_id);
             match workflow_planner
                 .create_deployment_jobs(deployment.id, deploy_caller)
                 .await
             {
                 Ok(created_jobs) => {
+                    super::image_attempt::settle(db.as_ref(), &attempt_key, deployment.id).await;
                     info!(
                         "Created {} jobs for deployment {} from DeployImageRequested",
                         created_jobs.len(),
@@ -1422,6 +1455,7 @@ WHERE d.id = a.deployment_id
                         );
                         return Err(e2);
                     }
+                    super::image_attempt::settle(db.as_ref(), &attempt_key, deployment.id).await;
                 }
             }
         }
@@ -1607,15 +1641,6 @@ WHERE d.id = a.deployment_id
                         newer_deployment_id = ?newer_deployment_id,
                         recovery_kind = "source_bundle",
                         "Skipping stale failover recovery generation"
-                    );
-                    return Ok(());
-                }
-                DeploymentCreationOutcome::StaleAutomation { reason } => {
-                    info!(
-                        project_id = project.id,
-                        environment_id = environment.id,
-                        %reason,
-                        "Skipping a queued image update that no longer applies"
                     );
                     return Ok(());
                 }
@@ -2095,72 +2120,19 @@ WHERE d.id = a.deployment_id
     }
 }
 
-/// Resolve which environment(s) a `GitPushEvent` should deploy to.
-///
-/// When the job carries an explicit `target_environment_id` (a manual trigger
-/// that named a specific environment — e.g. the AI's `trigger_project_pipeline`
-/// with `environment_id`, or the "Deploy to this environment" action), deploy to
-/// exactly that environment and SKIP branch → environment matching. This is what
-/// makes "redeploy to production" actually target production instead of falling
-/// through to whichever environment happens to track (or not track) the branch.
-///
-/// Otherwise fall back to [`find_environments_for_branch`] — the webhook-push
-/// path that infers the target(s) from the branch.
-async fn resolve_target_environments(
-    db: Arc<DbConnection>,
-    project: &temps_entities::projects::Model,
-    job: &temps_core::GitPushEventJob,
-) -> Result<Vec<temps_entities::environments::Model>, String> {
-    use temps_entities::environments;
-
-    if let Some(target_id) = job.target_environment_id {
-        let env = environments::Entity::find_by_id(target_id)
-            .filter(environments::Column::ProjectId.eq(project.id))
-            .filter(environments::Column::DeletedAt.is_null())
-            .one(db.as_ref())
-            .await
-            .map_err(|e| format!("Database error finding target environment {target_id}: {e}"))?
-            .ok_or_else(|| {
-                format!(
-                    "Target environment {} not found or does not belong to project {}",
-                    target_id, project.id
-                )
-            })?;
-        info!(
-            "Manual trigger targets environment {} ({}) directly — bypassing branch matching",
-            env.id, env.name
-        );
-        return Ok(vec![env]);
-    }
-
-    find_environments_for_branch(db, project, job.branch.as_deref()).await
-}
-
 /// Find all environments to deploy to for a given branch push.
 /// Returns every non-preview, non-protected environment tracking this branch
 /// so each can independently apply its own `automatic_deploy` policy.
 /// When no named environments match and preview environments are enabled,
 /// creates/finds a per-branch preview environment and returns it as the sole
-/// entry. Returns an empty Vec only when there are no matches and preview
-/// environments are disabled.
+/// entry. Returns an empty Vec when there are no matches and preview
+/// environments are disabled, or when every preview of the branch is protected.
 async fn find_environments_for_branch(
     db: Arc<DbConnection>,
     project: &temps_entities::projects::Model,
-    branch: Option<&str>,
+    branch_name: &str,
 ) -> Result<Vec<temps_entities::environments::Model>, String> {
     use temps_entities::environments;
-
-    // No branch → use the first environment (tag push, manual trigger without branch)
-    let Some(branch_name) = branch else {
-        let env = environments::Entity::find()
-            .filter(environments::Column::ProjectId.eq(project.id))
-            .filter(environments::Column::DeletedAt.is_null())
-            .one(db.as_ref())
-            .await
-            .map_err(|e| format!("Database error finding environment: {}", e))?
-            .ok_or_else(|| "No environment found for project".to_string())?;
-        return Ok(vec![env]);
-    };
 
     info!(
         "Looking for environments matching branch '{}' for project {}",
@@ -2204,16 +2176,29 @@ async fn find_environments_for_branch(
         // Slugify the branch name for use in environment name
         let slugified_branch = temps_core::slugify_branch_name(branch_name);
 
-        // Try to find existing preview environment for this branch
+        // Try to find existing preview environment for this branch, an
+        // unprotected one first.
         if let Some(existing_preview) = environments::Entity::find()
             .filter(environments::Column::ProjectId.eq(project.id))
             .filter(environments::Column::IsPreview.eq(true))
             .filter(environments::Column::Branch.eq(branch_name))
             .filter(environments::Column::DeletedAt.is_null())
+            .order_by_asc(environments::Column::Protected)
+            .order_by_asc(environments::Column::Id)
             .one(db.as_ref())
             .await
             .map_err(|e| format!("Database error finding preview environment: {}", e))?
         {
+            // Every preview of this branch is protected, since an unprotected
+            // one sorts first. None may receive the push, and creating another
+            // would go around that choice, so nothing deploys.
+            if existing_preview.protected {
+                warn!(
+                    "Not deploying push to branch '{}' of project {} ({}): its preview environment '{}' (ID: {}) is protected",
+                    branch_name, project.id, project.slug, existing_preview.name, existing_preview.id
+                );
+                return Ok(Vec::new());
+            }
             info!(
                 "Found existing preview environment '{}' for branch '{}'",
                 existing_preview.name, branch_name
@@ -2759,6 +2744,7 @@ async fn process_git_push_event(
             // The deploy job records the image's user once it has checked it.
             runs_as_root: sea_orm::Set(false),
             image_user: sea_orm::Set(None),
+            resolved_image: sea_orm::Set(None),
             created_at: sea_orm::Set(Utc::now()),
             updated_at: sea_orm::Set(Utc::now()),
         };
@@ -2817,15 +2803,6 @@ async fn process_git_push_event(
                         newer_deployment_id = ?newer_deployment_id,
                         recovery_kind = "git",
                         "Skipping stale failover recovery generation"
-                    );
-                    continue;
-                }
-                Ok(DeploymentCreationOutcome::StaleAutomation { reason }) => {
-                    info!(
-                        project_id = project.id,
-                        environment_id = environment.id,
-                        %reason,
-                        "Skipping a queued image update that no longer applies"
                     );
                     continue;
                 }
@@ -3068,7 +3045,7 @@ async fn cancel_in_flight_deployments(
     let in_flight_query = deployments::Entity::find()
         .filter(deployments::Column::EnvironmentId.eq(environment_id))
         .filter(deployments::Column::ProjectId.eq(project_id))
-        .filter(deployments::Column::State.is_in(vec!["pending", "running", "deploying", "built"]));
+        .filter(deployments::Column::State.is_in(supersede::SUPERSEDABLE_STATES));
     let in_flight_query = if let Some(current_deployment_id) = current_deployment_id {
         in_flight_query.filter(deployments::Column::Id.ne(current_deployment_id))
     } else {
@@ -3113,23 +3090,18 @@ async fn cancel_in_flight_deployments(
             }
         }
 
-        // Mark the deployment as cancelled
-        let mut active: deployments::ActiveModel = deployment.into();
-        active.state = Set("cancelled".to_string());
-        active.cancelled_reason = Set(Some(
-            "Superseded by a newer deployment for this environment".to_string(),
-        ));
-        active.finished_at = Set(Some(chrono::Utc::now()));
-        active.updated_at = Set(chrono::Utc::now());
-
-        active.update(transaction).await.map_err(|error| {
-            JobProcessorError::DeploymentCreationFailed {
+        // Mark the deployment as cancelled, unless it ended since it was read.
+        let superseded = supersede::cancel_if_in_flight(transaction, deployment_id)
+            .await
+            .map_err(|error| JobProcessorError::DeploymentCreationFailed {
                 project_id,
                 environment_id,
                 operation: "cancel superseded generation before creating",
                 reason: format!("deployment {deployment_id}: {error}"),
-            }
-        })?;
+            })?;
+        if !superseded {
+            continue;
+        }
 
         info!(
             "Cancelled deployment {} (superseded) for environment {}",
@@ -3279,6 +3251,7 @@ mod tests {
             docker_socket_mounted: false,
             runs_as_root: false,
             image_user: None,
+            resolved_image: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
@@ -3378,338 +3351,6 @@ mod tests {
         let mut active: environments::ActiveModel = environment.into();
         active.current_deployment_id = Set(Some(deployment_id));
         active.update(db).await.expect("set current deployment");
-    }
-
-    /// An environment that follows an image, with one attempt decided over
-    /// its newest deployment.
-    async fn seed_image_attempt(
-        db: &DbConnection,
-        project_id: i32,
-        environment_id: i32,
-        baseline: i32,
-    ) -> (i32, uuid::Uuid) {
-        let attempt_id = uuid::Uuid::new_v4();
-        let source = temps_entities::environment_image_sources::ActiveModel {
-            project_id: Set(project_id),
-            environment_id: Set(environment_id),
-            registry_host: Set("ghcr.io".to_string()),
-            repository: Set("org/app".to_string()),
-            policy: Set("tag".to_string()),
-            tag: Set(Some("latest".to_string())),
-            attempt_id: Set(Some(attempt_id)),
-            attempt_baseline_deployment_id: Set(Some(baseline)),
-            ..Default::default()
-        }
-        .insert(db)
-        .await
-        .expect("insert image source");
-        (source.id, attempt_id)
-    }
-
-    /// Deliver the job of an attempt, as the queue consumer does.
-    async fn deliver_attempt(
-        db: &DbConnection,
-        project_id: i32,
-        environment_id: i32,
-        source_id: i32,
-        attempt_id: uuid::Uuid,
-        slug: &str,
-    ) -> DeploymentCreationOutcome {
-        let job = temps_core::DeployImageRequestedJob {
-            project_id,
-            target_environment_id: Some(environment_id),
-            image_ref: "ghcr.io/org/app@sha256:abc".to_string(),
-            health_check_path: None,
-            command: None,
-            recovery_of_deployment_id: None,
-            docker_socket_authorized: false,
-            image_automation: Some(temps_core::ImageAutomationTrigger {
-                source_id,
-                tag: "latest".to_string(),
-                digest: "sha256:abc".to_string(),
-                attempt_id: Some(attempt_id),
-            }),
-        };
-        // Every delivery is its own queue row: only the attempt is shared.
-        let durable_job_id = Some(uuid::Uuid::new_v4());
-        let mut model = generation_model(
-            project_id,
-            environment_id,
-            slug,
-            "pending",
-            "unused",
-            Utc::now(),
-        );
-        model.context_vars = Set(Some(
-            crate::services::image_trigger_context::image_deployment_trigger_context(
-                &job,
-                durable_job_id,
-            ),
-        ));
-        JobProcessorService::create_deployment_with_generation_fence(
-            db,
-            project_id,
-            environment_id,
-            None,
-            image_deployment_duplicate_key(&job, durable_job_id),
-            model,
-        )
-        .await
-        .expect("fence the image update")
-    }
-
-    /// ADR-140 D11 and D12: however often the job of an attempt arrives, it
-    /// becomes one deployment, and a failover in between does not stop it.
-    #[tokio::test]
-    async fn test_image_source_attempt_becomes_one_deployment() {
-        if !database_integration_tests_available().await {
-            eprintln!("Docker unavailable; skipping image source attempt test");
-            return;
-        }
-        let test_db = TestDatabase::with_migrations()
-            .await
-            .expect("create test database");
-        let db = test_db.connection_arc();
-        let (project_id, environment_id) = setup_git_push_test_data(db.as_ref())
-            .await
-            .expect("seed project and environment");
-        let (source_id, attempt_id) =
-            seed_image_attempt(db.as_ref(), project_id, environment_id, 0).await;
-        let mut recovery = generation_model(
-            project_id,
-            environment_id,
-            "recovery",
-            "completed",
-            "recovered",
-            Utc::now(),
-        );
-        recovery.context_vars = Set(Some(serde_json::json!({"trigger": "failover_recovery"})));
-        recovery
-            .insert(db.as_ref())
-            .await
-            .expect("insert recovery deployment");
-
-        let deliver = |slug: &'static str| {
-            let db = db.clone();
-            async move {
-                deliver_attempt(
-                    db.as_ref(),
-                    project_id,
-                    environment_id,
-                    source_id,
-                    attempt_id,
-                    slug,
-                )
-                .await
-            }
-        };
-        let (first, second) = tokio::join!(deliver("update-1"), deliver("update-2"));
-
-        let created: Vec<i32> = [&first, &second]
-            .into_iter()
-            .filter_map(|outcome| match outcome {
-                DeploymentCreationOutcome::Created { deployment, .. } => Some(deployment.id),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(created.len(), 1, "one attempt, one deployment");
-        assert!([first, second].iter().any(|outcome| matches!(
-            outcome,
-            DeploymentCreationOutcome::Duplicate { deployment_id, .. }
-                if *deployment_id == created[0]
-        )));
-
-        // It finished; a very late second delivery still creates nothing.
-        db.execute(Statement::from_string(
-            DatabaseBackend::Postgres,
-            format!(
-                "UPDATE deployments SET state = 'completed' WHERE id = {}",
-                created[0]
-            ),
-        ))
-        .await
-        .expect("finish the update");
-        assert!(matches!(
-            deliver("update-3").await,
-            DeploymentCreationOutcome::Duplicate { .. }
-        ));
-
-        // A restart cut it short instead, and a failover recovered what ran
-        // before. The recovery is nobody's decision, so the update goes ahead.
-        db.execute_unprepared(&format!(
-            "UPDATE deployments SET state = 'failed', \
-                 cancelled_reason = '{CONTROL_PLANE_RESTART_FAILED_REASON}' WHERE id = {}",
-            created[0]
-        ))
-        .await
-        .expect("interrupt the update");
-        let mut later_recovery = generation_model(
-            project_id,
-            environment_id,
-            "later-recovery",
-            "completed",
-            "recovered",
-            Utc::now(),
-        );
-        later_recovery.context_vars =
-            Set(Some(serde_json::json!({"trigger": "failover_recovery"})));
-        later_recovery
-            .insert(db.as_ref())
-            .await
-            .expect("insert later recovery");
-        assert!(matches!(
-            deliver("update-4").await,
-            DeploymentCreationOutcome::Created { .. }
-        ));
-    }
-
-    /// ADR-140 D11: an update that waited in the queue does not undo what a
-    /// person did meanwhile.
-    #[tokio::test]
-    async fn test_queued_image_update_is_dropped_once_somebody_decided_otherwise() {
-        if !database_integration_tests_available().await {
-            eprintln!("Docker unavailable; skipping stale image update test");
-            return;
-        }
-        let test_db = TestDatabase::with_migrations()
-            .await
-            .expect("create test database");
-        let db = test_db.connection_arc();
-        let (project_id, environment_id) = setup_git_push_test_data(db.as_ref())
-            .await
-            .expect("seed project and environment");
-        let (source_id, attempt_id) =
-            seed_image_attempt(db.as_ref(), project_id, environment_id, 0).await;
-
-        for (what, change, undo) in [
-            (
-                "is paused",
-                "UPDATE environment_image_sources SET paused = true",
-                "UPDATE environment_image_sources SET paused = false",
-            ),
-            (
-                "was changed",
-                "UPDATE environment_image_sources \
-                 SET attempt_id = '00000000-0000-0000-0000-000000000001'",
-                "",
-            ),
-        ] {
-            db.execute_unprepared(change).await.expect(what);
-            let outcome = deliver_attempt(
-                db.as_ref(),
-                project_id,
-                environment_id,
-                source_id,
-                attempt_id,
-                "stale",
-            )
-            .await;
-            assert!(
-                matches!(
-                    &outcome,
-                    DeploymentCreationOutcome::StaleAutomation { reason } if reason.contains(what)
-                ),
-                "the source {what}"
-            );
-            if undo.is_empty() {
-                db.execute_unprepared(&format!(
-                    "UPDATE environment_image_sources SET attempt_id = '{attempt_id}'"
-                ))
-                .await
-                .expect("restore attempt");
-            } else {
-                db.execute_unprepared(undo).await.expect("undo");
-            }
-        }
-
-        // The deployment the environment runs, paused since: starting the
-        // update would bring back what a person stopped. Pausing adds no
-        // deployment, so nothing newer gives it away.
-        let paused = generation_model(
-            project_id,
-            environment_id,
-            "paused",
-            "paused",
-            "running-before",
-            Utc::now(),
-        )
-        .insert(db.as_ref())
-        .await
-        .expect("insert paused deployment");
-        set_current_deployment(db.as_ref(), environment_id, paused.id).await;
-        db.execute_unprepared(&format!(
-            "UPDATE environment_image_sources SET attempt_baseline_deployment_id = {}",
-            paused.id
-        ))
-        .await
-        .expect("decide the attempt over the paused deployment");
-        let outcome = deliver_attempt(
-            db.as_ref(),
-            project_id,
-            environment_id,
-            source_id,
-            attempt_id,
-            "stale",
-        )
-        .await;
-        assert!(matches!(
-            &outcome,
-            DeploymentCreationOutcome::StaleAutomation { reason }
-                if reason.contains(&format!("deployment {} is paused", paused.id))
-        ));
-        db.execute_unprepared("UPDATE deployments SET state = 'completed' WHERE state = 'paused'")
-            .await
-            .expect("resume");
-
-        // A rollback, still rolling out, and any other deployment.
-        let rollback = generation_model(
-            project_id,
-            environment_id,
-            "rollback",
-            "running",
-            "rolled-back",
-            Utc::now(),
-        )
-        .insert(db.as_ref())
-        .await
-        .expect("insert rollback");
-        let outcome = deliver_attempt(
-            db.as_ref(),
-            project_id,
-            environment_id,
-            source_id,
-            attempt_id,
-            "stale",
-        )
-        .await;
-        assert!(matches!(
-            &outcome,
-            DeploymentCreationOutcome::StaleAutomation { reason }
-                if reason.contains(&rollback.id.to_string())
-        ));
-        let state = deployments::Entity::find_by_id(rollback.id)
-            .one(db.as_ref())
-            .await
-            .expect("reload rollback")
-            .expect("rollback exists")
-            .state;
-        assert_eq!(state, "running", "the rollback was not cancelled");
-
-        db.execute_unprepared("DELETE FROM environment_image_sources")
-            .await
-            .expect("remove source");
-        assert!(matches!(
-            deliver_attempt(
-                db.as_ref(),
-                project_id,
-                environment_id,
-                source_id,
-                attempt_id,
-                "stale",
-            )
-            .await,
-            DeploymentCreationOutcome::StaleAutomation { reason } if reason.contains("removed")
-        ));
     }
 
     /// A recovery queued before its source was paused finds it paused when
@@ -3933,9 +3574,6 @@ mod tests {
             DeploymentCreationOutcome::StaleRecovery { .. } => {
                 panic!("current recovery source must not be stale")
             }
-            DeploymentCreationOutcome::StaleAutomation { reason } => {
-                panic!("not an image source attempt: {reason}")
-            }
         };
         assert_ne!(recovery.id, source.id);
         assert_eq!(recovery.state, "pending");
@@ -4016,9 +3654,6 @@ mod tests {
             ),
             DeploymentCreationOutcome::StaleRecovery { .. } => {
                 panic!("current recovery source must not be stale")
-            }
-            DeploymentCreationOutcome::StaleAutomation { reason } => {
-                panic!("not an image source attempt: {reason}")
             }
         };
         assert_ne!(recovery.id, source.id);
@@ -4331,9 +3966,6 @@ mod tests {
             DeploymentCreationOutcome::StaleRecovery { .. } => {
                 panic!("ordinary image redeploy cannot be stale recovery")
             }
-            DeploymentCreationOutcome::StaleAutomation { reason } => {
-                panic!("not an image source attempt: {reason}")
-            }
         };
         assert_ne!(created.id, obsolete.id);
         assert_eq!(created.state, "pending");
@@ -4564,9 +4196,6 @@ mod tests {
             DeploymentCreationOutcome::StaleRecovery { .. } => {
                 panic!("ordinary Git delivery cannot be stale recovery")
             }
-            DeploymentCreationOutcome::StaleAutomation { reason } => {
-                panic!("not an image source attempt: {reason}")
-            }
         }
         let rows = deployments::Entity::find()
             .filter(deployments::Column::EnvironmentId.eq(environment_id))
@@ -4652,9 +4281,6 @@ mod tests {
             DeploymentCreationOutcome::StaleRecovery { .. } => {
                 panic!("ordinary durable replay cannot be stale recovery")
             }
-            DeploymentCreationOutcome::StaleAutomation { reason } => {
-                panic!("not an image source attempt: {reason}")
-            }
         };
         assert_ne!(replayed.id, interrupted.id);
         assert_eq!(replayed.state, "pending");
@@ -4693,9 +4319,6 @@ mod tests {
             ),
             DeploymentCreationOutcome::StaleRecovery { .. } => {
                 panic!("ordinary durable replay cannot be stale recovery")
-            }
-            DeploymentCreationOutcome::StaleAutomation { reason } => {
-                panic!("not an image source attempt: {reason}")
             }
         }
         let rows = deployments::Entity::find()
@@ -4896,9 +4519,6 @@ mod tests {
             DeploymentCreationOutcome::StaleRecovery { .. } => {
                 panic!("ordinary durable replay cannot be stale recovery")
             }
-            DeploymentCreationOutcome::StaleAutomation { reason } => {
-                panic!("not an image source attempt: {reason}")
-            }
         }
     }
 
@@ -4991,9 +4611,6 @@ mod tests {
                 DeploymentCreationOutcome::StaleRecovery { .. } => {
                     panic!("ordinary durable replay cannot be failover recovery")
                 }
-                DeploymentCreationOutcome::StaleAutomation { reason } => {
-                    panic!("not an image source attempt: {reason}")
-                }
             }
         }
     }
@@ -5085,9 +4702,6 @@ mod tests {
                 DeploymentCreationOutcome::StaleRecovery { .. } => {
                     panic!("ordinary durable replay cannot be failover recovery")
                 }
-                DeploymentCreationOutcome::StaleAutomation { reason } => {
-                    panic!("not an image source attempt: {reason}")
-                }
             }
         }
     }
@@ -5160,9 +4774,6 @@ mod tests {
             ),
             DeploymentCreationOutcome::StaleRecovery { .. } => {
                 panic!("ordinary durable replay cannot be stale recovery")
-            }
-            DeploymentCreationOutcome::StaleAutomation { reason } => {
-                panic!("not an image source attempt: {reason}")
             }
         }
         let count = deployments::Entity::find()
@@ -5934,6 +5545,99 @@ mod tests {
         Ok(())
     }
 
+    /// A newer push supersedes the deployments it read as in flight. One
+    /// that failed in between (its failure written but not yet committed
+    /// when the supersession read it) keeps `failed` and its reason, and no
+    /// `DeploymentCancelled` is returned for it; the one still running next
+    /// to it is cancelled and announced.
+    #[tokio::test]
+    async fn superseding_a_deployment_that_just_failed_keeps_it_failed_and_announces_nothing(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use sea_orm::TransactionTrait;
+
+        if !database_integration_tests_available().await {
+            eprintln!("Docker unavailable; skipping deployment supersession integration test");
+            return Ok(());
+        }
+
+        let test_db = TestDatabase::with_migrations().await?;
+        let db = test_db.connection_arc();
+        let (deployment_id, _) = setup_test_data(db.as_ref()).await?;
+        let deployment = deployments::Entity::find_by_id(deployment_id)
+            .one(db.as_ref())
+            .await?
+            .ok_or("deployment should exist")?;
+        let mut running: deployments::ActiveModel = deployment.into();
+        running.state = Set("running".to_string());
+        let deployment = running.update(db.as_ref()).await?;
+        let still_running = generation_model(
+            deployment.project_id,
+            deployment.environment_id,
+            "still-running",
+            "running",
+            "1111111",
+            Utc::now(),
+        )
+        .insert(db.as_ref())
+        .await?;
+
+        // The failure, written but not yet committed: the supersession
+        // still reads `running`, and its own write waits for this one.
+        let failing = db.begin().await?;
+        let mut failed: deployments::ActiveModel = deployment.clone().into();
+        failed.state = Set("failed".to_string());
+        failed.cancelled_reason = Set(Some("Deploy failed: container exited".to_string()));
+        failed.update(&failing).await?;
+
+        let superseding = db.begin().await?;
+        let supersession = cancel_in_flight_deployments(
+            &superseding,
+            deployment.project_id,
+            deployment.environment_id,
+            None,
+        );
+        let failure_commits = async {
+            tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+            failing.commit().await
+        };
+        let (events, committed) = tokio::join!(supersession, failure_commits);
+        committed?;
+        let events = events?;
+        superseding.commit().await?;
+
+        let cancelled_ids: Vec<i32> = events
+            .iter()
+            .filter_map(|event| match event {
+                Job::DeploymentCancelled(event) => Some(event.deployment_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            cancelled_ids,
+            vec![still_running.id],
+            "only the deployment that was cancelled is announced"
+        );
+        let persisted = deployments::Entity::find_by_id(deployment.id)
+            .one(db.as_ref())
+            .await?
+            .ok_or("failed deployment disappeared")?;
+        assert_eq!(persisted.state, "failed");
+        assert_eq!(
+            persisted.cancelled_reason.as_deref(),
+            Some("Deploy failed: container exited")
+        );
+        let superseded = deployments::Entity::find_by_id(still_running.id)
+            .one(db.as_ref())
+            .await?
+            .ok_or("running deployment disappeared")?;
+        assert_eq!(superseded.state, "cancelled");
+        assert_eq!(
+            superseded.cancelled_reason.as_deref(),
+            Some("Superseded by a newer deployment for this environment")
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn deployment_admission_is_atomic_with_owner_and_state_fences(
     ) -> Result<(), Box<dyn std::error::Error>> {
@@ -6596,7 +6300,7 @@ mod tests {
         let production_env = production_env.insert(db.as_ref()).await?;
 
         // Test finding environment for "main" branch
-        let found_envs = find_environments_for_branch(db.clone(), &project, Some("main")).await?;
+        let found_envs = find_environments_for_branch(db.clone(), &project, "main").await?;
 
         assert_eq!(found_envs.len(), 1, "exactly one env matches branch 'main'");
         let found_env = &found_envs[0];
@@ -6766,8 +6470,7 @@ mod tests {
         let preview_env = preview_env.insert(db.as_ref()).await?;
 
         // Test finding environment for "feature-auth" branch (no exact match)
-        let found_envs =
-            find_environments_for_branch(db.clone(), &project, Some("feature-auth")).await?;
+        let found_envs = find_environments_for_branch(db.clone(), &project, "feature-auth").await?;
 
         assert!(
             found_envs.is_empty(),
@@ -6829,8 +6532,7 @@ mod tests {
             .await?;
         assert!(preview_before.is_none(), "Preview should not exist yet");
 
-        let found_envs =
-            find_environments_for_branch(db.clone(), &project, Some("feature-xyz")).await?;
+        let found_envs = find_environments_for_branch(db.clone(), &project, "feature-xyz").await?;
         assert!(found_envs.is_empty(), "an unmatched branch deploys nowhere");
 
         let preview_after = temps_entities::environments::Entity::find()
@@ -6887,12 +6589,12 @@ mod tests {
         let _production_env = _production_env.insert(db.as_ref()).await?;
 
         for branch in ["feature-auth", "feature-payments", "bugfix-login"] {
-            let envs = find_environments_for_branch(db.clone(), &project, Some(branch)).await?;
+            let envs = find_environments_for_branch(db.clone(), &project, branch).await?;
             assert!(envs.is_empty(), "branch '{branch}' must deploy nowhere");
         }
 
         // The tracked branch still deploys to its environment.
-        let main = find_environments_for_branch(db.clone(), &project, Some("main")).await?;
+        let main = find_environments_for_branch(db.clone(), &project, "main").await?;
         assert_eq!(main.len(), 1);
         assert_eq!(main[0].name, "Production");
 
@@ -6901,72 +6603,6 @@ mod tests {
             .all(db.as_ref())
             .await?;
         assert_eq!(all_envs.len(), 1, "no environment was created");
-
-        Ok(())
-    }
-
-    /// Test that when no branch is provided, first environment is used
-    #[tokio::test]
-    async fn test_find_environment_no_branch_uses_first() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let test_db = TestDatabase::with_migrations().await?;
-        let db = test_db.connection_arc();
-
-        // Create test project
-        let project = temps_entities::projects::ActiveModel {
-            name: Set("No Branch Test".to_string()),
-            slug: Set("no-branch-test".to_string()),
-            repo_owner: Set("test-owner".to_string()),
-            repo_name: Set("test-repo".to_string()),
-            git_provider_connection_id: Set(Some(1)),
-            preset: Set(Preset::NextJs),
-            directory: Set("/".to_string()),
-            created_at: Set(Utc::now()),
-            updated_at: Set(Utc::now()),
-            deleted_at: Set(None),
-            is_deleted: Set(false),
-            is_public_repo: Set(false),
-            git_url: Set(None),
-            main_branch: Set("main".to_string()),
-            ..Default::default()
-        };
-        let project = project.insert(db.as_ref()).await?;
-
-        // Create multiple environments
-        let env1 = temps_entities::environments::ActiveModel {
-            project_id: Set(project.id),
-            name: Set("Production".to_string()),
-            slug: Set("production".to_string()),
-            host: Set("production.example.com".to_string()),
-            branch: Set(Some("main".to_string())),
-            upstreams: Set(UpstreamList::default()),
-            subdomain: Set("production.example.com".to_string()),
-            created_at: Set(Utc::now()),
-            updated_at: Set(Utc::now()),
-            ..Default::default()
-        };
-        let env1 = env1.insert(db.as_ref()).await?;
-
-        let _env2 = temps_entities::environments::ActiveModel {
-            project_id: Set(project.id),
-            name: Set("Staging".to_string()),
-            slug: Set("staging".to_string()),
-            host: Set("staging.example.com".to_string()),
-            branch: Set(Some("develop".to_string())),
-            upstreams: Set(UpstreamList::default()),
-            subdomain: Set("staging.example.com".to_string()),
-            created_at: Set(Utc::now()),
-            updated_at: Set(Utc::now()),
-            ..Default::default()
-        };
-        let _env2 = _env2.insert(db.as_ref()).await?;
-
-        // Test finding environment with no branch specified
-        let found_envs = find_environments_for_branch(db.clone(), &project, None).await?;
-
-        // Should return the first environment (by database order)
-        assert_eq!(found_envs.len(), 1, "no branch → single first env");
-        assert_eq!(found_envs[0].id, env1.id);
 
         Ok(())
     }
@@ -7031,8 +6667,7 @@ mod tests {
         let _production_env = _production_env.insert(db.as_ref()).await?;
 
         // The deleted environment is not a match, and previews are disabled.
-        let found_envs =
-            find_environments_for_branch(db.clone(), &project, Some("feature-test")).await?;
+        let found_envs = find_environments_for_branch(db.clone(), &project, "feature-test").await?;
         assert!(
             found_envs.is_empty(),
             "a deleted environment must not receive the push"
@@ -7117,7 +6752,7 @@ mod tests {
         // What the project currently says every preview receives.
         let policy = new_var("PREVIEW_API_URL", true).insert(db.as_ref()).await?;
 
-        let found = find_environments_for_branch(db.clone(), &project, Some("feature-x")).await?;
+        let found = find_environments_for_branch(db.clone(), &project, "feature-x").await?;
         assert_eq!(found.len(), 1);
         let preview = &found[0];
         assert_ne!(

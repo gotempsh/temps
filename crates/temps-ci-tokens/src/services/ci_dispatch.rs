@@ -1636,6 +1636,7 @@ mod tests {
                 env: vec!["SYNTHETIC_VALUE=do-not-persist".into()],
                 ..Default::default()
             }),
+            repo_digests: Vec::new(),
         }
     }
     #[derive(Default)]

@@ -126,12 +126,13 @@ pub struct ImageAutomationTrigger {
     pub tag: String,
     /// The manifest digest that tag resolved to (`sha256:...`).
     pub digest: String,
-    /// The source's attempt this job was sent for. The consumer creates one
-    /// deployment per attempt, and none once the source or its environment
-    /// moved on. `None` on a job queued before the field existed, which is
-    /// deployed as any other image job.
-    #[serde(default)]
-    pub attempt_id: Option<uuid::Uuid>,
+    /// Which attempt of the source this is
+    /// (`environment_image_sources.last_attempt_seq` when it was recorded).
+    /// The consumer creates the deployment only while this is still the
+    /// source's latest attempt: a request delivered late, after a newer scan
+    /// attempted another digest or the operator changed what is followed,
+    /// creates nothing.
+    pub attempt: i64,
 }
 
 /// Request to deploy a prebuilt Docker image to a project (no build step).
@@ -160,6 +161,13 @@ pub struct DeployImageRequestedJob {
     /// See [`GitPushEventJob::recovery_of_deployment_id`].
     #[serde(default)]
     pub recovery_of_deployment_id: Option<i32>,
+    /// The deployment whose running workload this one moves to another node,
+    /// after a drain or the loss of its node. The consumer deploys the exact
+    /// image that deployment recorded, not what the tag names by now.
+    /// `None` for a request to deploy an image, and in a job queued before
+    /// this field existed.
+    #[serde(default)]
+    pub continues_deployment_id: Option<i32>,
     /// Whether the principal that asked for this deployment was allowed to
     /// deploy a project holding host Docker access (ADR 045).
     ///
@@ -903,29 +911,21 @@ mod tests {
             source_id: 3,
             tag: "v1.4.0".to_string(),
             digest: "sha256:abc".to_string(),
-            attempt_id: None,
+            attempt: 12,
         };
         let job: DeployImageRequestedJob = serde_json::from_value(serde_json::json!({
             "project_id": 42,
             "image_ref": "ghcr.io/org/app@sha256:abc",
-            "image_automation": { "source_id": 3, "tag": "v1.4.0", "digest": "sha256:abc" }
+            "image_automation": {
+                "source_id": 3, "tag": "v1.4.0", "digest": "sha256:abc", "attempt": 12
+            }
         }))
         .expect("payload");
 
-        assert_eq!(
-            job.image_automation,
-            Some(trigger),
-            "a scan's job queued before attempts were numbered still deserializes"
-        );
+        assert_eq!(job.image_automation, Some(trigger));
         let written = serde_json::to_value(&job).expect("json");
         assert_eq!(written["image_automation"]["source_id"], 3);
-
-        let attempt = uuid::Uuid::from_u128(7);
-        let numbered: ImageAutomationTrigger = serde_json::from_value(serde_json::json!({
-            "source_id": 3, "tag": "v1.4.0", "digest": "sha256:abc", "attempt_id": attempt
-        }))
-        .expect("payload");
-        assert_eq!(numbered.attempt_id, Some(attempt));
+        assert_eq!(written["image_automation"]["attempt"], 12);
     }
 
     #[test]

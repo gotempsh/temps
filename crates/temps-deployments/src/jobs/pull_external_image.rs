@@ -19,8 +19,15 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use temps_core::DockerHandle;
 use temps_deployment_logs::{LogLevel, LogService};
-use tracing::{debug, error, info};
-use url::Url;
+use temps_docker_util::image_reference::{
+    digest_from_pull_status, digest_in_repository, ImageReference,
+};
+use tracing::{debug, error, info, warn};
+
+/// Output naming the image by the digest that was pulled
+/// (`registry/repository@sha256:…`). Absent when no digest is known, or when
+/// the pull was left to a worker.
+pub const RESOLVED_IMAGE_OUTPUT: &str = "resolved_image";
 
 /// Output from PullExternalImageJob
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +77,9 @@ pub struct PullExternalImageJob {
     job_id: String,
     /// External image reference (e.g., "ghcr.io/org/app:v1.0")
     image_ref: String,
+    /// The digest reference an earlier deployment recorded for `image_ref`,
+    /// when this one moves it to another node: pulled instead of the tag.
+    recorded_image: Option<String>,
     /// Optional external image ID (from external_images table)
     external_image_id: Option<i32>,
     /// Process-wide Docker handle. Resolved lazily in `execute`, so this job
@@ -83,7 +93,7 @@ pub struct PullExternalImageJob {
     log_id: Option<String>,
     /// Optional registry credentials for private registries.
     /// When set, passed as the X-Registry-Auth header to the Docker daemon.
-    registry_credentials: Option<DockerCredentials>,
+    pub(crate) registry_credentials: Option<DockerCredentials>,
 }
 
 impl std::fmt::Debug for PullExternalImageJob {
@@ -93,6 +103,18 @@ impl std::fmt::Debug for PullExternalImageJob {
             .field("image_ref", &self.image_ref)
             .field("external_image_id", &self.external_image_id)
             .finish()
+    }
+}
+
+/// A registry login in the form a worker's agent takes it.
+pub(crate) fn remote_pull_credentials(
+    credentials: temps_registry_logins::RegistryCredentials,
+) -> temps_deployer::remote::RemotePullCredentials {
+    temps_deployer::remote::RemotePullCredentials {
+        username: Some(credentials.username),
+        password: Some(credentials.password.expose().to_string()),
+        identity_token: None,
+        server_address: Some(credentials.server_address),
     }
 }
 
@@ -106,12 +128,25 @@ impl PullExternalImageJob {
         Self {
             job_id,
             image_ref,
+            recorded_image: None,
             external_image_id,
             docker_handle,
             log_service: None,
             log_id: None,
             registry_credentials: None,
         }
+    }
+
+    /// Pull `recorded_image` rather than what the tag names today.
+    pub fn with_recorded_image(mut self, recorded_image: Option<String>) -> Self {
+        self.recorded_image = recorded_image;
+        self
+    }
+
+    /// The parsed image to pull, `None` when only Docker can make sense of
+    /// the reference.
+    fn wanted_image(&self) -> Option<ImageReference> {
+        ImageReference::parse(self.recorded_image.as_ref().unwrap_or(&self.image_ref)).ok()
     }
 
     pub fn with_log_service(mut self, log_service: Arc<LogService>, log_id: String) -> Self {
@@ -126,7 +161,7 @@ impl PullExternalImageJob {
     }
 
     /// Extract the explicit registry host from an image reference.
-    pub(crate) fn registry_from_image_ref(image_ref: &str) -> Option<String> {
+    fn registry_from_image_ref(image_ref: &str) -> Option<String> {
         let image_name = Self::image_name_without_tag(image_ref);
         let registry = image_name.split('/').next()?;
 
@@ -134,26 +169,6 @@ impl PullExternalImageJob {
             Some(registry.to_ascii_lowercase())
         } else {
             None
-        }
-    }
-
-    /// Normalize a configured registry URL to the host[:port] Docker uses.
-    pub(crate) fn registry_host_from_url(registry_url: &str) -> Option<String> {
-        let registry_url = registry_url.trim();
-        if registry_url.is_empty() {
-            return None;
-        }
-
-        let parsed = if registry_url.contains("://") {
-            Url::parse(registry_url).ok()?
-        } else {
-            Url::parse(&format!("https://{registry_url}")).ok()?
-        };
-
-        let host = parsed.host_str()?.to_ascii_lowercase();
-        match parsed.port() {
-            Some(port) => Some(format!("{host}:{port}")),
-            None => Some(host),
         }
     }
 
@@ -218,7 +233,15 @@ impl PullExternalImageJob {
         context.set_output(&self.job_id, "image_id", "")?;
         context.set_output(&self.job_id, "size_bytes", 0u64)?;
         context.set_output(&self.job_id, "tag", tag)?;
-        context.set_output(&self.job_id, "digest", &None::<String>)?;
+        let wanted = self.wanted_image();
+        context.set_output(
+            &self.job_id,
+            "digest",
+            wanted.as_ref().and_then(ImageReference::digest),
+        )?;
+        if let Some(pinned) = wanted.as_ref().and_then(ImageReference::pinned) {
+            context.set_output(&self.job_id, RESOLVED_IMAGE_OUTPUT, pinned)?;
+        }
         // Also store as image_tag for compatibility with DeployImageJob
         context.set_output(&self.job_id, "image_tag", &self.image_ref)?;
         // Lets downstream jobs and anyone reading the workflow context tell
@@ -256,6 +279,12 @@ impl WorkflowTask for PullExternalImageJob {
 
     async fn execute(&self, mut context: WorkflowContext) -> Result<JobResult, WorkflowError> {
         let (registry, _image_name, tag) = self.parse_image_ref();
+
+        let wanted = self.wanted_image();
+        let pull_reference = wanted
+            .as_ref()
+            .map(ImageReference::pull_reference)
+            .unwrap_or_else(|| self.image_ref.clone());
 
         // No local daemon: caching the image here would be pointless even if
         // it were possible. A process with no Docker daemon cannot host the
@@ -296,7 +325,7 @@ impl WorkflowTask for PullExternalImageJob {
 
         // Pull the image using Docker daemon
         let create_image_options = CreateImageOptionsBuilder::new()
-            .from_image(&self.image_ref)
+            .from_image(&pull_reference)
             .build();
 
         let mut stream = docker.create_image(
@@ -306,6 +335,7 @@ impl WorkflowTask for PullExternalImageJob {
         );
 
         let mut pull_succeeded = false;
+        let mut pulled_digest: Option<String> = None;
         let mut last_error: Option<String> = None;
 
         while let Some(result) = stream.next().await {
@@ -345,6 +375,9 @@ impl WorkflowTask for PullExternalImageJob {
                         if status.contains("Digest:") || status.contains("Status:") {
                             pull_succeeded = true;
                         }
+                        if let Some(digest) = digest_from_pull_status(status) {
+                            pulled_digest = Some(digest.to_string());
+                        }
                     }
                 }
                 Err(e) => {
@@ -375,23 +408,59 @@ impl WorkflowTask for PullExternalImageJob {
         // Inspect the image to get details
         self.log(LogLevel::Info, "🔍 Inspecting image...").await;
 
-        let image_inspect = docker.inspect_image(&self.image_ref).await.map_err(|e| {
-            WorkflowError::JobExecutionFailed(format!(
-                "Failed to inspect image {}: {}",
-                self.image_ref, e
-            ))
-        })?;
+        // By the digest that was pulled: another pull may have moved the tag
+        // in the meantime.
+        let pinned = match (&wanted, &pulled_digest) {
+            (Some(wanted), Some(digest)) => wanted
+                .at_digest(digest)
+                .ok()
+                .and_then(|image| image.pinned()),
+            (Some(wanted), None) => wanted.pinned(),
+            (None, _) => None,
+        };
+        let by_digest = match &pinned {
+            Some(pinned) => docker.inspect_image(pinned).await.ok(),
+            None => None,
+        };
+        let known_by_digest = by_digest.is_some();
+        let image_inspect = match by_digest {
+            Some(image) => image,
+            None => docker.inspect_image(&pull_reference).await.map_err(|e| {
+                WorkflowError::JobExecutionFailed(format!(
+                    "Failed to inspect image {pull_reference}: {e}"
+                ))
+            })?,
+        };
 
         let image_id = image_inspect.id.unwrap_or_default();
         let size_bytes = image_inspect.size.unwrap_or(0) as u64;
 
-        // Extract digest from repo digests
-        let digest = image_inspect
-            .repo_digests
-            .as_ref()
-            .and_then(|digests| digests.first())
-            .and_then(|d| d.rsplit('@').next())
+        let resolved = if known_by_digest {
+            pinned
+        } else {
+            wanted.as_ref().and_then(|wanted| {
+                let listed = image_inspect.repo_digests.as_deref().unwrap_or_default();
+                let digest = digest_in_repository(wanted, listed)?;
+                wanted.at_digest(&digest).ok()?.pinned()
+            })
+        };
+        let digest = resolved
+            .as_deref()
+            .and_then(|resolved| resolved.rsplit('@').next())
             .map(String::from);
+        if resolved.is_none() {
+            warn!(
+                image = %self.image_ref,
+                deployment_id = context.deployment_id,
+                "Docker reported no registry digest for a pulled image; deploying it by tag"
+            );
+            self.log(
+                LogLevel::Warning,
+                "Docker reported no digest for this image. It is deployed by its tag, so a \
+                 later restart on another node may run something else if the tag moves.",
+            )
+            .await;
+        }
 
         self.log(
             LogLevel::Success,
@@ -409,6 +478,9 @@ impl WorkflowTask for PullExternalImageJob {
         context.set_output(&self.job_id, "size_bytes", size_bytes)?;
         context.set_output(&self.job_id, "tag", &tag)?;
         context.set_output(&self.job_id, "digest", &digest)?;
+        if let Some(resolved) = &resolved {
+            context.set_output(&self.job_id, RESOLVED_IMAGE_OUTPUT, resolved)?;
+        }
         // Also store as image_tag for compatibility with DeployImageJob
         context.set_output(&self.job_id, "image_tag", &self.image_ref)?;
 
@@ -421,6 +493,9 @@ impl WorkflowTask for PullExternalImageJob {
         ))
     }
 }
+
+#[cfg(test)]
+mod registry_tests;
 
 #[cfg(test)]
 mod tests {
@@ -486,35 +561,44 @@ mod tests {
         );
     }
 
-    /// An image source deploys `repository@sha256:...` (ADR-140 D3), also
-    /// from a control plane that has no Docker: the worker is told to pull
-    /// exactly that reference.
+    fn output(result: &JobResult, name: &str) -> Option<String> {
+        result
+            .context
+            .get_output("pull_external_image", name)
+            .unwrap()
+    }
+
+    /// A digest needs no lookup, so it is known even when a worker pulls.
     #[tokio::test]
-    async fn a_dockerless_process_hands_a_digest_reference_to_the_worker_unchanged() {
+    async fn a_known_digest_is_reported_without_docker() {
         let digest = format!("sha256:{}", "a".repeat(64));
-        for repository in ["ghcr.io/org/app", "registry.example.com:5000/team/app"] {
-            let pinned = format!("{repository}@{digest}");
+        let pinned = format!("ghcr.io/org/app@{digest}");
+        for (image, recorded, expected) in [
+            (
+                format!("ghcr.io/org/app:v1.0@{digest}"),
+                None,
+                Some(&pinned),
+            ),
+            (
+                "ghcr.io/org/app:v1.0".to_string(),
+                Some(pinned.clone()),
+                Some(&pinned),
+            ),
+            ("ghcr.io/org/app:v1.0".to_string(), None, None),
+        ] {
             let job = PullExternalImageJob::new(
                 "pull_external_image".to_string(),
-                pinned.clone(),
+                image.clone(),
                 None,
                 disabled_handle(),
-            );
+            )
+            .with_recorded_image(recorded);
+            let context = crate::test_utils::create_test_context("run-digest".into(), 1, 1, 1);
 
-            let context = crate::test_utils::create_test_context("run-dockerless".into(), 1, 1, 1);
-            let result = job
-                .execute(context)
-                .await
-                .expect("a deferred pull is not a job error");
+            let result = job.execute(context).await.unwrap();
 
-            assert_eq!(result.status, crate::workflow::JobStatus::Success);
-            let output = |name: &str| {
-                result
-                    .context
-                    .get_output::<String>("pull_external_image", name)
-                    .expect("output")
-            };
-            assert_eq!(output("image_tag"), Some(pinned));
+            assert_eq!(output(&result, "image_tag"), Some(image));
+            assert_eq!(output(&result, RESOLVED_IMAGE_OUTPUT).as_ref(), expected);
         }
     }
 
@@ -598,23 +682,6 @@ mod tests {
         );
         assert_eq!(
             PullExternalImageJob::registry_from_image_ref("nginx:latest"),
-            None
-        );
-    }
-
-    #[test]
-    fn registry_host_from_url_rejects_invalid_urls_and_normalizes_hosts() {
-        assert_eq!(
-            PullExternalImageJob::registry_host_from_url("https://REGISTRY.example.com/v2"),
-            Some("registry.example.com".to_string())
-        );
-        assert_eq!(
-            PullExternalImageJob::registry_host_from_url("registry.example.com:5000"),
-            Some("registry.example.com:5000".to_string())
-        );
-        assert_eq!(PullExternalImageJob::registry_host_from_url(""), None);
-        assert_eq!(
-            PullExternalImageJob::registry_host_from_url("https://"),
             None
         );
     }

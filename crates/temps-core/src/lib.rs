@@ -22,8 +22,10 @@ pub mod client_ip;
 /// The seam the purchase-triggered Cloud telemetry activation crosses
 /// (ADR-042 P3).
 pub mod cloud_telemetry_activation;
+pub mod completed_writes;
 pub mod config;
 pub mod console_startup;
+pub mod credential_limits;
 pub mod crypto;
 pub mod deployment;
 pub mod dns_automation;
@@ -61,6 +63,7 @@ pub mod notifications;
 pub mod nullable;
 pub mod on_demand;
 pub mod openapi;
+pub mod outbound;
 pub mod pagination;
 pub mod payload_blobs;
 pub mod plugin;
@@ -81,7 +84,9 @@ pub mod registry_prefix;
 #[cfg(test)]
 mod release_manifest;
 pub mod request_policy_gate;
+pub mod source_networks;
 pub mod tls_provider;
+pub mod topology;
 pub mod trusted_proxies;
 pub mod tunnel_origin;
 pub mod workflow_ingress;
@@ -107,10 +112,12 @@ pub mod sandbox_runtime;
 pub mod scoped_route_guard;
 pub mod secret_string;
 pub mod secrets_manager;
+pub mod security_events;
 pub mod self_update;
 pub mod sensitive_action;
 pub mod serve_profile;
 pub mod server_public_address;
+pub mod settings_refusal;
 pub mod source_control;
 pub mod source_drop;
 pub mod static_files;
@@ -170,13 +177,17 @@ pub mod workload_api_address;
 // Re-export commonly used types
 pub use audit::*;
 pub use clickhouse_compression::{ClickHouseCompression, ParseClickHouseCompressionError};
-pub use client_ip::resolve_client_ip;
+pub use client_ip::{resolve_client_ip, resolve_client_ip_addr};
 pub use cloud_telemetry_activation::{
     CloudTelemetryActivationTrigger, StartedTelemetryActivation, TelemetryActivationOutcome,
     TelemetryActivationSkipped,
 };
 pub use config::*;
 pub use constants::*;
+pub use credential_limits::{
+    CredentialLimits, CredentialLimitsError, CredentialLimitsProvider, CredentialLimitsSlot,
+    CREDENTIAL_LIMIT_MAX_DAYS, DEFAULT_UNUSED_WARNING_DAYS, ROTATED_WITHOUT_EXPIRY_DAYS,
+};
 pub use deployment::*;
 pub use dns_automation::{
     DnsAutomationDecision, DnsAutomationError, DnsAutomationGate, DnsAutomationGateSlot,

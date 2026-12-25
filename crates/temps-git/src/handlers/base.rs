@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::audit::{
-    AuditContext, GitFilesCommittedAudit, GitProviderCredentialAudit, GitPullRequestOpenedAudit,
-    GitRepositoryCreatedAudit,
+    AuditContext, GitConnectionScopeChangedAudit, GitFilesCommittedAudit,
+    GitProviderCredentialAudit, GitPullRequestOpenedAudit, GitRepositoryCreatedAudit,
 };
 use super::compose_preview_problem::ComposePreviewProblemResponse;
 use super::repositories::{
@@ -16,7 +16,8 @@ use super::types::GitAppState;
 use crate::services::connection_health::ConnectionHealthError;
 use crate::services::git_provider::GitProviderError;
 use crate::services::git_provider_manager::{
-    GitProviderManager, GitProviderManagerError, ProviderCredentialsUpdate,
+    summarize_connection_access, ConnectionAccessError, ConnectionCaller, GitProviderManager,
+    GitProviderManagerError, ProviderCredentialsUpdate, ScopeChangeError, ScopeChanger,
 };
 use crate::services::repository::RepositoryServiceError;
 use crate::services::{
@@ -44,6 +45,7 @@ use tracing::info;
 
 use temps_core::problemdetails::{new as problem_new, Problem};
 use temps_core::UtcDateTime;
+use temps_entities::git_provider_connections::GitConnectionScope;
 use temps_entities::{git_provider_connections, preset::ComposePortMapping};
 use utoipa::ToSchema;
 
@@ -108,6 +110,76 @@ impl From<RepositoryServiceError> for Problem {
     }
 }
 
+// A caller that may not use a connection. `code` lets a client tell an
+// unshared connection from a missing permission without parsing the text.
+impl From<ConnectionAccessError> for Problem {
+    fn from(error: ConnectionAccessError) -> Self {
+        let connection_id = error.connection_id();
+        let detail = error.to_string();
+        match error {
+            ConnectionAccessError::NotFound { .. } => problem_new(StatusCode::NOT_FOUND)
+                .with_title("Connection Not Found")
+                .with_detail(detail)
+                .with_value("code", "connection_not_found")
+                .with_value("connection_id", connection_id),
+            ConnectionAccessError::MissingPermission { permission, .. } => {
+                problem_new(StatusCode::FORBIDDEN)
+                    .with_title("Insufficient Permissions")
+                    .with_detail(detail)
+                    .with_value("code", "missing_permission")
+                    .with_value("connection_id", connection_id)
+                    .with_value("required_permission", permission)
+            }
+            ConnectionAccessError::Inactive { .. } => problem_new(StatusCode::CONFLICT)
+                .with_title("Connection Inactive")
+                .with_detail(detail)
+                .with_value("code", "connection_inactive")
+                .with_value("connection_id", connection_id),
+            ConnectionAccessError::NotShared { owner, .. } => problem_new(StatusCode::FORBIDDEN)
+                .with_title("Connection Not Shared")
+                .with_detail(detail)
+                .with_value("code", "connection_not_shared")
+                .with_value("connection_id", connection_id)
+                .with_value("owner", owner),
+            ConnectionAccessError::Database { .. } => {
+                problem_new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("Database Error")
+                    .with_detail(detail)
+                    .with_value("connection_id", connection_id)
+            }
+        }
+    }
+}
+
+impl From<ScopeChangeError> for Problem {
+    fn from(error: ScopeChangeError) -> Self {
+        let detail = error.to_string();
+        match error {
+            ScopeChangeError::NotFound { connection_id } => problem_new(StatusCode::NOT_FOUND)
+                .with_title("Connection Not Found")
+                .with_detail(detail)
+                .with_value("connection_id", connection_id),
+            ScopeChangeError::OnlyOwnerShares { connection_id }
+            | ScopeChangeError::NotOwnerOrAdmin { connection_id } => {
+                problem_new(StatusCode::FORBIDDEN)
+                    .with_title("Cannot Change Connection Scope")
+                    .with_detail(detail)
+                    .with_value("connection_id", connection_id)
+            }
+            ScopeChangeError::NoOwner { connection_id } => problem_new(StatusCode::CONFLICT)
+                .with_title("Connection Has No Owner")
+                .with_detail(detail)
+                .with_value("connection_id", connection_id),
+            ScopeChangeError::Database { connection_id, .. } => {
+                problem_new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("Database Error")
+                    .with_detail(detail)
+                    .with_value("connection_id", connection_id)
+            }
+        }
+    }
+}
+
 // Convert GitProviderManagerError to Problem Details
 impl From<GitProviderManagerError> for Problem {
     fn from(error: GitProviderManagerError) -> Self {
@@ -123,6 +195,7 @@ impl From<GitProviderManagerError> for Problem {
                     .with_title("Database Error")
                     .with_detail(e.to_string())
             }
+            GitProviderManagerError::ConnectionAccess(e) => Problem::from(e),
             GitProviderManagerError::ProviderError(e) => Problem::from(e),
             GitProviderManagerError::ProviderNotFound(msg) => problem_new(StatusCode::NOT_FOUND)
                 .with_title("Provider Not Found")
@@ -694,10 +767,33 @@ pub struct ConnectionResponse {
     pub last_sync_error: Option<String>,
     #[schema(value_type = Option<String>, format = DateTime)]
     pub last_sync_error_at: Option<UtcDateTime>,
+    /// Who may use the connection: `personal` (only the person who
+    /// connected it) or `team` (everyone on this Temps, within their
+    /// permissions).
+    pub scope: GitConnectionScope,
+    /// What the caller of this request may do through the connection, worked
+    /// out by the same check every use goes through. Show it; don't re-derive
+    /// it.
+    pub access: ConnectionAccessResponse,
+    /// The person who connected it, when it is shared with the team; null
+    /// for a personal connection or one nobody connected.
+    pub shared_by: Option<String>,
+    /// The person who connected it, by name; null when nobody did (an
+    /// installation created without a signed-in user) or the user is gone.
+    pub owner_name: Option<String>,
     #[schema(value_type = String, format = DateTime)]
     pub created_at: UtcDateTime,
     #[schema(value_type = String, format = DateTime)]
     pub updated_at: UtcDateTime,
+}
+
+/// What the caller may do through a connection.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
+pub struct ConnectionAccessResponse {
+    /// May read repositories through it (copy, deploy, attach to a project).
+    pub read: bool,
+    /// May change repositories through it (create, commit, open pull requests).
+    pub write: bool,
 }
 
 fn has_authenticated_credentials(
@@ -708,8 +804,20 @@ fn has_authenticated_credentials(
         || installation_id.is_some_and(|value| !value.trim().is_empty())
 }
 
-impl From<git_provider_connections::Model> for ConnectionResponse {
-    fn from(conn: git_provider_connections::Model) -> Self {
+impl ConnectionResponse {
+    /// The connection as `caller` sees it. `owner_names` maps user ids to
+    /// display names ([`GitProviderManager::user_names`]).
+    pub fn for_caller(
+        conn: git_provider_connections::Model,
+        caller: &ConnectionCaller,
+        owner_names: &HashMap<i32, String>,
+    ) -> Self {
+        let access = summarize_connection_access(&conn, caller);
+        let owner_name = conn.owner_id().and_then(|id| owner_names.get(&id).cloned());
+        let shared_by = match conn.scope {
+            GitConnectionScope::Team => owner_name.clone(),
+            GitConnectionScope::Personal => None,
+        };
         let has_authenticated_credentials = has_authenticated_credentials(
             conn.access_token.as_deref(),
             conn.installation_id.as_deref(),
@@ -733,10 +841,123 @@ impl From<git_provider_connections::Model> for ConnectionResponse {
             consecutive_health_failures: conn.consecutive_health_failures,
             last_sync_error: conn.last_sync_error,
             last_sync_error_at: conn.last_sync_error_at,
+            scope: conn.scope,
+            access: ConnectionAccessResponse {
+                read: access.read,
+                write: access.write,
+            },
+            shared_by,
+            owner_name,
             created_at: conn.created_at,
             updated_at: conn.updated_at,
         }
     }
+}
+
+/// `connections` as `auth` sees them, with every owner's name read in one
+/// query.
+pub(crate) async fn connection_responses(
+    manager: &GitProviderManager,
+    auth: &temps_auth::AuthContext,
+    connections: Vec<git_provider_connections::Model>,
+) -> Result<Vec<ConnectionResponse>, Problem> {
+    let caller = ConnectionCaller::from_auth(auth);
+    let mut owner_ids: Vec<i32> = connections.iter().filter_map(|c| c.owner_id()).collect();
+    owner_ids.sort_unstable();
+    owner_ids.dedup();
+    let owner_names = manager.user_names(&owner_ids).await.map_err(|error| {
+        problem_new(StatusCode::INTERNAL_SERVER_ERROR)
+            .with_title("Database Error")
+            .with_detail(format!(
+                "Failed to read the owners of {} git connection(s): {error}",
+                connections.len()
+            ))
+    })?;
+    Ok(connections
+        .into_iter()
+        .map(|connection| ConnectionResponse::for_caller(connection, &caller, &owner_names))
+        .collect())
+}
+
+/// Run `work` on connection `connection_id` in a task of its own and wait for
+/// it: a client that disconnects must not stop it between changing who may use
+/// the connection and recording that in the audit log.
+async fn run_to_completion<T: Send + 'static>(
+    operation: &'static str,
+    connection_id: i32,
+    work: impl std::future::Future<Output = Result<T, Problem>> + Send + 'static,
+) -> Result<T, Problem> {
+    tokio::spawn(async move {
+        let result = work.await;
+        // Logged here: once the client is gone nobody else sees it.
+        if let Err(problem) = &result {
+            tracing::warn!(
+                connection_id,
+                operation,
+                status = problem.status_code.as_u16(),
+                "A git connection change failed"
+            );
+        }
+        result
+    })
+    .await
+    .map_err(|error| {
+        tracing::error!(connection_id, operation, error = %error, "A git connection change stopped unexpectedly");
+        problem_new(StatusCode::INTERNAL_SERVER_ERROR)
+            .with_title("Operation Did Not Complete")
+            .with_detail(format!(
+                "The request to {operation} git connection {connection_id} stopped unexpectedly: {error}"
+            ))
+    })?
+}
+
+/// Record that `auth` changed who may use a connection. Nothing is recorded
+/// when the scope stayed the same.
+async fn audit_scope_change(
+    state: &GitAppState,
+    auth: &temps_auth::AuthContext,
+    metadata: &RequestMetadata,
+    connection_id: i32,
+    account_name: &str,
+    previous_scope: GitConnectionScope,
+    scope: GitConnectionScope,
+) {
+    if previous_scope == scope {
+        return;
+    }
+    let audit = GitConnectionScopeChangedAudit {
+        context: AuditContext {
+            user_id: auth.user_id(),
+            ip_address: Some(metadata.ip_address.clone()),
+            user_agent: metadata.user_agent.clone(),
+        },
+        connection_id,
+        account_name: account_name.to_string(),
+        previous_scope: previous_scope.to_string(),
+        scope: scope.to_string(),
+    };
+    if let Err(error) = state.audit_service.create_audit_log(&audit).await {
+        tracing::error!(
+            connection_id,
+            user_id = auth.user_id(),
+            error = %error,
+            "Failed to create audit log for a git connection scope change"
+        );
+    }
+}
+
+/// One connection as `auth` sees it.
+pub(crate) async fn connection_response(
+    manager: &GitProviderManager,
+    auth: &temps_auth::AuthContext,
+    connection: git_provider_connections::Model,
+) -> Result<ConnectionResponse, Problem> {
+    let mut responses = connection_responses(manager, auth, vec![connection]).await?;
+    responses.pop().ok_or_else(|| {
+        problem_new(StatusCode::INTERNAL_SERVER_ERROR)
+            .with_title("Internal Error")
+            .with_detail("Building a git connection response produced no connection")
+    })
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -1102,10 +1323,8 @@ pub async fn list_connections(
         .get_user_connections_paginated(page, per_page, sort, direction)
         .await?;
 
-    let response_connections: Vec<ConnectionResponse> = connections
-        .into_iter()
-        .map(ConnectionResponse::from)
-        .collect();
+    let response_connections =
+        connection_responses(&state.git_provider_manager, &auth, connections).await?;
 
     Ok(Json(ConnectionListResponse {
         connections: response_connections,
@@ -1149,7 +1368,94 @@ pub async fn get_connection(
         .get_connection(connection_id)
         .await?;
 
-    Ok(Json(ConnectionResponse::from(connection)))
+    Ok(Json(
+        connection_response(&state.git_provider_manager, &auth, connection).await?,
+    ))
+}
+
+/// Fields of a git connection that can be changed. Absent fields are left as
+/// they are.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpdateConnectionRequest {
+    /// Who may use the connection. The person who connected it may switch it
+    /// between `personal` and `team`; an administrator may only set someone
+    /// else's connection back to `personal`. Sharing a personal access token
+    /// or an OAuth grant lets teammates act with that person's token.
+    pub scope: Option<GitConnectionScope>,
+}
+
+/// Change a git connection's settings
+///
+/// Today this sets who may use the connection (`scope`). The person who
+/// connected it shares it with the team or takes it back; an administrator may
+/// only take someone else's connection back to personal. A connection nobody
+/// owns stays shared. Changing the scope is audit-logged.
+#[utoipa::path(
+    patch,
+    path = "/git-connections/{connection_id}",
+    params(
+        ("connection_id" = i32, Path, description = "Connection ID")
+    ),
+    request_body = UpdateConnectionRequest,
+    responses(
+        (status = 200, description = "The connection after the change", body = ConnectionResponse),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Not the connection's owner, or an administrator sharing someone else's connection"),
+        (status = 404, description = "Connection not found"),
+        (status = 409, description = "The connection has no owner and cannot be made personal"),
+        (status = 500, description = "Internal server error")
+    ),
+    tag = "Git Providers",
+    security(
+        ("bearer_auth" = [])
+    )
+)]
+pub async fn update_connection(
+    RequireAuth(auth): RequireAuth,
+    State(state): State<Arc<AppState>>,
+    Extension(metadata): Extension<RequestMetadata>,
+    Path(connection_id): Path<i32>,
+    Json(request): Json<UpdateConnectionRequest>,
+) -> Result<impl IntoResponse, Problem> {
+    permission_guard!(auth, GitConnectionsWrite);
+
+    let connection = match request.scope {
+        Some(scope) => {
+            let changer = ScopeChanger {
+                user_id: auth.user_id(),
+                is_admin: auth.is_instance_admin(),
+            };
+            let (state, auth) = (state.clone(), auth.clone());
+            run_to_completion("change who may use", connection_id, async move {
+                let (updated, previous_scope) = state
+                    .git_provider_manager
+                    .set_connection_scope(changer, connection_id, scope)
+                    .await?;
+                audit_scope_change(
+                    &state,
+                    &auth,
+                    &metadata,
+                    connection_id,
+                    &updated.account_name,
+                    previous_scope,
+                    updated.scope,
+                )
+                .await;
+                Ok(updated)
+            })
+            .await?
+        }
+        None => {
+            state
+                .git_provider_manager
+                .get_connection(connection_id)
+                .await?
+        }
+    };
+
+    Ok(Json(
+        connection_response(&state.git_provider_manager, &auth, connection).await?,
+    ))
 }
 
 /// Start a repository sync for a connection
@@ -1241,11 +1547,13 @@ pub struct CreatedRepositoryResponse {
     pub clone_url: String,
 }
 
-/// Create an empty repository through one of your git connections
+/// Create an empty repository through a git connection
 ///
-/// Uses the token of a connection you own, so the repository is created as
-/// you and with exactly the access that token has. Another user's connection
-/// answers 404. Pushing code into the new repository is a separate step.
+/// Uses a connection you connected, or one shared with the team, and needs
+/// both `git_repositories:create` and `git_repositories:write`. The repository is created with exactly the access
+/// that connection's credential has. Someone else's personal connection
+/// answers 403 with `code: connection_not_shared`. Pushing code into the new
+/// repository is a separate step.
 #[utoipa::path(
     post,
     path = "/git-connections/{connection_id}/repositories",
@@ -1255,11 +1563,11 @@ pub struct CreatedRepositoryResponse {
     request_body = CreateRepositoryRequest,
     responses(
         (status = 201, description = "Repository created", body = CreatedRepositoryResponse),
-        (status = 400, description = "Invalid name, owner or description, or the connection is inactive"),
+        (status = 400, description = "Invalid name, owner or description, or the connection is expired or its provider inactive"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions"),
-        (status = 404, description = "Connection not found, or not owned by the caller"),
-        (status = 409, description = "A repository with that name already exists"),
+        (status = 403, description = "Insufficient permissions, or the connection is someone else's and not shared"),
+        (status = 404, description = "Connection not found"),
+        (status = 409, description = "A repository with that name already exists, or the connection is deactivated"),
         (status = 502, description = "The git provider rejected or failed the request")
     ),
     tag = "Git Provider Connections",
@@ -1276,13 +1584,13 @@ pub async fn create_repository(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, GitRepositoriesCreate);
 
-    // The manager resolves the connection by (id, caller), so a connection
-    // that belongs to someone else is indistinguishable from a missing one.
+    // The manager checks the caller may write through the connection: their
+    // own, or one shared with the team.
     let repository = state
         .git_provider_manager
         .create_repository_for_user(
             connection_id,
-            auth.user_id(),
+            &ConnectionCaller::from_auth(&auth),
             &request.name,
             request.owner.as_deref(),
             request.description.as_deref(),
@@ -1375,11 +1683,13 @@ pub struct CommitFilesResponse {
     pub file_count: usize,
 }
 
-/// Commit files to a repository through one of your git connections
+/// Commit files to a repository through a git connection
 ///
-/// Adds a commit on top of the branch with the files given, using the token
-/// of a connection you own, so the push has exactly the access that token
-/// has. History is never rewritten. Another user's connection answers 404.
+/// Adds a commit on top of the branch with the files given, through a
+/// connection you connected or one shared with the team, so the push has
+/// exactly the access that connection's credential has. History is never
+/// rewritten. Someone else's personal connection answers 403 with
+/// `code: connection_not_shared`.
 #[utoipa::path(
     post,
     path = "/git-connections/{connection_id}/repositories/{owner}/{repo}/commits",
@@ -1391,11 +1701,11 @@ pub struct CommitFilesResponse {
     request_body = CommitFilesRequest,
     responses(
         (status = 201, description = "Files committed", body = CommitFilesResponse),
-        (status = 400, description = "Invalid path (including one through a symlink tracked in the repository), branch, message or file content, or the connection is inactive"),
+        (status = 400, description = "Invalid path (including one through a symlink tracked in the repository), branch, message or file content, or the connection is expired or its provider inactive"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions"),
-        (status = 404, description = "Connection not found, or not owned by the caller"),
-        (status = 409, description = "Nothing to commit (the files already match the branch), or the remote rejected the push (protected branch, hook, non-fast-forward)"),
+        (status = 403, description = "Insufficient permissions, or the connection is someone else's and not shared"),
+        (status = 404, description = "Connection not found"),
+        (status = 409, description = "Nothing to commit (the files already match the branch), or the remote rejected the push (protected branch, hook, non-fast-forward), or the connection is deactivated"),
         (status = 502, description = "The git provider failed the request"),
         (status = 504, description = "The commit timed out; `push_may_have_completed` says whether the branch must be checked before retrying")
     ),
@@ -1440,7 +1750,7 @@ pub async fn commit_repository_files(
         .git_provider_manager
         .commit_files_for_user(
             connection_id,
-            auth.user_id(),
+            &ConnectionCaller::from_auth(&auth),
             &owner,
             &repo,
             request.branch.as_deref(),
@@ -1508,11 +1818,11 @@ pub struct PullRequestResponse {
     pub base_branch: String,
 }
 
-/// Open a pull request through one of your git connections
+/// Open a pull request through a git connection
 ///
-/// Uses the token of a connection you own. The head branch must already
-/// exist, for example after committing to it. Another user's connection
-/// answers 404.
+/// Uses a connection you connected, or one shared with the team. The head
+/// branch must already exist, for example after committing to it. Someone
+/// else's personal connection answers 403 with `code: connection_not_shared`.
 #[utoipa::path(
     post,
     path = "/git-connections/{connection_id}/repositories/{owner}/{repo}/pull-requests",
@@ -1524,10 +1834,11 @@ pub struct PullRequestResponse {
     request_body = OpenPullRequestRequest,
     responses(
         (status = 201, description = "Pull request opened", body = PullRequestResponse),
-        (status = 400, description = "Invalid title, branch or body, or the connection is inactive"),
+        (status = 400, description = "Invalid title, branch or body, or the connection is expired or its provider inactive"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Insufficient permissions"),
-        (status = 404, description = "Connection not found, or not owned by the caller"),
+        (status = 403, description = "Insufficient permissions, or the connection is someone else's and not shared"),
+        (status = 404, description = "Connection not found"),
+        (status = 409, description = "The connection is deactivated"),
         (status = 502, description = "The git provider rejected or failed the request")
     ),
     tag = "Git Provider Connections",
@@ -1548,7 +1859,7 @@ pub async fn open_repository_pull_request(
         .git_provider_manager
         .open_pull_request_for_user(
             connection_id,
-            auth.user_id(),
+            &ConnectionCaller::from_auth(&auth),
             &owner,
             &repo,
             &request.title,
@@ -2342,7 +2653,9 @@ pub fn configure_routes() -> axum::Router<Arc<AppState>> {
         .route("/git-connections", get(list_connections))
         .route(
             "/git-connections/{connection_id}",
-            get(get_connection).delete(delete_connection),
+            get(get_connection)
+                .patch(update_connection)
+                .delete(delete_connection),
         )
         .route(
             "/git-connections/{connection_id}/deactivate",
@@ -2765,6 +3078,7 @@ fn parse_auth_method(method_type: &str, config: serde_json::Value) -> Result<Aut
         open_repository_pull_request,
         list_repositories_by_connection,
         get_connection,
+        update_connection,
         list_repositories_by_provider,
         list_synced_repositories,
         get_repository_preset_live,
@@ -2802,6 +3116,9 @@ fn parse_auth_method(method_type: &str, config: serde_json::Value) -> Result<Aut
             CreateProviderRequest,
             ProviderResponse,
             ConnectionResponse,
+            ConnectionAccessResponse,
+            UpdateConnectionRequest,
+            GitConnectionScope,
             ConnectionListQuery,
             ConnectionListResponse,
             RepositoryResponse,
@@ -4152,10 +4469,7 @@ pub async fn get_provider_connections(
         .get_all_provider_connections(provider_id)
         .await?;
 
-    let response: Vec<ConnectionResponse> = connections
-        .into_iter()
-        .map(ConnectionResponse::from)
-        .collect();
+    let response = connection_responses(&state.git_provider_manager, &auth, connections).await?;
 
     Ok((StatusCode::OK, Json(response)))
 }
@@ -4477,19 +4791,35 @@ pub struct ValidationResponse {
 pub async fn update_connection_token(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<GitAppState>>,
+    Extension(metadata): Extension<RequestMetadata>,
     Path(connection_id): Path<i32>,
     Json(request): Json<UpdateTokenRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_check!(auth, Permission::GitConnectionsWrite);
 
-    state
-        .git_provider_manager
-        .update_connection_token(
+    run_to_completion("replace the token of", connection_id, async move {
+        let replacement = state
+            .git_provider_manager
+            .update_connection_token(
+                auth.user_id(),
+                connection_id,
+                request.access_token.into_exposed(),
+                request.refresh_token.map(SecretString::into_exposed),
+            )
+            .await?;
+        audit_scope_change(
+            &state,
+            &auth,
+            &metadata,
             connection_id,
-            request.access_token.into_exposed(),
-            request.refresh_token.map(SecretString::into_exposed),
+            &replacement.account_name,
+            replacement.previous_scope,
+            replacement.scope,
         )
-        .await?;
+        .await;
+        Ok(())
+    })
+    .await?;
     Ok(Json(UpdateTokenResponse {
         connection_id,
         message: "Token updated successfully".to_string(),
@@ -4580,7 +4910,9 @@ pub async fn run_connection_health_check(
         .get_connection(connection_id)
         .await?;
 
-    Ok(Json(ConnectionResponse::from(connection)))
+    Ok(Json(
+        connection_response(&state.git_provider_manager, &auth, connection).await?,
+    ))
 }
 
 #[cfg(test)]
@@ -4806,9 +5138,29 @@ mod repository_creation_problem_tests {
     }
 
     #[test]
-    fn a_connection_that_is_not_the_callers_looks_like_a_missing_one() {
-        let problem = Problem::from(GitProviderManagerError::ConnectionNotFound(
-            "12".to_string(),
+    fn an_unshared_connection_is_forbidden_and_names_its_owner() {
+        let problem = Problem::from(GitProviderManagerError::ConnectionAccess(
+            ConnectionAccessError::NotShared {
+                connection_id: 12,
+                account_name: "example-account".to_string(),
+                owner: Some("Ana".to_string()),
+            },
+        ));
+
+        assert_eq!(problem.status_code, StatusCode::FORBIDDEN);
+        let body = serde_json::to_value(&problem.body).expect("problem serializes");
+        assert_eq!(body["code"], "connection_not_shared");
+        assert_eq!(body["connection_id"], 12);
+        assert_eq!(body["owner"], "Ana");
+        assert!(body["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("Ask Ana to share it")));
+    }
+
+    #[test]
+    fn a_missing_connection_is_not_found() {
+        let problem = Problem::from(GitProviderManagerError::ConnectionAccess(
+            ConnectionAccessError::NotFound { connection_id: 12 },
         ));
 
         assert_eq!(problem.status_code, StatusCode::NOT_FOUND);

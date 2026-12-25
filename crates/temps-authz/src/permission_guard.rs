@@ -1224,6 +1224,11 @@ mod tests {
             // Naming another project in an internal access grant (ADR 101)
             // requires being able to reach that project.
             "temps-network-policy",
+            // A notification route filtered to projects sends their
+            // notifications to its destinations: creating, editing or
+            // deleting one, and asking coverage about a project, needs access
+            // to every project it names or already forwards.
+            "temps-notifications",
             "temps-observability",
             "temps-otel",
             "temps-projects",

@@ -42,13 +42,14 @@ import { TimeAgo } from '@/components/utils/TimeAgo'
 import { problemDetail } from '@/lib/api-problem'
 import {
   POLICIES,
-  deploymentOutcome,
+  describeFollowed,
   formValuesOf,
   imageSourceSchema,
   intervalOptions,
+  isSourceChanged,
+  NO_SOURCE_VERSION,
   nextPoll,
   requestOf,
-  rollbackPause,
   scanSummary,
   shortDigest,
   type ImageSourceFormValues,
@@ -120,6 +121,7 @@ export function EnvironmentImageSourceCard({
       )}
       {query.data && (
         <ImageSourceForm
+          key={environmentId}
           projectId={projectId}
           environmentId={environmentId}
           status={query.data}
@@ -141,29 +143,61 @@ function ImageSourceForm({
   const path = { project_id: projectId, environment_id: environmentId }
   const source = status.source ?? null
   const queryClient = useQueryClient()
-  const [confirmRemove, setConfirmRemove] = useState(false)
+  // The source the removal dialog was opened for. A refetch while it is open
+  // may bring another configuration of the same image; confirming then
+  // removes what the dialog was opened for, or nothing.
+  const [removing, setRemoving] = useState<{
+    image: string
+    version: string
+  } | null>(null)
 
-  // `values` follows what the server saved: the form reloads after a save,
-  // and stays as typed while scan results (which are not form values) arrive.
+  // The saved source the form holds. It follows what the server saved while
+  // nothing is being edited. While something is, the edits stay whatever a
+  // refetch brings, and saving them names this version, so the server
+  // refuses them rather than replace a change somebody else made meanwhile.
+  const [loaded, setLoaded] = useState(source)
   const form = useForm<ImageSourceFormValues>({
     resolver: zodResolver(imageSourceSchema),
-    values: formValuesOf(source),
+    values: formValuesOf(loaded),
   })
+  const dirty = form.formState.isDirty
+  const changedElsewhere =
+    (source?.version ?? null) !== (loaded?.version ?? null)
+  if (changedElsewhere && !dirty) setLoaded(source)
 
-  const store = (next: ImageSourceStatusResponse) =>
-    queryClient.setQueryData(getImageSourceQueryKey({ path }), next)
+  // A read that started before the change would put the old state back when
+  // it lands, so it is cancelled before the answer to the change is stored.
+  const store = async (next: ImageSourceStatusResponse) => {
+    const queryKey = getImageSourceQueryKey({ path })
+    await queryClient.cancelQueries({ queryKey })
+    queryClient.setQueryData(queryKey, next)
+  }
+
+  // A write was refused because the source is not the one this page read.
+  // Read it again, show it, and say that nothing was written.
+  const reloadAfterConflict = async (what: string) => {
+    const queryKey = getImageSourceQueryKey({ path })
+    await queryClient.invalidateQueries({ queryKey })
+    const fresh = queryClient.getQueryData<ImageSourceStatusResponse>(queryKey)
+    setLoaded(fresh?.source ?? null)
+    setRemoving(null)
+    toast.error('The image source was changed elsewhere', {
+      description: `${what} The page now shows what is saved.`,
+    })
+  }
 
   const save = useMutation({
     mutationFn: async (values: ImageSourceFormValues) =>
       (
         await putImageSource({
           path,
-          body: requestOf(values, source),
+          body: requestOf(values, loaded?.version ?? NO_SOURCE_VERSION),
           throwOnError: true,
         })
       ).data,
-    onSuccess: (saved) => {
-      store({ ...status, configured: true, source: saved })
+    onSuccess: async (saved) => {
+      setLoaded(saved)
+      await store({ ...status, configured: true, source: saved })
       toast.success(
         source
           ? 'Image source saved'
@@ -171,9 +205,13 @@ function ImageSourceForm({
       )
     },
     onError: (error) =>
-      toast.error('Could not save the image source', {
-        description: problemDetail(error, 'Nothing was changed.'),
-      }),
+      isSourceChanged(error)
+        ? reloadAfterConflict(
+            'Your changes were not saved; make them again if they still apply.'
+          )
+        : toast.error('Could not save the image source', {
+            description: problemDetail(error, 'Nothing was changed.'),
+          }),
   })
 
   const scan = useMutation({
@@ -181,43 +219,62 @@ function ImageSourceForm({
       (
         await syncImageSource({
           path,
-          body: { redeploy },
+          body: { version: source?.version ?? '', redeploy },
           throwOnError: true,
         })
       ).data,
-    onSuccess: (synced, redeploy) => {
-      store({ ...status, configured: true, source: synced })
+    onSuccess: async (synced, redeploy) => {
+      await store({ ...status, configured: true, source: synced })
       toast.success(
         redeploy
-          ? "Scan requested. The registry's image is deployed unless it is already running."
+          ? "Scan requested. The registry's image is deployed unless it is already running and nothing else is being deployed."
           : 'Scan requested. A new image is deployed when found.'
       )
     },
     onError: (error) =>
-      toast.error('Could not request a scan', {
-        description: problemDetail(error, 'Try again.'),
-      }),
+      isSourceChanged(error)
+        ? reloadAfterConflict('No scan was requested.')
+        : toast.error('Could not request a scan', {
+            description: problemDetail(error, 'Try again.'),
+          }),
   })
 
   const remove = useMutation({
     mutationFn: async () => {
-      await deleteImageSource({ path, throwOnError: true })
+      await deleteImageSource({
+        path,
+        query: { version: removing?.version ?? '' },
+        throwOnError: true,
+      })
     },
-    onSuccess: () => {
-      store({ ...status, configured: false, source: null })
-      setConfirmRemove(false)
+    onSuccess: async () => {
+      setLoaded(null)
+      await store({ ...status, configured: false, source: null })
+      // Whether an image can be followed here is not in the answer to a
+      // removal, and nothing polls once the source is gone: ask again, so a
+      // project that stopped deploying images meanwhile is not offered the form.
+      void queryClient.invalidateQueries({
+        queryKey: getImageSourceQueryKey({ path }),
+      })
+      setRemoving(null)
       toast.success('The environment no longer follows an image')
     },
     onError: (error) =>
-      toast.error('Could not remove the image source', {
-        description: problemDetail(error, 'It was left in place.'),
-      }),
+      isSourceChanged(error)
+        ? reloadAfterConflict('It was not removed.')
+        : toast.error('Could not remove the image source', {
+            description: problemDetail(error, 'It was left in place.'),
+          }),
   })
 
   const policy = useWatch({ control: form.control, name: 'policy' })
   const busy = save.isPending || scan.isPending || remove.isPending
   const editable = status.available
-  const pausedByRollback = source ? rollbackPause(source) : null
+  // The answer to a save replaces what the form holds. Typing while it is
+  // on its way would be thrown away by it, so the fields wait for it.
+  const locked = !editable || save.isPending
+  // A scan reads what is saved, not what is typed.
+  const saved = source ? describeFollowed(source) : ''
 
   return (
     <div className="space-y-4">
@@ -231,32 +288,29 @@ function ImageSourceForm({
         </Alert>
       )}
 
-      {pausedByRollback && (
+      {source && <ImageSourceState source={source} />}
+
+      {changedElsewhere && dirty && (
         <Alert variant="warning">
           <AlertTriangle className="h-4 w-4" />
-          <AlertTitle>Paused after a rollback</AlertTitle>
-          <AlertDescription className="space-y-2 [overflow-wrap:anywhere]">
-            <p>{pausedByRollback}</p>
+          <AlertTitle>The image source was changed elsewhere</AlertTitle>
+          <AlertDescription className="space-y-2">
+            <p className="[overflow-wrap:anywhere]">
+              {source
+                ? `It now follows ${saved}. Your edits were made on an earlier version and cannot be saved over it.`
+                : 'It was removed. Your edits were made on it and cannot be saved.'}
+            </p>
             <Button
               type="button"
               variant="outline"
               size="sm"
-              disabled={!editable || busy}
-              title="Check the registry again and deploy the next new image"
-              onClick={() =>
-                save.mutate({ ...formValuesOf(source), paused: false })
-              }
+              onClick={() => setLoaded(source)}
             >
-              {save.isPending && (
-                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-              )}
-              Resume
+              Load saved
             </Button>
           </AlertDescription>
         </Alert>
       )}
-
-      {source && <ImageSourceState source={source} />}
 
       <Form {...form}>
         <form
@@ -274,7 +328,7 @@ function ImageSourceForm({
                     placeholder="ghcr.io/org/app"
                     autoComplete="off"
                     spellCheck={false}
-                    disabled={!editable}
+                    disabled={locked}
                     {...field}
                   />
                 </FormControl>
@@ -293,7 +347,7 @@ function ImageSourceForm({
                   value={field.value}
                   onValueChange={field.onChange}
                   aria-label="Which tag to deploy"
-                  disabled={!editable}
+                  disabled={locked}
                   className="grid-cols-1 gap-2 md:grid-cols-2"
                 >
                   {POLICIES.map((option) => (
@@ -334,7 +388,7 @@ function ImageSourceForm({
                         placeholder="latest"
                         autoComplete="off"
                         spellCheck={false}
-                        disabled={!editable}
+                        disabled={locked}
                         {...field}
                       />
                     </FormControl>
@@ -355,7 +409,7 @@ function ImageSourceForm({
                         placeholder=">=1.0.0, <2.0.0"
                         autoComplete="off"
                         spellCheck={false}
-                        disabled={!editable}
+                        disabled={locked}
                         {...field}
                       />
                     </FormControl>
@@ -376,7 +430,7 @@ function ImageSourceForm({
                         placeholder="main-[0-9a-f]+-(\d+)"
                         autoComplete="off"
                         spellCheck={false}
-                        disabled={!editable}
+                        disabled={locked}
                         {...field}
                       />
                     </FormControl>
@@ -398,7 +452,7 @@ function ImageSourceForm({
                   <Select
                     value={field.value}
                     onValueChange={field.onChange}
-                    disabled={!editable}
+                    disabled={locked}
                   >
                     <FormControl>
                       <SelectTrigger aria-label="Check the registry">
@@ -429,12 +483,19 @@ function ImageSourceForm({
                     <FormDescription>
                       Keep this configuration and stop checking the registry.
                     </FormDescription>
+                    {loaded && field.value !== loaded.paused && (
+                      <p className="text-xs text-warning-strong">
+                        {field.value
+                          ? 'Not paused yet: the registry is still checked until you save.'
+                          : 'Still paused: the registry is not checked until you save.'}
+                      </p>
+                    )}
                   </div>
                   <FormControl>
                     <Switch
                       checked={field.value}
                       onCheckedChange={field.onChange}
-                      disabled={!editable}
+                      disabled={locked}
                       aria-label="Paused"
                     />
                   </FormControl>
@@ -447,21 +508,35 @@ function ImageSourceForm({
             <Button
               type="submit"
               size="sm"
-              disabled={!editable || busy || !form.formState.isDirty}
+              disabled={
+                !editable || busy || !dirty || (changedElsewhere && dirty)
+              }
             >
               {save.isPending && (
                 <Loader2 className="mr-2 h-4 w-4 animate-spin" />
               )}
               {source ? 'Save' : 'Follow image'}
             </Button>
+            {source && dirty && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={busy}
+                onClick={() => form.reset()}
+              >
+                Discard
+              </Button>
+            )}
             {source && (
               <>
                 <Button
                   type="button"
                   variant="outline"
                   size="sm"
-                  disabled={!editable || busy || source.paused}
-                  title="Read the registry now instead of waiting for the next check"
+                  disabled={!editable || busy || source.paused || dirty}
+                  aria-describedby={dirty ? 'image-source-unsaved' : undefined}
+                  title={`Read the registry now for ${saved}, instead of waiting for the next check`}
                   onClick={() => scan.mutate(false)}
                 >
                   {scan.isPending && scan.variables === false && (
@@ -473,8 +548,9 @@ function ImageSourceForm({
                   type="button"
                   variant="outline"
                   size="sm"
-                  disabled={!editable || busy || source.paused}
-                  title="Deploy what the registry serves now, even if it was deployed before: after a failed deployment, or to return to it after a rollback. Nothing happens if it is already running."
+                  disabled={!editable || busy || source.paused || dirty}
+                  aria-describedby={dirty ? 'image-source-unsaved' : undefined}
+                  title={`Deploy what the registry serves now for ${saved}, even if it was deployed before: after a failed deployment, or to return to it after a rollback. Nothing happens if it is already running and no other deployment is on its way.`}
                   onClick={() => scan.mutate(true)}
                 >
                   {scan.isPending && scan.variables === true && (
@@ -488,23 +564,40 @@ function ImageSourceForm({
                   size="sm"
                   className="text-destructive sm:ml-auto"
                   disabled={busy}
-                  onClick={() => setConfirmRemove(true)}
+                  onClick={() =>
+                    source &&
+                    setRemoving({
+                      image: source.image,
+                      version: source.version,
+                    })
+                  }
                 >
                   Stop following
                 </Button>
               </>
             )}
           </div>
+          {source && dirty && (
+            <p
+              id="image-source-unsaved"
+              className="text-xs text-muted-foreground [overflow-wrap:anywhere]"
+            >
+              Scan now and Deploy again read the saved image, {saved}, not what
+              is typed here. Save or discard your changes to use them.
+            </p>
+          )}
         </form>
       </Form>
 
       <ConfirmDeleteDialog
-        open={confirmRemove}
-        onOpenChange={setConfirmRemove}
+        open={removing !== null}
+        onOpenChange={(open) => {
+          if (!open) setRemoving(null)
+        }}
         verb="Stop following"
         confirmLabel="Stop following"
         resourceType="image"
-        resourceName={source?.image ?? ''}
+        resourceName={removing?.image ?? ''}
         consequences="The environment keeps running its current deployment. It is no longer redeployed when the registry changes."
         irreversible={false}
         isPending={remove.isPending}
@@ -515,12 +608,11 @@ function ImageSourceForm({
 }
 
 /**
- * What the source resolved last, the image it last asked to be deployed and
- * how that went, and when it is read next.
+ * What the source resolved last, the image it last asked to be deployed (the
+ * deployment list says how that went), and when it is read next.
  */
 function ImageSourceState({ source }: { source: ImageSourceResponse }) {
   const summary = scanSummary(source)
-  const outcome = deploymentOutcome(source)
   return (
     <section
       aria-label="Image source state"
@@ -562,12 +654,6 @@ function ImageSourceState({ source }: { source: ImageSourceResponse }) {
                     className="text-muted-foreground"
                   />
                 </>
-              )}
-              {outcome.text && (
-                <span className={TONE[outcome.tone]}>
-                  {' · '}
-                  {outcome.text}
-                </span>
               )}
             </>
           ) : (

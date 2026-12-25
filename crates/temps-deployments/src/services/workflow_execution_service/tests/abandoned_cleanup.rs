@@ -192,6 +192,8 @@ async fn service_on(
         Arc::new(crate::jobs::DeploymentCaptureGuard::default()),
         disabled_docker_handle(),
         test_ci_dispatch(&db),
+        temps_host_policy::LocalHostPolicy::unrestricted(),
+        temps_registry_logins::NoRegistryLogins::source(),
     ))
 }
 

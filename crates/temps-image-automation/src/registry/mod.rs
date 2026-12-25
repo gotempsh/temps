@@ -10,7 +10,6 @@
 
 mod challenge;
 mod http;
-mod token_cache;
 
 use std::fmt;
 
@@ -76,7 +75,7 @@ pub enum RegistryError {
 
     #[error(
         "Registry '{host}' refused access to repository '{repository}'. If it is private, \
-         configure the instance's Docker registry credentials for this host"
+         add a registry login for this host that this project may use"
     )]
     Unauthorized { host: String, repository: String },
 

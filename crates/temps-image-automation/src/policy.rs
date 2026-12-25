@@ -242,11 +242,21 @@ impl Policy {
             Self::Alphabetical { pattern } => {
                 best(tags, pattern.as_ref(), |key| Some(key.to_string()))
             }
-            Self::Numerical { pattern } => {
-                best(tags, pattern.as_ref(), |key| key.parse::<u64>().ok())
-            }
+            Self::Numerical { pattern } => best(tags, pattern.as_ref(), number_of),
         }
     }
+}
+
+/// The rank of a number written in digits, of any length: a build number or
+/// a timestamp may not fit an integer type. Without its leading zeros, a
+/// longer number is the larger one, and two of the same length compare as
+/// text. `None` for anything but digits.
+fn number_of(key: &str) -> Option<(usize, String)> {
+    if key.is_empty() || !key.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let digits = key.trim_start_matches('0');
+    Some((digits.len(), digits.to_string()))
 }
 
 /// The tag whose key ranks highest, among the tags that match `pattern` and
@@ -441,6 +451,31 @@ mod tests {
         let bare = compile(PolicyKind::Numerical, None, None, None);
         assert_eq!(bare.select(&tags(&["9", "10", "latest"])), Some("10"));
         assert_eq!(bare.select(&tags(&["latest"])), None);
+    }
+
+    /// A number too large for an integer still ranks as a number: it is not
+    /// passed over for a smaller one, and it is found when it is alone.
+    #[test]
+    fn numerical_ranks_numbers_of_any_length() {
+        let bare = compile(PolicyKind::Numerical, None, None, None);
+        assert_eq!(
+            bare.select(&tags(&[
+                "18446744073709551615",
+                "18446744073709551616",
+                "9999999999999999999",
+            ])),
+            Some("18446744073709551616")
+        );
+        assert_eq!(
+            bare.select(&tags(&["20261223101500123456789"])),
+            Some("20261223101500123456789")
+        );
+        // Leading zeros do not make a number larger, and equal numbers go to
+        // the tag that sorts last, as every tie does.
+        assert_eq!(bare.select(&tags(&["0100", "99", "000"])), Some("0100"));
+        assert_eq!(bare.select(&tags(&["7", "007", "6"])), Some("7"));
+        assert_eq!(bare.select(&tags(&["0", "000"])), Some("000"));
+        assert_eq!(bare.select(&tags(&["-1", "1.0", "1e3", "v2"])), None);
     }
 
     #[test]

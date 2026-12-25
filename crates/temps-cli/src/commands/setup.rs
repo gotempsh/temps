@@ -14,7 +14,9 @@ use clap::Args;
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressStyle};
 use rand::RngExt;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set, TransactionTrait};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QuerySelect, Set, TransactionTrait,
+};
 use std::fs;
 use std::io::{self, Write};
 mod completion;
@@ -26,6 +28,7 @@ use generated_hostname::{embedded_ipv4_from_zone, generated_domain_for, is_loopb
 use std::path::{Path, PathBuf};
 use temps_auth::UserService;
 use temps_config::AppSettings;
+use temps_core::outbound::OutboundCall;
 use temps_core::{url_validation::validate_ipv4, EncryptionService};
 use temps_dns::providers::credentials::{
     AzureCredentials, CloudflareCredentials, DigitalOceanCredentials, GcpCredentials,
@@ -814,6 +817,12 @@ async fn verify_github_token(token: &str) -> anyhow::Result<GitHubUserInfo> {
 
 /// Auto-detect the server's public IP address using external services
 async fn detect_public_ip() -> anyhow::Result<String> {
+    // Setup puts the address in A records and generated names, which hold
+    // IPv4 only; an IPv6 address entered in the settings is of no use here.
+    if let Some(address @ std::net::IpAddr::V4(_)) = temps_core::outbound::public_address() {
+        return Ok(address.to_string());
+    }
+    temps_core::outbound::permit(OutboundCall::PublicIpLookup)?;
     let client = temps_core::http_client::client_builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()?;
@@ -1375,10 +1384,13 @@ async fn update_app_settings(
     letsencrypt_email: Option<&str>,
     tls_mode: TlsMode,
 ) -> anyhow::Result<()> {
-    use chrono::Utc;
-
-    // Get existing settings or create default
-    let existing = settings::Entity::find_by_id(1).one(db).await?;
+    // Get existing settings or create default. Locked, because a running server
+    // may save settings at the same moment.
+    let transaction = db.begin().await?;
+    let existing = settings::Entity::find_by_id(1)
+        .lock_exclusive()
+        .one(&transaction)
+        .await?;
 
     let mut app_settings = existing
         .as_ref()
@@ -1412,7 +1424,9 @@ async fn update_app_settings(
     // on installs already configured via `temps setup`.
     app_settings.setup_complete = true;
 
-    let now = Utc::now();
+    // Merge, don't replace: re-running `temps setup` on a configured install must
+    // not drop sub-documents owned by other subsystems (`admin_gate`). See
+    // `AppSettings::to_json_merged`.
     let mut settings_json = existing
         .as_ref()
         .map(|r| app_settings.to_json_merged(&r.data))
@@ -1422,24 +1436,9 @@ async fn update_app_settings(
     // it once at startup, so external TLS adds no request-time settings reads.
     settings_json["external_tls"] = serde_json::json!(tls_mode == TlsMode::External);
 
-    if let Some(existing_model) = existing {
-        // Update existing settings. Merge, don't replace — re-running `temps
-        // setup` on a configured install must not drop sub-documents owned by
-        // other subsystems (`admin_gate`). See `AppSettings::to_json_merged`.
-        let mut active_model: settings::ActiveModel = existing_model.into();
-        active_model.data = Set(settings_json);
-        active_model.updated_at = Set(now);
-        active_model.update(db).await?;
-    } else {
-        // Create new settings
-        let new_settings = settings::ActiveModel {
-            id: Set(1),
-            data: Set(settings_json),
-            created_at: Set(now),
-            updated_at: Set(now),
-        };
-        new_settings.insert(db).await?;
-    }
+    temps_config::settings_guard::store_settings_document(&transaction, existing, settings_json)
+        .await?;
+    transaction.commit().await?;
 
     Ok(())
 }
@@ -1781,6 +1780,9 @@ impl SetupCommand {
                 print_substep(&format!("{} Database reachable", "✓".bright_green()));
                 print_substep("Running migrations...");
                 print_substep(&format!("{} Migrations applied", "✓".bright_green()));
+                // Running setup again on a private server asks no third party
+                // for its address.
+                rt.block_on(temps_config::private_server::publish_stored(&db))?;
                 db
             }
             Err(e) => {
@@ -3198,6 +3200,38 @@ impl DockerPoolsStep {
 mod tests {
     use super::*;
 
+    /// On a private server the address is the one entered, or unknown: no
+    /// lookup service is asked.
+    #[tokio::test]
+    async fn a_private_server_does_not_look_its_public_address_up() {
+        let _private = temps_core::outbound::testing::private_server(true);
+        let error = detect_public_ip().await.unwrap_err();
+        let blocked = error.downcast_ref::<temps_core::outbound::OutboundBlocked>();
+        assert_eq!(
+            blocked.map(|blocked| blocked.call),
+            Some(OutboundCall::PublicIpLookup),
+            "{error}"
+        );
+
+        let _entered =
+            temps_core::outbound::testing::public_address("203.0.113.7".parse().unwrap());
+        assert_eq!(detect_public_ip().await.unwrap(), "203.0.113.7");
+    }
+
+    /// Everything setup does with the address needs IPv4, so an entered IPv6
+    /// address does not stand in for it: a private server has none then.
+    #[tokio::test]
+    async fn an_entered_ipv6_address_is_not_used_for_ipv4_names() {
+        let _private = temps_core::outbound::testing::private_server(true);
+        let _entered =
+            temps_core::outbound::testing::public_address("2001:4860:4860::8888".parse().unwrap());
+        let error = detect_public_ip().await.unwrap_err();
+        assert!(
+            error.is::<temps_core::outbound::OutboundBlocked>(),
+            "{error}"
+        );
+    }
+
     #[test]
     fn a_rejected_cloudflare_token_says_to_limit_it_to_the_domain_zone() {
         let message = cloudflare_token_rejected_message();
@@ -3861,6 +3895,35 @@ mod tests {
             assert_eq!(saved["external_tls"], serde_json::json!(enabled));
             assert_eq!(saved["admin_gate"]["enabled"], serde_json::json!(true));
         }
+    }
+
+    #[tokio::test]
+    async fn a_refused_settings_change_fails_setup_and_stores_nothing() {
+        use sea_orm::{DatabaseBackend, MockDatabase};
+
+        crate::commands::settings_guard_test::refuse_marked_settings();
+        let now = chrono::Utc::now();
+        let row = settings::Model {
+            id: 1,
+            data: crate::commands::settings_guard_test::marked(serde_json::json!({})),
+            created_at: now,
+            updated_at: now,
+        };
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[row]])
+            .into_connection();
+        let error = update_app_settings(&db, "apps.example.com", None, None, TlsMode::External)
+            .await
+            .expect_err("the settings change is refused");
+        assert!(
+            error.to_string().contains("Not on this instance."),
+            "{error}"
+        );
+        assert!(!db
+            .into_transaction_log()
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .any(|statement| statement.sql.starts_with("UPDATE ")));
     }
 
     #[test]

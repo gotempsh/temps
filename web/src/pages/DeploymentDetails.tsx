@@ -30,6 +30,7 @@ import { DeploymentImpactCard } from '@/components/deployments/DeploymentImpactC
 import { servedTraffic } from '@/components/deployments/deployment-impact'
 import { RefreshButton } from '@/components/ui/refresh-button'
 import { CopyButton } from '@/components/ui/copy-button'
+import { DeployedImage } from '@/components/deployments/DeployedImage'
 import {
   Dialog,
   DialogContent,
@@ -776,8 +777,9 @@ function DeployFailureReport({
                 </TooltipTrigger>
                 {previewQuery.data?.reporting_enabled === false && (
                   <TooltipContent>
-                    Outbound reporting is disabled on this instance
-                    (TEMPS_TELEMETRY).
+                    This server does not send reports: it is private (Settings
+                    &gt; Outgoing connections) or was started with
+                    TEMPS_TELEMETRY off.
                   </TooltipContent>
                 )}
               </Tooltip>
@@ -1612,6 +1614,8 @@ export function DeploymentDetails({ project }: DeploymentDetailsProps) {
           buildStats={buildStats}
           actions={overviewProps.actions}
         />
+
+        <DeployedImage deployment={deployment} />
 
         {/* Failure/cancellation reason — prominent, directly under the header. */}
         <CancelledReason

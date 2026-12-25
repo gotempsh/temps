@@ -5,18 +5,17 @@
 //!
 //! One scan is one [`Session`]: a client pinned to the addresses the registry
 //! host resolved to, and whatever authorization the registry's challenge led
-//! to. Only pull tokens outlive a scan, in the [`TokenCache`]; addresses are
-//! resolved and checked again every time.
+//! to. Nothing is cached between scans; a source is scanned every few minutes
+//! and a token exchange is one request.
 //!
 //! Every read is capped and every request times out. No error carries text
 //! the registry sent.
 
 use std::net::IpAddr;
-use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use reqwest::header::{HeaderMap, ACCEPT, LINK, RETRY_AFTER, WWW_AUTHENTICATE};
+use reqwest::header::{HeaderMap, ACCEPT, CONTENT_TYPE, LINK, RETRY_AFTER, WWW_AUTHENTICATE};
 use reqwest::{Method, Response, StatusCode};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -24,7 +23,6 @@ use temps_core::url_validation::{resolve_and_validate_domain, validate_outbound_
 use url::Url;
 
 use super::challenge::{self, Challenge};
-use super::token_cache::{TokenCache, TokenKey};
 use super::{ImageRegistry, RegistryAccess, RegistryError, ResolvedImage};
 use crate::image_ref::{is_valid_digest, is_valid_tag, ImageRepository};
 use crate::policy::Policy;
@@ -39,6 +37,14 @@ const MANIFEST_ACCEPT: &str = "application/vnd.oci.image.index.v1+json, \
      application/vnd.docker.distribution.manifest.list.v2+json, \
      application/vnd.oci.image.manifest.v1+json, \
      application/vnd.docker.distribution.manifest.v2+json";
+
+/// The media types a manifest answer may have: the ones asked for.
+const MANIFEST_MEDIA_TYPES: [&str; 4] = [
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+];
 
 const TAG_PAGE_SIZE: usize = 1000;
 const MAX_TAGS: usize = 30_000;
@@ -63,14 +69,12 @@ enum Origin {
 #[derive(Debug, Clone)]
 pub struct HttpImageRegistry {
     origin: Origin,
-    tokens: Arc<TokenCache>,
 }
 
 impl HttpImageRegistry {
     pub fn new() -> Self {
         Self {
             origin: Origin::Https,
-            tokens: Arc::default(),
         }
     }
 
@@ -80,7 +84,6 @@ impl HttpImageRegistry {
     pub(crate) fn for_test_server(base: &str) -> Self {
         Self {
             origin: Origin::Fixed(Url::parse(base).expect("valid mock registry URL")),
-            tokens: Arc::default(),
         }
     }
 }
@@ -99,7 +102,7 @@ impl ImageRegistry for HttpImageRegistry {
         access: &RegistryAccess,
         policy: &Policy,
     ) -> Result<Option<ResolvedImage>, RegistryError> {
-        let mut session = Session::open(&self.origin, &self.tokens, repository, access).await?;
+        let mut session = Session::open(&self.origin, repository, access).await?;
         let tag = match policy.fixed_tag() {
             Some(tag) => tag.to_string(),
             None => {
@@ -113,6 +116,21 @@ impl ImageRegistry for HttpImageRegistry {
         let digest = session.resolve_digest(&tag).await?;
         Ok(Some(ResolvedImage { tag, digest }))
     }
+}
+
+/// Whether `body` is an image manifest or an index of them: a JSON object of
+/// schema version 2 that lists layers or manifests.
+fn is_manifest(body: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Manifest {
+        #[serde(rename = "schemaVersion")]
+        schema_version: u32,
+        manifests: Option<Vec<serde::de::IgnoredAny>>,
+        layers: Option<Vec<serde::de::IgnoredAny>>,
+    }
+    serde_json::from_slice::<Manifest>(body).is_ok_and(|manifest| {
+        manifest.schema_version == 2 && (manifest.manifests.is_some() || manifest.layers.is_some())
+    })
 }
 
 enum Authorization {
@@ -130,14 +148,11 @@ struct Session<'a> {
     base: Url,
     client: reqwest::Client,
     authorization: Authorization,
-    tokens: &'a TokenCache,
-    token_key: TokenKey,
 }
 
 impl<'a> Session<'a> {
     async fn open(
         origin: &'a Origin,
-        tokens: &'a TokenCache,
         repository: &'a ImageRepository,
         access: &'a RegistryAccess,
     ) -> Result<Session<'a>, RegistryError> {
@@ -153,10 +168,6 @@ impl<'a> Session<'a> {
             Origin::Fixed(base) => base.clone(),
         };
         let client = build_client(origin, &base, access, &host).await?;
-        let token_key = TokenKey::new(&host, &repository.repository, access.credentials.as_ref());
-        let authorization = tokens
-            .get(&token_key)
-            .map_or(Authorization::Anonymous, Authorization::Bearer);
         Ok(Session {
             origin,
             repository,
@@ -164,15 +175,17 @@ impl<'a> Session<'a> {
             host,
             base,
             client,
-            authorization,
-            tokens,
-            token_key,
+            authorization: Authorization::Anonymous,
         })
     }
 
     /// The digest `tag` resolves to. Asks with `HEAD`, which registries
     /// answer from metadata and do not count as a pull; falls back to
     /// hashing the manifest when the digest header is missing.
+    ///
+    /// What is hashed has to be a manifest: a `200` with an empty body, or
+    /// with the HTML of a login page or a proxy's error, has a hash too, and
+    /// it would be deployed as an image nobody published.
     async fn resolve_digest(&mut self, tag: &str) -> Result<String, RegistryError> {
         const OPERATION: &str = "resolve the tag's digest";
         let path = format!("/v2/{}/manifests/{}", self.repository.repository, tag);
@@ -193,8 +206,43 @@ impl<'a> Session<'a> {
         let get = self
             .send(Method::GET, &path, MANIFEST_ACCEPT, OPERATION, tag)
             .await?;
+        let invalid = |reason: &str| RegistryError::InvalidResponse {
+            host: self.host.clone(),
+            operation: OPERATION,
+            reason: reason.to_string(),
+        };
+        let media_type = get
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .map(|value| value.trim().to_ascii_lowercase());
+        if !media_type
+            .as_deref()
+            .is_some_and(|media_type| MANIFEST_MEDIA_TYPES.contains(&media_type))
+        {
+            return Err(invalid("the answer is not an image manifest"));
+        }
+        let stated = get
+            .headers()
+            .get("docker-content-digest")
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.trim().to_string());
         let body = self.read_capped(get, MAX_MANIFEST_BYTES, OPERATION).await?;
-        Ok(format!("sha256:{}", hex::encode(Sha256::digest(&body))))
+        if !is_manifest(&body) {
+            return Err(invalid("the answer is not an image manifest"));
+        }
+        let digest = format!("sha256:{}", hex::encode(Sha256::digest(&body)));
+        // A digest the registry states for this body has to be this body's.
+        if stated
+            .as_deref()
+            .is_some_and(|stated| stated.starts_with("sha256:") && stated != digest)
+        {
+            return Err(invalid(
+                "the manifest does not have the digest the registry states for it",
+            ));
+        }
+        Ok(digest)
     }
 
     /// Every tag of the repository that is a valid tag, following the
@@ -215,7 +263,7 @@ impl<'a> Session<'a> {
             let response = self
                 .send(Method::GET, &path, "application/json", OPERATION, "tags")
                 .await?;
-            let next = self.next_page(response.headers(), OPERATION)?;
+            let next = self.next_page(&path, response.headers(), OPERATION)?;
             let body = self
                 .read_capped(response, MAX_TAG_PAGE_BYTES, OPERATION)
                 .await?;
@@ -239,10 +287,22 @@ impl<'a> Session<'a> {
                 });
             }
             match next {
-                // A registry that keeps naming the page it just served would
-                // otherwise be read MAX_TAG_PAGES times for nothing.
-                Some(next) if next != path => path = next,
-                Some(_) | None => return Ok(tags),
+                None => return Ok(tags),
+                // The registry says there is more and names the page it just
+                // served. What was read is not the whole list, and a policy
+                // applied to part of it can select an older version than the
+                // one deployed: the scan fails instead, as it does at the
+                // page limit.
+                Some(next) if next == path => {
+                    return Err(RegistryError::InvalidResponse {
+                        host: self.host.clone(),
+                        operation: OPERATION,
+                        reason: "the next-page link names the page it came with, so the tag \
+                                 list cannot be read to its end"
+                            .to_string(),
+                    });
+                }
+                Some(next) => path = next,
             }
         }
         Err(RegistryError::InvalidResponse {
@@ -253,11 +313,14 @@ impl<'a> Session<'a> {
     }
 
     /// The path and query of the `rel="next"` link, if the response has one.
-    /// A link to another origin is an error rather than a request this
-    /// session would send its authorization to. The path is resolved again
-    /// by `send`, which holds the result to the same origin.
+    /// A relative link is resolved against the page it came with (`page`,
+    /// the path and query that was requested), as a link is. A link to
+    /// another origin is an error rather than a request this session would
+    /// send its authorization to. The path is resolved again by `send`,
+    /// which holds the result to the same origin.
     fn next_page(
         &self,
+        page: &str,
         headers: &HeaderMap,
         operation: &'static str,
     ) -> Result<Option<String>, RegistryError> {
@@ -270,13 +333,26 @@ impl<'a> Session<'a> {
             let Ok(value) = value.to_str() else {
                 continue;
             };
-            for link in value.split(',') {
+            // A comma or a semicolon inside a quoted parameter
+            // (`title="next, page"`) or inside the target separates nothing.
+            for link in split_outside_quotes(value, ',') {
                 let Some((target, parameters)) = link.split_once('>') else {
                     continue;
                 };
-                let is_next = parameters.split(';').any(|parameter| {
-                    let parameter = parameter.trim();
-                    parameter == r#"rel="next""# || parameter == "rel=next"
+                // RFC 8288: `rel` holds one or more relation types
+                // separated by spaces (`rel="next last"`), and spaces may
+                // surround the `=`. Missing one of these would end the list
+                // early, and the highest version of a partial list can be an
+                // older one.
+                let is_next = split_outside_quotes(parameters, ';').any(|parameter| {
+                    parameter.split_once('=').is_some_and(|(name, value)| {
+                        name.trim().eq_ignore_ascii_case("rel")
+                            && value
+                                .trim()
+                                .trim_matches('"')
+                                .split_ascii_whitespace()
+                                .any(|relation| relation.eq_ignore_ascii_case("next"))
+                    })
                 });
                 if !is_next {
                     continue;
@@ -284,7 +360,8 @@ impl<'a> Session<'a> {
                 let target = target.trim().trim_start_matches('<');
                 let url = self
                     .base
-                    .join(target)
+                    .join(page)
+                    .and_then(|page| page.join(target))
                     .map_err(|_| invalid("the next-page link is not a URL"))?;
                 // A path starting with `//` would resolve to another host
                 // when it is joined again.
@@ -348,9 +425,6 @@ impl<'a> Session<'a> {
 
             if response.status() == StatusCode::UNAUTHORIZED && !challenged {
                 challenged = true;
-                if matches!(self.authorization, Authorization::Bearer(_)) {
-                    self.tokens.remove(&self.token_key);
-                }
                 self.authorization = self.answer_challenge(response.headers()).await?;
                 continue;
             }
@@ -393,7 +467,7 @@ impl<'a> Session<'a> {
             .get_all(WWW_AUTHENTICATE)
             .iter()
             .filter_map(|value| value.to_str().ok())
-            .filter_map(challenge::parse)
+            .flat_map(challenge::parse_all)
             .collect();
 
         if let Some((realm, service)) = challenges.iter().find_map(|challenge| match challenge {
@@ -489,7 +563,6 @@ impl<'a> Session<'a> {
         struct TokenResponse {
             token: Option<String>,
             access_token: Option<String>,
-            expires_in: Option<u64>,
         }
         let unusable = |reason: &str| RegistryError::InvalidResponse {
             host: self.host.clone(),
@@ -508,8 +581,6 @@ impl<'a> Session<'a> {
         if token.len() > MAX_TOKEN_LENGTH || !token.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
             return Err(unusable("the token is not a usable bearer token"));
         }
-        self.tokens
-            .put(self.token_key.clone(), &token, parsed.expires_in);
         Ok(token)
     }
 
@@ -545,9 +616,13 @@ impl<'a> Session<'a> {
         Ok(body)
     }
 
+    /// Names the registry the way the image reference and the registry
+    /// setting write it (`docker.io`), not the host its API answers on
+    /// (`registry-1.docker.io`): the message tells the operator which host to
+    /// configure credentials for, and only the first spelling is matched.
     fn unauthorized(&self) -> RegistryError {
         RegistryError::Unauthorized {
-            host: self.host.clone(),
+            host: self.repository.registry_host.clone(),
             repository: self.repository.repository.clone(),
         }
     }
@@ -578,18 +653,38 @@ fn transport_reason(error: &reqwest::Error) -> &'static str {
     }
 }
 
-/// How many seconds from now `Retry-After` asks to wait: the header holds a
-/// number of seconds or a date. A date in the past, or anything else, is no
-/// answer; the caller's own wait applies then.
+/// The parts of `value` between each `separator` that is outside a quoted
+/// string (`"…"`, where a backslash escapes the next character) and outside
+/// an `<…>` target: how the links of a `Link` header, and the parameters of
+/// one link, are told apart (RFC 8288).
+fn split_outside_quotes(value: &str, separator: char) -> impl Iterator<Item = &str> {
+    let (mut quoted, mut escaped, mut target) = (false, false, false);
+    value.split(move |character: char| {
+        if escaped {
+            escaped = false;
+            return false;
+        }
+        match character {
+            '\\' if quoted => escaped = true,
+            '"' if !target => quoted = !quoted,
+            '<' if !quoted => target = true,
+            '>' if !quoted => target = false,
+            _ => return character == separator && !quoted && !target,
+        }
+        false
+    })
+}
+
+/// `Retry-After` in seconds. The HTTP-date form is ignored; the caller's own
+/// backoff applies then.
 fn retry_after_seconds(headers: &HeaderMap) -> Option<u64> {
-    let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
-    if let Ok(seconds) = value.parse::<u64>() {
-        return Some(seconds);
-    }
-    let until = chrono::DateTime::parse_from_rfc2822(value).ok()?;
-    u64::try_from((until.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_seconds())
+    headers
+        .get(RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<u64>()
         .ok()
-        .filter(|seconds| *seconds > 0)
 }
 
 /// A client for `url`'s host. In production the host is resolved, every
@@ -616,6 +711,9 @@ async fn build_client(
         temps_core::http_client::client_builder()
     };
     let mut builder = builder
+        // A proxy would look the host up itself, and could reach an address
+        // the checks below refuse.
+        .no_proxy()
         .timeout(REQUEST_TIMEOUT)
         .connect_timeout(CONNECT_TIMEOUT)
         .user_agent(USER_AGENT)
