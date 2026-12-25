@@ -302,6 +302,19 @@ async fn an_environment_that_fell_asleep_is_not_checked() {
     assert!(internal.reason.contains("asleep"), "{}", internal.reason);
 }
 
+/// The fix the console shows as a button is named like one.
+#[test]
+fn a_missing_sign_in_is_fixed_by_a_button_with_a_short_name() {
+    let url = "http://app.example.test/".to_string();
+    let action = Failure::NoSignIn { url }.action().expect("a fix");
+    assert_eq!(action.kind, ActionKind::MakeReachable);
+    assert!(
+        action.label.split_whitespace().count() <= 3,
+        "{}",
+        action.label
+    );
+}
+
 /// The link people click is asked first; the other listeners follow, each
 /// once. With the console on its own port, the external URL's port is not
 /// where apps are served, and the proxy's port is still asked.
