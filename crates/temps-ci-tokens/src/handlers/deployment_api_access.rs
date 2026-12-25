@@ -7,12 +7,11 @@ use std::sync::Arc;
 
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
     response::IntoResponse,
     Extension, Json,
 };
 use temps_auth::{permission_guard, project_access_guard, require_sensitive_action, RequireAuth};
-use temps_core::error_builder::ErrorBuilder;
+use temps_core::detached_write::run_to_completion;
 use temps_core::problemdetails::Problem;
 use temps_core::{AuditContext, RequestMetadata, SensitiveAction};
 use temps_entities::project_deployment_api_access::DeploymentApiAccess;
@@ -108,20 +107,11 @@ pub(super) async fn set_deployment_api_access(
     };
     // On its own task: a client that disconnects cannot stop it between the
     // change and its audit entry.
-    let access = tokio::spawn(set_and_audit(app_state, project_id, request, context))
-        .await
-        .map_err(|error| {
-            error!(project_id, %error, "Changing deployment API access did not complete");
-            ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
-                .type_("https://temps.sh/probs/deployment-access-change-interrupted")
-                .title("Change Did Not Complete")
-                .detail(format!(
-                    "Changing the API access of project {project_id}'s deployments did not \
-                     complete. Check the choice and retry."
-                ))
-                .value("project_id", project_id)
-                .build()
-        })??;
+    let access = run_to_completion(
+        format!("change the API access of project {project_id}'s deployments"),
+        set_and_audit(app_state, project_id, request, context),
+    )
+    .await?;
     Ok(Json(access))
 }
 
@@ -163,7 +153,7 @@ async fn set_and_audit(
 mod tests {
     use super::*;
     use axum::body::Body;
-    use axum::http::Request;
+    use axum::http::{Request, StatusCode};
     use sea_orm::{DatabaseBackend, MockDatabase};
     use temps_auth::{AuthContext, Role};
     use tower::ServiceExt;
@@ -405,7 +395,7 @@ mod tests {
             return;
         };
         let audit = Arc::new(SlowAudit::default());
-        let request = tokio::spawn(send(
+        let mut request = tokio::spawn(send(
             service,
             audit.clone(),
             ALLOW,
@@ -414,7 +404,10 @@ mod tests {
             "PUT",
             FULL,
         ));
-        audit.entered.notified().await;
+        tokio::select! {
+            () = audit.entered.notified() => {}
+            early = &mut request => panic!("answered before the audit: {early:?}"),
+        }
         request.abort();
         assert!(request.await.expect_err("aborted").is_cancelled());
         audit.release.notify_one();
