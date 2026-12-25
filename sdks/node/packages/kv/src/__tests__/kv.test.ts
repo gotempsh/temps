@@ -328,7 +328,7 @@ describe('KV Client', () => {
   describe('expire', () => {
     it('should set expiration on a key', async () => {
       const client = new KV();
-      mockFetch.mockResolvedValueOnce(createMockResponse({ result: 1 }));
+      mockFetch.mockResolvedValueOnce(createMockResponse({ success: true }));
 
       const result = await client.expire('key', 3600);
 
@@ -348,7 +348,7 @@ describe('KV Client', () => {
 
     it('should return 0 if key does not exist', async () => {
       const client = new KV();
-      mockFetch.mockResolvedValueOnce(createMockResponse({ result: 0 }));
+      mockFetch.mockResolvedValueOnce(createMockResponse({ success: false }));
 
       const result = await client.expire('nonexistent', 3600);
       expect(result).toBe(0);
@@ -505,7 +505,7 @@ describe('Convenience Functions', () => {
     });
 
     it('should set expiration using kv.expire', async () => {
-      mockFetch.mockResolvedValueOnce(createMockResponse({ result: 1 }));
+      mockFetch.mockResolvedValueOnce(createMockResponse({ success: true }));
       const result = await kv.expire('key', 3600);
       expect(result).toBe(1);
     });
@@ -549,7 +549,7 @@ describe('Convenience Functions', () => {
     });
 
     it('should set expiration using expire()', async () => {
-      mockFetch.mockResolvedValueOnce(createMockResponse({ result: 1 }));
+      mockFetch.mockResolvedValueOnce(createMockResponse({ success: true }));
       const result = await expire('key', 7200);
       expect(result).toBe(1);
     });

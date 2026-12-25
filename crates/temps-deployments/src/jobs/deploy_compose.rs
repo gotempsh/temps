@@ -2349,7 +2349,6 @@ impl DeployComposeJob {
                         .stop(
                             &self.compose_executor,
                             &project_name,
-                            repo_path.as_deref(),
                             Some(compose_file_name),
                             Some(&secret_generation),
                         )

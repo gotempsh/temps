@@ -16856,6 +16856,7 @@ dependencies = [
  "serde_json",
  "tar",
  "temps-docker-capture",
+ "temps-docker-util",
  "temps-image-pins",
  "temps-netpol-ebpf-common",
  "temps-workload",

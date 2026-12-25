@@ -122,7 +122,7 @@
     },
     "temps-deployer": {
       "lazy_error_variants": 20,
-      "functions_over_300_lines": 3,
+      "functions_over_300_lines": 2,
       "reqwest_client_own_tls": 4
     },
     "temps-deployments": {
@@ -398,6 +398,9 @@
     },
     "temps-workflows-sdk": {
       "reqwest_client_own_tls": 1
+    },
+    "temps-workload-netpol": {
+      "ignore_with_reason": 1
     },
     "temps-workload-plane": {
       "functions_over_300_lines": 2
