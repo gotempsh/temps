@@ -217,6 +217,8 @@ pub(super) struct InjectedDeploymentToken {
     /// Whether `TEMPS_API_TOKEN` may default `SENTRY_AUTH_TOKEN`: source-map
     /// uploads require full access.
     pub uploads_source_maps: bool,
+    /// The project has an injected token and its owner stopped it.
+    pub withheld: bool,
 }
 
 /// What the rest of the plan may use when Temps injects no deployment token
@@ -229,6 +231,7 @@ pub(super) fn without_deployment_token(
     InjectedDeploymentToken {
         otel_token: env_vars.get("TEMPS_API_TOKEN").cloned(),
         uploads_source_maps: false,
+        withheld: false,
     }
 }
 
@@ -279,6 +282,7 @@ pub(super) fn insert_deployment_token(
             InjectedDeploymentToken {
                 uploads_source_maps: issued.can_upload_source_maps,
                 otel_token: issued.can_write_telemetry.then_some(issued.token),
+                withheld: false,
             }
         }
         Ok(DeploymentTokenForDeploy::Withheld { token_id, reason }) => {
@@ -291,7 +295,10 @@ pub(super) fn insert_deployment_token(
                  TEMPS_API_TOKEN is left as the project set it. Reactivate the token, or \
                  delete it to have a new one minted on the next deploy"
             );
-            project_token()
+            InjectedDeploymentToken {
+                withheld: true,
+                ..project_token()
+            }
         }
         Ok(DeploymentTokenForDeploy::TurnedOff) => {
             debug!(
@@ -312,6 +319,28 @@ pub(super) fn insert_deployment_token(
             );
             project_token()
         }
+    }
+}
+
+/// The environment's telemetry token for a deploy, minted when it has none.
+/// A project whose API token was stopped before there were telemetry tokens
+/// gets none either: its exporter keeps the headers the project set, which
+/// platform credentials would replace.
+pub(super) async fn telemetry_token_for_deploy(
+    tokens: &DeploymentTokenService,
+    injected: &InjectedDeploymentToken,
+    project_id: i32,
+    environment_id: i32,
+) -> Result<Option<DeploymentTokenForDeploy>, DeploymentTokenServiceError> {
+    if injected.withheld {
+        tokens
+            .find_telemetry_token(project_id, environment_id)
+            .await
+    } else {
+        tokens
+            .get_or_create_telemetry_token(project_id, environment_id)
+            .await
+            .map(Some)
     }
 }
 
@@ -1012,10 +1041,13 @@ impl DeploymentEnvResolver {
                 let injected =
                     insert_deployment_token(&mut env_vars_map, outcome, project.id, environment.id);
                 telemetry_credential(
-                    self.deployment_token_service
-                        .get_or_create_telemetry_token(project.id, environment.id)
-                        .await
-                        .map(Some),
+                    telemetry_token_for_deploy(
+                        &self.deployment_token_service,
+                        &injected,
+                        project.id,
+                        environment.id,
+                    )
+                    .await,
                     injected.otel_token,
                     project.id,
                     environment.id,
@@ -1229,9 +1261,13 @@ mod tests {
     fn a_withheld_or_failed_deployment_token_injects_nothing() {
         for outcome in not_issued() {
             let mut env = HashMap::new();
+            let withheld = matches!(outcome, Ok(DeploymentTokenForDeploy::Withheld { .. }));
             assert_eq!(
                 insert_deployment_token(&mut env, outcome, 1, 2),
-                InjectedDeploymentToken::default()
+                InjectedDeploymentToken {
+                    withheld,
+                    ..InjectedDeploymentToken::default()
+                }
             );
             assert!(env.is_empty(), "{env:?}");
         }
