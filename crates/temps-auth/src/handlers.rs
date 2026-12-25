@@ -2913,9 +2913,6 @@ async fn reset_user_mfa(
     .into_response())
 }
 
-/// Authorize a self-service MFA request (`/users/me/mfa/*`) and return the
-/// caller's own user row.
-///
 #[utoipa::path(
     tag = "Users",
     post,

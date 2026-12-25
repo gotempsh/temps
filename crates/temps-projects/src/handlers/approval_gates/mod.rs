@@ -293,6 +293,12 @@ pub(super) async fn create_project_from_template(
                         repository(request.repository_owner.as_deref(), Some(repository_name)),
                     ));
                 }
+                if let Some(connection_id) = request.git_provider_connection_id {
+                    details.push(ApprovalDetail::new(
+                        "Git connection",
+                        connection(Some(connection_id)),
+                    ));
+                }
                 if !request.environment_variables.is_empty() {
                     details.push(ApprovalDetail::new(
                         "Environment variables",

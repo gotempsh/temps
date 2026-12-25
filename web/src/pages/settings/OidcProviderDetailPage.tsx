@@ -58,6 +58,7 @@ import {
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
 import { usePageTitle } from '@/hooks/usePageTitle'
+import { isApprovalRequired } from '@/lib/approvals'
 import { saveWithVerificationRetry } from '@/lib/sensitiveActionProblem'
 import {
   keepPreviousData,
@@ -145,9 +146,10 @@ export function OidcProviderDetailPage() {
     // Replaces the app-wide error toast. On this page each save answers its
     // own refusal: identity verification, the unlink question or a toast.
     // Those handlers do not run once the page is left, and nobody is there to
-    // be asked, so then any refusal is announced here.
+    // be asked, so then any refusal is announced here. A save held for a
+    // second person is not one, and the app-wide notice already says so.
     onError: (error) => {
-      if (onPage.current) return
+      if (onPage.current || isApprovalRequired(error)) return
       toast.error('The SSO provider was not saved', {
         description: problemMessage(error, 'Open the provider and try again.'),
       })

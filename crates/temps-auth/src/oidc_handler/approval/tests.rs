@@ -219,6 +219,33 @@ async fn a_disable_held_as_an_update_still_runs_as_the_approved_update() {
     assert!(approved.was_claimed());
 }
 
+/// What the provider is set to counts, not when its row was last touched.
+#[test]
+fn a_provider_differs_by_its_settings_and_not_by_its_bookkeeping() {
+    let held_against = super::provider_fingerprint(&provider());
+    let mut now = provider();
+    now.cloud_sessions_confirmed_at = Some(chrono::Utc::now());
+    now.updated_at = chrono::Utc::now();
+    assert_eq!(held_against, super::provider_fingerprint(&now));
+
+    let changes: [fn(&mut oidc_providers::Model); 5] = [
+        |changed| changed.issuer_url = "https://somewhere-else.example.net".to_string(),
+        |changed| changed.client_secret_encrypted = "another secret".to_string(),
+        |changed| changed.enabled = !changed.enabled,
+        |changed| changed.trust_idp_email = !changed.trust_idp_email,
+        |changed| changed.default_role = "admin".to_string(),
+    ];
+    for (nth, change) in changes.into_iter().enumerate() {
+        let mut changed = now.clone();
+        change(&mut changed);
+        assert_ne!(
+            held_against,
+            super::provider_fingerprint(&changed),
+            "change {nth}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn an_approved_change_to_a_provider_changed_since_is_refused() {
     let mut now = provider();

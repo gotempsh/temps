@@ -4215,6 +4215,11 @@ pub async fn create_project_from_template(
     } else {
         Vec::new()
     };
+    // 1. Get the template. Read before the gate, so that nobody is asked to
+    // approve a creation that cannot run.
+    let template = template_to_create(state.as_ref(), authority, &request).await?;
+    let service = template.primary().clone();
+    let source = service.source(&template.git);
     let call = super::approval_gates::GateCall {
         gate: &state.approval_gate,
         auth: &auth,
@@ -4235,29 +4240,6 @@ pub async fn create_project_from_template(
             .await?;
     let owner_user_id = super::approval_gates::creation_owner(&auth, approved.as_deref());
 
-    // 1. Get the template
-    let template = state
-        .template_service
-        .get_template(&request.template_slug)
-        .await
-        .map_err(|e| {
-            problemdetails::new(http::StatusCode::NOT_FOUND)
-                .with_title("Template Not Found")
-                .with_detail(e.to_string())
-        })?;
-    if template.is_multi_service() {
-        return Err(temps_core::error_builder::bad_request()
-            .title("Template Has Several Services")
-            .detail(format!(
-                "'{}' creates {} services; create it with POST /templates/{}/instantiate, which puts them in one project",
-                template.name,
-                template.services.len(),
-                template.slug
-            ))
-            .build());
-    }
-    let service = template.primary().clone();
-    let source = service.source(&template.git);
     super::compose_security::reject_legacy_sandbox_grants(service.preset_config.as_ref())?;
     let release = if template.kind == temps_presets::templates::TemplateKind::App {
         Some(
@@ -4488,6 +4470,52 @@ pub async fn create_project_from_template(
     };
 
     Ok((StatusCode::CREATED, Json(response)))
+}
+
+/// The template a project is created from, once whoever asked for it may use
+/// the Git connection it is forked with: the repository is created with that
+/// connection when the change runs, and an approval does not lend one.
+async fn template_to_create(
+    state: &AppState,
+    authority: temps_auth::RequestAuthority<'_>,
+    request: &super::templates::CreateProjectFromTemplateRequest,
+) -> Result<temps_presets::templates::ProjectTemplate, Problem> {
+    let template = state
+        .template_service
+        .get_template(&request.template_slug)
+        .await
+        .map_err(|e| {
+            problemdetails::new(http::StatusCode::NOT_FOUND)
+                .with_title("Template Not Found")
+                .with_detail(e.to_string())
+        })?;
+    if template.is_multi_service() {
+        return Err(temps_core::error_builder::bad_request()
+            .title("Template Has Several Services")
+            .detail(format!(
+                "'{}' creates {} services; create it with POST /templates/{}/instantiate, which puts them in one project",
+                template.name,
+                template.services.len(),
+                template.slug
+            ))
+            .build());
+    }
+    // One built from an image uses no connection.
+    if let Some(connection_id) = request.git_provider_connection_id {
+        if !template.primary().is_image() {
+            state
+                .project_service
+                .git_provider_manager
+                .authorize(
+                    &temps_git::ConnectionCaller::from_authority(authority),
+                    connection_id,
+                    temps_git::ConnectionAccess::Write,
+                )
+                .await
+                .map_err(Problem::from)?;
+        }
+    }
+    Ok(template)
 }
 
 /// What happened to the source and the first deployment, for the response.

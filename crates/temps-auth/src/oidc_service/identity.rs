@@ -934,14 +934,16 @@ async fn lock_provider<C: ConnectionTrait>(
 
 /// What an approver reads about before the link of `user` at `provider` is
 /// reset: the next sign-in there may take the account over, so both have to
-/// be the ones it was approved for.
+/// be the ones it was approved for. Not the provider's client secret, which
+/// decides nothing about who signs in: Temps Cloud delivers its own again at
+/// every reconnect, and it is sealed anew each time.
 pub(crate) fn link_reset_fingerprint(
     user: &users::Model,
     provider: &oidc_providers::Model,
 ) -> String {
     temps_core::state_fingerprint(&(
         owner_fingerprint(user),
-        super::provider_fingerprint(provider),
+        super::provider_configuration(provider),
     ))
 }
 

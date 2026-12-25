@@ -18437,10 +18437,6 @@ export const disableMfa = <ThrowOnError extends boolean = false>(options: Option
     }
 });
 
-/**
- * Authorize a self-service MFA request (`/users/me/mfa*`) and return the
- * caller's own user row.
- */
 export const setupMfa = <ThrowOnError extends boolean = false>(options: Options<SetupMfaData, ThrowOnError>): RequestResult<SetupMfaResponses, SetupMfaErrors, ThrowOnError> => (options.client ?? client).post<SetupMfaResponses, SetupMfaErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
     url: '/users/me/mfa/setup',

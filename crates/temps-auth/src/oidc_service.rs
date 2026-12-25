@@ -58,11 +58,27 @@ use temps_entities::{user_oidc_identities, users};
 
 pub(crate) const LOGIN_STATE_TTL_MINUTES: i64 = 10;
 const DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(3600);
-/// Everything the provider row holds, so an approved change is refused when
+/// What a provider is set to, without the columns that move while nobody
+/// changes it: the session checker rewrites `cloud_sessions_confirmed_at`
+/// every minute (ADR-094), and Temps Cloud saves the provider it manages
+/// again, as it was, each time it reconnects. Held against those, an approval
+/// would be stale before anybody could give it.
+fn provider_configuration(provider: &oidc_providers::Model) -> oidc_providers::Model {
+    oidc_providers::Model {
+        cloud_sessions_confirmed_at: None,
+        updated_at: provider.created_at,
+        ..provider.clone()
+    }
+}
+
+/// Everything the provider is set to, so an approved change is refused when
 /// the provider is no longer the one the approver read about.
 pub(crate) fn provider_fingerprint(provider: &oidc_providers::Model) -> String {
     // The row does not serialize its sealed secret, so it is named here.
-    temps_core::state_fingerprint(&(provider, &provider.client_secret_encrypted))
+    temps_core::state_fingerprint(&(
+        provider_configuration(provider),
+        &provider.client_secret_encrypted,
+    ))
 }
 
 /// Hard cap on how long an OIDC discovery or token-exchange round-trip

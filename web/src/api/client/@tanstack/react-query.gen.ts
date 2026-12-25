@@ -36460,10 +36460,6 @@ export const disableMfaMutation = (options?: Partial<Options<DisableMfaData>>): 
     return mutationOptions;
 };
 
-/**
- * Authorize a self-service MFA request (`/users/me/mfa*`) and return the
- * caller's own user row.
- */
 export const setupMfaMutation = (options?: Partial<Options<SetupMfaData>>): UseMutationOptions<SetupMfaResponse, DefaultError, Options<SetupMfaData>> => {
     const mutationOptions: UseMutationOptions<SetupMfaResponse, DefaultError, Options<SetupMfaData>> = {
         mutationFn: async (fnOptions) => {

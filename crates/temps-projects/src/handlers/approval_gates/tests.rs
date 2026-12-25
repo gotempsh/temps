@@ -206,6 +206,7 @@ fn from_template() -> crate::handlers::templates::CreateProjectFromTemplateReque
         "project_name": "shop",
         "repository_name": "shop",
         "repository_owner": "example-owner",
+        "git_provider_connection_id": 4,
         "environment_variables": [
             { "name": "PAYMENT_TOKEN", "value": "s3cret-value", "is_secret": true }
         ],
@@ -507,6 +508,8 @@ async fn with_approvals_on_creating_from_a_template_is_held() {
     );
     let shown = format!("{:?}", recorded[0].details);
     assert!(shown.contains("example-owner/shop"), "{shown}");
+    assert!(shown.contains("Git connection"), "{shown}");
+    assert!(shown.contains("#4"), "{shown}");
     assert!(shown.contains("1 (values not shown)"), "{shown}");
     assert!(!shown.contains("s3cret-value"));
 }
@@ -1319,6 +1322,17 @@ fn an_approved_request_uses_its_requesters_databases_and_git_account() {
         let body = body_of(handler);
         assert!(body.find(ATTACH) < body.find(gate), "{handler}");
     }
+    // A template is forked with the connection, which takes writing through it.
+    let body = body_of("create_project_from_template");
+    let checked = body.find("template_to_create(state.as_ref(),authority,&request).await?;");
+    let gate = body.find("approval_gates::create_project_from_template(");
+    assert!(checked.is_some() && checked < gate, "{checked:?} {gate:?}");
+    let start = handlers.find("async fn template_to_create(").unwrap();
+    let helper: String = handlers[start..].split_whitespace().collect();
+    assert!(helper[..helper.find("Ok(template)}").unwrap()].contains(
+        ".authorize(&temps_git::ConnectionCaller::from_authority(authority),connection_id,\
+         temps_git::ConnectionAccess::Write,)"
+    ));
     assert!(!handlers.contains("ConnectionCaller::from_auth("));
     let templates = include_str!("../../template_creation.rs");
     assert!(!templates.contains("storage_service_claim_user_id: Some(caller.auth.user_id())"));

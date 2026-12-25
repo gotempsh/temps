@@ -8,6 +8,9 @@ use temps_core::problemdetails::{new as problem_new, Problem};
 
 use crate::context::AuthContext;
 
+/// Authorize a self-service MFA request (`/users/me/mfa/*`) and return the
+/// caller's own user row.
+///
 /// Enrolling, confirming and removing a second factor on your *own* account is
 /// not a user-management operation, so it must not depend on `users:write`:
 /// that permission is an admin capability, and gating self-service MFA on it

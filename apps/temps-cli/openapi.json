@@ -228304,7 +228304,6 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Authorize a self-service MFA request (`/users/me/mfa/*`) and return the\ncaller's own user row.",
         "tags": [
           "Users"
         ]

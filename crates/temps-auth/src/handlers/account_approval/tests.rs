@@ -552,6 +552,59 @@ async fn an_approved_single_sign_on_change_is_for_the_account_the_approver_read_
     }
 }
 
+/// The session checker stamps the provider Temps Cloud manages every minute,
+/// and Cloud saves it again, its secret sealed anew, each time it reconnects.
+/// None of that is a change to it, so an approval given after it still runs.
+#[tokio::test]
+async fn an_approved_link_reset_outlives_the_providers_own_bookkeeping() {
+    let held_against = sso_provider();
+    let account = user(TARGET, true);
+    let mut now = held_against.clone();
+    now.cloud_sessions_confirmed_at = Some(chrono::Utc::now());
+    now.updated_at = chrono::Utc::now();
+    now.client_secret_encrypted = "the same secret, sealed again".to_string();
+    let reset = |provider: oidc_providers::Model| {
+        let app = gated(
+            mock()
+                .append_query_results([vec![provider.clone()]])
+                .append_query_results([vec![account.clone()]])
+                .append_query_results([vec![provider]])
+                .append_query_results([vec![account.clone()]]),
+            SensitiveActionDecision::RequireApproval,
+        );
+        let approved = ApprovedChange::new(41, "reset_user_sso_link")
+            .with_precondition(Some(super::link_reset_fingerprint(&account, &held_against)));
+        async move {
+            let answer = app
+                .send(
+                    "DELETE",
+                    "/users/8/sso-link/2",
+                    administrator(),
+                    Some(approved.clone()),
+                    None,
+                )
+                .await;
+            let (status, problem) = read_json(answer).await;
+            (status, problem, app.statements())
+        }
+    };
+
+    let (status, problem, statements) = reset(now.clone()).await;
+    assert_ne!(status, StatusCode::CONFLICT, "{problem}");
+    // Both checks let it through: the write went on to remove the link.
+    assert!(
+        statements.contains(r#"DELETE FROM "user_oidc_identities""#),
+        "{statements}"
+    );
+
+    // Pointed at another issuer, it signs in other people.
+    now.issuer_url = "https://somewhere-else.example.net".to_string();
+    let (status, problem, statements) = reset(now).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+    assert_eq!(problem["error_code"], "APPROVED_CHANGE_STALE");
+    assert!(!statements.contains("DELETE"), "{statements}");
+}
+
 /// Approvals are turned on after the gate asked nobody: the write sees it.
 #[tokio::test]
 async fn a_single_sign_on_change_nobody_was_asked_about_is_not_written_once_approvals_are_on() {
