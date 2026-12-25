@@ -106,6 +106,11 @@ const ENCRYPTED: &[(&str, &str, Sealed)] = &[
     ("email_providers", "credentials", Sealed::Whole),
     ("env_vars", "value", Sealed::When("is_encrypted")),
     (
+        "environment_postgres_logins",
+        "password_encrypted",
+        Sealed::Whole,
+    ),
+    (
         "external_service_tls",
         "private_key_encrypted",
         Sealed::Whole,
