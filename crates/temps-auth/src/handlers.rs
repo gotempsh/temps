@@ -3528,6 +3528,55 @@ mod tests {
         .await;
     }
 
+    /// The account goes away between the check of its temporary password and
+    /// the start of the password change. The answer is the one a wrong password
+    /// gets, not a server error, and nothing to change it with is handed out.
+    #[tokio::test]
+    async fn a_login_whose_account_is_deleted_meanwhile_is_refused_like_a_wrong_password() {
+        use argon2::PasswordHasher;
+        let mut user = test_user(41);
+        user.must_change_password = true;
+        user.password_hash = Some(
+            argon2::Argon2::default()
+                .hash_password(b"temporary-password")
+                .expect("password must hash")
+                .to_string(),
+        );
+        let email = user.email.clone();
+        let done = || sea_orm::MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        };
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![user]])
+            // The attempt is admitted, and cleared once the password is right.
+            .append_query_results([vec![temps_entities::user_login_guards::Model {
+                user_id: 41,
+                failed_attempts: 1,
+                locked_until: None,
+                updated_at: Utc::now(),
+            }]])
+            .append_exec_results([done(), done()])
+            // Deleted by the time its row is locked to start the change.
+            .append_query_results([Vec::<users::Model>::new()])
+            .into_connection();
+
+        let result = login(
+            State(auth_state_with_audit(db, Arc::new(NoopAuditLogger))),
+            Extension(request_metadata()),
+            Json(LoginRequest {
+                email,
+                password: "temporary-password".to_string(),
+            }),
+        )
+        .await;
+
+        let problem = expect_problem(result, "a deleted account must be refused");
+        assert_eq!(problem.body["title"], "Invalid Credentials");
+        assert_eq!(problem.body["detail"], "Invalid email or password.");
+        assert_problem_status(problem, StatusCode::UNAUTHORIZED);
+    }
+
     #[tokio::test]
     async fn invalid_credentials_are_audited_with_normalized_identity() {
         let audit = Arc::new(RecordingAuditLogger::default());
