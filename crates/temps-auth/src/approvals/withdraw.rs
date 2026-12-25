@@ -70,7 +70,7 @@ pub(crate) async fn withdraw_requests_of_provider<C: ConnectionTrait>(
     let linked = Query::select()
         .column(users::Column::Id)
         .from(users::Entity)
-        .cond_where(crate::oidc_service::provider_users(provider_id))
+        .cond_where(crate::oidc_service::provider_users(provider_id, None))
         .and_where(users::Column::DeletedAt.is_null())
         .to_owned();
     withdraw(

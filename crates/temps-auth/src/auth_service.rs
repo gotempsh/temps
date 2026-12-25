@@ -240,7 +240,7 @@ pub(crate) enum PasswordTokenPurpose {
 }
 
 impl PasswordTokenPurpose {
-    fn prefix(self) -> &'static str {
+    pub(crate) fn prefix(self) -> &'static str {
         match self {
             PasswordTokenPurpose::EmailReset => "email-reset:",
             PasswordTokenPurpose::FirstLogin => "first-login:",
@@ -1148,6 +1148,7 @@ impl AuthService {
         let user_id = verified.id;
         let transaction = self.db.begin().await?;
         let user = temps_entities::users::Entity::find_by_id(user_id)
+            .filter(temps_entities::users::Column::DeletedAt.is_null())
             .lock_exclusive()
             .one(&transaction)
             .await?
@@ -1184,6 +1185,7 @@ impl AuthService {
                 temps_entities::users::Column::PasswordResetToken
                     .eq(PasswordTokenPurpose::FirstLogin.stored_value(token)),
             )
+            .filter(temps_entities::users::Column::DeletedAt.is_null())
             .one(self.db.as_ref())
             .await?
             .ok_or(UserAuthError::InvalidToken)?;
@@ -1358,6 +1360,8 @@ impl AuthService {
                             temps_entities::users::Column::PasswordResetToken
                                 .eq(PasswordTokenPurpose::FirstLogin.stored_value(&request.token)),
                         )
+                        // As in `reset_password`: never on a deleted account.
+                        .filter(temps_entities::users::Column::DeletedAt.is_null())
                         .lock_exclusive()
                         .one(transaction)
                         .await?
@@ -1634,10 +1638,14 @@ impl AuthService {
         &self,
         token: &str,
     ) -> Result<temps_entities::users::Model, UserAuthError> {
-        // Find user by verification token
+        // Find user by verification token. The row stays locked until the
+        // update commits, so an account deleted meanwhile is not verified.
+        let transaction = self.db.begin().await?;
         let user = temps_entities::users::Entity::find()
             .filter(temps_entities::users::Column::EmailVerificationToken.eq(token))
-            .one(self.db.as_ref())
+            .filter(temps_entities::users::Column::DeletedAt.is_null())
+            .lock_exclusive()
+            .one(&transaction)
             .await?
             .ok_or(UserAuthError::InvalidToken)?;
 
@@ -1656,7 +1664,8 @@ impl AuthService {
         user_update.email_verification_token = Set(None);
         user_update.email_verification_expires = Set(None);
         user_update.updated_at = Set(Utc::now());
-        let updated_user = user_update.update(self.db.as_ref()).await?;
+        let updated_user = user_update.update(&transaction).await?;
+        transaction.commit().await?;
 
         Ok(updated_user)
     }
@@ -1856,6 +1865,11 @@ async fn spend_challenge(
             user_id: pending.user_id,
         })?;
     let user_id = user.id;
+    // A deleted account has nothing to sign in to, so the challenge is over:
+    // its factor is not checked, enrolled or counted against.
+    if user.deleted_at.is_some() {
+        return Err(MfaChallengeError::InvalidOrExpiredSession);
+    }
 
     // Re-read the challenge now that the user lock serializes every
     // writer: its failure count is current, and a challenge a
@@ -3935,6 +3949,123 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(after.password_hash, before.password_hash);
+    }
+
+    /// The delete clears these credentials; each is put back on the deleted
+    /// row here, as a sign-in still in progress could leave it.
+    #[tokio::test]
+    async fn no_pending_credential_is_redeemed_for_a_deleted_account() {
+        let Some((db, auth_service)) = setup_test_env_with_mfa_setting(false).await else {
+            return;
+        };
+        let user = create_test_user(&db.db, "gone@example.test", "Temporary123!").await;
+        let mut update: users::ActiveModel = user.into();
+        update.must_change_password = Set(true);
+        update.mfa_secret = Set(Some("JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP".to_string()));
+        let user = update.update(db.db.as_ref()).await.unwrap();
+        let token = auth_service
+            .create_required_password_change_token(&user)
+            .await
+            .unwrap();
+        auth_service
+            .required_password_change_user(&token)
+            .await
+            .expect("the credential works while the account exists");
+
+        let user_service = crate::user_service::UserService::new(
+            db.db.clone(),
+            crate::mfa_guard::test_support::encryption(),
+        );
+        let deleted = user_service.delete_user(user.id).await.unwrap();
+        assert_eq!(deleted.password_reset_token, None);
+
+        let mut update: users::ActiveModel = deleted.into();
+        update.password_reset_token =
+            Set(Some(PasswordTokenPurpose::FirstLogin.stored_value(&token)));
+        update.password_reset_expires = Set(Some(Utc::now() + Duration::minutes(15)));
+        update.email_verified = Set(false);
+        update.email_verification_token = Set(Some("verify-gone".to_string()));
+        update.email_verification_expires = Set(Some(Utc::now() + Duration::hours(1)));
+        let before = update.update(db.db.as_ref()).await.unwrap();
+        let challenge = auth_service
+            .create_mfa_session(user.id, "password")
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            auth_service.required_password_change_user(&token).await,
+            Err(UserAuthError::InvalidToken)
+        ));
+        assert!(matches!(
+            auth_service
+                .reset_required_password(ResetPasswordRequest {
+                    token,
+                    new_password: "NewPassword123!".to_string(),
+                })
+                .await,
+            Err(UserAuthError::InvalidToken)
+        ));
+        assert!(matches!(
+            auth_service.verify_email("verify-gone").await,
+            Err(UserAuthError::InvalidToken)
+        ));
+        assert!(matches!(
+            auth_service
+                .verify_mfa_challenge(&challenge, "000000")
+                .await,
+            Err(MfaChallengeError::InvalidOrExpiredSession)
+        ));
+        assert!(matches!(
+            auth_service
+                .create_required_password_change_token(&user)
+                .await,
+            Err(UserAuthError::UserNotFound)
+        ));
+        let after = users::Entity::find_by_id(user.id)
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after, before, "nothing about the deleted account changed");
+    }
+
+    /// A deletion that commits while a verification waits for the row wins.
+    #[tokio::test]
+    async fn an_email_verification_that_overlaps_a_deletion_is_refused() {
+        let Some((db, auth_service)) = setup_test_env_with_mfa_setting(false).await else {
+            return;
+        };
+        let user = create_test_user(&db.db, "leaving@example.test", "Password123!").await;
+        let mut update: users::ActiveModel = user.into();
+        update.email_verified = Set(false);
+        update.email_verification_token = Set(Some("verify-leaving".to_string()));
+        update.email_verification_expires = Set(Some(Utc::now() + Duration::hours(1)));
+        let user = update.update(db.db.as_ref()).await.unwrap();
+
+        let deletion = db.db.begin().await.unwrap();
+        let mut deleted: users::ActiveModel = user.clone().into();
+        deleted.deleted_at = Set(Some(Utc::now()));
+        deleted.update(&deletion).await.unwrap();
+        let mut verifying =
+            tokio::spawn(async move { auth_service.verify_email("verify-leaving").await });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut verifying)
+                .await
+                .is_err(),
+            "verification must wait for the deletion"
+        );
+        deletion.commit().await.unwrap();
+
+        assert!(matches!(
+            verifying.await.unwrap(),
+            Err(UserAuthError::InvalidToken)
+        ));
+        let stored = users::Entity::find_by_id(user.id)
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!stored.email_verified);
     }
 
     #[tokio::test]
