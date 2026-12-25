@@ -653,9 +653,22 @@ pub async fn get_deployment(
 
     let deployment = state
         .deployment_service
-        .get_deployment(project_id, deployment_id)
+        .get_deployment(project_id, deployment_id, auth.api_key_environment())
         .await?;
-    let response = deployment_response_with_service_urls(&state, project_id, deployment).await?;
+    let mut response =
+        deployment_response_with_service_urls(&state, project_id, deployment).await?;
+    if auth.api_key_environment().is_some() {
+        if let Some(reason) = response.cancelled_reason.take() {
+            // The reason can name the image, whose tag can name another
+            // environment's deployment.
+            let jobs = state
+                .deployment_service
+                .get_deployment_jobs(project_id, deployment_id, auth.api_key_environment())
+                .await?;
+            let others = crate::jobs::OtherDeployments::of(deployment_id, &jobs);
+            response.cancelled_reason = Some(others.unnamed_in(&reason));
+        }
+    }
     Ok(Json(response).into_response())
 }
 
@@ -694,6 +707,7 @@ pub async fn rollback_to_deployment(
         project_id,
         state.project_access_checker
     );
+    project_scope_guard!(auth, project_id);
     state
         .deployment_service
         .ensure_project_hosted_locally(project_id)
@@ -838,6 +852,7 @@ pub async fn promote_deployment(
         project_id,
         state.project_access_checker
     );
+    project_scope_guard!(auth, project_id);
     state
         .deployment_service
         .ensure_project_hosted_locally(project_id)
@@ -940,6 +955,7 @@ pub async fn pause_deployment(
         project_id,
         state.project_access_checker
     );
+    project_scope_guard!(auth, project_id);
     info!("Pausing deployment: {:?}", deployment_id);
 
     let operation = format!("pause of deployment {deployment_id}");
@@ -1005,6 +1021,7 @@ pub async fn resume_deployment(
         project_id,
         state.project_access_checker
     );
+    project_scope_guard!(auth, project_id);
 
     state
         .deployment_service
@@ -1061,6 +1078,7 @@ pub async fn cancel_deployment(
         project_id,
         state.project_access_checker
     );
+    project_scope_guard!(auth, project_id);
 
     info!(
         "API request to cancel deployment {} for project {} from user",
@@ -1126,6 +1144,7 @@ pub async fn teardown_deployment(
         project_id,
         state.project_access_checker
     );
+    project_scope_guard!(auth, project_id);
 
     info!(
         "Tearing down deployment {} for project: {}",
@@ -1193,6 +1212,7 @@ pub async fn teardown_environment(
         project_id,
         state.project_access_checker
     );
+    project_scope_guard!(auth, project_id);
     require_sensitive_action(
         state.sensitive_action_authorizer.as_ref(),
         &auth,
@@ -1792,15 +1812,28 @@ pub async fn get_deployment_jobs(
     Path((project_id, deployment_id)): Path<(i32, i32)>,
 ) -> Result<Json<DeploymentJobsResponse>, Problem> {
     permission_guard!(auth, DeploymentsRead);
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
 
     let jobs = state
         .deployment_service
-        .get_deployment_jobs(project_id, deployment_id)
+        .get_deployment_jobs(project_id, deployment_id, auth.api_key_environment())
         .await?;
 
     let total = jobs.len();
-    let job_responses: Vec<DeploymentJobResponse> = jobs.into_iter().map(Into::into).collect();
+    let others = auth
+        .api_key_environment()
+        .map(|_| crate::jobs::OtherDeployments::of(deployment_id, &jobs));
+    let job_responses: Vec<DeploymentJobResponse> = jobs
+        .into_iter()
+        .map(|job| {
+            let job = DeploymentJobResponse::from(job);
+            match &others {
+                Some(others) => job.for_one_environment(others),
+                None => job,
+            }
+        })
+        .collect();
 
     Ok(Json(DeploymentJobsResponse {
         jobs: job_responses,
@@ -1855,7 +1888,7 @@ pub async fn get_deployment_job_logs(
     // Get the job to verify it exists and get its log_id
     let jobs = state
         .deployment_service
-        .get_deployment_jobs(project_id, deployment_id)
+        .get_deployment_jobs(project_id, deployment_id, auth.api_key_environment())
         .await?;
 
     let job = jobs
@@ -1871,6 +1904,10 @@ pub async fn get_deployment_job_logs(
     let log_content = match read {
         Ok(content) => content,
         Err(error) => job_logs_read_failure(&job_id, deployment_id, &job.status, &error)?,
+    };
+    let log_content = match auth.api_key_environment() {
+        Some(_) => crate::jobs::OtherDeployments::of(deployment_id, &jobs).unnamed_in(&log_content),
+        None => log_content,
     };
 
     Ok((StatusCode::OK, log_content))
@@ -2060,6 +2097,7 @@ pub async fn tail_deployment_job_logs(
     ws: WebSocketUpgrade,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, DeploymentsRead);
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
     validate_websocket_origin(&headers)?;
 
@@ -2071,7 +2109,7 @@ pub async fn tail_deployment_job_logs(
     // Get the job to verify it exists and get its log_id
     let jobs = state
         .deployment_service
-        .get_deployment_jobs(project_id, deployment_id)
+        .get_deployment_jobs(project_id, deployment_id, auth.api_key_environment())
         .await?;
 
     let job = jobs
@@ -2978,6 +3016,7 @@ pub async fn get_activity_graph(
         Some(project_id) => {
             // Caller asked for one project's activity — same authorization as
             // every other project-scoped read in this file.
+            project_scope_guard!(auth, project_id);
             project_access_guard!(auth, project_id, app_state.project_access_checker);
         }
         None => {
@@ -3038,6 +3077,7 @@ pub async fn purge_asset_cache(
     RequireAuth(auth): RequireAuth,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, DeploymentsWrite);
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
 
     let deleted = state
@@ -3072,6 +3112,7 @@ pub async fn purge_environment_asset_cache(
     RequireAuth(auth): RequireAuth,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, DeploymentsWrite);
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
 
     let deleted = state
@@ -3082,6 +3123,9 @@ pub async fn purge_environment_asset_cache(
 
     Ok(Json(AssetCachePurgeResponse { deleted }))
 }
+
+#[cfg(test)]
+mod environment_key_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -3483,6 +3527,29 @@ pub(crate) mod tests {
                 "{handler_name} must reject credentials scoped to another project"
             );
         }
+    }
+
+    /// Every handler of this file that takes a project ID checks that the
+    /// credential belongs to that project, a new one included.
+    #[test]
+    fn every_handler_with_a_project_id_enforces_the_credential_project_scope() {
+        let source = include_str!("deployments.rs")
+            .split("\npub(crate) mod tests {")
+            .next()
+            .expect("production code");
+        let mut checked = 0;
+        for handler in source.split("pub async fn ").skip(1) {
+            let name = handler.split('(').next().unwrap_or_default();
+            if !handler.contains("RequireAuth(auth)") || !handler.contains("project_id") {
+                continue;
+            }
+            checked += 1;
+            assert!(
+                handler.contains("project_scope_guard!("),
+                "{name} must reject credentials scoped to another project"
+            );
+        }
+        assert!(checked >= 30, "only {checked} handlers were found");
     }
 
     #[test]
@@ -4197,7 +4264,7 @@ pub(crate) mod tests {
     }
 
     /// Helper to create a mock RequestMetadata for testing
-    fn create_test_request_metadata() -> RequestMetadata {
+    pub(crate) fn create_test_request_metadata() -> RequestMetadata {
         RequestMetadata {
             ip_address: "127.0.0.1".to_string(),
             user_agent: "test-agent".to_string(),
@@ -5183,7 +5250,10 @@ pub(crate) mod tests {
     ) -> Arc<AppState> {
         let log_service = Arc::new(LogService::new(temp_dir.clone()));
         let docker = Arc::new(
-            bollard::Docker::connect_with_local_defaults().expect("Failed to connect to Docker"),
+            // Without a local socket, a client that only fails when used.
+            bollard::Docker::connect_with_local_defaults()
+                .or_else(|_| bollard::Docker::connect_with_http_defaults())
+                .expect("Failed to create a Docker client"),
         );
         let docker_handle = Arc::new(temps_core::DockerHandle::available(docker.clone()));
         let docker_log_service = Arc::new(DockerLogService::new(docker_handle.clone()));

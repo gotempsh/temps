@@ -74,8 +74,13 @@ async fn api_key_bypasses_step_up_for_device_session_approval() {
     // DefaultSensitiveActionAuthorizer for the full rationale. This test
     // verifies that an API key is allowed through (not blocked with
     // FORBIDDEN) so that automation workflows are not silently broken when
-    // new gated endpoints are added.
-    let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+    // new gated endpoints are added. `require_mfa_for_sensitive_actions` is
+    // off, as on an instance that never saved settings.
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([Vec::<temps_entities::settings::Model>::new()])
+            .into_connection(),
+    );
     let authorizer = crate::DefaultSensitiveActionAuthorizer::new(db);
     let auth = crate::AuthContext::new_api_key(
         test_user(),
@@ -683,5 +688,216 @@ mod owner_demotion_http {
             "a failed approval is not a sign-in: {events:?}"
         );
         test_db.cleanup().await;
+    }
+}
+
+mod deny_audit_http {
+    use super::*;
+    use crate::http_test_support::{insert_user, router, send, session_cookie};
+    use std::sync::Mutex;
+    use temps_test_utils::TestDatabase;
+
+    /// Keeps what was audited, then fails when `broken`.
+    #[derive(Default)]
+    struct RecordingAudit {
+        records: Mutex<Vec<(String, Option<i32>, String)>>,
+        broken: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl temps_core::AuditLogger for RecordingAudit {
+        async fn create_audit_log(
+            &self,
+            operation: &dyn temps_core::AuditOperation,
+        ) -> temps_core::AuditResult<()> {
+            self.records.lock().unwrap().push((
+                operation.operation_type(),
+                operation.user_id(),
+                operation.serialize()?,
+            ));
+            if self.broken {
+                return Err(temps_core::AuditError::write(
+                    operation.operation_type(),
+                    "the audit store is down",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn denying_a_device_login_is_recorded_without_its_codes() {
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                println!("Docker not available, skipping test: {error}");
+                return;
+            }
+            Err(error) => panic!("test database setup failed: {error}"),
+        };
+        let db = test_db.db.clone();
+        let user = insert_user(&db, "device-deny@example.test").await;
+
+        for broken in [false, true] {
+            let audit = Arc::new(RecordingAudit {
+                broken,
+                ..Default::default()
+            });
+            let mut state = (*crate::http_test_support::auth_state(db.clone())).clone();
+            state.audit_service = audit.clone();
+            let state = Arc::new(state);
+            let app = router(state.clone(), db.clone());
+            let cookie = session_cookie(&state, user.id).await;
+
+            let (status, started) = send(
+                &app,
+                "POST",
+                "/auth/cli/device/start",
+                None,
+                Some(serde_json::json!({ "client_name": "test-host" })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{started}");
+            audit.records.lock().unwrap().clear();
+            let deny = serde_json::json!({ "user_code": started["user_code"] });
+            let (status, denied) = send(
+                &app,
+                "POST",
+                "/auth/cli/device/deny",
+                Some(("cookie", &cookie)),
+                Some(deny.clone()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{denied}");
+
+            // A login already refused is not refused, or recorded, again.
+            let (status, _) = send(
+                &app,
+                "POST",
+                "/auth/cli/device/deny",
+                Some(("cookie", &cookie)),
+                Some(deny),
+            )
+            .await;
+            assert!(status.is_client_error(), "{status}");
+
+            let records = audit.records.lock().unwrap();
+            let [(operation, actor, body)] = records.as_slice() else {
+                panic!("expected one record, got {records:?}");
+            };
+            assert_eq!(operation, "CLI_DEVICE_LOGIN_DENIED");
+            assert_eq!(*actor, Some(user.id));
+            for code in ["user_code", "device_code"] {
+                let code = started[code].as_str().unwrap();
+                assert!(!body.contains(code), "a code leaked: {body}");
+            }
+            let recorded: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(recorded["client_name"], "test-host");
+            assert!(recorded["login_session_id"].is_number(), "{recorded}");
+        }
+    }
+
+    /// A refusal that lands while an approval is minting its key wins: the
+    /// login stays refused and the key is withdrawn.
+    #[tokio::test]
+    async fn a_login_denied_during_its_approval_stays_denied_and_gets_no_key() {
+        approval_that_loses("status = 'denied'", StatusCode::CONFLICT, status::DENIED).await;
+    }
+
+    /// The CLI can no longer collect the key of a login that expired while
+    /// the key was being minted.
+    #[tokio::test]
+    async fn a_login_that_expires_during_its_approval_gets_no_key() {
+        approval_that_loses(
+            "expires_at = now() - interval '1 minute'",
+            StatusCode::GONE,
+            status::PENDING,
+        )
+        .await;
+    }
+
+    /// Approve a login that `change` (SQL) alters between the approval's read
+    /// and its write. The first attempt to delete the minted key fails, which
+    /// must not leave it behind.
+    async fn approval_that_loses(change: &str, expected: StatusCode, left_as: &str) {
+        use sea_orm::{ConnectionTrait, PaginatorTrait};
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                println!("Docker not available, skipping test: {error}");
+                return;
+            }
+            Err(error) => panic!("test database setup failed: {error}"),
+        };
+        let db = test_db.db.clone();
+        let user = insert_user(&db, "device-race@example.test").await;
+        let audit = Arc::new(RecordingAudit::default());
+        let mut state = (*crate::http_test_support::auth_state(db.clone())).clone();
+        state.audit_service = audit.clone();
+        state.user_service.initialize_roles().await.unwrap();
+        state
+            .user_service
+            .assign_role_by_type(user.id, temps_entities::types::RoleType::User)
+            .await
+            .unwrap();
+        let state = Arc::new(state);
+        let app = router(state.clone(), db.clone());
+        let cookie = session_cookie(&state, user.id).await;
+        let (status, started) = send(
+            &app,
+            "POST",
+            "/auth/cli/device/start",
+            None,
+            Some(serde_json::json!({ "client_name": "test-host" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{started}");
+        db.execute_unprepared(&format!(
+            "CREATE FUNCTION change_login() RETURNS trigger LANGUAGE plpgsql AS
+                $$ BEGIN UPDATE cli_login_sessions SET {change}; RETURN NEW; END $$;
+             CREATE TRIGGER change_login AFTER INSERT ON api_keys
+                FOR EACH ROW EXECUTE FUNCTION change_login();
+             CREATE SEQUENCE key_deletions;
+             CREATE FUNCTION fail_first_deletion() RETURNS trigger LANGUAGE plpgsql AS
+                $$ BEGIN IF nextval('key_deletions') = 1 THEN
+                RAISE EXCEPTION 'first deletion failed by the test'; END IF;
+                RETURN OLD; END $$;
+             CREATE TRIGGER fail_first_deletion BEFORE DELETE ON api_keys
+                FOR EACH ROW EXECUTE FUNCTION fail_first_deletion();"
+        ))
+        .await
+        .unwrap();
+        audit.records.lock().unwrap().clear();
+
+        let (status, body) = send(
+            &app,
+            "POST",
+            "/auth/cli/device/approve",
+            Some(("cookie", &cookie)),
+            Some(serde_json::json!({ "user_code": started["user_code"] })),
+        )
+        .await;
+        assert_eq!(status, expected, "{body}");
+
+        let login = temps_entities::cli_login_sessions::Entity::find()
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(login.status, left_as);
+        assert!(login.api_key_plaintext.is_none());
+        let keys = temps_entities::api_keys::Entity::find()
+            .count(db.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(keys, 0, "the minted key must not survive");
+        // The key was minted and withdrawn, and nobody signed in.
+        let records = audit.records.lock().unwrap();
+        let operations: Vec<_> = records.iter().map(|(operation, ..)| operation).collect();
+        assert_eq!(operations, ["API_KEY_CREATED", "API_KEY_DELETED"]);
     }
 }

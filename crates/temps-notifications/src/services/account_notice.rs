@@ -106,8 +106,9 @@ impl NotificationService {
                 provider_id: Some(provider.id),
                 reason: config_parse_reason(&error),
             })?;
-        let client = temps_core::http_client::client_builder()
-            .timeout(CLOUDFLARE_REQUEST_TIMEOUT)
+        let limits = HttpLimits::with_request(CLOUDFLARE_REQUEST_TIMEOUT);
+        let client = limits
+            .client_builder()
             .build()
             .map_err(cloudflare_client_error)?;
         // Cloudflare takes an HTML part and a plain one; a message written as
@@ -120,7 +121,14 @@ impl NotificationService {
         let mut accepted = false;
         for address in &message.to {
             match cloudflare
-                .post_email(&client, address, &message.subject, &html, &message.body)
+                .post_email(
+                    &client,
+                    address,
+                    &message.subject,
+                    &html,
+                    &message.body,
+                    limits,
+                )
                 .await
             {
                 Ok(()) => accepted = true,

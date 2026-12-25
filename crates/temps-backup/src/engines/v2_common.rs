@@ -2000,6 +2000,10 @@ mod tests {
     /// Object Lock retention period, and each object is stored under it.
     #[tokio::test]
     async fn backup_uploads_succeed_on_a_bucket_with_default_object_lock_retention() {
+        use temps_providers::externalsvc::s3_multipart::{
+            upload_produced, UploadTarget, PART_SIZE,
+        };
+
         let Some(fixture) = object_lock_fixture().await else {
             return;
         };
@@ -2029,6 +2033,26 @@ mod tests {
         )
         .await
         .expect("multipart upload to a locked bucket");
+        // The streamed dumps: `file` twice, so more than one part.
+        let (chunks, received) = tokio::sync::mpsc::channel(1);
+        let bytes = bytes::Bytes::from(std::fs::read(&path).expect("read file"));
+        upload_produced(
+            client,
+            UploadTarget {
+                bucket: LOCKED_BUCKET,
+                key: "streamed/backup.sql.gz",
+                service: "postgres",
+                content_type: "application/gzip",
+            },
+            || PART_SIZE,
+            received,
+            async move {
+                chunks.send(bytes.clone()).await?;
+                chunks.send(bytes).await
+            },
+        )
+        .await
+        .expect("streamed upload to a locked bucket");
         super::write_metadata_companion(
             client,
             LOCKED_BUCKET,
@@ -2047,6 +2071,7 @@ mod tests {
         for key in [
             "single/backup.sql.gz",
             "multi/backup.sql.gz",
+            "streamed/backup.sql.gz",
             "single/metadata.json",
         ] {
             assert_eq!(

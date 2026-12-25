@@ -543,9 +543,10 @@ async fn runtime_environment_joins_the_s3_container_and_lets_clients_bypass_the_
     let (service, networks) = service_with(db);
 
     let variables = service
-        .runtime_environment(1, SANDBOX)
+        .runtime_environment(1, SANDBOX, Some(PROJECT))
         .await
-        .expect("the S3 service's variables are issued");
+        .expect("the S3 service's variables are issued")
+        .variables;
 
     assert_eq!(
         *networks.lock().expect("network log"),
@@ -568,6 +569,188 @@ async fn runtime_environment_joins_the_s3_container_and_lets_clients_bypass_the_
         variables.get("no_proxy").map(String::as_str),
         Some(expected)
     );
+}
+
+/// Keeps what was audited, then fails when `broken`.
+#[derive(Default)]
+struct RecordingAudit {
+    records: Mutex<Vec<(String, String)>>,
+    broken: bool,
+}
+
+#[async_trait::async_trait]
+impl temps_core::AuditLogger for RecordingAudit {
+    async fn create_audit_log(
+        &self,
+        operation: &dyn temps_core::AuditOperation,
+    ) -> temps_core::AuditResult<()> {
+        self.records
+            .lock()
+            .expect("audit log")
+            .push((operation.operation_type(), operation.serialize()?));
+        if self.broken {
+            return Err(temps_core::AuditError::write(
+                operation.operation_type(),
+                "the audit store is down",
+            ));
+        }
+        Ok(())
+    }
+}
+
+struct AllowSensitiveActions;
+
+#[async_trait::async_trait]
+impl temps_core::SensitiveActionAuthorizer for AllowSensitiveActions {
+    async fn authorize(
+        &self,
+        _action: &temps_core::SensitiveAction,
+        _principal: &temps_core::SensitiveActionPrincipal,
+    ) -> Result<temps_core::SensitiveActionDecision, temps_core::SensitiveActionAuthorizationError>
+    {
+        Ok(temps_core::SensitiveActionDecision::Allow)
+    }
+}
+
+async fn request_runtime_environment(
+    service: Arc<SandboxService>,
+    audit: Arc<RecordingAudit>,
+) -> axum::response::Response {
+    use tower::ServiceExt;
+
+    let state = Arc::new(crate::handlers::SandboxAppState {
+        image_preparation: crate::services::sandbox_service::tests::image_preparation_for(&service),
+        sandbox_service: service,
+        snapshot_service: None,
+        project_access_checker: None,
+        audit_service: Some(audit),
+        sensitive_action_authorizer: Arc::new(AllowSensitiveActions),
+    });
+    let now = Utc::now();
+    let owner = temps_entities::users::Model {
+        id: 1,
+        name: "Sandbox Owner".to_string(),
+        email: "owner@example.com".to_string(),
+        password_hash: None,
+        email_verified: true,
+        email_verification_token: None,
+        email_verification_expires: None,
+        password_reset_token: None,
+        password_reset_expires: None,
+        must_change_password: false,
+        deleted_at: None,
+        mfa_secret: None,
+        mfa_enabled: false,
+        mfa_recovery_codes: None,
+        oidc_subject: None,
+        oidc_provider_id: None,
+        created_at: now,
+        updated_at: now,
+    };
+    crate::handlers::configure_routes()
+        .with_state(state)
+        .layer(axum::Extension(temps_core::RequestMetadata {
+            ip_address: "198.51.100.4".to_string(),
+            user_agent: "test".to_string(),
+            headers: axum::http::HeaderMap::new(),
+            visitor_id_cookie: None,
+            session_id_cookie: None,
+            base_url: "http://localhost".to_string(),
+            scheme: "http".to_string(),
+            host: "localhost".to_string(),
+            is_secure: false,
+        }))
+        .layer(axum::Extension(
+            temps_auth::AuthContext::new_persisted_session(owner, temps_auth::Role::Admin, 9),
+        ))
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(format!("/v1/sandboxes/{SANDBOX}/runtime-environment"))
+                .body(axum::body::Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("response")
+}
+
+/// The route hands out credentials, so it leaves a record of who got which
+/// variables, without a value, whether or not the record can be written.
+#[tokio::test]
+async fn issuing_runtime_credentials_is_audited_by_variable_name() {
+    for broken in [false, true] {
+        let row = sandbox_row();
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                // The handler's own lookup, then what `runtime_environment` reads.
+                .append_query_results([
+                    vec![row.clone()],
+                    vec![row.clone()],
+                    vec![row.clone()],
+                    vec![row],
+                ])
+                .append_query_results([Vec::<sandbox_events::Model>::new()])
+                .append_query_results([vec![joined_event()]])
+                .append_query_results([vec![link(1, PROJECT, S3_SERVICE)]])
+                .append_query_results([vec![s3_service()]])
+                .append_query_results([Vec::<service_members::Model>::new()])
+                .append_query_results([Vec::<sandbox_services::Model>::new()])
+                .append_query_results([vec![production(PROJECT)]])
+                .append_query_results([vec![link(1, PROJECT, S3_SERVICE)]])
+                .into_connection(),
+        );
+        let service = Arc::new(service_with(db).0);
+        let audit = Arc::new(RecordingAudit {
+            broken,
+            ..Default::default()
+        });
+        let response = request_runtime_environment(service, audit.clone()).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+        let records = audit.records.lock().expect("audit log");
+        let [(operation, body)] = records.as_slice() else {
+            panic!("expected one record, got {records:?}");
+        };
+        assert_eq!(operation, "SANDBOX_RUNTIME_CREDENTIALS_ISSUED");
+        assert!(!body.contains("placeholder"), "a value leaked: {body}");
+        assert!(!body.contains("rustfs-files"), "a value leaked: {body}");
+        let recorded: serde_json::Value = serde_json::from_str(body).expect("json");
+        assert_eq!(recorded["context"]["user_id"], 1);
+        assert_eq!(recorded["sandbox_id"], SANDBOX);
+        assert_eq!(recorded["project_id"], PROJECT);
+        assert_eq!(
+            recorded["variable_names"],
+            serde_json::json!(["NO_PROXY", "S3_ACCESS_KEY", "S3_ENDPOINT", "no_proxy"])
+        );
+    }
+}
+
+/// The sandbox moves to another project after the caller was authorized for the
+/// first: nothing is issued, joined or recorded. It is seen when the service
+/// reads the sandbox, or only once its lock is held.
+#[tokio::test]
+async fn runtime_credentials_are_not_issued_for_a_project_that_was_not_authorized() {
+    for reads_before_the_move in [1, 3] {
+        let mut moved = sandbox_row();
+        moved.project_id = Some(PROJECT + 1);
+        let mut reads = vec![vec![sandbox_row()]; reads_before_the_move];
+        reads.push(vec![moved]);
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(reads)
+                .into_connection(),
+        );
+        let (service, networks) = service_with(db);
+        let audit = Arc::new(RecordingAudit::default());
+        let response = request_runtime_environment(Arc::new(service), audit.clone()).await;
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::CONFLICT,
+            "moved after {reads_before_the_move} read(s)"
+        );
+        assert!(networks.lock().expect("network log").is_empty());
+        assert!(audit.records.lock().expect("audit log").is_empty());
+    }
 }
 
 #[test]

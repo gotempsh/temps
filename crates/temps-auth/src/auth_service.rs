@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use crate::email_templates::AuthEmailService;
+use crate::session_idle::{self, session_rules_on, SessionUse};
 use argon2::{PasswordHasher, PasswordVerifier};
 use axum::http::header::SET_COOKIE;
 use axum::http::HeaderMap;
@@ -91,6 +92,8 @@ pub enum AuthError {
         "User {user_id} has no second factor and this instance requires one; a session needs an enrolment first"
     )]
     MfaEnrolmentRequired { user_id: i32 },
+    #[error("Session {session_id} of user {user_id} was not used for longer than session_idle_minutes and has ended")]
+    SessionIdle { session_id: i32, user_id: i32 },
 }
 
 /// See [`AuthService::sso_second_factor_step`].
@@ -401,7 +404,10 @@ impl AuthService {
         &self,
         session_token: &str,
     ) -> Result<temps_entities::users::Model, AuthError> {
-        Ok(self.verify_session_details(session_token).await?.user)
+        Ok(self
+            .verify_session_details(session_token, SessionUse::Person)
+            .await?
+            .user)
     }
 
     /// Verify a fully authenticated session and retain its database identity
@@ -409,9 +415,11 @@ impl AuthService {
     pub async fn verify_session_details(
         &self,
         session_token: &str,
+        usage: SessionUse,
     ) -> Result<VerifiedSession, AuthError> {
         self.verify_session_where(
             temps_entities::sessions::Column::SessionToken.eq(stored_session_token(session_token)),
+            usage,
         )
         .await
     }
@@ -423,14 +431,16 @@ impl AuthService {
     pub async fn verify_session_by_id(
         &self,
         session_id: i32,
+        usage: SessionUse,
     ) -> Result<VerifiedSession, AuthError> {
-        self.verify_session_where(temps_entities::sessions::Column::Id.eq(session_id))
+        self.verify_session_where(temps_entities::sessions::Column::Id.eq(session_id), usage)
             .await
     }
 
     async fn verify_session_where(
         &self,
         which: sea_orm::sea_query::SimpleExpr,
+        usage: SessionUse,
     ) -> Result<VerifiedSession, AuthError> {
         let session = temps_entities::sessions::Entity::find()
             .filter(which)
@@ -448,12 +458,30 @@ impl AuthService {
             .await?
             .ok_or_else(|| AuthError::NotFound("User not found or deleted".to_string()))?;
 
+        // Checked here because every way of using a session comes through
+        // here.
+        let rules = session_rules_on(self.db.as_ref()).await?;
         // A session without a second factor ends when everybody needs one:
-        // its owner signs in again and sets one up. Checked here because
-        // every way of using a session comes through here. One more read, and
-        // only for a user without a second factor.
-        if !user.mfa_enabled && mfa_required_for_everybody_on(self.db.as_ref()).await? {
+        // its owner signs in again and sets one up.
+        if !user.mfa_enabled && rules.second_factor_for_everybody {
             return Err(AuthError::MfaEnrolmentRequired { user_id: user.id });
+        }
+        let now = Utc::now();
+        let idle = rules
+            .idle_limit()
+            .is_some_and(|limit| session.last_seen_at <= now - limit);
+        let session = if idle {
+            session_idle::end_if_idle(self.db.as_ref(), session.id, now)
+                .await?
+                .ok_or(AuthError::SessionIdle {
+                    session_id: session.id,
+                    user_id: user.id,
+                })?
+        } else {
+            session
+        };
+        if usage == SessionUse::Person {
+            session_idle::note_use(self.db.as_ref(), &session, now).await;
         }
 
         Ok(VerifiedSession {
@@ -624,7 +652,7 @@ impl AuthService {
     ///
     /// Same filters as `verify_mfa_challenge` (token, not expired,
     /// `mfa_pending`), plus where the challenge came from: single sign-on
-    /// (an `oidc:` origin), or a password while
+    /// (see [`opened_by_sso`]), or a password while
     /// [`AppSettings::enrols_mfa_with_password`](temps_config::AppSettings::enrols_mfa_with_password)
     /// allows that.
     pub(crate) async fn sso_enrolment_challenge_user(
@@ -2021,34 +2049,15 @@ async fn needs_second_factor_on<C: sea_orm::ConnectionTrait>(
     Ok(settings.requires_mfa(holds_admin_role(conn, user.id).await?))
 }
 
-/// Whether `require_mfa_for_all_users` is on. Reads that one value rather than
-/// the whole settings document: a console session without a second factor asks
-/// on every request.
-async fn mfa_required_for_everybody_on<C: sea_orm::ConnectionTrait>(
-    conn: &C,
-) -> Result<bool, sea_orm::DbErr> {
-    use sea_orm::FromQueryResult;
-
-    #[derive(FromQueryResult)]
-    struct Rule {
-        required: bool,
-    }
-    Ok(Rule::find_by_statement(sea_orm::Statement::from_string(
-        conn.get_database_backend(),
-        "SELECT COALESCE(data::jsonb -> 'require_mfa_for_all_users' = 'true'::jsonb, false) \
-         AS required FROM settings WHERE id = 1",
-    ))
-    .one(conn)
-    .await?
-    .is_some_and(|rule| rule.required))
-}
-
-/// Whether a pending challenge was opened by single sign-on, not a password.
+/// Whether a pending challenge was opened by single sign-on, not a password:
+/// by one of the providers here (`oidc:<provider>`), or by a plugin that signs
+/// people in with SAML (`saml`). A list of what counts, so that an origin
+/// nobody thought of is treated like a password.
 pub(crate) fn opened_by_sso(challenge: &temps_entities::sessions::Model) -> bool {
     challenge
         .mfa_pending_origin
         .as_deref()
-        .is_some_and(|origin| origin.starts_with("oidc:"))
+        .is_some_and(|origin| origin == "saml" || origin.starts_with("oidc:"))
 }
 
 /// Whether the rule for administrators keeps the user from setting up a
@@ -4130,7 +4139,7 @@ mod tests {
         let user = create_test_user(&db.db, "reset-revokes@example.com", "OldPassword123!").await;
         let stolen_session = auth_service.create_session(user.id).await.unwrap();
         assert!(auth_service
-            .verify_session_details(&stolen_session)
+            .verify_session_details(&stolen_session, SessionUse::Person)
             .await
             .is_ok());
 
@@ -4157,7 +4166,7 @@ mod tests {
             .unwrap();
         assert_eq!(remaining_sessions, 0, "reset must revoke existing sessions");
         assert!(auth_service
-            .verify_session_details(&stolen_session)
+            .verify_session_details(&stolen_session, SessionUse::Person)
             .await
             .is_err());
     }
@@ -5183,6 +5192,7 @@ mod tests {
             mfa_pending_origin: Some("password".to_string()),
             mfa_failed_attempts: 0,
             created_at: None,
+            last_seen_at: Utc::now(),
         };
         // Query order: pending challenge, user (locked), challenge re-read
         // under the user lock, guard row (absent). Exec order: guard upsert

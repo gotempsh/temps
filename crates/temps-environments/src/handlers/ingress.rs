@@ -1818,6 +1818,7 @@ mod tests {
             mfa_pending_origin: None,
             mfa_failed_attempts: 0,
             created_at: Some(Utc::now()),
+            last_seen_at: Utc::now(),
         }
     }
 

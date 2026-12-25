@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { afterEach, expect, test } from 'bun:test'
+import { expect, test } from 'bun:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import {
   QueryClient,
@@ -16,6 +16,7 @@ import {
   backupAlertsShown,
   listBackupAlertsOptions,
 } from '@/lib/backup-alerts'
+import { jsonResponse, mockApi } from '@/test/fetch-mock'
 import { BackupAlertsButton } from './BackupAlertsButton'
 
 function signedInAs(role: string): UserResponse {
@@ -55,26 +56,16 @@ function createClient() {
   })
 }
 
-const realFetch = globalThis.fetch
-afterEach(() => {
-  globalThis.fetch = realFetch
-})
-
 /**
  * Subscribe an observer with the options the button uses -- the same thing
- * `useQuery` does on mount -- and count the requests that reach `fetch`.
+ * `useQuery` does on mount -- and count the requests that reach the API.
  * Server rendering never starts a fetch, so this is what proves the poll is
  * (or is not) sent.
  */
 async function requestsMadeFor(isInstanceAdmin: boolean): Promise<string[]> {
-  const requested: string[] = []
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
-    requested.push(String(input))
-    return new Response(JSON.stringify({ alerts: [] }), {
-      status: 200,
-      headers: { 'Content-Type': 'application/json' },
-    })
-  }) as typeof fetch
+  const api = mockApi({
+    'GET /backups/alerts': () => jsonResponse({ alerts: [] }),
+  })
   const client = createClient()
   const observer = new QueryObserver(
     client,
@@ -85,7 +76,7 @@ async function requestsMadeFor(isInstanceAdmin: boolean): Promise<string[]> {
   await new Promise((resolve) => setTimeout(resolve, 20))
   unsubscribe()
   client.clear()
-  return requested
+  return api.calls.map((call) => call.path)
 }
 
 test('a non-admin never requests the admin-only backup alerts', async () => {
@@ -93,7 +84,7 @@ test('a non-admin never requests the admin-only backup alerts', async () => {
 })
 
 test('an instance admin polls the backup alerts', async () => {
-  expect(await requestsMadeFor(true)).toEqual(['/api/backups/alerts'])
+  expect(await requestsMadeFor(true)).toEqual(['/backups/alerts'])
 })
 
 test('a non-admin sees no backup alert bell', () => {

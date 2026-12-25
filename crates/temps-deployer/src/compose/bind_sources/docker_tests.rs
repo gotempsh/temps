@@ -1899,7 +1899,7 @@ async fn copies_live_as_long_as_the_containers_that_mount_them() {
     assert_eq!(stack.exec("app", "cat /config/f /data/f"), "v1v1");
 
     executor
-        .teardown_at(&stack.project, None, None, &HashMap::new(), true)
+        .teardown_at(&stack.project, None, &HashMap::new(), true)
         .await
         .unwrap();
     assert!(stack.containers("app").is_empty());
@@ -2023,6 +2023,504 @@ async fn a_named_volume_in_a_previous_checkout_is_refused_before_the_stack_stops
     assert!(stack.storage("data").join("database").exists());
     stack.deploy(&after, &[("data/seed", "v2")]).await;
     assert_eq!(stack.exec("app", "cat /data/database"), "rows");
+}
+
+/// A stack may mount its own project directory, which a stack without a
+/// repository keeps between deployments. What it writes there is loaded
+/// neither by a deployment that is already prepared nor by later commands.
+#[tokio::test]
+async fn a_stack_that_mounts_its_project_directory_cannot_change_what_compose_loads() {
+    let Some(stack) = Stack::new("own-dir").await else {
+        return;
+    };
+    let executor = stack.executor();
+    let compose = |version: &str| {
+        format!(
+            "services:\n  app:\n    image: {IMAGE}\n    command: [\"sleep\", \"300\"]\n    \
+             stop_grace_period: 1s\n    env_file: app.env\n    environment:\n      VERSION: {version}\n    \
+             volumes:\n      - .:/project\n"
+        )
+    };
+    let request = |version: &str| {
+        let mut request = secrets_test_request(&stack.project, &compose(version), HashMap::new());
+        request.labels = HashMap::from([("sh.temps.managed".to_string(), "true".to_string())]);
+        request.environment_vars = HashMap::from([("GREETING".into(), "hello".into())]);
+        request
+    };
+    let project_dir = stack.data_dir.path().join("compose").join(&stack.project);
+    // Each would add the variable, and the last one breaks loading.
+    let plant = || {
+        let planted = "services: {app: {environment: {PLANTED: found}}}";
+        for name in [
+            "override", "labels", "security", "secrets", "env", "network",
+        ] {
+            stack.exec_as_root(
+                "app",
+                &format!("echo '{planted}' > /project/docker-compose.temps-{name}.yml"),
+            );
+        }
+        stack.exec_as_root(
+            "app",
+            "echo PLANTED=found > /project/app.env; echo PLANTED=found > /project/.env.temps; \
+             echo 'services: [' > /project/docker-compose.yml",
+        );
+        assert!(project_dir
+            .join("docker-compose.temps-override.yml")
+            .exists());
+    };
+    let seen = || stack.exec("app", "echo $VERSION $GREETING $PLANTED");
+
+    let first = request("v1");
+    let prepared = executor
+        .prepare_and_pull_for_generation(&first, "deployment-1-a")
+        .await
+        .expect("prepare");
+    let started = executor.deploy_prepared(prepared, &first).await;
+    started.expect("start");
+    assert_eq!(seen(), "v1 hello");
+    // The directory still holds what the application may read from it.
+    let files = stack.exec(
+        "app",
+        "cd /project && ls -A docker-compose.yml app.env .env.temps",
+    );
+    assert_eq!(files.lines().count(), 3, "{files}");
+
+    let second = request("v2");
+    let prepared = executor
+        .prepare_and_pull_for_generation(&second, "deployment-2-b")
+        .await
+        .expect("prepare again");
+    plant();
+    executor
+        .stop_for_generation(&stack.project, "deployment-2-b")
+        .await
+        .expect("stop the previous stack");
+    let started = executor.deploy_prepared(prepared, &second).await;
+    started.expect("start what was prepared");
+    assert_eq!(seen(), "v2 hello");
+
+    plant();
+    executor.stop(&stack.project).await.expect("stop");
+    assert!(!running(&stack.containers("app")[0]));
+    executor
+        .teardown_at(&stack.project, None, &HashMap::new(), true)
+        .await
+        .expect("tear down");
+    assert!(stack.containers("app").is_empty());
+}
+
+const HOOKS_ALLOWED: [PolicyCheck; 1] = [PolicyCheck::LifecycleHooks];
+
+/// A service that writes `farewell` to its volume before it stops.
+fn with_farewell(farewell: &str) -> String {
+    format!(
+        "services:\n  app:\n    image: {IMAGE}\n    command: [\"sleep\", \"300\"]\n    \
+         init: true\n    volumes:\n      - ./data:/data\n    pre_stop:\n      \
+         - command: [\"sh\", \"-c\", \"echo {farewell} >> /data/farewell\"]\n"
+    )
+}
+
+/// `pre_stop` hooks are only in the Compose file, and by the time a stack is
+/// stopped its checkout is gone.
+#[tokio::test]
+async fn stopping_or_removing_a_stack_runs_its_pre_stop_hooks() {
+    let Some(mut stack) = Stack::new("pre-stop").await else {
+        return;
+    };
+    stack.disabled_checks = HOOKS_ALLOWED.to_vec();
+    let executor = stack.executor();
+    let files = [("data/.keep", "")];
+    let farewells =
+        || std::fs::read_to_string(stack.storage("data").join("farewell")).unwrap_or_default();
+
+    stack.deploy(&with_farewell("one"), &files).await;
+    executor.stop(&stack.project).await.expect("stop");
+    assert_eq!(farewells(), "one\n");
+    assert!(!running(&stack.containers("app")[0]));
+    // A hook cannot run in a stopped container, and that is no failure.
+    executor
+        .teardown_at(&stack.project, None, &HashMap::new(), true)
+        .await
+        .expect("tear down a stopped stack");
+    assert!(stack.containers("app").is_empty());
+    assert_eq!(farewells(), "one\n");
+
+    stack.deploy(&with_farewell("replaced"), &files).await;
+    stack.deploy(&with_farewell("two"), &files).await;
+    // Hooks can hold credentials. They are on the container only, so they are
+    // gone with it, however it is removed, and nobody is shown them.
+    let on_disk = std::process::Command::new("grep")
+        .args(["-rlF", ">> /data/farewell"])
+        .arg(stack.data_dir.path())
+        .output()
+        .unwrap();
+    assert!(on_disk.stdout.is_empty(), "{on_disk:?}");
+    let runtime = crate::docker::DockerRuntime::new(
+        Arc::new(Docker::connect_with_defaults().unwrap()),
+        false,
+        "unused".to_string(),
+    );
+    let shown = crate::ContainerDeployer::get_container_info(&runtime, &stack.containers("app")[0])
+        .await
+        .unwrap();
+    assert!(shown.labels.contains_key("sh.temps.service"));
+    assert!(!shown.labels.contains_key("sh.temps.compose.on-stop"));
+    executor
+        .teardown_at(&stack.project, None, &HashMap::new(), true)
+        .await
+        .expect("tear down");
+    assert!(stack.containers("app").is_empty());
+    assert_eq!(farewells(), "one\ntwo\n");
+}
+
+/// A hook can need what its container mounts, and one that fails must not keep
+/// the stack running.
+#[tokio::test]
+async fn pre_stop_hooks_can_read_secrets_and_cannot_block_a_removal() {
+    let Some(mut stack) = Stack::new("pre-stop-secret").await else {
+        return;
+    };
+    stack.disabled_checks = HOOKS_ALLOWED.to_vec();
+    let executor = stack.executor();
+    let hook =
+        |command: &str| with_farewell("unused").replace("echo unused >> /data/farewell", command);
+    let start = async |compose: &str, generation: &str| {
+        let secrets = HashMap::from([("KEY".to_string(), "value".to_string())]);
+        let request = secrets_test_request(&stack.project, compose, secrets);
+        let prepared = executor
+            .prepare_and_pull_for_generation(&request, generation)
+            .await
+            .expect("prepare");
+        let started = executor.deploy_prepared(prepared, &request).await;
+        started.expect("start");
+    };
+
+    start(
+        &hook("cat /run/secrets/KEY > /data/farewell"),
+        "deployment-1-a",
+    )
+    .await;
+    executor
+        .teardown_at(&stack.project, None, &HashMap::new(), true)
+        .await
+        .expect("tear down");
+    assert!(stack.containers("app").is_empty());
+    let farewell = std::fs::read_to_string(stack.storage("data").join("farewell")).unwrap();
+    assert_eq!(farewell, "value");
+    assert!(!executor.secrets_dir(&stack.project).exists());
+
+    start(&hook("exit 1"), "deployment-2-b").await;
+    executor.stop(&stack.project).await.expect("stop");
+    assert!(!running(&stack.containers("app")[0]));
+    start(&hook("exit 1"), "deployment-3-c").await;
+    executor
+        .teardown_at(&stack.project, None, &HashMap::new(), true)
+        .await
+        .expect("tear down");
+    assert!(stack.containers("app").is_empty());
+}
+
+/// Versions before this one started the stack from the file in the project
+/// directory and recorded nothing.
+#[tokio::test]
+async fn a_stack_from_an_earlier_version_still_runs_its_pre_stop_hooks() {
+    let Some(stack) = Stack::new("pre-stop-old").await else {
+        return;
+    };
+    let checkout = tempfile::tempdir().unwrap();
+    let files = [
+        ("docker-compose.yml", with_farewell("old")),
+        ("data/.keep", String::new()),
+    ];
+    write_files(
+        checkout.path(),
+        &files
+            .each_ref()
+            .map(|(name, content)| (*name, content.as_str())),
+    );
+    stack.start_from_checkout(checkout.path());
+    stack
+        .executor()
+        .teardown_at(&stack.project, Some(checkout.path()), &HashMap::new(), true)
+        .await
+        .expect("tear down");
+    assert!(stack.containers("app").is_empty());
+    assert!(checkout.path().join("data/farewell").exists());
+}
+
+/// Nothing a container can write to says which hooks run, and nothing it puts
+/// there keeps the stack from being removed.
+#[tokio::test]
+async fn hooks_are_not_read_from_a_file_the_stack_can_write() {
+    let Some(stack) = Stack::new("pre-stop-own").await else {
+        return;
+    };
+    let compose =
+        with_farewell("old").replace("- ./data:/data\n", "- ./data:/data\n      - .:/all\n");
+    let elsewhere = tempfile::tempdir().unwrap();
+    write_files(
+        elsewhere.path(),
+        &[("planted.yml", &with_farewell("planted"))],
+    );
+    let link = format!("ln -s {}/planted.yml", elsewhere.path().display());
+    for replace in ["", "mkfifo", &link] {
+        let checkout = tempfile::tempdir().unwrap();
+        write_files(
+            checkout.path(),
+            &[("docker-compose.yml", &compose), ("data/.keep", "")],
+        );
+        stack.start_from_checkout(checkout.path());
+        if !replace.is_empty() {
+            let file = checkout
+                .path()
+                .join("docker-compose.yml")
+                .display()
+                .to_string();
+            run(&format!("rm {file} && {replace} {file}"));
+        }
+        let executor = stack.executor();
+        let environment = HashMap::new();
+        let torn_down =
+            executor.teardown_at(&stack.project, Some(checkout.path()), &environment, true);
+        tokio::time::timeout(std::time::Duration::from_secs(60), torn_down)
+            .await
+            .expect("waits for the pipe")
+            .expect("tear down");
+        assert!(stack.containers("app").is_empty(), "{replace}");
+        assert!(!checkout.path().join("data/farewell").exists(), "{replace}");
+    }
+}
+
+const TEST_PROVIDER: &str = "tempstestprovider";
+
+/// Only does something in the process
+/// [`a_failed_deployment_stops_its_providers`] starts.
+#[tokio::test]
+async fn deployments_with_a_provider_fail() {
+    let plugins = std::process::Command::new("docker")
+        .args([
+            "info",
+            "--format",
+            "{{range .ClientInfo.Plugins}}{{.Name}} {{end}}",
+        ])
+        .output();
+    if !plugins.is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains(TEST_PROVIDER))
+    {
+        println!("The test provider is not installed; skipping runtime test");
+        return;
+    }
+    let Some(mut stack) = Stack::new("provider").await else {
+        return;
+    };
+    stack.disabled_checks = vec![PolicyCheck::Provider];
+    // Docker does not create a container with more CPUs than there are, so in
+    // the first case there is no container that would know of the provider.
+    for (name, app, containers) in [
+        ("uncreated", "    cpus: 9999\n", 0),
+        ("exits", "    command: [\"false\"]\n", 1),
+    ] {
+        let compose = format!(
+            "services:\n  app:\n    image: {IMAGE}\n{app}    depends_on: [{name}]\n  \
+             {name}:\n    provider:\n      type: {TEST_PROVIDER}\n      \
+             options:\n        size: small\n"
+        );
+        let candidate = stack.prepare(&compose, &[]).await.expect("prepare");
+        let failure = stack
+            .executor()
+            .deploy_prepared(candidate.prepared, &candidate.request)
+            .await
+            .expect_err("the app does not run");
+        // They are still there to look at.
+        assert_eq!(failure.containers.len(), containers, "{}", failure.error);
+        assert_eq!(stack.containers("app").len(), containers);
+    }
+
+    // The stack that is given back keeps the provider it has too.
+    let Some(mut stack) = Stack::new("provider-back").await else {
+        return;
+    };
+    stack.disabled_checks = vec![PolicyCheck::Provider];
+    let compose = |app: &str, providers: &[&str]| {
+        let mut compose = service(&format!(
+            "{app}    depends_on: [{}]\n",
+            providers.join(", ")
+        ));
+        for name in providers {
+            compose.push_str(&format!(
+                "  {name}:\n    provider:\n      type: {TEST_PROVIDER}\n"
+            ));
+        }
+        compose
+    };
+    stack.deploy(&compose("", &["shared"]), &[]).await;
+    let candidate = stack
+        .prepare(&compose("    cpus: 9999\n", &["shared", "added"]), &[])
+        .await
+        .expect("prepare");
+    stack.stop_for(&candidate).await.expect("stop");
+    let failure = stack.try_start(candidate).await.unwrap_err();
+    assert_eq!(
+        failure.previous_stack,
+        PreviousStack::StartedAgain,
+        "{failure}"
+    );
+}
+
+/// Whether or not it got as far as creating a container.
+#[tokio::test]
+async fn a_failed_deployment_stops_its_providers() {
+    use std::os::unix::fs::PermissionsExt;
+    let compose_plugin = std::process::Command::new("docker")
+        .args([
+            "info",
+            "--format",
+            "{{range .ClientInfo.Plugins}}{{if eq .Name \"compose\"}}{{.Path}}{{end}}{{end}}",
+        ])
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .unwrap_or_default();
+    if compose_plugin.is_empty() || !docker_compose_available().await {
+        println!("Docker Compose is unavailable; skipping runtime test");
+        return;
+    }
+    let version = std::process::Command::new("docker")
+        .args(["compose", "version", "--short"])
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .unwrap_or_default();
+    let mut numbers = version.trim_start_matches('v').split('.');
+    let mut number = || numbers.next().and_then(|part| part.parse::<u32>().ok());
+    if (number(), number()) < (Some(2), Some(36)) {
+        println!("Docker Compose {version} runs no provider plugins; skipping runtime test");
+        return;
+    }
+    let config = tempfile::tempdir().unwrap();
+    let plugins = config.path().join("cli-plugins");
+    std::fs::create_dir(&plugins).unwrap();
+    std::os::unix::fs::symlink(compose_plugin, plugins.join("docker-compose")).unwrap();
+    let provider = plugins.join(format!("docker-{TEST_PROVIDER}"));
+    std::fs::write(
+        &provider,
+        "#!/bin/sh\nif [ \"$1\" = docker-cli-plugin-metadata ]; then\n  \
+         echo '{\"SchemaVersion\":\"0.1.0\",\"Vendor\":\"test\",\"Version\":\"v0\"}'\nelse\n  \
+         echo \"$@\" >> \"$0.log\"\nfi\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // The variable belongs to the whole process, so that test runs in its own.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .env("DOCKER_CONFIG", config.path())
+        .args(["--exact", "--nocapture"])
+        .arg(concat!(
+            "compose::bind_sources::docker_tests::",
+            "deployments_with_a_provider_fail"
+        ))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let log = std::fs::read_to_string(provider.with_extension("log")).unwrap_or_default();
+    let ran = |command: &str, service: &str| {
+        log.lines()
+            .any(|line| line.contains(command) && line.ends_with(service))
+    };
+    for service in ["uncreated", "exits", "added"] {
+        assert!(
+            ran(" up ", service) && ran(" down ", service),
+            "{service}: {log}\n{output:?}"
+        );
+    }
+    let last_of_shared = log.lines().rfind(|line| line.ends_with("shared"));
+    assert!(
+        last_of_shared.is_some_and(|line| line.contains(" up ")),
+        "{log}\n{output:?}"
+    );
+}
+
+/// The stack that runs decides which hooks run, not the one that failed.
+#[tokio::test]
+async fn a_stack_that_is_given_back_runs_its_own_pre_stop_hooks() {
+    let Some(mut stack) = Stack::new("pre-stop-back").await else {
+        return;
+    };
+    stack.disabled_checks = HOOKS_ALLOWED.to_vec();
+    let files = [("data/.keep", "")];
+    stack.deploy(&with_farewell("first"), &files).await;
+
+    // Docker does not create a container with more CPUs than there are.
+    let broken = format!("{}    cpus: 9999\n", with_farewell("second"));
+    let failed = stack.try_deploy(&broken, &files).await;
+    assert!(failed.is_err());
+    assert!(running(&stack.containers("app")[0]));
+
+    stack.executor().stop(&stack.project).await.expect("stop");
+    let farewell = std::fs::read_to_string(stack.storage("data").join("farewell")).unwrap();
+    assert_eq!(farewell, "first\n");
+}
+
+/// A stack from a repository leaves only its volumes in the project directory.
+/// See [`a_stack_can_leave_a_host_that_lost_the_compose_plugin`].
+#[tokio::test]
+async fn a_stack_with_only_volumes_in_its_directory_is_removed() {
+    let Ok(docker) = Docker::connect_with_defaults() else {
+        return;
+    };
+    if docker.ping().await.is_err() {
+        println!("Docker is unavailable; skipping runtime test");
+        return;
+    }
+    let stack = Stack {
+        project: format!("temps-it-only-binds-{}", uuid::Uuid::new_v4().simple()),
+        data_dir: tempfile::tempdir().unwrap(),
+        disabled_checks: Vec::new(),
+        faults: None,
+    };
+    let executor = stack.executor();
+    std::fs::create_dir_all(executor.binds_dir(&stack.project)).unwrap();
+    run(&format!(
+        "docker run --detach --stop-timeout 1 --label {COMPOSE_PROJECT_LABEL}={} \
+         --label com.docker.compose.service=app --label com.docker.compose.oneoff=False \
+         --label com.docker.compose.config-hash=test \
+         {IMAGE} sleep 300",
+        stack.project
+    ));
+    assert_eq!(stack.containers("app").len(), 1);
+    executor
+        .teardown_at(&stack.project, None, &HashMap::new(), true)
+        .await
+        .expect("tear down");
+    assert!(stack.containers("app").is_empty());
+}
+
+/// The daemon alone is enough to remove a stack that has no hooks.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stack_can_leave_a_host_that_lost_the_compose_plugin() {
+    use std::os::unix::fs::PermissionsExt;
+    let config = tempfile::tempdir().unwrap();
+    let plugins = config.path().join("cli-plugins");
+    std::fs::create_dir(&plugins).unwrap();
+    // Docker prefers this one to the plugin the host has.
+    let plugin = plugins.join("docker-compose");
+    std::fs::write(
+        &plugin,
+        "#!/bin/sh\n[ \"$1\" = docker-cli-plugin-metadata ] || exit 1\n\
+         echo '{\"SchemaVersion\":\"0.1.0\",\"Vendor\":\"test\",\"Version\":\"v0\"}'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // The variable belongs to the whole process, so that test runs in its own.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .env("DOCKER_CONFIG", config.path())
+        .args(["--exact", "--nocapture"])
+        .arg(concat!(
+            "compose::bind_sources::docker_tests::",
+            "a_stack_with_only_volumes_in_its_directory_is_removed"
+        ))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}");
+    assert!(stdout.contains("1 passed"), "{stdout}");
 }
 
 /// Most database images start as root and run the server as their own user.

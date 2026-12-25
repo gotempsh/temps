@@ -34,11 +34,17 @@ tracing = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+# A local SMTP server that speaks TLS.
+rcgen = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
 temps-alarms = { path = "../temps-alarms" }
 temps-geo = { path = "../temps-geo" }
 temps-test-containers = { path = "../temps-test-containers" }
 temps-test-utils = { path = "../temps-test-utils" }
 testcontainers = { workspace = true }
+# Paused-clock tests (`start_paused`).
+tokio = { workspace = true, features = ["test-util"] }
 tower = { workspace = true }
 wiremock = { workspace = true }
 sea-orm-migration = { workspace = true }

@@ -209,17 +209,31 @@ impl EnrollmentTokenService {
             .await?)
     }
 
-    /// Revoke a token by id (idempotent-ish: errors only if it doesn't exist).
-    pub async fn revoke(&self, id: i32) -> Result<(), EnrollmentError> {
-        let row = node_enrollment_tokens::Entity::find_by_id(id)
+    /// Revoke a token by id. Errors only if it doesn't exist.
+    ///
+    /// Returns the revoked row, or `None` when the token was already revoked:
+    /// the row, and when it was revoked, stay as they are.
+    pub async fn revoke(
+        &self,
+        id: i32,
+    ) -> Result<Option<node_enrollment_tokens::Model>, EnrollmentError> {
+        node_enrollment_tokens::Entity::find_by_id(id)
             .one(self.db.as_ref())
             .await?
             .ok_or(EnrollmentError::NotFound { id })?;
-        let mut active: node_enrollment_tokens::ActiveModel = row.into();
-        active.revoked_at = Set(Some(chrono::Utc::now()));
-        active.updated_at = Set(chrono::Utc::now());
-        active.update(self.db.as_ref()).await?;
-        Ok(())
+        let now = chrono::Utc::now();
+        // Decided by the write itself, so of two requests only one revokes it.
+        let revoked = node_enrollment_tokens::Entity::update_many()
+            .set(node_enrollment_tokens::ActiveModel {
+                revoked_at: Set(Some(now)),
+                updated_at: Set(now),
+                ..Default::default()
+            })
+            .filter(node_enrollment_tokens::Column::Id.eq(id))
+            .filter(node_enrollment_tokens::Column::RevokedAt.is_null())
+            .exec_with_returning(self.db.as_ref())
+            .await?;
+        Ok(revoked.into_iter().next())
     }
 }
 
@@ -256,10 +270,13 @@ mod tests {
                 let svc = EnrollmentTokenService::new(db.connection_arc());
                 Some((db, svc))
             }
-            Err(_) => {
-                println!("Docker/DB not available, skipping test");
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                println!("Docker not available, skipping test: {error}");
                 None
             }
+            Err(error) => panic!("test database setup failed: {error}"),
         }
     }
 
@@ -320,6 +337,31 @@ mod tests {
         svc.revoke(minted.id).await.unwrap();
         let err = svc.validate_and_consume(&plaintext).await.unwrap_err();
         assert!(matches!(err, EnrollmentError::Revoked));
+    }
+
+    /// A repeated revoke is not a second one: it reports nothing revoked and
+    /// keeps the time of the first. Another token is left alone.
+    #[tokio::test]
+    async fn test_revoking_twice_keeps_the_first_revocation() {
+        let Some((db, svc)) = test_service().await else {
+            return;
+        };
+        let (_, minted) = svc.mint(mint_params(5, 3600)).await.unwrap();
+        let (_, other) = svc.mint(mint_params(5, 3600)).await.unwrap();
+
+        svc.revoke(minted.id).await.unwrap().expect("revoked now");
+        let stored = |id| node_enrollment_tokens::Entity::find_by_id(id).one(db.connection());
+        let first = stored(minted.id).await.unwrap().unwrap();
+        assert!(first.revoked_at.is_some());
+
+        assert!(svc.revoke(minted.id).await.unwrap().is_none());
+        assert_eq!(stored(minted.id).await.unwrap().unwrap(), first);
+        assert!(stored(other.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .is_none());
     }
 
     #[tokio::test]

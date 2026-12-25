@@ -25,8 +25,10 @@ use temps_presets;
 use tokio::time::{sleep, Duration};
 
 mod identical_build;
+mod other_deployments;
 mod registry_credentials;
 pub use identical_build::{IdenticalBuildSettings, REUSED_IMAGE_FROM_DEPLOYMENT_OUTPUT};
+pub(crate) use other_deployments::{describe_taken_over_image, OtherDeployments};
 
 // Generated JavaScript workspace builds need root lockfiles and sibling packages.
 // Existing Dockerfiles return before this helper and keep their selected context.

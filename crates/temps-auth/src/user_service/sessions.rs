@@ -30,6 +30,8 @@ pub struct UserSessionView {
     /// was recorded.
     pub created_at: Option<DateTime<Utc>>,
     pub expires_at: DateTime<Utc>,
+    /// When somebody last used the session, to the minute.
+    pub last_seen_at: DateTime<Utc>,
     /// The single sign-on provider the session was opened through, if any.
     pub sso_provider_id: Option<i32>,
     pub sso_provider_name: Option<String>,
@@ -97,6 +99,7 @@ impl UserService {
                     id: row.id,
                     created_at: row.created_at,
                     expires_at: row.expires_at,
+                    last_seen_at: row.last_seen_at,
                     sso_provider_id: provider_id,
                     sso_provider_name: provider_id.and_then(|id| providers.get(&id).cloned()),
                     current: current_session_id == Some(row.id),

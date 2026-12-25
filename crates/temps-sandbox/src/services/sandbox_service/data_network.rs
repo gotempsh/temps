@@ -64,10 +64,45 @@ impl SandboxService {
         sandbox_public_id: &str,
         project_ids: &[i32],
     ) -> Result<Vec<String>, SandboxError> {
+        self.synchronize_data_network_checked(user_id, sandbox_public_id, project_ids, None)
+            .await
+    }
+
+    /// Like [`Self::synchronize_data_network`], for the services of the project
+    /// the sandbox is attached to. Refused when it was attached to another one
+    /// before this got its lock: the services of the project it left would
+    /// otherwise replace those of its new one.
+    pub(super) async fn synchronize_attached_project_network(
+        &self,
+        user_id: i32,
+        sandbox_public_id: &str,
+        project_id: i32,
+    ) -> Result<Vec<String>, SandboxError> {
+        self.synchronize_data_network_checked(
+            user_id,
+            sandbox_public_id,
+            &[project_id],
+            Some(project_id),
+        )
+        .await
+    }
+
+    async fn synchronize_data_network_checked(
+        &self,
+        user_id: i32,
+        sandbox_public_id: &str,
+        project_ids: &[i32],
+        attached_project: Option<i32>,
+    ) -> Result<Vec<String>, SandboxError> {
         let row = self.find_by_public_id(sandbox_public_id, user_id).await?;
         let key = managed_application_id_from_name(&row.name).unwrap_or(sandbox_public_id);
         let _workspace_mutation = self.lock_application_workspace(key).await;
         let row = self.find_by_public_id(sandbox_public_id, user_id).await?;
+        if attached_project.is_some() && row.project_id != attached_project {
+            return Err(SandboxError::ProjectChanged {
+                sandbox_id: sandbox_public_id.to_string(),
+            });
+        }
         self.configure_application_data_network_locked(&row, project_ids)
             .await
     }

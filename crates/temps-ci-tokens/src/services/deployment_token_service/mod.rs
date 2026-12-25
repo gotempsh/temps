@@ -145,6 +145,13 @@ pub struct DeploymentTokenListResponse {
     pub total: u64,
 }
 
+/// A token before and after an update, so the caller can tell what changed.
+#[derive(Debug)]
+pub struct DeploymentTokenUpdate {
+    pub previous: DeploymentTokenResponse,
+    pub current: DeploymentTokenResponse,
+}
+
 // Request DTOs
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -169,7 +176,7 @@ pub struct CreateDeploymentTokenRequest {
     pub expires_at: Option<UtcDateTime>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct UpdateDeploymentTokenRequest {
     /// New name. Leave it out to keep the current one.
     pub name: Option<String>,
@@ -188,6 +195,53 @@ pub struct UpdateDeploymentTokenRequest {
     )]
     #[schema(value_type = Option<String>, format = "date-time", example = "2030-12-31T23:59:59Z")]
     pub expires_at: Option<Option<UtcDateTime>>,
+}
+
+impl UpdateDeploymentTokenRequest {
+    /// Whether the change lets `token` do more, or work for longer, than it
+    /// does as stored. Sending back what is stored does not, and neither does
+    /// taking permissions away, an earlier expiry, a new name or turning it
+    /// off.
+    fn widens(&self, token: &DeploymentTokenModel) -> bool {
+        let turned_on = self.is_active == Some(true) && !token.is_active;
+        turned_on
+            || self
+                .expires_at
+                .is_some_and(|expires_at| extends_life(token.expires_at, expires_at))
+            || self
+                .permissions
+                .as_deref()
+                .is_some_and(|requested| adds_permission(token, requested))
+    }
+}
+
+/// Whether a token that ends at `stored` would work for longer with
+/// `requested`. `None` never ends.
+fn extends_life(stored: Option<UtcDateTime>, requested: Option<UtcDateTime>) -> bool {
+    match (stored, requested) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(stored), Some(requested)) => requested > stored,
+    }
+}
+
+/// Whether `requested` has a permission `token` does not. Stored permissions
+/// are read as a request made with the token reads them: none stored, or
+/// none that can be read, allow nothing.
+fn adds_permission(token: &DeploymentTokenModel, requested: &[String]) -> bool {
+    let stored: Vec<DeploymentTokenPermission> = token
+        .permissions
+        .clone()
+        .and_then(|stored| serde_json::from_value::<Vec<String>>(stored).ok())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|name| DeploymentTokenPermission::from_str(name))
+        .collect();
+    !stored.contains(&DeploymentTokenPermission::FullAccess)
+        && requested
+            .iter()
+            .filter_map(|name| DeploymentTokenPermission::from_str(name))
+            .any(|permission| !stored.contains(&permission))
 }
 
 /// `Some(None)` for an explicit `null`, `None` when the field is absent.
@@ -224,6 +278,12 @@ pub enum DeploymentTokenServiceError {
 
     #[error("Project {project_id} not found")]
     ProjectNotFound { project_id: i32 },
+
+    #[error(
+        "deployment token {token_id} of project {project_id} was not changed: the change lets \
+         it do more or work for longer, which has to be approved first"
+    )]
+    WideningNotApproved { project_id: i32, token_id: i32 },
 
     #[error(
         "Environment {environment_id} was not found in project {project_id}; a deployment \
@@ -353,6 +413,14 @@ impl DeploymentTokenServiceError {
                     .title("Project Not Found")
                     .detail(self.to_string())
                     .value("error_code", "PROJECT_NOT_FOUND")
+                    .build()
+            }
+            DeploymentTokenServiceError::WideningNotApproved { .. } => {
+                ErrorBuilder::new(StatusCode::PRECONDITION_REQUIRED)
+                    .type_("https://temps.sh/probs/deployment-token-widening-not-approved")
+                    .title("Change Not Approved")
+                    .detail(self.to_string())
+                    .value("error_code", "DEPLOYMENT_TOKEN_WIDENING_NOT_APPROVED")
                     .build()
             }
             DeploymentTokenServiceError::EnvironmentNotInProject { .. } => {
@@ -882,12 +950,40 @@ impl DeploymentTokenService {
     }
 
     /// Update a deployment token
+    ///
+    /// Returns the token as it was and as it is now. Both are read under one
+    /// row lock, so the difference is what this request changed.
     pub async fn update_token(
         &self,
         project_id: i32,
         token_id: i32,
         request: UpdateDeploymentTokenRequest,
-    ) -> Result<DeploymentTokenResponse, DeploymentTokenServiceError> {
+    ) -> Result<DeploymentTokenUpdate, DeploymentTokenServiceError> {
+        self.apply_update(project_id, token_id, request, true).await
+    }
+
+    /// [`Self::update_token`], except that a change which lets the token do
+    /// more or work for longer than it does as stored is refused with
+    /// [`DeploymentTokenServiceError::WideningNotApproved`] and changes
+    /// nothing. Decided on the locked row, so a token another request narrows
+    /// at the same moment is not widened back.
+    pub async fn update_token_without_widening(
+        &self,
+        project_id: i32,
+        token_id: i32,
+        request: UpdateDeploymentTokenRequest,
+    ) -> Result<DeploymentTokenUpdate, DeploymentTokenServiceError> {
+        self.apply_update(project_id, token_id, request, false)
+            .await
+    }
+
+    async fn apply_update(
+        &self,
+        project_id: i32,
+        token_id: i32,
+        request: UpdateDeploymentTokenRequest,
+        may_widen: bool,
+    ) -> Result<DeploymentTokenUpdate, DeploymentTokenServiceError> {
         // Asked before the row is locked, so the lock is not held while a
         // provider reads its store. Only a longer life needs the answer: a
         // provider that cannot give one must not stop a rename or a
@@ -933,12 +1029,7 @@ impl DeploymentTokenService {
         // And only for a token someone made: an app's or a sandbox's token
         // may have its expiry removed again.
         if let Some(expires_at) = request.expires_at {
-            let extends = match (token.expires_at, expires_at) {
-                (None, _) => false,
-                (Some(_), None) => true,
-                (Some(stored), Some(requested)) => requested > stored,
-            };
-            if extends && limits_cover(&token) {
+            if extends_life(token.expires_at, expires_at) && limits_cover(&token) {
                 let limits = limits.transpose()?.unwrap_or_default();
                 require_allowed_expiry(
                     &limits,
@@ -971,6 +1062,43 @@ impl DeploymentTokenService {
             }
         }
 
+        let permissions = match &request.permissions {
+            Some(permissions) => {
+                if let Some(unknown) = permissions
+                    .iter()
+                    .find(|permission| DeploymentTokenPermission::from_str(permission).is_none())
+                {
+                    return Err(DeploymentTokenServiceError::ValidationError(format!(
+                        "Invalid permission: {unknown}"
+                    )));
+                }
+                Some(serde_json::to_value(permissions).map_err(|e| {
+                    DeploymentTokenServiceError::InternalServerError(format!(
+                        "Failed to serialize permissions: {e}"
+                    ))
+                })?)
+            }
+            None => None,
+        };
+
+        let previous = DeploymentTokenResponse::from(token.clone());
+        // Everything sent is what is stored: nothing is written, not even
+        // `updated_at`.
+        if name.as_ref().is_none_or(|name| *name == token.name)
+            && request
+                .is_active
+                .is_none_or(|active| active == token.is_active)
+            && request
+                .expires_at
+                .is_none_or(|expiry| expiry == token.expires_at)
+            && (permissions.is_none() || permissions == token.permissions)
+        {
+            return Ok(DeploymentTokenUpdate {
+                current: DeploymentTokenResponse::from(token),
+                previous,
+            });
+        }
+        let refused = !may_widen && request.widens(&token);
         let stored_expiry = token.expires_at;
         let mut token_active: DeploymentTokenActiveModel = token.into();
 
@@ -988,50 +1116,47 @@ impl DeploymentTokenService {
                 token_active.expires_at = Set(expires_at);
             }
         }
-        if let Some(ref perms) = request.permissions {
-            // Validate permissions
-            for perm_str in perms {
-                if DeploymentTokenPermission::from_str(perm_str).is_none() {
-                    return Err(DeploymentTokenServiceError::ValidationError(format!(
-                        "Invalid permission: {}",
-                        perm_str
-                    )));
-                }
-            }
-            token_active.permissions = Set(Some(serde_json::to_value(perms).map_err(|e| {
-                DeploymentTokenServiceError::InternalServerError(format!(
-                    "Failed to serialize permissions: {}",
-                    e
-                ))
-            })?));
+        if permissions.is_some() {
+            token_active.permissions = Set(permissions);
+        }
+        // After every other check, so an invalid change is answered as one.
+        if refused {
+            return Err(DeploymentTokenServiceError::WideningNotApproved {
+                project_id,
+                token_id,
+            });
         }
         token_active.updated_at = Set(Utc::now());
 
         let updated_token = token_active.update(&txn).await?;
         txn.commit().await?;
 
-        Ok(DeploymentTokenResponse::from(updated_token))
+        Ok(DeploymentTokenUpdate {
+            previous,
+            current: DeploymentTokenResponse::from(updated_token),
+        })
     }
 
-    /// Delete a deployment token
+    /// Delete a deployment token and return what it was.
     pub async fn delete_token(
         &self,
         project_id: i32,
         token_id: i32,
-    ) -> Result<(), DeploymentTokenServiceError> {
-        let token = DeploymentTokenEntity::find_by_id(token_id)
+    ) -> Result<DeploymentTokenResponse, DeploymentTokenServiceError> {
+        // Returned by the delete itself, so it is the token as it was removed.
+        // Of two requests for the same token, one finds nothing.
+        DeploymentTokenEntity::delete_by_id(token_id)
             .filter(temps_entities::deployment_tokens::Column::ProjectId.eq(project_id))
-            .one(self.db.as_ref())
+            .exec_with_returning(self.db.as_ref())
             .await?
+            .into_iter()
+            .next()
+            .map(DeploymentTokenResponse::from)
             .ok_or_else(|| {
-                DeploymentTokenServiceError::NotFound("Deployment token not found".to_string())
-            })?;
-
-        DeploymentTokenEntity::delete_by_id(token.id)
-            .exec(self.db.as_ref())
-            .await?;
-
-        Ok(())
+                DeploymentTokenServiceError::NotFound(format!(
+                    "Deployment token {token_id} not found in project {project_id}"
+                ))
+            })
     }
 
     /// Rotate a deployment token's secret in place.

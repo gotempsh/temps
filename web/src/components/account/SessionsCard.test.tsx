@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { afterEach, expect, test } from 'bun:test'
+import { afterEach, expect, spyOn, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
   act,
@@ -24,6 +24,7 @@ const sessions = {
       id: 1,
       created_at: '2026-01-15T10:30:00Z',
       expires_at: '2026-01-22T10:30:00Z',
+      last_seen_at: '2026-01-16T08:00:00Z',
       sso_provider_id: null,
       sso_provider_name: null,
       current: true,
@@ -32,6 +33,7 @@ const sessions = {
       id: 2,
       created_at: null,
       expires_at: '2026-01-22T10:30:00Z',
+      last_seen_at: '2026-01-16T08:00:00Z',
       sso_provider_id: 3,
       sso_provider_name: 'Example SSO',
       current: false,
@@ -151,4 +153,34 @@ test('a session that already ended leaves the list when signing it out fails', a
     expect(view.queryByRole('button', { name: 'Sign out' })).toBeNull()
   )
   expect(view.getByText('This browser')).toBeTruthy()
+})
+
+test('says when each session was last used, and moves on when the list is read again', async () => {
+  const start = Date.now()
+  const lastUsed = new Date(start - 23 * 60 * 60 * 1000)
+  const list = {
+    ...sessions,
+    total: 1,
+    items: [{ ...sessions.items[0], last_seen_at: lastUsed.toISOString() }],
+  }
+  mockApi({ 'GET /users/me/sessions': () => jsonResponse(list) })
+  const client = new QueryClient()
+  const view = render(
+    <QueryClientProvider client={client}>
+      <SessionsCard />
+    </QueryClientProvider>
+  )
+  expect((await view.findByText(/Last used/)).textContent).toContain('ago')
+
+  const clock = spyOn(Date, 'now').mockReturnValue(start + 2 * 60 * 60 * 1000)
+  try {
+    await act(() => client.refetchQueries())
+    await waitFor(() =>
+      expect(view.getByText(/Last used/).textContent).toBe(
+        `Last used ${lastUsed.toLocaleDateString()}`
+      )
+    )
+  } finally {
+    clock.mockRestore()
+  }
 })
