@@ -70,7 +70,7 @@ pub fn installation_key_source(
     installation_key_source_with(data_dir, |name| values.get(name).cloned().flatten())
 }
 
-fn installation_key_source_with(
+pub(crate) fn installation_key_source_with(
     data_dir: &Path,
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<Option<SecretSource>, ConfigServiceError> {

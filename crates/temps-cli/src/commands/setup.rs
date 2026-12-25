@@ -1824,9 +1824,9 @@ impl SetupCommand {
 
         // After connecting: a missing key is not replaced when the database
         // already holds values encrypted with it.
-        rt.block_on(temps_config::refuse_new_key_over_encrypted_values(
+        rt.block_on(temps_config::refuse_new_key_over_encrypted_values_in(
             &data_dir,
-            &database_url,
+            db.as_ref(),
         ))?;
         let encryption_key = setup_encryption_key(&data_dir)?;
         let encryption_service = std::sync::Arc::new(
