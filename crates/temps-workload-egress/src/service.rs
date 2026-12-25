@@ -15,7 +15,7 @@ use temps_entities::{egress_recording_changes, nodes, projects};
 use temps_network_policy::NodeRecordingStatus;
 use temps_otel::types::{LogDestination, LogDestinationQuery, LogQuery, LogRecord};
 use temps_otel::OtelError;
-use temps_workload::{WorkloadKind, WorkloadRef};
+use temps_workload::WorkloadKind;
 use utoipa::ToSchema;
 
 use crate::adapter::{RecordedWorkload, WorkloadEgressAdapter};

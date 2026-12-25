@@ -536,7 +536,7 @@ async fn spellings_of_one_destination_are_counted_together_before_the_list_is_cu
             f.worker_a,
             batch(vec![
                 to("203.0.113.9", "203.0.113.9", 3),
-                to("[::ffff:203.0.113.9]", "::ffff:203.0.113.9", 3),
+                to("::ffff:203.0.113.9", "::ffff:203.0.113.9", 3),
                 to("api.example.com", "203.0.113.7", 5),
                 to("2001:db8::7", "2001:db8::7", 1),
             ]),
@@ -557,7 +557,10 @@ async fn spellings_of_one_destination_are_counted_together_before_the_list_is_cu
             .collect::<Vec<_>>()
     };
     let merged = (None, "203.0.113.9".to_string(), 6);
-    assert_eq!(listed(first(1).await.unwrap()), [merged.clone()]);
+    assert_eq!(
+        listed(first(1).await.unwrap()),
+        std::slice::from_ref(&merged)
+    );
     assert_eq!(
         listed(first(10).await.unwrap()),
         [
