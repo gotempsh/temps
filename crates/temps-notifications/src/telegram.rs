@@ -12,7 +12,7 @@
 //! provider test tells the operator exactly what to fix.
 
 use crate::delivery::{DeliveryTimeout, HttpLimits};
-use crate::error::Result;
+use crate::error::{RequestFailure, Result};
 use crate::services::{
     html_escape, is_slack_visible_metadata_key, metadata_label, NotificationProvider,
 };
@@ -101,7 +101,12 @@ pub enum TelegramError {
     ClientBuild { chat_id: String, reason: String },
 
     #[error("Telegram Bot API request for chat {chat_id} failed: {reason}")]
-    Request { chat_id: String, reason: String },
+    Request {
+        chat_id: String,
+        reason: String,
+        /// How far the request got; see [`RequestFailure`].
+        failure: RequestFailure,
+    },
 
     #[error(
         "Telegram rejected the message for chat {chat_id} (HTTP {status}): {description}{guidance}"
@@ -376,9 +381,8 @@ impl TelegramProvider {
         &self,
         limits: HttpLimits,
     ) -> std::result::Result<reqwest::Client, TelegramError> {
-        temps_core::http_client::client_builder()
-            .connect_timeout(limits.connect)
-            .timeout(limits.request)
+        limits
+            .client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| TelegramError::ClientBuild {
@@ -475,6 +479,7 @@ impl TelegramProvider {
                 // The URL carries the bot token: never let it into the error.
                 let error = timed_out(&e).unwrap_or_else(|| TelegramError::Request {
                     chat_id: chat_id.clone(),
+                    failure: RequestFailure::of(&e),
                     reason: e.without_url().to_string(),
                 });
                 (error, advice)
@@ -485,6 +490,8 @@ impl TelegramProvider {
         let body = response.text().await.map_err(|e| {
             let error = timed_out(&e).unwrap_or_else(|| TelegramError::Request {
                 chat_id: chat_id.clone(),
+                // Telegram answered, so it has the message; what it said is lost.
+                failure: RequestFailure::Interrupted,
                 reason: format!("failed to read the response body: {}", e.without_url()),
             });
             (error, RetryAdvice::Never)

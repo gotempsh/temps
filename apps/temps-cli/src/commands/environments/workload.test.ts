@@ -213,6 +213,30 @@ describe('invalid flags fail before any request', () => {
   })
 })
 
+// The list of environments is what proves that an environment belongs to the
+// project that was named. These commands then call routes that carry the
+// environment ID alone, so when the list is refused a numeric ID is not
+// taken as given: with a mistyped --project it would name an environment of
+// another project.
+describe('a refused list of environments stops a command whose route names no project', () => {
+  test.each([
+    [['environments', 'isolation', 'show', '7', '-p', '4']],
+    [['environments', 'isolation', 'set', '7', 'micro_vm', '-p', '4']],
+    [['environments', 'placement', 'explain', '7', '-p', '4']],
+    [['environments', 'volumes', 'list', '7', '-p', '4']],
+    [['environments', 'recording', '7', '-p', '4']],
+  ] as const)('%p', async (argv) => {
+    const run = await runWithApi(registerEnvironmentsCommands, [...argv], {
+      'GET /projects/4/environments': Response.json(
+        { title: 'Insufficient Permissions', status: 403, detail: 'This operation requires the environments:read permission' },
+        { status: 403 },
+      ),
+    })
+    expect(run.error?.message ?? run.stderr).toContain('environments:read')
+    expect(run.requests).toEqual(['GET /projects/4/environments'])
+  })
+})
+
 // Follow-up to #2538: a numeric --project is the project ID for the
 // placement, isolation, volumes and recording subcommands too.
 describe('numeric --project on workload subcommands', () => {

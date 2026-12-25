@@ -4,7 +4,9 @@
 pub mod dns;
 pub mod network;
 pub mod platform;
+pub mod release_image;
 
 pub use dns::*;
 pub use network::*;
 pub use platform::*;
+pub use release_image::*;

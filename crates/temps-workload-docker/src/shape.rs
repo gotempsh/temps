@@ -55,6 +55,8 @@ pub struct ContainerShape {
     pub pids_limit: Option<i64>,
     pub no_new_privileges: bool,
     pub cap_drop: Vec<String>,
+    #[serde(default)]
+    pub cap_add: Vec<String>,
     pub init: bool,
     /// Rendered `Test` plus timings; `None`: no healthcheck.
     pub healthcheck: Option<String>,
@@ -82,6 +84,7 @@ pub enum ShapeField {
     PidsLimit,
     NoNewPrivileges,
     CapDrop,
+    CapAdd,
     Init,
     Healthcheck,
     LogConfig,
@@ -104,6 +107,7 @@ impl ShapeField {
             ShapeField::PidsLimit => "pids_limit",
             ShapeField::NoNewPrivileges => "no_new_privileges",
             ShapeField::CapDrop => "cap_drop",
+            ShapeField::CapAdd => "cap_add",
             ShapeField::Init => "init",
             ShapeField::Healthcheck => "healthcheck",
             ShapeField::LogConfig => "log_config",
@@ -196,6 +200,18 @@ fn bind_mount(bind: &str) -> Option<(String, String)> {
     Some((source.to_string(), target.to_string()))
 }
 
+/// Sorted, without the `CAP_` that Docker puts in front of a name it was
+/// given without.
+fn capabilities(names: Option<&Vec<String>>) -> Vec<String> {
+    let mut names: Vec<String> = names
+        .into_iter()
+        .flatten()
+        .map(|name| name.strip_prefix("CAP_").unwrap_or(name).to_string())
+        .collect();
+    names.sort();
+    names
+}
+
 impl ContainerShape {
     fn host(mut self, host: Option<&HostConfig>) -> Self {
         let Some(host) = host else {
@@ -213,8 +229,8 @@ impl ContainerShape {
                 || opt == "no-new-privileges:true"
                 || opt == "no-new-privileges=true"
         });
-        self.cap_drop = host.cap_drop.clone().unwrap_or_default();
-        self.cap_drop.sort();
+        self.cap_drop = capabilities(host.cap_drop.as_ref());
+        self.cap_add = capabilities(host.cap_add.as_ref());
         self.init = host.init.unwrap_or(false);
         self.log_config = render_log(host.log_config.as_ref());
         self.ports = host
@@ -424,7 +440,15 @@ pub fn diff(expected: &ContainerShape, actual: &ContainerShape) -> Vec<ShapeDiff
 
     let mut missing = BTreeMap::new();
     let mut found = BTreeMap::new();
+    // An identity label pinned to nothing says the same as an absent one, so
+    // a container created before labels were pinned is not a difference.
+    let pinned_empty = |key: &str, value: &str| {
+        value.is_empty() && temps_workload::labels::IDENTITY.contains(&key)
+    };
     for (key, value) in &expected.labels {
+        if pinned_empty(key, value) && !actual.labels.contains_key(key) {
+            continue;
+        }
         match actual.labels.get(key) {
             Some(observed) if observed == value => {}
             observed => {
@@ -438,7 +462,7 @@ pub fn diff(expected: &ContainerShape, actual: &ContainerShape) -> Vec<ShapeDiff
     for (key, value) in &actual.labels {
         let ours = TEMPS_LABEL_PREFIXES.iter().any(|p| key.starts_with(p))
             && !key.starts_with(IMAGE_PROVENANCE_PREFIX);
-        if ours && !expected.labels.contains_key(key) {
+        if ours && !expected.labels.contains_key(key) && !pinned_empty(key, value) {
             found.insert(key.clone(), value.clone());
         }
     }
@@ -472,6 +496,13 @@ pub fn diff(expected: &ContainerShape, actual: &ContainerShape) -> Vec<ShapeDiff
             ShapeField::CapDrop,
             render_set(&expected.cap_drop.iter().cloned().collect()),
             render_set(&actual.cap_drop.iter().cloned().collect()),
+        );
+    }
+    if expected.cap_add != actual.cap_add {
+        push(
+            ShapeField::CapAdd,
+            render_set(&expected.cap_add.iter().cloned().collect()),
+            render_set(&actual.cap_add.iter().cloned().collect()),
         );
     }
     if expected.init != actual.init {
@@ -657,6 +688,57 @@ mod tests {
             labels.actual.contains("sh.temps.service=true"),
             "{labels:?}"
         );
+    }
+
+    /// What a recreate changes about the privileges is listed whole: what is
+    /// taken away and what of it is given back.
+    #[test]
+    fn dropped_and_added_capabilities_are_both_listed() {
+        let mut reduced = body();
+        let host = reduced.host_config.as_mut().unwrap();
+        host.cap_drop = Some(vec!["ALL".into()]);
+        host.cap_add = Some(vec!["SETUID".into(), "CHOWN".into()]);
+        let expected = ContainerShape::from_create_body(&reduced);
+        let before = ContainerShape::from_create_body(&body());
+        let listed: Vec<_> = diff(&expected, &before)
+            .into_iter()
+            .map(|difference| (difference.field, difference.expected))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (ShapeField::CapDrop, "ALL".to_string()),
+                (ShapeField::CapAdd, "CHOWN, SETUID".to_string()),
+            ]
+        );
+
+        // As Docker reports the same container.
+        let mut running = running_as(&reduced);
+        running.host_config.as_mut().unwrap().cap_add =
+            Some(vec!["CAP_CHOWN".into(), "CAP_SETUID".into()]);
+        assert_eq!(
+            diff(&expected, &ContainerShape::from_inspect(&running)).len(),
+            0
+        );
+    }
+
+    /// A database created before the identity labels were pinned is not
+    /// recreated for them; one whose image set such a label is reported.
+    #[test]
+    fn an_identity_label_pinned_to_nothing_equals_an_absent_one() {
+        let body = body();
+        let old = ContainerShape::from_create_body(&body);
+        let mut pinned = body.clone();
+        temps_workload::labels::pin_identity(pinned.labels.get_or_insert_with(Default::default));
+        let pinned = ContainerShape::from_create_body(&pinned);
+        assert!(diff(&pinned, &old).is_empty(), "{:?}", diff(&pinned, &old));
+        assert!(diff(&old, &pinned).is_empty(), "{:?}", diff(&old, &pinned));
+
+        let mut claimed = old.clone();
+        claimed
+            .labels
+            .insert(temps_workload::labels::ENVIRONMENT.into(), "7".into());
+        assert_eq!(diff(&pinned, &claimed).len(), 1);
     }
 
     /// A container inherits its image's labels; the build provenance Temps

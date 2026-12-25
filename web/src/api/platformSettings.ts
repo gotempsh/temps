@@ -481,6 +481,13 @@ export function buildPlatformSettingsUpdateBody(
       // Sent only by the save that edits it: the server keeps an omitted
       // block, so another page's save never rewrites the spool caps.
       error_ingest: changed.error_ingest,
+      // Sent only by the Security page's save, which edits it; the server
+      // keeps an omitted value, so another page never rewrites the lifetime.
+      session_lifetime_hours: changed.session_lifetime_hours,
+      // Sent only when the Security page changes them: turning one on is
+      // checked against the person doing it.
+      require_mfa_for_all_users: changed.require_mfa_for_all_users,
+      require_mfa_for_admins: changed.require_mfa_for_admins,
     }
   return body
 }

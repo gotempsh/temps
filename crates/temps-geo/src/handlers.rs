@@ -68,11 +68,17 @@ impl From<GeoIpError> for Problem {
                     .with_title("Geolocation Database Not Loaded")
                     .with_detail(error.to_string())
             }
+            GeoIpError::Settings(temps_config::ConfigServiceError::ChangeRefused(refusal)) => {
+                refusal.to_problem()
+            }
             GeoIpError::Settings(_) => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .with_title("Geolocation Settings Unavailable")
                 .with_detail(error.to_string()),
             GeoIpError::LicenseKey(_) => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .with_title("MaxMind License Key Error")
+                .with_detail(error.to_string()),
+            GeoIpError::PrivateServer(_) => problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Private Server")
                 .with_detail(error.to_string()),
             GeoIpError::DatabaseError(_)
             | GeoIpError::IoError(_)
@@ -204,8 +210,9 @@ pub struct GeoDatabaseStatusResponse {
     /// `last_refreshed_at` otherwise
     #[schema(example = 3i64)]
     pub age_days: Option<i64>,
-    /// `ok` or `error` for the most recent refresh attempt; `null` when none
-    /// has run yet
+    /// The most recent refresh attempt: `ok`, `error`, or why it downloaded
+    /// nothing (`skipped_no_license_key`, `skipped_private_server`). `null`
+    /// when none has run yet
     #[schema(example = "ok")]
     pub last_check_status: Option<String>,
     /// When a refresh was last attempted, successful or not (ISO 8601, UTC)
@@ -483,6 +490,18 @@ mod tests {
         assert_eq!(response.age_days, Some(0));
         assert!(response.is_stale);
         assert_eq!(response.last_error.as_deref(), Some("HTTP 401"));
+    }
+
+    #[test]
+    fn a_download_the_private_server_setting_stopped_is_a_409_that_says_so() {
+        let blocked = temps_core::outbound::OutboundBlocked {
+            call: temps_core::outbound::OutboundCall::GeoDatabase,
+        };
+        let problem = Problem::from(GeoIpError::from(blocked));
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("Outgoing connections"), "{detail}");
+        assert!(detail.contains("data directory"), "{detail}");
     }
 
     #[test]

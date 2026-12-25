@@ -82,6 +82,11 @@ pub enum ProjectGroupError {
     #[error("Git connection {connection_id} cannot be used: {reason}")]
     GitConnection { connection_id: i32, reason: String },
 
+    /// The caller may not use the git connection (someone else's and not
+    /// shared, or a missing permission).
+    #[error(transparent)]
+    ConnectionAccess(#[from] temps_git::ConnectionAccessError),
+
     #[error(
         "Repository {owner}/{name} is not available through git connection {connection_id}. Sync that connection's repositories, or pick a repository it can access"
     )]
@@ -269,6 +274,8 @@ impl From<ProjectGroupError> for Problem {
             ProjectGroupError::Validation { .. } => problemdetails::new(StatusCode::BAD_REQUEST)
                 .with_title("Validation Error")
                 .with_detail(error.to_string()),
+
+            ProjectGroupError::ConnectionAccess(error) => Problem::from(error),
 
             ProjectGroupError::GitConnection { .. }
             | ProjectGroupError::RepositoryUnavailable { .. }

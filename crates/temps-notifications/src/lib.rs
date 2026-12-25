@@ -8,6 +8,7 @@ pub mod digest;
 pub mod error;
 pub mod plugin;
 pub mod routing;
+pub mod security_events;
 pub mod services;
 mod smtp;
 pub mod telegram;

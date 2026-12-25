@@ -920,6 +920,7 @@ impl DoctorCommand {
                 use sea_orm::TryGetable;
                 match serde_json::Value::try_get_by(&row, "data") {
                     Ok(data) => {
+                        report.add("Console access", console_access_result(&data));
                         let settings = temps_config::AppSettings::from_json(data);
 
                         // External URL
@@ -1114,6 +1115,14 @@ impl DoctorCommand {
                     )),
                 );
             }
+            (Some(temps_config::GEO_CHECK_STATUS_SKIPPED_PRIVATE_SERVER), _) => report.add(
+                "GeoLite2 last check",
+                CheckResult::Info(
+                    "Skipped, because the server was private at that time (Settings -> \
+                     Outgoing connections). Lookups use the database on disk, if there is one."
+                        .to_string(),
+                ),
+            ),
             (Some(_), Some(checked_at)) => report.add(
                 "GeoLite2 last check",
                 CheckResult::Pass(format!("Succeeded at {}", iso8601(checked_at))),
@@ -1576,6 +1585,58 @@ fn ignored_probes(probes: &[ServiceProbe]) -> impl Iterator<Item = (&Path, &str)
         ServiceProbe::Ignored { path, reason } => Some((path.as_path(), reason.as_str())),
         ServiceProbe::Absent { .. } | ServiceProbe::Found(_) => None,
     })
+}
+
+/// Which allowlist is stored for the console. One given to the server through
+/// its environment replaces it and is not visible here, so no result claims
+/// more than what is stored.
+fn console_access_result(data: &serde_json::Value) -> CheckResult {
+    use super::serve::admin_gate_service::{AdminGateSettings, ADMIN_GATE_SETTINGS_HINT};
+    use temps_core::admin_gate::{AdminGateConfig, AdminGateSource};
+
+    let unusable = |error: String| {
+        CheckResult::Fail(format!(
+            "The stored console allowlist cannot be used ({error}); the server refuses to start on \
+             it. Store a new one with `temps setup --console-allowed-ip`"
+        ))
+    };
+
+    let stored = match data.get("admin_gate").filter(|value| !value.is_null()) {
+        None => AdminGateSettings::default(),
+        Some(value) => match serde_json::from_value::<AdminGateSettings>(value.clone()) {
+            Ok(stored) => stored,
+            Err(error) => return unusable(error.to_string()),
+        },
+    };
+    if let Err(error) = AdminGateConfig::from_parts(
+        &stored.allowed_ips,
+        &stored.allowed_hosts,
+        stored.trust_forwarded_for,
+        AdminGateSource::Db,
+    ) {
+        return unusable(error.to_string());
+    }
+    let stored = stored.normalized();
+    let mut limits = Vec::new();
+    if !stored.allowed_ips.is_empty() {
+        limits.push(format!("addresses {}", stored.allowed_ips.join(", ")));
+    }
+    if !stored.allowed_hosts.is_empty() {
+        limits.push(format!("host names {}", stored.allowed_hosts.join(", ")));
+    }
+    if limits.is_empty() {
+        CheckResult::Warn(format!(
+            "No allowlist is stored, so the console answers anyone who reaches this server unless \
+             TEMPS_ADMIN_ALLOWED_IPS or TEMPS_ADMIN_ALLOWED_HOSTS is set on it. Limit it under \
+             {ADMIN_GATE_SETTINGS_HINT}"
+        ))
+    } else {
+        CheckResult::Pass(format!(
+            "The stored allowlist limits it to {}. A TEMPS_ADMIN_* variable on the server replaces \
+             that list",
+            limits.join(" and ")
+        ))
+    }
 }
 
 /// The installed service doctor read, and anything it references that could

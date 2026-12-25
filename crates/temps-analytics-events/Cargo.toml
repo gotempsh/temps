@@ -55,6 +55,8 @@ chrono = { workspace = true }
 
 # Bounded TTL cache for per-project traffic settings read on ingest
 moka = { workspace = true }
+# Lock-free project table for the visitor-creation budget read on ingest
+arc-swap = { workspace = true }
 ipnet = { workspace = true }
 
 # User agent parsing

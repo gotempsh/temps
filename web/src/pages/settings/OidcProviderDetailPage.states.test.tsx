@@ -121,6 +121,7 @@ test('a failed refresh over a cached provider keeps the settings but says they a
       jit_provisioning: true,
       managed_by_cloud: false,
       trust_idp_email: false,
+      confirm_privileged_roles: true,
     },
   ])
   fail(client, providersKey, {

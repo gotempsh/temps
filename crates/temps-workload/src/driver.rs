@@ -173,6 +173,9 @@ pub struct InstanceSpec {
     /// Capabilities added back to the hardened set. Drivers honour them
     /// only for `Trusted` and `HostPrivileged` (deployments).
     pub capabilities: Vec<crate::ContainerCapability>,
+    /// The project's read-only root filesystem opt-in. `None`, the default,
+    /// is a writable one.
+    pub read_only_root: Option<crate::ReadOnlyRoot>,
 }
 
 /// Where the attacher put the instance: networks to join and the resolver.

@@ -141,14 +141,39 @@ impl FromJobRecord for DeployComposeJob {
         // Where the stack lives: its pinned home, or (first
         // deployment) the node its Target Nodes / Label Selectors
         // choose. See `services::compose_placement`.
+        // ADR-135: a stored exception for a check the control plane's host
+        // policy pins stays in the database and stops applying. It is not
+        // sent to a worker either; the worker then removes what its own file
+        // pins on top.
+        let host_policy = &service.host_policy;
+        let pinned = host_policy.policy().pinned_exceptions(&compose_policy);
+        if !pinned.is_empty() {
+            tracing::warn!(
+                project_id = project.id,
+                deployment_id = deployment.id,
+                checks = %pinned
+                    .iter()
+                    .map(|check| check.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                "Project has Compose security exceptions this server's host policy pins; they \
+                 are not applied to this deployment"
+            );
+        }
+        let effective_policy = host_policy
+            .policy()
+            .effective_compose_policy(&compose_policy);
         let (placement_plan, compose_host, compose_vacate_host) = service
-            .plan_compose_stack(project, environment, deployment, &compose_policy)
+            .plan_compose_stack(project, environment, deployment, &effective_policy)
             .await?;
+        // The executor is given the stored policy and this host's policy
+        // together, so a rejection caused by a pin says so.
         let compose_executor = Arc::new(
             temps_deployer::compose::ComposeExecutor::new_with_handle(
                 service.docker_handle.clone(),
                 service.config_service.data_dir(),
             )
+            .with_host_policy(host_policy.policy().clone(), host_policy.node())
             .with_security_policy(compose_policy),
         );
 
@@ -184,6 +209,7 @@ impl FromJobRecord for DeployComposeJob {
             .unsandboxed_services(unsandboxed_services)
             .ready_timeout_secs(compose_ready_timeout_secs)
             .public_ports(public_ports)
+            .image_admission(service.image_admission.get().cloned())
             .download_job_id(download_job_id)
             .environment_vars(env_vars)
             .secrets(secrets)
@@ -192,6 +218,7 @@ impl FromJobRecord for DeployComposeJob {
             .log_id(Some(db_job.log_id.clone()))
             .log_service(service.log_service.clone())
             .workload_mode(environment.workload_mode)
+            .credential_delivery(environment.credential_delivery)
             .host(compose_host)
             .vacate_host(compose_vacate_host)
             .pin_home(!placement_plan.pinned)

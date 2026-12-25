@@ -191,7 +191,7 @@ impl RouterHostApi {
                 let role = if is_admin { Role::Admin } else { Role::User };
                 Ok(AuthContext::new_persisted_session(user, role, session.id))
             }
-            ActorPrincipal::ApiKey { key_id } => {
+            ActorPrincipal::ApiKey { key_id, source } => {
                 // Role/permissions are re-parsed fresh from the row, exactly
                 // like `ApiKeyService::validate_api_key` — never trusted from
                 // the token. A restricted key stays restricted for every
@@ -227,6 +227,27 @@ impl RouterHostApi {
                             ),
                         ));
                     }
+                }
+
+                // The list as it is now: narrowed after the token was minted,
+                // it stops the plugin's calls too.
+                if !temps_core::source_networks::source_allowed(
+                    key.allowed_cidrs.as_deref(),
+                    source,
+                ) {
+                    warn!(
+                        plugin = %plugin,
+                        api_key_id = key_id,
+                        source = %source.map_or_else(|| "unknown".to_string(), |ip| ip.to_string()),
+                        "Refused a plugin call: its API key may not be used from this address"
+                    );
+                    return Err(ChannelError::new(
+                        ChannelErrorCode::Unauthenticated,
+                        format!(
+                            "Plugin '{plugin}' presented an actor token for API key {key_id}, \
+                             but that key may not be used from the address the request came from"
+                        ),
+                    ));
                 }
 
                 let (role, permissions) = if key.role_type == "custom" {
@@ -291,7 +312,9 @@ impl RouterHostApi {
                     key.id,
                 ).with_api_key_scope(temps_auth::context::ApiKeyScope::from_ids(key.project_id, key.environment_id)
                     .map_err(|error| ChannelError::new(ChannelErrorCode::Unauthenticated,
-                        format!("API key {key_id} has an invalid resource scope for plugin '{plugin}': {error}")))?))
+                        format!("API key {key_id} has an invalid resource scope for plugin '{plugin}': {error}")))?)
+                // Kept, so a call this one leads to is held to it as well.
+                .with_api_key_source(source))
             }
         }
     }
@@ -670,12 +693,14 @@ mod tests {
             step_up_expires_at: None,
             mfa_pending_origin: None,
             mfa_failed_attempts: 0,
+            created_at: None,
         }
     }
 
     fn api_key(expires_at: Option<chrono::DateTime<Utc>>) -> temps_entities::api_keys::Model {
         let now = Utc::now();
         temps_entities::api_keys::Model {
+            allowed_cidrs: None,
             project_id: None,
             environment_id: None,
             bundle_id: None,
@@ -689,6 +714,7 @@ mod tests {
             permissions: Some(r#"["projects:read"]"#.to_string()),
             is_active: true,
             expires_at,
+            rotated_at: None,
             last_used_at: None,
             created_at: now,
             updated_at: now,
@@ -925,7 +951,13 @@ mod tests {
             .append_query_results([vec![owner_admin_grants(0)]])
             .into_connection();
         let (api, db) = api_with_database(db, crypto.clone());
-        let call = actor_call(crypto.as_ref(), ActorPrincipal::ApiKey { key_id: 9 });
+        let call = actor_call(
+            crypto.as_ref(),
+            ActorPrincipal::ApiKey {
+                key_id: 9,
+                source: None,
+            },
+        );
 
         let auth = api
             .resolve_actor(TEST_PLUGIN, &call)
@@ -978,7 +1010,13 @@ mod tests {
         let api = RouterHostApi::new(router, db, crypto.clone(), users);
         let call = |path: &str| ApiCall {
             path: path.to_string(),
-            ..actor_call(crypto.as_ref(), ActorPrincipal::ApiKey { key_id: 9 })
+            ..actor_call(
+                crypto.as_ref(),
+                ActorPrincipal::ApiKey {
+                    key_id: 9,
+                    source: None,
+                },
+            )
         };
 
         let outside = api
@@ -1019,7 +1057,13 @@ mod tests {
             .append_query_results([vec![owner_admin_grants(0)]])
             .into_connection();
         let (api, _db) = api_with_database(db, crypto.clone());
-        let call = actor_call(crypto.as_ref(), ActorPrincipal::ApiKey { key_id: 9 });
+        let call = actor_call(
+            crypto.as_ref(),
+            ActorPrincipal::ApiKey {
+                key_id: 9,
+                source: None,
+            },
+        );
 
         let auth = api
             .resolve_actor(TEST_PLUGIN, &call)
@@ -1031,6 +1075,47 @@ mod tests {
         assert!(!auth.has_permission(&Permission::UsersWrite));
     }
 
+    /// The key's list is read at redemption, against the address the key was
+    /// presented from: a token minted before the list was narrowed, or from
+    /// an address nobody recorded, does not outlast it.
+    #[tokio::test]
+    async fn a_source_restricted_api_key_is_held_to_its_networks_at_redemption() {
+        let resolve = |allowed: Option<Vec<String>>, source: Option<&'static str>| async move {
+            let crypto = crypto();
+            let mut key = api_key(None);
+            key.allowed_cidrs = allowed;
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![user()]])
+                .append_query_results([vec![key]])
+                .append_query_results([vec![owner_admin_grants(0)]])
+                .into_connection();
+            let (api, _db) = api_with_database(db, crypto.clone());
+            let call = actor_call(
+                crypto.as_ref(),
+                ActorPrincipal::ApiKey {
+                    key_id: 9,
+                    source: source.map(|ip| ip.parse().expect("address")),
+                },
+            );
+            api.resolve_actor(TEST_PLUGIN, &call).await
+        };
+        let office = || Some(vec!["203.0.113.0/24".to_string()]);
+
+        for source in [Some("198.51.100.7"), None] {
+            let error = resolve(office(), source).await.expect_err("outside");
+            assert_unauthenticated(error, "may not be used from the address");
+        }
+        let auth = resolve(office(), Some("203.0.113.9"))
+            .await
+            .expect("inside its networks");
+        assert_eq!(
+            auth.api_key_source(),
+            Some("203.0.113.9".parse().expect("address")),
+            "a nested call is held to it too"
+        );
+        resolve(None, None).await.expect("a key without a list");
+    }
+
     #[tokio::test]
     async fn revoked_api_key_fails_closed() {
         let crypto = crypto();
@@ -1039,7 +1124,13 @@ mod tests {
             .append_query_results([Vec::<temps_entities::api_keys::Model>::new()])
             .into_connection();
         let (api, db) = api_with_database(db, crypto.clone());
-        let call = actor_call(crypto.as_ref(), ActorPrincipal::ApiKey { key_id: 9 });
+        let call = actor_call(
+            crypto.as_ref(),
+            ActorPrincipal::ApiKey {
+                key_id: 9,
+                source: None,
+            },
+        );
 
         let error = api
             .resolve_actor(TEST_PLUGIN, &call)
@@ -1059,7 +1150,13 @@ mod tests {
             .append_query_results([vec![api_key(Some(Utc::now() - ChronoDuration::minutes(1)))]])
             .into_connection();
         let (api, _db) = api_with_database(db, crypto.clone());
-        let call = actor_call(crypto.as_ref(), ActorPrincipal::ApiKey { key_id: 9 });
+        let call = actor_call(
+            crypto.as_ref(),
+            ActorPrincipal::ApiKey {
+                key_id: 9,
+                source: None,
+            },
+        );
 
         let error = api
             .resolve_actor(TEST_PLUGIN, &call)

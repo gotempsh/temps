@@ -73,6 +73,9 @@ fn route_row() -> notification_routes::Model {
         min_severity: "debug".to_string(),
         max_severity: "emergency".to_string(),
         catch_all_provider_id: None,
+        project_filter: false,
+        sources: None,
+        filtered_enabled: false,
         created_at: Utc::now(),
         updated_at: Utc::now(),
     }
@@ -460,6 +463,12 @@ async fn a_route_test_waits_for_its_slowest_provider_only() {
     let db = MockDatabase::new(DatabaseBackend::Postgres)
         .append_query_results([vec![route_row()]])
         .append_query_results([vec![assignment(7), assignment(8)]])
+        // The route is not limited to some projects: neither the ones it shows
+        // nor the ones it has stored.
+        .append_query_results(vec![
+            Vec::<temps_entities::notification_route_projects::Model>::new();
+            2
+        ])
         .append_query_results([providers.to_vec()])
         .append_query_results(vec![Vec::<roles::Model>::new(); 2]);
     let service = NotificationService::new(Arc::new(db.into_connection()), encryption());
@@ -489,12 +498,52 @@ async fn a_notification_opens_a_bounded_number_of_connections() {
     let server = CountingProvider::default();
     let count = MAX_CONCURRENT_DELIVERIES * 2 + 1;
     let sends: Vec<_> = (0..count).map(|_| server.clone()).collect();
-    let accepted = send_to_all(&sends.iter().map(|p| p as _).collect::<Vec<_>>(), &alert()).await;
+    let accepted = send_to_all(
+        &sends.iter().map(|p| p as _).collect::<Vec<_>>(),
+        &alert(),
+        async {},
+    )
+    .await;
     assert_eq!(accepted, count);
     assert_eq!(
         server.most.load(Ordering::SeqCst),
         MAX_CONCURRENT_DELIVERIES
     );
+}
+
+/// Repeats are held back once one provider accepted the alert. Waiting for a
+/// stalled one first would leave the short gap in place all that time.
+#[tokio::test(start_paused = true)]
+async fn an_acceptance_counts_while_another_provider_still_stalls() {
+    let quick = CountingProvider::default();
+    let accepted_first = AtomicUsize::new(0);
+    let providers: [&dyn NotificationProvider; 3] = [&StalledProvider, &quick, &quick];
+    let alert = alert();
+    let sending = send_to_all(&providers, &alert, async {
+        accepted_first.fetch_add(1, Ordering::SeqCst);
+    });
+    tokio::time::timeout(LONG, sending)
+        .await
+        .expect_err("one provider never answers");
+    assert_eq!(accepted_first.load(Ordering::SeqCst), 1, "exactly once");
+}
+
+/// Never answers.
+struct StalledProvider;
+
+#[async_trait]
+impl NotificationProvider for StalledProvider {
+    async fn initialize(&mut self, _db: Arc<DatabaseConnection>) -> Result<()> {
+        Ok(())
+    }
+
+    async fn send(&self, _notification: &Notification) -> Result<()> {
+        std::future::pending().await
+    }
+
+    async fn health_check(&self) -> Result<bool> {
+        Ok(true)
+    }
 }
 
 /// Counts how many sends are under way at the same time.

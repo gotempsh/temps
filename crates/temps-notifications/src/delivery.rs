@@ -14,8 +14,9 @@
 //! a message and go silent before saying so.
 //! [`DeliveryTimeout::may_have_been_delivered`] tells the two apart. Alerts and
 //! transactional email are sent again in both cases, because a duplicate is
-//! better than an alert or a password reset nobody receives; Telegram, which
-//! retries inside one delivery, does so only when nothing was sent.
+//! better than an alert or a password reset nobody receives. Security
+//! notifications, and Telegram, which retries inside one delivery, are sent
+//! again only when nothing was sent.
 
 use crate::error::{NotificationError, Result};
 use crate::services::NotificationProvider;
@@ -42,6 +43,9 @@ pub(crate) const RECIPIENTS_TIMEOUT: Duration = Duration::from_secs(150);
 /// three attempts of 10 seconds each, under one id Cloud accepts only once.
 pub(crate) const CLOUD_DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// What a timeout calls Temps Cloud, which is not a stored provider.
+pub(crate) const CLOUD_PROVIDER_TYPE: &str = "Temps Cloud";
+
 /// Most providers one notification is sent through at the same time. Each one
 /// can hold a connection and a database query, so the number an operator
 /// configures must not decide how many are open at once. Any others start as
@@ -61,12 +65,21 @@ pub(crate) struct HttpLimits {
 }
 
 impl HttpLimits {
-    /// The usual connect limit, with `request` for the whole request.
-    pub const fn with_request(request: Duration) -> Self {
+    /// `request` for the whole request, and less to connect: a destination that
+    /// was never connected to must be told from one that has the request and
+    /// did not answer, because only the first can be sent it again safely.
+    pub fn with_request(request: Duration) -> Self {
         Self {
-            connect: Duration::from_secs(10),
+            connect: (request / 2).min(Duration::from_secs(10)),
             request,
         }
+    }
+
+    /// A client whose requests keep to these limits.
+    pub fn client_builder(&self) -> reqwest::ClientBuilder {
+        temps_core::http_client::client_builder()
+            .connect_timeout(self.connect)
+            .timeout(self.request)
     }
 
     /// Which limit a request that timed out ran into.
