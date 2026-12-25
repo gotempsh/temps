@@ -290,11 +290,17 @@ impl ProxyCommand {
             );
         }
 
-        let serve_config = Arc::new(temps_config::ServerConfig::new(
-            self.address.clone(),
-            database_url.clone(),
-            self.tls_address.clone(),
-            self.console_address.clone(),
+        let serve_config = Arc::new(crate::server_secrets::checking_for_a_missing_key(
+            &database_url,
+            std::time::Duration::ZERO,
+            || {
+                temps_config::ServerConfig::new(
+                    self.address.clone(),
+                    database_url.clone(),
+                    self.tls_address.clone(),
+                    self.console_address.clone(),
+                )
+            },
         )?);
 
         let cookie_crypto = Arc::new(temps_core::CookieCrypto::new(&serve_config.auth_secret)?);
