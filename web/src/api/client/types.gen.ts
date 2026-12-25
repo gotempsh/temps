@@ -64975,6 +64975,10 @@ export type RunExternalServiceBackupErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * The backup tools could not be checked on the service's worker node; nothing was started, retry
+     */
+    503: ProblemDetails;
 };
 
 export type RunExternalServiceBackupError = RunExternalServiceBackupErrors[keyof RunExternalServiceBackupErrors];
@@ -65021,6 +65025,10 @@ export type ExternalServiceBackupPreflightErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * The backup tools could not be checked on the service's worker node; retry
+     */
+    503: ProblemDetails;
 };
 
 export type ExternalServiceBackupPreflightError = ExternalServiceBackupPreflightErrors[keyof ExternalServiceBackupPreflightErrors];
