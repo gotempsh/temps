@@ -263,7 +263,7 @@ export async function runSetupWizard(options: SetupWizardOptions): Promise<Setup
       if (switchToManual) {
         isGitBased = false
       } else {
-        info('Setup cancelled. Set up a git provider first:')
+        cancelled('Setup cancelled. Set up a git provider first:')
         info(`  ${colors.muted('temps providers add')}`)
         return null
       }
@@ -504,7 +504,7 @@ export async function runSetupWizard(options: SetupWizardOptions): Promise<Setup
         })
 
         if (dockerfileError || !dockerfileData) {
-          warning('Could not generate Dockerfile from preset')
+          failure('Could not generate Dockerfile from preset')
           info('Create a Dockerfile manually or run:')
           info(`  ${colors.muted(`temps deploy:local-image -p ${project.slug}`)}`)
           newline()
@@ -542,7 +542,7 @@ export async function runSetupWizard(options: SetupWizardOptions): Promise<Setup
       })
     } catch {
       newline()
-      warning('Automatic build failed. You can deploy manually:')
+      failure('Automatic build failed. You can deploy manually:')
       info(`  ${colors.muted(`temps deploy:local-image -p ${project.slug}`)}`)
       newline()
       info('For automatic deploys, connect a git repository:')

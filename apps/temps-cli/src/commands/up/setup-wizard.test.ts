@@ -8,6 +8,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setupClient } from '../../lib/api-client.js'
 import { runWithApi, type MockRoute } from '../../lib/mock-api.js'
+import * as prompts from '../../ui/prompts.js'
+import * as localImage from '../deploy/deploy-local-image.js'
 import { registerUpCommand } from './index.js'
 import { detectPackageManager, matchesConnectionHost, runSetupWizard } from './setup-wizard.js'
 
@@ -83,6 +85,74 @@ describe('detectPackageManager', () => {
     await writeFile(join(dir, 'pnpm-lock.yaml'), '')
     await writeFile(join(dir, 'package-lock.json'), '')
     expect(detectPackageManager(dir)).toBe('pnpm')
+  })
+})
+
+describe('a setup that deploys nothing', () => {
+  const wizard = async (options: Parameters<typeof runSetupWizard>[0], routes: Record<string, MockRoute>) => {
+    const directory = await mkdtemp(join(tmpdir(), 'temps-wizard-'))
+    await writeFile(join(directory, 'index.html'), '<h1>hi</h1>')
+    const before = process.cwd()
+    process.chdir(directory)
+    try {
+      return await runWithApi(
+        (program) => {
+          program.command('wizard').action(async () => {
+            await setupClient()
+            await runSetupWizard({ name: 'shop', noServices: true, yes: true, ...options })
+          })
+        },
+        ['wizard'],
+        { 'POST /projects': { id: 7, slug: 'shop', name: 'shop' }, ...routes }
+      )
+    } finally {
+      process.chdir(before)
+      await rm(directory, { recursive: true, force: true })
+    }
+  }
+
+  test('exits 1 when the manual fallback is declined', async () => {
+    const confirm = spyOn(prompts, 'promptConfirm').mockResolvedValue(false)
+    try {
+      const run = await wizard({ preset: 'nextjs', branch: 'main' }, { 'GET /git-connections': { connections: [], total_count: 0 } })
+      expect(confirm).toHaveBeenCalledTimes(1)
+      expect(run.stdout).toContain('Setup cancelled')
+      expect(run.requests).not.toContain('POST /projects')
+      expect(run.exitCode).toBe(1)
+    } finally {
+      confirm.mockRestore()
+    }
+  })
+
+  test('exits 1 when the first deployment cannot be prepared', async () => {
+    const dockerfile = await wizard({ preset: 'nextjs', manual: true }, {})
+    expect(dockerfile.requests).toContain('POST /projects')
+    expect(dockerfile.stdout + dockerfile.stderr).toContain('Could not generate Dockerfile from preset')
+    expect(dockerfile.exitCode).toBe(1)
+
+    const lost = () => {
+      throw new Error('connection lost')
+    }
+    const site = await wizard(
+      { static: true, staticDir: '.' },
+      {
+        'GET /projects/by-slug/shop': { id: 7, slug: 'shop', name: 'shop' },
+        'GET /projects/7/environments': [{ id: 9, name: 'production' }],
+        'POST /projects/7/upload/static': lost,
+      }
+    )
+    expect(site.stdout + site.stderr).toContain('Static deploy failed')
+    expect(site.exitCode).toBe(1)
+    // The build itself needs Docker; only how the wizard ends is tested here.
+    const deploy = spyOn(localImage, 'deployLocalImage').mockRejectedValue(new Error('no Docker'))
+    try {
+      const build = await wizard({ preset: 'dockerfile', manual: true }, {})
+      expect(deploy).toHaveBeenCalledTimes(1)
+      expect(build.stdout + build.stderr).toContain('Automatic build failed')
+      expect(build.exitCode).toBe(1)
+    } finally {
+      deploy.mockRestore()
+    }
   })
 })
 
