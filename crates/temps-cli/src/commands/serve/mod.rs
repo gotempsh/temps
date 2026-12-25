@@ -5,6 +5,7 @@ pub(crate) mod admin_gate;
 mod admin_gate_handler;
 pub(crate) mod admin_gate_service;
 pub mod console;
+mod env_var_encryption;
 mod internal_routing;
 mod listener_probe;
 mod node_api;
@@ -1264,6 +1265,11 @@ impl ServeCommand {
             ));
 
             rt.spawn(access_foundation_backfill(&handoff_gates, db.clone()));
+            rt.spawn(env_var_encryption::encrypt_plain_text_env_vars(
+                &handoff_gates,
+                db.clone(),
+                encryption_service.clone(),
+            ));
 
             let backfill_db = db.clone();
             rt.spawn(self_update::handoff::scoped(

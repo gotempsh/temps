@@ -157,6 +157,10 @@ const WRITERS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "temps-environments/src/services/env_var_encryption_backfill.rs",
+        &["env_vars.value"],
+    ),
+    (
         "temps-environments/src/services/env_var_service.rs",
         &["env_vars.value"],
     ),
