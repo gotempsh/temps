@@ -641,6 +641,24 @@ impl WorkflowExecutionService {
         let _ = self.audit_logger.set(logger);
     }
 
+    /// Admit a pending deployment to run
+    /// ([`JobProcessorService::try_admit_deployment`]), recording what that
+    /// changed in this service's audit sink.
+    ///
+    /// [`JobProcessorService::try_admit_deployment`]: super::job_processor::JobProcessorService
+    pub(super) async fn admit_deployment(
+        &self,
+        db: &DbConnection,
+        deployment_id: i32,
+    ) -> Result<bool, super::job_processor::JobProcessorError> {
+        super::job_processor::JobProcessorService::try_admit_deployment(
+            db,
+            self.audit_logger.get().map(Arc::as_ref),
+            deployment_id,
+        )
+        .await
+    }
+
     /// Set the anonymous telemetry reporter used to emit deploy-funnel events.
     pub fn set_telemetry(&self, reporter: Arc<dyn temps_core::telemetry::TelemetryReporter>) {
         let _ = self.telemetry.set(reporter);

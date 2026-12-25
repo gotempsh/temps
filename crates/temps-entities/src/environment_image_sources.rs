@@ -51,8 +51,8 @@ pub struct Model {
     /// Incremented by every configuration write. A scan stores its result
     /// only while the generation it read is still current.
     pub generation: i32,
-    /// Increased by every claim of the source for a scan, and by a request
-    /// to scan now. A scan stores a result only while the number it claimed
+    /// Increased by every claim of the source for a scan, by a request to
+    /// scan now and by a rollback of the environment. A scan stores a result only while the number it claimed
     /// with is still this one, so of two scans running at once (a claim can
     /// expire before its scan ends) only the one claimed last writes.
     pub claim_seq: i64,
@@ -250,18 +250,22 @@ WHERE environment.id = $1 AND environment.project_id = $2
         }))
 }
 
-/// An operator is rolling the environment back: nothing its image source has
-/// asked for so far may be deployed any more, however late its request
-/// arrives, so the attempt loses its number and keeps its digest. A request
-/// that was given back, or that a redeploy is waiting to make, has no digest;
-/// then it is the image the source saw last.
+/// The environment is being rolled back: nothing its image source has asked
+/// for so far may be deployed any more, however late its request arrives, so
+/// the attempt loses its number and keeps its digest. A request that was given
+/// back, or that a redeploy is waiting to make, has no digest; then it is the
+/// image the source saw last. `claim_seq` moves too, so a scan in flight
+/// stores nothing: its copy of the source still has the number that was taken
+/// away, and giving back an attempt of its own would restore it.
 ///
 /// The rollback also says the newer image is bad, and in an environment
 /// people depend on the next push must not replace it unasked: the source of
 /// a protected environment, or of the project's production one (identified by
 /// name, as everywhere else), is paused. `generation` moves with that, so a
-/// scan in flight stores nothing and a form that was open before is refused
-/// instead of resuming the source.
+/// form that was open before is refused instead of resuming the source.
+///
+/// Called in the transaction that admits the rollback to run. One that is
+/// refused, or that waits for an approval, has not rolled anything back yet.
 ///
 /// Returns the id of the source when this call paused it.
 pub async fn stop_for_rollback<C: ConnectionTrait>(
@@ -288,6 +292,7 @@ SET last_attempt_seq = NULL,
     last_attempted_tag = CASE WHEN s.last_attempted_digest IS NULL
                               THEN s.last_seen_tag ELSE s.last_attempted_tag END,
     last_attempted_digest = COALESCE(s.last_attempted_digest, s.last_seen_digest),
+    claim_seq = s.claim_seq + 1,
     paused = s.paused OR before.pauses,
     pause_reason = CASE WHEN before.pauses THEN $3 ELSE s.pause_reason END,
     generation = s.generation + CASE WHEN before.pauses THEN 1 ELSE 0 END,

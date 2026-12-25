@@ -10,40 +10,6 @@ use super::*;
 /// whether the target's image is still there before reusing it as recorded.
 const CONTROL_PLANE_IMAGE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Temps paused an environment's image source because the environment was
-/// rolled back. It has no actor: nobody asked for the pause. Who rolled back
-/// is in the rollback's own entry.
-#[derive(Debug, Clone, serde::Serialize)]
-struct ImageSourcePausedForRollbackAudit {
-    project_id: i32,
-    environment_id: i32,
-    source_id: i32,
-    /// The deployment the environment was rolled back to.
-    target_deployment_id: i32,
-}
-
-impl temps_core::AuditOperation for ImageSourcePausedForRollbackAudit {
-    fn operation_type(&self) -> String {
-        "IMAGE_SOURCE_PAUSED_FOR_ROLLBACK".to_string()
-    }
-
-    fn user_id(&self) -> Option<i32> {
-        None
-    }
-
-    fn ip_address(&self) -> Option<String> {
-        None
-    }
-
-    fn user_agent(&self) -> &str {
-        "temps-image-automation"
-    }
-
-    fn serialize(&self) -> temps_core::AuditResult<String> {
-        temps_core::serialize_audit_operation(self)
-    }
-}
-
 impl DeploymentService {
     fn resource_usage_from_snapshot(
         snapshot: &temps_entities::deployment_config::DeploymentConfigSnapshot,
@@ -144,8 +110,6 @@ impl DeploymentService {
             .map(|d| d.id)
             .unwrap_or(0);
 
-        self.stop_image_source_for_rollback(project_id, environment_id, deployment_id)
-            .await?;
         self.trigger_pipeline_inner(
             project_id,
             environment_id,
@@ -188,58 +152,6 @@ impl DeploymentService {
         Ok(self
             .map_db_deployment_to_deployment(model, false, None)
             .await)
-    }
-
-    /// Keep the image the environment follows from replacing the rollback
-    /// that is about to be created (ADR-140 D13): what its source asked for
-    /// so far is not deployed any more, and the source of a protected or
-    /// production environment is paused.
-    ///
-    /// Before the rollback and not after it, so that there is no moment in
-    /// which the rollback exists and an update may still be created over it.
-    /// A rollback that then fails leaves the source paused, which is shown
-    /// with its reason and ends with a resume.
-    async fn stop_image_source_for_rollback(
-        &self,
-        project_id: i32,
-        environment_id: i32,
-        target_deployment_id: i32,
-    ) -> Result<(), DeploymentError> {
-        let Some(source_id) = temps_entities::environment_image_sources::stop_for_rollback(
-            self.db.as_ref(),
-            project_id,
-            environment_id,
-        )
-        .await?
-        else {
-            return Ok(());
-        };
-        info!(
-            project_id,
-            environment_id,
-            source_id,
-            target_deployment_id,
-            "Paused the environment's image source for a rollback"
-        );
-        let Some(audit_logger) = self.audit_logger.get() else {
-            return Ok(());
-        };
-        let audit = ImageSourcePausedForRollbackAudit {
-            project_id,
-            environment_id,
-            source_id,
-            target_deployment_id,
-        };
-        if let Err(error) = audit_logger.create_audit_log(&audit).await {
-            error!(
-                project_id,
-                environment_id,
-                source_id,
-                %error,
-                "Failed to create the audit log for an image source paused for a rollback"
-            );
-        }
-        Ok(())
     }
 
     /// The metadata of a rollback to deployment `target_id`, whose metadata
@@ -569,8 +481,6 @@ impl DeploymentService {
             updated_at: Set(now),
         };
 
-        self.stop_image_source_for_rollback(project_id, environment_id, deployment_id)
-            .await?;
         let rollback_deployment = insert_deployment_with_generation_lock(
             self.db.as_ref(),
             project_id,
@@ -591,6 +501,7 @@ impl DeploymentService {
 
         let admitted = match super::job_processor::JobProcessorService::try_admit_deployment(
             self.db.as_ref(),
+            self.audit_logger.get().map(|logger| logger.as_ref()),
             rollback_deployment_id,
         )
         .await

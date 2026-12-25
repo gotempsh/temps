@@ -1549,6 +1549,140 @@ async fn resuming_after_a_rollback_deploys_the_next_image_and_not_the_old_one() 
     ));
 }
 
+/// A scan was claimed before an environment nobody depends on was rolled
+/// back, so its copy of the source still has the attempt the rollback
+/// retired. It must not bring that attempt back: a late delivery of its
+/// request would be deployed over the rollback.
+#[tokio::test]
+async fn a_scan_claimed_before_a_rollback_does_not_bring_the_retired_attempt_back() {
+    let Some(test) = database().await else { return };
+    let h = harness(
+        test.connection_arc(),
+        ScriptedRegistry::serving("latest", &digest('a')),
+        RecordingQueue::new(),
+    );
+    h.db.execute_unprepared(&format!(
+        "UPDATE environments SET name = 'staging', slug = 'staging' WHERE id = {ENVIRONMENT}"
+    ))
+    .await
+    .unwrap();
+    let source = saved_source(&h.sources).await;
+    environment_runs(&h.db, 9001, "ghcr.io/org/app:manual").await;
+
+    // The request of the first image is queued and has not arrived.
+    assert_eq!(h.reconciler.tick().await.unwrap(), 1);
+    let requested = reload(&h.db, source.id).await;
+    assert!(requested.last_attempt_seq.is_some());
+    let claimed = claim(&h.sources, &h.db, source.id).await;
+    assert_eq!(claimed.last_attempt_seq, requested.last_attempt_seq);
+
+    h.db.execute_unprepared(
+        "INSERT INTO deployments (id, project_id, environment_id, slug, state, metadata, \
+             created_at, updated_at) \
+         SELECT 9002, project_id, environment_id, 'shop-9002', 'running', \
+             '{\"is_rollback\": true}'::jsonb, now(), now() FROM deployments WHERE id = 9001",
+    )
+    .await
+    .unwrap();
+    let paused = sources::stop_for_rollback(h.db.as_ref(), PROJECT, ENVIRONMENT)
+        .await
+        .unwrap();
+    assert_eq!(paused, None, "nobody depends on this environment");
+    let stopped = reload(&h.db, source.id).await;
+    assert_eq!(stopped.last_attempt_seq, None);
+
+    // The scan finds another image, which has to wait for the rollback.
+    h.registry.serve(Ok(Some(resolved("latest", &digest('b')))));
+    let outcome = h.reconciler.scan(&claimed).await;
+
+    assert_eq!(
+        reload(&h.db, source.id).await,
+        stopped,
+        "the scan ({outcome:?}) changed what the rollback left"
+    );
+    assert_eq!(outcome, ScanOutcome::Superseded);
+
+    // Later scans are not affected: the newer image waits for the rollback
+    // and is deployed after it.
+    let next = claim(&h.sources, &h.db, source.id).await;
+    let outcome = h.reconciler.scan(&next).await;
+    assert!(matches!(outcome, ScanOutcome::Held { .. }), "{outcome:?}");
+    let held = reload(&h.db, source.id).await;
+    assert_eq!(held.last_attempt_seq, None);
+    assert_eq!(held.last_attempted_digest, Some(digest('a')));
+    h.db.execute_unprepared("UPDATE deployments SET state = 'completed' WHERE id = 9002")
+        .await
+        .unwrap();
+    let next = claim(&h.sources, &h.db, source.id).await;
+    let outcome = h.reconciler.scan(&next).await;
+    assert!(
+        matches!(outcome, ScanOutcome::Deployed { .. }),
+        "{outcome:?}"
+    );
+    let deployed = reload(&h.db, source.id).await;
+    assert_eq!(deployed.last_attempt_seq, Some(next.claim_seq));
+    assert!(deployed.last_attempt_seq > requested.last_attempt_seq);
+}
+
+/// The other order: the scan had already recorded its own attempt when the
+/// environment was rolled back. What it does with that attempt afterwards,
+/// whether giving it back, sending it again or noting that it was asked for,
+/// finds nothing.
+#[tokio::test]
+async fn an_attempt_recorded_before_a_rollback_cannot_be_released_or_resent_after_it() {
+    let Some(test) = database().await else { return };
+    let h = harness(
+        test.connection_arc(),
+        ScriptedRegistry::serving("latest", &digest('a')),
+        RecordingQueue::new(),
+    );
+    h.db.execute_unprepared(&format!(
+        "UPDATE environments SET name = 'staging', slug = 'staging' WHERE id = {ENVIRONMENT}"
+    ))
+    .await
+    .unwrap();
+    let source = saved_source(&h.sources).await;
+    assert_eq!(h.reconciler.tick().await.unwrap(), 1);
+    let claimed = claim(&h.sources, &h.db, source.id).await;
+    assert!(claimed.last_attempt_seq.is_some());
+    let attempt = h
+        .sources
+        .mark_attempted(&claimed, &resolved("latest", &digest('b')))
+        .await
+        .unwrap()
+        .expect("a newer image");
+    // Read while the attempt was the latest, as a resending scan does.
+    let resending = reload(&h.db, source.id).await;
+    assert_eq!(resending.last_attempt_seq, Some(attempt));
+
+    sources::stop_for_rollback(h.db.as_ref(), PROJECT, ENVIRONMENT)
+        .await
+        .unwrap();
+    let stopped = reload(&h.db, source.id).await;
+    assert_eq!(stopped.last_attempt_seq, None);
+    assert_eq!(stopped.last_attempted_digest, Some(digest('b')));
+
+    h.sources.release_attempt(&claimed, attempt).await.unwrap();
+    h.sources
+        .record_requested(&claimed, attempt, true)
+        .await
+        .unwrap();
+    assert!(!h
+        .sources
+        .claim_resend(&resending, Duration::ZERO)
+        .await
+        .unwrap());
+    h.sources.release_resend(&resending, attempt).await.unwrap();
+    assert_eq!(reload(&h.db, source.id).await, stopped);
+
+    // Nor does a later scan of the same image send anything.
+    let sent = h.queue.image_jobs().len();
+    h.registry.serve(Ok(Some(resolved("latest", &digest('b')))));
+    let next = claim(&h.sources, &h.db, source.id).await;
+    assert_eq!(h.reconciler.scan(&next).await, ScanOutcome::Unchanged);
+    assert_eq!(h.queue.image_jobs().len(), sent);
+}
+
 /// Neither registry's sources can take every slot: two scans of a registry
 /// run at once, and another registry is scanned beside them.
 #[tokio::test]

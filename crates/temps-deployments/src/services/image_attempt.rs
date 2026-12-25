@@ -72,42 +72,50 @@ pub(super) fn duplicate_key(
     }
 }
 
-/// Whether the deployment of a scan's request must not be created, as the
-/// `ImageAttemptSuperseded` that the caller returns after committing the
-/// transaction, and settles as done without a deployment. A request keyed by
+/// Refuse to create the deployment of a scan's request with
+/// `ImageAttemptSuperseded`, which the caller settles as done without a
+/// deployment, or give `transaction` back to create it in. A request keyed by
 /// anything else is not looked at.
 ///
 /// The request was overtaken and its image is not wanted any more; or
 /// `environment`, which the caller has locked, needs a second person by now;
 /// or the image has to wait for something in the environment. In the last
-/// case the attempt is given back in this transaction, so that a later scan
-/// asks for it again.
-pub(super) async fn refusal(
-    transaction: &DatabaseTransaction,
+/// case the attempt is given back, so that a later scan asks for it again:
+/// a refusal therefore commits the transaction.
+pub(super) async fn refuse(
+    transaction: DatabaseTransaction,
     environment: &environments::Model,
     key: &DeploymentDuplicateKey,
-) -> Result<Option<JobProcessorError>, JobProcessorError> {
+) -> Result<DatabaseTransaction, JobProcessorError> {
     let DeploymentDuplicateKey::ImageAttempt(trigger) = key else {
-        return Ok(None);
+        return Ok(transaction);
     };
     let (project_id, environment_id) = (environment.project_id, environment.id);
-    let reason = refusal_reason(transaction, environment, trigger)
-        .await
-        .map_err(|error| JobProcessorError::DeploymentCreationFailed {
+    let failed = |operation| {
+        move |error: DbErr| JobProcessorError::DeploymentCreationFailed {
             project_id,
             environment_id,
-            operation: "check the image source's latest attempt for",
+            operation,
             reason: error.to_string(),
-        })?;
-    Ok(
-        reason.map(|reason| JobProcessorError::ImageAttemptSuperseded {
-            project_id,
-            environment_id,
-            source_id: trigger.source_id,
-            attempt: trigger.attempt,
-            reason,
-        }),
-    )
+        }
+    };
+    let Some(reason) = refusal_reason(&transaction, environment, trigger)
+        .await
+        .map_err(failed("check the image source's latest attempt for"))?
+    else {
+        return Ok(transaction);
+    };
+    transaction
+        .commit()
+        .await
+        .map_err(failed("finish refusing"))?;
+    Err(JobProcessorError::ImageAttemptSuperseded {
+        project_id,
+        environment_id,
+        source_id: trigger.source_id,
+        attempt: trigger.attempt,
+        reason,
+    })
 }
 
 /// Why the deployment of `trigger`'s attempt must not be created, or `None`
@@ -554,8 +562,76 @@ mod tests {
         }
     }
 
-    /// The same without a database server: the refusal comes from the locked
-    /// environment and the settings read under that lock.
+    /// The request of an attempt is still in the queue when its environment
+    /// is rolled back. Until the rollback is admitted to run, the request
+    /// waits for it like for any other deployment on its way, and nothing
+    /// else changes. After that it is never deployed, whenever it arrives.
+    #[tokio::test]
+    async fn a_request_that_arrives_around_a_rollback_is_not_deployed() {
+        for arrives_before_admission in [true, false] {
+            let Some((_test, db)) = following(Some(5)).await else {
+                return;
+            };
+            db.execute_unprepared(&format!(
+                "UPDATE environments SET name = 'qa', slug = 'qa' WHERE id = {ENVIRONMENT}; \
+                 UPDATE environment_image_sources \
+                     SET last_seen_tag = 'latest', last_seen_digest = '{}'",
+                digest('b')
+            ))
+            .await
+            .unwrap();
+            let now = chrono::Utc::now();
+            let rollback = deployments::ActiveModel {
+                project_id: Set(PROJECT),
+                environment_id: Set(ENVIRONMENT),
+                slug: Set("shop-rollback".to_string()),
+                state: Set("pending".to_string()),
+                metadata: Set(Some(deployments::DeploymentMetadata {
+                    is_rollback: true,
+                    ..Default::default()
+                })),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            };
+            let rollback = deployments::Entity::insert(rollback)
+                .exec(db.as_ref())
+                .await
+                .unwrap()
+                .last_insert_id;
+
+            if arrives_before_admission {
+                let reason = superseded(deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await);
+                assert!(
+                    reason.contains(&format!("Deployment {rollback} ")),
+                    "{reason}"
+                );
+            } else {
+                assert_eq!(source(&db).await.last_attempt_seq, Some(5));
+            }
+
+            assert!(
+                JobProcessorService::try_admit_deployment(&db, None, rollback)
+                    .await
+                    .unwrap()
+            );
+
+            let stopped = source(&db).await;
+            assert!(!stopped.paused, "nobody depends on this environment");
+            assert_eq!(stopped.last_attempt_seq, None);
+            assert_eq!(
+                stopped.last_attempted_digest,
+                Some(digest('b')),
+                "a later scan does not ask for the image again"
+            );
+            let reason = superseded(deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await);
+            assert!(reason.contains("rolled back"), "{reason}");
+            assert_eq!(all(&db).await.len(), 1, "only the rollback");
+        }
+    }
+
+    /// The second-person check without a database server: the refusal comes
+    /// from the locked environment and the settings read under that lock.
     #[tokio::test]
     async fn a_scan_is_refused_on_the_locked_environment_while_approvals_are_on() {
         let settings = |enabled| temps_entities::approval_settings::Model {
@@ -615,19 +691,20 @@ mod tests {
                 .into_connection();
             let transaction = db.begin().await.unwrap();
 
-            let answer = super::refusal(
-                &transaction,
+            let answer = super::refuse(
+                transaction,
                 &protected,
                 &DeploymentDuplicateKey::ImageAttempt(trigger(5, 'b')),
             )
             .await;
 
             match answer {
-                Ok(Some(JobProcessorError::ImageAttemptSuperseded { reason, .. })) if approvals => {
+                Err(JobProcessorError::ImageAttemptSuperseded { reason, .. }) if approvals => {
                     assert!(reason.contains("nobody approved"), "{reason}");
                 }
-                Ok(None) if !approvals => {}
-                other => panic!("approvals on: {approvals}, got {other:?}"),
+                Ok(_) if !approvals => {}
+                Ok(_) => panic!("nobody approved this deployment"),
+                Err(error) => panic!("approvals on: {approvals}, got {error:?}"),
             }
         }
     }

@@ -121,7 +121,7 @@ claim, scheduled or requested, therefore takes the next value of `claim_seq` on
 the row, and every write a scan makes (what it saw, the attempt, a failure, a
 wait the registry asked for) applies only while the row still carries the
 number that scan claimed. A scan that outlived its claim stores nothing and
-queues nothing, whatever it found.
+queues nothing, whatever it found. A rollback takes a number too (D13).
 
 ### D6. The registry client is bounded and pinned
 
@@ -223,10 +223,12 @@ creates nothing when:
 - the source is gone, or belongs to another environment;
 - the source is paused;
 - the number is not the source's latest attempt: a newer scan recorded another
-  one, or the source was pointed at another image or asked to deploy again,
-  both of which forget the attempt;
+  one, the source was pointed at another image or asked to deploy again, or its
+  environment was rolled back (D13), all of which forget the attempt;
 - that attempt already has a deployment, unless a restart cut that deployment
   short (below);
+- the environment is protected and second-person approvals are on (ADR-136):
+  nobody is behind a scan who could ask for one;
 - the image has to wait for something in the environment (D14).
 
 The consumer also holds the environment's lifecycle lock, which pausing and
@@ -308,31 +310,41 @@ A rollback says that what the source deployed is not wanted. D4 keeps the same
 digest from coming back, but not the next push, and not a request that was
 already queued.
 
-Before the rollback's deployment is created, whichever way the rollback is made
-(reusing the image or building the commit again), the source forgets which
-attempt is its latest. Its digest stays recorded as attempted. A request that
-is still queued, late or lost is then refused by D10 and is not sent again, on
-every environment. An image that was waiting (D14) counts as asked for too when
-nothing else is recorded: the one the source saw last is taken.
+When the rollback's deployment is admitted to run (`pending` to `running`),
+whichever way the rollback is made (reusing the image or building the commit
+again), the source forgets which attempt is its latest. Its digest stays
+recorded as attempted. A request that is still queued, late or lost is then
+refused by D10 and is not sent again, on every environment. An image that was
+waiting (D14) counts as asked for too when nothing else is recorded: the one
+the source saw last is taken. The rollback also takes the next `claim_seq`, so
+a scan in progress stores nothing (D5). Its copy of the source still has the
+number that was taken away, and it would restore it when it gives back an
+attempt of its own.
 
 On an environment that is protected, or whose name or slug is `production`, the
 source is also paused, with the reason `rollback` (`pause_reason`). Those are
 the environments where the next push going out unattended, while people are
 still finding out what went wrong, costs most. Elsewhere the next push is
 usually the fix, and it is deployed. The pause bumps `generation`, so a form
-that was open is refused (D11) and a scan in progress stores nothing.
+that was open is refused (D11).
 
-- It happens before and not after the rollback, so there is no moment in which
-  the rollback exists and an update can still replace it. If the source cannot
-  be stopped, the rollback fails and says so. If the rollback fails after that,
-  the source stays paused, with its reason.
+- Admission is where every rollback passes after whatever could hold it: a
+  second person's approval (ADR-136) or a deployment gate. A rollback that is
+  refused, or that still waits, has rolled nothing back, and the source goes on
+  as it was. Until then the rollback's deployment holds updates back like any
+  other (D14), so there is no moment in which it exists and an update can
+  replace it.
+- The source is stopped in the transaction that admits the rollback, under the
+  environment lock. If it cannot be stopped, the rollback does not run. If the
+  rollback fails later, the source stays paused, with its reason.
 - Resuming does not undo the rollback: the digest that was rolled back is still
   the one last attempted, so only a different image is deployed. **Deploy
   again** is the way to ask for the same one.
 - A `PUT` that does not send `paused` leaves the source as it is, so a client
   that changes the interval does not resume it by accident.
-- The pause is audited as `IMAGE_SOURCE_PAUSED_FOR_ROLLBACK` with no actor. Who
-  rolled back is in the rollback's own entry.
+- The pause is audited as `IMAGE_SOURCE_PAUSED_FOR_ROLLBACK` with no actor. It
+  names the rollback's deployment. Who rolled back is in the rollback's own
+  entry.
 
 ### D14. An update waits for people and for recovery
 

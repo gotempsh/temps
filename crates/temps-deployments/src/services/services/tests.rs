@@ -4650,10 +4650,13 @@ async fn test_rollback_rebuilds_pruned_local_git_image_from_recorded_source(
     Ok(())
 }
 
-/// ADR-140 D13. Both ways to roll back, starting the target's image again and
-/// building its commit again, pause the image source of the environment when
-/// it is a protected one, say so in the audit log once, and retire what the
-/// source had asked for. The neighbour keeps following.
+/// ADR-140 D13. A rollback pauses the image source of a protected
+/// environment, says so in the audit log once, and retires what the source had
+/// asked for. One that is refused because it needs a second person (ADR-136)
+/// rolled nothing back, and the source goes on as it was. So does one that has
+/// only been asked for: a rollback that builds its target again is still in
+/// the queue then, and stops the source when it is admitted to run
+/// (`job_processor::admission`). The neighbour keeps following.
 #[tokio::test]
 async fn a_rollback_pauses_the_environments_image_source() -> Result<(), Box<dyn std::error::Error>>
 {
@@ -4730,16 +4733,39 @@ async fn a_rollback_pauses_the_environments_image_source() -> Result<(), Box<dyn
         };
         let audit = Arc::new(Operations::default());
         service.set_audit_logger(audit.clone());
+        let followed_now = || async {
+            sources::Entity::find_by_id(followed[0].id)
+                .one(db.as_ref())
+                .await
+        };
+
+        if !rebuild {
+            db.execute_unprepared("UPDATE approval_settings SET enabled = true")
+                .await?;
+            let refused = service.rollback_to_deployment(project.id, target.id).await;
+            assert!(
+                matches!(
+                    refused,
+                    Err(DeploymentError::EnvironmentNeedsSecondPerson { .. })
+                ),
+                "{refused:?}"
+            );
+            assert_eq!(followed_now().await?.as_ref(), Some(&followed[0]));
+            db.execute_unprepared("UPDATE approval_settings SET enabled = false")
+                .await?;
+        }
 
         service
             .rollback_to_deployment(project.id, target.id)
             .await?;
 
-        let paused = sources::Entity::find_by_id(followed[0].id)
-            .one(db.as_ref())
-            .await?
-            .ok_or("image source")?;
-        assert!(paused.paused, "rebuild {rebuild}");
+        if rebuild {
+            assert_eq!(followed_now().await?.as_ref(), Some(&followed[0]));
+            assert!(audit.0.lock().unwrap().is_empty());
+            continue;
+        }
+        let paused = followed_now().await?.ok_or("image source")?;
+        assert!(paused.paused);
         assert_eq!(
             paused.pause_reason.as_deref(),
             Some(sources::PAUSED_AFTER_ROLLBACK)
@@ -4757,7 +4783,7 @@ async fn a_rollback_pauses_the_environments_image_source() -> Result<(), Box<dyn
             .filter(|(operation, ..)| operation == "IMAGE_SOURCE_PAUSED_FOR_ROLLBACK")
             .cloned()
             .collect();
-        assert_eq!(entries.len(), 1, "rebuild {rebuild}: {entries:?}");
+        assert_eq!(entries.len(), 1, "{entries:?}");
         assert_eq!(entries[0].1, None, "nobody asked for the pause");
         assert!(
             entries[0]

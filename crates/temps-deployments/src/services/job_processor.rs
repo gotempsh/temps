@@ -5,7 +5,7 @@ use crate::services::continued_deployment::continued_image;
 use crate::services::workflow_execution_service::WorkflowExecutionService;
 use crate::services::workflow_planner::WorkflowPlanner;
 use sea_orm::{
-    sea_query::{Expr, LockType, Query},
+    sea_query::{Expr, LockType},
     ActiveEnum, ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseBackend,
     DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, Statement,
     TransactionTrait,
@@ -24,6 +24,7 @@ use temps_entities::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, error, info, trace, warn};
 
+mod admission;
 mod git_refusal;
 pub(crate) use git_refusal::not_refused_sql;
 use git_refusal::{record_refused_git_deployment, GitRefusal};
@@ -303,6 +304,29 @@ impl JobProcessorService {
         .await
     }
 
+    /// The environment's lifecycle lock, held while the deployment is created
+    /// when it must not start over one that is being paused.
+    ///
+    /// A recovery replaces the deployment it recovers: it must not start over
+    /// one a pause stopped after the recovery was queued, and neither must an
+    /// image that a scan found by itself. Pause and resume hold the lock while
+    /// they change the deployment's state, so the state read under it is still
+    /// true when the new generation is created.
+    async fn wait_for_a_pause(
+        environment_id: i32,
+        recovery_of_deployment_id: Option<i32>,
+        duplicate_key: &DeploymentDuplicateKey,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        if recovery_of_deployment_id.is_none()
+            && !matches!(duplicate_key, DeploymentDuplicateKey::ImageAttempt(_))
+        {
+            return None;
+        }
+        let lock =
+            crate::jobs::mark_deployment_complete::environment_lifecycle_lock(environment_id);
+        Some(lock.lock_owned().await)
+    }
+
     /// [`Self::create_deployment_with_generation_fence`] for a deployment
     /// asked for by hand, with what its approval gate answered. One nobody
     /// was asked about is refused, before it cancels what is under way, when
@@ -326,24 +350,10 @@ impl JobProcessorService {
             }
         };
 
-        // A recovery replaces the deployment it recovers: it must not start
-        // over one a pause stopped after the recovery was queued, and nor
-        // must an image that a scan found by itself. Pause and
-        // resume hold the environment's lifecycle lock while they change the
-        // deployment's state, so the source's state read below under it is
-        // still true when the new generation is created. Taken before the
-        // transaction, so nothing waits for it while holding a row lock.
-        let waits_for_a_pause = recovery_of_deployment_id.is_some()
-            || matches!(&duplicate_key, DeploymentDuplicateKey::ImageAttempt(_));
-        let _lifecycle = if waits_for_a_pause {
-            Some(
-                crate::jobs::mark_deployment_complete::environment_lifecycle_lock(environment_id)
-                    .lock_owned()
-                    .await,
-            )
-        } else {
-            None
-        };
+        // Taken before the transaction, so nothing waits for it while holding
+        // a row lock.
+        let _lifecycle =
+            Self::wait_for_a_pause(environment_id, recovery_of_deployment_id, &duplicate_key).await;
 
         let transaction = db
             .begin()
@@ -381,16 +391,8 @@ impl JobProcessorService {
             }
         }
 
-        if let Some(refusal) =
-            super::image_attempt::refusal(&transaction, &environment, &duplicate_key).await?
-        {
-            // Keeps what the refusal recorded on the image source.
-            transaction
-                .commit()
-                .await
-                .map_err(|error| creation_error("finish refusing", error))?;
-            return Err(refusal);
-        }
+        let transaction =
+            super::image_attempt::refuse(transaction, &environment, &duplicate_key).await?;
 
         let should_check_duplicate = recovery_of_deployment_id.is_some()
             || matches!(
@@ -756,70 +758,6 @@ impl JobProcessorService {
             query.filter(temps_entities::environments::Column::IsPreview.eq(false))
         };
         query.all(db).await
-    }
-
-    /// Atomically admit a pending deployment only while both owners are active.
-    pub(crate) async fn try_admit_deployment(
-        db: &DbConnection,
-        deployment_id: i32,
-    ) -> Result<bool, JobProcessorError> {
-        let active_projects = Query::select()
-            .column(temps_entities::projects::Column::Id)
-            .from(temps_entities::projects::Entity)
-            .and_where(temps_entities::projects::Column::IsDeleted.eq(false))
-            .to_owned();
-        let active_environments = Query::select()
-            .column(temps_entities::environments::Column::Id)
-            .from(temps_entities::environments::Entity)
-            .and_where(temps_entities::environments::Column::DeletedAt.is_null())
-            .to_owned();
-        let admitted_at = chrono::Utc::now();
-
-        let admitted = deployments::Entity::update_many()
-            .col_expr(deployments::Column::State, Expr::value("running"))
-            .col_expr(deployments::Column::StartedAt, Expr::value(admitted_at))
-            .col_expr(deployments::Column::UpdatedAt, Expr::value(admitted_at))
-            .filter(deployments::Column::Id.eq(deployment_id))
-            .filter(deployments::Column::State.eq("pending"))
-            .filter(deployments::Column::ProjectId.in_subquery(active_projects))
-            .filter(deployments::Column::EnvironmentId.in_subquery(active_environments))
-            .exec(db)
-            .await
-            .map(|result| result.rows_affected == 1)
-            .map_err(|error| JobProcessorError::DatabaseError(error.to_string()))?;
-
-        if !admitted {
-            // A deployment may be inserted after deletion took its cancellation
-            // snapshot. Do not leave that denied row pending forever.
-            deployments::Entity::update_many()
-                .col_expr(deployments::Column::State, Expr::value("cancelled"))
-                .col_expr(
-                    deployments::Column::CancelledReason,
-                    Expr::value("Deployment owner is being deleted"),
-                )
-                .col_expr(
-                    deployments::Column::FinishedAt,
-                    Expr::value(chrono::Utc::now()),
-                )
-                .col_expr(
-                    deployments::Column::UpdatedAt,
-                    Expr::value(chrono::Utc::now()),
-                )
-                .filter(deployments::Column::Id.eq(deployment_id))
-                .filter(deployments::Column::State.eq("pending"))
-                .exec(db)
-                .await
-                .map_err(|error| JobProcessorError::DatabaseError(error.to_string()))?;
-            crate::services::job_tracker::close_pending_jobs_of_ended_deployment(
-                db,
-                deployment_id,
-                "The deployment ended before it was admitted to run",
-            )
-            .await
-            .map_err(|error| JobProcessorError::DatabaseError(error.to_string()))?;
-        }
-
-        Ok(admitted)
     }
 
     pub fn new(
@@ -1929,7 +1867,10 @@ WHERE d.id = a.deployment_id
         // This is the deployment admission boundary. Keep the pending-state
         // and owner-fence checks in the same UPDATE so a concurrent deletion
         // cannot resurrect a cancelled deployment after the gate returns.
-        match Self::try_admit_deployment(db.as_ref(), deployment_id).await {
+        match workflow_executor
+            .admit_deployment(db.as_ref(), deployment_id)
+            .await
+        {
             Ok(true) => {}
             Ok(false) => {
                 info!(
@@ -5077,6 +5018,8 @@ mod tests {
         protected: bool,
         approvals_on: bool,
         clearance: fn(&temps_entities::projects::Model) -> temps_core::QueuedClearance,
+        /// The deployment to go back to by building its commit again.
+        rollback_to: Option<i32>,
     }
 
     async fn run_push(
@@ -5174,7 +5117,7 @@ mod tests {
             manual_trigger: asked_for.is_some(),
             // A webhook cannot claim authority, whatever the message says.
             deploy_caller: temps_core::docker_socket_grant::DeployCaller::InstanceAdmin,
-            rollback_from_deployment_id: None,
+            rollback_from_deployment_id: asked_for.as_ref().and_then(|asked| asked.rollback_to),
             target_environment_id: asked_for.as_ref().map(|_| environment.id),
             recovery_of_deployment_id: None,
             commits: Vec::new(),
@@ -5344,6 +5287,7 @@ mod tests {
                     protected,
                     approvals_on,
                     clearance,
+                    rollback_to: None,
                 }),
             )
             .await?
@@ -5378,6 +5322,58 @@ mod tests {
                 "{slug}"
             );
         }
+        Ok(())
+    }
+
+    /// A rollback that builds its target again is made by the queue consumer,
+    /// not where it was asked for. The deployment says that it is a rollback,
+    /// so its admission stops the environment's image source (ADR-140 D13).
+    #[tokio::test]
+    async fn a_rollback_built_from_source_stops_the_image_source_when_it_is_admitted(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use temps_entities::environment_image_sources as sources;
+
+        let Some((test_db, project)) = run_push(
+            "rebuilt-rollback",
+            "",
+            Some(AskedFor {
+                protected: true,
+                approvals_on: false,
+                clearance: |_| temps_core::QueuedClearance::NotAsked,
+                rollback_to: Some(41),
+            }),
+        )
+        .await?
+        else {
+            return Ok(());
+        };
+        let db = test_db.connection_arc();
+        let rows = deployments_with_job_counts(db.as_ref(), project.id).await?;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let rollback = &rows[0].0;
+        assert_eq!(rollback.state, "pending");
+        let source = sources::ActiveModel {
+            project_id: Set(project.id),
+            environment_id: Set(rollback.environment_id),
+            registry_host: Set("ghcr.io".to_string()),
+            repository: Set("org/app".to_string()),
+            policy: Set("tag".to_string()),
+            tag: Set(Some("latest".to_string())),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await?;
+
+        assert!(JobProcessorService::try_admit_deployment(db.as_ref(), None, rollback.id).await?);
+
+        let source = sources::Entity::find_by_id(source.id)
+            .one(db.as_ref())
+            .await?
+            .expect("the source is still there");
+        assert_eq!(
+            source.pause_reason.as_deref(),
+            Some(sources::PAUSED_AFTER_ROLLBACK)
+        );
         Ok(())
     }
 
@@ -5844,7 +5840,7 @@ mod tests {
         let db = test_db.connection_arc();
         let (deployment_id, _) = setup_test_data(db.as_ref()).await?;
 
-        assert!(JobProcessorService::try_admit_deployment(db.as_ref(), deployment_id).await?);
+        assert!(JobProcessorService::try_admit_deployment(db.as_ref(), None, deployment_id).await?);
 
         let deployment = deployments::Entity::find_by_id(deployment_id)
             .one(db.as_ref())
@@ -5865,7 +5861,7 @@ mod tests {
         cancelled.state = Set("cancelled".to_string());
         let cancelled = cancelled.update(db.as_ref()).await?;
         assert!(
-            !JobProcessorService::try_admit_deployment(db.as_ref(), cancelled.id).await?,
+            !JobProcessorService::try_admit_deployment(db.as_ref(), None, cancelled.id).await?,
             "a gate recheck must not resurrect a cancelled deployment"
         );
 
@@ -5893,7 +5889,7 @@ mod tests {
         deleting.update(db.as_ref()).await?;
 
         assert!(
-            !JobProcessorService::try_admit_deployment(db.as_ref(), pending.id).await?,
+            !JobProcessorService::try_admit_deployment(db.as_ref(), None, pending.id).await?,
             "a deployment owned by a deleting project must not be admitted"
         );
         let denied = deployments::Entity::find_by_id(pending.id)
@@ -5970,8 +5966,10 @@ mod tests {
             .insert(db.as_ref())
             .await?;
 
-        assert!(!JobProcessorService::try_admit_deployment(db.as_ref(), deployment_id).await?);
-        assert!(!JobProcessorService::try_admit_deployment(db.as_ref(), running.id).await?);
+        assert!(
+            !JobProcessorService::try_admit_deployment(db.as_ref(), None, deployment_id).await?
+        );
+        assert!(!JobProcessorService::try_admit_deployment(db.as_ref(), None, running.id).await?);
 
         let planned = deployment_jobs::Entity::find_by_id(planned.id)
             .one(db.as_ref())

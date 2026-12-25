@@ -237,6 +237,7 @@ impl DeploymentService {
 
         let admitted = match super::job_processor::JobProcessorService::try_admit_deployment(
             self.db.as_ref(),
+            self.audit_logger.get().map(|logger| logger.as_ref()),
             promoted_id,
         )
         .await
