@@ -129,8 +129,9 @@ pub enum ContainerDumpError {
 /// received. The container is removed and an unfinished upload aborted on
 /// every path, including when this future is dropped to cancel it.
 ///
-/// `limit` bounds the dump, not the request that completes the object after it:
-/// giving up on that one could leave an object nobody knows of. Parts are sized
+/// `limit` bounds the dump, not what follows it: a slow container removal does
+/// not lose a finished dump, and giving up on the request that completes the
+/// object could leave one nobody knows of. Parts are sized
 /// for the database when the command starts with a
 /// [`report_cluster_size`](temps_docker_util::dump_script::report_cluster_size).
 pub async fn upload_container_dump(
@@ -154,32 +155,49 @@ pub async fn upload_container_dump(
     );
     let (chunks, received) = tokio::sync::mpsc::channel(CHANNEL_CAPACITY);
     let database_bytes = AtomicU64::new(0);
-    let dump = stream_container_dump(docker, name, body, chunks, &database_bytes);
+    let dump = run_container_dump(docker, name, body, chunks, &database_bytes);
     let part_size = || dump_part_size(database_bytes.load(Ordering::Relaxed));
-    store_dump(&client, target, part_size, received, dump, name, limit).await
+    let finish = |ended: EndedDump| ended.finish(name);
+    store_dump(
+        &client, target, part_size, received, dump, finish, name, limit,
+    )
+    .await
 }
 
 /// Store what `dump` sends to `received`, as [`upload_container_dump`] says.
-async fn store_dump(
+/// `finish` turns what a dump that ended in time left behind into its size.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one private caller; a struct would only rename its arguments"
+)]
+async fn store_dump<Ended, Finished>(
     client: &aws_sdk_s3::Client,
     target: UploadTarget<'_>,
     part_size: impl Fn() -> usize,
     received: Receiver<Bytes>,
-    dump: impl Future<Output = Result<u64, ContainerDumpError>>,
+    dump: impl Future<Output = Result<Ended, ContainerDumpError>>,
+    finish: impl FnOnce(Ended) -> Finished,
     container: &str,
     limit: Option<Duration>,
-) -> Result<u64, ContainerDumpError> {
+) -> Result<u64, ContainerDumpError>
+where
+    Finished: Future<Output = Result<u64, ContainerDumpError>>,
+{
+    let dump = async {
+        let ended = match limit {
+            None => dump.await?,
+            Some(limit) => tokio::time::timeout(limit, dump).await.map_err(|_| {
+                ContainerDumpError::TimedOut {
+                    container: container.to_string(),
+                    limit,
+                }
+            })??,
+        };
+        finish(ended).await
+    };
     let stored = match limit {
         None => upload_produced(client, target, part_size, received, dump).await,
         Some(limit) => {
-            let dump = async {
-                tokio::time::timeout(limit, dump).await.unwrap_or_else(|_| {
-                    Err(ContainerDumpError::TimedOut {
-                        container: container.to_string(),
-                        limit,
-                    })
-                })
-            };
             let upload = upload_produced(client, target, part_size, received, dump);
             tokio::time::timeout(limit.saturating_add(STORE_TIMEOUT), upload)
                 .await
@@ -201,10 +219,40 @@ async fn store_dump(
 pub async fn stream_container_dump(
     docker: &Docker,
     name: &str,
-    mut body: ContainerCreateBody,
+    body: ContainerCreateBody,
     chunks: Sender<Bytes>,
     database_bytes: &AtomicU64,
 ) -> Result<u64, ContainerDumpError> {
+    run_container_dump(docker, name, body, chunks, database_bytes)
+        .await?
+        .finish(name)
+        .await
+}
+
+/// A dump container that exited, which still has to be removed.
+struct EndedDump {
+    guard: ContainerGuard,
+    received: u64,
+    exit_code: i64,
+    stderr: String,
+}
+
+impl EndedDump {
+    /// Remove the container and say whether its dump is complete.
+    async fn finish(self, name: &str) -> Result<u64, ContainerDumpError> {
+        self.guard.remove().await;
+        completed_size(name, self.received, self.exit_code, &self.stderr)
+    }
+}
+
+/// Run the container until it exited and its whole output went to `chunks`.
+async fn run_container_dump(
+    docker: &Docker,
+    name: &str,
+    mut body: ContainerCreateBody,
+    chunks: Sender<Bytes>,
+    database_bytes: &AtomicU64,
+) -> Result<EndedDump, ContainerDumpError> {
     let docker_error = |step: &'static str| {
         move |source| ContainerDumpError::Docker {
             container: name.to_string(),
@@ -271,8 +319,12 @@ pub async fn stream_container_dump(
             })
         }
     };
-    guard.remove().await;
-    completed_size(name, received, exit_code, &stderr.into_string_lossy())
+    Ok(EndedDump {
+        guard,
+        received,
+        exit_code,
+        stderr: stderr.into_string_lossy(),
+    })
 }
 
 /// Send what the container writes to stdout to `chunks` until its output
@@ -554,6 +606,11 @@ mod tests {
                 }
                 Ok(4)
             };
+            // Docker takes longer than the limit to remove the container.
+            let finish = |size| async move {
+                tokio::time::sleep(2 * limit).await;
+                Ok(size)
+            };
             stored.store(0, Ordering::SeqCst);
             let result = store_dump(
                 &client,
@@ -561,6 +618,7 @@ mod tests {
                 || DUMP_PART_SIZE,
                 received,
                 dump,
+                finish,
                 "dump-7",
                 Some(limit),
             )

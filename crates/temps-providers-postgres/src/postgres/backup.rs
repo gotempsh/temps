@@ -328,13 +328,9 @@ impl PostgresService {
             self.name, db_container_name
         );
 
-        let timestamp = Utc::now().format("%Y%m%d_%H%M%S");
-        let backup_key = format!(
-            "{}/postgres_backup_{}.sql.gz",
-            subpath.trim_matches('/'),
-            timestamp
-        );
-        let sidecar_name = format!("temps-pg-backup-{}", uuid::Uuid::new_v4());
+        let attempt = uuid::Uuid::new_v4();
+        let backup_key = dump_key(subpath, Utc::now(), attempt);
+        let sidecar_name = format!("temps-pg-backup-{attempt}");
         let dump = upload_container_dump(
             &self.docker,
             s3_client,
@@ -370,6 +366,16 @@ impl PostgresService {
 
         Ok((backup_key, size_bytes))
     }
+}
+
+/// The object one backup attempt writes. Two attempts for a service can start
+/// in the same second, so the time alone would let one replace the other.
+fn dump_key(subpath: &str, started: chrono::DateTime<chrono::Utc>, attempt: uuid::Uuid) -> String {
+    format!(
+        "{}/postgres_backup_{}_{attempt}.sql.gz",
+        subpath.trim_matches('/'),
+        started.format("%Y%m%d_%H%M%S"),
+    )
 }
 
 /// Where a [`pg_dumpall_container`] connects, and with what.
@@ -454,6 +460,24 @@ mod tests {
     use bollard::query_parameters::InspectContainerOptions;
     use bollard::Docker;
     use std::time::Duration;
+
+    #[test]
+    fn backups_started_in_the_same_second_have_their_own_objects() {
+        let started = chrono::DateTime::from_timestamp(1_700_000_000, 0).expect("valid time");
+        let [first, second] = [1, 2].map(|attempt| {
+            dump_key(
+                "/external_services/postgres/orders/",
+                started,
+                uuid::Uuid::from_u128(attempt),
+            )
+        });
+        assert_ne!(first, second);
+        assert_eq!(
+            first,
+            "external_services/postgres/orders/postgres_backup_20231114_221320_\
+             00000000-0000-0000-0000-000000000001.sql.gz"
+        );
+    }
 
     #[test]
     fn pg_dumpall_errors_name_the_service_host_and_container() {
