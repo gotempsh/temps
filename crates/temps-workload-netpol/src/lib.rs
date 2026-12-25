@@ -51,6 +51,14 @@ pub mod microsandbox;
 pub mod nft;
 pub mod ports;
 pub mod rule;
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "tested everywhere; only Linux has connections to forget"
+    )
+)]
+pub mod standing;
 mod wake;
 
 pub use binding::{

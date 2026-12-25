@@ -732,18 +732,7 @@ impl NodeEnforcer {
     pub async fn reconcile(&mut self) -> Result<PassOutcome, EnforcerError> {
         let (mode, held) = match self.policies.mode().await {
             Ok(mode) => (mode, None),
-            Err(error) => match self.held_snapshot() {
-                Some(snapshot) => {
-                    warn!(
-                        node = %self.node,
-                        %error,
-                        "network policy could not be read; following containers with the policy \
-                         already in force"
-                    );
-                    (NodeMode::Enforce, Some(snapshot))
-                }
-                None => return Err(error),
-            },
+            Err(error) => (NodeMode::Enforce, Some(self.held_after(error)?)),
         };
         if self.datapath.is_some() {
             return self.reconcile_datapath(mode).await;
@@ -766,10 +755,17 @@ impl NodeEnforcer {
             self.observe_only().await?;
             return Ok(outcome);
         }
-        let current = held.is_none();
+        let mut current = held.is_none();
         let snapshot = match held {
             Some(snapshot) => snapshot,
-            None => Arc::new(self.policies.snapshot().await?),
+            None => match self.policies.snapshot().await {
+                Ok(snapshot) => Arc::new(snapshot),
+                Err(error) if mode == NodeMode::Enforce => {
+                    current = false;
+                    self.held_after(error)?
+                }
+                Err(error) => return Err(error),
+            },
         };
         let plan = self.plan_with(&snapshot, current).await?;
         let summary = PassSummary {
@@ -1302,6 +1298,8 @@ impl NodeEnforcer {
             );
             if matches!(self.installed, Installed::Enforced(_)) {
                 self.installed = Installed::Unknown;
+                // Whatever was opened meanwhile was never judged.
+                self.enforced.forget_holders();
             }
             self.host_ports = None;
         }
@@ -1824,6 +1822,8 @@ mod tests {
 
     mod start_gap;
 
+    use crate::conntrack::Forget;
+
     #[derive(Default)]
     struct RecordingExecutor {
         applied: Mutex<Vec<String>>,
@@ -1873,15 +1873,11 @@ mod tests {
         async fn list(&self, _table: &TableName) -> Result<Option<String>, NftError> {
             Ok(self.listing.lock().await.clone())
         }
-        async fn forget_connections(
-            &self,
-            addresses: &BTreeSet<IpAddr>,
-            keep: &[Cidr],
-        ) -> Result<usize, NftError> {
+        async fn forget_connections(&self, request: Forget) -> Result<usize, NftError> {
             self.forgotten
                 .lock()
                 .await
-                .push((addresses.clone(), keep.to_vec()));
+                .push((request.addresses, request.keep));
             if self.fail_forget.load(Ordering::Relaxed) {
                 return Err(NftError::Connections {
                     location: self.location(),
@@ -2763,6 +2759,11 @@ mod tests {
                 "{gone}"
             );
             assert!(h.executor.kernel.lock().await.contains(gone), "{gone}");
+            assert_eq!(
+                h.executor.forgotten.lock().await.len(),
+                2,
+                "{gone}: connections opened meanwhile are judged"
+            );
             assert!(
                 matches!(
                     h.enforcer.reconcile().await.unwrap(),

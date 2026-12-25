@@ -16,9 +16,11 @@ use tracing::{debug, warn};
 use super::{
     container_addresses, EnforcerError, Installed, NodeEnforcer, NodePlan, Observed, PolicySnapshot,
 };
+use crate::conntrack::Forget;
 use crate::hold::{known_in_listing, ObservedNetwork};
 use crate::nft::{restricts_ingress, PublishedPort, PublishedPorts};
 use crate::rule::{Cidr, WorkloadPolicy};
+use crate::standing::Standing;
 
 /// The container holding an address, and the workload it was taken for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +43,14 @@ pub(super) struct Enforced {
     to_forget: BTreeSet<IpAddr>,
     /// A failure to forget them was reported; it is retried quietly.
     forget_failed: bool,
+}
+
+impl Enforced {
+    /// The rules were gone for a while: every address counts as newly
+    /// restricted again.
+    pub(super) fn forget_holders(&mut self) {
+        self.holders.clear();
+    }
 }
 
 impl NodeEnforcer {
@@ -111,6 +121,24 @@ impl NodeEnforcer {
         self.enforced.snapshot.clone()
     }
 
+    /// [`Self::held_snapshot`] after `error` kept a newer policy from being
+    /// read, or `error` when there is none to go on with.
+    pub(super) fn held_after(
+        &self,
+        error: EnforcerError,
+    ) -> Result<Arc<PolicySnapshot>, EnforcerError> {
+        let Some(snapshot) = self.held_snapshot() else {
+            return Err(error);
+        };
+        warn!(
+            node = %self.node,
+            %error,
+            "network policy could not be read; following containers with the policy already in \
+             force"
+        );
+        Ok(snapshot)
+    }
+
     /// Reads which addresses the rules a previous process left already let
     /// through, so a restart of this one cuts no connection of theirs.
     pub(super) async fn inherit_known(&mut self) {
@@ -126,7 +154,8 @@ impl NodeEnforcer {
     }
 
     /// Records what the rules now in force let through, and forgets the
-    /// connections of every address they restrict for the first time.
+    /// connections of every address they restrict for the first time, unless
+    /// they allow them.
     pub(super) async fn settle(
         &mut self,
         plan: &NodePlan,
@@ -168,7 +197,16 @@ impl NodeEnforcer {
             .collect();
         match self
             .executor
-            .forget_connections(&state.to_forget, &keep)
+            .forget_connections(Forget {
+                addresses: state.to_forget.clone(),
+                keep,
+                rules: Standing::new(
+                    &plan.policies,
+                    &plan.identities,
+                    &plan.local_addresses,
+                    &snapshot.node_hosts,
+                ),
+            })
             .await
         {
             Ok(connections) => {

@@ -15,8 +15,6 @@
 //! containers on one bridge would then skip every rule, and a policy that
 //! silently does not apply is worse than one that fails.
 
-use std::collections::BTreeSet;
-use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -34,8 +32,8 @@ use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
 use crate::binding::node_removal_ruleset;
+use crate::conntrack::Forget;
 use crate::nft::{removal_ruleset, TableName};
-use crate::rule::Cidr;
 
 /// Where the kernel says whether bridged frames reach netfilter.
 pub const BRIDGE_NF_SYSCTL: &str = "/proc/sys/net/bridge/bridge-nf-call-iptables";
@@ -101,16 +99,11 @@ pub trait NftExecutor: Send + Sync {
         self.apply(&node_removal_ruleset(table)).await
     }
 
-    /// Forgets the tracked connections of `addresses`, so the rules just
-    /// applied judge them again (see [`crate::conntrack`]), except those a
-    /// source in `keep` opened. Returns how many.
+    /// Forgets the tracked connections `request` covers, so the rules just
+    /// applied judge them (see [`crate::conntrack`]). Returns how many.
     ///
     /// Fails where only a ruleset can be delivered, such as a Docker VM.
-    async fn forget_connections(
-        &self,
-        _addresses: &BTreeSet<IpAddr>,
-        _keep: &[Cidr],
-    ) -> Result<usize, NftError> {
+    async fn forget_connections(&self, _request: Forget) -> Result<usize, NftError> {
         Err(NftError::Connections {
             location: self.location(),
             reason: "its connection table is not reachable from here".to_string(),
@@ -257,17 +250,12 @@ impl NftExecutor for HostNft {
     }
 
     #[cfg(target_os = "linux")]
-    async fn forget_connections(
-        &self,
-        addresses: &BTreeSet<IpAddr>,
-        keep: &[Cidr],
-    ) -> Result<usize, NftError> {
+    async fn forget_connections(&self, request: Forget) -> Result<usize, NftError> {
         let failed = |reason: String| NftError::Connections {
             location: self.location(),
             reason,
         };
-        let (addresses, keep) = (addresses.clone(), keep.to_vec());
-        tokio::task::spawn_blocking(move || crate::conntrack::forget(&addresses, &keep))
+        tokio::task::spawn_blocking(move || crate::conntrack::forget(&request))
             .await
             .map_err(|e| failed(e.to_string()))?
             .map_err(|e| failed(e.to_string()))

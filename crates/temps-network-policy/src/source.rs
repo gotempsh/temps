@@ -36,9 +36,13 @@ pub const PASS_INTERVAL: Duration = Duration::from_secs(15);
 pub struct DbPolicySource {
     service: Arc<NetworkPolicyService>,
     node_id: i32,
-    /// The mode and policy revision the last `mode` call read, for
-    /// `off_snapshot` and `observed` in the same pass.
+    /// The mode the last `mode` call read and the revision of the policy in
+    /// use, for `observed` and `applied` in the same pass.
     last: std::sync::Mutex<(NodeMode, i64)>,
+    /// The revision the last `mode` call read. It becomes the one in use when
+    /// its snapshot is read too: a pass that could not read it goes on with
+    /// the policy before it, and must not confirm the newer one.
+    announced: std::sync::atomic::AtomicI64,
     /// Whether the previous pass succeeded: a pass that starts without it
     /// takes back what an earlier one confirmed.
     pass_succeeded: std::sync::atomic::AtomicBool,
@@ -52,6 +56,7 @@ impl DbPolicySource {
             service,
             node_id,
             last: std::sync::Mutex::new((NodeMode::default(), 0)),
+            announced: std::sync::atomic::AtomicI64::new(0),
             pass_succeeded: std::sync::atomic::AtomicBool::new(false),
             unenforceable: std::sync::Mutex::default(),
         }
@@ -85,7 +90,16 @@ impl PolicySource for DbPolicySource {
                 node: self.node(),
                 reason: e.to_string(),
             })?;
-        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = (mode, revision);
+        self.announced
+            .store(revision, std::sync::atomic::Ordering::Relaxed);
+        {
+            let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+            last.0 = mode;
+            if mode == NodeMode::Off {
+                // No snapshot is read in `off`.
+                last.1 = revision;
+            }
+        }
         if mode == NodeMode::Off {
             // In `off` nothing is observed (`off_snapshot` is None), so what
             // this node advertised in another mode is dropped now, however
@@ -105,13 +119,17 @@ impl PolicySource for DbPolicySource {
     }
 
     async fn snapshot(&self) -> Result<PolicySnapshot, EnforcerError> {
-        self.service
+        let snapshot = self
+            .service
             .snapshot()
             .await
             .map_err(|e| EnforcerError::Source {
                 node: self.node(),
                 reason: e.to_string(),
-            })
+            })?;
+        self.last.lock().unwrap_or_else(|e| e.into_inner()).1 =
+            self.announced.load(std::sync::atomic::Ordering::Relaxed);
+        Ok(snapshot)
     }
 
     /// Node 0's workloads, for the workers: the same record a worker's

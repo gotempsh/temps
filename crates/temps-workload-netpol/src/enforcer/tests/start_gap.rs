@@ -206,20 +206,30 @@ async fn a_restarted_process_forgets_nothing_the_old_rules_covered() {
 struct Unreachable {
     inner: Arc<StaticPolicySource>,
     away: Arc<std::sync::atomic::AtomicBool>,
+    /// Only the snapshot fails; the mode is still read.
+    snapshot_only: bool,
 }
 
-#[async_trait]
-impl PolicySource for Unreachable {
-    async fn mode(&self) -> Result<NodeMode, EnforcerError> {
-        if self.away.load(Ordering::Relaxed) {
+impl Unreachable {
+    fn answer(&self, mode: bool) -> Result<(), EnforcerError> {
+        if self.away.load(Ordering::Relaxed) && !(mode && self.snapshot_only) {
             return Err(EnforcerError::Source {
                 node: "node-a".into(),
                 reason: "unreachable".into(),
             });
         }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl PolicySource for Unreachable {
+    async fn mode(&self) -> Result<NodeMode, EnforcerError> {
+        self.answer(true)?;
         self.inner.mode().await
     }
     async fn snapshot(&self) -> Result<PolicySnapshot, EnforcerError> {
+        self.answer(false)?;
         self.inner.snapshot().await
     }
 }
@@ -228,11 +238,38 @@ impl PolicySource for Unreachable {
 /// network and its rules; one the held policy cannot judge stays held.
 #[tokio::test]
 async fn an_unreadable_policy_neither_strands_nor_frees_a_container() {
+    follow_containers_while_away(false).await;
+}
+
+/// Node 0 reads its mode and its policy with separate queries.
+#[tokio::test]
+async fn an_unreadable_snapshot_neither_strands_nor_frees_a_container() {
+    follow_containers_while_away(true).await;
+}
+
+/// A node that only computes has no policy in force to go on with.
+#[tokio::test]
+async fn an_unreadable_snapshot_fails_a_pass_that_does_not_enforce() {
+    let mut h = enforcing();
+    let away = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    h.enforcer.policies = Arc::new(Unreachable {
+        inner: h.policies.clone(),
+        away: away.clone(),
+        snapshot_only: true,
+    });
+    h.enforcer.reconcile().await.unwrap();
+    h.policies.set_mode(NodeMode::Shadow);
+    away.store(true, Ordering::Relaxed);
+    assert!(h.enforcer.reconcile().await.is_err());
+}
+
+async fn follow_containers_while_away(snapshot_only: bool) {
     let mut h = enforcing();
     let away = Arc::new(std::sync::atomic::AtomicBool::new(true));
     h.enforcer.policies = Arc::new(Unreachable {
         inner: h.policies.clone(),
         away: away.clone(),
+        snapshot_only,
     });
     assert!(
         h.enforcer.reconcile().await.is_err(),
@@ -274,6 +311,9 @@ async fn an_unreadable_policy_neither_strands_nor_frees_a_container() {
     // Leaving enforce drops what was held on to.
     h.policies.set_mode(NodeMode::Off);
     h.enforcer.reconcile().await.unwrap();
+    if snapshot_only {
+        h.policies.set_mode(NodeMode::Enforce);
+    }
     away.store(true, Ordering::Relaxed);
     assert!(h.enforcer.reconcile().await.is_err());
 }

@@ -51,12 +51,17 @@ const HOST_SERVICE: u16 = 9000;
 const PUBLISHED: u16 = 15432;
 const ALLOWED: u16 = 7000;
 const REFUSED: u16 = 7001;
+/// Where the host publishes the sandbox's `ALLOWED` port with DNAT.
+const TRANSLATED: u16 = 18080;
+const LAN: &str = "10.232.0.2";
 
 const ECHO_SERVER: &str = r#"
-import socketserver, sys, threading
+import socketserver, sys, threading, time
 class Echo(socketserver.StreamRequestHandler):
     def handle(self):
         for line in self.rfile:
+            if line == b"later\n":
+                time.sleep(3)
             self.wfile.write(line)
 class Server(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
@@ -74,6 +79,7 @@ s = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=2)
 f = s.makefile("rw")
 print("open", flush=True)
 for line in sys.stdin:
+    s.settimeout(10 if line == "later\n" else 2)
     try:
         f.write(line); f.flush()
         print("ok" if f.readline() == line else "closed", flush=True)
@@ -169,6 +175,15 @@ impl Connection {
         writeln!(stdin, "ping").unwrap();
         self.answer() == "ok"
     }
+
+    /// Asks for a line the server sends only a few seconds later.
+    fn ask_for_later(&mut self) {
+        writeln!(self.process.0.stdin.as_mut().unwrap(), "later").unwrap();
+    }
+
+    fn got_it(&mut self) -> bool {
+        self.answer() == "ok"
+    }
 }
 
 fn reaches(namespace: Option<&str>, address: &str, port: u16) -> bool {
@@ -207,13 +222,24 @@ fn lay_out_the_host() {
     ip("link add v-lan type veth peer name eth0 netns lan");
     ip(&format!("addr add {HOST_ON_LAN}/24 dev v-lan"));
     ip("link set v-lan up");
-    ip("-n lan addr add 10.232.0.2/24 dev eth0");
+    ip(&format!("-n lan addr add {LAN}/24 dev eth0"));
     ip("-n lan link set eth0 up");
     ip(&format!("-n lan route add default via {HOST_ON_LAN}"));
     // Docker's NAT rules make a host track connections; nothing would here.
     run(
         "nft",
         &["add table inet docker; add chain inet docker f { type filter hook forward priority 0; }; add rule inet docker f ct state new counter; add chain inet docker i { type filter hook input priority 0; }; add rule inet docker i ct state new counter; add chain inet docker o { type filter hook output priority 0; }; add rule inet docker o ct state new counter"],
+    );
+    // A port the host publishes, and workloads going out behind its address.
+    run(
+        "nft",
+        &[&format!(
+            "add table ip nat_test; \
+             add chain ip nat_test pre {{ type nat hook prerouting priority -100; }}; \
+             add rule ip nat_test pre ip daddr {HOST_ON_LAN} tcp dport {TRANSLATED} dnat to {SANDBOX}:{ALLOWED}; \
+             add chain ip nat_test post {{ type nat hook postrouting priority 100; }}; \
+             add rule ip nat_test post ip saddr {SUBNET} ip daddr {LAN} masquerade"
+        )],
     );
 }
 
@@ -290,15 +316,22 @@ async fn a_starting_container_has_no_gap_and_the_host_is_never_cut_off() {
                 subject: sandbox,
                 egress: Profile::Restricted,
                 ingress: Profile::Open,
-                rules: vec![Rule {
-                    id: 1,
+                rules: [
+                    Peer::Workload(neighbour),
+                    Peer::Cidr(format!("{LAN}/32").parse().unwrap()),
+                ]
+                .into_iter()
+                .zip(1..)
+                .map(|(peer, id)| Rule {
+                    id,
                     direction: Direction::Egress,
-                    peer: Peer::Workload(neighbour),
+                    peer,
                     ports: Some(PortRange::single(ALLOWED)),
                     protocol: L4Protocol::Tcp,
                     action: Action::Allow,
                     origin: Origin::Link,
-                }],
+                })
+                .collect(),
             },
             WorkloadPolicy {
                 subject: database,
@@ -327,6 +360,7 @@ async fn a_starting_container_has_no_gap_and_the_host_is_never_cut_off() {
         serve(Some("sandbox"), &[ALLOWED]),
         serve(Some("neighbour"), &[ALLOWED, REFUSED]),
         serve(Some("database"), &[ALLOWED]),
+        serve(Some("lan"), &[ALLOWED, REFUSED]),
     ];
 
     // Nothing enforced: every path used below works.
@@ -339,6 +373,8 @@ async fn a_starting_container_has_no_gap_and_the_host_is_never_cut_off() {
         (Some("database"), HOST, HOST_SERVICE),
         (Some("lan"), HOST_ON_LAN, HOST_SERVICE),
         (Some("lan"), NEIGHBOUR, ALLOWED),
+        (Some("lan"), HOST_ON_LAN, TRANSLATED),
+        (Some("sandbox"), LAN, REFUSED),
         (None, DATABASE, ALLOWED),
         (None, HOST, HOST_SERVICE),
     ] {
@@ -349,6 +385,13 @@ async fn a_starting_container_has_no_gap_and_the_host_is_never_cut_off() {
     let mut allowed = open(Some("sandbox"), NEIGHBOUR, ALLOWED);
     let mut health_check = open(None, SANDBOX, ALLOWED);
     let mut through_the_host = open(Some("neighbour"), HOST, PUBLISHED);
+    let mut translated_refused = open(Some("sandbox"), LAN, REFUSED);
+    // Both wait for an answer, which crosses a NAT mapping on its way back,
+    // while the rules arrive.
+    let mut translated_in = open(Some("lan"), HOST_ON_LAN, TRANSLATED);
+    let mut translated_out = open(Some("sandbox"), LAN, ALLOWED);
+    translated_in.ask_for_later();
+    translated_out.ask_for_later();
 
     // The database has started, but no pass has seen it yet.
     *containers.0.lock().unwrap() = vec![
@@ -362,6 +405,15 @@ async fn a_starting_container_has_no_gap_and_the_host_is_never_cut_off() {
     assert!(!refused.alive(), "opened before the rules, refused by them");
     assert!(allowed.alive(), "opened before the rules, allowed by them");
     assert!(health_check.alive(), "the host's own connections stay");
+    assert!(!translated_refused.alive(), "refused behind NAT too");
+    assert!(
+        translated_in.got_it() && translated_in.alive(),
+        "a published port's answer finds its way back"
+    );
+    assert!(
+        translated_out.got_it() && translated_out.alive(),
+        "an answer from outside finds its way back"
+    );
     assert!(!reaches(Some("database"), NEIGHBOUR, ALLOWED), "held: out");
     assert!(!reaches(Some("database"), HOST, HOST_SERVICE), "held: host");
     assert!(!reaches(Some("neighbour"), DATABASE, ALLOWED), "held: in");
