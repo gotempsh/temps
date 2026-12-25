@@ -104,6 +104,16 @@ describe('temps deploy (git) exit status', () => {
     )
     expect(after.stdout + after.stderr).toContain('its status could not be read')
     expect(after.exitCode).toBe(3)
+    // A refusal is final: it is not asked for again.
+    expect(listed).toBe(2)
+
+    const unread = await runWithApi(
+      registerDeployCommands,
+      ['deploy', '-p', 'web', '--yes'],
+      gitDeployRoutes('running', { 'GET /projects/7/deployments/42': () => problem(403, 'not allowed') }),
+    )
+    expect(unread.requests).toContain('GET /projects/7/deployments/42')
+    expect(unread.exitCode).toBe(3)
   }, 90_000)
 
   test('temps up exits like temps deploy: 3 when unknown, 1 when failed', async () => {
@@ -113,6 +123,7 @@ describe('temps deploy (git) exit status', () => {
 
     const unlisted = await up({ 'GET /projects/7/deployments': refused })
     expect(unlisted.requests).toContain('POST /projects/7/trigger-pipeline')
+    expect(unlisted.stdout + unlisted.stderr).toContain('its outcome is unknown')
     expect(unlisted.exitCode).toBe(3)
     let listed = 0
     const lost = await up({
@@ -120,6 +131,7 @@ describe('temps deploy (git) exit status', () => {
     })
     expect(lost.stdout + lost.stderr).toContain('its status could not be read')
     expect(lost.exitCode).toBe(3)
+    expect(listed).toBe(2)
     const unread = await up({ 'GET /projects/7/deployments/42': refused })
     expect(unread.requests).toContain('GET /projects/7/deployments/42')
     expect(unread.exitCode).toBe(3)

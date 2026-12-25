@@ -7,7 +7,7 @@
  * and accepts the deploy request, which names both by ID.
  */
 
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
@@ -42,6 +42,20 @@ afterAll(async () => {
 
 const image = ['deploy:image', '--image', 'shop:1', '--yes']
 const run = (args: string[], routes = confined()): Promise<MockRun> => runWithApi(registerDeployCommands, args, routes)
+/** What the watched deployment draws, which goes around `console`. */
+async function drawn(args: string[], routes = confined()): Promise<string> {
+  let text = ''
+  const write = spyOn(process.stdout, 'write').mockImplementation(((chunk: unknown) => {
+    text += String(chunk)
+    return true
+  }) as typeof process.stdout.write)
+  try {
+    await run(args, routes)
+  } finally {
+    write.mockRestore()
+  }
+  return text
+}
 const deploys = (result: MockRun) => result.requests.filter((request) => request.includes('/deploy/'))
 
 describe('an environment key naming its target by ID', () => {
@@ -111,6 +125,7 @@ describe('a name an environment key may not look up', () => {
     const result = await run(['deploy', '-p', 'web', '--yes'])
     const printed = result.stdout + result.stderr
     expect(printed).toContain("the API key's scope does not allow it")
+    expect(printed).toContain('Use a key for the whole project')
     expect(printed).toContain('deploy:image')
     expect(printed).not.toContain('not found')
     expect(result.exitCode).toBe(1)
@@ -200,6 +215,19 @@ describe('an --environment that is all digits', () => {
   })
 })
 
+describe('the console link of a finished deployment', () => {
+  const readable = confined({ 'GET /projects/7': { id: 7, slug: 'web', name: 'web' } })
+  for (const args of [image, ['deploy:static', '--path', '.', '--yes']]) {
+    test(`${args[0]}: is there when the project's slug is known, never made of its ID`, async () => {
+      const target = [...args.map((arg) => (arg === '.' ? site : arg)), '-p', '7', '--environment-id', '9']
+      expect(await drawn(target, readable)).toContain('/projects/web/deployments')
+      const text = await drawn(target)
+      expect(text).toContain('Deployment completed successfully')
+      expect(text).not.toContain('Dashboard')
+    })
+  }
+})
+
 describe('where to follow a deployment in the background', () => {
   const args = [...image, '-p', '7', '--environment-id', '9', '--no-wait']
 
@@ -242,6 +270,7 @@ describe('a deployment that was started and cannot be followed', () => {
     expect((await run(args, routes)).exitCode).toBe(3)
     const background = await run([...args, '--no-wait'], routes)
     expect(background.requests).not.toContain('GET /projects/7/deployments/42')
+    expect(background.stdout).toContain('temps deployments status --project 7 --deployment-id 42')
     expect(background.exitCode).toBe(0)
   })
 
@@ -267,7 +296,12 @@ describe('a deployment that was started and cannot be followed', () => {
       expect(deploys(refused)).toHaveLength(1)
       expect(refused.exitCode).toBe(3)
       expect((await run(existing, deployed({ id: 42, status: 'failed' }))).exitCode).toBe(1)
-      expect((await run(existing, deployed({ id: 42, status: 'completed' }))).exitCode).toBe(0)
+      const completed = deployed({ id: 42, status: 'completed' })
+      expect((await run(existing, completed)).exitCode).toBe(0)
+      expect((await run([...existing, '--no-wait'], completed)).stdout).toContain('temps deployments status --project 7 --deployment-id 42')
+      const text = await drawn(existing, completed)
+      expect(text).toContain('Deployment completed successfully')
+      expect(text).not.toContain('Dashboard')
 
       await writeFile(join(site, 'Dockerfile'), 'FROM missing\n')
       const build = ['deploy:local-image', '--dockerfile', join(site, 'Dockerfile'), '--context', site, ...target]
