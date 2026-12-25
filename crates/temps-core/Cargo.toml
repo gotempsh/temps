@@ -89,7 +89,7 @@ x509-parser = { workspace = true }
 # Signs test Access JWTs.
 rsa = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 tower = { workspace = true }
 
 [build-dependencies]

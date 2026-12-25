@@ -20,7 +20,8 @@ export interface BlobClientConfig {
   /**
    * Project ID for Blob operations.
    * Required when using API keys or session authentication.
-   * Optional when using deployment tokens (project is inferred from token).
+   * Optional when using deployment tokens (project is inferred from token),
+   * except to head() or download() a blob by pathname instead of by its URL.
    * @default process.env.TEMPS_PROJECT_ID
    */
   projectId?: number;

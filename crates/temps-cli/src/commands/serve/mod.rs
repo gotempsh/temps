@@ -765,11 +765,17 @@ impl ServeCommand {
 
         let external_plugin_registry = temps_external_plugins::catalog::RegistryConfig::default();
 
-        let serve_config = temps_config::ServerConfig::new(
-            effective_proxy_address,
-            database_url.clone(),
-            effective_proxy_tls_address,
-            self.console_address.clone(),
+        let serve_config = crate::server_secrets::checking_for_a_missing_key(
+            &database_url,
+            std::time::Duration::from_secs(self.database_startup_wait),
+            || {
+                temps_config::ServerConfig::new(
+                    effective_proxy_address,
+                    database_url.clone(),
+                    effective_proxy_tls_address,
+                    self.console_address.clone(),
+                )
+            },
         )?;
         // ADR-051: the in-process proxy is handed the public-only listener's
         // address directly, so it can live on a random loopback port. A split
@@ -780,6 +786,16 @@ impl ServeCommand {
         } else {
             serve_config.with_default_ingress_listener()?
         });
+        // Before anything is opened or changed: a key provider this program
+        // does not have stops the start here.
+        let key_provider = crate::key_providers::chosen(&serve_config.data_dir)?;
+        if key_provider.name() != temps_core::key_provider::LOCAL_KEY_PROVIDER {
+            warn!(
+                key_provider = key_provider.name(),
+                "The key provider protects the data keys, but this release still encrypts stored \
+                 values with the installation key: keep protecting it as before"
+            );
+        }
         let encryption_service = Arc::new(temps_core::EncryptionService::new(
             &serve_config.encryption_key,
         )?);
@@ -807,6 +823,7 @@ impl ServeCommand {
         // detached plugin tasks) shuts down before the ownership guard drops.
         let _control_plane_owner;
         let rt = tokio::runtime::Runtime::new()?;
+        let key_provider = rt.block_on(key_provider.build(&encryption_service))?;
         // Before anything opens a connection: a database that is briefly or
         // slowly unavailable (started alongside this server, a short outage)
         // is waited for here, instead of exiting and letting a supervisor's
@@ -824,6 +841,14 @@ impl ServeCommand {
             None
         };
         let db = rt.block_on(connect_server_database(&database_url))?;
+        // Before the first encrypted value is read, which stateless mode does
+        // to check this installation's identity.
+        let data_keys = temps_config::data_keys::DataKeys::new(
+            db.clone(),
+            encryption_service.clone(),
+            key_provider,
+        );
+        rt.block_on(data_keys.open())?;
         let persisted_mode = rt.block_on(temps_config::installation_mode(db.as_ref()))?;
         if persisted_mode.is_stateless() && !bootstrap_stateless {
             rt.block_on(stateless::reject_local_mode_for_managed_database(
@@ -890,6 +915,12 @@ impl ServeCommand {
                 &storage_identity,
             ))?;
         }
+        // A successor writes nothing until it is released (ADR-130), so the
+        // process it replaces, or the next ordinary start, stores this key.
+        if !handoff_gates.is_successor() {
+            rt.block_on(data_keys.ensure_derivation_key())?;
+        }
+        rt.spawn(data_keys.keep_open());
         // From this point onward runtime behavior follows only the durable
         // database binding. The environment value above was consumed solely
         // to bootstrap or authenticate adoption/replacement.

@@ -289,12 +289,16 @@ async fn execute_setup_multi_node(cmd: SetupMultiNodeCommand) -> anyhow::Result<
 
     // Before connecting, so a missing or malformed key fails with the pool,
     // mesh and overlay unchanged.
-    let key = crate::server_secrets::encryption_key(&data_dir, &database)?;
+    let key = crate::server_secrets::encryption_key(&data_dir, &database).await?;
     key.announce();
+    let key_provider = crate::key_providers::chosen(&data_dir)?;
     let encryption = Arc::new(key.into_encryption()?);
+    let key_provider = key_provider.build(&encryption).await?;
     let db = temps_schema::establish_connection(database.url())
         .await
         .map_err(|error| anyhow::anyhow!("could not connect to the Temps database: {error}"))?;
+    temps_config::data_keys::open_data_keys(db.as_ref(), &encryption, key_provider.as_ref())
+        .await?;
 
     let allocator = temps_network::allocator::PostgresAllocator::new(db.clone());
     let current_network = allocator

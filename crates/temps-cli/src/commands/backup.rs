@@ -1848,6 +1848,14 @@ impl BackupCommand {
             EncryptionService::new(encryption_key)
                 .map_err(|e| anyhow::anyhow!("Failed to create encryption service: {}", e))?,
         );
+        // The backup carries the installation key, which opens its data keys
+        // whatever provider the source installation used.
+        temps_config::data_keys::open_data_keys(
+            db.as_ref(),
+            &encryption_service,
+            &encryption_service.local_key_provider(),
+        )
+        .await?;
 
         // Create Docker client and ExternalServiceManager
         let docker = Arc::new(
@@ -2342,6 +2350,11 @@ impl BackupCommand {
             EncryptionService::new(&args.encryption_key)
                 .map_err(|e| anyhow::anyhow!("Failed to create encryption service: {}", e))?,
         );
+        rt.block_on(temps_config::data_keys::open_data_keys(
+            &db,
+            &encryption_service,
+            &encryption_service.local_key_provider(),
+        ))?;
 
         let decrypted_config = if let Some(config) = &service.config {
             encryption_service
