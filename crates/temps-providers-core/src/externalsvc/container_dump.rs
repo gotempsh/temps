@@ -8,6 +8,10 @@
 //! directory, which is often in memory. One upload part is held in memory at
 //! a time, and a slow upload slows the dump down through the pipe.
 
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
 use bollard::container::LogOutput;
 use bollard::models::{ContainerCreateBody, HostConfigLogConfig};
 use bollard::query_parameters::{
@@ -17,14 +21,14 @@ use bollard::query_parameters::{
 use bollard::Docker;
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
-use temps_docker_util::dump_script::DUMP_SIZE_MARKER;
+use temps_docker_util::dump_script::{DATABASE_SIZE_MARKER, DUMP_SIZE_MARKER};
 use temps_docker_util::helper_limits::killed_helper_hint;
 use temps_docker_util::RingBuffer;
-use tokio::sync::mpsc::Sender;
+use tokio::sync::mpsc::{Receiver, Sender};
 use tracing::warn;
 
 use super::s3_multipart::{
-    upload_produced, MultipartUploadError, ProducedUploadError, UploadTarget,
+    upload_produced, MultipartUploadError, ProducedUploadError, UploadTarget, MAX_PARTS,
 };
 
 /// Chunks (at most 32 KiB each) waiting for the upload.
@@ -32,19 +36,42 @@ const CHANNEL_CAPACITY: usize = 16;
 /// How much of the container's stderr an error carries: the end of it.
 const STDERR_TAIL_BYTES: usize = 4 * 1024;
 /// How long a container may take to exit once its output ended.
-const EXIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const EXIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Tries per S3 request. A dump cannot be rewound, so a request that is given
 /// up on costs the whole dump: worth waiting out a storage outage of minutes.
 const S3_ATTEMPTS: u32 = 8;
-const S3_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(60);
-/// Part size for a dump, and so the memory a large one buffers. A dump's size
-/// is unknown until it ends.
-///
-/// shortcut: a compressed dump may reach 625 GiB (10,000 parts), size the parts
-/// from the database's size when one needs more.
+const S3_MAX_BACKOFF: Duration = Duration::from_secs(60);
+/// Smallest part size for a dump, and so the memory a large one buffers. Enough
+/// for a compressed dump of 625 GiB (10,000 parts).
 pub const DUMP_PART_SIZE: usize = 64 * 1024 * 1024;
+/// Largest part size for a dump: 10,000 of them are the largest object S3
+/// stores, about 5 TiB.
+const MAX_DUMP_PART_SIZE: usize = 512 * 1024 * 1024;
+/// How long the storage may take, once a dump with a time limit ended, to store
+/// the last part and complete the object.
+const STORE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
-/// Why a dump was not stored. No variant leaves an object behind.
+/// Part size for the dump of a server whose databases take `database_bytes`,
+/// 0 when that is unknown.
+///
+/// The size of a dump is unknown until it ended, and all of its parts must have
+/// the same size. A compressed dump is smaller than its database; the quarter
+/// on top covers data that does not compress, which a dump writes as text, and
+/// rows added while it runs.
+fn dump_part_size(database_bytes: u64) -> usize {
+    const MIB: u64 = 1024 * 1024;
+    let expected = database_bytes.saturating_add(database_bytes / 4);
+    let part = expected
+        .div_ceil(u64::from(MAX_PARTS.unsigned_abs()))
+        .div_ceil(MIB)
+        .saturating_mul(MIB);
+    usize::try_from(part)
+        .unwrap_or(MAX_DUMP_PART_SIZE)
+        .clamp(DUMP_PART_SIZE, MAX_DUMP_PART_SIZE)
+}
+
+/// Why a dump was not stored. Only [`Self::StoreTimedOut`] can leave an object
+/// behind.
 #[derive(Debug, thiserror::Error)]
 pub enum ContainerDumpError {
     #[error("could not {step} dump container '{container}': {source}")]
@@ -81,6 +108,14 @@ pub enum ContainerDumpError {
     #[error("the upload stopped reading the dump of container '{container}'")]
     UploadStopped { container: String },
 
+    #[error("the dump in container '{container}' did not finish within {} minutes", .limit.as_secs() / 60)]
+    TimedOut { container: String, limit: Duration },
+
+    /// The storage never answered the last request, so it may have stored the
+    /// object or not.
+    #[error("the storage did not confirm '{key}', the dump in container '{container}', within {} minutes of its time limit", STORE_TIMEOUT.as_secs() / 60)]
+    StoreTimedOut { container: String, key: String },
+
     #[error(transparent)]
     Upload(MultipartUploadError),
 }
@@ -93,12 +128,18 @@ pub enum ContainerDumpError {
 /// The object only appears once the dump succeeded and every byte of it was
 /// received. The container is removed and an unfinished upload aborted on
 /// every path, including when this future is dropped to cancel it.
+///
+/// `limit` bounds the dump, not the request that completes the object after it:
+/// giving up on that one could leave an object nobody knows of. Parts are sized
+/// for the database when the command starts with a
+/// [`report_cluster_size`](temps_docker_util::dump_script::report_cluster_size).
 pub async fn upload_container_dump(
     docker: &Docker,
     client: &aws_sdk_s3::Client,
     target: UploadTarget<'_>,
     name: &str,
     body: ContainerCreateBody,
+    limit: Option<Duration>,
 ) -> Result<u64, ContainerDumpError> {
     let client = aws_sdk_s3::Client::from_conf(
         client
@@ -112,15 +153,43 @@ pub async fn upload_container_dump(
             .build(),
     );
     let (chunks, received) = tokio::sync::mpsc::channel(CHANNEL_CAPACITY);
-    upload_produced(
-        &client,
-        target,
-        DUMP_PART_SIZE,
-        received,
-        stream_container_dump(docker, name, body, chunks),
-    )
-    .await
-    .map_err(|error| match error {
+    let database_bytes = AtomicU64::new(0);
+    let dump = stream_container_dump(docker, name, body, chunks, &database_bytes);
+    let part_size = || dump_part_size(database_bytes.load(Ordering::Relaxed));
+    store_dump(&client, target, part_size, received, dump, name, limit).await
+}
+
+/// Store what `dump` sends to `received`, as [`upload_container_dump`] says.
+async fn store_dump(
+    client: &aws_sdk_s3::Client,
+    target: UploadTarget<'_>,
+    part_size: impl Fn() -> usize,
+    received: Receiver<Bytes>,
+    dump: impl Future<Output = Result<u64, ContainerDumpError>>,
+    container: &str,
+    limit: Option<Duration>,
+) -> Result<u64, ContainerDumpError> {
+    let stored = match limit {
+        None => upload_produced(client, target, part_size, received, dump).await,
+        Some(limit) => {
+            let dump = async {
+                tokio::time::timeout(limit, dump).await.unwrap_or_else(|_| {
+                    Err(ContainerDumpError::TimedOut {
+                        container: container.to_string(),
+                        limit,
+                    })
+                })
+            };
+            let upload = upload_produced(client, target, part_size, received, dump);
+            tokio::time::timeout(limit.saturating_add(STORE_TIMEOUT), upload)
+                .await
+                .map_err(|_| ContainerDumpError::StoreTimedOut {
+                    container: container.to_string(),
+                    key: target.key.to_string(),
+                })?
+        }
+    };
+    stored.map_err(|error| match error {
         ProducedUploadError::Produce(error) => error,
         ProducedUploadError::Upload(error) => ContainerDumpError::Upload(error),
     })
@@ -128,11 +197,13 @@ pub async fn upload_container_dump(
 
 /// The dump half of [`upload_container_dump`]: send the container's standard
 /// output to `chunks`, and return its size once it is known to be complete.
+/// `database_bytes` is set as soon as the container reports it.
 pub async fn stream_container_dump(
     docker: &Docker,
     name: &str,
     mut body: ContainerCreateBody,
     chunks: Sender<Bytes>,
+    database_bytes: &AtomicU64,
 ) -> Result<u64, ContainerDumpError> {
     let docker_error = |step: &'static str| {
         move |source| ContainerDumpError::Docker {
@@ -184,7 +255,7 @@ pub async fn stream_container_dump(
         .await
         .map_err(docker_error("start"))?;
 
-    let (received, stderr) = forward_output(name, &mut output, &chunks).await?;
+    let (received, stderr) = forward_output(name, &mut output, &chunks, database_bytes).await?;
 
     let mut exit = docker.wait_container(name, None::<WaitContainerOptions>);
     let exit_code = match tokio::time::timeout(EXIT_TIMEOUT, exit.next()).await {
@@ -210,12 +281,15 @@ async fn forward_output(
     container: &str,
     mut output: impl Stream<Item = Result<LogOutput, bollard::errors::Error>> + Unpin,
     chunks: &Sender<Bytes>,
+    database_bytes: &AtomicU64,
 ) -> Result<(u64, RingBuffer), ContainerDumpError> {
     let upload_stopped = || ContainerDumpError::UploadStopped {
         container: container.to_string(),
     };
     let mut received = 0_u64;
     let mut stderr = RingBuffer::with_capacity(STDERR_TAIL_BYTES);
+    // The size comes first, before the dump can write anything.
+    let mut head = Some(Vec::new());
     loop {
         let frame = tokio::select! {
             frame = output.next() => frame,
@@ -234,10 +308,28 @@ async fn forward_output(
                 received += message.len() as u64;
                 chunks.send(message).await.map_err(|_| upload_stopped())?;
             }
-            LogOutput::StdErr { message } => stderr.append(&message),
+            LogOutput::StdErr { message } => {
+                stderr.append(&message);
+                if let Some(mut read) = head.take() {
+                    read.extend_from_slice(&message);
+                    match reported_database_size(&read) {
+                        Some(bytes) => database_bytes.store(bytes, Ordering::Relaxed),
+                        None if read.len() < STDERR_TAIL_BYTES => head = Some(read),
+                        None => {}
+                    }
+                }
+            }
             LogOutput::StdIn { .. } | LogOutput::Console { .. } => {}
         }
     }
+}
+
+/// The number after [`DATABASE_SIZE_MARKER`], once its line is complete.
+fn reported_database_size(stderr: &[u8]) -> Option<u64> {
+    String::from_utf8_lossy(stderr)
+        .split_inclusive('\n')
+        .filter(|line| line.ends_with('\n'))
+        .find_map(|line| line.strip_prefix(DATABASE_SIZE_MARKER)?.trim().parse().ok())
 }
 
 /// The size of a dump that succeeded and arrived whole, or why it did not.
@@ -249,10 +341,14 @@ fn completed_size(
 ) -> Result<u64, ContainerDumpError> {
     if exit_code != 0 {
         let hint = killed_helper_hint(exit_code).map(|hint| format!("\n{hint}"));
+        let stderr: Vec<&str> = stderr
+            .lines()
+            .filter(|line| !line.starts_with(DATABASE_SIZE_MARKER))
+            .collect();
         return Err(ContainerDumpError::Failed {
             container: container.to_string(),
             exit_code,
-            stderr: format!("{}{}", stderr.trim(), hint.unwrap_or_default()),
+            stderr: format!("{}{}", stderr.join("\n").trim(), hint.unwrap_or_default()),
         });
     }
     let expected = stderr
@@ -344,8 +440,143 @@ mod tests {
         for detail in ["'dump-7'", "exit code 1", "could not connect"] {
             assert!(message.contains(detail), "{message}");
         }
+        // The database's size is for the upload, not for whoever reads the error.
+        let sized = completed_size("c", 42, 1, "temps-database-bytes: 7\nno space\n");
+        let sized = sized.expect_err("failed").to_string();
+        assert!(sized.ends_with("exit code 1: no space"), "{sized}");
         let killed = completed_size("dump-7", 42, 137, "").expect_err("killed");
         assert!(killed.to_string().contains("memory limit"), "{killed}");
+    }
+
+    #[test]
+    fn the_parts_of_a_dump_fit_its_database() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        // Unknown, and what almost every database needs.
+        for small in [0, 1, 100 * GIB, 499 * GIB] {
+            assert_eq!(dump_part_size(small), DUMP_PART_SIZE, "{small}");
+        }
+        for large in [600 * GIB, 1024 * GIB, 3 * 1024 * GIB] {
+            let part = dump_part_size(large);
+            assert_eq!(part % (1024 * 1024), 0);
+            assert!(part > DUMP_PART_SIZE, "{large}");
+            // A dump as large as the database itself still fits.
+            let parts = large.div_ceil(part as u64);
+            assert!(parts <= u64::from(MAX_PARTS.unsigned_abs()), "{large}");
+        }
+        assert_eq!(dump_part_size(u64::MAX), MAX_DUMP_PART_SIZE);
+    }
+
+    #[tokio::test]
+    async fn the_size_of_the_database_is_read_however_it_arrives() {
+        for (frames, expected) in [
+            (vec!["temps-database-bytes: 700123\n"], 700_123),
+            // Cut in the middle of the number, and behind a warning.
+            (
+                vec!["a warning\ntemps-database-bytes: 700", "123\n"],
+                700_123,
+            ),
+            (vec!["temps-database-bytes: 700"], 0),
+            (vec!["temps-database-bytes: \n"], 0),
+            (vec![], 0),
+        ] {
+            let (chunks, mut received) = tokio::sync::mpsc::channel(4);
+            let size = AtomicU64::new(0);
+            let output = frames
+                .iter()
+                .map(|frame| LogOutput::StdErr {
+                    message: Bytes::from_static(frame.as_bytes()),
+                })
+                .chain([LogOutput::StdOut {
+                    message: Bytes::from_static(b"dump"),
+                }])
+                .map(Ok);
+
+            let (bytes, _) = forward_output("c", futures::stream::iter(output), &chunks, &size)
+                .await
+                .expect("forwarded");
+
+            assert_eq!(size.load(Ordering::Relaxed), expected, "{frames:?}");
+            assert_eq!(bytes, 4);
+            assert_eq!(received.recv().await.expect("dump"), "dump");
+        }
+    }
+
+    /// The limit ends a dump, but never the request that stores a finished one.
+    #[tokio::test]
+    async fn a_finished_dump_is_stored_even_when_its_limit_passes_meanwhile() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        let limit = Duration::from_millis(300);
+        let stored = Arc::new(AtomicUsize::new(0));
+        let seen = stored.clone();
+        // Storage that answers long after the limit.
+        let app = axum::Router::new().fallback(move || {
+            let seen = seen.clone();
+            async move {
+                tokio::time::sleep(4 * limit).await;
+                seen.fetch_add(1, Ordering::SeqCst);
+                [("etag", "\"e\"")]
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind S3 stub");
+        let address = listener.local_addr().expect("stub address");
+        tokio::spawn(async move { axum::serve(listener, app).await.expect("serve stub") });
+        let client = aws_sdk_s3::Client::from_conf(
+            aws_sdk_s3::Config::builder()
+                .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+                .region(aws_sdk_s3::config::Region::new("us-east-1"))
+                .force_path_style(true)
+                .endpoint_url(format!("http://{address}"))
+                .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                    "test", "test", None, None, "test",
+                ))
+                .build(),
+        );
+        let target = UploadTarget {
+            bucket: "backups",
+            key: "dump.sql.gz",
+            service: "orders",
+            content_type: "application/x-gzip",
+        };
+
+        for finishes in [true, false] {
+            let (chunks, received) = tokio::sync::mpsc::channel(1);
+            let dump = async move {
+                chunks
+                    .send(Bytes::from_static(b"dump"))
+                    .await
+                    .expect("sent");
+                if !finishes {
+                    std::future::pending::<()>().await;
+                }
+                Ok(4)
+            };
+            stored.store(0, Ordering::SeqCst);
+            let result = store_dump(
+                &client,
+                target,
+                || DUMP_PART_SIZE,
+                received,
+                dump,
+                "dump-7",
+                Some(limit),
+            )
+            .await;
+            if finishes {
+                assert_eq!(result.expect("stored"), 4);
+                assert_eq!(stored.load(Ordering::SeqCst), 1);
+            } else {
+                assert!(
+                    matches!(&result, Err(ContainerDumpError::TimedOut { container, .. })
+                        if container == "dump-7"),
+                    "{result:?}"
+                );
+                assert_eq!(stored.load(Ordering::SeqCst), 0);
+            }
+        }
     }
 
     #[tokio::test]
@@ -356,7 +587,7 @@ mod tests {
 
         let ended = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            forward_output("dump-7", silent, &chunks),
+            forward_output("dump-7", silent, &chunks, &AtomicU64::new(0)),
         )
         .await
         .expect("must not wait for the dump's next output");

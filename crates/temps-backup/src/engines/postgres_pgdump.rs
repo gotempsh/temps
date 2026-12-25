@@ -26,6 +26,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use sea_orm::{DatabaseConnection, EntityTrait};
 use serde_json::{json, Value};
+use temps_docker_util::dump_script::{gzip_stdout_script, report_cluster_size};
 use tracing::info;
 
 use super::dump_capture::{attempt_container_name, stream_dump_to_s3};
@@ -183,13 +184,19 @@ fn pgdump_spec(
     service_name: &str,
     pg: &PgParams,
 ) -> OneShotSpec {
-    let dump_cmd = temps_docker_util::dump_script::gzip_stdout_script(&format!(
-        "pg_dumpall --clean --if-exists --no-password \
-         --host={host} --port=5432 --username={user} --database={db}",
-        host = v2_common::shell_escape(&format!("postgres-{service_name}")),
-        user = v2_common::shell_escape(&pg.username),
-        db = v2_common::shell_escape(&pg.database),
-    ));
+    let connection = format!(
+        "--host={} --port=5432 --username={}",
+        v2_common::shell_escape(&format!("postgres-{service_name}")),
+        v2_common::shell_escape(&pg.username),
+    );
+    let db = v2_common::shell_escape(&pg.database);
+    let dump_cmd = format!(
+        "{}{}",
+        report_cluster_size(&format!("{connection} --dbname={db}")),
+        gzip_stdout_script(&format!(
+            "pg_dumpall --clean --if-exists --no-password {connection} --database={db}"
+        )),
+    );
     OneShotSpec {
         image: pg.docker_image.clone(),
         name: attempt_container_name("temps-pgdump", backup_uuid),
@@ -260,6 +267,9 @@ mod tests {
         assert!(spec.name.starts_with("temps-pgdump-b-uuid-"));
         let cmd = &spec.cmd[0];
         assert!(cmd.contains("--host='postgres-orders'"), "{cmd}");
+        // Sizes the upload's parts, so it has to come before the dump.
+        let sized = cmd.find("pg_database_size").expect("asks for the size");
+        assert!(sized < cmd.find("pg_dumpall").expect("dumps"), "{cmd}");
         assert!(!cmd.contains(".sql"), "the dump must not be a file: {cmd}");
         assert_eq!(spec.env, vec!["PGPASSWORD=p".to_string()]);
     }

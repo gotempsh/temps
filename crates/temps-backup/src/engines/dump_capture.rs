@@ -272,7 +272,7 @@ pub async fn stream_dump_to_s3(
     // Dropping the upload aborts it and removes the container.
     tokio::select! {
         _ = cancel.cancelled() => Err(DumpCaptureError::Cancelled { tool }),
-        stored = upload_container_dump(docker, client, target, &spec.name, container_body(&spec)) => {
+        stored = upload_container_dump(docker, client, target, &spec.name, container_body(&spec), None) => {
             stored.map_err(|error| dump_error(tool, error))
         }
     }
@@ -288,7 +288,8 @@ pub(super) async fn collect_dump(
     use temps_providers::externalsvc::container_dump::stream_container_dump;
     let (chunks, mut received) = tokio::sync::mpsc::channel(4);
     let body = container_body(&spec);
-    let stream = stream_container_dump(docker, &spec.name, body, chunks);
+    let database_bytes = std::sync::atomic::AtomicU64::new(0);
+    let stream = stream_container_dump(docker, &spec.name, body, chunks, &database_bytes);
     let collect = async {
         let mut dump = Vec::new();
         while let Some(chunk) = received.recv().await {
@@ -630,7 +631,7 @@ mod tests {
             service: "test",
             content_type: "application/x-gzip",
         };
-        let size = upload_container_dump(&docker, &client, target, &spec.name, body)
+        let size = upload_container_dump(&docker, &client, target, &spec.name, body, None)
             .await
             .expect("a dump needs no disk");
         let (object, uploads) = stored(&client, "whole").await;

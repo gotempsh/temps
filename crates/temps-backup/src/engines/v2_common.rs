@@ -2044,7 +2044,7 @@ mod tests {
                 service: "postgres",
                 content_type: "application/gzip",
             },
-            PART_SIZE,
+            || PART_SIZE,
             received,
             async move {
                 chunks.send(bytes.clone()).await?;

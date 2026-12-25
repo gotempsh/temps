@@ -7,6 +7,7 @@ use super::*;
 use crate::externalsvc::container_dump::{upload_container_dump, ContainerDumpError};
 use crate::externalsvc::s3_multipart::UploadTarget;
 use crate::externalsvc::ServiceConfig;
+use temps_docker_util::dump_script::{gzip_stdout_script, report_cluster_size};
 use temps_entities::external_service_backups;
 use tracing::{error, info, warn};
 
@@ -353,18 +354,13 @@ impl PostgresService {
                 password: &postgres_config.password,
                 database: &postgres_config.database,
             }),
+            Some(BACKUP_EXEC_TIMEOUT),
         );
-        let size = tokio::time::timeout(BACKUP_EXEC_TIMEOUT, dump)
-            .await
-            .map_err(|_| PgDumpallBackupError::TimedOut {
-                service: self.name.clone(),
-                host: db_container_name.clone(),
-            })?
-            .map_err(|source| PgDumpallBackupError::Dump {
-                service: self.name.clone(),
-                host: db_container_name.clone(),
-                source: Box::new(source),
-            })?;
+        let size = dump.await.map_err(|source| PgDumpallBackupError::Dump {
+            service: self.name.clone(),
+            host: db_container_name.clone(),
+            source: Box::new(source),
+        })?;
         let size_bytes = i64::try_from(size).unwrap_or(i64::MAX);
 
         info!(
@@ -414,25 +410,26 @@ pub(super) enum PgDumpallBackupError {
         #[source]
         source: Box<ContainerDumpError>,
     },
-
-    #[error(
-        "pg_dumpall backup of service '{service}' (database host '{host}') did not finish within \
-         {} hours", BACKUP_EXEC_TIMEOUT.as_secs() / 3600
-    )]
-    TimedOut { service: String, host: String },
 }
 
 /// The sidecar that writes `pg_dumpall | gzip` to its standard output.
 fn pg_dumpall_container(spec: &PgDumpallSidecar<'_>) -> bollard::models::ContainerCreateBody {
     // pg_dumpall dumps the entire cluster (all DBs, roles, tablespaces);
     // `--database` is just the bootstrap connection target.
-    let script = temps_docker_util::dump_script::gzip_stdout_script(&format!(
-        "pg_dumpall --clean --if-exists --no-password --host={} --port={} --username={} --database={}",
+    let connection = format!(
+        "--host={} --port={} --username={}",
         shell_escape(spec.host),
         shell_escape(spec.port),
         shell_escape(spec.username),
-        shell_escape(spec.database),
-    ));
+    );
+    let database = shell_escape(spec.database);
+    let script = format!(
+        "{}{}",
+        report_cluster_size(&format!("{connection} --dbname={database}")),
+        gzip_stdout_script(&format!(
+            "pg_dumpall --clean --if-exists --no-password {connection} --database={database}"
+        )),
+    );
     bollard::models::ContainerCreateBody {
         image: Some(spec.image.to_string()),
         entrypoint: Some(vec!["sh".to_string(), "-c".to_string()]),
@@ -483,7 +480,8 @@ mod tests {
 
     /// #1387: the dump must reach Temps even when the Docker daemon does not
     /// share the host's temporary directory (Docker in a VM such as Colima or
-    /// Docker Desktop, or a remote daemon). Skips without Docker.
+    /// Docker Desktop, or a remote daemon). What it sends must also bring lost
+    /// data back. Skips without Docker.
     #[tokio::test]
     async fn pg_dumpall_sidecar_streams_the_whole_dump_or_fails() {
         use bollard::query_parameters::{
@@ -566,6 +564,42 @@ mod tests {
                 .filter(|ip| !ip.is_empty())
                 .ok_or_else(|| "database has no address on the default bridge".to_string())?;
 
+            let run = |script: String| {
+                let (docker, database) = (docker.clone(), database.clone());
+                async move {
+                    crate::externalsvc::exec_util::run_exec(
+                        &docker,
+                        &database,
+                        vec!["sh".into(), "-c".into(), script],
+                        None,
+                        Duration::from_secs(120),
+                    )
+                    .await
+                    .map(|result| (result.exit_code, result.output))
+                    .map_err(|e| e.to_string())
+                }
+            };
+            const PSQL: &str = "PGPASSWORD=test-password psql -h 127.0.0.1 -U postgres -X -q -At";
+            let fingerprint = format!(
+                "{PSQL} -d orders <<'SQL'
+                 SELECT count(*), md5(string_agg(id || note, ',' ORDER BY id)) FROM items;
+                 \nSQL\n"
+            );
+            // Text that careless quoting or a wrong encoding would change.
+            let seed = format!(
+                "{PSQL} -v ON_ERROR_STOP=1 <<'SQL'
+                 CREATE DATABASE orders;
+                 \\c orders
+                 CREATE TABLE items (id int PRIMARY KEY, note text NOT NULL);
+                 INSERT INTO items
+                 SELECT n, $$note 'ñ' \\. $$ || md5(n::text) FROM generate_series(1, 5000) n;
+                 \nSQL\n{fingerprint}"
+            );
+            let seeded = run(seed).await?;
+            if seeded.0 != 0 || !seeded.1.contains("5000|") {
+                return Err(format!("seed the database: {seeded:?}"));
+            }
+
             let dump = |password: &'static str| {
                 let docker = docker.clone();
                 let body = pg_dumpall_container(&PgDumpallSidecar {
@@ -580,7 +614,9 @@ mod tests {
                 let name = format!("temps-test-pgdumpall-{}", uuid::Uuid::new_v4().simple());
                 async move {
                     let (chunks, mut received) = tokio::sync::mpsc::channel(4);
-                    let stream = stream_container_dump(&docker, &name, body, chunks);
+                    let database_bytes = std::sync::atomic::AtomicU64::new(0);
+                    let stream =
+                        stream_container_dump(&docker, &name, body, chunks, &database_bytes);
                     let collect = async {
                         let mut dump = Vec::new();
                         while let Some(chunk) = received.recv().await {
@@ -589,7 +625,7 @@ mod tests {
                         dump
                     };
                     let (size, dump) = tokio::join!(stream, collect);
-                    size.map(|size| (size, dump))
+                    size.map(|size| (size, dump, database_bytes.into_inner()))
                 }
             };
 
@@ -599,13 +635,38 @@ mod tests {
                     if stderr.contains("could not connect") => {}
                 other => return Err(format!("a refused dump must fail: {other:?}")),
             }
-            let (size, compressed) = dump("test-password").await.map_err(|e| e.to_string())?;
+            let (size, compressed, database_bytes) =
+                dump("test-password").await.map_err(|e| e.to_string())?;
+            // A server has three databases of several MiB before any data.
+            if database_bytes < 20_000_000 {
+                return Err(format!("the databases take {database_bytes} bytes"));
+            }
             let mut sql = String::new();
             std::io::Read::read_to_string(
                 &mut flate2::read::GzDecoder::new(compressed.as_slice()),
                 &mut sql,
             )
             .map_err(|e| e.to_string())?;
+
+            use base64::Engine;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&compressed);
+            let dropped = run(format!("{PSQL} -c 'DROP DATABASE orders'")).await?;
+            if dropped.0 != 0 {
+                return Err(format!("lose the database: {dropped:?}"));
+            }
+            // One argument of a command may only be so long.
+            for part in encoded.as_bytes().chunks(100_000) {
+                let part = String::from_utf8_lossy(part);
+                run(format!("printf %s '{part}' >> /tmp/dump.b64")).await?;
+            }
+            // Its errors are expected: `--clean` also drops the role in use.
+            let restored = run(format!(
+                "base64 -d /tmp/dump.b64 | gunzip | {PSQL} >/dev/null 2>&1; {fingerprint}"
+            ))
+            .await?;
+            if restored != seeded {
+                return Err(format!("restored {restored:?} instead of {seeded:?}"));
+            }
             Ok::<_, String>((size, compressed.len(), sql))
         }
         .await;

@@ -2236,7 +2236,7 @@ impl MariaDbService {
                 service: &self.name,
                 content_type: "application/x-gzip",
             },
-            PART_SIZE,
+            || PART_SIZE,
             chunks_rx,
             gzip_file_out_of_container(&self.docker, container_name, &path, size, chunks_tx),
         )
