@@ -506,9 +506,9 @@ mod tests {
     const TEST_IMAGE: &str = "gotempsh/postgres-walg:18-bookworm";
     const BUCKET: &str = "dumps";
 
-    fn streamed_spec(command: &str) -> OneShotSpec {
+    fn streamed_spec(image: &str, command: &str) -> OneShotSpec {
         OneShotSpec {
-            image: TEST_IMAGE.to_string(),
+            image: image.to_string(),
             name: attempt_container_name("temps-test-dump", "stream"),
             engine: "test",
             backup_id: 0,
@@ -544,14 +544,21 @@ mod tests {
         (object, uploads.uploads().len())
     }
 
+    /// Only Docker's 404 proves that the container is gone.
     async fn container_exists(docker: &Docker, name: &str) -> bool {
-        docker
+        let inspected = docker
             .inspect_container(
                 name,
                 None::<bollard::query_parameters::InspectContainerOptions>,
             )
-            .await
-            .is_ok()
+            .await;
+        match inspected {
+            Ok(_) => true,
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => false,
+            Err(error) => panic!("inspecting container '{name}' failed: {error}"),
+        }
     }
 
     /// A dump larger than all the disk its container has is stored whole, and
@@ -574,9 +581,10 @@ mod tests {
                 return;
             }
         };
-        super::super::image_pull::ensure_image_pulled_v2(TEST_IMAGE, "test")
+        let image = super::super::image_pull::ensure_image_pulled_v2(TEST_IMAGE, "test")
             .await
-            .expect("pull");
+            .expect("pull")
+            .into_reference();
         let server = rustfs_container_request().start().await.expect("RustFS");
         let port = server
             .get_host_port_ipv4(RUSTFS_S3_PORT)
@@ -608,7 +616,7 @@ mod tests {
         // More than two upload parts of data that does not compress, in a
         // container that can store 1 MiB.
         const DUMP_BYTES: usize = 2 * DUMP_PART_SIZE + 5_000_000;
-        let spec = streamed_spec(&format!("head -c {DUMP_BYTES} /dev/urandom"));
+        let spec = streamed_spec(&image, &format!("head -c {DUMP_BYTES} /dev/urandom"));
         let mut body = container_body(&spec);
         let host_config = body.host_config.as_mut().expect("host config");
         host_config.readonly_rootfs = Some(true);
@@ -639,9 +647,12 @@ mod tests {
         assert!(!container_exists(&docker, &spec.name).await);
 
         // Fails after parts of it were uploaded.
-        let spec = streamed_spec(&format!(
-            "{{ head -c {DUMP_BYTES} /dev/urandom; echo 'server went away' >&2; (exit 3); }}"
-        ));
+        let spec = streamed_spec(
+            &image,
+            &format!(
+                "{{ head -c {DUMP_BYTES} /dev/urandom; echo 'server went away' >&2; (exit 3); }}"
+            ),
+        );
         let name = spec.name.clone();
         let cancel = CancellationToken::new();
         let error = stream_dump_to_s3(&docker, &client, BUCKET, "failed", "Test", spec, &cancel)
@@ -656,7 +667,7 @@ mod tests {
         assert!(!container_exists(&docker, &name).await);
 
         // Cancelled while it runs: a dump that never ends on its own.
-        let spec = streamed_spec("cat /dev/urandom");
+        let spec = streamed_spec(&image, "cat /dev/urandom");
         let name = spec.name.clone();
         let stop = cancel.clone();
         tokio::spawn(async move {
