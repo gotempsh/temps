@@ -323,6 +323,13 @@ impl ProjectService {
         } = creation;
         // Input that is invalid on its face is refused before anything is read.
         validate_storage_aliases(&request)?;
+        self.check_new_git_project(
+            &request.source_type,
+            request.hosting,
+            &request.preset,
+            request.preset_config.as_ref(),
+        )
+        .await?;
         super::creation_clearance::require_creation_clearance(
             self.db.as_ref(),
             &request.name,

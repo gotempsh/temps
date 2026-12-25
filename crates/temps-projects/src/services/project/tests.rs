@@ -11245,6 +11245,63 @@ async fn an_approved_pipeline_is_queued_only_for_the_project_that_was_approved()
         .is_err());
 }
 
+/// A new project from git is deployed at once. Where that is refused, it is
+/// said before anything is created: this database answers nothing.
+#[tokio::test]
+async fn a_project_from_a_refused_source_is_not_created() {
+    use temps_core::{GateDecision, WorkloadSource, WorkloadSourceScope, WorkloadSources};
+
+    let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+    let refusing = |refused: WorkloadSource| {
+        let (db, queue) = (db.clone(), Arc::new(MockJobQueue::new()));
+        async move {
+            create_test_services(db, queue)
+                .await
+                .with_workload_sources(WorkloadSources::gated_by(Arc::new(
+                    move |_: WorkloadSourceScope, sources: &[WorkloadSource]| {
+                        if sources.contains(&refused) {
+                            GateDecision::Block {
+                                reason: format!("refused {refused:?}"),
+                            }
+                        } else {
+                            GateDecision::Allow
+                        }
+                    },
+                )))
+        }
+    };
+    for source in [WorkloadSource::Git, WorkloadSource::SourceBuild] {
+        let outcome = refusing(source)
+            .await
+            .create_project(create_request("Refused project"))
+            .await
+            .err();
+        assert!(
+            matches!(outcome, Some(ProjectError::SourceRefused(_))),
+            "{outcome:?}"
+        );
+    }
+
+    // What does not come from git is not asked about here.
+    let service = refusing(WorkloadSource::Git).await;
+    let mut request = create_request("Image project");
+    request.source_type = temps_entities::source_type::SourceType::DockerImage;
+    let outcome = service.create_project(request).await.err();
+    assert!(
+        !matches!(outcome, Some(ProjectError::SourceRefused(_))),
+        "{outcome:?}"
+    );
+    service
+        .check_new_git_project(
+            &temps_entities::source_type::SourceType::Git,
+            temps_entities::types::Hosting::External,
+            "dockerfile",
+            None,
+        )
+        .await
+        .expect("a project that runs elsewhere is never deployed");
+}
+
 /// Whoever asks for a git deployment that is refused is told, before anybody
 /// is asked to approve it and with nothing queued.
 #[tokio::test]

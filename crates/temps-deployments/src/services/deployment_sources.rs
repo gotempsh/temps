@@ -123,8 +123,10 @@ fn sources_of_stack(checked: &CheckedComposeConfiguration) -> Vec<WorkloadSource
                 },
             }))
             .collect(),
-        // It may have a `build:` too.
+        // It may have a `build:` too, so a gate that only refuses builds has
+        // to refuse it as well.
         Err(error) => vec![
+            WorkloadSource::SourceBuild,
             WorkloadSource::Unlisted {
                 reason: error.to_string(),
             },

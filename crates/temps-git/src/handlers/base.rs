@@ -1113,6 +1113,7 @@ impl From<crate::services::git_provider_manager::ProviderDeletionCheck>
         (status = 201, description = "Provider created successfully", body = ProviderResponse),
         (status = 400, description = "Bad request"),
         (status = 401, description = "Unauthorized"),
+        (status = 422, description = "A plugin does not allow source code from git; nothing was created or changed", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error")
     ),
     tag = "Git Providers",
@@ -2772,6 +2773,7 @@ pub fn configure_routes() -> axum::Router<Arc<AppState>> {
     responses(
         (status = 302, description = "Redirect to OAuth provider"),
         (status = 404, description = "Provider not found"),
+        (status = 422, description = "A plugin does not allow source code from git; nothing was created or changed", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error")
     ),
     tag = "Git Providers",
@@ -3188,6 +3190,7 @@ pub struct GitProvidersApiDoc;
         (status = 201, description = "GitHub PAT provider created successfully", body = ProviderResponse),
         (status = 400, description = "Bad request"),
         (status = 401, description = "Unauthorized"),
+        (status = 422, description = "A plugin does not allow source code from git; nothing was created or changed", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error")
     ),
     tag = "Git Providers",
@@ -3284,6 +3287,7 @@ async fn record_git_provider_credentials(
         (status = 201, description = "GitLab PAT provider created successfully", body = ProviderResponse),
         (status = 400, description = "Bad request"),
         (status = 401, description = "Unauthorized"),
+        (status = 422, description = "A plugin does not allow source code from git; nothing was created or changed", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error")
     ),
     tag = "Git Providers",
@@ -3353,6 +3357,7 @@ pub async fn create_gitlab_pat_provider(
         (status = 201, description = "GitLab OAuth provider created successfully", body = ProviderResponse),
         (status = 400, description = "Bad request"),
         (status = 401, description = "Unauthorized"),
+        (status = 422, description = "A plugin does not allow source code from git; nothing was created or changed", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error")
     ),
     tag = "Git Providers",
@@ -3423,6 +3428,7 @@ pub async fn create_gitlab_oauth_provider(
         (status = 400, description = "Bad request — invalid URL or missing fields"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden"),
+        (status = 422, description = "A plugin does not allow source code from git; nothing was created or changed", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error")
     ),
     tag = "Git Providers",
@@ -3512,6 +3518,7 @@ pub async fn create_gitea_pat_provider(
         (status = 400, description = "Bad request — missing or invalid auth fields"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden"),
+        (status = 422, description = "A plugin does not allow source code from git; nothing was created or changed", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error")
     ),
     tag = "Git Providers",
@@ -3595,6 +3602,7 @@ pub async fn create_bitbucket_provider(
         (status = 400, description = "Bad request — invalid clone URL or missing fields"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Forbidden"),
+        (status = 422, description = "A plugin does not allow source code from git; nothing was created or changed", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error")
     ),
     tag = "Git Providers",
@@ -4565,6 +4573,7 @@ pub async fn deactivate_provider(
         (status = 200, description = "Provider activated successfully"),
         (status = 404, description = "Provider not found"),
         (status = 401, description = "Unauthorized"),
+        (status = 422, description = "A plugin does not allow source code from git; nothing was created or changed", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error")
     ),
     tag = "Git Providers",
@@ -4788,6 +4797,7 @@ pub async fn deactivate_connection(
         (status = 400, description = "Provider is deactivated and connection cannot be activated"),
         (status = 404, description = "Connection not found"),
         (status = 401, description = "Unauthorized"),
+        (status = 422, description = "A plugin does not allow source code from git; nothing was created or changed", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error")
     ),
     tag = "Git Providers",
@@ -4921,6 +4931,7 @@ pub struct ValidationResponse {
         (status = 429, description = "Git provider rate limit exceeded"),
         (status = 404, description = "Connection not found"),
         (status = 401, description = "Unauthorized"),
+        (status = 422, description = "A plugin does not allow source code from git, so a connection that is off cannot be turned on", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error")
     ),
     tag = "Git Provider Connections",

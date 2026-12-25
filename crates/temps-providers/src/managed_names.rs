@@ -668,6 +668,7 @@ pub fn enable_failure_problem(kind: ManagedServiceKind, error: &ExternalServiceE
             .detail(error.to_string())
             .build(),
         ExternalServiceError::Engine { source, .. } => Problem::from(source.as_ref()),
+        ExternalServiceError::SourceRefused(refusal) => Problem::from(refusal),
         // Every remaining variant is a failure to create the service that the
         // operator cannot fix through the container-name setting; they are
         // listed so a new `ExternalServiceError` has to be given a response
@@ -679,7 +680,6 @@ pub fn enable_failure_problem(kind: ManagedServiceKind, error: &ExternalServiceE
         | ExternalServiceError::NodeNotFound { .. }
         | ExternalServiceError::InitializationFailed { .. }
         | ExternalServiceError::UpgradeRejected { .. }
-        | ExternalServiceError::SourceRefused(_)
         | ExternalServiceError::EncryptionFailed { .. }
         | ExternalServiceError::DecryptionFailed { .. }
         | ExternalServiceError::InvalidServiceType { .. }
@@ -933,6 +933,18 @@ mod tests {
         assert!(detail.contains("blob.container_name"), "{detail}");
         assert!(detail.contains("/blob/settings"), "{detail}");
         assert!(detail.contains("rustfs-"), "{detail}");
+    }
+
+    #[test]
+    fn an_image_a_plugin_refuses_is_a_422_with_its_reason() {
+        let problem = enable_failure_problem(
+            KV,
+            &ExternalServiceError::SourceRefused(temps_core::WorkloadSourceError::Refused {
+                reason: "use an approved image".to_string(),
+            }),
+        );
+        assert_eq!(problem.status_code, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(problem.body["detail"], "use an approved image");
     }
 
     #[test]

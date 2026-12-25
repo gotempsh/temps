@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 
-use temps_core::{ImageRole, WorkloadSource};
+use temps_core::{ImageRole, WorkloadSource, WorkloadSourceError};
 use temps_docker_util::image_reference::ImageReference;
 
 use crate::parameter_strategies;
@@ -26,21 +26,29 @@ impl ExternalServiceManager {
         strategy_key: &str,
         image: &str,
     ) -> Result<(), ExternalServiceError> {
+        Ok(self.ask_about_image(strategy_key, image).await?)
+    }
+
+    /// [`Self::check_service_image`] for a caller with errors of its own.
+    pub(crate) async fn ask_about_image(
+        &self,
+        strategy_key: &str,
+        image: &str,
+    ) -> Result<(), WorkloadSourceError> {
         if !self.workload_sources.has_gate()
             || image.is_empty()
             || is_image_of_engine(strategy_key, image)
         {
             return Ok(());
         }
-        Ok(self
-            .workload_sources
+        self.workload_sources
             .check_for_server(&[WorkloadSource::Image {
                 reference: image.to_string(),
                 role: ImageRole::ManagedService {
                     service_type: strategy_key.to_string(),
                 },
             }])
-            .await?)
+            .await
     }
 
     pub(super) async fn check_image_parameter(
@@ -78,7 +86,7 @@ mod tests {
     use std::sync::Arc;
 
     use sea_orm::{DatabaseBackend, MockDatabase};
-    use temps_core::{GateDecision, WorkloadSourceError, WorkloadSourceScope, WorkloadSources};
+    use temps_core::{GateDecision, WorkloadSourceScope, WorkloadSources};
 
     use super::*;
     use crate::externalsvc::ServiceType;

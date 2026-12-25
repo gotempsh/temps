@@ -319,17 +319,18 @@ fn plain_terminator(text: &str) -> bool {
 }
 
 /// The image (or stage) a `COPY` or `RUN` flag reads from: `--from=` on
-/// `COPY`, a mount's `from=` field on `RUN`.
+/// `COPY`, a mount's `from=` field on `RUN`, of which BuildKit keeps the last.
 fn pulled_source(flag: &str, is_copy: bool) -> Option<String> {
     if is_copy {
         return flag.strip_prefix("--from=").map(str::to_string);
     }
     mount_fields(flag.strip_prefix("--mount=")?)
         .into_iter()
-        .find_map(|field| {
+        .filter_map(|field| {
             let (key, value) = field.split_once('=')?;
             key.eq_ignore_ascii_case("from").then(|| value.to_string())
         })
+        .next_back()
 }
 
 /// Whether `reference` names an earlier stage: by name, or, where BuildKit

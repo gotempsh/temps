@@ -73,7 +73,7 @@ pub use types::{
 };
 pub(crate) use validation::{is_safe_name_segment, MAX_REPOSITORY_NAME_LEN};
 pub use validation::{MAX_COMMIT_BYTES, MAX_COMMIT_FILES};
-pub use workload_sources::sources_of_git_deployment;
+pub use workload_sources::{sources_of_git, sources_of_git_deployment};
 
 use error::foreign_or_missing_connection;
 use git_push::GitPushRequest;

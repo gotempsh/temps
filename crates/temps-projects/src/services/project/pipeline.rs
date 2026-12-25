@@ -200,6 +200,33 @@ impl ProjectService {
             .await?)
     }
 
+    /// May a new project be deployed from its repository? Asked before a
+    /// second person is, and before anything is created: the first deployment
+    /// starts with the project, where nobody would see it refused. Settings
+    /// that are not valid are left to the creation to report.
+    pub async fn check_new_git_project(
+        &self,
+        source_type: &temps_entities::source_type::SourceType,
+        hosting: temps_entities::types::Hosting,
+        preset: &str,
+        preset_config: Option<&serde_json::Value>,
+    ) -> Result<(), ProjectError> {
+        if !self.workload_sources.has_gate()
+            || !source_type.requires_git_info()
+            || hosting == temps_entities::types::Hosting::External
+        {
+            return Ok(());
+        }
+        let builds = super::presets::resolve_preset_selection(preset, preset_config, None)
+            .is_ok_and(|resolved| {
+                temps_presets::builds_an_image(resolved.preset, resolved.config.as_ref())
+            });
+        Ok(self
+            .workload_sources
+            .check_for_server(&temps_git::sources_of_git(builds))
+            .await?)
+    }
+
     /// The check [`Self::trigger_pipeline_as`] makes of where the deployment
     /// comes from, for asking before a second person is.
     pub async fn check_pipeline_sources(

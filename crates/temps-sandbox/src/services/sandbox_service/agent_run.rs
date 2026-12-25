@@ -113,11 +113,10 @@ impl SandboxService {
     /// lifecycle (the expiration sweeper skips rows with `agent_run_id`).
     pub async fn create_for_agent_run(
         &self,
-        config: SandboxCreateConfig,
+        mut config: SandboxCreateConfig,
     ) -> Result<temps_sandbox_providers::SandboxHandle, SandboxError> {
         let run_id = config.run_id;
-        self.check_agent_run_image(run_id, config.image.as_deref())
-            .await?;
+        self.check_agent_run_image(&mut config).await?;
 
         // A run can recreate its sandbox after a dead container — retire
         // any previous non-destroyed row for the same run first so the API

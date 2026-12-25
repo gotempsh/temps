@@ -88,6 +88,10 @@ pub trait PostgresContainerLifecycle: Send + Sync {
     /// cannot use the upgrade API as an arbitrary image execution primitive.
     async fn docker_image(&self, service_id: i32) -> Result<String, String>;
 
+    /// May the service be upgraded to `image`? Asked before anything is
+    /// written: an upgrade that began is finished with the image it has.
+    async fn check_target_image(&self, image: &str) -> Result<(), temps_core::WorkloadSourceError>;
+
     /// The real container of a service imported from an existing one. Every
     /// other method here works on the derived `postgres-{name}` container, so
     /// such a service must not enter the migration at all. A service placed on
@@ -158,6 +162,10 @@ pub enum PostgresUpgradeError {
          lifecycle or storage of container '{container}'. Nothing was changed"
     )]
     ImportedService { service_id: i32, container: String },
+
+    /// A plugin refuses the new image, or could not be asked.
+    #[error(transparent)]
+    SourceRefused(#[from] temps_core::WorkloadSourceError),
 
     #[error(
         "Refusing a major upgrade of PostgreSQL service {service_id}: it runs on worker node \
@@ -2401,6 +2409,8 @@ impl From<PostgresUpgradeError> for temps_core::problemdetails::Problem {
             PostgresUpgradeError::NotFound { .. } => problemdetails::new(StatusCode::NOT_FOUND)
                 .with_title("Upgrade Not Found")
                 .with_detail(error.to_string()),
+
+            PostgresUpgradeError::SourceRefused(refusal) => refusal.into(),
 
             PostgresUpgradeError::WrongServiceType { .. }
             | PostgresUpgradeError::InvalidVersionTransition { .. }

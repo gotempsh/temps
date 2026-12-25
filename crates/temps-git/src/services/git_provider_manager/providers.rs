@@ -169,7 +169,7 @@ impl GitProviderManager {
             .await?;
 
         // Create a connection for this installation
-        self.create_connection(
+        self.insert_connection(
             provider.id,
             0, // System user, it's org-level
             account_name,
@@ -226,7 +226,7 @@ impl GitProviderManager {
 
         // Create a connection for this PAT with the actual username
         let connection = self
-            .create_connection(
+            .insert_connection(
                 provider.id,
                 user_id,
                 user_info.username, // Use actual GitHub username
@@ -302,7 +302,7 @@ impl GitProviderManager {
 
         // Create a connection for this PAT with the actual username
         let connection = self
-            .create_connection(
+            .insert_connection(
                 provider.id,
                 user_id,
                 user_info.username, // Use actual GitLab username
@@ -389,7 +389,7 @@ impl GitProviderManager {
             .await?;
 
         let connection = self
-            .create_connection(
+            .insert_connection(
                 provider.id,
                 user_id,
                 user_info.username,
@@ -466,7 +466,7 @@ impl GitProviderManager {
         };
 
         let connection = self
-            .create_connection(
+            .insert_connection(
                 provider.id,
                 user_id,
                 user_info.username,
@@ -577,7 +577,7 @@ impl GitProviderManager {
         let access_token = token_opt.clone();
 
         let _connection = self
-            .create_connection(
+            .insert_connection(
                 provider.id,
                 user_id,
                 account_name,

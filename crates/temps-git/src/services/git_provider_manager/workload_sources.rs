@@ -12,8 +12,16 @@ use super::GitProviderManager;
 /// Where a git deployment of `project` comes from, for a request that can
 /// still be refused. The deployment's planned jobs decide.
 pub fn sources_of_git_deployment(project: &projects::Model) -> Vec<WorkloadSource> {
+    sources_of_git(temps_presets::builds_an_image(
+        project.preset,
+        project.preset_config.as_ref(),
+    ))
+}
+
+/// Where a deployment from git comes from, when it `builds` an image or not.
+pub fn sources_of_git(builds: bool) -> Vec<WorkloadSource> {
     let mut sources = vec![WorkloadSource::Git];
-    if temps_presets::builds_an_image(project.preset, project.preset_config.as_ref()) {
+    if builds {
         sources.push(WorkloadSource::SourceBuild);
     }
     sources
@@ -186,6 +194,82 @@ mod tests {
             .ensure_may_become_active(&connection_fixture(11, Some(5)))
             .await
             .expect("it is on already");
+    }
+
+    /// One request creates a provider with its connection. Git being turned
+    /// off in between must not leave the provider without one: whether git is
+    /// accepted is settled when the provider is written.
+    #[tokio::test]
+    async fn a_provider_is_not_left_without_its_connection() {
+        use sea_orm::EntityTrait;
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                println!("Docker unavailable; skipping: {error}");
+                return;
+            }
+            Err(error) => panic!("failed to prepare test database: {error}"),
+        };
+        let db = test_db.connection_arc();
+        sea_orm::ConnectionTrait::execute_unprepared(
+            db.as_ref(),
+            "INSERT INTO users (id, name, email, created_at, updated_at)
+             VALUES (7001, 'Example user', 'provider@example.test', now(), now())",
+        )
+        .await
+        .expect("a user");
+        let (providers, connections) = (
+            temps_entities::git_providers::Entity::find,
+            temps_entities::git_provider_connections::Entity::find,
+        );
+        let before = providers().all(db.as_ref()).await.expect("read").len();
+        let manager = |answers: usize| {
+            let asked = std::sync::atomic::AtomicUsize::new(0);
+            GitProviderManager::new(
+                db.clone(),
+                Arc::new(temps_core::EncryptionService::new_from_password("test")),
+                Arc::new(MockJobQueue),
+                create_test_config_service(db.clone()),
+                Arc::new(temps_core::NoopAuditLogger),
+            )
+            .with_workload_sources(WorkloadSources::gated_by(Arc::new(
+                move |_: WorkloadSourceScope, _: &[WorkloadSource]| {
+                    if asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < answers {
+                        GateDecision::Allow
+                    } else {
+                        GateDecision::Block {
+                            reason: "Git is off".to_string(),
+                        }
+                    }
+                },
+            )))
+        };
+        // However often it is asked before git is turned off.
+        for accepted in 0..4 {
+            let outcome = manager(accepted)
+                .create_generic_provider(
+                    format!("Example {accepted}"),
+                    "https://git.example.com/team/app.git".to_string(),
+                    String::new(),
+                    None,
+                    None,
+                    7001,
+                )
+                .await;
+            let created = providers().all(db.as_ref()).await.expect("read").len() - before;
+            let connected = connections().all(db.as_ref()).await.expect("read").len();
+            assert_eq!(created, connected, "after {accepted} answers: {outcome:?}");
+        }
+        assert!(
+            !connections()
+                .all(db.as_ref())
+                .await
+                .expect("read")
+                .is_empty(),
+            "one was accepted"
+        );
     }
 
     /// At startup the credentials found on this machine are left where they

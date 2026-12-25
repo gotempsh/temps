@@ -36,7 +36,7 @@ use temps_sandbox_providers::{
 
 /// Minimal provider. Each knob corresponds to a failure the service is
 /// supposed to clean up after.
-struct FakeProvider {
+pub(super) struct FakeProvider {
     /// `create` fails — the provider-failure arm of `create_sandbox`.
     fail_create: bool,
     /// `exec` returns a non-zero exit — the seeding-failure arm.
@@ -79,13 +79,18 @@ struct FakeProvider {
     /// Every command run in a sandbox with its environment, in order.
     /// `exec_as_root` and `exec_as_user` default to `exec`, so this sees them.
     execs: Arc<Mutex<Vec<RecordedExec>>>,
+    /// The image it says it runs when none is named. Without one it does not
+    /// say, like a provider that knows nothing of the question.
+    pub(super) default_image: Option<temps_sandbox_providers::DefaultImage>,
+    /// The image each `create` named.
+    pub(super) created_images: Arc<Mutex<Vec<Option<String>>>>,
 }
 
 /// A command run in a sandbox and the environment it was given.
 type RecordedExec = (Vec<String>, HashMap<String, String>);
 
 impl FakeProvider {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             fail_create: false,
             fail_exec: false,
@@ -107,6 +112,8 @@ impl FakeProvider {
             create_gate: None,
             backends: None,
             execs: Arc::new(Mutex::new(Vec::new())),
+            default_image: None,
+            created_images: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -131,7 +138,24 @@ impl SandboxProvider for FakeProvider {
             .is_none_or(|backends| backends.contains(&backend))
     }
 
+    async fn default_image(
+        &self,
+        _config: &SandboxCreateConfig,
+    ) -> Result<Option<temps_sandbox_providers::DefaultImage>, AgentError> {
+        self.default_image
+            .clone()
+            .map(Some)
+            .ok_or_else(|| AgentError::SandboxProviderUnavailable {
+                provider: "fake".into(),
+                reason: "it does not say which image it runs".into(),
+            })
+    }
+
     async fn create(&self, config: SandboxCreateConfig) -> Result<SandboxHandle, AgentError> {
+        self.created_images
+            .lock()
+            .expect("created images")
+            .push(config.image.clone());
         if let Some(delay) = self.create_delay {
             tokio::time::sleep(delay).await;
         }
@@ -402,13 +426,13 @@ impl temps_core::JobQueue for PanicOnSendJobQueue {
 }
 
 /// A unique data root per test so concurrent tests can't collide.
-fn unique_data_root(tag: &str) -> PathBuf {
+pub(super) fn unique_data_root(tag: &str) -> PathBuf {
     let uniq = std::process::id() as u64
         + std::sync::atomic::AtomicU64::new(0).fetch_add(1, Ordering::SeqCst);
     std::env::temp_dir().join(format!("temps-sbx-test-{}-{}", tag, uniq))
 }
 
-fn build_service(
+pub(super) fn build_service(
     db: sea_orm::DatabaseConnection,
     provider: FakeProvider,
     data_root: PathBuf,
@@ -462,7 +486,7 @@ fn build_service_shared(
     (service, registry)
 }
 
-fn row(public_id: &str, agent_run_id: Option<i32>) -> sandboxes::Model {
+pub(super) fn row(public_id: &str, agent_run_id: Option<i32>) -> sandboxes::Model {
     let now = Utc::now();
     sandboxes::Model {
         id: 7,

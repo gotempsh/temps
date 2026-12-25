@@ -142543,6 +142543,16 @@
           "409": {
             "description": "Service name, container, or volumes are already owned by another service or an active restore"
           },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow this image for a managed service; nothing was changed"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -143259,6 +143269,16 @@
           },
           "409": {
             "description": "A major upgrade is in progress, or duplicate service names prevent safe resource control"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow this image for a managed service; nothing was changed"
           },
           "500": {
             "description": "Internal server error"
@@ -146927,6 +146947,16 @@
           "409": {
             "description": "A major upgrade is already in progress, or duplicate service names prevent safe resource control"
           },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow this image for a managed service; nothing was changed"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -148516,6 +148546,16 @@
           "412": {
             "description": "No default S3 source configured"
           },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow this image for a managed service; nothing was changed"
+          },
           "500": {
             "description": "Internal error"
           }
@@ -149557,6 +149597,16 @@
           "404": {
             "description": "Connection not found"
           },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow source code from git; nothing was created or changed"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -150197,6 +150247,16 @@
           "404": {
             "description": "Connection not found"
           },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow source code from git, so a connection that is off cannot be turned on"
+          },
           "429": {
             "description": "Git provider rate limit exceeded"
           },
@@ -150331,6 +150391,16 @@
           "401": {
             "description": "Unauthorized"
           },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow source code from git; nothing was created or changed"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -150378,6 +150448,16 @@
           },
           "403": {
             "description": "Forbidden"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow source code from git; nothing was created or changed"
           },
           "500": {
             "description": "Internal server error"
@@ -150427,6 +150507,16 @@
           "403": {
             "description": "Forbidden"
           },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow source code from git; nothing was created or changed"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -150474,6 +150564,16 @@
           },
           "403": {
             "description": "Forbidden"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow source code from git; nothing was created or changed"
           },
           "500": {
             "description": "Internal server error"
@@ -150556,6 +150656,16 @@
           "401": {
             "description": "Unauthorized"
           },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow source code from git; nothing was created or changed"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -150601,6 +150711,16 @@
           "401": {
             "description": "Unauthorized"
           },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow source code from git; nothing was created or changed"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -150645,6 +150765,16 @@
           },
           "401": {
             "description": "Unauthorized"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow source code from git; nothing was created or changed"
           },
           "500": {
             "description": "Internal server error"
@@ -150773,6 +150903,16 @@
           },
           "404": {
             "description": "Provider not found"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow source code from git; nothing was created or changed"
           },
           "500": {
             "description": "Internal server error"
@@ -151060,6 +151200,16 @@
           },
           "404": {
             "description": "Provider not found"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow source code from git; nothing was created or changed"
           },
           "500": {
             "description": "Internal server error"
@@ -172281,6 +172431,16 @@
           "409": {
             "description": "Expected project slug, or a managed service name, is already in use, or approvals were turned on after the request was checked (`error_code` `APPROVAL_NOW_REQUIRED`: send it again to have it approved); no project was created"
           },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow projects from this source; nothing was created"
+          },
           "428": {
             "description": "The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"
           },
@@ -172450,6 +172610,16 @@
           },
           "409": {
             "description": "Approvals were turned on after the request was checked (`error_code` `APPROVAL_NOW_REQUIRED`): send it again to have it approved; no project was created. Or the repository name is taken at the Git provider"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A plugin does not allow projects from this source; nothing was created"
           },
           "428": {
             "description": "The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"
@@ -173424,6 +173594,13 @@
             "description": "The project changed after the pipeline was held (`error_code` `APPROVED_CHANGE_STALE`); nothing was queued, make the request again"
           },
           "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
             "description": "A plugin does not allow this image or this way to deploy"
           },
           "500": {
@@ -186223,6 +186400,13 @@
             "description": "`APPROVED_CHANGE_STALE`: what an approved request would run changed since it was held, or `APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again"
           },
           "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
             "description": "A plugin does not allow this image or this way to deploy"
           },
           "500": {
@@ -186339,6 +186523,13 @@
             "description": "The deployment's image is no longer on this server and it records no commit to rebuild it from, `APPROVED_CHANGE_STALE`: what an approved request would run changed since it was held, or `APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again"
           },
           "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
             "description": "A plugin does not allow this image or this way to deploy"
           },
           "500": {
@@ -191616,6 +191807,13 @@
             "description": "Claiming a local daemon image needs a local Docker daemon, which this process has none of, or `APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again"
           },
           "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
             "description": "A plugin does not allow this image or this way to deploy"
           },
           "500": {
@@ -191723,6 +191921,13 @@
             "description": "Image tarball too large"
           },
           "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
             "description": "A plugin does not allow this image or this way to deploy"
           },
           "500": {
@@ -191879,6 +192084,13 @@
             "description": "Deployment method unavailable in stateless mode, or the upload_request_id belongs to another kind of upload"
           },
           "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
             "description": "A plugin does not allow this image or this way to deploy"
           }
         },
@@ -229721,7 +229933,14 @@
             "description": "Unauthorized"
           },
           "422": {
-            "description": "Requested node does not exist, is not allowed to run sandboxes, is not active, or no node is eligible; or the user already has the maximum number of sandboxes an administrator allows"
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Requested node does not exist, is not allowed to run sandboxes, is not active, or no node is eligible; or the user already has the maximum number of sandboxes an administrator allows; or a plugin does not allow the image or the snapshot"
           },
           "500": {
             "description": "Internal server error"

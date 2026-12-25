@@ -975,6 +975,7 @@ fn refuse_assistant_supplied_secrets(
         (status = 201, description = "Service created successfully", body = ExternalServiceInfo),
         (status = 400, description = "Invalid request"),
         (status = 409, description = "Service name, container, or volumes are already owned by another service or an active restore"),
+        (status = 422, description = "A plugin does not allow this image for a managed service; nothing was changed", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error")
     )
 )]
@@ -1372,6 +1373,7 @@ async fn rollback_unlinked_service(
         (status = 400, description = "Invalid request"),
         (status = 404, description = "Service not found"),
         (status = 409, description = "A major upgrade is in progress, or duplicate service names prevent safe resource control"),
+        (status = 422, description = "A plugin does not allow this image for a managed service; nothing was changed", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -1689,6 +1691,7 @@ pub(crate) fn upgrade_error_problem(e: &crate::services::ExternalServiceError) -
         (status = 400, description = "Invalid request or upgrade not supported"),
         (status = 404, description = "Service not found"),
         (status = 409, description = "A major upgrade is already in progress, or duplicate service names prevent safe resource control"),
+        (status = 422, description = "A plugin does not allow this image for a managed service; nothing was changed", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error")
     ),
     params(

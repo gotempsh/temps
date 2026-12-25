@@ -1496,11 +1496,6 @@ impl DeployComposeJob {
         // Nothing exists yet that would need cleaning up, so unlike the later
         // steps this one is dropped when the deployment is cancelled: the
         // environment's next deployment waits for this one's lock.
-        let cancelled = async {
-            while !self.cancellation_requested.load(Ordering::Acquire) {
-                tokio::time::sleep(CANCELLATION_POLL).await;
-            }
-        };
         let explain = self.log_line(
             LogLevel::Info,
             "This Compose stack is being checked before it starts. This can take several minutes.",
@@ -1512,7 +1507,7 @@ impl DeployComposeJob {
         let decision = tokio::select! {
             biased;
             decision = check => decision,
-            () = cancelled => return Err(WorkflowError::WorkflowCancelled),
+            () = self.cancelled() => return Err(WorkflowError::WorkflowCancelled),
         };
         let environment_id = self.environment_id;
         let refusal = match decision {
@@ -1564,6 +1559,13 @@ impl DeployComposeJob {
         }
     }
 
+    /// Returns once this deployment is cancelled.
+    async fn cancelled(&self) {
+        while !self.cancellation_requested.load(Ordering::Acquire) {
+            tokio::time::sleep(CANCELLATION_POLL).await;
+        }
+    }
+
     /// Refuse the stack when one of its images may not be used. Nothing has
     /// been pulled or stopped yet.
     async fn check_stack_sources(
@@ -1574,13 +1576,18 @@ impl DeployComposeJob {
             project_id: Some(self.project_id),
             environment_id: Some(self.environment_id),
         };
-        let Err(refusal) = crate::services::deployment_sources::check_stack(
-            &self.workload_sources,
-            scope,
-            checked,
-        )
-        .await
-        else {
+        // The environment's next deployment waits for this one's lock, so a
+        // cancelled one does not wait for the answer.
+        let answer = tokio::select! {
+            biased;
+            answer = crate::services::deployment_sources::check_stack(
+                &self.workload_sources,
+                scope,
+                checked,
+            ) => answer,
+            () = self.cancelled() => return Err(WorkflowError::WorkflowCancelled),
+        };
+        let Err(refusal) = answer else {
             return Ok(());
         };
         let refusal = refusal.to_string();

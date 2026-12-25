@@ -1159,6 +1159,7 @@ fn refuse_assistant_supplied_service_secrets(
         (status = 403, description = "Insufficient permissions: `projects:create`, plus `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; `git_repositories:read` and a git connection you connected or one shared with the team (`code: connection_not_shared` otherwise); or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045); or the project now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been created"),
         (status = 409, description = "Expected project slug, or a managed service name, is already in use, or approvals were turned on after the request was checked (`error_code` `APPROVAL_NOW_REQUIRED`: send it again to have it approved); no project was created"),
         (status = 428, description = "The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"),
+        (status = 422, description = "A plugin does not allow projects from this source; nothing was created", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error. A failure after the project was inserted removes it and every service the request created; the detail says if anything could not be removed")
     ),
     security(
@@ -1230,6 +1231,17 @@ pub async fn create_project(
                 repo_owner: project.repo_owner.as_deref(),
                 repo_name: project.repo_name.as_deref(),
             },
+        )
+        .await
+        .map_err(Problem::from)?;
+
+    state
+        .project_service
+        .check_new_git_project(
+            &project.source_type,
+            project.hosting,
+            &project.preset,
+            project.preset_config.as_ref(),
         )
         .await
         .map_err(Problem::from)?;
@@ -3680,7 +3692,7 @@ fn authorize_pipeline_scope(
         (status = 404, description = "Project not found"),
         (status = 409, description = "The project changed after the pipeline was held (`error_code` `APPROVED_CHANGE_STALE`); nothing was queued, make the request again"),
         (status = 400, description = "Invalid request"),
-        (status = 422, description = "A plugin does not allow this image or this way to deploy"),
+        (status = 422, description = "A plugin does not allow this image or this way to deploy", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error")
     ),
     tag = "Projects"
@@ -4199,6 +4211,7 @@ async fn selected_service_types(
         (status = 404, description = "Template not found"),
         (status = 409, description = "Approvals were turned on after the request was checked (`error_code` `APPROVAL_NOW_REQUIRED`): send it again to have it approved; no project was created. Or the repository name is taken at the Git provider"),
         (status = 428, description = "The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"),
+        (status = 422, description = "A plugin does not allow projects from this source; nothing was created", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -4244,6 +4257,18 @@ pub async fn create_project_from_template(
         None,
     )
     .await?;
+    if !service.is_image() {
+        state
+            .project_service
+            .check_new_git_project(
+                &temps_entities::source_type::SourceType::Git,
+                temps_entities::types::Hosting::Hosted,
+                &service.preset,
+                service.preset_config.as_ref(),
+            )
+            .await
+            .map_err(Problem::from)?;
+    }
     let clearance =
         super::approval_gates::create_project_from_template(call, &request, holds_docker_socket)
             .await?;

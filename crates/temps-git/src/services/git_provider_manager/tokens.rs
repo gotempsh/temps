@@ -1083,6 +1083,9 @@ impl GitProviderManager {
             .one(&txn)
             .await?
             .ok_or_else(not_found)?;
+        // This turns the connection on. It may have been turned off since the
+        // token was checked.
+        self.ensure_may_become_active(&locked).await?;
 
         // Clear installation_id if switching from GitHub App to PAT
         if clear_installation_id {

@@ -14,6 +14,7 @@
 
 use std::fmt;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::http::StatusCode;
@@ -23,6 +24,10 @@ use crate::deployment::GateDecision;
 use crate::problemdetails::{self, Problem};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// How long a gate may take. It judges names, and callers hold locks while
+/// they wait: a gate that hangs must not stop an environment's deployments.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What an image named in a request is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,8 +58,13 @@ pub enum WorkloadSource {
     /// Source code in a git repository.
     Git,
     /// Something brings images that could not be listed. A gate with any rule
-    /// about images has to refuse this; one without has nothing to say.
+    /// about images has to refuse this; one without has nothing to say. What
+    /// else it may bring is named beside it.
     Unlisted { reason: String },
+    /// A sandbox filled from a snapshot taken on this server. Nothing records
+    /// which image that started from, so a gate with any rule about images
+    /// has to refuse this unless whoever sets the rule accepts snapshots.
+    SandboxSnapshot,
     /// An image a build starts from or copies files out of: `FROM`,
     /// `COPY --from`, `RUN --mount=from=` and the Dockerfile's own frontend.
     BaseImage { reference: String },
@@ -189,7 +199,16 @@ impl WorkloadSources {
         let Some(gate) = self.gate.get().filter(|_| !sources.is_empty()) else {
             return Ok(());
         };
-        match gate.check(scope, sources).await {
+        let answer = tokio::time::timeout(CHECK_TIMEOUT, gate.check(scope, sources))
+            .await
+            .unwrap_or_else(|_| {
+                Err(format!(
+                    "there was no answer within {} seconds",
+                    CHECK_TIMEOUT.as_secs()
+                )
+                .into())
+            });
+        match answer {
             Ok(GateDecision::Allow) => Ok(()),
             Ok(GateDecision::Block { reason }) => Err(WorkloadSourceError::Refused { reason }),
             Err(source) => {
@@ -291,6 +310,32 @@ mod tests {
         assert_eq!(
             Problem::from(refused).status_code,
             StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    /// A gate that never answers would keep every lock its caller holds.
+    #[tokio::test(start_paused = true)]
+    async fn a_gate_that_does_not_answer_refuses() {
+        struct Hangs;
+
+        #[async_trait]
+        impl WorkloadSourceGate for Hangs {
+            async fn check(
+                &self,
+                _: WorkloadSourceScope,
+                _: &[WorkloadSource],
+            ) -> Result<GateDecision, BoxError> {
+                std::future::pending().await
+            }
+        }
+
+        let outcome = WorkloadSources::gated_by(Arc::new(Hangs))
+            .check_for_server(&[WorkloadSource::Git])
+            .await;
+        assert!(
+            matches!(&outcome, Err(WorkloadSourceError::CheckFailed { source })
+                if source.to_string().contains("30 seconds")),
+            "{outcome:?}"
         );
     }
 }

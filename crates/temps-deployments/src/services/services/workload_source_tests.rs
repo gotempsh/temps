@@ -59,6 +59,18 @@ fn assert_refused(error: &DeploymentError, source: &str) {
     );
 }
 
+/// `None`, said out loud, where no database can be started.
+async fn database() -> Result<Option<TestDatabase>, Box<dyn std::error::Error>> {
+    match TestDatabase::with_migrations().await {
+        Ok(database) => Ok(Some(database)),
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker unavailable; skipping: {error}");
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// A finished deployment of [`TAG`], which recorded `resolved`.
 async fn image_deployment(
     db: &Arc<DbConnection>,
@@ -104,7 +116,9 @@ async fn second_environment(
 /// resolved, not what the tag names by now, and the new deployment records it.
 #[tokio::test]
 async fn a_rollback_and_a_promotion_run_the_recorded_digest() -> TestResult {
-    let test_db = TestDatabase::with_migrations().await?;
+    let Some(test_db) = database().await? else {
+        return Ok(());
+    };
     let db = test_db.connection_arc();
     let (project, environment, source) = image_deployment(&db, Some(PINNED)).await?;
     let target = second_environment(&db, project.id).await?;
@@ -135,7 +149,9 @@ async fn a_rollback_and_a_promotion_run_the_recorded_digest() -> TestResult {
 
 #[tokio::test]
 async fn a_rollback_or_promotion_without_a_digest_is_refused_under_the_rule() -> TestResult {
-    let test_db = TestDatabase::with_migrations().await?;
+    let Some(test_db) = database().await? else {
+        return Ok(());
+    };
     let db = test_db.connection_arc();
     let (project, environment, source) = image_deployment(&db, None).await?;
     let target = second_environment(&db, project.id).await?;
@@ -171,7 +187,9 @@ async fn a_rollback_or_promotion_without_a_digest_is_refused_under_the_rule() ->
 /// The person asking gets the refusal, and nothing is queued.
 #[tokio::test]
 async fn a_tag_is_refused_when_it_is_requested() -> TestResult {
-    let test_db = TestDatabase::with_migrations().await?;
+    let Some(test_db) = database().await? else {
+        return Ok(());
+    };
     let db = test_db.connection_arc();
     let (project, environment, _) = image_deployment(&db, None).await?;
     let mut service = create_deployment_service_for_test(db);
@@ -202,7 +220,9 @@ fn turn_off(service: &mut DeploymentService, refused: WorkloadSource) {
 /// or a promotion only while the server still accepts such images.
 #[tokio::test]
 async fn an_image_from_a_source_that_was_turned_off_is_not_used_again() -> TestResult {
-    let test_db = TestDatabase::with_migrations().await?;
+    let Some(test_db) = database().await? else {
+        return Ok(());
+    };
     let db = test_db.connection_arc();
     let (project, _, deployment) = image_deployment(&db, None).await?;
     let target = second_environment(&db, project.id).await?;
@@ -259,7 +279,9 @@ async fn an_image_from_a_source_that_was_turned_off_is_not_used_again() -> TestR
 /// The person asking for a git deployment is told, and nothing is queued.
 #[tokio::test]
 async fn a_git_deployment_is_refused_when_it_is_requested() -> TestResult {
-    let test_db = TestDatabase::with_migrations().await?;
+    let Some(test_db) = database().await? else {
+        return Ok(());
+    };
     let db = test_db.connection_arc();
     let (project, environment, _) = setup_test_data(&db).await?;
     let mut service = create_deployment_service_for_test(db);
@@ -285,7 +307,9 @@ async fn a_git_deployment_is_refused_when_it_is_requested() -> TestResult {
 /// not a new use of its repository.
 #[tokio::test]
 async fn a_git_workload_is_moved_while_git_is_refused() -> TestResult {
-    let test_db = TestDatabase::with_migrations().await?;
+    let Some(test_db) = database().await? else {
+        return Ok(());
+    };
     let db = test_db.connection_arc();
     let (project, environment, deployment) = setup_test_data(&db).await?;
     let mut service = create_deployment_service_for_test(db);
@@ -310,7 +334,9 @@ async fn a_git_workload_is_moved_while_git_is_refused() -> TestResult {
 /// promotion itself would get.
 #[tokio::test]
 async fn running_a_deployment_again_can_be_asked_about_beforehand() -> TestResult {
-    let test_db = TestDatabase::with_migrations().await?;
+    let Some(test_db) = database().await? else {
+        return Ok(());
+    };
     let db = test_db.connection_arc();
     let (project, environment, source) = image_deployment(&db, None).await?;
     let target = second_environment(&db, project.id).await?;

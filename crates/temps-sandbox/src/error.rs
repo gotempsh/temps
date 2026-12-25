@@ -548,14 +548,6 @@ pub enum SandboxError {
     #[error(transparent)]
     SourceRefused(#[from] temps_core::WorkloadSourceError),
 
-    /// The sandbox settings could not be read, so nobody can be asked
-    /// whether the image a new sandbox would run is accepted. Mapped to 500.
-    #[error("Could not read the sandbox image from the platform settings to check whether it is accepted: {source}")]
-    ImageSettings {
-        #[source]
-        source: temps_config::ConfigServiceError,
-    },
-
     /// The platform settings holding the sandbox limits could not be read, so
     /// a create request cannot be checked against them. Fails closed rather
     /// than creating a sandbox no limit was applied to. Mapped to 500.

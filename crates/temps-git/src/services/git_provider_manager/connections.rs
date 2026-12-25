@@ -22,6 +22,36 @@ impl GitProviderManager {
         expires_at: Option<UtcDateTime>,
     ) -> Result<git_provider_connections::Model, GitProviderManagerError> {
         self.ensure_git_is_accepted().await?;
+        self.insert_connection(
+            provider_id,
+            user_id,
+            account_name,
+            account_type,
+            access_token,
+            refresh_token,
+            installation_id,
+            metadata,
+            expires_at,
+        )
+        .await
+    }
+
+    /// [`Self::create_connection`] of a provider this same request created.
+    /// Whether git is accepted was asked for the provider; asking again could
+    /// leave that one behind without a connection.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn insert_connection(
+        &self,
+        provider_id: i32,
+        user_id: i32,
+        account_name: String,
+        account_type: String,
+        access_token: Option<String>,
+        refresh_token: Option<String>,
+        installation_id: Option<String>,
+        metadata: Option<serde_json::Value>,
+        expires_at: Option<UtcDateTime>,
+    ) -> Result<git_provider_connections::Model, GitProviderManagerError> {
         // Encrypt tokens if provided
         let encrypted_access = if let Some(token) = access_token {
             Some(self.encrypt_string(&token).await?)

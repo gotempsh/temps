@@ -332,7 +332,7 @@ async fn load_deployment_environment(
         (status = 409, description = "Deployment method unavailable in stateless mode, or the upload_request_id belongs to another kind of upload"),
         (status = 403, description = "Insufficient permissions, or `APPROVAL_NOT_AVAILABLE`: the environment is protected, approvals are on, and an upload cannot be held for approval"),
         (status = 404, description = "Project or environment not found"),
-        (status = 422, description = "A plugin does not allow this image or this way to deploy"),
+        (status = 422, description = "A plugin does not allow this image or this way to deploy", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
     ),
     security(("bearer_auth" = []))
 )]
@@ -1389,7 +1389,7 @@ pub struct PaginatedStaticBundlesResponse {
         (status = 404, description = "Project or environment not found"),
         (status = 409, description = "Claiming a local daemon image needs a local Docker daemon, which this process has none of, or `APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again"),
         (status = 500, description = "Internal server error"),
-        (status = 422, description = "A plugin does not allow this image or this way to deploy"),
+        (status = 422, description = "A plugin does not allow this image or this way to deploy", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
     ),
     security(("bearer_auth" = []))
 )]
@@ -1826,7 +1826,7 @@ pub async fn deploy_from_static(
         (status = 409, description = "Deployment method unavailable in stateless mode, or the upload_request_id belongs to a source upload"),
         (status = 413, description = "Image tarball too large"),
         (status = 500, description = "Internal server error"),
-        (status = 422, description = "A plugin does not allow this image or this way to deploy"),
+        (status = 422, description = "A plugin does not allow this image or this way to deploy", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
     ),
     security(("bearer_auth" = []))
 )]
@@ -3016,9 +3016,6 @@ pub fn configure_routes() -> Router<Arc<AppState>> {
         )
 }
 
-/// The response for a deployment whose jobs could not be created: 409 when
-/// a linked service's node is lost (the operator has to bring the node back
-/// or replace the service; retrying changes nothing), 500 for anything else.
 /// The answer to a deploy request whose deployment was created and then
 /// could not be planned. The deployment is recorded as failed and its
 /// failure announced once, like a failure of its workflow would be:
@@ -3047,8 +3044,16 @@ async fn refuse_unplanned_deployment(
     job_creation_problem(planning_error)
 }
 
+/// The response for a deployment whose jobs could not be created: 409 when
+/// a linked service's node is lost (the operator has to bring the node back
+/// or replace the service; retrying changes nothing), the gate's own answer
+/// when it does not accept where the workload comes from, 500 for anything
+/// else.
 fn job_creation_problem(error: &(dyn std::error::Error + Send + Sync + 'static)) -> Problem {
     use crate::services::workflow_planner::WorkflowPlanningError;
+    if let Some(refusal) = error.downcast_ref::<temps_core::WorkloadSourceError>() {
+        return Problem::from(refusal);
+    }
     match error.downcast_ref::<WorkflowPlanningError>() {
         Some(WorkflowPlanningError::LinkedServiceNodeLost { .. }) => {
             problemdetails::new(StatusCode::CONFLICT)
@@ -3092,6 +3097,27 @@ mod tests {
             job_creation_problem(other.as_ref()).status_code,
             StatusCode::INTERNAL_SERVER_ERROR
         );
+    }
+
+    /// Rules can change between the request's check and the planner's.
+    #[test]
+    fn a_source_refused_while_planning_answers_like_one_refused_before() {
+        use temps_core::WorkloadSourceError;
+        let refused: anyhow::Error = WorkloadSourceError::Refused {
+            reason: "Uploads are off".to_string(),
+        }
+        .into();
+        let problem = job_creation_problem(refused.as_ref());
+        assert_eq!(problem.status_code, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(format!("{problem:?}").contains("Uploads are off"));
+
+        let unchecked: anyhow::Error = WorkloadSourceError::CheckFailed {
+            source: "rules table missing on db.internal".into(),
+        }
+        .into();
+        let problem = job_creation_problem(unchecked.as_ref());
+        assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!format!("{problem:?}").contains("db.internal"));
     }
 
     use super::*;

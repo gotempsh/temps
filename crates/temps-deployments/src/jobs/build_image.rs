@@ -2786,15 +2786,7 @@ impl BuildImageJob {
 
         // One build per requested platform. The empty case (`None` platform)
         // is the single-architecture path every existing deployment takes.
-        let platforms: Vec<Option<String>> = if self.build_config.target_platforms.is_empty() {
-            vec![None]
-        } else {
-            self.build_config
-                .target_platforms
-                .iter()
-                .map(|p| Some(p.clone()))
-                .collect()
-        };
+        let platforms = self.platforms_in_build_order();
 
         let mut image_tags_by_platform: HashMap<String, String> = HashMap::new();
         let mut primary: Option<temps_deployer::BuildResult> = None;
@@ -3189,6 +3181,29 @@ impl BuildImageJob {
             builder_node_ids_by_platform,
             image_ids_by_platform,
         })
+    }
+
+    /// The platforms this job builds for, as [`platform_build_args`] counts
+    /// them. `None` leaves the platform to the builder.
+    fn platforms_in_build_order(&self) -> Vec<Option<String>> {
+        let requested: Vec<Option<String>> = if self.is_per_architecture_worker_build() {
+            self.platform_builders
+                .iter()
+                .map(|target| Some(target.platform.clone()))
+                .collect()
+        } else {
+            self.build_config
+                .target_platforms
+                .iter()
+                .cloned()
+                .map(Some)
+                .collect()
+        };
+        if requested.is_empty() {
+            vec![None]
+        } else {
+            requested
+        }
     }
 
     /// One platform of [`Self::build_on_platform_workers`].

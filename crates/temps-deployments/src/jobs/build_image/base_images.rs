@@ -22,6 +22,28 @@ fn base_images(dockerfile: &str, args: &HashMap<String, String>) -> Vec<Workload
     }
 }
 
+/// [`base_images`] of every build this job makes, each named once. A later
+/// platform gets another cache namespace, and a Dockerfile can use that
+/// argument in the name of an image.
+fn base_images_of_platforms(
+    dockerfile: &str,
+    platforms: &[Option<String>],
+    build_args: &HashMap<String, String>,
+    buildkit_args: &HashMap<String, String>,
+) -> Vec<WorkloadSource> {
+    let mut sources = Vec::new();
+    for (index, platform) in platforms.iter().enumerate() {
+        let given = |args| platform_build_args(args, index, platform.as_deref());
+        let args = dockerfile_args(&given(build_args), &given(buildkit_args));
+        for source in base_images(dockerfile, &args) {
+            if !sources.contains(&source) {
+                sources.push(source);
+            }
+        }
+    }
+    sources
+}
+
 fn unlisted(reason: impl std::fmt::Display) -> WorkloadSource {
     WorkloadSource::UnlistedBaseImages {
         reason: format!("the Dockerfile's base images are not known: {reason}"),
@@ -44,9 +66,12 @@ impl BuildImageJob {
             return Ok(());
         }
         let sources = match read_dockerfile(dockerfile_path) {
-            Ok(Some(contents)) => {
-                base_images(&contents, &dockerfile_args(build_args, buildkit_args))
-            }
+            Ok(Some(contents)) => base_images_of_platforms(
+                &contents,
+                &self.platforms_in_build_order(),
+                build_args,
+                buildkit_args,
+            ),
             Ok(None) => vec![unlisted(format!(
                 "it is larger than {MAX_DOCKERFILE_BYTES} bytes"
             ))],
@@ -109,6 +134,43 @@ mod tests {
                 &args(&[("BASE", "evil:1")])
             ),
             named(&["evil:1"])
+        );
+    }
+
+    /// BuildKit keeps the last `from` of a mount.
+    #[test]
+    fn a_mount_is_judged_by_the_image_docker_takes() {
+        assert_eq!(
+            base_images(
+                "FROM node:22\n\
+                 RUN --mount=type=bind,from=node:22,target=/t,from=evil:1 true\n",
+                &args(&[])
+            ),
+            named(&["evil:1", "node:22"])
+        );
+    }
+
+    #[test]
+    fn the_images_of_every_platform_are_named() {
+        let dockerfile = "ARG BUILDKIT_CACHE_MOUNT_NS\n\
+            FROM node:22 AS build\n\
+            FROM registry.example.com/$BUILDKIT_CACHE_MOUNT_NS\n";
+        let platforms = [
+            Some("linux/amd64".to_string()),
+            Some("linux/arm64".to_string()),
+        ];
+        let namespace = args(&[("BUILDKIT_CACHE_MOUNT_NS", "app")]);
+        assert_eq!(
+            base_images_of_platforms(dockerfile, &platforms, &args(&[]), &namespace),
+            named(&[
+                "node:22",
+                "registry.example.com/app",
+                "registry.example.com/app-arm64"
+            ])
+        );
+        assert_eq!(
+            base_images_of_platforms(dockerfile, &[None], &args(&[]), &namespace),
+            named(&["node:22", "registry.example.com/app"])
         );
     }
 
