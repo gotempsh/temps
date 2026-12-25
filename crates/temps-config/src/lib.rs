@@ -24,6 +24,7 @@ pub mod public_ingress;
 mod retention;
 mod service;
 pub mod settings_guard;
+pub mod vault_key_provider;
 
 pub use app_settings::{
     decide_env_setting_migration, decide_secret_env_migration, normalize_loopback_ja4_header,
