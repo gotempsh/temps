@@ -1,9 +1,12 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import type { OidcProviderFormValues } from './OidcProviderForm'
-import { oidcProviderUpdateBody } from './oidc-provider-constants'
+import {
+  oidcProviderUpdate,
+  oidcProviderUpdateBody,
+} from './oidc-provider-constants'
 
 const loaded: OidcProviderFormValues = {
   name: 'Company directory',
@@ -45,4 +48,35 @@ test('changing the confirmation policy sends it, either way', () => {
       confirming
     ).confirm_privileged_roles
   ).toBe(false)
+})
+
+describe('oidcProviderUpdate', () => {
+  test('sends only the switch when disabling is the only change', () => {
+    expect(oidcProviderUpdate({ ...loaded, enabled: false }, loaded)).toEqual({
+      enabled: false,
+    })
+  })
+
+  test('sends the whole form when anything else changed too', () => {
+    for (const change of [
+      { default_role: 'admin' },
+      { client_secret: 'rotated' },
+      { trust_idp_email: true },
+      { confirm_privileged_roles: true },
+    ]) {
+      const form = { ...loaded, enabled: false, ...change }
+      expect(oidcProviderUpdate(form, loaded)).toMatchObject({
+        name: 'Company directory',
+        enabled: false,
+        ...change,
+      })
+    }
+  })
+
+  test('sends the whole form when the provider stays or becomes enabled', () => {
+    const name = 'Company directory'
+    expect(oidcProviderUpdate(loaded, loaded).name).toBe(name)
+    const disabled = { ...loaded, enabled: false }
+    expect(oidcProviderUpdate(loaded, disabled).name).toBe(name)
+  })
 })

@@ -308,6 +308,16 @@ pub(super) async fn build_router(
     );
     drop(api_doc);
 
+    // ADR-136: an approved change runs by sending its stored request through
+    // the console's routes again, so it meets the same middleware and
+    // handler as the request it stands for.
+    if let Some(replay) = plugin_manager
+        .service_context()
+        .get_service::<temps_auth::ApprovalReplayHandle>()
+    {
+        replay.set(assemble_replay_router(&console_router));
+    }
+
     Ok(ConsoleRouters {
         ingress_app,
         public_app,
@@ -402,6 +412,22 @@ pub(super) fn assemble_tools_api_router(console_router: &Router) -> Router {
             request
                 .extensions_mut()
                 .remove::<axum::extract::OriginalUri>();
+            forward(console_router, request).await
+        }
+    })
+}
+
+/// The console's routes as an approved change replays through them: the
+/// stored path is the one the console routed, prefix included, so the request
+/// is forwarded as it is. Nothing but an API path is answered.
+pub(super) fn assemble_replay_router(console_router: &Router) -> Router {
+    let console_router = console_router.clone();
+    Router::new().fallback(move |request: Request| {
+        let console_router = console_router.clone();
+        async move {
+            if !is_api_path(request.uri().path()) {
+                return StatusCode::NOT_FOUND.into_response();
+            }
             forward(console_router, request).await
         }
     })

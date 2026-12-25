@@ -3073,6 +3073,7 @@ impl AgentExecutor {
             target_environment_id: None,
             recovery_of_deployment_id: None,
             commits: Vec::new(),
+            clearance: temps_core::QueuedClearance::Settled,
         });
 
         if let Err(e) = self.queue.send(push_job).await {

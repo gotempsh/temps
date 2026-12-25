@@ -43,5 +43,6 @@ pub use security_recipient::CloudSecurityRecipient;
 pub use service::{
     BootstrapBackendUrlOutcome, CloudAiCapability, CloudCapability, CloudDisconnectFailure,
     CloudDisconnection, CloudFeatureChange, CloudService, CloudServiceError, CloudStatus,
-    ManagedBackupOutcome, ManagedBackupSetup, ManagedBackupSetupAction, ManagedBackupSetupStatus,
+    LinkedOrganization, ManagedBackupOutcome, ManagedBackupSetup, ManagedBackupSetupAction,
+    ManagedBackupSetupStatus,
 };

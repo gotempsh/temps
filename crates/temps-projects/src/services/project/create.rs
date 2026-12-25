@@ -321,7 +321,14 @@ impl ProjectService {
             managed_services,
             git_source,
         } = creation;
+        // Input that is invalid on its face is refused before anything is read.
         validate_storage_aliases(&request)?;
+        super::creation_clearance::require_creation_clearance(
+            self.db.as_ref(),
+            &request.name,
+            caller,
+        )
+        .await?;
         let mut request = request;
         if request.source_type == temps_entities::source_type::SourceType::External {
             if request.repo_name.is_some()
@@ -613,7 +620,14 @@ impl ProjectService {
         // Insert the project. The slug column has a UNIQUE index — if a
         // concurrent request raced us to the same slug, surface a typed
         // SlugConflict (HTTP 409) instead of a generic 500.
-        let project_found_db = match self.persist_named_project(project, true, git_source).await {
+        let project_found_db = match self
+            .persist_named_project(
+                project,
+                super::naming::NamedWrite::Create(caller),
+                git_source,
+            )
+            .await
+        {
             Ok(model) => model,
             Err(ProjectError::SlugConflict { slug }) => {
                 // The token has its own unique index: say so when it is the
@@ -1575,6 +1589,7 @@ impl ProjectService {
             target_environment_id: None,
             recovery_of_deployment_id: None,
             commits: Vec::new(),
+            clearance: temps_core::QueuedClearance::Settled,
         };
 
         self.queue_service

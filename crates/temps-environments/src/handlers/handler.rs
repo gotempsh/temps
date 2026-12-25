@@ -9,6 +9,7 @@ use super::audit::{
     EnvironmentVariableValuesRevealedAudit, EnvironmentVariableWrittenAudit,
     ProjectSecretDeletedAudit, ProjectSecretWrittenAudit,
 };
+use super::granted_project::require_granted_project_write_authority;
 use super::types::AppState;
 use axum::Router;
 use axum::{
@@ -120,62 +121,6 @@ impl From<crate::services::env_var_service::EnvVarError> for Problem {
 fn require_plaintext_environment_read(auth: &temps_auth::AuthContext) -> Result<(), Problem> {
     permission_guard!(auth, EnvironmentsRead);
     permission_guard!(auth, SecretsRead);
-    Ok(())
-}
-
-/// ADR 045: an environment variable is delivered into a granted project's
-/// container verbatim, and a secret is materialised as a file under
-/// `/run/secrets/<KEY>` -- either is enough to get arbitrary code execution
-/// in most runtimes once a shell reads it (`NODE_OPTIONS`, `PYTHONSTARTUP`,
-/// `BASH_ENV`, ...). That makes writing one here the same "plant the input a
-/// later deployment executes as host root" attack the runtime-write and
-/// source-field guards in `temps-projects` close -- through a channel neither
-/// of those covers, since env vars and secrets are never part of the same
-/// request as either. `Role::User` holds `EnvironmentsCreate`/
-/// `EnvironmentsWrite`, and OSS never registers a `ProjectAccessChecker`
-/// (`project_access_guard!` is a no-op), so this is reachable against any
-/// project -- including one an admin just created for host Docker access,
-/// which "carries no restrictive access grants of its own" (ADR 045).
-pub(crate) async fn require_granted_project_write_authority(
-    environment_service: &crate::services::environment_service::EnvironmentService,
-    auth: &temps_auth::AuthContext,
-    project_id: i32,
-    field: &str,
-) -> Result<(), Problem> {
-    require_granted_project_write_authority_against(
-        environment_service,
-        temps_core::docker_socket_grant::process_grant(),
-        auth,
-        project_id,
-        field,
-    )
-    .await
-}
-
-/// [`require_granted_project_write_authority`] with the grant injected,
-/// rather than read from the process-wide `OnceLock`, so it is testable
-/// without mutating global state — same reasoning as
-/// `ProjectService::guard_granted_project_write_against` in `temps-projects`.
-async fn require_granted_project_write_authority_against(
-    environment_service: &crate::services::environment_service::EnvironmentService,
-    grant: &temps_core::docker_socket_grant::DockerSocketGrant,
-    auth: &temps_auth::AuthContext,
-    project_id: i32,
-    field: &str,
-) -> Result<(), Problem> {
-    let project = environment_service.get_project(project_id).await?;
-    let caller = temps_core::docker_socket_grant::DeployCaller::from_instance_admin(
-        auth.is_instance_admin(),
-    );
-    if temps_core::docker_socket_grant::deploy_requires_instance_admin(grant, &project.slug, caller)
-    {
-        return Err(temps_core::error_builder::forbidden()
-            .title("Host Docker Access Write Requires An Admin")
-            .detail(
-                temps_core::docker_socket_grant::granted_project_write_reason(&project.slug, field),
-            )
-            .build());
-    }
     Ok(())
 }
 
@@ -1751,8 +1696,9 @@ fn settings_change_granted_runtime(settings: &UpdateEnvironmentSettingsRequest) 
     responses(
         (status = 200, description = "Environment settings updated successfully", body = EnvironmentResponse),
         (status = 401, description = "Missing or invalid authentication"),
-        (status = 403, description = "Missing environments:write, or containers:exec when container_exec_enabled is sent"),
+        (status = 403, description = "Missing environments:write, or containers:exec when container_exec_enabled is sent; or `APPROVAL_REQUIRED`: the change of branch, or the removal of the environment's protection, now waits for a second person's approval and nothing was saved"),
         (status = 404, description = "Project or environment not found"),
+        (status = 409, description = "The environment's settings changed after this request was checked (`error_code` `ENVIRONMENT_SETTINGS_CHANGED`), or an approved save no longer matches the environment it was held against (`APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again; nothing was saved"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -1766,7 +1712,11 @@ pub async fn update_environment_settings(
     Path((project_id, env_id)): Path<(i32, i32)>,
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
-    Json(settings): Json<UpdateEnvironmentSettingsRequest>,
+    approved: Option<Extension<temps_core::ApprovedChange>>,
+    temps_auth::HeldJson {
+        value: settings,
+        request: held,
+    }: temps_auth::HeldJson<UpdateEnvironmentSettingsRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     project_permission_guard!(
         auth,
@@ -1836,17 +1786,42 @@ pub async fn update_environment_settings(
         .get_environment(project_id, env_id)
         .await?;
 
+    // ADR-136: changing the branch an environment deploys, or removing its
+    // protection, waits for a second person while approvals are on. Decided
+    // on the environment as read here, so the save below is refused if it
+    // changed before the save took its lock.
+    let checked_state = super::approval_gates::settings_fingerprint(&environment);
+    let clearance = super::approval_gates::environment_settings(
+        super::approval_gates::BranchChange {
+            gate: &state.approval_gate,
+            auth: &auth,
+            metadata: &metadata,
+            approved: approved.as_deref(),
+            held,
+            precondition: checked_state.clone(),
+        },
+        &project,
+        &environment,
+        &settings,
+    )
+    .await?;
+
     let updated_environment = state
         .environment_service
-        .update_environment_settings(
+        .update_environment_settings_checked(
             project_id,
             env_id,
             settings.clone(),
             // An operator who can edit the instance-wide ceilings is not
-            // meaningfully constrained by them.
+            // meaningfully constrained by them. An approved save is held to
+            // the limits of whoever asked: its approver was asked about the
+            // branch or the protection, not about these.
             temps_config::CeilingEnforcement::from_has_settings_write(
-                auth.has_permission(&temps_auth::Permission::SettingsWrite),
+                temps_auth::RequestAuthority::of(&auth, approved.as_deref())
+                    .has_permission(&temps_auth::Permission::SettingsWrite),
             ),
+            &checked_state,
+            &clearance,
         )
         .await?;
 
@@ -2552,8 +2527,10 @@ async fn require_environment_deletion_authorization(
     responses(
         (status = 201, description = "Environment created successfully", body = EnvironmentResponse),
         (status = 400, description = "Invalid input"),
+        (status = 401, description = "Not authenticated"),
+        (status = 403, description = "Missing permission or project access, or `APPROVAL_REQUIRED`: a deleted environment with this name would come back, with its variables and secrets, on another branch, and that now waits for a second person's approval"),
         (status = 404, description = "Project not found"),
-        (status = 409, description = "An environment with this name already exists in the project", body = temps_core::problemdetails::ProblemDetails),
+        (status = 409, description = "An environment with this name already exists in the project, or `APPROVED_CHANGE_STALE` / `ENVIRONMENT_RESTORE_NOT_CHECKED`: the deleted environment it would restore changed meanwhile, or `APPROVAL_NOW_REQUIRED`: restoring it needs a second person since the request was checked; send it again", body = temps_core::problemdetails::ProblemDetails),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -2565,7 +2542,12 @@ pub async fn create_environment(
     State(state): State<Arc<AppState>>,
     Path(project_id): Path<i32>,
     RequireAuth(auth): RequireAuth,
-    Json(request): Json<CreateEnvironmentRequest>,
+    Extension(metadata): Extension<RequestMetadata>,
+    approved: Option<Extension<temps_core::ApprovedChange>>,
+    temps_auth::HeldJson {
+        value: request,
+        request: held,
+    }: temps_auth::HeldJson<CreateEnvironmentRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, EnvironmentsCreate);
     project_scope_guard!(auth, project_id);
@@ -2584,9 +2566,27 @@ pub async fn create_environment(
     )
     .await?;
 
+    // ADR-136: the name of a deleted environment brings that one back, with
+    // its variables and secrets. On another branch than it had, that is a
+    // change of what code receives them.
+    let restore = super::approval_gates::environment_restore(
+        &state.environment_service,
+        super::approval_gates::RestoreCall {
+            gate: &state.approval_gate,
+            auth: &auth,
+            metadata: &metadata,
+            approved: approved.as_deref(),
+            held,
+        },
+        project_id,
+        &request.name,
+        &request.branch,
+    )
+    .await?;
+
     let environment = state
         .environment_service
-        .create_new_environment(project_id, request.name, request.branch, None)
+        .create_new_environment_checked(project_id, request.name, request.branch, None, restore)
         .await?;
 
     let main_url = state
@@ -3165,6 +3165,7 @@ pub struct ApiDoc;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::handlers::granted_project::require_granted_project_write_authority_against;
 
     /// An unreachable worker is a 409 the caller can retry; any other
     /// teardown failure is a 500 naming the environment.
@@ -3268,6 +3269,22 @@ mod tests {
 
         assert!(handler.contains("project_permission_guard!("));
         assert!(!handler.contains("project_access_guard!("));
+    }
+
+    #[test]
+    fn an_environment_save_asks_the_requester_whether_the_ceilings_bind() {
+        let handler: String = include_str!("handler.rs")
+            .split("pub async fn update_environment_settings(")
+            .nth(1)
+            .and_then(|tail| tail.split("\n}\n").next())
+            .expect("update_environment_settings source is present")
+            .split_whitespace()
+            .collect();
+        assert!(handler.contains(
+            "CeilingEnforcement::from_has_settings_write(\
+             temps_auth::RequestAuthority::of(&auth,approved.as_deref())\
+             .has_permission(&temps_auth::Permission::SettingsWrite)"
+        ));
     }
 
     struct RequireDeletionVerification;
@@ -4097,6 +4114,11 @@ mod tests {
                 telemetry: Arc::new(temps_core::telemetry::NoopTelemetryReporter),
                 project_access_checker,
                 sensitive_action_authorizer: Arc::new(AllowSensitiveActions),
+                approval_gate: temps_auth::ApprovalGate::new(
+                    Arc::new(AllowSensitiveActions),
+                    Arc::new(temps_core::NoChangeApprovals),
+                    Arc::new(temps_core::NoopAuditLogger),
+                ),
             });
             configure_routes().with_state(state)
         }
@@ -4907,6 +4929,77 @@ mod tests {
                 recorded,
                 vec![serde_json::json!(true), serde_json::json!(false)]
             );
+        }
+
+        /// An approved save runs as the approver, who may edit the instance's
+        /// ceilings. They were asked about the branch, so the memory limit
+        /// sent along stays under the ceiling the requester is held to.
+        #[tokio::test]
+        async fn an_approved_save_stays_under_the_ceilings_of_whoever_asked() {
+            let Some(test_db) = test_database().await else {
+                return;
+            };
+            let project_id = insert_project(&test_db).await;
+            let env_id = insert_environment(&test_db, project_id).await;
+            temps_entities::settings::ActiveModel {
+                id: Set(1),
+                data: Set(serde_json::to_value(temps_config::AppSettings {
+                    tenant_resource_ceilings: temps_config::TenantResourceCeilings {
+                        max_memory_limit_mb: 512,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .unwrap()),
+                created_at: Set(chrono::Utc::now()),
+                updated_at: Set(chrono::Utc::now()),
+            }
+            .insert(test_db.connection())
+            .await
+            .unwrap();
+
+            for (permissions, expected, branch) in [
+                (
+                    vec![temps_auth::Permission::EnvironmentsWrite],
+                    StatusCode::BAD_REQUEST,
+                    None,
+                ),
+                (
+                    vec![
+                        temps_auth::Permission::EnvironmentsWrite,
+                        temps_auth::Permission::SettingsWrite,
+                    ],
+                    StatusCode::OK,
+                    Some("release"),
+                ),
+            ] {
+                let approved = temps_core::ApprovedChange::new(41, "change_project_source")
+                    .with_requested_by(Some(404))
+                    .with_requester_rights(temps_core::RequesterRights {
+                        administers: false,
+                        permissions: permissions.iter().map(ToString::to_string).collect(),
+                    });
+                let (status, _, body) = put_settings(
+                    app(
+                        test_db.connection_arc(),
+                        Arc::new(RecordingAuditLogger::default()),
+                        None,
+                    )
+                    .layer(axum::Extension(approved)),
+                    project_id,
+                    env_id,
+                    serde_json::json!({ "branch": "release", "memory_limit": 4096 }),
+                    Some(test_auth_context(temps_auth::Role::Admin)),
+                )
+                .await;
+                assert_eq!(status, expected, "{body}");
+                let stored = environments::Entity::find_by_id(env_id)
+                    .one(test_db.connection())
+                    .await
+                    .unwrap()
+                    .expect("environment row");
+                assert_eq!(stored.branch.as_deref(), branch);
+            }
         }
 
         /// A settings save that does not mention exec leaves it as it was and

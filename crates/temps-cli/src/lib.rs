@@ -73,6 +73,10 @@ pub enum Commands {
     Migrate(MigrateCommand),
     /// Reset admin user password
     ResetAdminPassword(ResetPasswordCommand),
+    /// Bring an administrator back: undelete the account and give it the admin role
+    RestoreAdmin(commands::recovery::RestoreAdminCommand),
+    /// Second-person approvals, from the host
+    Approvals(commands::recovery::ApprovalsCommand),
     /// Recover console access from the host (clear the console access allowlist)
     AdminGate(AdminGateCommand),
     /// Create an API key with a specified role
@@ -337,6 +341,8 @@ pub fn dispatch_with_request_policy_gate(
         Commands::Setup(setup_cmd) => setup_cmd.execute(),
         Commands::Migrate(migrate_cmd) => migrate_cmd.execute(),
         Commands::ResetAdminPassword(reset_cmd) => reset_cmd.execute(),
+        Commands::RestoreAdmin(restore_cmd) => restore_cmd.execute(),
+        Commands::Approvals(approvals_cmd) => approvals_cmd.execute(),
         Commands::AdminGate(admin_gate_cmd) => admin_gate_cmd.execute(),
         Commands::ApiKey(api_key_cmd) => api_key_cmd.execute(),
         Commands::Backup(backup_cmd) => backup_cmd.execute(),
@@ -946,6 +952,7 @@ mod command_tree_tests {
             "agent service status",
             "agent service uninstall",
             "api-key",
+            "approvals disable",
             "backfill clickhouse",
             "backfill cloud-telemetry",
             "backup list",
@@ -989,6 +996,7 @@ mod command_tree_tests {
             "node undrain",
             "proxy",
             "reset-admin-password",
+            "restore-admin",
             "sandbox create",
             "sandbox exec",
             "sandbox list",

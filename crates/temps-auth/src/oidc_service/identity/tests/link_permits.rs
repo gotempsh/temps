@@ -100,7 +100,7 @@ async fn a_reset_is_about_one_provider() {
 
     let reset = fx
         .service
-        .reset_user_sso_link(admin.id, directory.id)
+        .reset_user_sso_link(admin.id, directory.id, &Clearance::Settled)
         .await
         .unwrap();
     assert_eq!(reset.identities_removed, 1);
@@ -153,6 +153,7 @@ async fn a_decision_ends_with_the_provider_it_names() {
             }))
             .unwrap(),
             crate::oidc_service::ProviderEditAuthority::SignInRules,
+            &temps_core::Clearance::Settled,
         )
         .await
         .unwrap();

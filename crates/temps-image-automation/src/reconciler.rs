@@ -329,6 +329,13 @@ impl ImageReconciler {
             return Ok(ScanOutcome::AlreadyRunning);
         }
 
+        // Released, so the digest is deployed by the first scan after
+        // approvals or the protection are turned off.
+        if let Err(error) = self.sources.refuse_unapproved(source, &image_ref).await {
+            undo("the environment needs a second person, or that could not be read").await;
+            return Err(error);
+        }
+
         let job = Job::DeployImageRequested(DeployImageRequestedJob {
             project_id: source.project_id,
             target_environment_id: Some(source.environment_id),

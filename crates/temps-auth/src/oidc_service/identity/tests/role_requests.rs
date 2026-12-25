@@ -51,7 +51,9 @@ async fn a_decision_applies_only_to_the_request_the_administrator_saw() {
     let replaced_by = first_request_id(&fx, user_id).await;
     assert_ne!(replaced_by, seen);
     for decided in [
-        fx.service.confirm_role_elevation(user_id, seen).await,
+        fx.service
+            .confirm_role_elevation(user_id, seen, &Clearance::Settled)
+            .await,
         fx.service.dismiss_role_elevation(user_id, seen).await,
     ] {
         assert!(matches!(
@@ -66,7 +68,7 @@ async fn a_decision_applies_only_to_the_request_the_administrator_saw() {
     assert_eq!(open.provider_id, contractors.id);
 
     fx.service
-        .confirm_role_elevation(user_id, replaced_by)
+        .confirm_role_elevation(user_id, replaced_by, &Clearance::Settled)
         .await
         .unwrap();
     assert_eq!(fx.role_names(user_id).await, vec!["admin".to_string()]);
@@ -100,7 +102,9 @@ async fn ending_a_users_access_withdraws_their_request() {
     users.revoke_user_sessions(user_id, None).await.unwrap();
     assert!(open_elevation(&fx, user_id).await.is_none());
     assert!(matches!(
-        fx.service.confirm_role_elevation(user_id, before).await,
+        fx.service
+            .confirm_role_elevation(user_id, before, &Clearance::Settled)
+            .await,
         Err(OidcError::RoleElevationNotFound { .. })
     ));
 
@@ -108,7 +112,7 @@ async fn ending_a_users_access_withdraws_their_request() {
         .await;
     let reset = fx
         .service
-        .reset_user_sso_link(user_id, provider.id)
+        .reset_user_sso_link(user_id, provider.id, &Clearance::Settled)
         .await
         .unwrap();
     assert!(reset.role_request_withdrawn);
@@ -116,7 +120,7 @@ async fn ending_a_users_access_withdraws_their_request() {
     // Nothing was waiting the second time.
     let again = fx
         .service
-        .reset_user_sso_link(user_id, provider.id)
+        .reset_user_sso_link(user_id, provider.id, &Clearance::Settled)
         .await
         .unwrap();
     assert!(!again.role_request_withdrawn);
@@ -149,7 +153,7 @@ async fn a_manual_role_change_withdraws_the_request() {
 
     let asked = first_request_id(&fx, user_id).await;
     users
-        .assign_role_returning_user(user_id, RoleType::Admin)
+        .assign_role_returning_user(user_id, RoleType::Admin, &temps_core::Clearance::Settled)
         .await
         .unwrap();
     assert!(open_elevation(&fx, user_id).await.is_none(), "granted");
@@ -167,10 +171,31 @@ async fn a_manual_role_change_withdraws_the_request() {
         .unwrap();
     assert!(open_elevation(&fx, user_id).await.is_none(), "removed");
     assert!(matches!(
-        fx.service.confirm_role_elevation(user_id, asked).await,
+        fx.service
+            .confirm_role_elevation(user_id, asked, &Clearance::Settled)
+            .await,
         Err(OidcError::RoleElevationNotFound { .. })
     ));
     assert!(fx.role_names(user_id).await.is_empty());
+
+    // Asked once more, then the administrator settles the role in one request.
+    let asked = {
+        fx.ask_for_admin(&provider, "subject-1", "person@example.test")
+            .await;
+        first_request_id(&fx, user_id).await
+    };
+    users
+        .replace_roles_returning_user(user_id, RoleType::User, &temps_core::Clearance::Settled)
+        .await
+        .unwrap();
+    assert!(open_elevation(&fx, user_id).await.is_none(), "replaced");
+    assert!(matches!(
+        fx.service
+            .confirm_role_elevation(user_id, asked, &Clearance::Settled)
+            .await,
+        Err(OidcError::RoleElevationNotFound { .. })
+    ));
+    assert_eq!(fx.role_names(user_id).await, ["user"]);
 
     // A change that fails decides nothing.
     let waiting = first_request_id(&fx, neighbour).await;

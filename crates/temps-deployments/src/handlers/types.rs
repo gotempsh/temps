@@ -83,6 +83,9 @@ pub struct AppState {
     /// node) -- challenges with MFA step-up when the acting user has one
     /// enrolled. See [`temps_core::SensitiveActionAuthorizer`].
     pub sensitive_action_authorizer: Arc<dyn temps_core::SensitiveActionAuthorizer>,
+    /// Holds a deployment to a protected environment for a second person's
+    /// approval while approvals are on (ADR-136).
+    pub approval_gate: temps_auth::ApprovalGate,
 }
 
 use crate::services::types::Deployment;

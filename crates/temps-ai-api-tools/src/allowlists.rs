@@ -335,6 +335,14 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // ── Audit trail ──
     "list_audit_logs",
     "get_audit_log",
+    // ── Second-person approvals (ADR-136) ──
+    // What waits for approval, a summary and non-secret details; the handler
+    // opens neither the held request nor its sealed details for the
+    // assistant (`AiToolCall`). Deciding stays a person's (excluded).
+    "get_approvals_status",
+    "get_approval_settings",
+    "list_approval_requests",
+    "get_approval_request",
     // ── Analytics (the user's own traffic data) ──
     "get_general_stats",
     "get_visitor_stats",

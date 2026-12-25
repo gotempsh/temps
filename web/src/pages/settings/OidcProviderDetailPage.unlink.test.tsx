@@ -45,7 +45,8 @@ const PROVIDER = {
 async function openEditor(
   appWideError = () => {},
   hold = false,
-  heldAdmins = 0
+  heldAdmins = 0,
+  refusal?: Record<string, unknown> & { status: number }
 ) {
   const bodies: Record<string, unknown>[] = []
   let answer = () => {}
@@ -60,6 +61,7 @@ async function openEditor(
       const body = (await request.json()) as Record<string, unknown>
       bodies.push(body)
       await held
+      if (refusal) return jsonResponse(refusal, refusal.status)
       return body.unlink_users === true
         ? jsonResponse({ ...PROVIDER, issuer_url: body.issuer_url })
         : jsonResponse(
@@ -75,17 +77,14 @@ async function openEditor(
           )
     },
   })
+  const client = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false },
+      mutations: { retry: false, onError: appWideError },
+    },
+  })
   const view = render(
-    <QueryClientProvider
-      client={
-        new QueryClient({
-          defaultOptions: {
-            queries: { retry: false },
-            mutations: { retry: false, onError: appWideError },
-          },
-        })
-      }
-    >
+    <QueryClientProvider client={client}>
       <BreadcrumbProvider>
         <MemoryRouter initialEntries={['/settings/auth/oidc/8']}>
           <Routes>
@@ -111,7 +110,7 @@ async function openEditor(
   await act(async () => {
     fireEvent.click(view.getByRole('button', { name: 'Save' }))
   })
-  return { view, bodies, answer }
+  return { view, bodies, answer, client }
 }
 
 test('an issuer change that unlinks users is saved only once accepted', async () => {
@@ -168,6 +167,33 @@ test('a save refused after leaving the page is announced', async () => {
       'The SSO provider was not saved',
       { description: 'Nothing was saved.' },
     ])
+  } finally {
+    error.mockRestore()
+  }
+})
+
+test('a save held for a second person is not announced as not saved', async () => {
+  const error = spyOn(toast, 'error').mockImplementation(() => '')
+  try {
+    const { view, bodies, answer, client } = await openEditor(
+      undefined,
+      true,
+      0,
+      {
+        title: 'Approval Required',
+        status: 403,
+        detail: 'Another administrator has to approve this change.',
+        error_code: 'APPROVAL_REQUIRED',
+      }
+    )
+    await waitFor(() => expect(bodies).toHaveLength(1))
+    view.unmount()
+    answer()
+    // Refused by now: the app-wide notice says that it waits for approval.
+    await waitFor(() =>
+      expect(client.getMutationCache().getAll()[0]?.state.status).toBe('error')
+    )
+    expect(error).not.toHaveBeenCalled()
   } finally {
     error.mockRestore()
   }

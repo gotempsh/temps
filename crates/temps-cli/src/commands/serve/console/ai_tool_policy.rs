@@ -661,6 +661,15 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
         &["list_chat_plugin_watches", "change_chat_plugin_watch"],
     ),
     (
+        "second-person approvals (ADR-136): a decision must be a person's, made in a browser session with a second factor, and the assistant acts as the signed-in user, so letting it approve, reject, withdraw a request or change the approval settings would let one person act as two",
+        &[
+            "approve_approval_request",
+            "reject_approval_request",
+            "cancel_approval_request",
+            "update_approval_settings",
+        ],
+    ),
+    (
         "the assistant's own chat machinery; it must not drive or approve itself",
         &[
             "accept_blueprint_version",
@@ -1358,6 +1367,8 @@ mod tests {
         const HANDLERS: &str = concat!(
             include_str!("../../../../../temps-ai-chat/src/handlers/permissions.rs"),
             include_str!("../../../../../temps-ai-chat/src/handlers/pending_actions.rs"),
+            // The second person of ADR-136 is a person.
+            include_str!("../../../../../temps-auth/src/approvals/handlers/mod.rs"),
         );
         const HUMAN_ONLY: &[&str] = &[
             "confirm_pending_action",
@@ -1368,6 +1379,9 @@ mod tests {
             "update_user_permission_mode",
             "resolve_permission",
             "resolve_user_permission",
+            "approve_approval_request",
+            "reject_approval_request",
+            "update_approval_settings",
         ];
         const SECRET_HANDLERS: &str =
             include_str!("../../../../../temps-ai-chat/src/secret_slot_handlers.rs");

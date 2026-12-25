@@ -2195,6 +2195,21 @@ impl InstantiationEngine {
                             pushed_at: Some(recorded.pushed_at),
                         }
                     } else {
+                        // The services are refused once approvals are on, and
+                        // the repository would stay behind.
+                        self.creator
+                            .project_service
+                            .ensure_creation_cleared(
+                                &plan.template.name,
+                                &SlugClaimCaller::from_request(
+                                    auth,
+                                    self.sensitive_action_authorizer.as_ref(),
+                                ),
+                            )
+                            .await
+                            .map_err(|error| {
+                                InstantiationError::from_problem(Problem::from(error))
+                            })?;
                         self.git
                             .create_repository_and_push_template(
                                 fork.git_provider_connection_id,
@@ -3838,6 +3853,12 @@ routes:
             .find(".create_repository_and_push_template(")
             .expect("step_repository creates the fork");
         assert!(validated < created);
+        // Approvals turned on after the request was accepted refuse every
+        // service, so the fork must not exist by then either.
+        let cleared = body
+            .find(".ensure_creation_cleared(")
+            .expect("step_repository asks the approval settings");
+        assert!(cleared < created);
     }
 
     // -----------------------------------------------------------------

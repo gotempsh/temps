@@ -81,21 +81,24 @@ impl Fixture {
         default_role: &str,
     ) -> oidc_providers::Model {
         self.service
-            .create_provider(CreateOidcProviderRequest {
-                name: name.to_string(),
-                issuer_url: format!("{ISSUER}/{name}"),
-                client_id: "console".to_string(),
-                client_secret: "console-secret".into(),
-                scopes: "openid email profile".to_string(),
-                jit_provisioning: true,
-                enabled: true,
-                template: "generic".to_string(),
-                group_claim: "groups".to_string(),
-                role_claim: "roles".to_string(),
-                default_role: default_role.to_string(),
-                trust_idp_email: false,
-                confirm_privileged_roles,
-            })
+            .create_provider(
+                CreateOidcProviderRequest {
+                    name: name.to_string(),
+                    issuer_url: format!("{ISSUER}/{name}"),
+                    client_id: "console".to_string(),
+                    client_secret: "console-secret".into(),
+                    scopes: "openid email profile".to_string(),
+                    jit_provisioning: true,
+                    enabled: true,
+                    template: "generic".to_string(),
+                    group_claim: "groups".to_string(),
+                    role_claim: "roles".to_string(),
+                    default_role: default_role.to_string(),
+                    trust_idp_email: false,
+                    confirm_privileged_roles,
+                },
+                &temps_core::Clearance::Settled,
+            )
             .await
             .unwrap()
     }
@@ -110,6 +113,7 @@ impl Fixture {
                 None,
                 vec![role],
                 false,
+                &temps_core::Clearance::Settled,
             )
             .await
             .unwrap();
@@ -726,7 +730,7 @@ async fn resetting_the_link_unbinds_the_user_ends_their_sessions_and_lets_them_l
 
     let reset = fx
         .service
-        .reset_user_sso_link(account.id, provider.id)
+        .reset_user_sso_link(account.id, provider.id, &Clearance::Settled)
         .await
         .unwrap();
 
@@ -803,7 +807,7 @@ async fn link_decisions_refuse_a_missing_or_deleted_user_or_provider() {
         .unwrap();
 
     assert!(matches!(
-        fx.service.reset_user_sso_link(i32::MAX, provider.id).await,
+        fx.service.reset_user_sso_link(i32::MAX, provider.id, &Clearance::Settled).await,
         Err(OidcError::UserNotFound { user_id }) if user_id == i32::MAX
     ));
     assert!(matches!(
@@ -811,7 +815,7 @@ async fn link_decisions_refuse_a_missing_or_deleted_user_or_provider() {
         Err(OidcError::UserNotFound { user_id }) if user_id == i32::MAX
     ));
     assert!(matches!(
-        fx.service.reset_user_sso_link(account.id, provider.id).await,
+        fx.service.reset_user_sso_link(account.id, provider.id, &Clearance::Settled).await,
         Err(OidcError::UserDeleted { user_id }) if user_id == account.id
     ));
     assert!(matches!(
@@ -819,7 +823,7 @@ async fn link_decisions_refuse_a_missing_or_deleted_user_or_provider() {
         Err(OidcError::UserDeleted { user_id }) if user_id == account.id
     ));
     assert!(matches!(
-        fx.service.reset_user_sso_link(active.id, i32::MAX).await,
+        fx.service.reset_user_sso_link(active.id, i32::MAX, &Clearance::Settled).await,
         Err(OidcError::ProviderNotFound { provider_id }) if provider_id == i32::MAX
     ));
     assert!(matches!(
@@ -953,7 +957,7 @@ async fn role_sync_does_not_raise_an_existing_user_until_an_admin_confirms() {
     let request_id = first_request_id(&fx, account.id).await;
     let confirmed = fx
         .service
-        .confirm_role_elevation(account.id, request_id)
+        .confirm_role_elevation(account.id, request_id, &Clearance::Settled)
         .await
         .unwrap();
     assert_eq!(confirmed.sessions_revoked, 1);
@@ -1124,7 +1128,7 @@ async fn a_sign_in_racing_a_link_reset_keeps_no_session() {
     assert!(fx.token_exists("bound-token").await);
 
     fx.service
-        .reset_user_sso_link(account.id, provider.id)
+        .reset_user_sso_link(account.id, provider.id, &Clearance::Settled)
         .await
         .unwrap();
     // The very same identity links again under the decision the reset
@@ -1308,7 +1312,7 @@ async fn a_password_change_racing_a_link_reset_does_not_survive_it() {
 
     // The check committed first: the reset clears what it let through.
     fx.service
-        .reset_user_sso_link(account.id, provider.id)
+        .reset_user_sso_link(account.id, provider.id, &Clearance::Settled)
         .await
         .unwrap();
     let after_reset = fx.reload(account.id).await;
@@ -1373,7 +1377,7 @@ async fn a_link_reset_leaves_other_password_tokens_alone() {
         .await;
 
     fx.service
-        .reset_user_sso_link(account.id, provider.id)
+        .reset_user_sso_link(account.id, provider.id, &Clearance::Settled)
         .await
         .unwrap();
 

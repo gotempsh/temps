@@ -16,7 +16,7 @@
 //! not using it and keeps its own owner-or-admin rule.
 
 use super::*;
-use temps_auth::{AuthContext, Permission};
+use temps_auth::{AuthContext, Permission, RequestAuthority};
 use temps_entities::git_provider_connections::GitConnectionScope;
 use temps_entities::users;
 
@@ -55,6 +55,25 @@ impl ConnectionCaller {
             user_id: auth.user_id(),
             may_read: auth.has_permission(&Permission::GitRepositoriesRead),
             may_write: auth.has_permission(&Permission::GitRepositoriesWrite),
+        }
+    }
+
+    /// The caller, or for an approved change the person who asked for it
+    /// (ADR-136): the approver, who runs it, lends neither their own
+    /// connections nor their permissions. A request with no account behind it
+    /// uses none.
+    pub fn from_authority(authority: RequestAuthority<'_>) -> Self {
+        match authority {
+            RequestAuthority::Caller(auth) => Self::from_auth(auth),
+            RequestAuthority::Requester(approved) => {
+                let requester = approved.requested_by();
+                let may = |permission| requester.is_some() && authority.has_permission(permission);
+                Self {
+                    user_id: requester.unwrap_or_default(),
+                    may_read: may(&Permission::GitRepositoriesRead),
+                    may_write: may(&Permission::GitRepositoriesWrite),
+                }
+            }
         }
     }
 
@@ -661,6 +680,69 @@ pub(super) mod tests {
         let from_member = ConnectionCaller::from_auth(&member);
         assert!(from_member.may(ConnectionAccess::Write));
         assert_eq!(from_member.user_id(), TEAMMATE);
+    }
+
+    /// ADR-136: an approved change runs with the approver's authority, which
+    /// says nothing about the connections of whoever asked for it.
+    #[test]
+    fn an_approved_change_uses_its_requesters_connections_not_the_approvers() {
+        let approver = AuthContext::new_session(
+            users::Model {
+                id: OWNER,
+                ..test_user()
+            },
+            temps_auth::Role::Admin,
+        );
+        let asked_with = |permissions: &[Permission]| {
+            temps_core::ApprovedChange::new(41, "change_project_source")
+                .with_requested_by(Some(TEAMMATE))
+                .with_requester_rights(temps_core::RequesterRights {
+                    administers: false,
+                    permissions: permissions.iter().map(ToString::to_string).collect(),
+                })
+        };
+        let caller = |approved: &temps_core::ApprovedChange| {
+            ConnectionCaller::from_authority(RequestAuthority::of(&approver, Some(approved)))
+        };
+        let approvers_own = connection_fixture(9, Some(OWNER));
+        let requesters_own = connection_fixture(10, Some(TEAMMATE));
+
+        let reader = caller(&asked_with(&[Permission::GitRepositoriesRead]));
+        assert_eq!(reader.user_id(), TEAMMATE);
+        assert_eq!(
+            decide_connection_access(&approvers_own, &reader, ConnectionAccess::Read),
+            Err(ConnectionRefusal::NotShared),
+            "approving does not lend the approver's own connection"
+        );
+        assert_eq!(
+            decide_connection_access(&requesters_own, &reader, ConnectionAccess::Read),
+            Ok(ConnectionGrant::Owner)
+        );
+        assert_eq!(
+            decide_connection_access(&requesters_own, &reader, ConnectionAccess::Write),
+            Err(ConnectionRefusal::MissingPermission(
+                Permission::GitRepositoriesWrite
+            ))
+        );
+
+        // Nobody is recorded behind the request: nothing is theirs.
+        let unnamed = temps_core::ApprovedChange::new(41, "change_project_source")
+            .with_requester_rights(temps_core::RequesterRights {
+                administers: true,
+                permissions: vec![Permission::GitRepositoriesRead.to_string()],
+            });
+        let mut shared = connection_fixture(11, Some(OWNER));
+        shared.scope = GitConnectionScope::Team;
+        assert!(
+            decide_connection_access(&shared, &caller(&unnamed), ConnectionAccess::Read).is_err()
+        );
+
+        // A request of the approver's own is theirs as before.
+        let own = ConnectionCaller::from_authority(RequestAuthority::of(&approver, None));
+        assert_eq!(
+            decide_connection_access(&approvers_own, &own, ConnectionAccess::Write),
+            Ok(ConnectionGrant::Owner)
+        );
     }
 
     pub(crate) fn test_user() -> users::Model {

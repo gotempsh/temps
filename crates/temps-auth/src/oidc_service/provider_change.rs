@@ -54,12 +54,13 @@ use temps_entities::{
 
 use super::{
     normalize_claim_name, normalize_issuer_url, normalize_scopes, normalize_template,
-    parse_sso_role, OidcService,
+    parse_sso_role, provider_fingerprint, OidcService,
 };
 use crate::auth_service::get_settings_on;
 use crate::oidc_errors::OidcError;
 use crate::oidc_types::UpdateOidcProviderRequest;
 use crate::user_service::{lock_admin_removals, PRIVILEGED_ROLE_NAMES};
+use temps_core::Clearance;
 
 /// What the caller of [`OidcService::update_provider`] may change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -233,7 +234,7 @@ async fn lock_provider_users<C: ConnectionTrait>(
 
 /// The users `provider_id` signs in: those with an identity bound there, and
 /// those whose last sign-in there only `users` records.
-fn provider_users(provider_id: i32) -> Condition {
+pub(crate) fn provider_users(provider_id: i32) -> Condition {
     Condition::any()
         .add(users::Column::OidcProviderId.eq(provider_id))
         .add(users::Column::Id.in_subquery(linked_user_ids(provider_id)))
@@ -361,15 +362,72 @@ pub(super) async fn unlink_provider<C: ConnectionTrait>(
     Ok(ended)
 }
 
+/// SECURITY: an edit that decides who can sign in or with what role needs
+/// [`ProviderEditAuthority::SignInRules`].
+fn refuse_beyond_authority(
+    before: &oidc_providers::Model,
+    after: &oidc_providers::Model,
+    authority: ProviderEditAuthority,
+) -> Result<(), OidcError> {
+    let rules = sign_in_rules_changed(before, after);
+    if authority == ProviderEditAuthority::LabelsOnly && !rules.is_empty() {
+        return Err(OidcError::ProviderEditNeedsUsersManage {
+            provider_id: before.id,
+            fields: rules.join(", "),
+        });
+    }
+    Ok(())
+}
+
+/// Refuse an edit after which `after` vouches for other people when it would
+/// leave no administrator able to sign in, or unlinks `linked_users` that the
+/// request did not accept.
+async fn refuse_unlinking<C: ConnectionTrait>(
+    conn: &C,
+    after: &oidc_providers::Model,
+    linked_users: u64,
+    unlink_accepted: bool,
+) -> Result<(), OidcError> {
+    let provider_id = after.id;
+    let held_admins = if after.confirm_privileged_roles {
+        users::Entity::find()
+            .filter(provider_users(provider_id))
+            .filter(users::Column::DeletedAt.is_null())
+            .filter(users::Column::Id.in_subquery(holders_of(&PRIVILEGED_ROLE_NAMES)))
+            .count(conn)
+            .await?
+    } else {
+        0
+    };
+    if held_admins > 0 && !an_admin_signs_in_without(conn, provider_id).await? {
+        return Err(OidcError::ProviderEditLocksOutAdmins { provider_id });
+    }
+    if linked_users > 0 && !unlink_accepted {
+        return Err(OidcError::ProviderEditUnlinksUsers {
+            provider_id,
+            linked_users,
+            held_admins,
+        });
+    }
+    Ok(())
+}
+
 impl OidcService {
     /// Save an edit and end what it takes back, in one transaction holding
     /// the provider row exclusively: a sign-in or a role confirmation racing
     /// it either finished first, and is undone here, or sees the edit.
+    ///
+    /// `clearance` is what the second-person gate answered, confirmed on the
+    /// locked row: an approved edit is refused when the provider is not the
+    /// one the approver read about, so it never undoes a change made since,
+    /// above all a disable; one nobody was asked about is refused when
+    /// approvals are on by now.
     pub async fn update_provider(
         &self,
         provider_id: i32,
         request: UpdateOidcProviderRequest,
         authority: ProviderEditAuthority,
+        clearance: &Clearance,
     ) -> Result<ProviderUpdate, OidcError> {
         let txn = self.db.begin().await?;
         let before = oidc_providers::Entity::find_by_id(provider_id)
@@ -400,13 +458,7 @@ impl OidcService {
         }
         // Decided on the locked row, so what counts as a change is what this
         // edit really changes, whatever the client sent along.
-        let rules = sign_in_rules_changed(&before, &after);
-        if authority == ProviderEditAuthority::LabelsOnly && !rules.is_empty() {
-            return Err(OidcError::ProviderEditNeedsUsersManage {
-                provider_id,
-                fields: rules.join(", "),
-            });
-        }
+        refuse_beyond_authority(&before, &after, authority)?;
 
         let ended = if !vouches_for_same_people(&before, &after) {
             // Counted under the exclusive lock, which every sign-in that
@@ -414,26 +466,7 @@ impl OidcService {
             // users' own locks come before the one on the admin role, the
             // order every path that takes an administrator away uses.
             let linked_users = lock_provider_users(&txn, provider_id).await?.len() as u64;
-            let held_admins = if after.confirm_privileged_roles {
-                users::Entity::find()
-                    .filter(provider_users(provider_id))
-                    .filter(users::Column::DeletedAt.is_null())
-                    .filter(users::Column::Id.in_subquery(holders_of(&PRIVILEGED_ROLE_NAMES)))
-                    .count(&txn)
-                    .await?
-            } else {
-                0
-            };
-            if held_admins > 0 && !an_admin_signs_in_without(&txn, provider_id).await? {
-                return Err(OidcError::ProviderEditLocksOutAdmins { provider_id });
-            }
-            if linked_users > 0 && !unlink_accepted {
-                return Err(OidcError::ProviderEditUnlinksUsers {
-                    provider_id,
-                    linked_users,
-                    held_admins,
-                });
-            }
+            refuse_unlinking(&txn, &after, linked_users, unlink_accepted).await?;
             unlink_provider(&txn, provider_id).await?
         } else if before.enabled && !after.enabled {
             // An administrator disabling a provider in an incident expects
@@ -443,6 +476,10 @@ impl OidcService {
         } else {
             ProviderAccessEnded::default()
         };
+        temps_entities::approval_settings::confirm::<_, OidcError>(clearance, &txn, || {
+            provider_fingerprint(&before)
+        })
+        .await?;
         let active: oidc_providers::ActiveModel = after.into();
         let provider = active.reset_all().update(&txn).await?;
         txn.commit().await?;
@@ -459,6 +496,40 @@ impl OidcService {
             );
         }
         Ok(ProviderUpdate { provider, ended })
+    }
+
+    /// Refuse now what [`Self::update_provider`] would refuse about this edit
+    /// of `before`. An edit that waits for a second person is checked before
+    /// it is recorded: otherwise whoever asked would never be told that it
+    /// unlinks people, and the approver would approve a request that fails.
+    /// The write checks everything again under its locks.
+    pub async fn check_update(
+        &self,
+        before: &oidc_providers::Model,
+        request: UpdateOidcProviderRequest,
+        authority: ProviderEditAuthority,
+    ) -> Result<(), OidcError> {
+        if before.managed_by_cloud {
+            return Err(OidcError::ManagedByCloudEdit {
+                provider_id: before.id,
+                name: before.name.clone(),
+            });
+        }
+        let unlink_accepted = request.unlink_users == Some(true);
+        let after = self.apply_edit(before, request)?;
+        refuse_beyond_authority(before, &after, authority)?;
+        let db = self.db.as_ref();
+        if after.issuer_url != before.issuer_url {
+            Self::assert_issuer_not_shadowing_managed_cloud_provider(db, &after.issuer_url).await?;
+        }
+        if !vouches_for_same_people(before, &after) {
+            let linked_users = users::Entity::find()
+                .filter(provider_users(before.id))
+                .count(db)
+                .await?;
+            refuse_unlinking(db, &after, linked_users, unlink_accepted).await?;
+        }
+        Ok(())
     }
 
     /// `before` with `request` applied, normalized the way

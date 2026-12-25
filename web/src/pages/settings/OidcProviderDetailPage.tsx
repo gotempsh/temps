@@ -13,14 +13,14 @@ import type {
   OidcProviderResponse,
   OidcProviderUserResponse,
   OidcTestConnectionResponse,
+  UpdateOidcProviderRequest,
 } from '@/api/client/types.gen'
 import { OidcProviderForm } from '@/components/settings/OidcProviderForm'
 import { OidcRoleMappingsCard } from '@/components/settings/OidcRoleMappingsCard'
 import {
   getOidcRedirectUri,
   isOidcEditFormValid,
-  oidcProviderUpdateBody,
-  type OidcProviderUpdateBody,
+  oidcProviderUpdate,
   problemMessage,
   providerToFormValues,
   type UsersToUnlink,
@@ -58,6 +58,7 @@ import {
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
 import { usePageTitle } from '@/hooks/usePageTitle'
+import { isApprovalRequired } from '@/lib/approvals'
 import { saveWithVerificationRetry } from '@/lib/sensitiveActionProblem'
 import {
   keepPreviousData,
@@ -112,7 +113,7 @@ export function OidcProviderDetailPage() {
   // administrator accepts that or not.
   const [unlinkingSave, setUnlinkingSave] = useState<{
     providerId: number
-    body: OidcProviderUpdateBody
+    body: UpdateOidcProviderRequest
     onSaved: () => void
     unlinks: UsersToUnlink
   } | null>(null)
@@ -145,9 +146,10 @@ export function OidcProviderDetailPage() {
     // Replaces the app-wide error toast. On this page each save answers its
     // own refusal: identity verification, the unlink question or a toast.
     // Those handlers do not run once the page is left, and nobody is there to
-    // be asked, so then any refusal is announced here.
+    // be asked, so then any refusal is announced here. A save held for a
+    // second person is not one, and the app-wide notice already says so.
     onError: (error) => {
-      if (onPage.current) return
+      if (onPage.current || isApprovalRequired(error)) return
       toast.error('The SSO provider was not saved', {
         description: problemMessage(error, 'Open the provider and try again.'),
       })
@@ -170,7 +172,7 @@ export function OidcProviderDetailPage() {
   // save that needed verification still moves the editor's baseline.
   const saveProvider = saveWithVerificationRetry<{
     path: { provider_id: number }
-    body: OidcProviderUpdateBody
+    body: UpdateOidcProviderRequest
   }>(
     updateProvider.mutate,
     handleSensitiveActionError,
@@ -411,7 +413,7 @@ function ProviderEditor({
   provider: OidcProviderResponse
   redirectUri: string
   /** `onSaved` runs once the server has stored `body`. */
-  onSave: (body: OidcProviderUpdateBody, onSaved: () => void) => void
+  onSave: (body: UpdateOidcProviderRequest, onSaved: () => void) => void
   saving: boolean
   onTest: () => void
   testing: boolean
@@ -437,7 +439,7 @@ function ProviderEditor({
     const saved = form
     // Once stored, what was saved is the new baseline: changing the policy
     // back afterwards is a change again.
-    onSave(oidcProviderUpdateBody(form, loaded), () => setLoaded(saved))
+    onSave(oidcProviderUpdate(form, loaded), () => setLoaded(saved))
   }
 
   return (

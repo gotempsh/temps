@@ -129,6 +129,10 @@ pub enum OidcError {
     )]
     ProviderRevokedDuringLogin { provider_id: i32 },
 
+    /// What the second-person gate answered no longer holds at the write.
+    #[error(transparent)]
+    Clearance(#[from] temps_core::ClearanceRefused),
+
     /// The user's single sign-on link was reset while this sign-in was in
     /// flight, so the credential it had just issued (session, MFA challenge
     /// or required password change) was discarded again before the cookie
@@ -394,6 +398,7 @@ impl From<OidcError> for Problem {
                     .with_title("Issuer Matches Managed Provider")
                     .with_detail(err.to_string())
             }
+            OidcError::Clearance(refused) => refused.into(),
             OidcError::IdentityMismatch {
                 user_id,
                 provider_id,

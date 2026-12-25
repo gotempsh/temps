@@ -23,6 +23,7 @@ use sea_orm::{
 };
 use serde::Serialize;
 use temps_core::docker_socket_grant::DeployCaller;
+use temps_entities::approval_settings::ConfirmError;
 use temps_entities::{
     git_provider_connections, project_group_members, project_groups, projects, repositories,
     source_type::SourceType,
@@ -568,7 +569,7 @@ impl GroupRepositoryService {
             }
         };
         self.projects
-            .update_git_settings(
+            .update_git_settings_checked(
                 project.id,
                 Some(connection),
                 repo.main_branch.clone(),
@@ -581,6 +582,11 @@ impl GroupRepositoryService {
                 Some(is_public),
                 None,
                 caller,
+                temps_projects::GitSourceGrant::trusted(),
+                // A group's change cannot be held, so its handler only lets
+                // it through while nobody has to be asked; the project's own
+                // write asks that again in its transaction (ADR-136).
+                &temps_projects::services::SourceCheck::ApprovalsOff,
             )
             .await
             .map_err(|source| ProjectGroupError::ServiceGit {
@@ -844,6 +850,24 @@ impl GroupRepositoryService {
                 authorized_follower_ids,
             )
             .await?;
+            if !locked.followers.is_empty() {
+                // Approvals turned on since the request was checked: refused
+                // here for the whole group, not member by member below.
+                temps_entities::approval_settings::confirm::<_, ConfirmError>(
+                    &temps_core::Clearance::NotAsked {
+                        action: "change_project_source",
+                    },
+                    &txn,
+                    String::new,
+                )
+                .await
+                .map_err(|error| match error {
+                    ConfirmError::Refused(refused) => ProjectGroupError::Clearance(refused),
+                    ConfirmError::Database(source) => ProjectGroupError::db(format!(
+                        "reading the approval settings for project group {group_id}"
+                    ))(source),
+                })?;
+            }
             if let (Some(reader), Some(connection_id)) = (reader, repo.git_provider_connection_id) {
                 if !keeps_repository(
                     &locked.group,
@@ -1967,6 +1991,59 @@ pub(crate) mod tests {
             assert_eq!(project.main_branch, "main");
         }
         assert_eq!(following(&conn, group.id).await, vec![9401, 9402]);
+    }
+
+    /// ADR-136: a group's repository is written to every project that follows
+    /// it, which is refused while approvals are on. They were off when the
+    /// request was checked.
+    #[tokio::test]
+    async fn approvals_turned_on_meanwhile_refuse_the_whole_group_only_while_it_has_followers() {
+        let Ok(db) = TestDatabase::with_migrations().await else {
+            eprintln!("Docker/TimescaleDB unavailable, skipping repository test");
+            return;
+        };
+        let conn = db.connection_arc();
+        let Some(repos) = repository_service(conn.clone()).await else {
+            return;
+        };
+        let followed = group_with_followers(&conn, "Followed", &[9421], &[9421]).await;
+        let alone = group_with_followers(&conn, "Alone", &[9422], &[]).await;
+        conn.execute_unprepared("UPDATE approval_settings SET enabled = true")
+            .await
+            .expect("turn approvals on");
+        let authorized: HashSet<i32> = [9421].into_iter().collect();
+        let caller = DeployCaller::from_instance_admin(true);
+
+        let refused = repos
+            .apply_repository(
+                followed.id,
+                &main_branch_repository(),
+                &authorized,
+                caller,
+                None,
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(ProjectGroupError::Clearance(_))),
+            "{refused:?}"
+        );
+        assert_eq!(
+            branch_of(&conn, followed.id).await.as_deref(),
+            Some("develop")
+        );
+
+        // With nobody following, no project's source changes.
+        repos
+            .apply_repository(
+                alone.id,
+                &main_branch_repository(),
+                &HashSet::new(),
+                caller,
+                None,
+            )
+            .await
+            .expect("only the group's own row changes");
+        assert_eq!(branch_of(&conn, alone.id).await.as_deref(), Some("main"));
     }
 
     #[tokio::test]

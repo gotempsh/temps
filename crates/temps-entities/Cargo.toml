@@ -22,5 +22,8 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 utoipa = { workspace = true }
 
+[dev-dependencies]
+tokio = { workspace = true }
+
 [lints]
 workspace = true

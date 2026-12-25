@@ -19,15 +19,15 @@ use axum::http::StatusCode;
 use axum::{Extension, Json};
 use serde::{Deserialize, Serialize};
 use temps_core::problemdetails::{new as problem_new, Problem};
-use temps_core::{AuditContext, RequestMetadata, SensitiveAction, UtcDateTime};
+use temps_core::{ApprovedChange, AuditContext, RequestMetadata, SensitiveAction, UtcDateTime};
 use tracing::{error, info};
 use utoipa::ToSchema;
 
 use crate::context::{AuthContext, AuthSource};
-use crate::handlers::authorize_admin_target;
+use crate::handlers::{account_approval, authorize_admin_target};
 use crate::sso_audit::{SsoLinkAllowedAudit, SsoLinkResetAudit};
 use crate::state::AuthState;
-use crate::RequireAuth;
+use crate::{HeldTarget, RequireAuth};
 
 /// One identity the caller signs in with.
 #[derive(Debug, Serialize, ToSchema)]
@@ -258,7 +258,8 @@ pub(crate) async fn allow_own_sso_link(
 /// password, second factor, roles and API keys are left alone.
 ///
 /// Gated exactly like `DELETE /users/{user_id}/mfa`: `users:manage`, not on
-/// yourself, and a recent step-up for an MFA-enrolled administrator.
+/// yourself, and a recent step-up for an MFA-enrolled administrator. While
+/// approvals are on it waits for a second person.
 #[utoipa::path(
     tag = "Users",
     delete,
@@ -267,9 +268,9 @@ pub(crate) async fn allow_own_sso_link(
     responses(
         (status = 200, description = "Identity unlinked and the user's sessions revoked", body = ResetUserSsoLinkResponse),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "users:manage required, or attempted to reset your own link"),
+        (status = 403, description = "users:manage required, attempted to reset your own link, or a second person must approve it first (`APPROVAL_REQUIRED`)"),
         (status = 404, description = "User or provider not found"),
-        (status = 409, description = "User is deleted"),
+        (status = 409, description = "User is deleted, an approved reset no longer matches the account or the provider it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again; nothing was changed"),
         (status = 428, description = "Recent identity verification (step-up) required"),
         (status = 500, description = "Internal server error")
     ),
@@ -283,7 +284,9 @@ pub(crate) async fn reset_user_sso_link(
     State(app_state): State<Arc<AuthState>>,
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
+    approved: Option<Extension<ApprovedChange>>,
     Path((user_id, provider_id)): Path<(i32, i32)>,
+    held: HeldTarget,
 ) -> Result<Json<ResetUserSsoLinkResponse>, Problem> {
     // `users:manage` gate (+ no self-target) lives in authorize_admin_target.
     if let Err(denied) = authorize_admin_target(&auth, user_id) {
@@ -296,10 +299,20 @@ pub(crate) async fn reset_user_sso_link(
         return Err(temps_core::error_builder::forbidden().build());
     }
 
-    crate::require_sensitive_action(
-        app_state.sensitive_action_authorizer.as_ref(),
-        &auth,
-        SensitiveAction::ResetUserSsoLink { user_id },
+    let (target, provider) = app_state
+        .oidc_service
+        .link_to_reset(user_id, provider_id)
+        .await?;
+    let clearance = account_approval::require_for_link_reset(
+        account_approval::Call {
+            gate: &app_state.approval_gate,
+            auth: &auth,
+            metadata: &metadata,
+            approved: approved.as_deref(),
+            held: held.without_body(),
+        },
+        &target,
+        &provider,
     )
     .await?;
 
@@ -315,7 +328,7 @@ pub(crate) async fn reset_user_sso_link(
         async move {
             let reset = app_state
                 .oidc_service
-                .reset_user_sso_link(user_id, provider_id)
+                .reset_user_sso_link(user_id, provider_id, &clearance)
                 .await?;
             info!(
                 "Admin {admin_id} reset the single sign-on link of user {user_id} at provider {provider_id} ({} identity(ies) removed, {} session(s) revoked)",

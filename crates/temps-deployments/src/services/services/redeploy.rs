@@ -407,6 +407,8 @@ impl DeploymentService {
                         commit,
                         rollback_from_deployment_id: None,
                         recovery_of_deployment_id,
+                        // Temps moves what already runs there.
+                        clearance: temps_core::QueuedClearance::Settled,
                     },
                 )
                 .await

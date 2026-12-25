@@ -22,6 +22,8 @@
 //!   runtime that holds them
 //! - `guards`: the Docker-socket grant and external-hosting checks every deploy
 //!   path runs
+//! - `generation_lock`: the environment lock a deployment is inserted under,
+//!   and the second person a deployment started by hand may need by then
 //! - `trigger`: manual pipeline and image deployment triggers
 //! - `redeploy`: redeploys from the recorded source, node drain and failover
 //!   planning
@@ -76,6 +78,7 @@ mod drain_plan;
 mod error;
 mod failover_recovery;
 mod failover_return;
+mod generation_lock;
 mod guards;
 mod images;
 mod lifecycle;
@@ -97,48 +100,15 @@ pub use domains::ComposePublicUrlContext;
 pub use error::DeploymentError;
 pub use failover_recovery::RecoveryPlacement;
 pub use failover_return::{CapacityRestore, ReturnedReplica};
+pub(crate) use generation_lock::{
+    insert_deployment_with_generation_lock, lock_environment_for_deployment_generation,
+    lock_environment_to_deploy, refuse_unasked, DeploymentInsertError, NOBODY_ASKED,
+};
 pub use queries::{is_uploaded_source, RepoReference, SourceUploadRequestMatch};
 pub use redeploy::{RedeploySource, MAX_REDEPLOY_PLAN_BATCH};
+pub(crate) use reuse::rebuild_state;
 pub(crate) use route_confirm::wait_for_separate_proxies;
 pub use route_confirm::{PROXY_ROUTE_APPLY_TIMEOUT, ROUTE_REMOVAL_CONFIRM_TIMEOUT};
-
-/// Lock the environment row that orders deployment generations. All code paths
-/// that insert a deployment must take this lock before assigning `created_at`
-/// and inserting, so failover recovery can reliably detect newer user work.
-pub(crate) async fn lock_environment_for_deployment_generation(
-    transaction: &DatabaseTransaction,
-    project_id: i32,
-    environment_id: i32,
-) -> Result<environments::Model, DbErr> {
-    environments::Entity::find_by_id(environment_id)
-        .filter(environments::Column::ProjectId.eq(project_id))
-        .filter(environments::Column::DeletedAt.is_null())
-        .lock(sea_orm::sea_query::LockType::Update)
-        .one(transaction)
-        .await?
-        .ok_or_else(|| {
-            DbErr::RecordNotFound(format!(
-                "environment {environment_id} for project {project_id} was not found or is deleted"
-            ))
-        })
-}
-
-/// Insert a deployment under the shared environment generation lock.
-pub(crate) async fn insert_deployment_with_generation_lock(
-    db: &temps_database::DbConnection,
-    project_id: i32,
-    environment_id: i32,
-    mut deployment: deployments::ActiveModel,
-) -> Result<deployments::Model, DbErr> {
-    let transaction = db.begin().await?;
-    lock_environment_for_deployment_generation(&transaction, project_id, environment_id).await?;
-    let generation_time = chrono::Utc::now();
-    deployment.created_at = Set(generation_time);
-    deployment.updated_at = Set(generation_time);
-    let deployment = deployment.insert(&transaction).await?;
-    transaction.commit().await?;
-    Ok(deployment)
-}
 
 struct PipelineTriggerOptions {
     caller: temps_core::docker_socket_grant::DeployCaller,
@@ -147,6 +117,8 @@ struct PipelineTriggerOptions {
     commit: Option<String>,
     rollback_from_deployment_id: Option<i32>,
     recovery_of_deployment_id: Option<i32>,
+    /// What the approval gate answered, for the queue's consumer to confirm.
+    clearance: temps_core::QueuedClearance,
 }
 
 /// True only for a Postgres unique-constraint violation (SQLSTATE 23505).

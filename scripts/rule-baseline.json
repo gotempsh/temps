@@ -72,7 +72,7 @@
     },
     "temps-auth": {
       "lazy_error_variants": 28,
-      "unguarded_require_auth": 8,
+      "unguarded_require_auth": 6,
       "functions_over_300_lines": 1
     },
     "temps-authz": {
@@ -128,7 +128,7 @@
     "temps-deployments": {
       "handler_db_access": 2,
       "lazy_error_variants": 31,
-      "anyhow_in_library": 28,
+      "anyhow_in_library": 26,
       "files_over_3000_lines": 2,
       "functions_over_300_lines": 18
     },
