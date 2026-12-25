@@ -228911,6 +228911,9 @@
           "409": {
             "description": "Another account already uses that email address, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again"
           },
+          "428": {
+            "description": "This installation asks for the second factor before changing somebody's email address (`STEP_UP_REQUIRED`)"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -228963,7 +228966,7 @@
             "description": "User not found"
           },
           "409": {
-            "description": "User is deleted, has no MFA enrolled, or is the only administrator who can sign in, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again"
+            "description": "User is deleted, has no MFA enrolled, or is the only administrator who has MFA while require_mfa_for_all_users and require_mfa_for_admins are on, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again"
           },
           "428": {
             "description": "Recent identity verification (step-up) required"
@@ -229080,6 +229083,9 @@
           },
           "409": {
             "description": "The user's original email now belongs to another account, or cannot be recovered, or an approved change no longer matches the account it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again"
+          },
+          "428": {
+            "description": "This installation asks for the second factor before restoring a user (`STEP_UP_REQUIRED`)"
           },
           "500": {
             "description": "Internal server error"
