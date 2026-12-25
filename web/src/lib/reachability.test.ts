@@ -10,6 +10,7 @@ import type {
   SetupField,
 } from '@/api/client'
 import {
+  bestAddress,
   addressAccessLabel,
   applyValues,
   idList,
@@ -758,6 +759,35 @@ describe('private addresses (ADR 064 D5)', () => {
     expect(wayInLabel('private:homelab')).toBe('Private listener on homelab')
   })
 
+  test('an address for listed tailnet users is private too, and a public one comes first', () => {
+    const listed = address({
+      address: 'app.tailnet.example.com',
+      audience: 'tailnet_users',
+      network: 'Tailscale',
+      state: 'reachable',
+      way_in: 'private:homelab',
+      extent: 'network',
+    })
+    expect(
+      reachabilityHeadline(
+        environment({ state: 'reachable', addresses: [listed] })
+      )
+    ).toEqual({
+      kind: 'private',
+      address: 'app.tailnet.example.com',
+      url: 'https://app.tailnet.example.com',
+      network: 'Listed tailnet users',
+    })
+    const open = address({
+      address: 'app-production.example.com',
+      source: 'generated',
+      state: 'reachable',
+    })
+    expect(
+      bestAddress([{ ...listed, source: 'generated' }, open])?.address
+    ).toBe('app-production.example.com')
+  })
+
   test('Domains names the network a private address is for', () => {
     expect(audienceLabel({ audience: 'private', network: 'Tailscale' })).toBe(
       'Private: Tailscale only'
@@ -1077,5 +1107,98 @@ describe('what Temps will do, as answered', () => {
     ]) {
       expect(stepsWithAnswers(option, answers)).toBe(option.steps)
     }
+  })
+})
+
+describe('an address that only opens inside', () => {
+  const inside = (
+    extent: 'network' | 'this_computer',
+    overrides: Partial<AddressReachability> = {}
+  ) =>
+    address({
+      address: 'app.internal.example.com',
+      state: 'unknown',
+      extent,
+      internal: {
+        state: 'reachable',
+        extent,
+        url: 'http://app.internal.example.com:8080/',
+        reason: '',
+      },
+      ...overrides,
+    })
+
+  test('is where Visit goes, at the URL that opened', () => {
+    const lan = environment({ addresses: [inside('network')] })
+    expect(visitUrl(lan, 'http://app.localho.st', false)).toBe(
+      'http://app.internal.example.com:8080/'
+    )
+    // A public address still comes first.
+    const both = environment({
+      addresses: [
+        inside('network'),
+        address({ address: 'shop.example.com', state: 'reachable' }),
+      ],
+    })
+    expect(visitUrl(both, null, false)).toBe('https://shop.example.com')
+  })
+
+  test('is no link when it opens only on the server and the reader is elsewhere', () => {
+    const local = environment({
+      addresses: [
+        inside('this_computer', {
+          address: 'app.localho.st',
+          source: 'generated',
+        }),
+      ],
+    })
+    expect(visitUrl(local, 'http://app.localho.st:8080', false)).toBeUndefined()
+    expect(visitUrl(local, 'http://app.localho.st:8080', true)).toBe(
+      'http://app.internal.example.com:8080/'
+    )
+    // Nor before the check has answered.
+    expect(
+      visitUrl(undefined, 'http://app.localho.st:8080', false)
+    ).toBeUndefined()
+    expect(visitUrl(undefined, 'http://app.localho.st:8080', true)).toBe(
+      'http://app.localho.st:8080'
+    )
+  })
+
+  test('is the headline, unless an address lost the internet', () => {
+    expect(
+      reachabilityHeadline(environment({ addresses: [inside('network')] }))
+    ).toEqual({
+      kind: 'inside',
+      address: 'app.internal.example.com',
+      url: 'http://app.internal.example.com:8080/',
+      extent: 'network',
+    })
+    expect(
+      reachabilityHeadline(
+        environment({
+          addresses: [
+            inside('network', { lost_internet_at: '2026-12-01T10:00:00Z' }),
+          ],
+        })
+      )
+    ).toMatchObject({ kind: 'lost_internet', opens: 'network' })
+    // A private address that works does not make up for it; a public one does.
+    const lost = inside('network', { lost_internet_at: '2026-12-01T10:00:00Z' })
+    const headline = (audience: AddressReachability['audience']) =>
+      reachabilityHeadline(
+        environment({
+          addresses: [
+            lost,
+            address({
+              address: 'tools.example.com',
+              state: 'reachable',
+              audience,
+            }),
+          ],
+        })
+      ).kind
+    expect(headline('private')).toBe('lost_internet')
+    expect(headline('public')).toBe('public')
   })
 })

@@ -3,15 +3,21 @@
 
 import type { Command } from 'commander'
 import { requireAuth } from '../../config/store.js'
-import { setupClient, client } from '../../lib/api-client.js'
+import { setupClient, client, getWebUrl } from '../../lib/api-client.js'
+import {
+  environmentReachLabel,
+  environmentReachUrl,
+  isOnServerComputer,
+} from '../../lib/reachability-warning.js'
 import { requireProjectSlug } from '../../config/resolve-project.js'
 import {
   getProjectBySlug,
   getEnvironments,
+  getEnvironmentReachability,
   getLastDeployment,
   listContainers,
 } from '../../api/sdk.gen.js'
-import type { EnvironmentResponse, ProjectResponse } from '../../api/types.gen.js'
+import type { EnvironmentReachability, EnvironmentResponse, ProjectResponse } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { statusBadge } from '../../ui/table.js'
 import {
@@ -58,6 +64,19 @@ export function buildStatusJson(
       url: e.main_url,
       is_preview: e.is_preview,
     })),
+  }
+}
+
+/** The URL and Access lines, both about the same address. */
+export function environmentAccess(
+  mainUrl: string | null | undefined,
+  reach: Pick<EnvironmentReachability, 'addresses' | 'primary_address'> | undefined,
+  onServer: boolean
+): { url: string | null; label: string | null } {
+  if (!reach) return { url: mainUrl || null, label: null }
+  return {
+    url: environmentReachUrl(reach, mainUrl ?? '') || null,
+    label: environmentReachLabel(reach.addresses, onServer),
   }
 }
 
@@ -144,9 +163,21 @@ async function status(projectArg: string | undefined, options: StatusOptions): P
       keyValue('  Status', colors.muted('unable to fetch'))
     }
 
-    if (env.main_url) {
-      keyValue('  URL', colors.primary(env.main_url))
-    }
+    // Asked before the URL is printed: the address that opens may not be the
+    // stored one. Without an answer (the server did not judge it, or this
+    // account may not ask) the stored URL stands and nothing is claimed.
+    const reach = env.current_deployment_id
+      ? await getEnvironmentReachability({
+          client,
+          path: { project_id: projectData.id, environment_id: env.id },
+        }).then(
+          ({ data }) => data,
+          () => undefined
+        )
+      : undefined
+    const access = environmentAccess(env.main_url, reach, isOnServerComputer(getWebUrl()))
+    if (access.url) keyValue('  URL', colors.primary(access.url))
+    if (access.label) keyValue('  Access', access.label)
 
     // Fetch container status
     try {

@@ -32,6 +32,41 @@ pub enum AddressKind {
     Private,
 }
 
+/// How far away someone can be and still open an address, as far as Temps
+/// has checked. Ordered: a later value includes the earlier ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReachExtent {
+    /// Only on the computer Temps runs on (`localhost`, `localho.st`).
+    ThisComputer,
+    /// On the network the address is on: the server opened it there. Other
+    /// subnets and VPN clients are not checked.
+    Network,
+    /// From the internet.
+    Internet,
+}
+
+impl ReachExtent {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReachExtent::ThisComputer => "this_computer",
+            ReachExtent::Network => "network",
+            ReachExtent::Internet => "internet",
+        }
+    }
+
+    /// The stored value; `None` for one this version does not know.
+    pub fn parse(value: &str) -> Option<Self> {
+        [
+            ReachExtent::ThisComputer,
+            ReachExtent::Network,
+            ReachExtent::Internet,
+        ]
+        .into_iter()
+        .find(|extent| extent.as_str() == value)
+    }
+}
+
 /// The address every surface means by "the app's address".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct PrimaryAddress {
@@ -43,6 +78,14 @@ pub struct PrimaryAddress {
     /// `direct:<node>`, `private:<node>`).
     #[schema(example = "tunnel:homelab")]
     pub way_in: Option<String>,
+    /// Who can open it. An address that opens only on a network or on the
+    /// computer Temps runs on is the primary one while none is public.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extent: Option<ReachExtent>,
+    /// The URL Temps opened it at, for an address checked from this server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(example = "http://myapp.example.internal:8080")]
+    pub url: Option<String>,
 }
 
 /// D2: whether the preview domain can be reached at all.
@@ -216,13 +259,31 @@ pub struct ReachSummary {
     /// HTTPS itself, one that is missing or expired is the reason.
     #[schema(example = "No DNS record for myapp.example.com exists yet.")]
     pub reason: Option<String>,
+    /// Who can open the environment at its best address, as far as Temps
+    /// checked: `internet` when a public address is reachable, `network` or
+    /// `this_computer` when Temps opened one from its own server and none is
+    /// public. `None` when no address is known to open. `state` says nothing
+    /// about the last two: it is about the people each address is for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extent: Option<ReachExtent>,
+    /// How many of `total` are not counted in `reachable` but do open on
+    /// this server's network or on the computer Temps runs on.
+    #[serde(default)]
+    #[schema(example = 0)]
+    pub internal: u32,
+    /// One of the addresses was open from the internet and no longer is,
+    /// because DNS now points it inside a network. It is a break for its
+    /// visitors, even while `extent` says it opens on that network.
+    #[serde(default)]
+    pub lost_internet: bool,
 }
 
 /// What an environment's address is right now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct EnvironmentAddress {
     pub environment_id: i32,
-    /// `None` when no address is reachable, or Temps cannot tell.
+    /// `None` when no address is reachable, or Temps cannot tell. One that
+    /// opens only from this server's network counts: its `extent` says so.
     pub primary: Option<PrimaryAddress>,
     /// Set only when reachability reports that no address is reachable:
     /// nobody can open the environment. Never set while Temps is still
@@ -380,6 +441,16 @@ mod tests {
     }
 
     #[test]
+    fn extents_are_ordered_and_keep_their_stored_names() {
+        use ReachExtent::*;
+        assert!(ThisComputer < Network && Network < Internet);
+        for extent in [ThisComputer, Network, Internet] {
+            assert_eq!(ReachExtent::parse(extent.as_str()), Some(extent));
+        }
+        assert_eq!(ReachExtent::parse("galaxy"), None);
+    }
+
+    #[test]
     fn no_address_is_only_set_when_settled() {
         let mut address = EnvironmentAddress {
             environment_id: 1,
@@ -396,6 +467,8 @@ mod tests {
             address: "app.example.com".into(),
             kind: AddressKind::CustomDomain,
             way_in: None,
+            extent: None,
+            url: None,
         });
         assert!(!address.has_no_address());
     }

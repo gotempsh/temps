@@ -101,7 +101,9 @@ export function LastDeployment({
               {primaryUrl && <DeploymentUrlRow value={primaryUrl} />}
               {unavailableReason && (
                 <p className="text-xs text-muted-foreground">
-                  Nobody can open it yet: {unavailableReason}
+                  {deployment.environment.no_address_reason &&
+                    'Nobody can open it yet: '}
+                  {unavailableReason}
                 </p>
               )}
               {serviceUrls.map((route) => (

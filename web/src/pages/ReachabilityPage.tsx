@@ -37,6 +37,7 @@ import {
   listReachabilityRunsOptions,
 } from '@/api/client/@tanstack/react-query.gen'
 import { PageHeader } from '@/components/layout/PageContainer'
+import { ReachNow } from '@/components/reachability/ReachNow'
 import { ReachabilityRun } from '@/components/reachability/ReachabilityRun'
 import { ServePrivatelyAction } from '@/components/reachability/ServePrivatelyAction'
 import {
@@ -231,6 +232,7 @@ function ReachabilityFlow({
           </Button>
         }
       />
+      <ReachNow projectId={project.id} environmentId={environment.id} />
       {params.run !== null ? (
         <section aria-labelledby="run-heading" className="space-y-3">
           <h2 id="run-heading" className="text-lg font-semibold">

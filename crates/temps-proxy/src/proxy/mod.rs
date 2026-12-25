@@ -1293,6 +1293,16 @@ impl LoadBalancer {
         )
     }
 
+    /// Whether the request carries the mark of a probe that wants a visitor's
+    /// route. Anyone can send it: it counts only on a request
+    /// [`Self::authenticated_probe`] accepts.
+    fn asks_as_visitor(session: &PingoraSession) -> bool {
+        session
+            .req_header()
+            .headers
+            .contains_key(temps_core::probe_auth::AS_VISITOR_HEADER)
+    }
+
     fn expose_probe_markers(&self, session: &PingoraSession) -> bool {
         self.expose_platform_identity() || self.authenticated_probe(session)
     }
@@ -4806,6 +4816,7 @@ impl ProxyHttp for LoadBalancer {
         Self::CTX: Send + Sync,
     {
         upstream_request.remove_header(temps_core::probe_auth::HEADER);
+        upstream_request.remove_header(temps_core::probe_auth::AS_VISITOR_HEADER);
         // A 304 merges into the client's old 200 and retains omitted proxy
         // diagnostics. Request a full representation while hiding identity;
         // leave app response validators and write preconditions untouched.

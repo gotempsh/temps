@@ -5,6 +5,12 @@
 // audience (ADR 064 D3), and the small decisions the Make it reachable
 // page makes from a plan and a run (D4, ADR 069).
 
+import {
+  extentLabel,
+  isLocalOnlyAddress,
+  isOnServerComputer,
+  type ReachExtent,
+} from '@/lib/reach-summary'
 import type {
   AddressReachability,
   Decision,
@@ -21,12 +27,36 @@ import type {
 
 export type ReachabilityHeadline =
   | { kind: 'public'; address: string; url: string }
-  /** Reachable only from a private network: `network` is `Tailscale` or
-   * the range (ADR 064 D7). */
+  /** Not public, but Temps opened it from its own server. */
+  | {
+      kind: 'inside'
+      address: string
+      url: string
+      extent: 'network' | 'this_computer'
+    }
+  /** It was open from the internet and no longer is. `opens` is where it
+   * still does, if anywhere. */
+  | {
+      kind: 'lost_internet'
+      reason: string
+      opens: 'network' | 'this_computer' | null
+    }
+  /** Reachable only from a private network: `network` says for whom, as
+   * `Tailscale`, the range (ADR 064 D7) or the listed tailnet users. */
   | { kind: 'private'; address: string; url: string; network: string | null }
   | { kind: 'not_reachable'; reason: string; canFix: boolean }
   | { kind: 'unknown'; reason: string }
   | { kind: 'checking'; reason: string }
+
+/**
+ * Whether an address is for a private network only, whoever on it may use it.
+ * The same rule as the server's `Audience::is_private`.
+ */
+export function isPrivateAudience(
+  audience: AddressReachability['audience']
+): boolean {
+  return audience === 'private' || audience === 'tailnet_users'
+}
 
 /** The address a visitor opens, as a URL. */
 export function addressUrl(address: string): string {
@@ -51,9 +81,40 @@ export function bestAddress(
     reachable.find((a) => a.source === 'custom_domain') ??
     reachable.find((a) => a.source === 'environment_domain') ??
     reachable.find((a) => a.source === 'tunnel_host') ??
-    reachable.find((a) => a.audience !== 'private') ??
+    reachable.find((a) => !isPrivateAudience(a.audience)) ??
     reachable[0]
   )
+}
+
+/** An address that is not open from the internet and that Temps opened itself. */
+export type InsideAddress = Pick<AddressReachability, 'state' | 'extent'>
+
+/**
+ * Who opens an address that only opens inside, or `undefined` when it is
+ * public, or not known to open for anyone.
+ */
+export function insideExtent(
+  address: InsideAddress
+): 'network' | 'this_computer' | undefined {
+  if (address.state === 'reachable') return undefined
+  return address.extent === 'network' || address.extent === 'this_computer'
+    ? address.extent
+    : undefined
+}
+
+/** The best address that opens inside: the network's before this computer's. */
+export function bestInsideAddress(
+  addresses: AddressReachability[]
+): AddressReachability | undefined {
+  return (
+    addresses.find((a) => insideExtent(a) === 'network') ??
+    addresses.find((a) => insideExtent(a) === 'this_computer')
+  )
+}
+
+/** The URL that opened, for an address that opens inside. */
+export function insideUrl(address: AddressReachability): string {
+  return address.internal?.url ?? addressUrl(address.address)
 }
 
 /**
@@ -62,12 +123,15 @@ export function bestAddress(
  * Without one, a domain someone configured is still the place to go, since
  * it is where the app is meant to live. Once the check says nothing reaches
  * the environment, its generated address (`localho.st` with no ingress) leads
- * nowhere, so there is no Visit. Until the check answers, the environment's
- * own URL stands in.
+ * nowhere, so there is no Visit. An address that opens on the server's
+ * network is a place to go; one that opens only on the server's own computer
+ * is one from there. Until the check answers, the environment's own URL
+ * stands in, unless it cannot open from where the reader sits.
  */
 export function visitUrl(
   reachability: EnvironmentReachability | undefined,
-  mainUrl: string | null | undefined
+  mainUrl: string | null | undefined,
+  onServer: boolean = isOnServerComputer()
 ): string | undefined {
   if (reachability) {
     const best = bestAddress(
@@ -75,6 +139,9 @@ export function visitUrl(
       reachability.primary_address?.address
     )
     if (best) return addressUrl(best.address)
+    const inside = bestInsideAddress(reachability.addresses)
+    if (inside && (insideExtent(inside) === 'network' || onServer))
+      return insideUrl(inside)
     const configured =
       reachability.addresses.find((a) => a.source === 'custom_domain') ??
       reachability.addresses.find((a) => a.source === 'environment_domain') ??
@@ -82,7 +149,17 @@ export function visitUrl(
     if (configured) return addressUrl(configured.address)
     if (reachability.state === 'not_reachable') return undefined
   }
-  return mainUrl ?? undefined
+  if (!mainUrl || (!onServer && isLocalOnlyUrl(mainUrl))) return undefined
+  return mainUrl
+}
+
+/** Whether a URL opens only on the computer it is typed on. */
+export function isLocalOnlyUrl(url: string): boolean {
+  try {
+    return isLocalOnlyAddress(new URL(addressUrl(url)).hostname)
+  } catch {
+    return false
+  }
 }
 
 /** The header line: "Public at …" or "Not reachable yet — <reason>". */
@@ -93,18 +170,41 @@ export function reachabilityHeadline(
     reachability.addresses,
     reachability.primary_address?.address
   )
-  if (best?.audience === 'private')
+  const lost = reachability.addresses.find((a) => a.lost_internet_at)
+  const publicOpens = reachability.addresses.some(
+    (a) => a.state === 'reachable' && !isPrivateAudience(a.audience)
+  )
+  // A private address that works does not make up for a public one that broke.
+  if (lost && !publicOpens)
+    return {
+      kind: 'lost_internet',
+      reason: lost.reason,
+      opens: insideExtent(lost) ?? null,
+    }
+  if (best && isPrivateAudience(best.audience))
     return {
       kind: 'private',
       address: best.address,
       url: addressUrl(best.address),
-      network: best.network ?? null,
+      network:
+        best.audience === 'tailnet_users'
+          ? AUDIENCE_LABELS.tailnet_users
+          : (best.network ?? null),
     }
   if (best)
     return {
       kind: 'public',
       address: best.address,
       url: addressUrl(best.address),
+    }
+  const inside = bestInsideAddress(reachability.addresses)
+  const extent = inside && insideExtent(inside)
+  if (inside && extent)
+    return {
+      kind: 'inside',
+      address: inside.address,
+      url: insideUrl(inside),
+      extent,
     }
   if (reachability.state === 'checking')
     return { kind: 'checking', reason: reachability.summary }
@@ -173,9 +273,10 @@ export function wayInLabel(wayIn: string | null | undefined): string {
 export function addressAccessLabel(
   address: Pick<
     AddressReachability,
-    'audience' | 'network' | 'private_dns' | 'state' | 'way_in'
+    'audience' | 'network' | 'private_dns' | 'state' | 'way_in' | 'extent'
   >
 ): string {
+  if (insideExtent(address)) return 'Not open from the internet'
   const audience = audienceLabel(address)
   return address.state === 'unknown' && !address.way_in
     ? audience
@@ -203,6 +304,17 @@ export function isInternalAddress(
   return (
     address.state === 'unknown' && (address.private_dns?.ranges.length ?? 0) > 0
   )
+}
+
+/**
+ * How far an address reaches, as its badge says it: `undefined` when it is
+ * not known to open for anyone.
+ */
+export function addressExtentLabel(
+  address: InsideAddress,
+  onServer?: boolean
+): string | undefined {
+  return extentLabel(address.extent as ReachExtent | null | undefined, onServer)
 }
 
 /**

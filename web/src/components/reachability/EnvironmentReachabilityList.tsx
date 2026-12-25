@@ -33,8 +33,15 @@ import { Button } from '@/components/ui/button'
 import { CopyButton } from '@/components/ui/copy-button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { problemDetail } from '@/lib/api-problem'
-import { isLocalOnlyAddress } from '@/lib/reach-summary'
-import { addressAccessLabel, isInternalAddress } from '@/lib/reachability'
+import { isLocalOnlyAddress, isOnServerComputer } from '@/lib/reach-summary'
+import {
+  addressAccessLabel,
+  addressExtentLabel,
+  insideExtent,
+  insideUrl,
+  isInternalAddress,
+  isPrivateAudience,
+} from '@/lib/reachability'
 import {
   isEnvironmentSettled,
   isUnfinishedRun,
@@ -60,19 +67,17 @@ const STATE_BADGES: Record<
   unknown: { label: 'Unknown', variant: 'neutral-subtle' },
 }
 
-/**
- * An address that only opens on this computer and that nobody was given a
- * way into is not a failure: nothing was set up yet.
- */
-const LOCAL_ONLY_BADGE = {
-  label: 'This computer only',
-  variant: 'neutral-subtle',
+/** It was open from the internet and is not any more, wherever else it opens. */
+const LOST_INTERNET_BADGE = {
+  label: 'Not reachable from the internet',
+  variant: 'destructive-subtle',
 } as const
 
 /**
  * An address whose DNS answers only private addresses is internal, usually
- * on purpose: it is for clients on that network or VPN, and Temps cannot
- * check it from where it is. That is not "Unknown".
+ * on purpose: it is for clients on that network or VPN. When it is not this
+ * server's own, Temps cannot check it from where it is. That is not
+ * "Unknown".
  */
 const INTERNAL_BADGE = {
   label: 'Private network',
@@ -80,7 +85,50 @@ const INTERNAL_BADGE = {
 } as const
 
 const isLocalOnly = (address: AddressReachability) =>
-  address.state !== 'reachable' && isLocalOnlyAddress(address.address)
+  address.state !== 'reachable' &&
+  (isLocalOnlyAddress(address.address) ||
+    insideExtent(address) === 'this_computer')
+
+const failedInside = (address: AddressReachability) =>
+  address.state !== 'reachable' && address.internal?.state === 'not_reachable'
+
+/**
+ * What an address's badges say. Reachable is said with how far it reaches,
+ * and only after Temps opened it; that it was public and no longer is comes
+ * first, whatever else still works.
+ */
+function addressBadges(address: AddressReachability) {
+  const inside = insideExtent(address)
+  const label = inside && addressExtentLabel(address)
+  const usable = inside === 'network' || isOnServerComputer()
+  const opens = label && {
+    label,
+    variant: usable ? ('success-subtle' as const) : ('neutral-subtle' as const),
+  }
+  if (address.lost_internet_at)
+    return opens ? [LOST_INTERNET_BADGE, opens] : [LOST_INTERNET_BADGE]
+  if (opens) return [opens]
+  // Temps tried it on its own computer and it did not open there either.
+  if (failedInside(address)) return [STATE_BADGES.not_reachable]
+  // Only for the computer Temps runs on, and nobody was given another way
+  // in: not a failure, nothing was set up yet.
+  if (isLocalOnly(address))
+    return [
+      {
+        label: isOnServerComputer() ? 'This computer only' : 'The server only',
+        variant: 'neutral-subtle' as const,
+      },
+    ]
+  if (isInternalAddress(address)) return [INTERNAL_BADGE]
+  if (address.state === 'reachable' && isPrivateAudience(address.audience))
+    return [
+      {
+        label: addressExtentLabel(address) ?? STATE_BADGES.reachable.label,
+        variant: STATE_BADGES.reachable.variant,
+      },
+    ]
+  return [STATE_BADGES[address.state]]
+}
 
 const LIST = 'divide-y rounded-lg border'
 
@@ -229,11 +277,16 @@ function EnvironmentAddresses({
   // environment already has: when nothing else needs fixing (every other
   // address opens on this computer only), its next step is a public one. A
   // public address that needs attention keeps "Make it reachable".
+  const worksInside = (address: AddressReachability) =>
+    !address.lost_internet_at &&
+    (isInternalAddress(address) || insideExtent(address) === 'network')
   const internalOnly =
     !reachable &&
-    addresses.some(isInternalAddress) &&
+    addresses.some(worksInside) &&
     addresses.every(
-      (address) => isInternalAddress(address) || isLocalOnly(address)
+      (address) =>
+        worksInside(address) ||
+        (isLocalOnly(address) && !address.lost_internet_at)
     )
   const shown = new Set(
     addresses.flatMap((address) => domainOf(address, byId)?.id ?? [])
@@ -351,8 +404,10 @@ function EnvironmentAddresses({
           className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed px-3 py-2.5 text-sm"
         >
           <p className="min-w-0 text-muted-foreground [overflow-wrap:anywhere]">
-            {addresses[0].address} opens on this computer only. No domain is set
-            up for anyone else to get in.
+            {addresses[0].address}{' '}
+            {isOnServerComputer()
+              ? 'is for this computer only. No domain is set up for anyone else to get in.'
+              : 'is for the computer Temps runs on, not for yours. Add a domain to open the app from here.'}
           </p>
           {onAddDomain && (
             <Button
@@ -433,18 +488,27 @@ function AddressRow({
   domainMenu?: DomainMenu
   makeReachableHref: string
 }) {
-  const internal = isInternalAddress(address)
-  const badge = isLocalOnly(address)
-    ? LOCAL_ONLY_BADGE
-    : internal
-      ? INTERNAL_BADGE
-      : STATE_BADGES[address.state]
+  const inside = insideExtent(address)
+  const internal =
+    !address.lost_internet_at && (isInternalAddress(address) || !!inside)
+  // What stops it on this server (the listener, the certificate) comes
+  // before another way in, which would not fix it.
+  const fix = failedInside(address) ? address.internal?.action : undefined
   return (
     <li className="flex items-start gap-3 px-3 py-2.5 text-sm">
       <div className="min-w-0 flex-1 space-y-1">
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-          <AddressLink address={address.address} />
-          <Badge variant={badge.variant}>{badge.label}</Badge>
+          <AddressLink
+            address={address.address}
+            href={inside && insideUrl(address)}
+            // From another computer the name leads to that computer.
+            linked={isOnServerComputer() || !isLocalOnly(address)}
+          />
+          {addressBadges(address).map((badge) => (
+            <Badge key={badge.label} variant={badge.variant}>
+              {badge.label}
+            </Badge>
+          ))}
           <span className="text-xs text-muted-foreground">
             {addressAccessLabel(address)}
           </span>
@@ -452,11 +516,14 @@ function AddressRow({
         {address.state !== 'reachable' && (
           <p className="text-muted-foreground">{address.reason}</p>
         )}
+        {fix && (
+          <AddressAction action={fix} makeReachableHref={makeReachableHref} />
+        )}
         {address.action && address.state !== 'reachable' && (
           <AddressAction
             action={address.action}
             makeReachableHref={makeReachableHref}
-            secondary={internal}
+            secondary={internal || !!fix}
           />
         )}
         {address.state === 'reachable' &&

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import type { DeploymentResponse } from '@/api/client'
+import { isLocalOnlyUrl } from '@/lib/reachability'
+import { isOnServerComputer } from '@/lib/reach-summary'
 
 /**
  * Resolve the URL a user should be sent to when they click "Visit" for a
@@ -18,10 +20,14 @@ import type { DeploymentResponse } from '@/api/client'
  * and fall back to their deployment-specific URL.
  */
 export function resolvePrimaryUrl(
-  deployment: DeploymentResponse
+  deployment: DeploymentResponse,
+  onServer: boolean = isOnServerComputer()
 ): string | null {
   const envUrl =
     deployment.environment.primary_url ?? deployment.environment.domains?.[0]
+  // An address that opens only on the server's computer is no link for a
+  // reader who sits at another one.
+  const serverOnly = opensOnServerOnly(deployment, onServer)
   // Ordered candidates; the first that resolves to a usable http(s) URL wins.
   // A rejected candidate falls through rather than yielding null, so one bad
   // stored domain cannot suppress an otherwise valid link.
@@ -31,8 +37,9 @@ export function resolvePrimaryUrl(
 
   for (const candidate of candidates) {
     if (!candidate) continue
+    if (serverOnly && candidate === envUrl) continue
     const url = normalizeUrl(candidate)
-    if (url) return url
+    if (url && (onServer || !isLocalOnlyUrl(url))) return url
   }
   return null
 }
@@ -52,6 +59,23 @@ export function resolveStableUrl(
   deployment: DeploymentResponse
 ): string | null {
   return resolveStableLink(deployment).url
+}
+
+/**
+ * Whether the environment's address opens only on the computer Temps runs
+ * on while the reader is at another one. The backend says so in
+ * `primary_extent`; before it has checked, the name itself does.
+ */
+export function opensOnServerOnly(
+  deployment: DeploymentResponse,
+  onServer: boolean = isOnServerComputer()
+): boolean {
+  if (onServer) return false
+  const environment = deployment.environment
+  if (environment.primary_extent)
+    return environment.primary_extent === 'this_computer'
+  const url = environment.primary_url ?? environment.domains?.[0]
+  return !!url && isLocalOnlyUrl(url)
 }
 
 /** The project-level link, or why there is none to open. */
@@ -74,6 +98,12 @@ export function resolveStableLink(deployment: DeploymentResponse): StableLink {
     return { url: null, unavailableReason: environment.no_address_reason }
   }
   const candidate = environment.primary_url ?? environment.domains?.[0]
+  if (candidate && opensOnServerOnly(deployment)) {
+    return {
+      url: null,
+      unavailableReason: `${displayUrl(candidate)} opens only on the computer Temps runs on, not on yours.`,
+    }
+  }
   return {
     url: candidate ? normalizeUrl(candidate) : null,
     unavailableReason: null,
@@ -130,4 +160,75 @@ export function normalizeUrl(value: string): string | null {
  */
 export function displayUrl(url: string): string {
   return url.replace(/^https?:\/\//i, '').replace(/\/$/, '')
+}
+
+/** One link of a deployment, as its page lists them. */
+export interface UrlEntry {
+  url: string
+  display: string
+  kind: 'primary' | 'preview' | 'service'
+  /** Compose service and port, for `service` entries. */
+  service?: { name: string; port: number }
+}
+
+/** Every link of a deployment that opens for this reader, `primaryUrl` first. */
+export function buildUrlEntries(
+  deployment: DeploymentResponse,
+  primaryUrl: string | null,
+  onServer: boolean = isOnServerComputer()
+): UrlEntry[] {
+  const entries: UrlEntry[] = []
+  const seen = new Set<string>()
+  // An address that opens only on the server's own computer is no link here
+  // unless the reader sits at it. The name says so for some; for the
+  // environment's own address, which may be any name, the backend does.
+  const environment = deployment.environment
+  const environmentUrl = environment.primary_url ?? environment.domains?.[0]
+  const serverOnlyHost =
+    environmentUrl && opensOnServerOnly(deployment, onServer)
+      ? displayUrl(environmentUrl)
+      : null
+  const opensHere = (url: string) =>
+    onServer || (!isLocalOnlyUrl(url) && displayUrl(url) !== serverOnlyHost)
+  if (primaryUrl) {
+    entries.push({
+      url: primaryUrl,
+      display: displayUrl(primaryUrl),
+      kind: 'primary',
+    })
+    seen.add(primaryUrl)
+  }
+  deployment.environment.domains?.forEach((domain) => {
+    // Same scheme validation as the primary URL. These entries are rendered as
+    // links too, and custom domains reach this array as raw user-supplied
+    // strings, so the weaker `startsWith('http')` test used to let
+    // `httpfoo://` and `//evil.com` through to an href.
+    const url = normalizeUrl(domain)
+    if (!url || seen.has(url) || !opensHere(url)) return
+    seen.add(url)
+    entries.push({ url, display: displayUrl(domain), kind: 'preview' })
+  })
+  // Public Docker Compose service ports. The first one is normally served at
+  // the environment URL itself (already listed above); every other public port
+  // has its own hostname and is only reachable through these links.
+  deployment.environment.service_urls?.forEach((route) => {
+    const url = normalizeUrl(route.url)
+    if (!url || !opensHere(url)) return
+    if (seen.has(url)) {
+      // Name the service behind an already-listed URL (normally the primary).
+      const existing = entries.find((entry) => entry.url === url)
+      if (existing && !existing.service) {
+        existing.service = { name: route.service, port: route.port }
+      }
+      return
+    }
+    seen.add(url)
+    entries.push({
+      url,
+      display: displayUrl(route.url),
+      kind: 'service',
+      service: { name: route.service, port: route.port },
+    })
+  })
+  return entries
 }

@@ -2320,12 +2320,42 @@
               "null"
             ]
           },
+          "extent": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReachExtent",
+                "description": "Who can open it, as far as Temps checked: `internet` for a reachable\npublic or signed-in address, `network` for a reachable private one\nand for one Temps opened on this server's network, `this_computer`\nfor one that opens only on the computer Temps runs on. `None` when it\nis not known to open for anyone."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "findings": {
             "description": "What the check noticed on an address that is reachable anyway\n(ADR 070 D4). A `warning` is a problem and is also said in\n`reason`; an `info` note is not.",
             "items": {
               "$ref": "#/components/schemas/ReachFinding"
             },
             "type": "array"
+          },
+          "internal": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/InternalReach",
+                "description": "What opening it from this server found, for an address that is not\nknown to be open from the internet. `None` for every other address.\n`state` stays about the people the address is for: an address for\neveryone that opens only on this server's network is not\n`reachable` there, and is here."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lost_internet_at": {
+            "description": "When it stopped being open from the internet, for an address that\nwas and that DNS now points inside a network. It may open there\n(`internal`), and is still a break for its visitors.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "network": {
             "description": "For a private address: the network it is reachable from, `Tailscale`\nor the range (ADR 064 D7).",
@@ -28305,8 +28335,19 @@
               "null"
             ]
           },
+          "primary_extent": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReachExtent",
+                "description": "Who can open `primary_url`: `internet`, `network` (this server's\nnetwork, or a private one) or `this_computer` (the computer Temps\nruns on, so a link to it works in no other). `null` without a\n`primary_url`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "primary_url": {
-            "description": "The environment's primary address as a URL. `null` while it is not\nknown, or when nobody can reach the environment.",
+            "description": "The environment's primary address as a URL. `null` while it is not\nknown, or when nobody can reach the environment. One that opens only\non this server's network, or on the computer Temps runs on, is given\ntoo: `primary_extent` says so.",
             "type": [
               "string",
               "null"
@@ -53792,6 +53833,52 @@
         },
         "type": "object"
       },
+      "InternalReach": {
+        "description": "An address opened from this server, the way a visitor on its network\nwould: its DNS answer, the listener, the certificate and the app's own\nanswer. It does not say whether another network or a VPN client gets in.",
+        "properties": {
+          "action": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReachAction",
+                "description": "What fixes it, when it did not open."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "extent": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReachExtent",
+                "description": "Who an address like it is for: `network` or `this_computer`. `None`\nwhen it is not an address of this server."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/InternalState"
+          },
+          "url": {
+            "description": "The URL it opened at, when it did.",
+            "example": "http://myapp.example.internal:8080/",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "state",
+          "reason"
+        ],
+        "type": "object"
+      },
       "InternalRedirectState": {
         "description": "Whether a worker's port-80 redirect is in place.",
         "enum": [
@@ -53807,6 +53894,15 @@
           "redirect",
           "direct",
           "down"
+        ],
+        "type": "string"
+      },
+      "InternalState": {
+        "description": "What opening an address from this server found.",
+        "enum": [
+          "reachable",
+          "not_reachable",
+          "not_checked"
         ],
         "type": "string"
       },
@@ -70595,8 +70691,27 @@
             "example": "myapp.example.com",
             "type": "string"
           },
+          "extent": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReachExtent",
+                "description": "Who can open it. An address that opens only on a network or on the\ncomputer Temps runs on is the primary one while none is public."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "kind": {
             "$ref": "#/components/schemas/AddressKind"
+          },
+          "url": {
+            "description": "The URL Temps opened it at, for an address checked from this server.",
+            "example": "http://myapp.example.internal:8080",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "way_in": {
             "description": "How traffic gets in, as ADR 064 D3 names it (`tunnel:<name>`,\n`direct:<node>`, `private:<node>`).",
@@ -76712,6 +76827,15 @@
         ],
         "type": "string"
       },
+      "ReachExtent": {
+        "description": "How far away someone can be and still open an address, as far as Temps\nhas checked. Ordered: a later value includes the earlier ones.",
+        "enum": [
+          "this_computer",
+          "network",
+          "internet"
+        ],
+        "type": "string"
+      },
       "ReachFinding": {
         "description": "Something about an address that visitors can still reach.",
         "properties": {
@@ -76762,6 +76886,28 @@
       "ReachSummary": {
         "description": "\"Can a visitor get to it?\", beside \"does the app answer?\" (the uptime\nmonitor). Counted over the addresses visitors could use: an address that\nonly opens on this computer is left out once the environment has another.",
         "properties": {
+          "extent": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReachExtent",
+                "description": "Who can open the environment at its best address, as far as Temps\nchecked: `internet` when a public address is reachable, `network` or\n`this_computer` when Temps opened one from its own server and none is\npublic. `None` when no address is known to open. `state` says nothing\nabout the last two: it is about the people each address is for."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "internal": {
+            "description": "How many of `total` are not counted in `reachable` but do open on\nthis server's network or on the computer Temps runs on.",
+            "example": 0,
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "lost_internet": {
+            "description": "One of the addresses was open from the internet and no longer is,\nbecause DNS now points it inside a network. It is a break for its\nvisitors, even while `extent` says it opens on that network.",
+            "type": "boolean"
+          },
           "reachable": {
             "description": "How many of `total` are reachable.",
             "example": 1,

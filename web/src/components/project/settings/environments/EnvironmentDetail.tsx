@@ -6,6 +6,7 @@ import {
   deleteEnvironmentMutation,
   getEnvironmentOptions,
   getEnvironmentQueryKey,
+  getEnvironmentReachabilityQueryKey,
   getEnvironmentsQueryKey,
   updateEnvironmentSubdomainMutation,
 } from '@/api/client/@tanstack/react-query.gen'
@@ -14,6 +15,7 @@ import { Card, CardContent, CardHeader } from '@/components/ui/card'
 import { ConfirmDeleteDialog } from '@/components/ui/confirm-delete-dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { ReachNow } from '@/components/reachability/ReachNow'
 import { SettingsSection } from '@/components/ui/settings-section'
 import { Skeleton } from '@/components/ui/skeleton'
 import { ErrorAlert } from '@/components/utils/ErrorAlert'
@@ -145,6 +147,7 @@ function SubdomainCard({
       description="Rename the auto-managed hostname for this environment. The previous subdomain stops resolving as soon as the change is applied. Custom domains attached to this environment are unaffected."
     >
       <form onSubmit={handleSubmit} className="space-y-4">
+        <ReachNow projectId={project.id} environmentId={environment.id} />
         <div>
           <Label htmlFor="subdomain-input">Subdomain</Label>
           <div className="mt-2 flex flex-col gap-2 sm:flex-row sm:items-stretch">
@@ -389,6 +392,12 @@ export function EnvironmentDetail({
         onUpdate={() => {
           queryClient.invalidateQueries({ queryKey: ['environment'] })
           queryClient.invalidateQueries({ queryKey: ['environments'] })
+          // The line above the field names the address that was renamed.
+          queryClient.invalidateQueries({
+            queryKey: getEnvironmentReachabilityQueryKey({
+              path: { project_id: project.id, environment_id: environment.id },
+            }),
+          })
         }}
       />
 

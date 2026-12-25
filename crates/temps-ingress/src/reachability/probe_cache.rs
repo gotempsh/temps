@@ -28,6 +28,7 @@
 use super::forward_check::ForwardProbe;
 use super::gate_check::GateProbe;
 use super::http_check::PlainHttp;
+use super::internal_check::{InternalProbe, Question};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::net::IpAddr;
@@ -204,6 +205,11 @@ where
         }
     }
 
+    /// The last answer to `key`, however old, without asking.
+    pub fn last(&self, key: &ProbeKey) -> Option<V> {
+        self.cached(key).map(|(_, value)| value)
+    }
+
     fn cached(&self, key: &ProbeKey) -> Option<(Duration, V)> {
         let inner = self.inner.lock().ok()?;
         inner
@@ -300,6 +306,7 @@ pub struct Probes {
     forwards: ProbeCache<ForwardProbe>,
     gates: ProbeCache<GateProbe>,
     plain_http: ProbeCache<PlainHttp>,
+    internal: ProbeCache<InternalProbe>,
 }
 
 impl Probes {
@@ -374,6 +381,37 @@ impl Probes {
             .await
     }
 
+    /// Whether the app opens from this server (see [`super::internal_check`]).
+    /// An environment that is asleep is not asked, because that would wake
+    /// it: its last answer stands.
+    pub async fn internal(
+        &self,
+        environment_id: i32,
+        question: &Question,
+        key: &str,
+        mode: ProbeMode,
+        asleep: bool,
+    ) -> InternalProbe {
+        let cache_key = ProbeKey::new(environment_id, question.key());
+        if asleep {
+            return self
+                .internal
+                .last(&cache_key)
+                .unwrap_or(InternalProbe::Asleep);
+        }
+        let (question, key) = (question.clone(), key.to_string());
+        let last = self.internal.last(&cache_key);
+        self.internal
+            .get(cache_key, mode, move || async move {
+                match super::internal_check::probe(&question, &key, mode).await {
+                    // It fell asleep since `asleep` was read.
+                    InternalProbe::Asleep => last.unwrap_or(InternalProbe::Asleep),
+                    found => found,
+                }
+            })
+            .await
+    }
+
     /// Forget what `environment_id`'s addresses answered (see
     /// [`ProbeCache::forget_environment`]).
     pub fn forget_environment(&self, environment_id: i32) {
@@ -381,6 +419,7 @@ impl Probes {
         self.forwards.forget_environment(environment_id);
         self.gates.forget_environment(environment_id);
         self.plain_http.forget_environment(environment_id);
+        self.internal.forget_environment(environment_id);
     }
 }
 
@@ -747,5 +786,52 @@ mod tests {
             .get(key("0"), ProbeMode::Cached, || std::future::ready(u32::MAX))
             .await;
         assert_eq!(oldest, u32::MAX, "the oldest answer was the one dropped");
+    }
+
+    /// An environment that falls asleep while it is being asked keeps the
+    /// answer it had, like one that was known to be asleep.
+    #[tokio::test]
+    async fn an_environment_that_falls_asleep_keeps_its_last_answer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut head = [0_u8; 2048];
+                let _ = stream.read(&mut head).await;
+                let source = temps_core::probe_auth::RESPONSE_SOURCE_HEADER;
+                let _ = stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 503 Service Unavailable\r\n{source}: asleep\r\n\
+                             Content-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+        let url = format!("http://app.example.test:{port}/");
+        let question = Question {
+            host: "app.example.test".to_string(),
+            ips: vec![IpAddr::from([127, 0, 0, 1])],
+            elsewhere: false,
+            loopback_left_out: false,
+            urls: vec![url.clone()],
+            signed_in: false,
+        };
+        let probes = Probes::default();
+        let ask = || probes.internal(ENV, &question, "key", ProbeMode::Fresh, false);
+        assert_eq!(ask().await, InternalProbe::Asleep);
+
+        let opened = InternalProbe::Opens { url };
+        let kept = opened.clone();
+        probes
+            .internal
+            .get(key(&question.key()), ProbeMode::Fresh, || {
+                std::future::ready(kept)
+            })
+            .await;
+        assert_eq!(ask().await, opened);
     }
 }

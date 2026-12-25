@@ -54,3 +54,123 @@ export function primaryEnvironmentUrl(environment: {
   if (!candidate) return null
   return /^https?:\/\//i.test(candidate) ? candidate : `https://${candidate}`
 }
+
+/** Who can open an address, as far as the server checked. */
+export type ReachExtent = 'this_computer' | 'network' | 'internet'
+
+/**
+ * Whether this CLI runs on the computer Temps runs on: it talks to the API
+ * at a name that only opens there. Any other name may still be the same
+ * computer; it is not claimed to be.
+ */
+export function isOnServerComputer(apiUrl: string): boolean {
+  let host: string
+  try {
+    host = new URL(apiUrl).hostname.toLowerCase()
+  } catch {
+    return false
+  }
+  return (
+    host === '[::1]' ||
+    /^127\.\d+\.\d+\.\d+$/.test(host) ||
+    ['localhost', 'localho.st'].some(
+      (base) => host === base || host.endsWith(`.${base}`),
+    )
+  )
+}
+
+/**
+ * How far an address reaches, in the words the console uses. `null` when it
+ * is not known to open for anyone.
+ */
+export function extentLabel(
+  extent: ReachExtent | null | undefined,
+  onServer: boolean,
+): string | null {
+  switch (extent) {
+    case 'internet':
+      return 'Reachable'
+    case 'network':
+      return 'Reachable on your network, not from the internet'
+    case 'this_computer':
+      return onServer
+        ? 'Reachable on this computer only'
+        : 'Reachable on the server only'
+    default:
+      return null
+  }
+}
+
+/**
+ * What to say beside an environment's link when it is not simply public:
+ * nothing for a public one, or for one the server said nothing about.
+ */
+export function primaryExtentNote(
+  environment: { primary_extent?: ReachExtent | null },
+  apiUrl: string,
+): string | null {
+  if (!environment.primary_extent || environment.primary_extent === 'internet') return null
+  return extentLabel(environment.primary_extent, isOnServerComputer(apiUrl))
+}
+
+const EXTENTS = ['internet', 'network', 'this_computer'] as const
+
+/** The widest reach any of the addresses has, as far as the server checked. */
+function widestExtent(addresses: { extent?: ReachExtent | null }[]): ReachExtent | undefined {
+  return EXTENTS.find((extent) => addresses.some((address) => address.extent === extent))
+}
+
+/**
+ * The URL to show beside `environmentReachLabel`, so the two never speak of
+ * different addresses: the environment's own link while it is one of those
+ * that reach that far, else the one that does, at the URL that opened.
+ */
+export function environmentReachUrl(
+  reach: {
+    addresses: {
+      address: string
+      extent?: ReachExtent | null
+      internal?: { url?: string | null } | null
+    }[]
+    primary_address?: { address: string } | null
+  },
+  mainUrl: string,
+): string {
+  const extent = widestExtent(reach.addresses)
+  const candidates = reach.addresses.filter((address) => extent && address.extent === extent)
+  const named = (host: string | undefined) =>
+    candidates.find((address) => address.address.toLowerCase() === host?.toLowerCase())
+  const own = named(hostOf(mainUrl))
+  const best = own ?? named(reach.primary_address?.address) ?? candidates[0]
+  if (!best) return mainUrl
+  if (best.internal?.url) return best.internal.url
+  return best === own ? mainUrl : `https://${best.address}`
+}
+
+function hostOf(url: string): string | undefined {
+  try {
+    return new URL(/^https?:\/\//i.test(url) ? url : `https://${url}`).hostname
+  } catch {
+    return undefined
+  }
+}
+
+/** The reach of an environment over all its addresses, in one line. */
+export function environmentReachLabel(
+  addresses: {
+    state: string
+    extent?: ReachExtent | null
+    lost_internet_at?: string | null
+  }[],
+  onServer: boolean,
+): string | null {
+  const best = widestExtent(addresses)
+  const label = extentLabel(best, onServer)
+  if (best !== 'internet' && addresses.some((address) => address.lost_internet_at))
+    return label
+      ? `Not reachable from the internet any more. ${label}`
+      : 'Not reachable from the internet any more'
+  if (label) return label
+  const settled = addresses.length > 0 && addresses.every((a) => a.state === 'not_reachable')
+  return settled ? 'Not reachable' : null
+}
