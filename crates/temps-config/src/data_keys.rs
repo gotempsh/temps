@@ -12,11 +12,10 @@
 //! refresh only adds keys, so a provider that stops answering takes nothing
 //! away from a running process.
 //!
-//! With the installation key as provider, a key that does not open does not
-//! stop the process: values it sealed fail one by one with an error that names
-//! it, as a value sealed with a foreign key always has. With a provider the
-//! administrator named, it does stop the process, which would otherwise run on
-//! the installation key alone without anybody having asked for that.
+//! A key that does not open stops the start ([`Unopened::Refuse`]). The process
+//! would otherwise derive names and signatures from the wrong key, and fail on
+//! every value the closed key sealed, without anybody having asked for that. An
+//! administrator can ask for it ([`Unopened::Report`]).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -108,6 +107,43 @@ pub enum DataKeyError {
 
 fn database(operation: &'static str) -> impl Fn(DbErr) -> DataKeyError {
     move |source| DataKeyError::Database { operation, source }
+}
+
+impl DataKeyError {
+    /// What the provider answered, when that is what went wrong.
+    pub fn provider_error(&self) -> Option<&KeyProviderError> {
+        match self {
+            Self::Wrap { source, .. } | Self::Unwrap { source, .. } => Some(source),
+            Self::Database { .. }
+            | Self::Create { .. }
+            | Self::NoInstallationId
+            | Self::DifferentKey { .. }
+            | Self::NotProtected { .. }
+            | Self::NotMoved { .. } => None,
+        }
+    }
+
+    /// Whether a stored data key does not open with the key this process runs
+    /// with.
+    pub fn is_unopened_key(&self) -> bool {
+        match self {
+            Self::Unwrap { .. } | Self::DifferentKey { .. } | Self::NotProtected { .. } => true,
+            Self::Database { .. }
+            | Self::Create { .. }
+            | Self::NoInstallationId
+            | Self::NotMoved { .. }
+            | Self::Wrap { .. } => false,
+        }
+    }
+}
+
+/// What to do about a stored key that does not open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unopened {
+    /// Fail, and say which.
+    Refuse,
+    /// Go on without it, and log it.
+    Report,
 }
 
 /// The stored keys, with what one provider sealed of each.
@@ -222,9 +258,10 @@ impl DataKeys {
     }
 
     /// Open every stored key that is not open yet and hand it to the encryption
-    /// service. With a named provider, a key that does not open is an error.
-    pub async fn open(&self) -> Result<OpenedKeys, DataKeyError> {
-        open_stored(self.db.as_ref(), &self.encryption, self.provider.as_ref()).await
+    /// service.
+    pub async fn open(&self, unopened: Unopened) -> Result<OpenedKeys, DataKeyError> {
+        let provider = self.provider.as_ref();
+        open_data_keys(self.db.as_ref(), &self.encryption, provider, unopened).await
     }
 
     /// Keep opening keys other processes add, until the task is dropped with
@@ -263,25 +300,50 @@ pub async fn open_data_keys(
     db: &DatabaseConnection,
     encryption: &EncryptionService,
     provider: &dyn KeyProvider,
-) -> Result<OpenedKeys, DataKeyError> {
-    open_stored(db, encryption, provider).await
-}
-
-async fn open_stored(
-    db: &DatabaseConnection,
-    encryption: &EncryptionService,
-    provider: &dyn KeyProvider,
+    unopened: Unopened,
 ) -> Result<OpenedKeys, DataKeyError> {
     let Some(stored) = stored(db, provider.key_ref()).await? else {
-        refuse_unasked_move(db, provider).await?;
+        match refuse_unasked_move(db, provider).await {
+            // A restored backup can be from before data keys.
+            Err(error @ DataKeyError::NotMoved { .. }) if unopened == Unopened::Report => {
+                report(&[error]);
+            }
+            answer => answer?,
+        }
         return Ok(OpenedKeys::default());
     };
     let (result, mut failures) = open_missing(provider, encryption, &stored).await;
-    if !provider.key_ref().is_local() && !failures.is_empty() {
-        return Err(failures.swap_remove(0));
+    if unopened == Unopened::Refuse && !failures.is_empty() {
+        // One that waiting does not solve is the one to report.
+        let permanent = failures
+            .iter()
+            .position(|failure| !is_temporary(failure))
+            .unwrap_or(0);
+        return Err(failures.swap_remove(permanent));
     }
     report(&failures);
     Ok(result)
+}
+
+fn is_temporary(failure: &DataKeyError) -> bool {
+    failure
+        .provider_error()
+        .is_some_and(KeyProviderError::is_temporary)
+}
+
+/// Whether `provider` wraps and unwraps a key right now. Nothing is stored.
+pub async fn probe(provider: &dyn KeyProvider) -> Result<(), DataKeyError> {
+    let purpose = KeyPurpose::Derivation;
+    let create = |source| DataKeyError::Create {
+        purpose: "probe",
+        source,
+    };
+    let key = DataKey::generate().map_err(create)?;
+    let id = KeyId::generate().map_err(create)?;
+    let installation = InstallationId::parse("probe").ok_or(DataKeyError::NoInstallationId)?;
+    wrap(provider, &key, &KeyBinding::new(installation, id, purpose))
+        .await
+        .map(|_| ())
 }
 
 fn report(failures: &[DataKeyError]) {
@@ -462,6 +524,9 @@ async fn open_missing(
     let mut result = OpenedKeys::default();
     let mut failures = Vec::new();
     let mut added = false;
+    // An unavailable provider is not asked again for the next key: each call
+    // could take as long as the first.
+    let mut unavailable = false;
     for key in &stored.keys {
         let (Some(id), Some(purpose)) = (KeyId::parse(&key.id), KeyPurpose::parse(&key.purpose))
         else {
@@ -478,6 +543,10 @@ async fn open_missing(
             continue;
         }
         let opened = match &key.wrapped {
+            Some(_) if unavailable => {
+                result.unopened.push(key.id.clone());
+                continue;
+            }
             Some(wrapped) => {
                 let binding = KeyBinding::new(stored.installation.clone(), id.clone(), purpose);
                 unwrap(provider, wrapped, &key.check_value, &binding).await
@@ -495,6 +564,7 @@ async fn open_missing(
                 result.opened += 1;
             }
             Err(failure) => {
+                unavailable |= is_temporary(&failure);
                 failures.push(failure);
                 result.unopened.push(key.id.clone());
             }

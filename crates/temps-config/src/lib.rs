@@ -10,6 +10,7 @@ pub mod domain_ownership;
 pub mod enrollment_tokens;
 mod installation_secrets;
 pub mod key_provider_file;
+pub mod key_provider_wait;
 pub mod loopback_reservation;
 mod missing_key;
 pub mod node_client;

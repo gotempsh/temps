@@ -380,6 +380,9 @@ pub struct ServeCommand {
     )]
     pub database_startup_wait: u64,
 
+    #[command(flatten)]
+    pub data_keys: crate::key_providers::DataKeyArgs,
+
     /// Data directory for storing configuration and runtime files
     #[arg(long, env = "TEMPS_DATA_DIR")]
     pub data_dir: Option<PathBuf>,
@@ -788,10 +791,14 @@ impl ServeCommand {
         });
         // Before anything is opened or changed: a key provider this program
         // does not have stops the start here.
-        let key_provider = crate::key_providers::chosen(&serve_config.data_dir)?;
-        if key_provider.name() != temps_core::key_provider::LOCAL_KEY_PROVIDER {
+        let mut server_keys = crate::key_providers::ServerKeys::new(
+            "temps serve",
+            &serve_config.data_dir,
+            self.data_keys,
+        )?;
+        if server_keys.provider_name() != temps_core::key_provider::LOCAL_KEY_PROVIDER {
             warn!(
-                key_provider = key_provider.name(),
+                key_provider = server_keys.provider_name(),
                 "The key provider protects the data keys, but this release still encrypts stored \
                  values with the installation key: keep protecting it as before"
             );
@@ -823,7 +830,7 @@ impl ServeCommand {
         // detached plugin tasks) shuts down before the ownership guard drops.
         let _control_plane_owner;
         let rt = tokio::runtime::Runtime::new()?;
-        let key_provider = rt.block_on(key_provider.build(&encryption_service))?;
+        let key_provider = rt.block_on(server_keys.build(&encryption_service))?;
         // Before anything opens a connection: a database that is briefly or
         // slowly unavailable (started alongside this server, a short outage)
         // is waited for here, instead of exiting and letting a supervisor's
@@ -848,7 +855,7 @@ impl ServeCommand {
             encryption_service.clone(),
             key_provider,
         );
-        rt.block_on(data_keys.open())?;
+        rt.block_on(server_keys.open(&data_keys))?;
         let persisted_mode = rt.block_on(temps_config::installation_mode(db.as_ref()))?;
         if persisted_mode.is_stateless() && !bootstrap_stateless {
             rt.block_on(stateless::reject_local_mode_for_managed_database(
@@ -918,7 +925,8 @@ impl ServeCommand {
         // A successor writes nothing until it is released (ADR-130), so the
         // process it replaces, or the next ordinary start, stores this key.
         if !handoff_gates.is_successor() {
-            rt.block_on(data_keys.ensure_derivation_key())?;
+            rt.block_on(server_keys.ensure_derivation_key(&data_keys))?;
+            rt.block_on(server_keys.audit(&crate::commands::recovery::audit_logger(db.clone())));
         }
         rt.spawn(data_keys.keep_open());
         // From this point onward runtime behavior follows only the durable
