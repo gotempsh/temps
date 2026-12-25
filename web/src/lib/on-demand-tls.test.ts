@@ -192,6 +192,8 @@ describe('effectiveZone with a preview domain', () => {
       // Resolves everywhere, answers only inside: nothing can be issued.
       '192-168-1-20.sslip.io',
       '10.0.0.4.sslip.io',
+      'apps.172-16-0-9.nip.io',
+      'app-10-9-8-7.traefik.me',
       'no-dot',
       'https://apps.example.com',
       '',

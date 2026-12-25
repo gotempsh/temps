@@ -49,15 +49,18 @@ const deployment = (primary_url: string, primary_extent: string) =>
     environment: { id: 3, primary_url, primary_extent, domains: [primary_url] },
   }) as unknown as DeploymentResponse
 
-function show(current: DeploymentResponse, role: 'admin' | 'user' = 'admin') {
+const newClient = () =>
+  new QueryClient({
+    defaultOptions: { queries: { retry: false, retryDelay: 1 } },
+  })
+
+function show(
+  current: DeploymentResponse,
+  role: 'admin' | 'user' = 'admin',
+  client: QueryClient = newClient()
+) {
   const view = render(
-    <QueryClientProvider
-      client={
-        new QueryClient({
-          defaultOptions: { queries: { retry: false, retryDelay: 1 } },
-        })
-      }
-    >
+    <QueryClientProvider client={client}>
       <AuthContext.Provider
         value={{
           user: { id: 1, role } as unknown as UserResponse,
@@ -145,4 +148,19 @@ test('a link that opens says how far it reaches', async () => {
   await waitFor(() => expect(asked).toEqual([NETWORK]))
   expect(view.getByText('Reachable on your network')).toBeTruthy()
   expect(view.queryByText(/could not open it/)).toBeNull()
+})
+
+test('an app that opened and no longer does says so after the next check', async () => {
+  browserAt('http://192.168.1.20:8080/')
+  mockApi({})
+  const client = newClient()
+  const view = show(deployment(NETWORK, 'network'), 'admin', client)
+  await waitFor(() =>
+    expect(client.getQueryData(['opens-from-here', NETWORK])).toBe(true)
+  )
+  expect(view.queryByText(/could not open it/)).toBeNull()
+
+  answers = false
+  void client.invalidateQueries({ queryKey: ['opens-from-here', NETWORK] })
+  await view.findByText(/could not open it/, undefined, { timeout: 4_000 })
 })

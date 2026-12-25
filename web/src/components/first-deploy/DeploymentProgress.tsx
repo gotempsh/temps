@@ -5,6 +5,8 @@ import type { DeploymentResponse } from '@/api/client'
 import { getDeploymentJobsOptions } from '@/api/client/@tanstack/react-query.gen'
 import { deploymentSteps, type ProgressStep } from '@/lib/deployment-progress'
 import { Skeleton } from '@/components/ui/skeleton'
+import { ErrorAlert } from '@/components/utils/ErrorAlert'
+import { getErrorMessage } from '@/utils/errorHandling'
 import { useQuery } from '@tanstack/react-query'
 import { CircleCheck, CircleX, LoaderCircle } from 'lucide-react'
 
@@ -27,6 +29,15 @@ export function DeploymentProgress({
     retry: false,
   })
   const steps = deploymentSteps(jobs.data?.jobs ?? [])
+  if (steps.length === 0 && jobs.isError)
+    return (
+      <ErrorAlert
+        title="The progress of this deployment could not be loaded"
+        description={`${getErrorMessage(jobs.error, 'Temps did not answer.')} The deployment itself goes on.`}
+        retry={() => void jobs.refetch()}
+        retrying={jobs.isFetching}
+      />
+    )
   if (steps.length === 0)
     return (
       <div

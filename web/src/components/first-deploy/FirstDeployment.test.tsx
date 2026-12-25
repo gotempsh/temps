@@ -3,7 +3,7 @@
 
 import { afterEach, expect, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, render, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
 import type { ProjectResponse } from '@/api/client'
 import { installBrowserWindow } from '@/test/dom'
@@ -126,4 +126,56 @@ test('a project that has been live before shows nothing of this', async () => {
     expect(api.called('GET', '/projects/7/deployments')).toBe(true)
   )
   expect(view.container.textContent).toBe('')
+})
+
+test('a page about another environment does not show this one', async () => {
+  const running = [deployment(1, 'running')]
+  const other = show(running, { environmentId: 4 })
+  await waitFor(() =>
+    expect(other.api.called('GET', '/projects/7/deployments')).toBe(true)
+  )
+  expect(other.view.container.textContent).toBe('')
+  cleanup()
+
+  const { view } = show(running, { environmentId: 3 })
+  await view.findByText('Deploying your app')
+})
+
+test('progress that cannot be loaded says so, and can be asked for again', async () => {
+  let down = true
+  mockApi({
+    'GET /projects/7/deployments': () =>
+      jsonResponse({ deployments: [deployment(1, 'running')], total: 1 }),
+    'GET /projects/7/deployments/1/jobs': () =>
+      down
+        ? jsonResponse({ title: 'Error', detail: 'Database is down' }, 500)
+        : jsonResponse({
+            total: 1,
+            jobs: [
+              {
+                id: 1,
+                job_id: 'b',
+                job_type: 'BuildImageJob',
+                status: 'running',
+              },
+            ],
+          }),
+  })
+  const view = render(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      <MemoryRouter>
+        <FirstDeployment project={project} />
+      </MemoryRouter>
+    </QueryClientProvider>
+  )
+  await view.findByText('The progress of this deployment could not be loaded')
+  expect(view.getByText(/Database is down/)).toBeTruthy()
+  expect(view.queryByRole('status', { name: /Loading/ })).toBeNull()
+  down = false
+  fireEvent.click(view.getByRole('button', { name: 'Try again' }))
+  await view.findByText('Build your app')
 })

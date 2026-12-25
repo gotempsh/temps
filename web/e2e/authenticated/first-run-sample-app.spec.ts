@@ -65,6 +65,26 @@ test.describe('first run: the sample app', () => {
           }
         )
         .toBe(true)
+
+      // And the link itself, as it is written, in a browser: the check above
+      // takes only the host from it.
+      const app = await page.context().newPage()
+      await expect
+        .poll(
+          async () => {
+            const answer = await app.goto(url ?? '').catch(() => null)
+            return (
+              answer?.status() === 200 && /nginx/i.test(await answer.text())
+            )
+          },
+          {
+            message: `${url} should open in the browser`,
+            timeout: 60_000,
+            intervals: [2_000],
+          }
+        )
+        .toBe(true)
+      await app.close()
       expect(consoleErrors).toEqual([])
     } finally {
       const added = (await slugs()).filter(

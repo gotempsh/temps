@@ -3,7 +3,11 @@
 
 import { describe, expect, test } from 'bun:test'
 import type { DeploymentJobResponse, DeploymentResponse } from '@/api/client'
-import { deploymentSteps, firstDeployment } from './deployment-progress'
+import {
+  awaitsFirstDeployment,
+  deploymentSteps,
+  firstDeployment,
+} from './deployment-progress'
 
 const job = (
   id: number,
@@ -117,6 +121,23 @@ describe('firstDeployment', () => {
         NOW
       )
     ).toBeUndefined()
+  })
+
+  test('is followed after it settled, until it is no longer introduced', () => {
+    const at = '2026-01-02T11:01:00Z'
+    const follows = (...deployments: DeploymentResponse[]) =>
+      awaitsFirstDeployment(page(...deployments), NOW)
+    // Live, then paused by another client, then resumed.
+    for (const status of ['running', 'completed', 'paused', 'deployed'])
+      expect(follows(deployment(1, status, at))).toBe(true)
+    expect(follows()).toBe(true)
+    // Introduced for long enough, or not new at all.
+    expect(follows(deployment(1, 'completed', '2026-01-01T11:01:00Z'))).toBe(
+      false
+    )
+    expect(
+      follows(deployment(2, 'paused', at), deployment(1, 'completed', at))
+    ).toBe(false)
   })
 
   test('a paused app is not being deployed, and a resumed one is live', () => {

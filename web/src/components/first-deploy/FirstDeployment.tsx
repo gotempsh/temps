@@ -21,14 +21,22 @@ import { OpenApp } from './OpenApp'
  */
 export function FirstDeployment({
   project,
+  environmentId,
   showFailure = true,
 }: {
   project: ProjectResponse
+  /** The environment the page is about; every one when unset. */
+  environmentId?: number
   /** Off where the page already says what failed. */
   showFailure?: boolean
 }) {
   const { deployment } = useFirstDeployment(project)
   if (!deployment) return null
+  if (
+    environmentId !== undefined &&
+    deployment.environment_id !== environmentId
+  )
+    return null
   switch (firstDeployPhase(deployment.status)) {
     case 'in_progress':
       return (

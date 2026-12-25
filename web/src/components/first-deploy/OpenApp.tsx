@@ -10,7 +10,7 @@ import {
   opensOnServerOnly,
   resolvePrimaryUrl,
 } from '@/lib/deployment-url'
-import { hostsFileLine, wildcardDnsIp } from '@/lib/app-network-address'
+import { hostsFileLine, wildcardDnsName } from '@/lib/app-network-address'
 import { extentLabel } from '@/lib/reach-summary'
 import { ExternalLink } from 'lucide-react'
 import { Link } from 'react-router'
@@ -91,17 +91,17 @@ export function OpenApp({
 
 /** Temps published the address, but this browser cannot get to it. */
 function DoesNotOpenHere({ url }: { url: string }) {
-  const ip = wildcardDnsIp(url)
-  const line = ip ? hostsFileLine(url, ip) : null
+  const name = wildcardDnsName(url)
+  const line = name ? hostsFileLine(url, name.ip) : null
   return (
     <div role="status" className="space-y-2 text-sm">
       <p className="font-medium">This browser could not open it yet.</p>
-      {line ? (
+      {name && line ? (
         <>
           <p className="text-muted-foreground">
             Some routers drop names that point inside your network. Allow{' '}
-            sslip.io in the router&apos;s DNS rebinding protection, or add this
-            line to this computer&apos;s hosts file:
+            {name.service} in the router&apos;s DNS rebinding protection, or add
+            this line to this computer&apos;s hosts file:
           </p>
           <div className="flex items-center gap-1 rounded-md border bg-muted/40 px-3 py-2">
             <code className="min-w-0 flex-1 text-xs [overflow-wrap:anywhere]">

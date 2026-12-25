@@ -159,6 +159,8 @@ export function ManualProjectConfigurator({
   // Synchronous re-entry guard against fast double-clicks (root cause of
   // users ending up with N duplicate projects from a single intent).
   const isSubmittingRef = useRef(false)
+  // The form's own `isDirty` forgets an edit that ends at the default again.
+  const nameTypedRef = useRef(false)
   const [isCreateServiceDialogOpen, setIsCreateServiceDialogOpen] =
     useState(false)
   const [selectedServiceType, setSelectedServiceType] =
@@ -518,7 +520,14 @@ export function ManualProjectConfigurator({
           <FormItem>
             <FormLabel>Service name</FormLabel>
             <FormControl>
-              <Input {...field} placeholder="my-awesome-project" />
+              <Input
+                {...field}
+                placeholder="my-awesome-project"
+                onChange={(event) => {
+                  nameTypedRef.current = true
+                  field.onChange(event)
+                }}
+              />
             </FormControl>
             <FormMessage />
           </FormItem>
@@ -540,7 +549,7 @@ export function ManualProjectConfigurator({
                     onChange={(event) => {
                       field.onChange(event)
                       // The name follows the image until it is typed.
-                      if (!form.getFieldState('name').isDirty)
+                      if (!nameTypedRef.current)
                         form.resetField('name', {
                           defaultValue: serviceNameFromImage(
                             event.target.value

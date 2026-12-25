@@ -61,6 +61,7 @@ export function useOpensFromHere(url: string | null): boolean | undefined {
     staleTime: 60_000,
     refetchOnWindowFocus: true,
   })
-  if (query.data === true) return true
-  return query.isError ? false : undefined
+  // A failed check keeps the answer of the one before it.
+  if (query.isError) return false
+  return query.data === true ? true : undefined
 }

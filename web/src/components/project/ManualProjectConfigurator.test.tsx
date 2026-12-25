@@ -210,3 +210,21 @@ test('a name typed by hand is kept when the image changes', async () => {
   expect(inputByPlaceholder('my-awesome-project').value).toBe('storefront')
   api.restore()
 })
+
+test('a name typed by hand is kept even when it is typed back to the suggested one', async () => {
+  const api = mockApi(FORM_ROUTES)
+  render(page('/projects/new'))
+  await settle()
+  const type = (placeholder: string, value: string) =>
+    act(async () => {
+      fireEvent.change(inputByPlaceholder(placeholder), { target: { value } })
+    })
+  const image = 'nginx:latest or ghcr.io/org/image:tag'
+  await type(image, 'nginx:latest')
+  expect(inputByPlaceholder('my-awesome-project').value).toBe('nginx')
+  await type('my-awesome-project', 'storefront')
+  await type('my-awesome-project', 'nginx')
+  await type(image, 'redis:7')
+  expect(inputByPlaceholder('my-awesome-project').value).toBe('nginx')
+  api.restore()
+})

@@ -107,6 +107,24 @@ function neverLive(deployment: DeploymentResponse): boolean {
 /** How long the page still introduces a new project's live app. */
 const INTRODUCE_LIVE_MS = 24 * 60 * 60 * 1000
 
+/** The page's deployments, newest first. */
+const newestFirst = (deployments: DeploymentResponse[]) =>
+  [...deployments].sort((a, b) => b.id - a.id)
+
+/**
+ * Whether nothing was live before the project's newest deployment. The page
+ * has to hold all of them: one with more is not a new project.
+ */
+function isNewProject(page: {
+  deployments: DeploymentResponse[]
+  total: number
+}): boolean {
+  return (
+    page.total <= page.deployments.length &&
+    newestFirst(page.deployments).slice(1).every(neverLive)
+  )
+}
+
 /**
  * The deployment a new project's page should be about: its newest one, while
  * nothing of the project has been live before. Once it is live, that stays
@@ -116,11 +134,9 @@ export function firstDeployment(
   page: { deployments: DeploymentResponse[]; total: number } | undefined,
   now: number = Date.now()
 ): DeploymentResponse | undefined {
-  if (!page || page.deployments.length === 0) return undefined
-  // Older ones exist that this page does not hold: not a new project.
-  if (page.total > page.deployments.length) return undefined
-  const [newest, ...older] = [...page.deployments].sort((a, b) => b.id - a.id)
-  if (!older.every(neverLive)) return undefined
+  if (!page || !isNewProject(page)) return undefined
+  const [newest] = newestFirst(page.deployments)
+  if (!newest) return undefined
   // Someone took it offline on purpose, after it was live: the project's own
   // status says so, and there is nothing to introduce.
   if (newest.status === 'paused') return undefined
@@ -129,4 +145,20 @@ export function firstDeployment(
     if (now - new Date(finished).getTime() > INTRODUCE_LIVE_MS) return undefined
   }
   return newest
+}
+
+/**
+ * Whether the page above can still change what introduces the project: there
+ * is an introduction, nothing was deployed yet, or the first app is paused
+ * and may be resumed.
+ */
+export function awaitsFirstDeployment(
+  page: { deployments: DeploymentResponse[]; total: number },
+  now: number = Date.now()
+): boolean {
+  if (firstDeployment(page, now)) return true
+  return (
+    isNewProject(page) &&
+    (page.total === 0 || newestFirst(page.deployments)[0]?.status === 'paused')
+  )
 }

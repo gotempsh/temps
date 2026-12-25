@@ -75,3 +75,18 @@ test('the hosts-file line maps the app to the address its name carries', () => {
   expect(wildcardDnsIp('https://app.example.com')).toBeNull()
   expect(wildcardDnsIp('http://a.999-1-1-1.sslip.io')).toBeNull()
 })
+
+test('a name of any of the services is read as the service reads it', () => {
+  for (const [host, ip] of [
+    ['app.192-168-1-20.nip.io', '192.168.1.20'],
+    ['app-10-9-8-7.traefik.me', '10.9.8.7'],
+    ['app.10.9.8.7.sslip.io', '10.9.8.7'],
+    // The leftmost numbers, though the name was written for others.
+    ['apps-1.192.168.1.20.sslip.io', '1.192.168.1'],
+    ['10-9-8-7.203.0.113.7.sslip.io', '10.9.8.7'],
+    ['10.0-0.4.sslip.io', null],
+    ['sslip.io', null],
+    ['app.192-168-1-20.example.com', null],
+  ] as const)
+    expect(wildcardDnsIp(`http://${host}:8080`)).toBe(ip)
+})

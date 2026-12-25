@@ -83,15 +83,34 @@ export function hostsFileLine(url: string, ip: string): string | null {
   }
 }
 
-/** The IP an `sslip.io` name points at: `app.192-168-1-20.sslip.io`. */
-export function wildcardDnsIp(url: string): string | null {
+/** Services that answer a name with the IP written in it. */
+const IP_NAME_SERVICES = [WILDCARD_DNS, 'nip.io', 'traefik.me']
+
+/** Four numbers from 0 to 255, all joined by dots or all by dashes. */
+const WRITTEN_IP =
+  /(?:^|[.-])((?:25[0-5]|2[0-4]\d|[01]?\d?\d)([.-])(?:(?:25[0-5]|2[0-4]\d|[01]?\d?\d)\2){2}(?:25[0-5]|2[0-4]\d|[01]?\d?\d))(?=[.-]|$)/
+
+/**
+ * The IP a name of such a service resolves to (`app.192-168-1-20.sslip.io`),
+ * and the service. They read the leftmost numbers, whatever the name was
+ * written for. Mirrors `names_inside_address` in the server's settings.
+ */
+export function wildcardDnsName(
+  url: string
+): { ip: string; service: string } | null {
   let host: string
   try {
     host = new URL(url).hostname
   } catch {
     return null
   }
-  const match = /(?:^|[.-])(\d{1,3}(?:[.-]\d{1,3}){3})\.sslip\.io$/i.exec(host)
-  const ip = match?.[1].replace(/-/g, '.')
-  return ip && parseIpv4(ip) ? ip : null
+  const service = IP_NAME_SERVICES.find((name) => host.endsWith(`.${name}`))
+  if (!service) return null
+  const written = WRITTEN_IP.exec(host.slice(0, -service.length - 1))?.[1]
+  return written ? { ip: written.replace(/-/g, '.'), service } : null
+}
+
+/** The IP of {@link wildcardDnsName}. */
+export function wildcardDnsIp(url: string): string | null {
+  return wildcardDnsName(url)?.ip ?? null
 }

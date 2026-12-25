@@ -269,7 +269,11 @@ export function ProjectOverview({
       <ProjectFailureBanner project={project} lastDeployment={lastDeployment} />
       {/* Before anything there is to measure: getting the app live. The
           banner above says what failed. */}
-      <FirstDeployment project={project} showFailure={false} />
+      <FirstDeployment
+        project={project}
+        environmentId={environmentId}
+        showFailure={false}
+      />
       <ClusterDnsStaleBanner projectId={project.id} />
       <div className="@container/overview">
         <div className="grid grid-cols-1 gap-4 @5xl/overview:grid-cols-5">

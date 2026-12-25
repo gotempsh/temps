@@ -1013,7 +1013,7 @@ export function ProjectDeployments({
           />
         }
       />
-      <FirstDeployment project={project} />
+      <FirstDeployment project={project} environmentId={environmentId} />
 
       <ul aria-label="Deployments" className="space-y-3">
         {deploymentsData.deployments.map((deployment) => (
