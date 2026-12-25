@@ -18,7 +18,9 @@ use cookie::Cookie;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use temps_core::problemdetails::Problem;
-use temps_core::{AuditContext, AuditOperation, CookieCrypto, RequestMetadata, SensitiveAction};
+use temps_core::{
+    ApprovedChange, AuditContext, AuditOperation, CookieCrypto, RequestMetadata, SensitiveAction,
+};
 use tracing::{error, warn};
 use utoipa::{IntoParams, OpenApi, ToSchema};
 
@@ -40,7 +42,9 @@ use crate::oidc_types::{
 };
 use crate::permission_guard;
 use crate::state::AuthState;
-use crate::RequireAuth;
+use crate::{HeldJson, HeldTarget, RequestAuthority, RequireAuth};
+
+mod approval;
 
 /// No `Debug`: the query carries the authorization code and the issuer's
 /// free-text `error_description`, neither of which belongs in a log line.
@@ -679,6 +683,8 @@ fn login_error_code_for(err: &OidcError) -> &'static str {
         OidcError::IssuerMatchesManagedCloudProvider { .. }
         | OidcError::ManagedIssuerAlreadyUsed { .. } => "issuer_managed_by_cloud",
         OidcError::ProviderRevokedDuringLogin { .. } => "provider_revoked",
+        // Only a configuration write answers this, never a login.
+        OidcError::Clearance(_) => "provider_conflict",
         OidcError::LinkResetDuringLogin { .. } => "link_reset",
         OidcError::RoleChangedDuringLogin { .. } => "role_changed",
         OidcError::IdentityMismatch { .. } => "identity_mismatch",
@@ -1122,8 +1128,8 @@ fn redirect_login_error(reason: &str) -> Response {
     responses(
         (status = 201, description = "OIDC provider created", body = OidcProviderResponse),
         (status = 401, description = "Unauthorized", body = temps_core::problemdetails::ProblemDetails),
-        (status = 403, description = "settings:write and users:manage required: a provider decides who can sign in and with what role", body = temps_core::problemdetails::ProblemDetails),
-        (status = 409, description = "Another OIDC provider already uses that name")
+        (status = 403, description = "settings:write and users:manage required: a provider decides who can sign in and with what role; or a second person must approve it first (`APPROVAL_REQUIRED`)", body = temps_core::problemdetails::ProblemDetails),
+        (status = 409, description = "Another OIDC provider already uses that name, or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again")
     ),
     tag = "Authentication",
     security(("bearer_auth" = []))
@@ -1132,20 +1138,31 @@ pub async fn create_oidc_provider(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<AuthState>>,
     Extension(metadata): Extension<RequestMetadata>,
-    Json(request): Json<CreateOidcProviderRequest>,
+    approved: Option<Extension<ApprovedChange>>,
+    HeldJson {
+        value: request,
+        request: held,
+    }: HeldJson<CreateOidcProviderRequest>,
 ) -> Result<(StatusCode, Json<OidcProviderResponse>), Problem> {
     permission_guard!(auth, SettingsWrite);
     // SECURITY: a provider decides who can sign in and with what role, so
     // adding one can create an administrator: the permission that creating
     // that user directly takes. API keys are not asked for a step-up.
     permission_guard!(auth, UsersManage);
-    crate::require_sensitive_action(
-        state.sensitive_action_authorizer.as_ref(),
-        &auth,
-        SensitiveAction::CreateOidcProvider,
-    )
-    .await?;
-    let provider = state.oidc_service.create_provider(request).await?;
+    let clearance = state
+        .approval_gate
+        .require(
+            &auth,
+            &metadata,
+            approved.as_deref(),
+            SensitiveAction::CreateOidcProvider,
+            || approval::create_provider(&request, held.clone()),
+        )
+        .await?;
+    let provider = state
+        .oidc_service
+        .create_provider(request, &clearance)
+        .await?;
 
     if let Err(e) = state
         .audit_service
@@ -1250,9 +1267,9 @@ pub async fn get_oidc_provider(
     responses(
         (status = 200, description = "OIDC provider updated", body = OidcProviderResponse),
         (status = 401, description = "Unauthorized", body = temps_core::problemdetails::ProblemDetails),
-        (status = 403, description = "settings:write required, and users:manage for a change that decides who can sign in or with what role", body = temps_core::problemdetails::ProblemDetails),
+        (status = 403, description = "settings:write required, and users:manage for a change that decides who can sign in or with what role; or a second person must approve it first (`APPROVAL_REQUIRED`)", body = temps_core::problemdetails::ProblemDetails),
         (status = 404, description = "OIDC provider not found", body = temps_core::problemdetails::ProblemDetails),
-        (status = 409, description = "The change would unlink users and unlink_users is not set, or the provider or its new issuer is managed by Temps Cloud", body = temps_core::problemdetails::ProblemDetails)
+        (status = 409, description = "The change would unlink users and unlink_users is not set, the provider or its new issuer is managed by Temps Cloud, an approved change no longer matches the provider it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again; nothing was changed", body = temps_core::problemdetails::ProblemDetails)
     ),
     tag = "Authentication",
     security(("bearer_auth" = []))
@@ -1261,16 +1278,43 @@ pub async fn update_oidc_provider(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<AuthState>>,
     Extension(metadata): Extension<RequestMetadata>,
+    approved: Option<Extension<ApprovedChange>>,
     Path(provider_id): Path<i32>,
-    Json(request): Json<UpdateOidcProviderRequest>,
+    HeldJson {
+        value: request,
+        request: held,
+    }: HeldJson<UpdateOidcProviderRequest>,
 ) -> Result<Json<OidcProviderResponse>, Problem> {
     permission_guard!(auth, SettingsWrite);
-    crate::require_sensitive_action(
-        state.sensitive_action_authorizer.as_ref(),
-        &auth,
-        SensitiveAction::UpdateOidcProvider { provider_id },
-    )
-    .await?;
+    let current = state.oidc_service.get_provider(provider_id).await?;
+    // Containing a compromised provider must not wait for a second person,
+    // as deleting it does not. A request approved as an update stays one.
+    let action = if approved.is_none() && request.only_disables() {
+        SensitiveAction::DisableOidcProvider { provider_id }
+    } else {
+        SensitiveAction::UpdateOidcProvider { provider_id }
+    };
+    // What the edit may touch is decided on the rights of whoever asked for
+    // it: an approved one runs as the approver, who holds `users:manage`.
+    let authority = if RequestAuthority::of(&auth, approved.as_deref())
+        .has_permission(&crate::permissions::Permission::UsersManage)
+    {
+        ProviderEditAuthority::SignInRules
+    } else {
+        ProviderEditAuthority::LabelsOnly
+    };
+    if approved.is_none() {
+        state
+            .oidc_service
+            .check_update(&current, request.clone(), authority)
+            .await?;
+    }
+    let clearance = state
+        .approval_gate
+        .require(&auth, &metadata, approved.as_deref(), action, || {
+            approval::update_provider(&current, &request, held.clone())
+        })
+        .await?;
 
     // Capture which fields the PATCH touched *before* moving the
     // request into the service. The audit row is most useful when an
@@ -1321,11 +1365,6 @@ pub async fn update_oidc_provider(
     // SECURITY: `settings:write` alone changes labels and turns a provider
     // off. Anything that decides who can sign in or with what role takes
     // `users:manage`; the service tells the two apart on the stored row.
-    let authority = if auth.has_permission(&crate::permissions::Permission::UsersManage) {
-        ProviderEditAuthority::SignInRules
-    } else {
-        ProviderEditAuthority::LabelsOnly
-    };
     let context = AuditContext {
         user_id: auth.user_id(),
         ip_address: Some(metadata.ip_address.to_string()),
@@ -1335,7 +1374,7 @@ pub async fn update_oidc_provider(
     let provider = crate::handler_task::run_to_completion("update an OIDC provider", async move {
         let ProviderUpdate { provider, ended } = state
             .oidc_service
-            .update_provider(provider_id, request, authority)
+            .update_provider(provider_id, request, authority, &clearance)
             .await?;
         let audit = OidcProviderUpdatedAudit {
             context,
@@ -1513,7 +1552,8 @@ pub async fn list_oidc_role_mappings(
     responses(
         (status = 201, description = "Role mapping created", body = OidcRoleMappingResponse),
         (status = 401, description = "Unauthorized", body = temps_core::problemdetails::ProblemDetails),
-        (status = 403, description = "settings:write and users:manage required", body = temps_core::problemdetails::ProblemDetails)
+        (status = 403, description = "settings:write and users:manage required, or a second person must approve it first (`APPROVAL_REQUIRED`)", body = temps_core::problemdetails::ProblemDetails),
+        (status = 409, description = "An approved change no longer matches the provider it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again; nothing was changed", body = temps_core::problemdetails::ProblemDetails)
     ),
     tag = "Authentication",
     security(("bearer_auth" = []))
@@ -1522,21 +1562,30 @@ pub async fn create_oidc_role_mapping(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<AuthState>>,
     Extension(metadata): Extension<RequestMetadata>,
+    approved: Option<Extension<ApprovedChange>>,
     Path(provider_id): Path<i32>,
-    Json(request): Json<CreateOidcRoleMappingRequest>,
+    HeldJson {
+        value: request,
+        request: held,
+    }: HeldJson<CreateOidcRoleMappingRequest>,
 ) -> Result<(StatusCode, Json<OidcRoleMappingResponse>), Problem> {
     permission_guard!(auth, SettingsWrite);
     // SECURITY: a mapping grants a role to everyone in a directory group.
     permission_guard!(auth, UsersManage);
-    crate::require_sensitive_action(
-        state.sensitive_action_authorizer.as_ref(),
-        &auth,
-        SensitiveAction::CreateOidcRoleMapping { provider_id },
-    )
-    .await?;
+    let provider = state.oidc_service.get_provider(provider_id).await?;
+    let clearance = state
+        .approval_gate
+        .require(
+            &auth,
+            &metadata,
+            approved.as_deref(),
+            SensitiveAction::CreateOidcRoleMapping { provider_id },
+            || approval::create_mapping(&provider, &request, held.clone()),
+        )
+        .await?;
     let mapping = state
         .oidc_service
-        .create_role_mapping(provider_id, request)
+        .create_role_mapping(provider_id, request, &clearance)
         .await?;
 
     if let Err(e) = state
@@ -1567,7 +1616,8 @@ pub async fn create_oidc_role_mapping(
     responses(
         (status = 204, description = "Role mapping deleted"),
         (status = 401, description = "Unauthorized", body = temps_core::problemdetails::ProblemDetails),
-        (status = 403, description = "settings:write and users:manage required", body = temps_core::problemdetails::ProblemDetails)
+        (status = 403, description = "settings:write and users:manage required, or a second person must approve it first (`APPROVAL_REQUIRED`)", body = temps_core::problemdetails::ProblemDetails),
+        (status = 409, description = "An approved change no longer matches the provider it was held against (`error_code` `APPROVED_CHANGE_STALE`), or approvals were turned on after the request was checked (`APPROVAL_NOW_REQUIRED`): send it again; nothing was changed", body = temps_core::problemdetails::ProblemDetails)
     ),
     tag = "Authentication",
     security(("bearer_auth" = []))
@@ -1576,19 +1626,29 @@ pub async fn delete_oidc_role_mapping(
     RequireAuth(auth): RequireAuth,
     State(state): State<Arc<AuthState>>,
     Extension(metadata): Extension<RequestMetadata>,
+    approved: Option<Extension<ApprovedChange>>,
     Path(mapping_id): Path<i32>,
+    held: HeldTarget,
 ) -> Result<StatusCode, Problem> {
     permission_guard!(auth, SettingsWrite);
     // SECURITY: removing a mapping changes roles too, down or, when it was
     // shadowing one with a lower priority, up.
     permission_guard!(auth, UsersManage);
-    crate::require_sensitive_action(
-        state.sensitive_action_authorizer.as_ref(),
-        &auth,
-        SensitiveAction::DeleteOidcRoleMapping { mapping_id },
-    )
-    .await?;
-    state.oidc_service.delete_role_mapping(mapping_id).await?;
+    let (provider, mapping) = state.oidc_service.role_mapping(mapping_id).await?;
+    let clearance = state
+        .approval_gate
+        .require(
+            &auth,
+            &metadata,
+            approved.as_deref(),
+            SensitiveAction::DeleteOidcRoleMapping { mapping_id },
+            || approval::delete_mapping(&provider, &mapping, held.clone().without_body()),
+        )
+        .await?;
+    state
+        .oidc_service
+        .delete_role_mapping(mapping_id, &clearance)
+        .await?;
 
     if let Err(e) = state
         .audit_service
@@ -2075,11 +2135,10 @@ mod login_binding_http_tests {
         // after consuming its state instead of reaching out to an issuer.
         let provider = state
             .oidc_service
-            .create_provider(provider_request(
-                "Binding Test",
-                "https://issuer.example.com",
-                false,
-            ))
+            .create_provider(
+                provider_request("Binding Test", "https://issuer.example.com", false),
+                &temps_core::Clearance::Settled,
+            )
             .await
             .expect("create provider");
         for pending in pending_states {
@@ -2306,11 +2365,10 @@ mod login_binding_http_tests {
         state.user_service.initialize_roles().await.unwrap();
         let service = state.oidc_service.clone();
         let ordinary = service
-            .create_provider(provider_request(
-                "Corporate",
-                "https://issuer.example.com",
-                true,
-            ))
+            .create_provider(
+                provider_request("Corporate", "https://issuer.example.com", true),
+                &temps_core::Clearance::Settled,
+            )
             .await
             .unwrap();
         let cloud = service
@@ -2459,11 +2517,10 @@ mod login_binding_http_tests {
         let state = auth_state(db.db.clone());
         let service = &state.oidc_service;
         let ordinary = service
-            .create_provider(provider_request(
-                "Start Test",
-                "https://issuer.example.com",
-                true,
-            ))
+            .create_provider(
+                provider_request("Start Test", "https://issuer.example.com", true),
+                &temps_core::Clearance::Settled,
+            )
             .await
             .unwrap();
         let managed = service
@@ -2656,11 +2713,10 @@ mod login_binding_http_tests {
         let state = auth_state(db.db.clone());
         let provider = state
             .oidc_service
-            .create_provider(provider_request(
-                "Directory",
-                "https://issuer.example.com",
-                true,
-            ))
+            .create_provider(
+                provider_request("Directory", "https://issuer.example.com", true),
+                &temps_core::Clearance::Settled,
+            )
             .await
             .expect("create provider");
         let mapping = state
@@ -2672,6 +2728,7 @@ mod login_binding_http_tests {
                     idp_group: "staff".to_string(),
                     role: "user".to_string(),
                 },
+                &temps_core::Clearance::Settled,
             )
             .await
             .expect("create mapping");
@@ -2864,11 +2921,10 @@ mod login_binding_http_tests {
         let state = auth_state(db.db.clone());
         let provider = state
             .oidc_service
-            .create_provider(provider_request(
-                "Read Back",
-                "https://issuer.example.com",
-                true,
-            ))
+            .create_provider(
+                provider_request("Read Back", "https://issuer.example.com", true),
+                &temps_core::Clearance::Settled,
+            )
             .await
             .expect("create provider");
         let user =

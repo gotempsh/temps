@@ -62,6 +62,10 @@ impl From<crate::services::services::DeploymentError> for Problem {
                     .with_title("Rollback Image Missing")
                     .with_detail(err.to_string())
             }
+            DeploymentError::EnvironmentNeedsSecondPerson { .. } => {
+                super::protected_environment::became_protected_problem(err.to_string())
+            }
+            DeploymentError::Clearance(refused) => Problem::from(refused),
             DeploymentError::MicroVmReplicaCannotBePaused { .. } => {
                 problemdetails::new(StatusCode::CONFLICT)
                     .with_title("Deployment Cannot Be Paused")

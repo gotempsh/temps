@@ -476,6 +476,10 @@ impl AuditOperation for SecuritySettingsUpdatedAudit {
 /// Runs on a task of its own, so a client that disconnects after the commit
 /// does not take the notification with it. The outer error is that task not
 /// finishing.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "forwards what `update_settings_checked` takes, with who made the change"
+)]
 async fn save_settings_recording_security_changes(
     app_state: &SettingsState,
     settings: AppSettings,
@@ -484,6 +488,7 @@ async fn save_settings_recording_security_changes(
     proxy_intent: TrustedProxyRangesIntent,
     revision_check: temps_config::SettingsRevisionCheck,
     context: AuditContext,
+    clearance: temps_core::Clearance,
 ) -> Result<Result<temps_config::SettingsUpdateResult, temps_config::ConfigServiceError>, Problem> {
     let config_service = app_state.config_service.clone();
     let audit_service = app_state.security_audit_service.clone();
@@ -522,6 +527,7 @@ async fn save_settings_recording_security_changes(
                 proxy_intent,
                 Some(revision_check),
                 Some(recorder),
+                &clearance,
             )
             .await?;
         let recorded = stored
@@ -4126,7 +4132,7 @@ fn take_expected_revision(body: &mut serde_json::Value) -> Result<Option<String>
         (status = 200, description = "Settings updated successfully", body = SettingsUpdateResponse),
         (status = 401, description = "Unauthorized"),
         (status = 400, description = "Bad request - invalid settings"),
-        (status = 409, description = "`expected_revision` is stale (the settings changed since they were read), the settings kept changing while a save without one was applied, or the public ingress hostname is in use; nothing was saved"),
+        (status = 409, description = "`expected_revision` is stale (the settings changed since they were read), the settings kept changing while a save without one was applied, the public ingress hostname is in use, or the save changes the external URL and approvals were turned on after it was checked (`APPROVAL_NOW_REQUIRED`); nothing was saved"),
         (status = 500, description = "Internal server error")
     ),
     security(
@@ -4354,6 +4360,29 @@ async fn save_settings(
     // provider while the other is stored as on is still caught.
     validate_delivery_defaults(&app_state.config_service, &stored_settings, &settings).await?;
 
+    // ADR-136: password reset links point at this address, so whoever answers
+    // there receives the tokens in them. The document is too large and too
+    // often saved to wait for an approval; only a save that moves the address
+    // is refused, and only while approvals are on. Compared as it would be
+    // stored: the console sends an empty address when none is set.
+    settings.external_url = sanitize_optional_url("External", settings.external_url)?;
+    let stored_external_url =
+        sanitize_optional_url("External", stored_settings.external_url.clone())
+            .unwrap_or_else(|_| stored_settings.external_url.clone());
+    let clearance = if settings.external_url != stored_external_url {
+        temps_auth::second_person::require_unheld(
+            app_state.sensitive_action_authorizer.as_ref(),
+            auth,
+            temps_core::SensitiveAction::ChangeExternalUrl,
+            "Password reset links point at the external URL. Ask to turn second-person approvals \
+             off with PUT /approvals/settings, which another administrator approves, change the \
+             URL, then turn approvals on again. Every other setting can be saved as usual",
+        )
+        .await?
+    } else {
+        temps_core::Clearance::Settled
+    };
+
     let previous_bulk_guards = BulkActivationGuards::from(&stored_settings.cloud);
     let next_bulk_guards = BulkActivationGuards::from(&settings.cloud);
     authorize_bulk_activation_guard_change(auth, previous_bulk_guards, next_bulk_guards)?;
@@ -4467,7 +4496,6 @@ async fn save_settings(
     validate_error_ingest_settings(&settings.error_ingest)?;
     normalize_trusted_private_networks(&mut settings.trusted_private_networks)?;
 
-    settings.external_url = sanitize_optional_url("External", settings.external_url)?;
     settings.internal_url = sanitize_optional_url("Internal", settings.internal_url)?;
     settings.public_ingress_url = validate_public_ingress_url(
         &app_state.config_service,
@@ -4577,6 +4605,7 @@ async fn save_settings(
             ip_address: Some(metadata.ip_address.clone()),
             user_agent: metadata.user_agent.clone(),
         },
+        clearance,
     )
     .await?;
     match save {
@@ -4849,6 +4878,9 @@ async fn save_settings(
                 message: "Settings updated successfully".to_string(),
                 revision: saved_revision,
             })
+        }
+        Err(temps_config::ConfigServiceError::Clearance(refused)) => {
+            Err(Problem::from(refused).into())
         }
         Err(temps_config::ConfigServiceError::MergeBaseMoved) => {
             Err(SettingsSaveError::MergeBaseMoved)
@@ -9012,6 +9044,7 @@ mod tests {
                     merge_base: Some(snapshot.clone()),
                 }),
                 None,
+                &temps_core::Clearance::Settled,
             )
             .await;
         assert!(
@@ -9031,6 +9064,106 @@ mod tests {
             stored.external_url, snapshot.external_url,
             "nothing of the late save landed"
         );
+    }
+
+    /// ADR-136: password reset links point at the external URL. The save is
+    /// refused before anything is written, so the mock only holds the read.
+    #[tokio::test]
+    async fn moving_the_external_url_is_refused_while_approvals_are_on() {
+        use tower::ServiceExt;
+
+        struct Policy;
+
+        #[temps_core::async_trait::async_trait]
+        impl temps_core::SensitiveActionAuthorizer for Policy {
+            async fn authorize(
+                &self,
+                action: &temps_core::SensitiveAction,
+                _principal: &temps_core::SensitiveActionPrincipal,
+            ) -> Result<
+                temps_core::SensitiveActionDecision,
+                temps_core::SensitiveActionAuthorizationError,
+            > {
+                Ok(
+                    if matches!(action, temps_core::SensitiveAction::ChangeExternalUrl) {
+                        temps_core::SensitiveActionDecision::RequireApproval
+                    } else {
+                        temps_core::SensitiveActionDecision::Allow
+                    },
+                )
+            }
+        }
+
+        let console = Some("https://console.example.test");
+        for (stored, url, refused) in [
+            (console, "https://elsewhere.example.test", true),
+            (console, "", true),
+            (None, "https://console.example.test", true),
+            (console, "https://console.example.test", false),
+            // The console repeats the address it read, blank when none is set.
+            (console, " https://console.example.test/ ", false),
+            (None, "", false),
+        ] {
+            let stored = AppSettings {
+                external_url: stored.map(str::to_string),
+                ..Default::default()
+            };
+            let now = chrono::Utc::now();
+            let db = Arc::new(
+                sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                    .append_query_results([vec![temps_entities::settings::Model {
+                        id: 1,
+                        data: serde_json::to_value(&stored).unwrap(),
+                        created_at: now,
+                        updated_at: now,
+                    }]])
+                    .into_connection(),
+            );
+            let state = Arc::try_unwrap(settings_test_state(db, Arc::new(NoopAuditLogger)))
+                .unwrap_or_else(|_| panic!("one handle"));
+            let state = Arc::new(SettingsState {
+                sensitive_action_authorizer: Arc::new(Policy),
+                ..state
+            });
+            let request = axum::http::Request::builder()
+                .method("PUT")
+                .uri("/settings")
+                .header(header::CONTENT_TYPE, "application/json")
+                .extension(guard_principal(temps_auth::Role::Admin))
+                .extension(RequestMetadata {
+                    ip_address: "127.0.0.1".to_string(),
+                    user_agent: "test".to_string(),
+                    headers: Default::default(),
+                    visitor_id_cookie: None,
+                    session_id_cookie: None,
+                    base_url: "http://localhost".to_string(),
+                    scheme: "http".to_string(),
+                    host: "localhost".to_string(),
+                    is_secure: false,
+                })
+                .body(axum::body::Body::from(
+                    serde_json::json!({ "external_url": url }).to_string(),
+                ))
+                .unwrap();
+            let response = configure_routes()
+                .with_state(state)
+                .oneshot(request)
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            assert_eq!(
+                body["error_code"] == "APPROVAL_NOT_AVAILABLE",
+                refused,
+                "{url}: {body}"
+            );
+            if refused {
+                assert_eq!(status, StatusCode::FORBIDDEN);
+            }
+        }
     }
 
     /// The session lifetime is saved within its range and refused outside

@@ -34,6 +34,7 @@ use sea_orm::{
     Statement, TransactionTrait,
 };
 use temps_core::docker_socket_grant::process_grant;
+use temps_entities::approval_settings;
 use temps_entities::environment_image_sources as sources;
 use temps_entities::preset::PresetConfig;
 use temps_entities::source_type::SourceType;
@@ -1011,6 +1012,42 @@ WHERE environment.id = $1
             current_image: state.current_image,
             outstanding: state.outstanding,
         })
+    }
+
+    /// Refuse to deploy `image` to a protected environment while second-person
+    /// approvals are on (ADR-136), as a push to a branch is never deployed
+    /// there: nobody is behind a scan who could ask for an approval, and one
+    /// given to a source would stand for images nobody has seen. Following an
+    /// image there is allowed, since it has no other effect.
+    ///
+    /// Read without a lock, to say why on the source. What decides is the same
+    /// check under the environment's lock where the deployment is created.
+    pub(crate) async fn refuse_unapproved(
+        &self,
+        source: &sources::Model,
+        image: &str,
+    ) -> Result<(), ImageAutomationError> {
+        let environment = self
+            .environment(source.project_id, source.environment_id)
+            .await?;
+        if !environment.protected {
+            return Ok(());
+        }
+        let approvals_on =
+            approval_settings::Entity::find_by_id(approval_settings::SETTINGS_ROW_ID)
+                .one(self.db.as_ref())
+                .await
+                .map_err(ImageAutomationError::database("read the approval settings"))?
+                .is_some_and(|settings| settings.enabled);
+        if approvals_on {
+            return Err(ImageAutomationError::NeedsSecondPerson {
+                project_id: source.project_id,
+                environment_id: source.environment_id,
+                environment_name: environment.name,
+                image: image.to_string(),
+            });
+        }
+        Ok(())
     }
 
     /// What the environment runs now and what a new deployment of it should

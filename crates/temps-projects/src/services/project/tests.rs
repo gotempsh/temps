@@ -866,7 +866,7 @@ async fn a_refused_git_save_leaves_the_webhook_alone() {
         .await;
     let untouched = forbid_github_hook_calls(&mut server, &["POST", "PATCH", "DELETE"]).await;
     let save = |connection_id: i32, repo: &str, grant: GitSourceGrant| {
-        service.update_git_settings_as(
+        service.update_git_settings_checked(
             project.id,
             Some(connection_id),
             "main".to_string(),
@@ -880,6 +880,7 @@ async fn a_refused_git_save_leaves_the_webhook_alone() {
             None,
             DeployCaller::default(),
             grant,
+            &SourceCheck::NotGated,
         )
     };
 
@@ -6342,7 +6343,11 @@ async fn legacy_duplicate_names_allow_unrelated_updates_and_unchanged_settings()
     };
     assert_eq!(
         service
-            .persist_named_project(update, false, GitSourceGrant::trusted())
+            .persist_named_project(
+                update,
+                super::naming::NamedWrite::Update(&super::SourceCheck::NotGated),
+                GitSourceGrant::trusted(),
+            )
             .await
             .unwrap()
             .directory,
@@ -6397,8 +6402,16 @@ async fn concurrent_project_renames_keep_names_unique() {
     a.name = Set("Shared".to_string());
     b.name = Set("shared".to_string());
     let (a, b) = tokio::join!(
-        service.persist_named_project(a, false, GitSourceGrant::trusted()),
-        service.persist_named_project(b, false, GitSourceGrant::trusted())
+        service.persist_named_project(
+            a,
+            super::naming::NamedWrite::Update(&super::SourceCheck::NotGated),
+            GitSourceGrant::trusted(),
+        ),
+        service.persist_named_project(
+            b,
+            super::naming::NamedWrite::Update(&super::SourceCheck::NotGated),
+            GitSourceGrant::trusted(),
+        )
     );
     assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
     assert!(
@@ -10586,4 +10599,648 @@ async fn project_creation_refuses_environment_variable_keys_a_container_cannot_u
         .map(|variable| variable.key)
         .collect();
     assert_eq!(keys, vec!["API_URL".to_string()]);
+}
+
+// -- ADR-136: source writes compare the source the caller checked ---------------
+
+/// What the mocked database answers to `lock_project_protection`.
+fn protection_lock() -> sea_orm::MockExecResult {
+    sea_orm::MockExecResult {
+        last_insert_id: 0,
+        rows_affected: 1,
+    }
+}
+
+#[tokio::test]
+async fn a_source_type_change_checked_against_another_source_is_refused() {
+    if !temps_test_utils::docker_available().await {
+        return;
+    }
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let queue = Arc::new(MockJobQueue::new());
+    let service = create_test_services(db.clone(), queue.clone()).await;
+    let project = service
+        .create_project(create_request("Checked source type"))
+        .await
+        .unwrap();
+    // Checked while the branch was `release`; it is `main` now.
+    let mut checked = CheckedSource::of_project(&project);
+    checked.main_branch = "release".to_string();
+
+    let error = service
+        .set_source_type_checked(
+            project.id,
+            temps_entities::source_type::SourceType::DockerImage,
+            DeployCaller::default(),
+            &SourceCheck::Against(checked),
+        )
+        .await
+        .err()
+        .expect("a stale check refuses the write");
+
+    assert!(
+        matches!(error, ProjectError::SourceChangedWhileSaving { project_id } if project_id == project.id),
+        "{error:?}"
+    );
+    let stored = projects::Entity::find_by_id(project.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.source_type,
+        temps_entities::source_type::SourceType::Git
+    );
+
+    // Checked against the source as it is, the same change is written.
+    service
+        .set_source_type_checked(
+            project.id,
+            temps_entities::source_type::SourceType::DockerImage,
+            DeployCaller::default(),
+            &SourceCheck::Against(CheckedSource::of_project(&project)),
+        )
+        .await
+        .expect("an up-to-date check writes");
+}
+
+#[tokio::test]
+async fn a_settings_save_checked_against_another_source_writes_no_source() {
+    if !temps_test_utils::docker_available().await {
+        return;
+    }
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let queue = Arc::new(MockJobQueue::new());
+    let service = create_test_services(db.clone(), queue.clone()).await;
+    let project = service
+        .create_project(create_request("Checked settings"))
+        .await
+        .unwrap();
+    // The save was let through as "no change" against branch `release`; an
+    // approved change has since set `main`. Writing `release` now would
+    // revert it without a second person.
+    let mut checked = CheckedSource::of_project(&project);
+    checked.main_branch = "release".to_string();
+
+    let error = service
+        .update_project_settings(
+            project.id,
+            UpdateProjectSettingsParams {
+                main_branch: Some("release".to_string()),
+                checked_source: SourceCheck::Against(checked),
+                ..Default::default()
+            },
+        )
+        .await
+        .err()
+        .expect("a stale check refuses the source write");
+
+    assert!(
+        matches!(error, ProjectError::SourceChangedWhileSaving { project_id } if project_id == project.id),
+        "{error:?}"
+    );
+    let stored = projects::Entity::find_by_id(project.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.main_branch, "main");
+}
+
+#[tokio::test]
+async fn a_source_write_compares_the_locked_row_not_the_first_read() {
+    use sea_orm::{DatabaseBackend, MockDatabase};
+    let mut read = project_for_hosting_lock_test("checked-lock");
+    read.source_type = temps_entities::source_type::SourceType::Git;
+    // The first read still shows the checked branch; by the time the write
+    // holds the row lock, another change has set `release`.
+    let mut locked = read.clone();
+    locked.main_branch = "release".to_string();
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![read.clone()], vec![locked]])
+            .append_exec_results([protection_lock()])
+            .into_connection(),
+    );
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+
+    let error = service
+        .set_source_type_checked(
+            read.id,
+            temps_entities::source_type::SourceType::DockerImage,
+            DeployCaller::default(),
+            &SourceCheck::Against(CheckedSource::of_row(&read)),
+        )
+        .await
+        .err()
+        .expect("the locked row decides");
+
+    assert!(
+        matches!(error, ProjectError::SourceChangedWhileSaving { project_id } if project_id == read.id),
+        "{error:?}"
+    );
+    drop(service);
+    let log = format!(
+        "{:?}",
+        Arc::try_unwrap(db)
+            .expect("the service held the only other handle")
+            .into_transaction_log()
+    );
+    assert!(log.contains("FOR UPDATE"), "{log}");
+    assert!(!log.contains(" SET "), "{log}");
+}
+
+#[tokio::test]
+async fn a_settings_save_refused_in_its_source_step_leaves_its_connection_unsaved() {
+    // The connection and the rest of the source are one write: when the
+    // source step refuses, the connection this request carried is not left
+    // behind on its own (it used to commit in a transaction of its own first).
+    if !temps_test_utils::docker_available().await {
+        return;
+    }
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let project = service
+        .create_project(create_request("Atomic source save"))
+        .await
+        .unwrap();
+    let mut row: projects::ActiveModel = projects::Entity::find_by_id(project.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .unwrap()
+        .into();
+    row.git_url = Set(Some("https://git.example.test/owner/repo.git".to_string()));
+    row.update(db.as_ref()).await.unwrap();
+    let connection = insert_github_connection(&db, "pat").await;
+
+    // Repointing the repository without the clone URL is refused in the
+    // source step.
+    let error = service
+        .update_project_settings(
+            project.id,
+            UpdateProjectSettingsParams {
+                git_provider_connection_id: Some(connection),
+                repo_owner: Some("other-owner".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .err()
+        .expect("the source step refuses the save");
+
+    assert!(matches!(error, ProjectError::InvalidInput(_)), "{error:?}");
+    let stored = projects::Entity::find_by_id(project.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.git_provider_connection_id, None);
+    assert_eq!(stored.repo_owner, "owner");
+}
+
+#[tokio::test]
+async fn a_settings_save_refused_in_its_source_step_leaves_preview_environments_off() {
+    // Preview environments decide what a branch push runs, so the toggle is
+    // saved with the source: a source step that refuses leaves it unsaved
+    // (it used to commit in a transaction of its own first).
+    if !temps_test_utils::docker_available().await {
+        return;
+    }
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let project = service
+        .create_project(create_request("Atomic preview save"))
+        .await
+        .unwrap();
+    let mut row: projects::ActiveModel = projects::Entity::find_by_id(project.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .unwrap()
+        .into();
+    row.git_url = Set(Some("https://git.example.test/owner/repo.git".to_string()));
+    row.enable_preview_environments = Set(false);
+    row.update(db.as_ref()).await.unwrap();
+
+    let error = service
+        .update_project_settings(
+            project.id,
+            UpdateProjectSettingsParams {
+                repo_owner: Some("other-owner".to_string()),
+                enable_preview_environments: Some(true),
+                image_retention_hours: Some(Some(48)),
+                ..Default::default()
+            },
+        )
+        .await
+        .err()
+        .expect("the source step refuses the save");
+
+    assert!(matches!(error, ProjectError::InvalidInput(_)), "{error:?}");
+    let stored = projects::Entity::find_by_id(project.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!stored.enable_preview_environments);
+    assert_eq!(stored.repo_owner, "owner");
+    // A setting outside the source still saves on its own.
+    assert_eq!(stored.image_retention_hours, Some(48));
+}
+
+#[tokio::test]
+async fn a_preview_toggle_compares_the_locked_row_not_the_first_read() {
+    use sea_orm::{DatabaseBackend, MockDatabase};
+    let mut read = project_for_hosting_lock_test("checked-preview");
+    read.source_type = temps_entities::source_type::SourceType::Git;
+    read.enable_preview_environments = false;
+    // The first read still shows the checked branch; by the time the preview
+    // write holds the row lock, another change has set `release`.
+    let mut locked = read.clone();
+    locked.main_branch = "release".to_string();
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![read.clone()], vec![locked]])
+            .into_connection(),
+    );
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+
+    let error = service
+        .update_project_settings(
+            read.id,
+            UpdateProjectSettingsParams {
+                enable_preview_environments: Some(true),
+                checked_source: SourceCheck::Against(CheckedSource::of_row(&read)),
+                ..Default::default()
+            },
+        )
+        .await
+        .err()
+        .expect("the locked row decides");
+
+    assert!(
+        matches!(error, ProjectError::SourceChangedWhileSaving { project_id } if project_id == read.id),
+        "{error:?}"
+    );
+    drop(service);
+    let log = format!(
+        "{:?}",
+        Arc::try_unwrap(db)
+            .expect("the service held the only other handle")
+            .into_transaction_log()
+    );
+    assert!(log.contains("FOR UPDATE"), "{log}");
+    assert!(!log.contains(" SET "), "{log}");
+}
+
+#[tokio::test]
+async fn a_missing_connection_refuses_the_settings_save_before_any_write() {
+    if !temps_test_utils::docker_available().await {
+        return;
+    }
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let project = service
+        .create_project(create_request("Missing connection"))
+        .await
+        .unwrap();
+
+    let error = service
+        .update_project_settings(
+            project.id,
+            UpdateProjectSettingsParams {
+                git_provider_connection_id: Some(999_999),
+                main_branch: Some("main".to_string()),
+                enable_preview_environments: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .err()
+        .expect("the connection does not exist");
+
+    assert!(
+        matches!(
+            error,
+            ProjectError::GitProviderConnectionNotFound {
+                connection_id: 999_999
+            }
+        ),
+        "{error:?}"
+    );
+    let stored = projects::Entity::find_by_id(project.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    // The preview setting, an independent write, was not committed first.
+    assert!(!stored.enable_preview_environments);
+}
+
+/// The stored approval settings, with approvals on or off.
+fn approvals(enabled: bool) -> temps_entities::approval_settings::Model {
+    let now = chrono::Utc::now();
+    temps_entities::approval_settings::Model {
+        id: temps_entities::approval_settings::SETTINGS_ROW_ID,
+        enabled,
+        approver_mfa_min_age_hours: 24,
+        request_ttl_hours: 24,
+        updated_by: None,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+#[tokio::test]
+async fn a_source_change_needs_a_second_person_once_approvals_are_on() {
+    use sea_orm::{DatabaseBackend, MockDatabase};
+    let mut read = project_for_hosting_lock_test("approvals-turned-on");
+    read.source_type = temps_entities::source_type::SourceType::Git;
+    let mut written = read.clone();
+    written.source_type = temps_entities::source_type::SourceType::DockerImage;
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![read.clone()], vec![read.clone()], vec![written]])
+            .append_query_results([vec![approvals(true)]])
+            .append_exec_results([protection_lock()])
+            .into_connection(),
+    );
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+
+    let error = service
+        .set_source_type_checked(
+            read.id,
+            temps_entities::source_type::SourceType::DockerImage,
+            DeployCaller::default(),
+            &SourceCheck::ApprovalsOff,
+        )
+        .await
+        .err()
+        .expect("nobody approved it");
+
+    assert!(
+        matches!(error, ProjectError::SourceNeedsSecondPerson { project_id } if project_id == read.id),
+        "{error:?}"
+    );
+    drop(service);
+    let log = format!(
+        "{:?}",
+        Arc::try_unwrap(db)
+            .expect("the service held the only other handle")
+            .into_transaction_log()
+    );
+    assert!(log.contains("ROLLBACK") && !log.contains("COMMIT"), "{log}");
+}
+
+/// Webhooks move at the provider once the save is committed, so one that needs
+/// a second person by now leaves them, and the project, as they were.
+#[tokio::test]
+async fn a_repository_change_nobody_approved_leaves_its_webhooks() {
+    use sea_orm::{DatabaseBackend, MockDatabase};
+    let mut read = project_for_hosting_lock_test("webhook-kept");
+    read.source_type = temps_entities::source_type::SourceType::Git;
+    read.git_provider_connection_id = Some(4);
+    read.gitlab_webhook_id = Some(12);
+    read.git_url = None;
+    let mut written = read.clone();
+    written.git_provider_connection_id = None;
+    written.gitlab_webhook_id = None;
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![read.clone()], vec![read.clone()], vec![written]])
+            .append_query_results([vec![approvals(true)]])
+            .append_exec_results([protection_lock()])
+            .into_connection(),
+    );
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+
+    let error = service
+        .update_git_settings_checked(
+            read.id,
+            // Disconnected: nothing to verify at a provider, and the old
+            // repository's webhook goes.
+            Some(0),
+            read.main_branch.clone(),
+            "example-owner".to_string(),
+            "another-repository".to_string(),
+            None,
+            read.directory.clone(),
+            None,
+            None,
+            None,
+            None,
+            DeployCaller::default(),
+            GitSourceGrant::trusted(),
+            &SourceCheck::ApprovalsOff,
+        )
+        .await
+        .err()
+        .expect("nobody approved it");
+
+    assert!(
+        matches!(error, ProjectError::SourceNeedsSecondPerson { project_id } if project_id == read.id),
+        "{error:?}"
+    );
+    drop(service);
+    let log = format!(
+        "{:?}",
+        Arc::try_unwrap(db)
+            .expect("the service held the only other handle")
+            .into_transaction_log()
+    );
+    // Removing a webhook starts with looking up its connection.
+    assert!(!log.contains("git_provider_connections"), "{log}");
+    assert!(log.contains("ROLLBACK") && !log.contains("COMMIT"), "{log}");
+}
+
+/// The gate asks when the request arrives, and checking the repository then
+/// takes as long as its host likes. Protection turned on meanwhile is seen by
+/// the write: here it waits for the protecting transaction to end.
+#[tokio::test]
+async fn a_build_change_is_refused_when_an_environment_is_protected_before_it_is_written() {
+    if !temps_test_utils::docker_available().await {
+        return;
+    }
+    for (what, approvals_on, protects, refused) in [
+        ("protected meanwhile", true, true, true),
+        ("nothing protected", true, false, false),
+        ("approvals off", false, true, false),
+    ] {
+        let test_db = TestDatabase::with_migrations().await.unwrap();
+        let db = test_db.db.clone();
+        let service =
+            Arc::new(create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await);
+        let project = service
+            .create_project(create_request("Protected meanwhile"))
+            .await
+            .unwrap();
+        // The row exists since the migration.
+        sea_orm::IntoActiveModel::into_active_model(approvals(approvals_on))
+            .reset_all()
+            .update(db.as_ref())
+            .await
+            .unwrap();
+        // The gate read a project with no protected environment.
+        let checked = match approvals_on {
+            true => SourceCheck::Against(CheckedSource::of_project(&project)),
+            false => SourceCheck::ApprovalsOff,
+        };
+
+        let protecting = db.begin().await.unwrap();
+        temps_entities::environments::lock_project_protection(&protecting, project.id)
+            .await
+            .unwrap();
+        let save = tokio::spawn({
+            let (service, project_id) = (service.clone(), project.id);
+            async move {
+                service
+                    .update_project_settings(
+                        project_id,
+                        UpdateProjectSettingsParams {
+                            directory: Some("apps/other".to_string()),
+                            checked_source: checked,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+            }
+        });
+        let mut waits = false;
+        for _ in 0..200 {
+            let waiting = db
+                .query_one(Statement::from_string(
+                    sea_orm::DatabaseBackend::Postgres,
+                    "SELECT count(*) AS waiting FROM pg_locks l JOIN pg_database d \
+                     ON d.oid = l.database WHERE l.locktype = 'advisory' AND NOT l.granted \
+                     AND d.datname = current_database()",
+                ))
+                .await
+                .unwrap()
+                .unwrap()
+                .try_get::<i64>("", "waiting")
+                .unwrap();
+            waits = waiting > 0;
+            if waits || save.is_finished() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(waits, "{what}: the save did not wait for the protection");
+        environments::Entity::update_many()
+            .col_expr(
+                environments::Column::Protected,
+                sea_orm::sea_query::Expr::value(protects),
+            )
+            .filter(environments::Column::ProjectId.eq(project.id))
+            .exec(&protecting)
+            .await
+            .unwrap();
+        protecting.commit().await.unwrap();
+
+        let result = save.await.unwrap();
+        let stored = projects::Entity::find_by_id(project.id)
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        if refused {
+            assert!(
+                matches!(result, Err(ProjectError::SourceNeedsSecondPerson { project_id })
+                    if project_id == project.id),
+                "{what}: {:?}",
+                result.err()
+            );
+            assert_eq!(stored.directory, project.directory, "{what}");
+        } else {
+            assert!(result.is_ok(), "{what}: {:?}", result.err());
+            assert_eq!(stored.directory, "apps/other", "{what}");
+        }
+    }
+}
+
+/// ADR-136: an approver reads what a pipeline builds. The rows it is queued
+/// from have to be the ones they read, and the job carries which project that
+/// was, for the deployment made from it later.
+#[tokio::test]
+async fn an_approved_pipeline_is_queued_only_for_the_project_that_was_approved() {
+    if !temps_test_utils::docker_available().await {
+        return;
+    }
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let queue = Arc::new(MockJobQueue::new());
+    let service = create_test_services(db.clone(), queue.clone()).await;
+    let project = service
+        .create_project(create_request("Approved pipeline"))
+        .await
+        .unwrap();
+    let environment = temps_entities::environments::Entity::find()
+        .filter(temps_entities::environments::Column::ProjectId.eq(project.id))
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .expect("a new project has an environment");
+    let approved = temps_core::Clearance::Approved {
+        request_id: 41,
+        action: "deploy_to_protected_environment".to_string(),
+        held_state: Some(deploy_state(&project, &environment)),
+    };
+    let trigger = || {
+        service.trigger_pipeline_as(
+            project.id,
+            environment.id,
+            None,
+            None,
+            None,
+            DeployCaller::default(),
+            None,
+            &approved,
+        )
+    };
+    // A new project queues a first deployment of its own.
+    let from_creation = queue.get_jobs().await.len();
+    let queued = || async {
+        queue
+            .get_jobs()
+            .await
+            .into_iter()
+            .skip(from_creation)
+            .filter_map(|job| match job {
+                Job::GitPushEvent(job) => Some(job.clearance),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    trigger().await.expect("nothing changed");
+    let row = projects::Entity::find_by_id(project.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    let as_approved = temps_core::QueuedClearance::Approved {
+        request_id: 41,
+        built_from: row.built_from(),
+    };
+    assert_eq!(queued().await, std::slice::from_ref(&as_approved));
+
+    let mut elsewhere: projects::ActiveModel = row.into();
+    elsewhere.repo_name = Set("elsewhere".to_string());
+    let elsewhere = elsewhere.update(db.as_ref()).await.unwrap();
+    let refused = trigger().await;
+    assert!(
+        matches!(refused, Err(ProjectError::Clearance(_))),
+        "{refused:?}"
+    );
+    assert_eq!(queued().await.len(), 1, "nothing more was queued");
+    // Changed after it was queued: the consumer can tell from the job.
+    assert!(as_approved
+        .ensure_built_from(|| elsewhere.built_from())
+        .is_err());
 }

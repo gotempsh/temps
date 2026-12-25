@@ -25,6 +25,7 @@ import {
   Settings2,
   Shield,
   ShieldCheck,
+  UserCheck,
   Users,
   UsersRound,
   Waypoints,
@@ -178,6 +179,28 @@ export const settingsNavigationGroups: SettingsNavigationGroup[] = [
         icon: ShieldCheck,
         description: 'Approve what Shield learned from attacks.',
         keywords: ['learning', 'attackers', 'approve', 'block', 'review'],
+      },
+      {
+        title: 'Approvals',
+        url: '/settings/approvals',
+        icon: UserCheck,
+        description: 'Changes that wait for a second person.',
+        keywords: [
+          'second person',
+          'four eyes',
+          'approve',
+          'reject',
+          'pending',
+          'protected environment',
+        ],
+        tabs: [
+          { title: 'Requests', url: '/settings/approvals', icon: UserCheck },
+          {
+            title: 'Settings',
+            url: '/settings/approvals/settings',
+            icon: Settings2,
+          },
+        ],
       },
       {
         title: 'Network policy',

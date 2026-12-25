@@ -293,6 +293,10 @@ pub enum ConfigServiceError {
     )]
     MergeBaseMoved,
 
+    /// Approvals were turned on after the save was checked (ADR-136).
+    #[error(transparent)]
+    Clearance(#[from] temps_core::ClearanceRefused),
+
     #[error(
         "Platform settings (row 1) were not saved: require_mfa_for_all_users would sign every \
          administrator out, because no active administrator has a second factor"
@@ -2254,6 +2258,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             proxy_intent,
             None,
             None,
+            &temps_core::Clearance::Settled,
         )
         .await
     }
@@ -2264,6 +2269,13 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
     /// moved past without one with [`ConfigServiceError::MergeBaseMoved`],
     /// and nothing is written. A change of the security settings is recorded
     /// through `record_security_change` (see [`SecuritySettingsRecorder`]).
+    /// `clearance` is what the approval gate answered for a save that moves
+    /// the external URL; one nobody was asked about is refused when approvals
+    /// are on by the time the row is locked.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "what the save checks and records under the row lock, one parameter each"
+    )]
     pub async fn update_settings_checked(
         &self,
         mut settings: AppSettings,
@@ -2272,6 +2284,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         proxy_intent: TrustedProxyRangesIntent,
         revision_check: Option<SettingsRevisionCheck>,
         record_security_change: Option<SecuritySettingsRecorder>,
+        clearance: &temps_core::Clearance,
     ) -> Result<SettingsUpdateResult, ConfigServiceError> {
         let proxy_ranges = match proxy_intent {
             TrustedProxyRangesIntent::Unchanged => None,
@@ -2369,6 +2382,12 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
                 return Err(refused);
             }
         }
+        temps_entities::approval_settings::confirm::<_, ConfigServiceError>(
+            clearance,
+            &txn,
+            String::new,
+        )
+        .await?;
         settings.trusted_private_networks = match trusted_private_networks_intent {
             TrustedPrivateNetworksIntent::Unchanged => {
                 locked_settings.trusted_private_networks.clone()
@@ -3302,6 +3321,31 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         notifications_enabled: Option<bool>,
         console_access_enabled: Option<bool>,
     ) -> Result<AppSettings, ConfigServiceError> {
+        self.update_cloud_features_cleared(
+            telemetry_enabled,
+            backups_enabled,
+            notifications_enabled,
+            console_access_enabled,
+            &temps_core::Clearance::Settled,
+            String::new,
+        )
+        .await
+    }
+
+    /// [`Self::update_cloud_features`] for a change the approval gate was asked
+    /// about: `clearance` is confirmed in the transaction that writes, so
+    /// approvals cannot be turned on between the two and no second connection
+    /// is needed. `state_now` is the fingerprint of what an approver read
+    /// about (ADR-136 D5).
+    pub async fn update_cloud_features_cleared(
+        &self,
+        telemetry_enabled: Option<bool>,
+        backups_enabled: Option<bool>,
+        notifications_enabled: Option<bool>,
+        console_access_enabled: Option<bool>,
+        clearance: &temps_core::Clearance,
+        state_now: impl FnOnce() -> String,
+    ) -> Result<AppSettings, ConfigServiceError> {
         let transaction = self.db.begin().await?;
         let query = settings::Entity::find_by_id(1);
         let query = if self.is_postgres() {
@@ -3310,6 +3354,12 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             query
         };
         let existing = query.one(&transaction).await?;
+        temps_entities::approval_settings::confirm::<_, ConfigServiceError>(
+            clearance,
+            &transaction,
+            state_now,
+        )
+        .await?;
         let mut current = existing
             .as_ref()
             .map(|model| AppSettings::from_json(model.data.clone()))
@@ -5612,6 +5662,7 @@ mod tests {
                 TrustedProxyRangesIntent::Unchanged,
                 Some(check(base)),
                 None,
+                &temps_core::Clearance::Settled,
             )
             .await
         {
@@ -5643,6 +5694,7 @@ mod tests {
                     ..check(base_for_unconditional)
                 }),
                 None,
+                &temps_core::Clearance::Settled,
             )
             .await;
         assert!(
@@ -5672,9 +5724,72 @@ mod tests {
                 TrustedProxyRangesIntent::Unchanged,
                 Some(check(stored)),
                 None,
+                &temps_core::Clearance::Settled,
             )
             .await
             .expect("a save on the current row");
+    }
+
+    /// ADR-136: changing the external URL is refused while approvals are on.
+    /// They are turned on here between the handler's check and the write,
+    /// which waits for that to commit and then writes nothing.
+    #[tokio::test]
+    async fn settings_nobody_was_asked_about_are_not_saved_once_approvals_are_on() {
+        use sea_orm::{ConnectionTrait, TransactionTrait};
+        let database = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping settings approval test: Docker unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("settings approval test database failed: {error}"),
+        };
+        let service = Arc::new(ConfigService::new(test_config(), database.db.clone()));
+        let before = service.get_settings_uncached().await.expect("read");
+        let turning_on = database.db.begin().await.expect("begin");
+        turning_on
+            .execute_unprepared("UPDATE approval_settings SET enabled = true")
+            .await
+            .expect("turn approvals on");
+        let saving = tokio::spawn({
+            let service = service.clone();
+            let mut wanted = before.clone();
+            wanted.external_url = Some("https://elsewhere.example.test".to_string());
+            async move {
+                service
+                    .update_settings_checked(
+                        wanted,
+                        GeoLicenseKeyIntent::Unchanged,
+                        TrustedPrivateNetworksIntent::Unchanged,
+                        TrustedProxyRangesIntent::Unchanged,
+                        None,
+                        None,
+                        &temps_core::Clearance::NotAsked {
+                            action: "change_external_url",
+                        },
+                    )
+                    .await
+                    .map(|_| ())
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!saving.is_finished(), "the save did not wait");
+        turning_on.commit().await.expect("commit");
+        let saved = saving.await.expect("join");
+        assert!(
+            matches!(saved, Err(ConfigServiceError::Clearance(_))),
+            "{saved:?}"
+        );
+        assert_eq!(
+            service
+                .get_settings_uncached()
+                .await
+                .expect("read")
+                .external_url,
+            before.external_url
+        );
     }
 
     #[tokio::test]

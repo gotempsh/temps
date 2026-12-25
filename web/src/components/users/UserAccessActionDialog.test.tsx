@@ -29,7 +29,10 @@ function RoleRequests() {
   return null
 }
 
-function dialog(action: UserAccessActionTarget['action'] = 'reset_sso_link') {
+function dialog(
+  action: UserAccessActionTarget['action'] = 'reset_sso_link',
+  onClose: () => void = () => {}
+) {
   return render(
     <QueryClientProvider
       client={
@@ -43,7 +46,7 @@ function dialog(action: UserAccessActionTarget['action'] = 'reset_sso_link') {
           email: 'pat@example.test',
           action,
         }}
-        onClose={() => {}}
+        onClose={onClose}
       />
       <RoleRequests />
     </QueryClientProvider>
@@ -75,6 +78,32 @@ test('a reset is sent for the provider it is about', async () => {
   await waitFor(() =>
     expect(api.called('DELETE', '/users/4/sso-link/2')).toBe(true)
   )
+})
+
+test('a reset that waits for a second person closes the dialog', async () => {
+  mockApi({
+    'GET /users/sso-role-elevations': roleRequests,
+    'GET /admin/oidc/providers': () => jsonResponse([directory]),
+    'DELETE /users/4/sso-link/2': () =>
+      jsonResponse(
+        {
+          title: 'Approval Required',
+          error_code: 'APPROVAL_REQUIRED',
+          approval_request_id: 41,
+        },
+        403
+      ),
+  })
+  let closed = 0
+  const view = dialog('reset_sso_link', () => {
+    closed += 1
+  })
+  const reset = await view.findByRole('button', { name: 'Reset' })
+  await waitFor(() => expect(reset.hasAttribute('disabled')).toBe(false))
+  await act(async () => {
+    fireEvent.click(reset)
+  })
+  await waitFor(() => expect(closed).toBe(1))
 })
 
 test('with several providers one has to be chosen first', async () => {

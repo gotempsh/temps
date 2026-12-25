@@ -4217,8 +4217,10 @@ mod tests {
             db.db.clone(),
             crate::mfa_guard::test_support::encryption(),
         );
-        let (updated, temporary_password) =
-            user_service.admin_reset_password(user.id).await.unwrap();
+        let (updated, temporary_password) = user_service
+            .admin_reset_password(user.id, None, &temps_core::Clearance::Settled)
+            .await
+            .unwrap();
 
         assert!(updated.must_change_password);
         assert!(updated.password_reset_token.is_none());
@@ -4318,7 +4320,7 @@ mod tests {
             db.db.clone(),
             crate::mfa_guard::test_support::encryption(),
         )
-        .admin_reset_password(user.id)
+        .admin_reset_password(user.id, None, &temps_core::Clearance::Settled)
         .await
         .unwrap();
 
@@ -6637,7 +6639,10 @@ mod tests {
             "a deleted user cannot sign in"
         );
 
-        user_service.restore_user(user.id).await.unwrap();
+        user_service
+            .restore_user(user.id, &temps_core::Clearance::Settled)
+            .await
+            .unwrap();
         let signed_in = login()
             .await
             .expect("the restored user signs in with the address they had");

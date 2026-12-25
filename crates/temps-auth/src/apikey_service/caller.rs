@@ -117,6 +117,8 @@ pub(crate) struct CallerBounds {
     api_key_id: i32,
     allowed_cidrs: Option<Vec<String>>,
     expires_at: Option<DateTime<Utc>>,
+    /// Who issued this key, when not the account it belongs to.
+    created_by_user_id: Option<i32>,
 }
 
 impl CallerBounds {
@@ -156,6 +158,7 @@ impl CallerBounds {
             api_key_id,
             allowed_cidrs: key.allowed_cidrs.clone(),
             expires_at: key.expires_at,
+            created_by_user_id: key.created_by_user_id,
         })
     }
 
@@ -202,6 +205,56 @@ impl CallerBounds {
                 Ok(Some(shared))
             }
             Some(_) | None => Err(self.networks_exceeded()),
+        }
+    }
+
+    /// Who a key this one issues for `owner_user_id` records as its creator.
+    ///
+    /// `creator_user_id` is the caller, when they issue it for somebody else.
+    /// Whoever issued this key holds its secret and may be the one asking, so
+    /// a key made with it records them (ADR-136). When both would have to be
+    /// recorded, the key has room for one, and the one left out could approve
+    /// what the new key asks for: refused.
+    pub(crate) fn creator_of_issued(
+        &self,
+        owner_user_id: i32,
+        creator_user_id: Option<i32>,
+    ) -> Result<Option<i32>, ApiKeyServiceError> {
+        let Some(creator_user_id) = creator_user_id else {
+            return Ok(self.created_by_user_id);
+        };
+        match self.created_by_user_id {
+            Some(key_creator_id)
+                if key_creator_id != creator_user_id && key_creator_id != owner_user_id =>
+            {
+                Err(ApiKeyServiceError::CallingKeyIssuedByAnother {
+                    calling_key_id: self.api_key_id,
+                    key_creator_id,
+                    owner_user_id,
+                })
+            }
+            Some(_) | None => Ok(Some(creator_user_id)),
+        }
+    }
+
+    /// Who `target` records as its creator once this key has rotated it, and
+    /// whoever issued this key may have learned the new secret (ADR-136).
+    pub(crate) fn creator_of_rotated(
+        &self,
+        target: &api_keys::Model,
+    ) -> Result<Option<i32>, ApiKeyServiceError> {
+        match (self.created_by_user_id, target.created_by_user_id) {
+            (Some(caller_creator_id), Some(key_creator_id))
+                if caller_creator_id != key_creator_id =>
+            {
+                Err(ApiKeyServiceError::RotationDropsKeyCreator {
+                    api_key_id: target.id,
+                    key_creator_id,
+                    calling_key_id: self.api_key_id,
+                    caller_creator_id,
+                })
+            }
+            (caller_creator_id, key_creator_id) => Ok(caller_creator_id.or(key_creator_id)),
         }
     }
 
@@ -276,6 +329,7 @@ mod tests {
             api_key_id: 7,
             allowed_cidrs: networks.map(list),
             expires_at,
+            created_by_user_id: None,
         }
     }
 
@@ -407,5 +461,57 @@ mod tests {
         unlimited.check_expiry(own).expect("no expiry of its own");
         assert_eq!(unlimited.capped_expiry(None), None);
         assert_eq!(unlimited.capped_expiry(Some(own)), Some(own));
+    }
+
+    /// Two people know a key somebody else issued: whoever asks with it, and
+    /// the one who issued it. A key made with it for a third person records
+    /// one, so the other could approve what it asks for.
+    #[test]
+    fn a_key_for_somebody_else_is_not_issued_with_a_key_a_third_person_made() {
+        const ISSUER: i32 = 1;
+        const CALLER: i32 = 2;
+        const OWNER: i32 = 3;
+        let made_by = |created_by_user_id| CallerBounds {
+            created_by_user_id,
+            ..bounds(None, None)
+        };
+
+        let error = made_by(Some(ISSUER))
+            .creator_of_issued(OWNER, Some(CALLER))
+            .expect_err("the issuer would be left out");
+        assert!(
+            matches!(
+                error,
+                ApiKeyServiceError::CallingKeyIssuedByAnother {
+                    calling_key_id: 7,
+                    key_creator_id: ISSUER,
+                    owner_user_id: OWNER,
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.to_problem().status_code,
+            axum::http::StatusCode::FORBIDDEN
+        );
+
+        // Nobody is left out when the caller made the key, or its issuer is
+        // the account the new key is for.
+        for created_by in [None, Some(CALLER), Some(OWNER)] {
+            assert_eq!(
+                made_by(created_by)
+                    .creator_of_issued(OWNER, Some(CALLER))
+                    .expect("both are recorded"),
+                Some(CALLER),
+                "{created_by:?}"
+            );
+        }
+        // A key for the caller's own account records who issued this one.
+        assert_eq!(
+            made_by(Some(ISSUER))
+                .creator_of_issued(CALLER, None)
+                .expect("the issuer is recorded"),
+            Some(ISSUER)
+        );
     }
 }

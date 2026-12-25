@@ -111,6 +111,11 @@ impl temps_core::notifications::NotificationService for NoopNotifications {
     }
 }
 
+/// A notification service that sends nothing.
+pub(crate) fn notifications() -> temps_core::notifications::DynNotificationService {
+    Arc::new(NoopNotifications)
+}
+
 /// An email provider that keeps what it was given to send.
 #[derive(Default)]
 pub(crate) struct RecordingEmails {

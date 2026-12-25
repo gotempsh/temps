@@ -15,6 +15,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
+import { isApprovalRequired } from '@/lib/approvals'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, Loader2, ShieldOff } from 'lucide-react'
 import { useState } from 'react'
@@ -72,6 +73,10 @@ export function ResetMfaDialog({ user, onClose }: ResetMfaDialogProps) {
       finish()
     },
     onError: (err, variables) => {
+      if (isApprovalRequired(err)) {
+        finish()
+        return
+      }
       if (handleSensitiveActionError(err, () => resetMfa.mutate(variables)))
         return
       const problem = err as { detail?: string; message?: string }

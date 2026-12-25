@@ -40,6 +40,29 @@ impl AuditLogger for GatedAudit {
     }
 }
 
+struct LetsThrough;
+
+#[async_trait::async_trait]
+impl temps_core::SensitiveActionAuthorizer for LetsThrough {
+    async fn authorize(
+        &self,
+        _action: &temps_core::SensitiveAction,
+        _principal: &temps_core::SensitiveActionPrincipal,
+    ) -> Result<temps_core::SensitiveActionDecision, temps_core::SensitiveActionAuthorizationError>
+    {
+        Ok(temps_core::SensitiveActionDecision::Allow)
+    }
+}
+
+/// A gate that asks nobody, as while approvals are off.
+pub(in crate::handlers) fn open_gate() -> temps_auth::ApprovalGate {
+    temps_auth::ApprovalGate::new(
+        Arc::new(LetsThrough),
+        Arc::new(temps_core::NoChangeApprovals),
+        Arc::new(temps_core::NoopAuditLogger),
+    )
+}
+
 fn admin() -> AuthContext {
     AuthContext::new_persisted_session(
         temps_entities::users::Model {
@@ -108,6 +131,7 @@ async fn a_changed_policy_is_audited_after_the_console_disconnects() {
             temps_host_policy::LocalHostPolicy::unrestricted(),
         )),
         audit_service: audit.clone(),
+        approval_gate: open_gate(),
         project_access_checker: None,
     }));
     let mut request = Request::builder()

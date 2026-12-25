@@ -26,12 +26,13 @@ use sea_orm::{
     QueryOrder, QuerySelect,
 };
 use temps_core::ImageAutomationTrigger;
-use temps_entities::{deployments, environment_image_sources as sources};
+use temps_entities::{deployments, environment_image_sources as sources, environments};
 use tracing::warn;
 
 use super::job_processor::{
     is_restart_interrupted_durable_deployment, DeploymentDuplicateKey, JobProcessorError,
 };
+use super::services::{refuse_unasked, DeploymentInsertError};
 
 /// Deployments that mean a later request already took effect: at work,
 /// finished well, or paused by the operator.
@@ -71,26 +72,43 @@ pub(super) fn duplicate_key(
     }
 }
 
-/// Refuse to create the deployment of a scan's request that was overtaken:
-/// `Err(ImageAttemptSuperseded)`, which the caller settles as done without a
-/// deployment. A request keyed by anything else is not looked at.
+/// Refuse to create the deployment of a scan's request that was overtaken,
+/// or whose `environment`, which the caller has locked, needs a second person
+/// by now: `Err(ImageAttemptSuperseded)`, which the caller settles as done
+/// without a deployment. A request keyed by anything else is not looked at.
 pub(super) async fn refuse_superseded(
     transaction: &DatabaseTransaction,
-    project_id: i32,
-    environment_id: i32,
+    environment: &environments::Model,
     key: &DeploymentDuplicateKey,
 ) -> Result<(), JobProcessorError> {
     let DeploymentDuplicateKey::ImageAttempt(trigger) = key else {
         return Ok(());
     };
-    let reason = superseded_reason(transaction, project_id, environment_id, trigger)
-        .await
-        .map_err(|error| JobProcessorError::DeploymentCreationFailed {
+    let (project_id, environment_id) = (environment.project_id, environment.id);
+    let failed =
+        |operation: &'static str, error: DbErr| JobProcessorError::DeploymentCreationFailed {
             project_id,
             environment_id,
-            operation: "check the image source's latest attempt for",
+            operation,
             reason: error.to_string(),
-        })?;
+        };
+    let mut reason = superseded_reason(transaction, project_id, environment_id, trigger)
+        .await
+        .map_err(|error| failed("check the image source's latest attempt for", error))?;
+    // Nobody is behind a scan who could have asked for an approval (ADR-136).
+    // The attempt stays unsettled, so a later scan says so on the source, and
+    // deploys the image once approvals or the protection are off.
+    if reason.is_none() {
+        reason = match refuse_unasked(transaction, environment).await {
+            Ok(()) => None,
+            Err(refused @ DeploymentInsertError::NeedsSecondPerson { .. }) => {
+                Some(refused.to_string())
+            }
+            Err(DeploymentInsertError::Database { source, .. }) => {
+                return Err(failed("read the approval settings before creating", source));
+            }
+        };
+    }
     match reason {
         Some(reason) => Err(JobProcessorError::ImageAttemptSuperseded {
             project_id,
@@ -440,6 +458,118 @@ mod tests {
             .await
             .expect("load image source")
             .expect("image source exists")
+    }
+
+    /// A scan's request that waited in the queue while its environment was
+    /// protected and approvals were turned on (ADR-136).
+    #[tokio::test]
+    async fn an_image_is_not_deployed_to_an_environment_that_needs_a_second_person() {
+        let Some((_test, db)) = following(Some(5)).await else {
+            return;
+        };
+        for (protected, approvals, deployed) in [
+            (true, true, false),
+            (false, true, true),
+            (true, false, true),
+        ] {
+            db.execute_unprepared(&format!(
+                "DELETE FROM deployments; \
+                 UPDATE environments SET protected = {protected} WHERE id = {ENVIRONMENT}; \
+                 UPDATE approval_settings SET enabled = {approvals}"
+            ))
+            .await
+            .unwrap();
+
+            let outcome = deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await;
+
+            if deployed {
+                created(outcome);
+            } else {
+                let reason = superseded(outcome);
+                assert!(reason.contains("nobody approved"), "{reason}");
+            }
+            assert_eq!(all(&db).await.len(), usize::from(deployed));
+            assert_eq!(
+                source(&db).await.last_attempt_settled_at,
+                None,
+                "a later scan sends the refused request again"
+            );
+        }
+    }
+
+    /// The same without a database server: the refusal comes from the locked
+    /// environment and the settings read under that lock.
+    #[tokio::test]
+    async fn a_scan_is_refused_on_the_locked_environment_while_approvals_are_on() {
+        let settings = |enabled| temps_entities::approval_settings::Model {
+            id: temps_entities::approval_settings::SETTINGS_ROW_ID,
+            enabled,
+            approver_mfa_min_age_hours: 24,
+            request_ttl_hours: 24,
+            updated_by: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        let now = chrono::Utc::now();
+        let source = sources::Model {
+            id: SOURCE,
+            project_id: PROJECT,
+            environment_id: ENVIRONMENT,
+            registry_host: "ghcr.io".to_string(),
+            repository: "org/app".to_string(),
+            policy: "tag".to_string(),
+            tag: Some("latest".to_string()),
+            semver_range: None,
+            tag_pattern: None,
+            interval_seconds: 300,
+            paused: false,
+            generation: 0,
+            claim_seq: 5,
+            next_scan_at: now,
+            registry_wait_until: None,
+            consecutive_failures: 0,
+            last_scan_at: None,
+            last_scan_status: None,
+            last_scan_error: None,
+            last_seen_tag: None,
+            last_seen_digest: None,
+            last_attempted_tag: Some("latest".to_string()),
+            last_attempted_digest: Some(digest('b')),
+            last_attempted_at: Some(now),
+            last_attempt_seq: Some(5),
+            last_attempt_settled_at: None,
+            last_attempt_resent_at: None,
+            configured_by: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let protected = temps_entities::environments::Model {
+            protected: true,
+            ..crate::test_utils::environment_row(ENVIRONMENT, PROJECT, "production")
+        };
+        for approvals in [true, false] {
+            let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![source.clone()]])
+                .append_query_results([Vec::<deployments::Model>::new()])
+                .append_query_results([vec![settings(approvals)]])
+                .into_connection();
+            let transaction = db.begin().await.unwrap();
+
+            let answer = super::refuse_superseded(
+                &transaction,
+                &protected,
+                &DeploymentDuplicateKey::ImageAttempt(trigger(5, 'b')),
+            )
+            .await;
+
+            match answer {
+                Err(JobProcessorError::ImageAttemptSuperseded { reason, .. }) if approvals => {
+                    assert!(reason.contains("nobody approved"), "{reason}");
+                }
+                Ok(()) if !approvals => {}
+                other => panic!("approvals on: {approvals}, got {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]

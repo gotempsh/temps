@@ -91,6 +91,30 @@ describe('users create credential sources', () => {
   })
 })
 
+describe('users role --set', () => {
+  const user = { id: 7, username: 'alice', email: 'alice@example.com', roles: [] }
+
+  test('gives the role and takes the others in one request', async () => {
+    const run = await runWithApi(registerUsersCommands,
+      ['users', 'role', '--id', '7', '--set', 'admin'],
+      { 'POST /users/7/roles': user })
+    expect(run.error).toBeUndefined()
+    // Two requests would take the old role away while the new one waits for
+    // a second person's approval.
+    expect(run.requests).toEqual(['POST /users/7/roles'])
+    expect(run.bodies[0]?.body).toEqual({ role_type: 'admin', replace_other_roles: true })
+  })
+
+  test('cannot be combined with --add or --remove', async () => {
+    for (const other of ['--add', '--remove']) {
+      const run = await runWithApi(registerUsersCommands,
+        ['users', 'role', '--id', '7', '--set', 'admin', other, 'user'], {})
+      expect(run.exitCode).toBe(1)
+      expect(run.requests).toEqual([])
+    }
+  })
+})
+
 describe('users role-requests', () => {
   const REQUEST = '0b7f3f2e-8f0c-4a55-9b6e-2a1c4d5e6f70'
   const replaced = () =>

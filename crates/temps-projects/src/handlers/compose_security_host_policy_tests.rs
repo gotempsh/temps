@@ -50,6 +50,7 @@ async fn harness(db: MockDatabase, host_policy: LocalHostPolicy) -> Harness {
     let state = Arc::new(ComposeSecurityAppState {
         compose_security_service: Arc::new(ComposeSecurityService::new(db.clone(), host_policy)),
         audit_service: audit.clone(),
+        approval_gate: super::compose_security::disconnect_tests::open_gate(),
         project_access_checker: None,
     });
     Harness {
@@ -208,6 +209,8 @@ async fn an_administrator_stores_an_exception_when_no_host_policy_pins_it() {
                 rows_affected: 1,
             },
         ])
+        // Approvals (ADR-136), read before the save: never turned on.
+        .append_query_results([Vec::<temps_entities::approval_settings::Model>::new()])
         // The legacy-migration notice read after the save.
         .append_query_results([Vec::<
             temps_entities::compose_security_legacy_migrations::Model,

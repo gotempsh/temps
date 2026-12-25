@@ -36,6 +36,9 @@ pub enum JobProcessorError {
         operation: &'static str,
         reason: String,
     },
+    /// Nobody approved a deployment asked for by hand, and its environment
+    /// needs that by now (ADR-136).
+    NeedsSecondPerson(super::services::DeploymentInsertError),
     Other(String),
 }
 
@@ -81,6 +84,7 @@ impl std::fmt::Display for JobProcessorError {
                 f,
                 "Failed to {operation} deployment for project {project_id}, environment {environment_id}: {reason}"
             ),
+            JobProcessorError::NeedsSecondPerson(refused) => write!(f, "{refused}"),
             JobProcessorError::Other(msg) => write!(f, "Other error: {}", msg),
         }
     }

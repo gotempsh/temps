@@ -699,8 +699,10 @@ mod tests {
             git_provider_connection_id: Set(Some(shared)),
             ..Default::default()
         };
+        let creator = SlugClaimCaller::project_writer();
+        let create = super::super::naming::NamedWrite::Create(&creator);
         let refused = service
-            .persist_named_project(new_project.clone(), true, grant.clone())
+            .persist_named_project(new_project.clone(), create, grant.clone())
             .await;
         assert!(not_shared(refused), "the creation must be refused");
         assert_eq!(
@@ -715,7 +717,7 @@ mod tests {
 
         set_scope(db.as_ref(), shared, GitConnectionScope::Team).await;
         service
-            .persist_named_project(new_project, true, grant)
+            .persist_named_project(new_project, create, grant)
             .await
             .expect("shared again, it is attached");
     }

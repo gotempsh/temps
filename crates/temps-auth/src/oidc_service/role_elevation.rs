@@ -26,7 +26,8 @@ use uuid::Uuid;
 
 use super::OidcService;
 use crate::oidc_errors::OidcError;
-use crate::user_service::another_active_admin;
+use crate::user_service::{another_active_admin, owner_fingerprint};
+use temps_core::Clearance;
 
 /// Whether `role` administers the instance. Exhaustive so a new role forces a
 /// decision here.
@@ -352,6 +353,38 @@ impl OidcService {
         Ok((views, total))
     }
 
+    /// `user_id`, their open request `request_id` and the provider that asked,
+    /// as an approver reads them before the role is confirmed.
+    pub(crate) async fn role_elevation(
+        &self,
+        user_id: i32,
+        request_id: Uuid,
+    ) -> Result<
+        (
+            users::Model,
+            sso_role_elevations::Model,
+            oidc_providers::Model,
+        ),
+        OidcError,
+    > {
+        let user = users::Entity::find_by_id(user_id)
+            .one(self.db.as_ref())
+            .await?
+            .ok_or(OidcError::UserNotFound { user_id })?;
+        let request = sso_role_elevations::Entity::find_by_id(user_id)
+            .one(self.db.as_ref())
+            .await?
+            .ok_or(OidcError::RoleElevationNotFound { user_id })?;
+        if request.request_id != request_id {
+            return Err(OidcError::RoleElevationReplaced {
+                user_id,
+                request_id,
+            });
+        }
+        let provider = self.get_provider(request.provider_id).await?;
+        Ok((user, request, provider))
+    }
+
     /// Grant the role `user_id`'s open request `request_id` asks for and
     /// close it.
     ///
@@ -373,10 +406,15 @@ impl OidcService {
     /// use. [`apply_sso_role_on`] takes the second: a sign-in racing this
     /// either recorded or withdrew the request first or runs after and syncs
     /// the roles from the confirmed state.
+    ///
+    /// `clearance` is what the second-person gate answered, confirmed under
+    /// the user's lock: an approval given for one person's account does not
+    /// make an administrator of whoever it belongs to by now.
     pub async fn confirm_role_elevation(
         &self,
         user_id: i32,
         request_id: Uuid,
+        clearance: &Clearance,
     ) -> Result<ResolvedElevation, OidcError> {
         let txn = self.db.begin().await?;
         // Which provider to lock, read before any lock. A request keeps its
@@ -402,6 +440,10 @@ impl OidcService {
         if user.deleted_at.is_some() {
             return Err(OidcError::UserDeleted { user_id });
         }
+        temps_entities::approval_settings::confirm::<_, OidcError>(clearance, &txn, || {
+            owner_fingerprint(&user)
+        })
+        .await?;
         let role = roles::Entity::find()
             .filter(roles::Column::Name.eq(request.requested_role.as_str()))
             .one(&txn)

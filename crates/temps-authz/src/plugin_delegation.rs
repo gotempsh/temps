@@ -123,6 +123,9 @@ impl Permission {
             | Permission::DeploymentTokensCreate
             | Permission::DeploymentTokensDelete => PluginReadAccess::Never("API keys and tokens"),
             Permission::AuditRead => PluginReadAccess::Never("The audit log"),
+            Permission::ApprovalsRead | Permission::ApprovalsWrite => {
+                PluginReadAccess::Never("Approval requests and their settings")
+            }
             Permission::ContainersExec
             | Permission::SandboxesRead
             | Permission::SandboxesWrite

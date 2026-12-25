@@ -18,6 +18,7 @@ import {
 import { Skeleton } from '@/components/ui/skeleton'
 import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
 import { problemDetail } from '@/lib/api-problem'
+import { isApprovalRequired } from '@/lib/approvals'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { toast } from 'sonner'
@@ -69,6 +70,12 @@ export function UserAccessActionDialog({ target, onClose }: Props) {
   }
 
   const onError = (error: unknown, retry: () => void) => {
+    // Held for a second person, as the app-wide notice says: nothing is left
+    // to do here.
+    if (isApprovalRequired(error)) {
+      onClose()
+      return
+    }
     if (handleSensitiveActionError(error, retry)) return
     toast.error('The action failed', {
       description: problemDetail(error, 'Try again in a moment.'),

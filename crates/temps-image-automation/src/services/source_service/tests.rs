@@ -1813,3 +1813,109 @@ async fn a_save_that_fails_part_way_changes_nothing() {
         );
     }
 }
+
+/// What a scan is told before it asks for a deployment (ADR-136): refused
+/// only where the environment is protected and approvals are on, and an
+/// unprotected one never reads the settings.
+#[tokio::test]
+async fn an_image_needs_a_second_person_only_where_a_deployment_by_hand_does() {
+    use temps_entities::environments;
+    let now = chrono::Utc::now();
+    let environment = |protected| environments::Model {
+        id: ENVIRONMENT,
+        project_id: PROJECT,
+        name: "Production".to_string(),
+        slug: "production".to_string(),
+        subdomain: "shop-production".to_string(),
+        last_deployment: None,
+        host: String::new(),
+        upstreams: Default::default(),
+        created_at: now,
+        updated_at: now,
+        current_deployment_id: None,
+        branch: None,
+        deleted_at: None,
+        deployment_config: None,
+        is_preview: false,
+        protected,
+        sleeping: false,
+        attack_mode: None,
+        shield_mode: None,
+        shield_exempt_paths: Default::default(),
+        force_https: None,
+        last_activity_at: None,
+        ingress_mode: Default::default(),
+        egress_recording: false,
+        credential_delivery: Default::default(),
+        workload_mode: Default::default(),
+    };
+    let settings = |enabled| approval_settings::Model {
+        id: approval_settings::SETTINGS_ROW_ID,
+        enabled,
+        approver_mfa_min_age_hours: 24,
+        request_ttl_hours: 24,
+        updated_by: None,
+        created_at: now,
+        updated_at: now,
+    };
+    let source = sources::Model {
+        id: 1,
+        project_id: PROJECT,
+        environment_id: ENVIRONMENT,
+        registry_host: "ghcr.io".to_string(),
+        repository: "org/app".to_string(),
+        policy: "tag".to_string(),
+        tag: Some("latest".to_string()),
+        semver_range: None,
+        tag_pattern: None,
+        interval_seconds: 300,
+        paused: false,
+        generation: 0,
+        claim_seq: 1,
+        next_scan_at: now,
+        registry_wait_until: None,
+        consecutive_failures: 0,
+        last_scan_at: None,
+        last_scan_status: None,
+        last_scan_error: None,
+        last_seen_tag: None,
+        last_seen_digest: None,
+        last_attempted_tag: None,
+        last_attempted_digest: None,
+        last_attempted_at: None,
+        last_attempt_seq: None,
+        last_attempt_settled_at: None,
+        last_attempt_resent_at: None,
+        configured_by: None,
+        created_at: now,
+        updated_at: now,
+    };
+
+    for (protected, approvals, refused) in [
+        (true, Some(true), true),
+        (true, Some(false), false),
+        // No answer is scripted for the settings: reading them would fail.
+        (false, None, false),
+    ] {
+        let mut db = sea_orm::MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![environment(protected)]]);
+        if let Some(enabled) = approvals {
+            db = db.append_query_results([vec![settings(enabled)]]);
+        }
+        let service = ImageSourceService::new(Arc::new(db.into_connection()));
+
+        let answer = service
+            .refuse_unapproved(&source, "ghcr.io/org/app@sha256:abc")
+            .await;
+
+        match answer {
+            Err(error @ ImageAutomationError::NeedsSecondPerson { .. }) if refused => {
+                let message = error.to_string();
+                assert!(message.contains("'Production'"), "{message}");
+                assert!(message.contains("ghcr.io/org/app@sha256:abc"), "{message}");
+            }
+            Ok(()) if !refused => {}
+            other => panic!("protected {protected}, approvals {approvals:?}: {other:?}"),
+        }
+    }
+}

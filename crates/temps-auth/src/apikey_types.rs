@@ -74,6 +74,8 @@ impl PermissionInfo {
             Permission::ApiKeysDelete => "Delete API keys",
             Permission::ApiKeysCreate => "Create new API keys",
             Permission::AuditRead => "View audit logs",
+            Permission::ApprovalsRead => "View approval requests and whether approvals are on",
+            Permission::ApprovalsWrite => "Approve or reject requests and change approval settings",
             Permission::BackupsRead => "View backup configurations",
             Permission::BackupsWrite => "Modify backup settings",
             Permission::BackupsDelete => "Delete backups",

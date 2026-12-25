@@ -16,6 +16,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
+import { isApprovalRequired } from '@/lib/approvals'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, KeyRound, Loader2 } from 'lucide-react'
 import { useState } from 'react'
@@ -72,6 +73,12 @@ export function ResetPasswordDialog({
       })
     },
     onError: (err, variables) => {
+      if (isApprovalRequired(err)) {
+        // Whoever approves it receives the password; nothing to show here.
+        setError(null)
+        onClose()
+        return
+      }
       if (
         handleSensitiveActionError(err, () => resetPassword.mutate(variables))
       )
