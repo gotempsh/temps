@@ -426,6 +426,7 @@ mod tests {
             .unwrap();
         let source = DbPolicySource::new(service.clone(), CONTROL_PLANE_NODE_ID);
         source.mode().await.unwrap();
+        source.snapshot().await.unwrap();
         source
             .applied(&PassOutcome::Unchanged {
                 mode: NodeMode::Enforce,
