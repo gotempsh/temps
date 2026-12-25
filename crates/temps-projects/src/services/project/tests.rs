@@ -11244,3 +11244,72 @@ async fn an_approved_pipeline_is_queued_only_for_the_project_that_was_approved()
         .ensure_built_from(|| elsewhere.built_from())
         .is_err());
 }
+
+/// Whoever asks for a git deployment that is refused is told, before anybody
+/// is asked to approve it and with nothing queued.
+#[tokio::test]
+async fn a_pipeline_of_a_refused_source_queues_nothing() {
+    use temps_core::{GateDecision, WorkloadSource, WorkloadSourceScope, WorkloadSources};
+
+    if !temps_test_utils::docker_available().await {
+        return;
+    }
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let queue = Arc::new(MockJobQueue::new());
+    let service = create_test_services(db.clone(), queue.clone()).await;
+    let project = service
+        .create_project(create_request("Refused pipeline"))
+        .await
+        .unwrap();
+    let environment = temps_entities::environments::Entity::find()
+        .filter(temps_entities::environments::Column::ProjectId.eq(project.id))
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .expect("a new project has an environment");
+    let from_creation = queue.get_jobs().await.len();
+
+    let (here, there) = (project.id, environment.id);
+    let service = service.with_workload_sources(WorkloadSources::gated_by(Arc::new(
+        move |scope: WorkloadSourceScope, sources: &[WorkloadSource]| {
+            let asked = scope.project_id == Some(here) && scope.environment_id == Some(there);
+            if asked && sources.contains(&WorkloadSource::Git) {
+                GateDecision::Block {
+                    reason: "Git is off in this environment".to_string(),
+                }
+            } else {
+                GateDecision::Allow
+            }
+        },
+    )));
+
+    let asked = service.check_pipeline_sources(here, there).await;
+    assert!(
+        matches!(asked, Err(ProjectError::SourceRefused(_))),
+        "{asked:?}"
+    );
+    service
+        .check_pipeline_sources(here, there + 1)
+        .await
+        .expect("the rule is for one environment");
+    let triggered = service
+        .trigger_pipeline_as(
+            here,
+            there,
+            None,
+            None,
+            None,
+            DeployCaller::default(),
+            None,
+            &temps_core::Clearance::NotAsked {
+                action: "deploy_to_protected_environment",
+            },
+        )
+        .await;
+    assert!(
+        matches!(triggered, Err(ProjectError::SourceRefused(_))),
+        "{triggered:?}"
+    );
+    assert_eq!(queue.get_jobs().await.len(), from_creation);
+}

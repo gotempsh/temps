@@ -48,6 +48,7 @@ impl DeploymentService {
                 commit,
                 rollback_from_deployment_id: None,
                 recovery_of_deployment_id: None,
+                continues_deployment_id: None,
                 clearance: temps_core::QueuedClearance::NotAsked,
             },
         )
@@ -109,12 +110,15 @@ impl DeploymentService {
                 "Project {project_id} is for monitoring only. Configure hosting before deploying."
             )));
         }
-        self.check_sources(
-            project_id,
-            environment_id,
-            &temps_git::sources_of_git_deployment(&project),
-        )
-        .await?;
+        // Nobody asks for anything new when Temps moves what already runs.
+        if options.continues_deployment_id.is_none() {
+            self.check_sources(
+                project_id,
+                environment_id,
+                &temps_git::sources_of_git_deployment(&project),
+            )
+            .await?;
+        }
         debug!(
             "Project found id={} slug={} preset={}",
             project.id, project.slug, project.preset
@@ -155,6 +159,7 @@ impl DeploymentService {
             // re-inferring the target from the branch.
             target_environment_id: Some(environment_id),
             recovery_of_deployment_id: options.recovery_of_deployment_id,
+            continues_deployment_id: options.continues_deployment_id,
             commits: Vec::new(),
             clearance: options.clearance,
         };

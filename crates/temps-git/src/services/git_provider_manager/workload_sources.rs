@@ -28,6 +28,19 @@ impl GitProviderManager {
             .check_for_server(&[WorkloadSource::Git])
             .await
     }
+
+    /// For what turns `connection` on again as it stores a credential: that
+    /// is connecting a repository host once more. Renewing the credential of
+    /// one that is in use is not.
+    pub(crate) async fn ensure_may_become_active(
+        &self,
+        connection: &temps_entities::git_provider_connections::Model,
+    ) -> Result<(), WorkloadSourceError> {
+        if connection.is_active {
+            return Ok(());
+        }
+        self.ensure_git_is_accepted().await
+    }
 }
 
 #[cfg(test)]
@@ -59,11 +72,34 @@ mod tests {
         inactive_provider.is_active = false;
         let mut inactive_connection = connection_fixture(11, Some(5));
         inactive_connection.is_active = false;
+        let mut oauth_provider = github_provider_fixture();
+        oauth_provider.auth_method = "oauth".to_string();
+        oauth_provider.auth_config =
+            serde_json::json!({"client_id": "example-client", "client_secret": "example-secret"});
+        let state = temps_entities::oauth_states::Model {
+            id: 1,
+            state: "test-state".to_string(),
+            user_id: 5,
+            provider_id: oauth_provider.id,
+            connection_id: Some(11),
+            callback_base_url: Some("https://console.example.com/api".to_string()),
+            created_at: chrono::Utc::now(),
+            expires_at: chrono::Utc::now() + chrono::Duration::minutes(15),
+        };
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results([[inactive_provider]])
-                .append_query_results([[inactive_connection]])
+                .append_query_results([[inactive_connection.clone()]])
                 .append_query_results([[github_provider_fixture()]])
+                // A new token for a connection that is off.
+                .append_query_results([[inactive_connection.clone()]])
+                // Starting to authorize it again.
+                .append_query_results([[inactive_connection.clone()]])
+                .append_query_results([[oauth_provider.clone()]])
+                // Coming back from the git host.
+                .append_query_results([[state]])
+                .append_query_results([[inactive_connection]])
+                .append_query_results([[oauth_provider]])
                 .into_connection(),
         );
         let manager = GitProviderManager::new(
@@ -128,5 +164,27 @@ mod tests {
         );
         refused(manager.activate_provider(7).await);
         refused(manager.activate_connection(11).await);
+        // Both store a credential and turn the connection on.
+        refused(
+            manager
+                .check_replacement_token(5, 11, "synthetic-token".to_string(), None)
+                .await
+                .map(|_| ()),
+        );
+        refused(manager.start_connection_reauthorization(11, 5).await);
+        refused(
+            manager
+                .complete_connection_reauthorization(
+                    "reauthorize.test-state",
+                    "example-code".to_string(),
+                    5,
+                )
+                .await,
+        );
+        // Renewing the credential of a connection in use adds nothing.
+        manager
+            .ensure_may_become_active(&connection_fixture(11, Some(5)))
+            .await
+            .expect("it is on already");
     }
 }

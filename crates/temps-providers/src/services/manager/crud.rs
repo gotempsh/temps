@@ -53,6 +53,8 @@ fn worker_image_change_refusal(service_name: &str, node_id: i32) -> String {
 /// A creation request resolved before anything is written; see
 /// [`ExternalServiceManager::validate_create_request`].
 struct CreationPlan {
+    /// Names the engine that will run, which decides the default image.
+    strategy_key: String,
     strategy: Box<dyn parameter_strategies::ParameterStrategy>,
     /// The validated backend of an S3-compatible service.
     backend_selection: Option<ManagedS3BackendSelection>,
@@ -136,11 +138,12 @@ impl ExternalServiceManager {
         let service_slug = Self::generate_slug(&request.name);
 
         let CreationPlan {
+            strategy_key,
             strategy,
             backend_selection,
             mut parameters,
         } = Self::plan_creation(&request)?;
-        self.check_image_parameter(&request.service_type.to_string(), &parameters)
+        self.check_image_parameter(&strategy_key, &parameters)
             .await?;
         strategy
             .auto_generate_missing(&mut parameters)
@@ -503,6 +506,7 @@ impl ExternalServiceManager {
             &mut parameters,
         )?;
         Ok(CreationPlan {
+            strategy_key,
             strategy,
             backend_selection,
             parameters,

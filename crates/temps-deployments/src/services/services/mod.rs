@@ -117,6 +117,8 @@ struct PipelineTriggerOptions {
     commit: Option<String>,
     rollback_from_deployment_id: Option<i32>,
     recovery_of_deployment_id: Option<i32>,
+    /// The deployment whose running workload is moved to another node.
+    continues_deployment_id: Option<i32>,
     /// What the approval gate answered, for the queue's consumer to confirm.
     clearance: temps_core::QueuedClearance,
 }

@@ -227,7 +227,8 @@ impl SandboxService {
         progress.done(CreationStepKind::CheckRequest, None);
 
         if managed_application_id.is_none() {
-            self.check_image_source(req.image.as_deref()).await?;
+            self.check_image_source(req.project_id, req.image.as_deref())
+                .await?;
         }
 
         // ADR-048: decide which node hosts the sandbox before anything is

@@ -246,7 +246,7 @@ pub(super) async fn load_deployment_project(
 /// The image a deploy request runs, and the registered image it records on the
 /// deployment. A registered image must be the project's own, even when the
 /// request also names the image to run.
-async fn resolve_deploy_image(
+pub(crate) async fn resolve_deploy_image(
     service: &RemoteDeploymentService,
     project_id: i32,
     req: &DeployFromImageRequest,

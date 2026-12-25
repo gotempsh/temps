@@ -4266,6 +4266,8 @@ pub async fn get_repository_compose_preview(
                 }
             };
             Some(temps_presets::compose_check::ComposeCheckRequest {
+                project_id: request.project_id,
+                environment_id: scope.environment_id,
                 project_name: scope.project_name,
                 compose_file: scope.compose_file,
                 content: source.content.clone(),
@@ -4365,6 +4367,8 @@ async fn compose_preview_response(
 /// What a preview check runs against.
 #[derive(Debug)]
 struct ComposePreviewCheckScope {
+    /// The environment a deployment would go to, of the project if one is set.
+    environment_id: Option<i32>,
     project_name: String,
     /// Compose file relative to the Compose project directory.
     compose_file: String,
@@ -4386,13 +4390,14 @@ async fn compose_preview_check_scope(
     environment_id: Option<i32>,
     preview_policy: &temps_entities::compose_security::ComposeSecurityPolicy,
 ) -> Result<ComposePreviewCheckScope, Problem> {
-    let (project_name, directory, policy, environment) = match project_id {
+    let (environment_id, project_name, directory, policy, environment) = match project_id {
         Some(project_id) => {
             let context = checker
                 .load_project_context(project_id, environment_id)
                 .await
                 .map_err(compose_context_problem)?;
             (
+                context.environment_id,
                 context.project_name,
                 context.directory,
                 context.policy,
@@ -4400,6 +4405,7 @@ async fn compose_preview_check_scope(
             )
         }
         None => (
+            None,
             "temps-preview".to_string(),
             compose_directory(path),
             preview_policy.clone(),
@@ -4412,6 +4418,7 @@ async fn compose_preview_check_scope(
         format!("{directory}/.env")
     };
     Ok(ComposePreviewCheckScope {
+        environment_id,
         project_name,
         compose_file: compose_file_in_directory(path, &directory),
         env_path,
@@ -5689,6 +5696,7 @@ mod compose_preview_tests {
         .await
         .expect("project scope should load");
         assert_eq!(scope.project_name, "temps-7-3");
+        assert_eq!(scope.environment_id, Some(3));
         assert_eq!(scope.compose_file, "deploy/compose.yaml");
         assert_eq!(scope.env_path, "apps/web/.env");
         assert_eq!(scope.policy, saved);

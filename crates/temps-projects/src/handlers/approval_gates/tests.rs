@@ -1182,6 +1182,21 @@ fn every_gated_handler_asks_after_its_guards_and_before_it_writes() {
     }
 }
 
+/// Nobody is asked to approve a deployment that a plugin refuses.
+#[test]
+fn a_pipeline_is_checked_for_its_sources_before_it_is_held() {
+    let handlers = include_str!("../handlers.rs");
+    let start = handlers
+        .find("pub async fn trigger_project_pipeline(")
+        .expect("the handler");
+    let body = &handlers[start..];
+    let checked = body.find(".check_pipeline_sources(").expect("the check");
+    let held = body
+        .find("approval_gates::deploy_to_protected_environment(")
+        .expect("the approval");
+    assert!(checked < held);
+}
+
 /// The two handlers that can hold a creation tell the project service the
 /// gate let it through; nothing else does.
 #[test]

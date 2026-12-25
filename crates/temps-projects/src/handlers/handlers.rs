@@ -3741,6 +3741,14 @@ pub async fn trigger_project_pipeline(
         )?;
     }
 
+    // Nobody is asked to approve a deployment that is refused anyway.
+    if approved.is_none() && environment.protected {
+        state
+            .project_service
+            .check_pipeline_sources(id, environment_id)
+            .await?;
+    }
+
     // ADR-136: deploying to a protected environment waits for a second
     // person while approvals are on, before the audit event and the run.
     let clearance = super::approval_gates::deploy_to_protected_environment(

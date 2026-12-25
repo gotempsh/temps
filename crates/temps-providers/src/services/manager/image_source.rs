@@ -81,18 +81,24 @@ mod tests {
     use temps_core::{GateDecision, WorkloadSourceError, WorkloadSourceScope, WorkloadSources};
 
     use super::*;
-    use crate::services::test_support::control_plane_manager_with_db;
+    use crate::externalsvc::ServiceType;
+    use crate::services::test_support::{
+        control_plane_manager_with_db, unreachable_docker_manager,
+    };
+    use crate::services::CreateExternalServiceRequest;
 
     /// Everything that is asked about is refused, and named in the refusal.
+    fn refuse_everything() -> WorkloadSources {
+        WorkloadSources::gated_by(Arc::new(
+            |_: WorkloadSourceScope, sources: &[WorkloadSource]| GateDecision::Block {
+                reason: format!("{sources:?}"),
+            },
+        ))
+    }
+
     fn manager_that_refuses() -> ExternalServiceManager {
         let db = MockDatabase::new(DatabaseBackend::Postgres).into_connection();
-        control_plane_manager_with_db(Arc::new(db)).with_workload_sources(
-            WorkloadSources::gated_by(Arc::new(
-                |_: WorkloadSourceScope, sources: &[WorkloadSource]| GateDecision::Block {
-                    reason: format!("{sources:?}"),
-                },
-            )),
-        )
+        control_plane_manager_with_db(Arc::new(db)).with_workload_sources(refuse_everything())
     }
 
     #[tokio::test]
@@ -142,5 +148,46 @@ mod tests {
                 "{reason}"
             );
         }
+    }
+
+    /// An S3 service runs one of several engines. The image of the one it was
+    /// asked to run is Temps' own; the image of another is not.
+    #[tokio::test]
+    async fn an_s3_service_is_asked_about_by_the_engine_it_runs() {
+        let create = |image: String| async move {
+            unreachable_docker_manager()
+                .with_workload_sources(refuse_everything())
+                .create_service(CreateExternalServiceRequest {
+                    name: "example-assets".to_string(),
+                    service_type: ServiceType::S3,
+                    version: None,
+                    parameters: HashMap::from([
+                        ("backend".to_string(), serde_json::json!("garage")),
+                        (IMAGE_PARAMETER.to_string(), serde_json::json!(image)),
+                    ]),
+                    node_id: None,
+                    topology: "standalone".to_string(),
+                    members: Vec::new(),
+                })
+                .await
+                .map(|service| service.id)
+        };
+        let mut garage = HashMap::new();
+        parameter_strategies::get_strategy("garage")
+            .expect("a strategy")
+            .auto_generate_missing(&mut garage)
+            .expect("defaults");
+        let default = garage[IMAGE_PARAMETER].as_str().expect("an image");
+        let outcome = create(default.to_string()).await;
+        // The database of this test knows nothing, so it stops later.
+        assert!(
+            outcome.is_err() && !matches!(outcome, Err(ExternalServiceError::SourceRefused(_))),
+            "{outcome:?}"
+        );
+        let outcome = create("evil.example.com/garage:v1".to_string()).await;
+        assert!(
+            matches!(outcome, Err(ExternalServiceError::SourceRefused(_))),
+            "{outcome:?}"
+        );
     }
 }

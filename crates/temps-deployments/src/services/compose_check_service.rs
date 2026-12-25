@@ -557,26 +557,21 @@ impl ComposeCheckService {
             }),
             ComposeSource::Inline(_) => None,
         };
-        let scope = WorkloadSourceScope {
-            project_id: Some(project_id),
-            environment_id: context.environment_id,
-        };
         let (mut report, complete) = self
-            .check_with_references(
-                ComposeCheckRequest {
-                    project_name: context.project_name,
-                    compose_file,
-                    content,
-                    compose_override: context.compose_override,
-                    excluded_services: context.excluded_services,
-                    policy: context.policy,
-                    environment: context.environment,
-                    repository_env,
-                    repository,
-                    reference_files: BTreeMap::new(),
-                },
-                scope,
-            )
+            .check_with_references(ComposeCheckRequest {
+                project_id: Some(project_id),
+                environment_id: context.environment_id,
+                project_name: context.project_name,
+                compose_file,
+                content,
+                compose_override: context.compose_override,
+                excluded_services: context.excluded_services,
+                policy: context.policy,
+                environment: context.environment,
+                repository_env,
+                repository,
+                reference_files: BTreeMap::new(),
+            })
             .await;
         report.notes.extend(notes);
         let complete = complete && unread.is_empty();
@@ -589,8 +584,11 @@ impl ComposeCheckService {
     async fn check_with_references(
         &self,
         mut request: ComposeCheckRequest,
-        scope: WorkloadSourceScope,
     ) -> (ComposeCheckReport, bool) {
+        let scope = WorkloadSourceScope {
+            project_id: request.project_id,
+            environment_id: request.environment_id,
+        };
         let mut fetched = ReferenceFiles::default();
         if let Some(repository) = &request.repository {
             if request.reference_files.is_empty() {
@@ -1318,10 +1316,7 @@ fn repository_path(directory: &str, file: &str) -> String {
 #[async_trait]
 impl ComposeConfigurationChecker for ComposeCheckService {
     async fn check(&self, request: ComposeCheckRequest) -> ComposeCheckReport {
-        // A preview: neither the project nor the environment has to exist.
-        self.check_with_references(request, WorkloadSourceScope::default())
-            .await
-            .0
+        self.check_with_references(request).await.0
     }
 
     async fn load_project_context(
@@ -1561,6 +1556,8 @@ mod tests {
 
     fn reference_request(content: &str, environment: &[(&str, &str)]) -> ComposeCheckRequest {
         ComposeCheckRequest {
+            project_id: None,
+            environment_id: None,
             project_name: "temps-reference-test".to_string(),
             compose_file: "compose.yaml".to_string(),
             content: content.to_string(),
@@ -1575,6 +1572,38 @@ mod tests {
             repository: None,
             reference_files: BTreeMap::new(),
         }
+    }
+
+    /// A preview for an environment gets the answer a deployment to that
+    /// environment would, not the one for the whole server.
+    #[tokio::test]
+    async fn a_check_is_asked_about_for_its_own_project_and_environment() {
+        use temps_core::{GateDecision, WorkloadSource, WorkloadSources};
+
+        let gated = service(MockDatabase::new(DatabaseBackend::Postgres).into_connection())
+            .with_workload_sources(WorkloadSources::gated_by(Arc::new(
+                |scope: WorkloadSourceScope, _: &[WorkloadSource]| {
+                    if scope.project_id == Some(7) && scope.environment_id == Some(3) {
+                        GateDecision::Block {
+                            reason: "not in this environment".to_string(),
+                        }
+                    } else {
+                        GateDecision::Allow
+                    }
+                },
+            )));
+        let request = |project_id, environment_id| ComposeCheckRequest {
+            project_id,
+            environment_id,
+            ..reference_request("services:\n  web:\n    image: example/web:1\n", &[])
+        };
+        assert!(gated.check(request(None, None)).await.passed);
+        assert!(gated.check(request(Some(7), Some(4))).await.passed);
+        let report = gated.check(request(Some(7), Some(3))).await;
+        assert!(!report.passed);
+        assert!(report
+            .error
+            .is_some_and(|error| error.contains("not in this environment")));
     }
 
     /// Collect against an in-memory repository, returning what was read and

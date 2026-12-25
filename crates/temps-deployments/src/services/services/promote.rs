@@ -3,7 +3,7 @@
 
 //! Promotion of a deployment's build into another environment.
 
-use super::reuse::deployment_asset_origin;
+use super::reuse::{deployment_asset_origin, reuses_static_files};
 use super::*;
 use temps_config::deployment_config::DeploymentConfigExt;
 
@@ -105,10 +105,7 @@ impl DeploymentService {
             image_name.as_deref().unwrap_or("static artifact")
         );
 
-        let is_static = source.static_dir_location.is_some()
-            || (source.image_name.is_none()
-                && (project.source_type == temps_entities::source_type::SourceType::StaticFiles
-                    || project.preset == temps_entities::preset::Preset::Static));
+        let is_static = reuses_static_files(&source, &project);
         if !is_static {
             temps_presets::get_preset_for_storage(project.preset, project.preset_config.as_ref())
                 .map_err(|error| DeploymentError::InvalidInput(error.to_string()))?

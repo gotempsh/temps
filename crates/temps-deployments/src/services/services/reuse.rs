@@ -71,6 +71,45 @@ pub(crate) fn rebuild_state(deployment: &deployments::Model, project: &projects:
     ))
 }
 
+/// Whether running `deployment` again reuses static files. An uploaded static
+/// bundle may use any static-capable preset (for example Vite): its retained
+/// artifact determines how it is reused, rather than the project's framework
+/// label.
+pub(super) fn reuses_static_files(
+    deployment: &deployments::Model,
+    project: &projects::Model,
+) -> bool {
+    deployment.static_dir_location.is_some()
+        || (deployment.image_name.is_none()
+            && (project.source_type == temps_entities::source_type::SourceType::StaticFiles
+                || project.preset == temps_entities::preset::Preset::Static))
+}
+
+/// Whether a rollback to `deployment` builds its recorded commit again from
+/// the project's repository because the record names nothing to reuse.
+///
+/// Artifact availability is represented by durable deployment metadata. The
+/// selected worker verifies or pulls a container image; the control plane may
+/// intentionally have no Docker daemon at all.
+pub(super) fn rollback_rebuilds(
+    deployment: &deployments::Model,
+    project: &projects::Model,
+) -> bool {
+    let named = |value: &Option<String>| value.as_ref().is_some_and(|value| !value.is_empty());
+    let artifact_available = if reuses_static_files(deployment, project) {
+        named(&deployment.static_dir_location)
+    } else {
+        named(&deployment.image_name)
+            && deployment
+                .image_name
+                .as_ref()
+                .is_some_and(|image| !image.starts_with(&format!("temps-{}:", project.slug)))
+    };
+    project.source_type == temps_entities::source_type::SourceType::Git
+        && (named(&deployment.commit_sha) || named(&deployment.branch_ref))
+        && !artifact_available
+}
+
 /// How many times the row of a failed promotion or rollback is read before
 /// its `DeploymentFailed` is given up on.
 const FAILED_REUSE_LOOKUP_ATTEMPTS: u32 = 3;
@@ -399,6 +438,49 @@ impl DeploymentService {
             expected_identity,
             worker_build,
         })
+    }
+
+    /// Whether anything decides where workloads may come from. Without it
+    /// nothing has to be read to ask.
+    pub(crate) fn asks_about_sources(&self) -> bool {
+        self.workload_sources.has_gate()
+    }
+
+    /// May `deployment` be run again in `environment_id`, as a rollback or as
+    /// a promotion into it? Both ask again where they create the new
+    /// deployment; this is for asking before a second person is.
+    pub(crate) async fn check_reuse(
+        &self,
+        project: &projects::Model,
+        deployment: &deployments::Model,
+        environment_id: i32,
+        rollback: bool,
+    ) -> Result<(), DeploymentError> {
+        if !self.asks_about_sources() {
+            return Ok(());
+        }
+        if rollback && rollback_rebuilds(deployment, project) {
+            return self
+                .check_sources(
+                    project.id,
+                    environment_id,
+                    &temps_git::sources_of_git_deployment(project),
+                )
+                .await;
+        }
+        let Some(image) = deployment
+            .image_name
+            .as_deref()
+            .filter(|_| !reuses_static_files(deployment, project))
+        else {
+            return Ok(());
+        };
+        let origin = deployment_asset_origin(self.db.as_ref(), deployment).await?;
+        let provenance = self
+            .reuse_image_provenance(project, deployment, origin.deployment_id, image)
+            .await?;
+        self.check_reused_image(environment_id, deployment, &provenance, image)
+            .await
     }
 
     /// Whether the image `deployment` ran may be used again in

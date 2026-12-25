@@ -348,8 +348,7 @@ fn action_assurance(action: &SensitiveAction) -> ActionAssurance {
         | SensitiveAction::DeleteTailscaleService { .. }
         | SensitiveAction::ChangeTailnetPrincipals { .. }
         | SensitiveAction::PublishEnvironmentHosts { .. }
-        | SensitiveAction::AllowContainerCapabilities { .. }
-        | SensitiveAction::ChangeWorkloadSourceRules => ActionAssurance::StepUp,
+        | SensitiveAction::AllowContainerCapabilities { .. } => ActionAssurance::StepUp,
         SensitiveAction::CreateOidcProvider
         | SensitiveAction::UpdateOidcProvider { .. }
         | SensitiveAction::CreateOidcRoleMapping { .. }

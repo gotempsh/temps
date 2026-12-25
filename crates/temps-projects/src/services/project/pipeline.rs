@@ -184,6 +184,40 @@ impl ProjectService {
         .await
     }
 
+    /// May `project` be deployed from its repository to `environment_id`?
+    async fn check_git_sources(
+        &self,
+        project: &temps_entities::projects::Model,
+        environment_id: i32,
+    ) -> Result<(), ProjectError> {
+        let scope = temps_core::WorkloadSourceScope {
+            project_id: Some(project.id),
+            environment_id: Some(environment_id),
+        };
+        Ok(self
+            .workload_sources
+            .check(scope, &temps_git::sources_of_git_deployment(project))
+            .await?)
+    }
+
+    /// The check [`Self::trigger_pipeline_as`] makes of where the deployment
+    /// comes from, for asking before a second person is.
+    pub async fn check_pipeline_sources(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+    ) -> Result<(), ProjectError> {
+        if !self.workload_sources.has_gate() {
+            return Ok(());
+        }
+        let project = temps_entities::projects::Entity::find_by_id(project_id)
+            .filter(temps_entities::projects::Column::IsDeleted.eq(false))
+            .one(self.db.as_ref())
+            .await?
+            .ok_or_else(|| ProjectError::NotFound(format!("project {project_id} not found")))?;
+        self.check_git_sources(&project, environment_id).await
+    }
+
     /// [`Self::trigger_pipeline`] for a caller whose authority is known.
     ///
     /// ADR 045: deploying a project that holds host Docker access runs the
@@ -244,15 +278,7 @@ impl ProjectService {
             ));
         }
 
-        self.workload_sources
-            .check(
-                temps_core::WorkloadSourceScope {
-                    project_id: Some(project_id),
-                    environment_id: Some(environment_id),
-                },
-                &temps_git::sources_of_git_deployment(&project),
-            )
-            .await?;
+        self.check_git_sources(&project, environment_id).await?;
 
         // Use provided branch/commit or fall back to project defaults
         let branch_to_use = branch.unwrap_or(project.main_branch.clone());
@@ -466,6 +492,7 @@ impl ProjectService {
             // environment doesn't have the branch configured).
             target_environment_id: Some(environment_id),
             recovery_of_deployment_id: None,
+            continues_deployment_id: None,
             commits: Vec::new(),
             clearance: clearance.queued(|| project.built_from()),
         };

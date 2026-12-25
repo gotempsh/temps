@@ -7,10 +7,31 @@
 use super::*;
 
 impl SandboxService {
-    /// May a new sandbox run `requested`, or, when the request names no
-    /// image, the custom one the sandbox settings name?
+    /// [`Self::check_image_source`] for the sandbox of agent run `run_id`,
+    /// which belongs to the project the run is for.
+    pub(super) async fn check_agent_run_image(
+        &self,
+        run_id: i32,
+        requested: Option<&str>,
+    ) -> Result<(), SandboxError> {
+        if !self.workload_sources.has_gate() {
+            return Ok(());
+        }
+        let project_id = temps_entities::agent_runs::Entity::find_by_id(run_id)
+            .select_only()
+            .column(temps_entities::agent_runs::Column::ProjectId)
+            .into_tuple::<i32>()
+            .one(self.db.as_ref())
+            .await?;
+        self.check_image_source(project_id, requested).await
+    }
+
+    /// May a new sandbox, of `project_id` if it has one, run `requested`, or,
+    /// when the request names no image, the custom one the sandbox settings
+    /// name?
     pub(super) async fn check_image_source(
         &self,
+        project_id: Option<i32>,
         requested: Option<&str>,
     ) -> Result<(), SandboxError> {
         if !self.workload_sources.has_gate() {
@@ -35,10 +56,16 @@ impl SandboxService {
         }
         Ok(self
             .workload_sources
-            .check_for_server(&[temps_core::WorkloadSource::Image {
-                reference: image,
-                role: temps_core::ImageRole::Sandbox,
-            }])
+            .check(
+                temps_core::WorkloadSourceScope {
+                    project_id,
+                    environment_id: None,
+                },
+                &[temps_core::WorkloadSource::Image {
+                    reference: image,
+                    role: temps_core::ImageRole::Sandbox,
+                }],
+            )
             .await?)
     }
 }
@@ -65,7 +92,7 @@ mod tests {
     async fn an_image_a_caller_names_is_asked_about() {
         let service = service(MockDatabase::new(DatabaseBackend::Postgres));
         service
-            .check_image_source(managed_application_workspace_image("node"))
+            .check_image_source(None, managed_application_workspace_image("node"))
             .await
             .expect("an image Temps ships");
         let error = service
@@ -93,11 +120,53 @@ mod tests {
                 .append_query_errors([sea_orm::DbErr::Custom("connection lost".into())]),
         );
         let error = service
-            .check_image_source(None)
+            .check_image_source(None, None)
             .await
             .expect_err("must be refused");
         assert!(
             matches!(error, SandboxError::ImageSettings { .. }),
+            "{error:?}"
+        );
+    }
+
+    /// A sandbox of a project is asked about for that project; the sandbox of
+    /// an agent run for the project of the run.
+    #[tokio::test]
+    async fn the_project_a_sandbox_belongs_to_is_named() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres).append_query_results([[
+            std::collections::BTreeMap::from([("0", sea_orm::Value::from(7))]),
+        ]]);
+        let service = preview_test_service_with_db(Arc::new(db.into_connection()))
+            .with_workload_sources(WorkloadSources::gated_by(Arc::new(
+                |scope: WorkloadSourceScope, _: &[WorkloadSource]| GateDecision::Block {
+                    reason: format!("project {:?}", scope.project_id),
+                },
+            )));
+        let image = "docker.io/library/alpine:3".to_string();
+        let request = |project_id| CreateSandboxRequest {
+            image: Some(image.clone()),
+            project_id,
+            // Named, so that the project's repository is not looked up.
+            source: Some(SandboxSource::Tarball {
+                url: "https://example.com/source.tar.gz".to_string(),
+            }),
+            ..CreateSandboxRequest::default()
+        };
+        let refusals = [
+            service.create_sandbox(1, request(Some(7))).await.err(),
+            service.check_agent_run_image(12, Some(&image)).await.err(),
+        ];
+        for error in refusals {
+            assert!(
+                matches!(&error, Some(SandboxError::SourceRefused(refusal))
+                    if refusal.to_string().contains("project Some(7)")),
+                "{error:?}"
+            );
+        }
+        let error = service.create_sandbox(1, request(None)).await.err();
+        assert!(
+            matches!(&error, Some(SandboxError::SourceRefused(refusal))
+                if refusal.to_string().contains("project None")),
             "{error:?}"
         );
     }

@@ -280,3 +280,68 @@ async fn a_git_deployment_is_refused_when_it_is_requested() -> TestResult {
     }
     Ok(())
 }
+
+/// Taking a node out of service moves a workload that already runs, which is
+/// not a new use of its repository.
+#[tokio::test]
+async fn a_git_workload_is_moved_while_git_is_refused() -> TestResult {
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let (project, environment, deployment) = setup_test_data(&db).await?;
+    let mut service = create_deployment_service_for_test(db);
+    turn_off(&mut service, WorkloadSource::Git);
+    let mut queue = service.queue_service.subscribe();
+
+    service
+        .redeploy_environment(project.id, environment.id, deployment.id)
+        .await?;
+
+    let job = loop {
+        if let temps_core::Job::GitPushEvent(job) = queue.recv().await? {
+            break job;
+        }
+    };
+    assert_eq!(job.continues_deployment_id, Some(deployment.id));
+    assert_eq!(job.recovery_of_deployment_id, None);
+    Ok(())
+}
+
+/// Asked before a second person is: with the answer the rollback or the
+/// promotion itself would get.
+#[tokio::test]
+async fn running_a_deployment_again_can_be_asked_about_beforehand() -> TestResult {
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let (project, environment, source) = image_deployment(&db, None).await?;
+    let target = second_environment(&db, project.id).await?;
+    let mut service = create_deployment_service_for_test(db);
+
+    // The rule of the environment it goes to counts.
+    require_digest_in(&mut service, target.id);
+    service
+        .check_reuse(&project, &source, environment.id, true)
+        .await?;
+    let error = service
+        .check_reuse(&project, &source, target.id, false)
+        .await
+        .expect_err("the promotion would be refused");
+    assert_refused(&error, TAG);
+
+    // A rollback whose record names no image builds the commit again, and a
+    // promotion of it has nothing to run.
+    let mut git_project = project;
+    git_project.source_type = temps_entities::source_type::SourceType::Git;
+    let mut unnamed = source;
+    unnamed.image_name = None;
+    unnamed.commit_sha = Some("0123456789abcdef".to_string());
+    turn_off(&mut service, WorkloadSource::Git);
+    let error = service
+        .check_reuse(&git_project, &unnamed, environment.id, true)
+        .await
+        .expect_err("the rebuild would be refused");
+    assert_refused(&error, "Git");
+    service
+        .check_reuse(&git_project, &unnamed, target.id, false)
+        .await?;
+    Ok(())
+}

@@ -883,6 +883,7 @@ impl GitProviderManager {
         new_refresh_token: Option<String>,
     ) -> Result<CheckedReplacementToken, GitProviderManagerError> {
         let connection = self.get_connection(connection_id).await?;
+        self.ensure_may_become_active(&connection).await?;
 
         // When updating a connection token, we're providing a PAT, so validate it as a PAT
         // using the /user endpoint, not the /installation/repositories endpoint
