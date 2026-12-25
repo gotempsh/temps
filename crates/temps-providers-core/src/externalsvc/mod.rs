@@ -149,6 +149,7 @@ pub fn env_overrides_not_applied(
 
 pub mod cluster_role;
 pub mod container_download;
+pub mod container_dump;
 pub use temps_docker_util::upload as container_upload;
 pub mod error;
 pub mod exec_util;
