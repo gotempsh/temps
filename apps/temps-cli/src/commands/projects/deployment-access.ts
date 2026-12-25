@@ -84,7 +84,7 @@ export function cutOff(
 function describe(access: DeploymentApiAccessResponse, slug: string): void {
   newline()
   keyValue('Project', slug)
-  keyValue('Access', `${access.mode}${access.chosen ? '' : ' (nobody has chosen yet)'}`)
+  keyValue('Access', `${access.mode}${access.chosen ? '' : ' (no choice stored)'}`)
   if (access.features.length > 0) keyValue('Features', access.features.join(', '))
   keyValue('Permissions', access.permissions.length > 0 ? access.permissions.join(', ') : 'no TEMPS_API_TOKEN')
   if (access.used_features.length > 0) keyValue('Seen in use', access.used_features.join(', '))
@@ -123,6 +123,14 @@ export async function projectDeploymentAccessAction(options: DeploymentAccessOpt
       warning("This project's apps hold a token with full access.")
       info(
         `Limit it to what they use: ${CLI} projects deployment-access --features ${suggested} --project ${project.slug}`
+      )
+    }
+    const missing = cutOff(current, current.used_features)
+    if (missing.length > 0) {
+      newline()
+      warning(`The project uses ${missing.join(', ')}, which its apps have no access to.`)
+      info(
+        `Allow it: ${CLI} projects deployment-access --features ${[...current.features, ...missing].join(',')} --project ${project.slug}`
       )
     }
     return

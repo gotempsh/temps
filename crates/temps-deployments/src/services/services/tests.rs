@@ -225,6 +225,10 @@ pub(crate) async fn setup_test_data(
         ..Default::default()
     };
     let project = project.insert(db.as_ref()).await?;
+    // As a project from before the choice of API access: full access.
+    temps_entities::project_deployment_api_access::Entity::delete_by_id(project.id)
+        .exec(db.as_ref())
+        .await?;
 
     // Create test environment
     let environment = environments::ActiveModel {

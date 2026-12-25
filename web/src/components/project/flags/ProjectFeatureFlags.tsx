@@ -165,6 +165,7 @@ export function ProjectFeatureFlags({ project }: ProjectFeatureFlagsProps) {
 
       {tab === 'setup' ? (
         <FlagsSetupGuide
+          project={project}
           environmentId={environmentId}
           environmentName={selectedEnvironment?.name}
           sampleFlagKey={flags[0]?.key}

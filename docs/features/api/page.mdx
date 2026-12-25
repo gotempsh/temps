@@ -304,7 +304,7 @@ Deployed applications do not need an API key. Temps injects two environment vari
 | Variable | Value |
 |----------|-------|
 | `TEMPS_API_URL` | URL of the Temps API |
-| `TEMPS_API_TOKEN` | A deployment token for the application's project |
+| `TEMPS_API_TOKEN` | A deployment token for the application's project, once the project [allows the features it uses](/docs/production-hardening#deployment-api-access) |
 
 Deployment tokens start with `dt_` and are bound to one project. The automatically generated token has full access to its project and does not expire. You can also create additional tokens with narrower permissions, and rotate or revoke tokens, under `/api/projects/{project_id}/deployment-tokens`. The server's [limits on how long keys live](#key-limits) apply to those.
 

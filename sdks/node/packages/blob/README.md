@@ -49,7 +49,7 @@ const { blobs } = await blob.list({ prefix: 'avatars/' });
 await blob.del(url);
 ```
 
-That's it. The `blob` singleton reads `TEMPS_API_URL` and `TEMPS_API_TOKEN` from your environment automatically; a Temps deployment is given both. The older `TEMPS_TOKEN` name is still read.
+That's it. The `blob` singleton reads `TEMPS_API_URL` and `TEMPS_API_TOKEN` from your environment automatically; a Temps deployment is given both once its project allows Blob (Project settings → Deployment tokens). The older `TEMPS_TOKEN` name is still read.
 
 ## Configuration
 

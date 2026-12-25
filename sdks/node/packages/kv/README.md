@@ -43,7 +43,7 @@ const user = await kv.get<{ name: string; plan: string }>('user:123');
 await kv.del('user:123');
 ```
 
-That's it. The `kv` singleton reads `TEMPS_API_URL` and `TEMPS_API_TOKEN` from your environment automatically; a Temps deployment is given both. The older `TEMPS_TOKEN` name is still read.
+That's it. The `kv` singleton reads `TEMPS_API_URL` and `TEMPS_API_TOKEN` from your environment automatically; a Temps deployment is given both once its project allows KV (Project settings → Deployment tokens). The older `TEMPS_TOKEN` name is still read.
 
 ## Configuration
 

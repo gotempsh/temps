@@ -27873,7 +27873,7 @@
             "type": "array"
           },
           "chosen": {
-            "description": "`false` while nobody has chosen, which means full access.",
+            "description": "`false` for a project without a stored choice, which has full access:\none from before the choice existed, or created while full access was\nthe default for new projects.",
             "type": "boolean"
           },
           "features": {
@@ -185724,7 +185724,7 @@
                 }
               }
             },
-            "description": "The project's choice, or full access when none was made"
+            "description": "The project's choice, the default it was created with, or full access when neither is stored"
           },
           "401": {
             "description": "Unauthorized"

@@ -53,6 +53,20 @@ describe('projects deployment-access', () => {
     expect(run.stdout + run.stderr).toContain('--features flags')
   })
 
+  test('names a feature in use that the apps have no access to', async () => {
+    const run = await runWithApi(
+      registerProjectsCommands,
+      ['projects', 'deployment-access', '--project', '12'],
+      {
+        'GET /projects/12': project,
+        'GET /projects/12/deployment-access': { ...access, mode: 'features', features: ['email'], chosen: true },
+      }
+    )
+    const shown = run.stdout + run.stderr
+    expect(shown).toContain('The project uses flags')
+    expect(shown).toContain('--features email,flags')
+  })
+
   test('stores a choice', async () => {
     const run = await runWithApi(
       registerProjectsCommands,

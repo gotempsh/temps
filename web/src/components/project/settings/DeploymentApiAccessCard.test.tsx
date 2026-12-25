@@ -115,6 +115,23 @@ test('an unsaved choice survives a refresh, with its warning', async () => {
   ).toBe(false)
 })
 
+test('says that a feature in use has no access, before anything is edited', async () => {
+  mockApi({
+    [`GET ${PATH}`]: () =>
+      jsonResponse({
+        ...access,
+        mode: 'none',
+        chosen: true,
+        permissions: [],
+        used_features: ['flags'],
+      }),
+  })
+  const view = renderCard()
+  expect((await view.findByRole('status')).textContent).toBe(
+    'This project uses Feature flags, which its apps have no access to.'
+  )
+})
+
 test('says when the access could not be read', async () => {
   mockApi({
     [`GET ${PATH}`]: () => jsonResponse({ detail: 'no' }, 500),

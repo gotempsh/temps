@@ -31,7 +31,7 @@ use crate::services::deployment_token_service::{
     path = "/projects/{project_id}/deployment-access",
     params(("project_id" = i32, Path, description = "Project ID")),
     responses(
-        (status = 200, description = "The project's choice, or full access when none was made", body = DeploymentApiAccessResponse),
+        (status = 200, description = "The project's choice, the default it was created with, or full access when neither is stored", body = DeploymentApiAccessResponse),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Project not found"),

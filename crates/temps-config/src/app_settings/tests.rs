@@ -1199,15 +1199,15 @@ fn require_mfa_for_admins_round_trips_through_json() {
 }
 
 /// The stored name is what the trigger on `projects` reads
-/// (`m20261225_000028`), and settings saved before it existed keep giving new
-/// projects full access.
+/// (`m20261225_000028`). Settings saved before it existed give new projects no
+/// token, as that trigger does.
 #[test]
-fn the_default_deployment_api_access_is_full_and_stored_by_name() {
+fn the_default_deployment_api_access_is_no_token_and_stored_by_name() {
     use temps_entities::project_deployment_api_access::DeploymentApiAccess;
     let legacy = AppSettings::from_json(serde_json::json!({ "preview_domain": "localho.st" }));
     assert_eq!(
         legacy.default_deployment_api_access,
-        DeploymentApiAccess::Full
+        DeploymentApiAccess::NoToken
     );
     for (access, stored) in [
         (DeploymentApiAccess::Full, "full"),
@@ -1226,12 +1226,12 @@ fn the_default_deployment_api_access_is_full_and_stored_by_name() {
         );
     }
 
-    // An unrelated section that does not parse keeps the stored choice, so
-    // the next save cannot give new projects full access again.
+    // An unrelated section that does not parse keeps the stored choice.
     for (stored, expected) in [
         ("none", DeploymentApiAccess::NoToken),
         ("features", DeploymentApiAccess::Features),
-        ("later", DeploymentApiAccess::Full),
+        ("full", DeploymentApiAccess::Full),
+        ("later", DeploymentApiAccess::NoToken),
     ] {
         let settings = AppSettings::from_json(serde_json::json!({
             "default_deployment_api_access": stored,

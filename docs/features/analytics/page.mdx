@@ -1007,7 +1007,7 @@ export async function POST(request: Request) {
 }
 ```
 
-On Temps this needs no configuration in a persistent project: the visitor is the request's `_temps_visitor_id` cookie, which the Temps proxy sets, and `TEMPS_API_URL` and `TEMPS_API_TOKEN` are injected into every deployment. The deployment token needs the `visitors:enrich` permission and has the [same limits as enrichment](#enriching-from-a-deployed-app): sealed visitor ids only, its own project only, 32 keys and 8 KB, and 300 visitor-changing writes per minute. Every change is written to the audit log with the trait names, never the user id or the values. `analytics.identify` never throws; its result says what happened. A [cookieless](#cookieless) project, which every new project is, has no visitor cookie, so there the call finds no visitor, sends nothing and answers `no_visitor` (see "Cookieless projects" below).
+On Temps the code needs no configuration in a persistent project: the visitor is the request's `_temps_visitor_id` cookie, which the Temps proxy sets, and `TEMPS_API_URL` and `TEMPS_API_TOKEN` are injected into its deployments. The project has to [allow visitors](/docs/production-hardening#deployment-api-access), which gives the token the `visitors:enrich` permission. It has the [same limits as enrichment](#enriching-from-a-deployed-app): sealed visitor ids only, its own project only, 32 keys and 8 KB, and 300 visitor-changing writes per minute. Every change is written to the audit log with the trait names, never the user id or the values. `analytics.identify` never throws; its result says what happened. A [cookieless](#cookieless) project, which every new project is, has no visitor cookie, so there the call finds no visitor, sends nothing and answers `no_visitor` (see "Cookieless projects" below).
 
 From the CLI:
 
@@ -1157,7 +1157,7 @@ function useVisitorId() {
 
 ### Enriching from a Deployed App
 
-An app that Temps deploys doesn't need an API key to enrich its own visitors. Temps injects `TEMPS_API_TOKEN` into the container; if that deployment token carries the `visitors:enrich` permission, the app can call the endpoint directly.
+An app that Temps deploys doesn't need an API key to enrich its own visitors. Once the project [allows visitors](/docs/production-hardening#deployment-api-access), Temps injects a `TEMPS_API_TOKEN` with the `visitors:enrich` permission into the container, and the app can call the endpoint directly.
 
 ```typescript {{ title: 'Deployed app — enrich with the injected token' }}
 // Server-side handler inside your deployed app.
