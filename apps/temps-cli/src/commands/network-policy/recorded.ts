@@ -82,6 +82,27 @@ export function chooseDestinations(
   return [...chosen.values()]
 }
 
+/** Why `chooseDestinations` left nothing to add: how many of those meant are
+ * allowed already, and what to tell the operator. */
+export function nothingToAdd(
+  proposal: Pick<EgressProposal, 'destinations'>,
+  options: { all?: boolean; destination?: string[] },
+): { already_allowed: number; message: string } {
+  const allowed = new Set<string>()
+  for (const destination of proposal.destinations) {
+    const endpoint = endpointOf(destination)
+    if (endpoint === null || !destination.already_allowed) continue
+    if (options.all || options.destination?.some((value) => names(value, destination))) allowed.add(endpoint)
+  }
+  let message = 'Everything chosen is already allowed'
+  if (proposal.destinations.length === 0) {
+    message = 'Nothing to allow: no outbound connections were recorded in this window'
+  } else if (allowed.size === 0) {
+    message = 'Nothing to allow: no recorded connection has both an address and a port'
+  }
+  return { already_allowed: allowed.size, message }
+}
+
 function columns(): TableColumn<ProposedDestination>[] {
   return [
     { header: 'Host', accessor: (d) => d.host ?? '(address only)', color: (v) => colors.bold(v) },
@@ -153,13 +174,15 @@ async function allowAction(idArg: string, options: AllowOptions): Promise<void> 
   await setupClient()
   const proposal = await fetchProposal(id, days)
   const destinations = chooseDestinations(proposal, options)
+  // Also with --yes: that skips the question, not what the list may be missing.
+  if (!options.json) printWarnings(proposal)
   if (destinations.length === 0) {
-    if (options.json) json({ created: [], already_allowed: 0 })
-    else info('Everything chosen is already allowed')
+    const { already_allowed, message } = nothingToAdd(proposal, options)
+    if (options.json) json({ created: [], already_allowed, warnings: proposal.warnings })
+    else info(message)
     return
   }
   if (!options.yes) {
-    printWarnings(proposal)
     for (const d of destinations) info(`${d.address} port ${d.port}${d.host ? ` (${d.host})` : ''}`)
     const confirmed = await promptConfirm({
       message: `Allow environment ${id} to reach these ${destinations.length} destination(s)?`,
@@ -181,7 +204,7 @@ async function allowAction(idArg: string, options: AllowOptions): Promise<void> 
     return data
   })
   if (options.json) {
-    json(result)
+    json({ ...result, warnings: proposal.warnings })
     return
   }
   success(`${result.created.length} rule(s) added to environment ${id}`)

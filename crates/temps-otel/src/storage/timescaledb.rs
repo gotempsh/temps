@@ -2499,18 +2499,22 @@ impl OtelStorage for TimescaleDbStorage {
         let rows = tx
             .query_all(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "SELECT host, port, address, count(*) AS connections, \
+                // One record can stand for several connections in a row.
+                "SELECT host, port, address, sum(connections)::bigint AS connections, \
                         min(timestamp) AS first_seen, max(timestamp) AS last_seen \
                  FROM (SELECT attributes->>'server.address' AS host, \
                               attributes->>'server.port' AS port, \
                               attributes->>'network.peer.address' AS address, \
+                              CASE WHEN attributes->>'temps.egress.count' ~ '^[1-9][0-9]{0,9}$' \
+                                   THEN (attributes->>'temps.egress.count')::bigint \
+                                   ELSE 1 END AS connections, \
                               timestamp \
                        FROM otel_log_events \
                        WHERE workload_kind = $1 AND workload_id = $2 AND timestamp >= $3 \
                          AND attributes->>'temps.egress.outcome' = 'allowed' \
                          AND attributes->>'temps.egress.kind' IS DISTINCT FROM 'relay') c \
                  GROUP BY host, port, address \
-                 ORDER BY connections DESC, host, port, address \
+                 ORDER BY 4 DESC, host, port, address \
                  LIMIT $4",
                 [
                     query.workload.kind.as_str().into(),

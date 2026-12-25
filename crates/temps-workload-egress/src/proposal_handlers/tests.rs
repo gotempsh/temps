@@ -6,7 +6,7 @@
 use std::sync::Mutex;
 
 use axum::body::Body;
-use axum::http::Request;
+use axum::http::{Request, StatusCode};
 use temps_authz::permissions::Role;
 use temps_authz::AuthContext;
 use tower::ServiceExt;
@@ -121,8 +121,11 @@ async fn a_client_that_disconnects_does_not_stop_the_audit() {
     .unwrap();
     request.extensions_mut().insert(auth(Role::Admin));
 
-    let request = tokio::spawn(app.oneshot(request));
-    audit.entered.notified().await;
+    let mut request = tokio::spawn(app.oneshot(request));
+    tokio::select! {
+        () = audit.entered.notified() => {}
+        early = &mut request => panic!("answered before the audit: {early:?}"),
+    }
     request.abort();
     assert!(request.await.expect_err("aborted").is_cancelled());
     audit.release.notify_one();

@@ -3,7 +3,7 @@
 
 import { describe, expect, test } from 'bun:test'
 import type { ProposedDestination } from '../../api/types.gen.js'
-import { chooseDestinations, endpointOf, MAX_APPLIED, parseDays } from './recorded.js'
+import { chooseDestinations, endpointOf, MAX_APPLIED, nothingToAdd, parseDays } from './recorded.js'
 
 function destination(over: Partial<ProposedDestination> = {}): ProposedDestination {
   return {
@@ -67,6 +67,20 @@ describe('chooseDestinations', () => {
     )
     expect(() => chooseDestinations({ destinations: many }, { all: true })).toThrow(`at most ${MAX_APPLIED}`)
   })
+})
+
+test('an empty choice says whether it is allowed already or was never recorded', () => {
+  const done = destination({ already_allowed: true })
+  expect(nothingToAdd({ destinations: [done, { ...done, host: 'alias.example.com' }] }, { all: true })).toEqual({
+    already_allowed: 1,
+    message: 'Everything chosen is already allowed',
+  })
+  expect(nothingToAdd({ destinations: [done] }, { destination: ['api.example.com'] }).already_allowed).toBe(1)
+  for (const destinations of [[], [destination({ address: null })]]) {
+    const { already_allowed, message } = nothingToAdd({ destinations }, { all: true })
+    expect(already_allowed).toBe(0)
+    expect(message).toStartWith('Nothing to allow')
+  }
 })
 
 test('endpointOf brackets IPv6', () => {

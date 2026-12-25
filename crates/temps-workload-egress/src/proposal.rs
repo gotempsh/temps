@@ -223,6 +223,7 @@ impl EgressProposalService {
             &status,
             recording_since,
             recorded.iter().map(|d| d.first_seen).min(),
+            days,
             now,
         );
         if storage_full {
@@ -452,6 +453,7 @@ fn recording_warnings(
     status: &EgressRecordingStatus,
     since: Option<DateTime<Utc>>,
     first_seen: Option<DateTime<Utc>>,
+    window_days: u32,
     now: DateTime<Utc>,
 ) -> Vec<ProposalWarning> {
     if !status.enabled {
@@ -487,6 +489,10 @@ fn recording_warnings(
         }
     }
     let trusted = Duration::days(TRUSTED_DAYS);
+    // What was recorded vouches for the time it covers: a workload that was
+    // already running is recorded only from its next deployment on. A day of
+    // slack, because a week's window never holds a record a full week old.
+    let vouched = first_seen.is_some_and(|first| now - first >= trusted - Duration::days(1));
     match since {
         Some(since) if now - since < trusted => warnings.push(ProposalWarning::new(
             "recording_short",
@@ -495,10 +501,29 @@ fn recording_warnings(
                 length(now - since)
             ),
         )),
-        Some(_) => {}
-        // Turned on before starts were kept: the oldest record is a lower
-        // bound.
-        None if first_seen.is_some_and(|first| now - first >= trusted) => {}
+        _ if i64::from(window_days) < TRUSTED_DAYS => warnings.push(ProposalWarning::new(
+            "recording_short",
+            format!(
+                "Only the last {} are listed. Look at {TRUSTED_DAYS} days or more so weekly jobs \
+                 are included.",
+                length(Duration::days(i64::from(window_days)))
+            ),
+        )),
+        _ if vouched => {}
+        Some(_) => warnings.push(ProposalWarning::new(
+            "recording_short",
+            match first_seen {
+                Some(first) => format!(
+                    "The oldest connection listed is from {} ago. A running {noun} is recorded \
+                     only from its next deployment on, so weekly jobs may be missing.",
+                    length(now - first)
+                ),
+                None => format!(
+                    "Nothing was recorded in this window. A running {noun} is recorded only from \
+                     its next deployment on."
+                ),
+            },
+        )),
         None => warnings.push(ProposalWarning::new(
             "recording_start_unknown",
             format!(

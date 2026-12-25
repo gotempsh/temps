@@ -12,12 +12,12 @@
 use std::sync::Arc;
 
 use axum::extract::{Extension, Path, Query, State};
-use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use temps_authz::{permission_guard, RequireAuth};
+use temps_core::detached_write::run_to_completion;
 use temps_core::problemdetails::{self, Problem};
 use temps_core::{AuditContext, AuditLogger, AuditOperation, RequestMetadata};
 use temps_network_policy::handlers::NetworkPolicyRuleResponse;
@@ -201,17 +201,15 @@ async fn apply_egress_proposal(
     };
     // On its own task: a client that disconnects cannot stop it between the
     // rules and their audit entry.
-    let work = apply_and_audit(state, subject, request.destinations, context);
-    let applied = tokio::spawn(work).await.map_err(|error| {
-        tracing::error!(%error, %subject, "Applying an egress proposal did not complete");
-        temps_core::error_builder::ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
-            .type_("https://temps.sh/probs/egress-proposal-interrupted")
-            .title("Change Did Not Complete")
-            .detail(format!(
-                "Allowing destinations of {subject} did not complete. Check its rules and retry."
-            ))
-            .build()
-    })??;
+    let applied = run_to_completion(
+        format!("allow recorded destinations of {subject}"),
+        async move {
+            apply_and_audit(state, subject, request.destinations, context)
+                .await
+                .map_err(Problem::from)
+        },
+    )
+    .await?;
     Ok(Json(applied))
 }
 

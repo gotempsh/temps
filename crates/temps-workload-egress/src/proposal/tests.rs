@@ -208,19 +208,47 @@ fn a_host_behind_several_addresses_says_how_many() {
 fn a_list_from_too_little_recording_says_so() {
     let now = Utc::now();
     let on = status(true, true, &[("control-plane", true)]);
-    let warn = |status: &EgressRecordingStatus, since: Option<i64>, first: Option<i64>| {
+    let ago = |days: i64| now - Duration::days(days);
+    let within = |status: &EgressRecordingStatus, since: Option<i64>, first: Option<i64>, days| {
         recording_warnings(
             "environment",
             status,
-            since.map(|days| now - Duration::days(days)),
-            first.map(|days| now - Duration::days(days)),
+            since.map(ago),
+            first.map(ago),
+            days,
             now,
         )
     };
-    assert!(warn(&on, Some(7), None).is_empty(), "a week is enough");
+    let warn = |status: &EgressRecordingStatus, since, first| within(status, since, first, 30);
+    assert!(warn(&on, Some(7), Some(7)).is_empty(), "a week is enough");
     let short = warn(&on, Some(2), Some(2));
     assert_eq!(codes(&short), ["recording_short"]);
     assert!(short[0].message.contains("2 days"), "{}", short[0].message);
+
+    // On for long, but the running workload was deployed again only lately.
+    let late = warn(&on, Some(20), Some(1));
+    assert_eq!(codes(&late), ["recording_short"]);
+    assert!(late[0].message.contains("1 day ago"), "{}", late[0].message);
+    let nothing = warn(&on, Some(20), None);
+    assert_eq!(codes(&nothing), ["recording_short"]);
+    assert!(
+        nothing[0].message.contains("Nothing was recorded"),
+        "{}",
+        nothing[0].message
+    );
+
+    // On for long, but the operator looks at less than a week of it.
+    for since in [Some(20), None] {
+        let glimpse = within(&on, since, Some(1), 1);
+        assert_eq!(codes(&glimpse), ["recording_short"]);
+        assert!(
+            glimpse[0].message.contains("last 1 day"),
+            "{}",
+            glimpse[0].message
+        );
+    }
+    // A week's window holds nothing that is a full week old.
+    assert!(within(&on, Some(20), Some(6), 7).is_empty());
 
     // Started before starts were kept: the oldest record vouches for it.
     assert!(warn(&on, None, Some(8)).is_empty());
@@ -235,11 +263,11 @@ fn a_list_from_too_little_recording_says_so() {
 
     let broken = status(true, false, &[("control-plane", false)]);
     assert_eq!(
-        codes(&warn(&broken, Some(9), None)),
+        codes(&warn(&broken, Some(9), Some(9))),
         ["recording_not_working"]
     );
     let partly = status(true, true, &[("control-plane", true), ("worker-b", false)]);
-    let partly = warn(&partly, Some(9), None);
+    let partly = warn(&partly, Some(9), Some(9));
     assert_eq!(codes(&partly), ["node_not_recording"]);
     assert!(partly[0].message.contains("worker-b"));
 }
@@ -311,6 +339,9 @@ async fn recorded_connections_become_a_list_that_changes_nothing_until_applied()
         row.peer = Some(peer.parse().unwrap());
         row
     };
+    // One record for forty connections in a row counts as forty.
+    let mut busy = to("203.0.113.9", "203.0.113.9", ConnectionOutcome::Allowed);
+    busy.count = 40;
     let mut old = to("old.example.com", "203.0.113.1", ConnectionOutcome::Allowed);
     old.started_at_ms = now - 10 * 24 * 3_600_000;
     old.last_started_at_ms = old.started_at_ms;
@@ -320,7 +351,7 @@ async fn recorded_connections_become_a_list_that_changes_nothing_until_applied()
             batch(vec![
                 to("api.example.com", "203.0.113.7", ConnectionOutcome::Allowed),
                 to("api.example.com", "203.0.113.7", ConnectionOutcome::Allowed),
-                to("203.0.113.9", "203.0.113.9", ConnectionOutcome::Allowed),
+                busy,
                 to("bad.example.com", "203.0.113.6", ConnectionOutcome::Refused),
                 old,
             ]),
@@ -343,6 +374,7 @@ async fn recorded_connections_become_a_list_that_changes_nothing_until_applied()
             ))
             .collect::<Vec<_>>(),
         [
+            (None, Some("203.0.113.9"), Some(443), 40, false),
             (
                 Some("api.example.com"),
                 Some("203.0.113.7"),
@@ -350,7 +382,6 @@ async fn recorded_connections_become_a_list_that_changes_nothing_until_applied()
                 2,
                 false
             ),
-            (None, Some("203.0.113.9"), Some(443), 1, false),
         ],
         "most used first; refused and older connections are left out"
     );
@@ -409,7 +440,7 @@ async fn recorded_connections_become_a_list_that_changes_nothing_until_applied()
             .iter()
             .map(|d| d.already_allowed)
             .collect::<Vec<_>>(),
-        [true, false]
+        [false, true]
     );
 
     // The same list again, twice at once, adds nothing.
