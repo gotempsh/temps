@@ -3,11 +3,12 @@
 
 import { afterEach, describe, expect, spyOn, test } from 'bun:test'
 import { execFileSync } from 'node:child_process'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setupClient } from '../../lib/api-client.js'
 import { runWithApi, type MockRoute } from '../../lib/mock-api.js'
+import { registerUpCommand } from './index.js'
 import { detectPackageManager, matchesConnectionHost, runSetupWizard } from './setup-wizard.js'
 
 describe('matchesConnectionHost', () => {
@@ -87,7 +88,7 @@ describe('detectPackageManager', () => {
 
 describe('the first deployment of a project the wizard creates', () => {
   /** Set up a project from a Git checkout; `status` answers for its deployment. */
-  async function setUp(status: MockRoute, extra: Record<string, MockRoute> = {}) {
+  async function setUp(status: MockRoute, extra: Record<string, MockRoute> = {}, staleProject?: string) {
     const checkout = await mkdtemp(join(tmpdir(), 'temps-wizard-'))
     const before = process.cwd()
     try {
@@ -95,14 +96,21 @@ describe('the first deployment of a project the wizard creates', () => {
       execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/acme/shop.git'], { cwd: checkout })
       // The wizard reads and links the directory it runs in.
       process.chdir(checkout)
+      if (staleProject) {
+        await mkdir('.temps')
+        await writeFile('.temps/config.json', JSON.stringify({ projectSlug: staleProject }))
+      }
       return await runWithApi(
         (program) => {
+          registerUpCommand(program)
           program.command('wizard').action(async () => {
             await setupClient()
             await runSetupWizard({ name: 'shop', preset: 'nextjs', branch: 'main', noServices: true, yes: true })
           })
         },
-        ['wizard'],
+        staleProject
+          ? ['up', '--yes', '--name', 'shop', '--preset', 'nextjs', '--branch', 'main', '--no-services']
+          : ['wizard'],
         {
           'GET /git-connections': { connections: [{ id: 3, account_type: 'github', account_name: 'acme' }], total_count: 1 },
           'GET /git-connections/3/repositories': {
@@ -146,6 +154,19 @@ describe('the first deployment of a project the wizard creates', () => {
     )
     expect(asked).toBe(2)
     expect(run.exitCode).toBe(0)
+  })
+
+  test('counts, not the saved project that no longer exists', async () => {
+    const gone = () =>
+      Response.json({ title: 'Not Found', detail: 'no such project' }, { status: 404, headers: { 'content-type': 'application/problem+json' } })
+    const missing = { 'GET /projects/by-slug/old-shop': gone }
+    const completed = await setUp({ id: 42, status: 'completed' }, missing, 'old-shop')
+    expect(completed.stdout + completed.stderr).toContain('Setting up a new project instead')
+    expect(completed.requests).toContain('GET /projects/7/deployments/42')
+    expect(completed.exitCode).toBe(0)
+    expect((await setUp({ id: 42, status: 'failed' }, missing, 'old-shop')).exitCode).toBe(1)
+    const unread = await setUp({ id: 42 }, { ...missing, 'GET /projects/7/last-deployment': forbidden }, 'old-shop')
+    expect(unread.exitCode).toBe(3)
   })
 
   test('exits 1 when it never appears', async () => {

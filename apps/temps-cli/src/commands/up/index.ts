@@ -10,7 +10,7 @@ import { deployLocalImage } from '../deploy/deploy-local-image.js'
 import { runSetupWizard } from './setup-wizard.js'
 import { detectGitBranch } from '../../lib/detect-project.js'
 import { promptConfirm, promptSelect, promptText } from '../../ui/prompts.js'
-import { startSpinner, succeedSpinner, failSpinner } from '../../ui/spinner.js'
+import { startSpinner, succeedSpinner, failSpinner, warnSpinner } from '../../ui/spinner.js'
 import { info, warning, newline, colors, icons, box } from '../../ui/output.js'
 import {
   getProjectBySlug,
@@ -136,7 +136,8 @@ async function up(projectArg: string | undefined, options: UpOptions): Promise<v
         return
       }
 
-      failSpinner(`No project "${resolved.slug}" on this server (from ${resolved.source})`)
+      // The run goes on, so its exit code is that of the new project's setup.
+      warnSpinner(`No project "${resolved.slug}" on this server (from ${resolved.source})`)
       info('Setting up a new project instead...')
       newline()
 
