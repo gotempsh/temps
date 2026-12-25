@@ -455,31 +455,47 @@ fn service_encryption_key(
     }
 }
 
-/// Before a server process creates its key: fail when the key is missing and
-/// the database holds values encrypted with it. Waits `database_wait` for the
+/// Run `configure`, which builds a server's configuration and creates the
+/// encryption key when it is missing. Refused when the key is missing and the
+/// database holds values encrypted with it. Waits `database_wait` for the
 /// database, and touches it only when there is no key.
-pub(crate) fn refuse_new_key_blocking(
+pub(crate) fn checking_for_a_missing_key<T>(
     database_url: &str,
     database_wait: std::time::Duration,
-) -> anyhow::Result<()> {
+    configure: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    checking_for_a_missing_key_in(
+        temps_config::data_dir_from_environment().as_deref(),
+        database_url,
+        database_wait,
+        configure,
+    )
+}
+
+fn checking_for_a_missing_key_in<T>(
+    data_dir: Option<&Path>,
+    database_url: &str,
+    database_wait: std::time::Duration,
+    configure: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
     // Without a data directory the server refuses to start by itself.
-    let Some(data_dir) = temps_config::data_dir_from_environment() else {
-        return Ok(());
+    let Some(data_dir) = data_dir else {
+        return configure();
     };
-    if !temps_config::would_create_key(&data_dir)? {
-        return Ok(());
+    if temps_config::would_create_key(data_dir)? {
+        // A runtime of its own: the server builds the one it keeps later.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            if !database_wait.is_zero() {
+                temps_database::wait_for_database(database_url, database_wait).await?;
+            }
+            temps_config::refuse_new_key_over_encrypted_values(data_dir, database_url).await?;
+            anyhow::Ok(())
+        })?;
     }
-    // A runtime of its own: the server builds the one it keeps later.
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    runtime.block_on(async {
-        if !database_wait.is_zero() {
-            temps_database::wait_for_database(database_url, database_wait).await?;
-        }
-        temps_config::refuse_new_key_over_encrypted_values(&data_dir, database_url).await?;
-        Ok(())
-    })
+    configure()
 }
 
 #[cfg(test)]
@@ -990,5 +1006,68 @@ mod tests {
             !data.join(temps_config::ENCRYPTION_KEY_FILE).exists(),
             "a key was created"
         );
+    }
+
+    /// A server and setup create the first key of an empty database, and none
+    /// once the database holds a value encrypted with a key that is missing.
+    #[tokio::test]
+    async fn no_command_creates_a_key_over_encrypted_values() {
+        if !shell_secret_variables().is_empty() {
+            eprintln!("Skipping: this environment sets the installation secrets");
+            return;
+        }
+        let database = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&format!("{error:#}")) =>
+            {
+                eprintln!("Skipping: no database and no container runtime: {error:#}");
+                return;
+            }
+            Err(error) => panic!("could not migrate a test database: {error:#}"),
+        };
+        let root = tempfile::tempdir().unwrap();
+        let has_key = |dir: &Path| dir.join(temps_config::ENCRYPTION_KEY_FILE).exists();
+        let serve = |dir: PathBuf| {
+            let url = database.database_url.clone();
+            // As the commands run it: outside any runtime.
+            tokio::task::spawn_blocking(move || {
+                checking_for_a_missing_key_in(Some(&dir), &url, std::time::Duration::ZERO, || {
+                    Ok(temps_config::resolve_installation_secrets(&dir)?)
+                })
+                .map(|_| ())
+            })
+        };
+        let setup = crate::commands::setup::setup_encryption_key;
+
+        for (encrypted, prefix) in [(false, "empty"), (true, "used")] {
+            if encrypted {
+                database
+                    .execute_sql(
+                        "INSERT INTO notification_providers \
+                         (name, provider_type, config, enabled, created_at, updated_at) \
+                         VALUES ('mail', 'email', 'c2VhbGVk', true, now(), now())",
+                    )
+                    .await
+                    .unwrap();
+            }
+            let served = root.path().join(format!("{prefix}-serve"));
+            let set_up = root.path().join(format!("{prefix}-setup"));
+            for dir in [&served, &set_up] {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            let by_server = serve(served.clone()).await.unwrap();
+            let by_setup = setup(&set_up, database.db.as_ref()).await.map(|_| ());
+            for (result, dir) in [(by_server, &served), (by_setup, &set_up)] {
+                assert_eq!(has_key(dir), !encrypted, "{}: {result:?}", dir.display());
+                match result {
+                    Ok(()) => assert!(!encrypted, "{}", dir.display()),
+                    Err(error) => assert!(
+                        encrypted && error.to_string().contains("notification_providers.config"),
+                        "{error:#}"
+                    ),
+                }
+            }
+        }
     }
 }

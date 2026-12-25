@@ -311,7 +311,13 @@ fn get_data_dir(data_dir: &Option<PathBuf>) -> anyhow::Result<PathBuf> {
     }
 }
 
-fn setup_encryption_key(data_dir: &Path) -> anyhow::Result<String> {
+/// The installation key, created when it is missing. One is not created when
+/// `db` already holds values encrypted with another.
+pub(crate) async fn setup_encryption_key(
+    data_dir: &Path,
+    db: &sea_orm::DatabaseConnection,
+) -> anyhow::Result<String> {
+    temps_config::refuse_new_key_over_encrypted_values_in(data_dir, db).await?;
     temps_config::resolve_installation_secrets(data_dir)
         .map(|secrets| secrets.encryption_key)
         .map_err(|error| anyhow::anyhow!("Failed to resolve installation secrets: {error}"))
@@ -1822,13 +1828,7 @@ impl SetupCommand {
         };
         print_success("Database connected and migrations applied");
 
-        // After connecting: a missing key is not replaced when the database
-        // already holds values encrypted with it.
-        rt.block_on(temps_config::refuse_new_key_over_encrypted_values_in(
-            &data_dir,
-            db.as_ref(),
-        ))?;
-        let encryption_key = setup_encryption_key(&data_dir)?;
+        let encryption_key = rt.block_on(setup_encryption_key(&data_dir, db.as_ref()))?;
         let encryption_service = std::sync::Arc::new(
             EncryptionService::new(&encryption_key)
                 .map_err(|e| anyhow::anyhow!("Failed to create encryption service: {}", e))?,
