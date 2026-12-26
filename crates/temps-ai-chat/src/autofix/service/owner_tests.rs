@@ -639,13 +639,21 @@ async fn settings_need_repository_read_where_incidents_copy_the_repository() {
 
     // No Git connection: incidents have no repository to copy.
     save(without_read).await.expect("nothing to copy");
+    assert_eq!(fixture.owner_problem().await, None);
 
     let connection_id = fixture.git_connection().await;
     fixture
         .change_project(|project| project.git_provider_connection_id = Set(Some(connection_id)))
         .await;
+    // Settings that were fine when they were saved say what they need now.
+    let problem = fixture.owner_problem().await.expect("a problem");
+    assert!(
+        problem.starts_with("API key") && problem.contains("git_repositories:read permission"),
+        "{problem}"
+    );
     for owner in [with_read, fixture.signed_in()] {
         save(owner).await.expect("may read the repository");
+        assert_eq!(fixture.owner_problem().await, None);
         assert_eq!(settings_owner(&fixture.settings_row().await), Some(owner));
     }
     let error = refusal(save(without_read).await);

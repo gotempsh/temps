@@ -216,7 +216,7 @@ function AutomationList({ project }: { project: ProjectResponse }) {
             )}
             {cap?.owner_problem && (
               <span className="min-w-0 text-warning-strong [overflow-wrap:anywhere]">
-                Automatic incidents are not starting. {cap.owner_problem}.
+                Automatic incidents cannot run. {cap.owner_problem}.
               </span>
             )}
             {autofix.isError && (

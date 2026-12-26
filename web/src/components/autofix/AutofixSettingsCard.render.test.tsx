@@ -244,7 +244,7 @@ test('settings that start nothing on their own ask for nothing', async () => {
   expect(screen.queryByRole('alert')).toBeNull()
 })
 
-test('the card says why automatic incidents are not starting', async () => {
+test('the card says why automatic incidents cannot run', async () => {
   serve(
     { mode: 'propose', owner_user_id: 3 },
     'Autofix for project 7 cannot act as user 3: API key 9 was revoked'
@@ -252,6 +252,6 @@ test('the card says why automatic incidents are not starting', async () => {
   renderCard()
 
   const notice = await screen.findByRole('alert')
-  expect(notice.textContent).toContain('Automatic incidents are not starting')
+  expect(notice.textContent).toContain('Automatic incidents cannot run')
   expect(notice.textContent).toContain('API key 9 was revoked.')
 })

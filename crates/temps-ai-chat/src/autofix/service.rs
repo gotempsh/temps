@@ -434,14 +434,31 @@ impl AutofixService {
         owner: &UnattendedPrincipal,
     ) -> Result<(), AutofixError> {
         let auth = self.owner_authorization(project.id, owner).await?;
+        match self.repository_read_problem(project, owner, &auth).await? {
+            None => Ok(()),
+            Some(reason) => Err(AutofixError::NeedsRepositoryRead {
+                project_id: project.id,
+                reason,
+            }),
+        }
+    }
+
+    /// Why the project's incidents could not copy its repository as `owner`,
+    /// and what to do about it. `None` when they can, or copy none.
+    async fn repository_read_problem(
+        &self,
+        project: &projects::Model,
+        owner: &UnattendedPrincipal,
+        auth: &AuthContext,
+    ) -> Result<Option<String>, AutofixError> {
         let needed = Permission::GitRepositoriesRead;
         if auth.has_permission(&needed) || !self.incidents_copy_repository(project).await? {
-            return Ok(());
+            return Ok(None);
         }
-        Err(AutofixError::NeedsRepositoryRead {
-            project_id: project.id,
-            reason: lacks_permission(owner, &needed),
-        })
+        Ok(Some(format!(
+            "{}, and automatic incidents need it to copy the project's repository. They act as whoever last saved or resumed autofix, so do that signed in, or with an API key that holds {needed}",
+            lacks_permission(owner, &needed)
+        )))
     }
 
     /// Whether the project's incidents work on a copy of its Git repository:
@@ -498,9 +515,10 @@ impl AutofixService {
     /// `None` when they can, or when nothing starts them (off or paused).
     async fn owner_problem(
         &self,
-        project_id: i32,
+        project: &projects::Model,
         settings: Option<&project_autofix_settings::Model>,
     ) -> Result<Option<String>, AutofixError> {
+        let project_id = project.id;
         let Some(settings) = settings.filter(|row| row.mode != "off" && !row.paused) else {
             return Ok(None);
         };
@@ -510,7 +528,7 @@ impl AutofixService {
             )));
         };
         match self.owner_authorization(project_id, &owner).await {
-            Ok(_) => Ok(None),
+            Ok(auth) => self.repository_read_problem(project, &owner, &auth).await,
             Err(error @ AutofixError::OwnerCannotAct { .. }) => Ok(Some(error.to_string())),
             Err(error) => Err(error),
         }
@@ -523,7 +541,7 @@ impl AutofixService {
     ) -> Result<AutofixCapabilityResponse, AutofixError> {
         let project = self.project(project_id).await?;
         let settings = self.settings_row(project_id).await?;
-        let owner_problem = self.owner_problem(project_id, settings.as_ref()).await?;
+        let owner_problem = self.owner_problem(&project, settings.as_ref()).await?;
         let settings = AutofixSettingsResponse::from_row(project_id, settings);
         let (configured, reason, setup_path) = if self.sandboxes.is_none() {
             (

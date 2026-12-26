@@ -197,7 +197,7 @@ pub enum AutofixError {
         reason: String,
     },
 
-    #[error("Autofix settings of project {project_id} were not saved: {reason}, and automatic incidents need it to copy the project's repository. They act as whoever last saved or resumed autofix, so do that signed in, or with an API key that holds git_repositories:read")]
+    #[error("Autofix settings of project {project_id} were not saved: {reason}")]
     NeedsRepositoryRead { project_id: i32, reason: String },
 
     #[error("Database error while {operation} for autofix: {source}")]

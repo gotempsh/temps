@@ -77,14 +77,14 @@ async function automations(view: ReturnType<typeof renderPage>) {
   return { toggle, text: list.textContent ?? '' }
 }
 
-test('the crash autofix row says why automatic incidents are not starting', async () => {
+test('the crash autofix row says why automatic incidents cannot run', async () => {
   const api = autofixOn(
     'Autofix for project 17 cannot act as user 3: API key 9 was revoked'
   )
   const { toggle, text } = await automations(renderPage())
 
   expect(toggle.getAttribute('aria-checked')).toBe('true')
-  expect(text).toContain('Automatic incidents are not starting.')
+  expect(text).toContain('Automatic incidents cannot run.')
   expect(text).toContain('API key 9 was revoked.')
   api.restore()
 })
@@ -94,7 +94,7 @@ test('the crash autofix row warns of nothing while incidents can start', async (
   const { text } = await automations(renderPage())
 
   expect(text).toContain('Every new or regressed production crash')
-  expect(text).not.toContain('not starting')
+  expect(text).not.toContain('cannot run')
   api.restore()
 })
 
