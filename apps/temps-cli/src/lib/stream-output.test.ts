@@ -71,6 +71,23 @@ describe('writeStream', () => {
     expect(out.writableEnded).toBe(false)
   })
 
+  // Node ends the process when a stream fails before anything listens to it.
+  test.skipIf(!Bun.which('node'))('reports under Node a body that fails before the file is open', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'temps-cli-stream-node-'))
+    try {
+      const module = pathToFileURL(join(import.meta.dir, 'stream-output.ts')).href
+      const script = `
+        const { writeStream } = await import(${JSON.stringify(module)})
+        const body = new ReadableStream({ start: (controller) => controller.error(new Error('connection lost')) })
+        await writeStream(body, ${JSON.stringify(join(dir, 'new', 'out.csv'))}).catch((error) => console.log('caught:', error.message))
+      `
+      const run = Bun.spawnSync(['node', '--experimental-strip-types', '--no-warnings', '--input-type=module', '-e', script])
+      expect({ code: run.exitCode, stdout: run.stdout.toString() }).toEqual({ code: 0, stdout: 'caught: connection lost\n' })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   // The published CLI runs under Node, where `Bun` is undefined.
   test('works under Node', () => {
     const node = Bun.which('node')

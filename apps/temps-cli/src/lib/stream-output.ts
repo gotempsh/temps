@@ -27,6 +27,9 @@ export async function writeStream(
   stdout: Writable = process.stdout,
 ): Promise<number> {
   if (output === '') throw new Error('The output file has no name')
+  // Before the source exists: a body that failed with nothing listening yet
+  // would end the process instead of being reported.
+  if (output !== undefined) await mkdir(dirname(output), { recursive: true })
   let bytes = 0
   const count = new Transform({
     transform(chunk: Buffer, _encoding, done) {
@@ -38,7 +41,6 @@ export async function writeStream(
     ? Readable.fromWeb(body as unknown as WebReadableStream<Uint8Array>)
     : Readable.from([])
   if (output !== undefined) {
-    await mkdir(dirname(output), { recursive: true })
     await pipeline(source, count, createWriteStream(output))
   } else {
     // stdout belongs to the process: never end it. Every write is waited for,
