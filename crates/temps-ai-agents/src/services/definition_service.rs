@@ -884,6 +884,9 @@ fn fold_mcp_dup(err: sea_orm::DbErr, project_id: Option<i32>, slug: &str) -> Age
 }
 
 #[cfg(test)]
+mod sealed_values_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use sea_orm::{DatabaseBackend, MockDatabase};
