@@ -469,8 +469,8 @@ impl SwitchoverRegistry {
     /// later switchover replaces it. A lift that succeeded leaves no fence
     /// but a later switchover's (the lift leaves those alone), so it clears
     /// the record of this switchover or any earlier one. The same goes for
-    /// the target, whose own earlier fence was lifted before the primary was
-    /// touched.
+    /// the target, whose own earlier fence was lifted once the preflight
+    /// checks passed.
     pub fn switchover_failed_to_start(
         &self,
         service_id: i32,
@@ -497,7 +497,9 @@ impl SwitchoverRegistry {
                 return;
             }
         };
-        self.switchover_fence_lifted_by(service_id, switchover, target);
+        if *stage != SwitchoverStage::Preflight {
+            self.switchover_fence_lifted_by(service_id, switchover, target);
+        }
         let kept = match primary_after {
             PrimaryAfterFailure::Untouched => return,
             PrimaryAfterFailure::WritableAgain => {
@@ -2354,7 +2356,7 @@ mod tests {
     /// A switchover that stops after lifting an earlier fence from its target
     /// takes that fence's record with it: were the target the primary later,
     /// read-only by an operator's hand, Temps would not be named as the
-    /// cause. A refusal before the lift, or a record written by a later
+    /// cause. Stopping before the lift, or a record written by a later
     /// switchover, keeps it.
     #[tokio::test]
     async fn a_switchover_that_stops_after_lifting_its_targets_fence_clears_the_record() {
@@ -2368,15 +2370,17 @@ mod tests {
                 lifted_from: lifted_from.map(str::to_string),
             })
         };
-        let failed = || SwitchoverError::Failed {
-            stage: SwitchoverStage::Fence,
+        let failed = |stage| SwitchoverError::Failed {
+            stage,
             primary: "pg-1".to_string(),
             reason: "it never ran".to_string(),
             primary_after: PrimaryAfterFailure::Untouched,
         };
         for (error, record_is_later, cleared) in [
             (refused(Some("pg-2")), false, true),
-            (failed(), false, true),
+            (failed(SwitchoverStage::Fence), false, true),
+            (failed(SwitchoverStage::CatchUp), false, true),
+            (failed(SwitchoverStage::Preflight), false, false),
             (refused(None), false, false),
             (refused(Some("pg-2")), true, false),
         ] {
