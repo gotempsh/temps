@@ -421,13 +421,14 @@ impl ManagedTlsService {
                     source,
                 }
             })?;
-        let key_encrypted = self.encryption.encrypt_string(&ca.key_pem).map_err(|e| {
-            ManagedTlsError::Encryption {
+        let key_encrypted = self
+            .encryption
+            .encrypt_string_for(temps_core::data_keys::KeyPurpose::Certificates, &ca.key_pem)
+            .map_err(|e| ManagedTlsError::Encryption {
                 operation: "encrypt the CA key",
                 context: "the managed-services CA".into(),
                 reason: e.to_string(),
-            }
-        })?;
+            })?;
         let candidate = authorities::ActiveModel {
             purpose: Set(MANAGED_SERVICES_PURPOSE.to_string()),
             certificate_pem: Set(ca.cert_pem),
@@ -560,7 +561,10 @@ impl ManagedTlsService {
         })?;
         let key_encrypted = self
             .encryption
-            .encrypt_string(&issued.key_pem)
+            .encrypt_string_for(
+                temps_core::data_keys::KeyPurpose::Certificates,
+                &issued.key_pem,
+            )
             .map_err(|e| ManagedTlsError::Encryption {
                 operation: "encrypt the server key",
                 context: context.clone(),

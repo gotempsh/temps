@@ -383,6 +383,7 @@ const COOKIE: &str = "sealed with the cookie key, which protects no stored value
 const RECIPIENT: &str = "sealed for one node or request with that recipient's key";
 const SERVICE: &str = "the encryption service itself";
 const KEY_PROVIDER: &str = "data keys sealed by the key service, kept as wraps and not as values";
+const REENCRYPTION: &str = "seals the registered columns again, whichever they are";
 
 /// Files that call an `encrypt` which stores nothing under the installation
 /// key.
@@ -390,6 +391,7 @@ const OTHERS: &[(&str, &str)] = &[
     ("temps-auth/src/handlers.rs", COOKIE),
     ("temps-auth/src/oidc_handler.rs", COOKIE),
     ("temps-auth/src/plugin_page.rs", COOKIE),
+    ("temps-config/src/reencryption.rs", REENCRYPTION),
     ("temps-config/src/vault_key_provider.rs", KEY_PROVIDER),
     ("temps-core/src/cookie_crypto.rs", COOKIE),
     ("temps-core/src/ecies.rs", RECIPIENT),
@@ -414,6 +416,9 @@ const SEALING_CALLS: &[&str] = &[
     ".encrypt(",
     ".encrypt_string(",
     ".encrypt_with_aad(",
+    ".encrypt_for(",
+    ".encrypt_string_for(",
+    ".encrypt_for_with_aad(",
     ".create_project_data_key(",
 ];
 
@@ -558,6 +563,49 @@ fn every_registered_column_has_a_writer_and_every_writer_a_registered_column() {
         unwritten.is_empty(),
         "nothing writes these registered columns: {unwritten:#?}"
     );
+}
+
+/// A value sealed with the key of another purpose than its column's would open,
+/// and be sealed again by every re-encryption.
+#[test]
+fn a_file_seals_with_the_keys_of_the_columns_it_writes() {
+    use crate::data_keys::KeyPurpose;
+    let sources = sources();
+    let mut problems = Vec::new();
+    for (file, columns) in WRITERS {
+        let code = &sources[*file];
+        let mut used: BTreeSet<KeyPurpose> = KeyPurpose::ALL
+            .into_iter()
+            .filter(|purpose| code.contains(&format!("KeyPurpose::{purpose:?}")))
+            .collect();
+        if [".encrypt(", ".encrypt_string(", ".encrypt_with_aad("]
+            .iter()
+            .any(|call| code.replace("self.encrypt(", "").contains(call))
+        {
+            used.insert(KeyPurpose::ProviderCredentials);
+        }
+        if code.contains(".create_project_data_key(") {
+            used.insert(KeyPurpose::EnvironmentSecrets);
+        }
+        let entries = || {
+            ENCRYPTED_COLUMNS
+                .iter()
+                .filter(|entry| columns.contains(&&*format!("{}.{}", entry.table, entry.column)))
+        };
+        let allowed: BTreeSet<KeyPurpose> = entries().flat_map(|entry| entry.purposes()).collect();
+        let needed: BTreeSet<KeyPurpose> = entries()
+            .filter(|entry| !matches!(entry.placement, Placement::Json(_)))
+            .map(|entry| entry.purpose)
+            .collect();
+        // Sealed by a helper another listed file of the crate declares.
+        let by_a_helper = used.is_empty() && code.contains("self.encrypt(");
+        if !used.is_subset(&allowed) || !(by_a_helper || needed.is_subset(&used)) {
+            problems.push(format!(
+                "{file} seals for {used:?}, its columns are for {allowed:?}"
+            ));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
 /// The keys the registry names inside `table.column`.

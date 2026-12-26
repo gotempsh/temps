@@ -58,7 +58,7 @@ pub fn seal_map(
     map: &HashMap<String, String>,
 ) -> Result<String, SensitiveEnvelopeError> {
     let json = serde_json::to_string(map)?;
-    enc.encrypt_string(&json)
+    enc.encrypt_string_for(temps_core::data_keys::KeyPurpose::EnvironmentSecrets, &json)
         .map_err(|e| SensitiveEnvelopeError::Encrypt(e.to_string()))
 }
 

@@ -799,8 +799,8 @@ impl ServeCommand {
         if server_keys.provider_name() != temps_core::key_provider::LOCAL_KEY_PROVIDER {
             warn!(
                 key_provider = server_keys.provider_name(),
-                "The key provider protects the data keys, but this release still encrypts stored \
-                 values with the installation key: keep protecting it as before"
+                "The key provider protects the data keys, and the encryption_key file still opens \
+                 them as well: keep protecting it as before"
             );
         }
         let encryption_service = Arc::new(temps_core::EncryptionService::new(
@@ -850,11 +850,11 @@ impl ServeCommand {
         let db = rt.block_on(connect_server_database(&database_url))?;
         // Before the first encrypted value is read, which stateless mode does
         // to check this installation's identity.
-        let data_keys = temps_config::data_keys::DataKeys::new(
+        let data_keys = Arc::new(temps_config::data_keys::DataKeys::new(
             db.clone(),
             encryption_service.clone(),
             key_provider,
-        );
+        ));
         rt.block_on(server_keys.open(&data_keys))?;
         let persisted_mode = rt.block_on(temps_config::installation_mode(db.as_ref()))?;
         if persisted_mode.is_stateless() && !bootstrap_stateless {
@@ -928,7 +928,12 @@ impl ServeCommand {
             rt.block_on(server_keys.ensure_derivation_key(&data_keys))?;
             rt.block_on(server_keys.audit(&crate::commands::recovery::audit_logger(db.clone())));
         }
-        rt.spawn(data_keys.keep_open());
+        rt.spawn(data_keys.clone().keep_open());
+        rt.spawn(self_update::handoff::scoped(
+            &handoff_gates,
+            "re-encryption of stored values",
+            temps_config::reencryption::run(db.clone(), encryption_service.clone()),
+        ));
         // From this point onward runtime behavior follows only the durable
         // database binding. The environment value above was consumed solely
         // to bootstrap or authenticate adoption/replacement.
@@ -1861,6 +1866,7 @@ impl ServeCommand {
             config: serve_config.clone(),
             cookie_crypto: cookie_crypto.clone(),
             encryption_service: encryption_service.clone(),
+            data_keys: data_keys.clone(),
             route_table: route_table.clone(),
             runtime_context: runtime_context.clone(),
             queue: queue.clone(),

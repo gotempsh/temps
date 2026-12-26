@@ -22,6 +22,9 @@ pub struct Model {
     /// tells nothing about it.
     #[sea_orm(column_type = "Text")]
     pub check_value: String,
+    /// From when on new values are sealed with this key; `None` for one that
+    /// seals none.
+    pub active_from: Option<DBDateTime>,
     pub created_at: DBDateTime,
 }
 

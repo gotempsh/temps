@@ -2101,6 +2101,8 @@ pub struct ConsoleApiParams {
     pub config: Arc<ServerConfig>,
     pub cookie_crypto: Arc<CookieCrypto>,
     pub encryption_service: Arc<EncryptionService>,
+    /// The keys `encryption_service` seals with, for the settings page.
+    pub data_keys: Arc<temps_config::data_keys::DataKeys>,
     pub route_table: Arc<temps_proxy::CachedPeerTable>,
     /// The process runtime context (host or container), registered for
     /// plugins that resolve a deployment container's internal address.

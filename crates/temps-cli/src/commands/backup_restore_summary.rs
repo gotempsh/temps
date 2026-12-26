@@ -666,15 +666,30 @@ pub(super) async fn services_without_data(
 /// and block every Cloud link change until someone removed it by hand. The
 /// file is renamed, never deleted, so the earlier install's link can be put
 /// back with its own key.
-pub(super) fn reconcile_cloud_link_state(
+pub(super) async fn reconcile_cloud_link_state(
     data_dir: &Path,
     encryption_key: &str,
+    restored_db: Option<&sea_orm::DatabaseConnection>,
 ) -> CloudLinkOutcome {
     let path = data_dir.join("cloud-link").join("state.json");
     let encryption = match temps_core::EncryptionService::new(encryption_key) {
         Ok(encryption) => encryption,
         Err(error) => return CloudLinkOutcome::Failed(format!("restored key: {error}")),
     };
+    // The file can be sealed with a data key the restored database holds.
+    if let Some(db) = restored_db {
+        let local = encryption.local_key_provider();
+        let opened = temps_config::data_keys::open_data_keys(
+            db,
+            &encryption,
+            &local,
+            temps_config::data_keys::Unopened::Refuse,
+        )
+        .await;
+        if let Err(error) = opened {
+            return CloudLinkOutcome::Failed(format!("restored data keys: {error}"));
+        }
+    }
     match temps_cloud_client::EnrollmentState::decrypts_with(&path, &encryption) {
         Ok(None | Some(true)) => CloudLinkOutcome::Untouched,
         Ok(Some(false)) => {
@@ -1041,8 +1056,8 @@ mod tests {
         assert_eq!(result, Err("Docker is not reachable".to_string()));
     }
 
-    #[test]
-    fn cloud_link_state_under_another_key_is_moved_aside() {
+    #[tokio::test]
+    async fn cloud_link_state_under_another_key_is_moved_aside() {
         let directory = tempfile::tempdir().expect("tempdir");
         let state = directory.path().join("cloud-link").join("state.json");
         let target_key = "a".repeat(64);
@@ -1057,12 +1072,12 @@ mod tests {
 
         // The key that wrote it reads it: left alone.
         assert_eq!(
-            reconcile_cloud_link_state(directory.path(), &target_key),
+            reconcile_cloud_link_state(directory.path(), &target_key, None).await,
             CloudLinkOutcome::Untouched
         );
         assert!(state.exists());
 
-        let outcome = reconcile_cloud_link_state(directory.path(), &restored_key);
+        let outcome = reconcile_cloud_link_state(directory.path(), &restored_key, None).await;
         let CloudLinkOutcome::MovedAside { from, to } = outcome else {
             panic!("expected the state to be moved aside, got {outcome:?}");
         };
@@ -1076,18 +1091,18 @@ mod tests {
 
         // No state at all: nothing to do.
         assert_eq!(
-            reconcile_cloud_link_state(directory.path(), &restored_key),
+            reconcile_cloud_link_state(directory.path(), &restored_key, None).await,
             CloudLinkOutcome::Untouched
         );
     }
 
-    #[test]
-    fn corrupt_cloud_link_state_is_reported_not_moved() {
+    #[tokio::test]
+    async fn corrupt_cloud_link_state_is_reported_not_moved() {
         let directory = tempfile::tempdir().expect("tempdir");
         let state = directory.path().join("cloud-link").join("state.json");
         std::fs::create_dir_all(state.parent().expect("parent")).expect("mkdir");
         std::fs::write(&state, "{not json").expect("write");
-        let outcome = reconcile_cloud_link_state(directory.path(), &"b".repeat(64));
+        let outcome = reconcile_cloud_link_state(directory.path(), &"b".repeat(64), None).await;
         assert!(
             matches!(outcome, CloudLinkOutcome::Failed(_)),
             "{outcome:?}"

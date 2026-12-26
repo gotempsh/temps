@@ -2,7 +2,7 @@
 
 > Auto-generated documentation for the Temps CLI.
 >
-> Generated on: 2026-12-25
+> Generated on: 2026-12-26
 
 ## Installation
 
@@ -6357,6 +6357,7 @@ Manage platform settings
 - `refresh-routes` - Rebuild the proxy route table now instead of waiting for the next change
 - `weekly-digest` - Generate and send the weekly digest now
 - `outbound` - List every address this server contacts and what stops it, or make the server private
+- `stored-secrets` - Show what protects the stored secrets, or encrypt them with data keys
 - `unenforced-rules` - List rules that are set on this server while the plugin that enforces them is not running
 - `onboarding` - Onboarding commands
 - `oidc` - Oidc commands
@@ -6576,6 +6577,18 @@ List every address this server contacts and what stops it, or make the server pr
 | `--public-address <ip>` | Address DNS records should point at, instead of asking a third party | - | No |
 | `--clear-public-address` | Forget the address | - | No |
 | `--json` | Output in JSON format | - | No |
+
+### `settings stored-secrets`
+
+Show what protects the stored secrets, or encrypt them with data keys
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--use-data-keys` | Encrypt new secrets with data keys, and the stored ones again in the background | - | No |
+| `--json` | Output in JSON format | - | No |
+| `-y, --yes` | Skip the confirmation | - | No |
 
 ### `settings unenforced-rules`
 

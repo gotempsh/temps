@@ -509,10 +509,10 @@ impl NodePairingAdminService {
         } = self
             .mint_token(name, created_by_user_id, bound_labels)
             .await?;
-        let secret_encrypted = match self
-            .encryption_service
-            .encrypt(secret.to_base64url().as_bytes())
-        {
+        let secret_encrypted = match self.encryption_service.encrypt_for(
+            temps_core::data_keys::KeyPurpose::NodeCredentials,
+            secret.to_base64url().as_bytes(),
+        ) {
             Ok(encrypted) => encrypted,
             Err(error) => {
                 self.revoke_unused_token(token.id).await;

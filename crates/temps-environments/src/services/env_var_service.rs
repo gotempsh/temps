@@ -159,6 +159,17 @@ pub struct EnvVarService {
     encryption_service: Arc<EncryptionService>,
 }
 
+/// Encrypt the value of the variable `key` with the data key for environment
+/// secrets.
+fn seal(encryption: &EncryptionService, key: &str, value: &str) -> Result<String, EnvVarError> {
+    encryption
+        .encrypt_string_for(temps_core::data_keys::KeyPurpose::EnvironmentSecrets, value)
+        .map_err(|e| EnvVarError::EncryptionFailed {
+            key: key.to_string(),
+            reason: e.to_string(),
+        })
+}
+
 impl EnvVarService {
     pub fn new(
         db: Arc<temps_database::DbConnection>,
@@ -172,12 +183,7 @@ impl EnvVarService {
 
     /// Encrypt a value before storing it in the database.
     fn encrypt_value(&self, key: &str, value: &str) -> Result<String, EnvVarError> {
-        self.encryption_service
-            .encrypt_string(value)
-            .map_err(|e| EnvVarError::EncryptionFailed {
-                key: key.to_string(),
-                reason: e.to_string(),
-            })
+        seal(&self.encryption_service, key, value)
     }
 
     /// Decrypt a stored value. If `is_encrypted` is false, returns the value as-is
@@ -789,14 +795,7 @@ impl EnvVarService {
                         // Legacy plaintext row being promoted without a new
                         // value: encrypt what is already there so the secret is
                         // unreadable at rest, not merely hidden from the API.
-                        let ciphertext =
-                            encryption_service
-                                .encrypt_string(&stored_value)
-                                .map_err(|e| EnvVarError::EncryptionFailed {
-                                    key: key.clone(),
-                                    reason: e.to_string(),
-                                })?;
-                        active_var.value = Set(ciphertext);
+                        active_var.value = Set(seal(&encryption_service, &key, &stored_value)?);
                         active_var.is_encrypted = Set(true);
                     }
                     // Only touch the column on an actual promotion. Writing

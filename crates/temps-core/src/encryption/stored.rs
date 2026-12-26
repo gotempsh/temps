@@ -23,6 +23,8 @@
 
 use serde_json::Value;
 
+use super::keys::KeyPurpose;
+
 /// A column that holds sealed values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EncryptedColumn {
@@ -30,6 +32,25 @@ pub struct EncryptedColumn {
     pub column: &'static str,
     pub placement: Placement,
     pub binding: Binding,
+    /// Which data key seals it. A [`JsonField`] can differ.
+    pub purpose: KeyPurpose,
+}
+
+impl EncryptedColumn {
+    const fn sealed_for(self, purpose: KeyPurpose) -> Self {
+        Self { purpose, ..self }
+    }
+
+    /// The purposes of the values in this column.
+    pub fn purposes(&self) -> Vec<KeyPurpose> {
+        match self.placement {
+            Placement::Whole(_) | Placement::WhenTrue(_) => vec![self.purpose],
+            Placement::Json(fields) => fields
+                .iter()
+                .map(|field| field.purpose.unwrap_or(self.purpose))
+                .collect(),
+        }
+    }
 }
 
 /// Where in the column the sealed value is.
@@ -65,6 +86,8 @@ pub struct JsonField {
     /// empty path for the document itself.
     pub path: &'static [&'static str],
     pub form: Form,
+    /// Which data key seals it, when that is not the column's.
+    pub purpose: Option<KeyPurpose>,
 }
 
 /// Matches every key of an object in [`JsonField::path`].
@@ -75,6 +98,9 @@ pub const ANY_KEY: &str = "*";
 pub enum Binding {
     /// Only the key is needed to open it.
     KeyOnly,
+    /// A project's data key, bound to the row's `project_id` and `id`
+    /// ([`super::project_keys::project_key_binding`]).
+    ProjectKey,
     /// Sealed with associated data its owner computes from the row
     /// (`encrypt_with_aad`): only the owning crate can open or replace it.
     Row(&'static str),
@@ -86,6 +112,7 @@ const fn whole(table: &'static str, column: &'static str) -> EncryptedColumn {
         column,
         placement: Placement::Whole(Form::Sealed),
         binding: Binding::KeyOnly,
+        purpose: KeyPurpose::ProviderCredentials,
     }
 }
 
@@ -99,6 +126,7 @@ const fn placed(
         column,
         placement,
         binding: Binding::KeyOnly,
+        purpose: KeyPurpose::ProviderCredentials,
     }
 }
 
@@ -112,6 +140,7 @@ const fn bound(
         column,
         placement: Placement::Whole(Form::Sealed),
         binding: Binding::Row(associated_data),
+        purpose: KeyPurpose::EnvironmentSecrets,
     }
 }
 
@@ -119,12 +148,14 @@ const fn field(path: &'static [&'static str]) -> JsonField {
     JsonField {
         path,
         form: Form::Sealed,
+        purpose: None,
     }
 }
 
 const AGENT_CONFIG: Placement = Placement::Json(&[JsonField {
     path: &[],
     form: Form::Marked("temps-encrypted-agent-config-v1:"),
+    purpose: None,
 }]);
 
 const WORKFLOW_PAYLOAD: &str = "run, step and field of the payload; a value starting with `pk1:` \
@@ -135,7 +166,7 @@ const WORKFLOW_DEV_MESSAGE: &str = "environment, request and direction of the me
 /// Every encrypted column, by table.
 pub const ENCRYPTED_COLUMNS: &[EncryptedColumn] = &[
     whole("access_services", "credential_encrypted"),
-    whole("agent_secrets", "encrypted_value"),
+    whole("agent_secrets", "encrypted_value").sealed_for(KeyPurpose::EnvironmentSecrets),
     whole("ai_gateway_objects", "byok_key_encrypted"),
     placed(
         "ai_pending_actions",
@@ -164,16 +195,18 @@ pub const ENCRYPTED_COLUMNS: &[EncryptedColumn] = &[
             field(&["remote_environment_variables_encrypted"]),
             field(&["secrets_encrypted"]),
         ]),
-    ),
+    )
+    .sealed_for(KeyPurpose::EnvironmentSecrets),
     whole("deployment_tokens", "encrypted_token"),
     whole("dns_providers", "credentials"),
-    whole("domains", "private_key"),
+    whole("domains", "private_key").sealed_for(KeyPurpose::Certificates),
     whole("email_providers", "credentials"),
-    placed("env_vars", "value", Placement::WhenTrue("is_encrypted")),
+    placed("env_vars", "value", Placement::WhenTrue("is_encrypted"))
+        .sealed_for(KeyPurpose::EnvironmentSecrets),
     whole("environment_postgres_logins", "password_encrypted"),
-    whole("external_service_tls", "private_key_encrypted"),
+    whole("external_service_tls", "private_key_encrypted").sealed_for(KeyPurpose::Certificates),
     whole("external_services", "config"),
-    whole("gate_keys", "private_key_encrypted"),
+    whole("gate_keys", "private_key_encrypted").sealed_for(KeyPurpose::NodeCredentials),
     whole("git_provider_connections", "access_token"),
     whole("git_provider_connections", "refresh_token"),
     // A sealed and a plain token are both read.
@@ -183,6 +216,7 @@ pub const ENCRYPTED_COLUMNS: &[EncryptedColumn] = &[
         Placement::Json(&[JsonField {
             path: &["token"],
             form: Form::SealedOrPlain,
+            purpose: None,
         }]),
     ),
     placed(
@@ -201,16 +235,17 @@ pub const ENCRYPTED_COLUMNS: &[EncryptedColumn] = &[
     whole(
         "managed_service_certificate_authorities",
         "private_key_encrypted",
-    ),
-    whole("node_pairings", "secret_encrypted"),
-    whole("nodes", "token_encrypted"),
+    )
+    .sealed_for(KeyPurpose::Certificates),
+    whole("node_pairings", "secret_encrypted").sealed_for(KeyPurpose::NodeCredentials),
+    whole("nodes", "token_encrypted").sealed_for(KeyPurpose::NodeCredentials),
     whole("notification_providers", "config"),
     whole("oidc_providers", "client_secret_encrypted"),
     whole("project_agents", "api_key_encrypted"),
     placed("project_agents", "mcp_servers_config", AGENT_CONFIG),
     placed("project_agents", "tools_config", AGENT_CONFIG),
     whole("project_dsns", "forward_dsn_encrypted"),
-    whole("project_group_env_vars", "value"),
+    whole("project_group_env_vars", "value").sealed_for(KeyPurpose::EnvironmentSecrets),
     placed(
         "project_mcp_definitions",
         "config",
@@ -218,10 +253,12 @@ pub const ENCRYPTED_COLUMNS: &[EncryptedColumn] = &[
             JsonField {
                 path: &["env", ANY_KEY],
                 form: Form::Marked("temps-encrypted-v1:"),
+                purpose: None,
             },
             JsonField {
                 path: &["headers", ANY_KEY],
                 form: Form::Marked("temps-encrypted-v1:"),
+                purpose: None,
             },
         ]),
     ),
@@ -237,10 +274,12 @@ pub const ENCRYPTED_COLUMNS: &[EncryptedColumn] = &[
     whole("s3_sources", "access_key_id"),
     whole("s3_sources", "secret_key"),
     whole("s3_sources", "session_token"),
-    whole("sandbox_access_authorities", "ca_key_encrypted"),
-    whole("sandbox_access_authorities", "session_key_encrypted"),
-    whole("sandbox_access_authorities", "snapshot_key_encrypted"),
-    whole("secrets", "value"),
+    whole("sandbox_access_authorities", "ca_key_encrypted").sealed_for(KeyPurpose::Certificates),
+    whole("sandbox_access_authorities", "session_key_encrypted")
+        .sealed_for(KeyPurpose::Certificates),
+    whole("sandbox_access_authorities", "snapshot_key_encrypted")
+        .sealed_for(KeyPurpose::Certificates),
+    whole("secrets", "value").sealed_for(KeyPurpose::EnvironmentSecrets),
     placed(
         "settings",
         "data",
@@ -253,7 +292,11 @@ pub const ENCRYPTED_COLUMNS: &[EncryptedColumn] = &[
                 "credentials_encrypted",
             ]),
             field(&["geo", "maxmind_license_key_encrypted"]),
-            field(&["multi_node", "cluster_ca_key_encrypted"]),
+            JsonField {
+                path: &["multi_node", "cluster_ca_key_encrypted"],
+                form: Form::Sealed,
+                purpose: Some(KeyPurpose::Certificates),
+            },
             field(&["otel_ingest", "s3_archive", "access_key_encrypted"]),
             field(&["otel_ingest", "s3_archive", "secret_key_encrypted"]),
         ]),
@@ -262,8 +305,8 @@ pub const ENCRYPTED_COLUMNS: &[EncryptedColumn] = &[
     whole("stateless_control_plane", "secret_verifier"),
     whole("status_monitors", "request_encrypted"),
     whole("status_page_webhooks", "secret_encrypted"),
-    whole("template_instantiations", "secrets"),
-    whole("tls_acme_certificates", "private_key"),
+    whole("template_instantiations", "secrets").sealed_for(KeyPurpose::EnvironmentSecrets),
+    whole("tls_acme_certificates", "private_key").sealed_for(KeyPurpose::Certificates),
     placed(
         "users",
         "mfa_secret",
@@ -281,11 +324,13 @@ pub const ENCRYPTED_COLUMNS: &[EncryptedColumn] = &[
         WORKFLOW_DEV_MESSAGE,
     ),
     bound("workflow_events", "payload_encrypted", WORKFLOW_PAYLOAD),
-    bound(
-        "workflow_project_keys",
-        "wrapped_key",
-        "project and id of the key",
-    ),
+    EncryptedColumn {
+        table: "workflow_project_keys",
+        column: "wrapped_key",
+        placement: Placement::Whole(Form::Sealed),
+        binding: Binding::ProjectKey,
+        purpose: KeyPurpose::EnvironmentSecrets,
+    },
     bound("workflow_runs", "error_encrypted", WORKFLOW_PAYLOAD),
     bound("workflow_runs", "input_encrypted", WORKFLOW_PAYLOAD),
     bound("workflow_runs", "output_encrypted", WORKFLOW_PAYLOAD),
@@ -501,12 +546,14 @@ mod tests {
         let env = JsonField {
             path: &["env", ANY_KEY],
             form: Form::Marked("temps-encrypted-v1:"),
+            purpose: None,
         };
         assert_eq!(env.sealed(&config), ["sealed"]);
 
         let whole_document = JsonField {
             path: &[],
             form: Form::Marked("temps-encrypted-agent-config-v1:"),
+            purpose: None,
         };
         let sealed = serde_json::json!("temps-encrypted-agent-config-v1:sealed");
         assert_eq!(whole_document.sealed(&sealed), ["sealed"]);

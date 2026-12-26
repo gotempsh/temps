@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 pub mod keys;
-mod project_keys;
+pub mod project_keys;
 pub mod provider;
 pub mod stored;
 
@@ -355,8 +355,10 @@ impl EncryptionService {
         })
     }
 
-    /// Encrypts data using AES-256-GCM
-    /// Returns base64 encoded string containing nonce + ciphertext
+    /// Encrypts a stored value with AES-256-GCM, as a credential of a service
+    /// Temps talks to or of a user ([`keys::KeyPurpose::ProviderCredentials`]).
+    /// Certificates, node credentials and workload secrets have their own keys:
+    /// use [`EncryptionService::encrypt_for`]. The result is text.
     pub fn encrypt(&self, data: &[u8]) -> Result<String, EncryptionError> {
         self.encrypt_with_aad(data, &[])
     }
@@ -367,9 +369,8 @@ impl EncryptionService {
         self.decrypt_with_aad(encoded_data, &[])
     }
 
-    /// AES-256-GCM encrypt `data` with `associated_data` authenticated but not
-    /// encrypted; returns base64 of `nonce || ciphertext+tag`, the same layout
-    /// as [`EncryptionService::encrypt`].
+    /// [`EncryptionService::encrypt`] with `associated_data` authenticated but
+    /// not encrypted.
     ///
     /// The associated data binds the ciphertext to where it is stored (for
     /// example a run, a step and a field). Decrypting it under any other
@@ -381,7 +382,7 @@ impl EncryptionService {
         data: &[u8],
         associated_data: &[u8],
     ) -> Result<String, EncryptionError> {
-        keys::seal_with(&self.master_key, data, associated_data)
+        self.encrypt_for_with_aad(keys::KeyPurpose::ProviderCredentials, data, associated_data)
     }
 
     /// Inverse of [`EncryptionService::encrypt_with_aad`]. Fails with
@@ -528,7 +529,7 @@ mod tests {
 
         assert_eq!(
             debug,
-            r#"EncryptionService { master_key: "***", data_keys: KeyRing { sealing: {}, derivation: None } }"#
+            r#"EncryptionService { master_key: "***", data_keys: KeyRing { sealing: {}, derivation: None, active: {} } }"#
         );
         assert!(!debug.contains(TEST_KEY));
         assert!(!debug.contains(&debug_key_bytes(TEST_KEY)));

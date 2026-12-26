@@ -97,6 +97,37 @@ its first data key wrapped by the provider the file names, at its first start or
 in `temps setup`. Moving is a step of its own, which an administrator takes and
 which is audited.
 
+### Stored values are sealed again in the background
+
+A new installation seals with data keys from its first start. **An existing one
+goes on with the installation key until an administrator says otherwise**, in the
+console under Security or with `temps settings stored-secrets --use-data-keys`,
+because a release from before data keys cannot read what they seal. The step
+needs a recent second factor and is audited. New values name a data key ten
+minutes later, when every running process has opened the keys.
+
+A background job then seals the stored values again. Losing a value here would
+lose it for good, so:
+
+- The new value is opened and compared with the old one before it is stored. It
+  replaces the old one only if the column still holds the exact text that was
+  read, so whoever changes a value at the same time wins. What the database stored
+  is read back and compared before the change is committed.
+- A value that no key opens stays as it is. The console and the CLI name its table
+  and column.
+- Both kinds of values stay readable, so the job can stop anywhere and goes on
+  after its last batch. Several processes can work on it, each on a column of its
+  own.
+- Passes repeat until one finds nothing, because a process that has not noticed
+  the keys yet can still store a value the old way.
+
+A batch is 20 rows, with a pause after it four times as long as the batch took.
+`temps_core::stored_encryption` lists every column that holds sealed values, and a
+test fails when code seals a value into a column that is not listed.
+
+A process that cannot open the active data key does not seal with the installation
+key instead. Storing a secret then fails.
+
 ### The interface for providers outside core
 
 `temps_core::key_provider` has the interface, and

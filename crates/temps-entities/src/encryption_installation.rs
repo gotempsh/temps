@@ -18,6 +18,10 @@ pub struct Model {
     pub id: i32,
     #[sea_orm(column_type = "Text")]
     pub installation_id: String,
+    /// The pass over the stored values: each one starts at the first column.
+    pub reencryption_pass: i32,
+    /// When a whole pass found nothing left to do.
+    pub reencrypted_at: Option<DBDateTime>,
     pub created_at: DBDateTime,
 }
 

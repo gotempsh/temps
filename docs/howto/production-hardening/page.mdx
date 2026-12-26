@@ -160,13 +160,14 @@ Without `encryption_key`, nothing encrypted with it can be read. If the file is 
 - To manage the secrets outside the data directory, provide them with `TEMPS_ENCRYPTION_KEY_FILE` and `TEMPS_AUTH_SECRET_FILE` (or `TEMPS_ENCRYPTION_KEY` and `TEMPS_AUTH_SECRET`). With `TEMPS_STATELESS=true`, Temps refuses to start without them instead of generating new ones.
 - `temps doctor` checks that both files exist, that the key has the expected format, and that it opens the secrets in the database.
 - If you put the wrong `encryption_key` file in place, Temps can start but cannot read the stored secrets, and the log says so. Put the original file back and restart.
+- **Settings** → **Security** → **Stored secrets** shows what encrypts them. An installation from before data keys can switch to them there: `encryption_key` then only protects the data keys, which is what makes it possible to replace it later. Older releases cannot read the secrets afterwards, so take a backup first. The stored secrets are encrypted again in the background while everything keeps working.
 
 ### Keep the key in Vault {{ anchor: true, id: 'vault-key-provider' }}
 
 A new installation can have its data keys wrapped by a key in HashiCorp Vault's transit engine, which never leaves Vault. OpenBao has the same API. Temps asks Vault when it starts, and never sends a stored secret to it.
 
 <Warning>
-This is the first part of the feature. Stored values are still encrypted with `encryption_key`, so keep that file and its backup. An installation that is already in use cannot be moved to Vault yet: with the file below in place, it refuses to start and changes nothing.
+The `encryption_key` file opens the data keys as well, and there is no way yet to end that. So keep protecting that file and its backup. An installation that is already in use cannot be moved to Vault yet: with the file below in place, it refuses to start and changes nothing.
 </Warning>
 
 1. In Vault, create the key and a policy that allows nothing but using it:

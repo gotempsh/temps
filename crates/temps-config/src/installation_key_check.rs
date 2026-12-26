@@ -9,11 +9,11 @@
 //! ([`crate::data_keys::DataKeys::ensure_derivation_key`]), or the server would
 //! refuse the right file once somebody puts it back.
 
-use sea_orm::{ConnectionTrait, DatabaseBackend, DbErr, Statement, Value};
-use temps_core::stored_encryption::{
-    Binding, EncryptedColumn, Form, Placement, ANY_KEY, ENCRYPTED_COLUMNS,
-};
+use sea_orm::{ConnectionTrait, DatabaseBackend, DbErr, Statement};
+use temps_core::stored_encryption::{Binding, EncryptedColumn, Form, Placement, ENCRYPTED_COLUMNS};
 use temps_core::EncryptionService;
+
+use crate::reencryption::{quoted, Filter};
 
 /// How many rows of a column are tried. One secret that opens is enough, so
 /// only a server with the wrong key looks at more than a few.
@@ -49,13 +49,17 @@ pub async fn try_installation_key(
     let mut has_bound = false;
     let mut opens_daily = false;
     for column in ENCRYPTED_COLUMNS {
-        let limit = match column.binding {
-            Binding::KeyOnly => ROWS_TRIED,
-            Binding::Row(_) => 1,
+        let is_bound = match column.binding {
+            Binding::KeyOnly => false,
+            Binding::ProjectKey | Binding::Row(_) => true,
+        };
+        let limit = if is_bound { 1 } else { ROWS_TRIED };
+        let Some(rows) = rows_with_secrets(column, limit) else {
+            continue;
         };
         let mut does_not_open = false;
-        for row in db.query_all(rows_with_secrets(column, limit)).await? {
-            if matches!(column.binding, Binding::Row(_)) {
+        for row in db.query_all(rows).await? {
+            if is_bound {
                 has_bound = true;
                 continue;
             }
@@ -88,47 +92,18 @@ pub async fn try_installation_key(
 
 /// Rows whose `column` can hold a secret. Which value in a document is one is
 /// decided by [`secrets_in`].
-fn rows_with_secrets(column: &EncryptedColumn, limit: u64) -> Statement {
-    let name = quoted(column.column);
-    let mut values: Vec<Value> = Vec::new();
-    let whole = |form: Form, values: &mut Vec<Value>| match form {
-        Form::Marked(marker) => {
-            values.push(marker.into());
-            format!("starts_with({name}, ${})", values.len())
-        }
-        Form::Sealed | Form::SealedOrPlain => format!("{name} <> ''"),
-    };
-    let condition = match column.placement {
-        Placement::Whole(form) => whole(form, &mut values),
-        Placement::WhenTrue(flag) => {
-            format!("{} AND {}", quoted(flag), whole(Form::Sealed, &mut values))
-        }
-        Placement::Json(fields) => fields
-            .iter()
-            .filter_map(|field| match field.form {
-                Form::Marked(marker) => Some(marker.to_string()),
-                Form::Sealed | Form::SealedOrPlain => field
-                    .path
-                    .iter()
-                    .rev()
-                    .find(|key| **key != ANY_KEY)
-                    .map(|key| format!("\"{key}\"")),
-            })
-            .map(|text| {
-                values.push(text.into());
-                format!("position(${} in {name}::text) > 0", values.len())
-            })
-            .collect::<Vec<_>>()
-            .join(" OR "),
-    };
-    Statement::from_sql_and_values(
+fn rows_with_secrets(column: &EncryptedColumn, limit: u64) -> Option<Statement> {
+    let filter = Filter::new(column, None)?;
+    Some(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
         format!(
-            "SELECT {name}::text AS stored FROM {} WHERE {condition} LIMIT {limit}",
-            quoted(column.table)
+            "SELECT {}::text AS stored FROM {} WHERE {} LIMIT {limit}",
+            quoted(column.column),
+            quoted(column.table),
+            filter.sql
         ),
-        values,
-    )
+        filter.values,
+    ))
 }
 
 /// The secrets in one stored value, without their markers.
@@ -155,10 +130,6 @@ fn secrets_in(column: &EncryptedColumn, stored: &str) -> Vec<(String, Form)> {
                 .collect()
         }
     }
-}
-
-fn quoted(identifier: &str) -> String {
-    format!("\"{}\"", identifier.replace('"', "\"\""))
 }
 
 #[cfg(test)]
@@ -257,9 +228,10 @@ mod tests {
             return;
         };
         for column in ENCRYPTED_COLUMNS {
+            let rows = rows_with_secrets(column, 1).expect("it has a filter");
             database
                 .connection_arc()
-                .query_all(rows_with_secrets(column, 1))
+                .query_all(rows)
                 .await
                 .unwrap_or_else(|error| panic!("{}.{}: {error}", column.table, column.column));
         }

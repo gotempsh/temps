@@ -232,7 +232,7 @@ impl GroupEnvVarService {
 
     fn encrypt(&self, group_id: i32, key: &str, value: &str) -> Result<String, ProjectGroupError> {
         self.encryption
-            .encrypt_string(value)
+            .encrypt_string_for(temps_core::data_keys::KeyPurpose::EnvironmentSecrets, value)
             .map_err(|e| ProjectGroupError::Encryption {
                 group_id,
                 key: key.to_string(),

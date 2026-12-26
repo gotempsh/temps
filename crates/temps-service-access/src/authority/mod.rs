@@ -245,7 +245,7 @@ impl AuthorityStore {
         let boot_id = identity.boot_id;
         let encrypt = |value: &[u8]| {
             self.encryption
-                .encrypt(value)
+                .encrypt_for(temps_core::data_keys::KeyPurpose::Certificates, value)
                 .map_err(|source| AuthorityError::Encryption {
                     boot_id,
                     operation: "persist key",

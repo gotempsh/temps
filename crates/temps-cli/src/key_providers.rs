@@ -67,6 +67,20 @@ pub(crate) async fn store_first_data_key(
     Ok(())
 }
 
+/// Open the stored data keys for a command that runs and exits, before it reads
+/// or seals a value. One attempt: whoever typed the command is there to repeat
+/// it.
+pub(crate) async fn open_for_command(
+    data_dir: &Path,
+    db: &sea_orm::DatabaseConnection,
+    encryption: &EncryptionService,
+) -> anyhow::Result<()> {
+    let provider = chosen(data_dir)?.build(encryption).await?;
+    temps_config::data_keys::open_data_keys(db, encryption, provider.as_ref(), Unopened::Refuse)
+        .await?;
+    Ok(())
+}
+
 /// The exit code for `error` when it has one of its own.
 pub(crate) fn exit_code(error: &anyhow::Error) -> Option<i32> {
     error
@@ -391,9 +405,14 @@ mod tests {
             .unwrap();
         let mut refs: Vec<&str> = wraps.iter().map(|wrap| wrap.key_ref.as_str()).collect();
         refs.sort_unstable();
-        assert_eq!(refs.len(), 2, "{refs:?}");
-        assert_eq!(refs[0], "from-outside:one");
-        assert!(refs[1].starts_with("local:"), "{refs:?}");
+        // One data key for each purpose, each wrapped by both providers.
+        let purposes = temps_core::data_keys::KeyPurpose::ALL.len();
+        let (outside, local): (Vec<&str>, Vec<&str>) = refs
+            .iter()
+            .partition(|key_ref| **key_ref == "from-outside:one");
+        assert_eq!(outside.len(), purposes, "{refs:?}");
+        assert_eq!(local.len(), purposes, "{refs:?}");
+        assert!(local.iter().all(|key_ref| key_ref.starts_with("local:")));
     }
 
     const OTHER_KEY: &str = "fedcba9876543210fedcba9876543210";
@@ -531,6 +550,8 @@ mod tests {
             .await
             .unwrap();
 
+        // Another process, which has nothing open yet.
+        let encryption = Arc::new(EncryptionService::new(KEY).unwrap());
         let keys = DataKeys::new(db, encryption, Arc::new(Away(key_ref)));
         let data_dir = tempfile::tempdir().unwrap();
         for anyway in [false, true] {

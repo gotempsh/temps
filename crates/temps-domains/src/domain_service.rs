@@ -1218,7 +1218,10 @@ impl DomainService {
                 // Encrypt private key before storing
                 let encrypted_private_key = self
                     .encryption_service
-                    .encrypt_string(&cert_data.private_key_pem)
+                    .encrypt_string_for(
+                        temps_core::data_keys::KeyPurpose::Certificates,
+                        &cert_data.private_key_pem,
+                    )
                     .map_err(|e| {
                         DomainServiceError::Internal(format!(
                             "Failed to encrypt private key: {}",
@@ -1546,7 +1549,10 @@ impl DomainService {
                 // Encrypt private key before storing
                 let encrypted_private_key = self
                     .encryption_service
-                    .encrypt_string(&certificate.private_key_pem)
+                    .encrypt_string_for(
+                        temps_core::data_keys::KeyPurpose::Certificates,
+                        &certificate.private_key_pem,
+                    )
                     .map_err(|e| {
                         DomainServiceError::Internal(format!(
                             "Failed to encrypt private key: {}",

@@ -21,6 +21,7 @@ pub mod plugin_rules;
 pub mod private_ingress;
 pub mod private_server;
 pub mod public_ingress;
+pub mod reencryption;
 mod retention;
 mod service;
 pub mod settings_guard;

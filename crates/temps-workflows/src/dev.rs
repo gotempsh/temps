@@ -229,7 +229,8 @@ impl DevTunnel {
             ));
         }
         self.encryption
-            .encrypt_with_aad(
+            .encrypt_for_with_aad(
+                temps_core::data_keys::KeyPurpose::EnvironmentSecrets,
                 &body,
                 format!("workflow-dev/{environment}/{id}/{part}").as_bytes(),
             )

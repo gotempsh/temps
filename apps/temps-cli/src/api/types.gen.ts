@@ -17390,6 +17390,23 @@ export type EnableWireguardMeshRequest = {
     node_api_port?: number | null;
 };
 
+export type EncryptionStatusResponse = {
+    /**
+     * What protects the data keys: `local` is this server's encryption key.
+     */
+    key_provider: string;
+    /**
+     * The provider's key, as `<provider>:<key>`.
+     */
+    key_ref: string;
+    reencryption?: ReencryptionResponse | null;
+    /**
+     * From when on new values are sealed with data keys.
+     */
+    sealing_from?: string | null;
+    state: StoredSecretsState;
+};
+
 /**
  * One DNS record on the wire. Mirrors `service_endpoints::Model` but
  * keeps the API stable across entity evolution. `target_ip` is a string
@@ -37183,6 +37200,29 @@ export type RecreateFromWorkloadSpecResponse = {
  */
 export type RecreateStatus = 'confirmation_required' | 'recreated';
 
+export type ReencryptionResponse = {
+    columns: number;
+    columns_done: number;
+    finished_at?: string | null;
+    /**
+     * Which look over all values this is. One that finds nothing ends it.
+     */
+    pass: number;
+    /**
+     * Rows this pass sealed again.
+     */
+    reencrypted: number;
+    /**
+     * Rows this pass has to look at, in the columns it has reached.
+     */
+    rows: number;
+    rows_done: number;
+    /**
+     * Values that open with no key this server has. They stay as they are.
+     */
+    unreadable: Array<UnreadableValuesResponse>;
+};
+
 export type ReferrerCount = {
     count: number;
     percentage: number;
@@ -45212,6 +45252,11 @@ export type StorageSummary = {
     total_bytes: number;
 };
 
+/**
+ * How far this installation is with sealing its stored secrets with data keys.
+ */
+export type StoredSecretsState = 'encryption_key' | 'starting' | 'reencrypting' | 'data_keys';
+
 export type StreamStructuredOutputRequest = {
     /**
      * Optional screen-owned cache identity. Prompt and schema hashes are also
@@ -47838,6 +47883,12 @@ export type UnpricedModelReport = {
      * How many there are in total.
      */
     total: number;
+};
+
+export type UnreadableValuesResponse = {
+    column: string;
+    rows: number;
+    table: string;
 };
 
 /**
@@ -120308,6 +120359,72 @@ export type GetDiskStatusResponses = {
 };
 
 export type GetDiskStatusResponse = GetDiskStatusResponses[keyof GetDiskStatusResponses];
+
+export type GetEncryptionStatusData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/settings/encryption';
+};
+
+export type GetEncryptionStatusErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * The state could not be read
+     */
+    500: unknown;
+};
+
+export type GetEncryptionStatusResponses = {
+    /**
+     * What protects the stored secrets
+     */
+    200: EncryptionStatusResponse;
+};
+
+export type GetEncryptionStatusResponse = GetEncryptionStatusResponses[keyof GetEncryptionStatusResponses];
+
+export type StartDataKeysData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/settings/encryption/data-keys';
+};
+
+export type StartDataKeysErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions, or a recent second factor is needed
+     */
+    403: unknown;
+    /**
+     * The data keys could not be stored
+     */
+    500: unknown;
+    /**
+     * The key provider did not protect the data keys; nothing was stored
+     */
+    502: unknown;
+};
+
+export type StartDataKeysResponses = {
+    /**
+     * The data keys are stored, now or before
+     */
+    200: EncryptionStatusResponse;
+};
+
+export type StartDataKeysResponse = StartDataKeysResponses[keyof StartDataKeysResponses];
 
 export type ListEnrollmentTokensData = {
     body?: never;

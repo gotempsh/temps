@@ -35933,6 +35933,45 @@
         },
         "type": "object"
       },
+      "EncryptionStatusResponse": {
+        "properties": {
+          "key_provider": {
+            "description": "What protects the data keys: `local` is this server's encryption key.",
+            "type": "string"
+          },
+          "key_ref": {
+            "description": "The provider's key, as `<provider>:<key>`.",
+            "type": "string"
+          },
+          "reencryption": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReencryptionResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sealing_from": {
+            "description": "From when on new values are sealed with data keys.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/StoredSecretsState"
+          }
+        },
+        "required": [
+          "key_provider",
+          "key_ref",
+          "state"
+        ],
+        "type": "object"
+      },
       "EndpointDto": {
         "description": "One DNS record on the wire. Mirrors `service_endpoints::Model` but\nkeeps the API stable across entity evolution. `target_ip` is a string\n(v4 or v6 literal, or CNAME target hostname) parsed by the resolver.",
         "properties": {
@@ -77926,6 +77965,61 @@
         ],
         "type": "string"
       },
+      "ReencryptionResponse": {
+        "properties": {
+          "columns": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "columns_done": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "finished_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pass": {
+            "description": "Which look over all values this is. One that finds nothing ends it.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "reencrypted": {
+            "description": "Rows this pass sealed again.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "rows": {
+            "description": "Rows this pass has to look at, in the columns it has reached.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "rows_done": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "unreadable": {
+            "description": "Values that open with no key this server has. They stay as they are.",
+            "items": {
+              "$ref": "#/components/schemas/UnreadableValuesResponse"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "pass",
+          "columns",
+          "columns_done",
+          "rows",
+          "rows_done",
+          "reencrypted",
+          "unreadable"
+        ],
+        "type": "object"
+      },
       "ReferrerCount": {
         "properties": {
           "count": {
@@ -95255,6 +95349,16 @@
         ],
         "type": "object"
       },
+      "StoredSecretsState": {
+        "description": "How far this installation is with sealing its stored secrets with data keys.",
+        "enum": [
+          "encryption_key",
+          "starting",
+          "reencrypting",
+          "data_keys"
+        ],
+        "type": "string"
+      },
       "StreamStructuredOutputRequest": {
         "properties": {
           "cache_key": {
@@ -100855,6 +100959,26 @@
         "required": [
           "models",
           "total"
+        ],
+        "type": "object"
+      },
+      "UnreadableValuesResponse": {
+        "properties": {
+          "column": {
+            "type": "string"
+          },
+          "rows": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "table": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "table",
+          "column",
+          "rows"
         ],
         "type": "object"
       },
@@ -222347,6 +222471,80 @@
           }
         ],
         "summary": "Get current disk usage for the control-plane server",
+        "tags": [
+          "Settings"
+        ]
+      }
+    },
+    "/settings/encryption": {
+      "get": {
+        "operationId": "get_encryption_status",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EncryptionStatusResponse"
+                }
+              }
+            },
+            "description": "What protects the stored secrets"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "description": "The state could not be read"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "What protects the stored secrets, and how far sealing them with data keys\nhas got.",
+        "tags": [
+          "Settings"
+        ]
+      }
+    },
+    "/settings/encryption/data-keys": {
+      "post": {
+        "description": "New values are sealed with data keys ten minutes later, when every running\nprocess has them, and the stored ones are then sealed again in the\nbackground. Releases from before data keys cannot read them any more.\nAsking again changes nothing.",
+        "operationId": "start_data_keys",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EncryptionStatusResponse"
+                }
+              }
+            },
+            "description": "The data keys are stored, now or before"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions, or a recent second factor is needed"
+          },
+          "500": {
+            "description": "The data keys could not be stored"
+          },
+          "502": {
+            "description": "The key provider did not protect the data keys; nothing was stored"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Seal the stored secrets with data keys.",
         "tags": [
           "Settings"
         ]

@@ -417,6 +417,7 @@ fn action_assurance(action: &SensitiveAction) -> ActionAssurance {
         | SensitiveAction::ChangeClusterNetworkId
         | SensitiveAction::EvictNodeSandboxes { .. }
         | SensitiveAction::RotateClusterCa
+        | SensitiveAction::UseDataKeys
         | SensitiveAction::RestoreExternalService { .. }
         | SensitiveAction::ReplaceServiceDatabase { .. }
         | SensitiveAction::DeleteBackup { .. }

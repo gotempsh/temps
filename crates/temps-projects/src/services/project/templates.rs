@@ -735,7 +735,7 @@ impl ProjectService {
             }
             let encrypted_value = self
                 .encryption_service
-                .encrypt_string(&variable.value)
+                .encrypt_string_for(temps_core::data_keys::KeyPurpose::EnvironmentSecrets, &variable.value)
                 .map_err(|error| {
                     ProjectError::Other(format!(
                         "Failed to encrypt environment variable '{}' while upgrading project {project_id}: {error}",

@@ -1343,7 +1343,10 @@ async fn import_external_certificate(
 
     // Encrypt the private key
     let encrypted_private_key = encryption_service
-        .encrypt_string(private_key_pem)
+        .encrypt_string_for(
+            temps_core::data_keys::KeyPurpose::Certificates,
+            private_key_pem,
+        )
         .map_err(|e| anyhow::anyhow!("Failed to encrypt private key: {}", e))?;
 
     // Check if domain already exists

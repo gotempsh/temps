@@ -1948,15 +1948,19 @@ async fn execute_import(mut cmd: ImportCertificateCommand) -> anyhow::Result<()>
     // Validate private key format
     validate_private_key(&private_key_pem)?;
 
-    // Encrypt the private key
-    println!("{} Encrypting private key...", "→".bright_blue());
-    let encrypted_private_key = encryption_service
-        .encrypt_string(&private_key_pem)
-        .map_err(|e| anyhow::anyhow!("Failed to encrypt private key: {}", e))?;
-
     // Connect to database
     println!("{} Connecting to database...", "→".bright_blue());
     let db = establish_connection(database.url()).await?;
+    crate::key_providers::open_for_command(&data_dir, db.as_ref(), &encryption_service).await?;
+
+    // Encrypt the private key
+    println!("{} Encrypting private key...", "→".bright_blue());
+    let encrypted_private_key = encryption_service
+        .encrypt_string_for(
+            temps_core::data_keys::KeyPurpose::Certificates,
+            &private_key_pem,
+        )
+        .map_err(|e| anyhow::anyhow!("Failed to encrypt private key: {}", e))?;
 
     // Check if domain already exists
     let existing = domains::find_live(db.as_ref(), &cmd.domain).await?;

@@ -110,11 +110,12 @@ impl SecretService {
                 .ok_or(AgentError::ProjectNotFound { project_id })?;
         }
 
-        let encrypted = self.encryption_service.encrypt_string(value).map_err(|e| {
-            AgentError::EncryptionError {
+        let encrypted = self
+            .encryption_service
+            .encrypt_string_for(temps_core::data_keys::KeyPurpose::EnvironmentSecrets, value)
+            .map_err(|e| AgentError::EncryptionError {
                 message: format!("Failed to encrypt secret '{}': {}", name, e),
-            }
-        })?;
+            })?;
 
         // Check if the secret already exists in this scope
         let existing = agent_secrets::Entity::find()

@@ -239,13 +239,16 @@ impl GateService {
             return self.open_key(&row);
         }
         let key = gate::generate_signing_key()?;
-        let sealed =
-            self.encryption
-                .encrypt(&key.to_bytes())
-                .map_err(|error| GateServiceError::Key {
-                    operation: "sealed",
-                    reason: error.to_string(),
-                })?;
+        let sealed = self
+            .encryption
+            .encrypt_for(
+                temps_core::data_keys::KeyPurpose::NodeCredentials,
+                &key.to_bytes(),
+            )
+            .map_err(|error| GateServiceError::Key {
+                operation: "sealed",
+                reason: error.to_string(),
+            })?;
         let public = gate::encode_public_key(&key.verifying_key());
         self.db
             .execute(Statement::from_sql_and_values(

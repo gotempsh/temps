@@ -163,6 +163,8 @@ impl fmt::Debug for DataKey {
 pub struct KeyRing {
     sealing: BTreeMap<KeyId, DataKey>,
     derivation: Option<(KeyId, DataKey)>,
+    /// The key new values are sealed with, by purpose.
+    active: BTreeMap<KeyPurpose, KeyId>,
 }
 
 impl KeyRing {
@@ -174,6 +176,21 @@ impl KeyRing {
         } else {
             self.sealing.insert(id, key);
         }
+    }
+
+    /// Seal new values for `purpose` with the key `id` from now on. It need not
+    /// be open: sealing then fails, because falling back to the installation
+    /// key would undo the protection without anyone noticing.
+    pub fn activate(&mut self, purpose: KeyPurpose, id: KeyId) {
+        if purpose != KeyPurpose::Derivation {
+            self.active.insert(purpose, id);
+        }
+    }
+
+    /// The key that seals new values for `purpose`; `None` while the
+    /// installation key does.
+    pub fn active(&self, purpose: KeyPurpose) -> Option<&KeyId> {
+        self.active.get(&purpose)
     }
 
     pub(super) fn sealing(&self, id: &KeyId) -> Option<&DataKey> {
@@ -290,6 +307,41 @@ impl EncryptionService {
         self.ring.load_full()
     }
 
+    /// Encrypt a stored value of `purpose`: with its data key once this
+    /// installation uses data keys, with the installation key until then.
+    pub fn encrypt_for(&self, purpose: KeyPurpose, data: &[u8]) -> Result<String, EncryptionError> {
+        self.encrypt_for_with_aad(purpose, data, &[])
+    }
+
+    /// [`Self::encrypt_for`] for a string.
+    pub fn encrypt_string_for(
+        &self,
+        purpose: KeyPurpose,
+        data: &str,
+    ) -> Result<String, EncryptionError> {
+        self.encrypt_for(purpose, data.as_bytes())
+    }
+
+    /// [`Self::encrypt_for`], bound to `associated_data` as
+    /// [`Self::encrypt_with_aad`] binds it.
+    pub fn encrypt_for_with_aad(
+        &self,
+        purpose: KeyPurpose,
+        data: &[u8],
+        associated_data: &[u8],
+    ) -> Result<String, EncryptionError> {
+        // One ring for the choice and the key.
+        let ring = self.ring.load();
+        let Some(id) = ring.active(purpose) else {
+            return seal_with(&self.master_key, data, associated_data);
+        };
+        let key = ring
+            .sealing(id)
+            .ok_or_else(|| EncryptionError::UnknownDataKey { key_id: id.clone() })?;
+        let body = seal_with(key.expose(), data, associated_data)?;
+        Ok(format!("{DATA_KEY_PREFIX}{id}:{body}"))
+    }
+
     /// Encrypt `data` with the data key `id`. The value names the key.
     pub fn encrypt_with_data_key(
         &self,
@@ -383,6 +435,59 @@ mod tests {
                 .unwrap(),
             "x"
         );
+    }
+
+    #[test]
+    fn a_new_value_is_sealed_with_the_active_key_of_its_purpose() {
+        let service = EncryptionService::new(KEY).unwrap();
+        let mut ring = KeyRing::default();
+        for (id, purpose) in [
+            ("c1", KeyPurpose::Certificates),
+            ("c2", KeyPurpose::Certificates),
+            ("p1", KeyPurpose::ProviderCredentials),
+        ] {
+            let id = KeyId::parse(id).unwrap();
+            ring.insert(id, purpose, DataKey::generate().unwrap());
+        }
+        service.install_data_keys(ring.clone());
+        let certificates = KeyPurpose::Certificates;
+        // Open keys alone change nothing.
+        let sealed = service.encrypt_string_for(certificates, "x").unwrap();
+        assert_eq!(EncryptionService::data_key_of(&sealed).unwrap(), None);
+
+        ring.activate(certificates, KeyId::parse("c2").unwrap());
+        ring.activate(KeyPurpose::ProviderCredentials, KeyId::parse("p1").unwrap());
+        service.install_data_keys(ring);
+        for (sealed, key) in [
+            (service.encrypt_string_for(certificates, "x"), Some("c2")),
+            (service.encrypt_string("x"), Some("p1")),
+            (
+                service.encrypt_string_for(KeyPurpose::EnvironmentSecrets, "x"),
+                None,
+            ),
+        ] {
+            let sealed = sealed.unwrap();
+            let named = EncryptionService::data_key_of(&sealed).unwrap();
+            assert_eq!(named.as_ref().map(KeyId::as_str), key);
+            assert_eq!(service.decrypt_string(&sealed).unwrap(), "x");
+        }
+        let bound = service
+            .encrypt_for_with_aad(certificates, b"x", b"row 1")
+            .unwrap();
+        assert!(service.decrypt_with_aad(&bound, b"row 2").is_err());
+        assert_eq!(service.decrypt_with_aad(&bound, b"row 1").unwrap(), b"x");
+    }
+
+    #[test]
+    fn an_active_key_that_is_not_open_is_never_replaced_by_the_installation_key() {
+        let service = EncryptionService::new(KEY).unwrap();
+        let mut ring = KeyRing::default();
+        ring.activate(KeyPurpose::ProviderCredentials, KeyId::parse("p1").unwrap());
+        service.install_data_keys(ring);
+        assert!(matches!(
+            service.encrypt_string("x"),
+            Err(EncryptionError::UnknownDataKey { .. })
+        ));
     }
 
     #[test]
