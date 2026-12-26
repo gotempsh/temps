@@ -1218,10 +1218,7 @@ impl DomainService {
                 // Encrypt private key before storing
                 let encrypted_private_key = self
                     .encryption_service
-                    .encrypt_string_for(
-                        temps_core::data_keys::KeyPurpose::Certificates,
-                        &cert_data.private_key_pem,
-                    )
+                    .encrypt_string_in("domains.private_key", &cert_data.private_key_pem)
                     .map_err(|e| {
                         DomainServiceError::Internal(format!(
                             "Failed to encrypt private key: {}",
@@ -1549,14 +1546,24 @@ impl DomainService {
                 // Encrypt private key before storing
                 let encrypted_private_key = self
                     .encryption_service
-                    .encrypt_string_for(
-                        temps_core::data_keys::KeyPurpose::Certificates,
-                        &certificate.private_key_pem,
-                    )
+                    .encrypt_string_in("domains.private_key", &certificate.private_key_pem)
                     .map_err(|e| {
                         DomainServiceError::Internal(format!(
                             "Failed to encrypt private key: {}",
                             e
+                        ))
+                    })?;
+                // The copy is sealed on its own: a value says which table it is for.
+                let encrypted_key_of_the_copy = self
+                    .encryption_service
+                    .encrypt_string_in(
+                        "tls_acme_certificates.private_key",
+                        &certificate.private_key_pem,
+                    )
+                    .map_err(|e| {
+                        DomainServiceError::Internal(format!(
+                            "Failed to encrypt the private key of the certificate copy for \
+                             {domain_name}: {e}"
                         ))
                     })?;
 
@@ -1568,7 +1575,7 @@ impl DomainService {
                     domain_id: Set(Some(domain.id)),
                     domain: Set(domain_name.to_string()),
                     certificate: Set(certificate.certificate_pem.clone()),
-                    private_key: Set(encrypted_private_key.clone()),
+                    private_key: Set(encrypted_key_of_the_copy),
                     expires_at: Set(certificate.expiration_time),
                     issued_at: Set(Utc::now()),
                     ..Default::default()

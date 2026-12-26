@@ -423,7 +423,10 @@ impl ManagedTlsService {
             })?;
         let key_encrypted = self
             .encryption
-            .encrypt_string_for(temps_core::data_keys::KeyPurpose::Certificates, &ca.key_pem)
+            .encrypt_string_in(
+                "managed_service_certificate_authorities.private_key_encrypted",
+                &ca.key_pem,
+            )
             .map_err(|e| ManagedTlsError::Encryption {
                 operation: "encrypt the CA key",
                 context: "the managed-services CA".into(),
@@ -561,8 +564,8 @@ impl ManagedTlsService {
         })?;
         let key_encrypted = self
             .encryption
-            .encrypt_string_for(
-                temps_core::data_keys::KeyPurpose::Certificates,
+            .encrypt_string_in(
+                "external_service_tls.private_key_encrypted",
                 &issued.key_pem,
             )
             .map_err(|e| ManagedTlsError::Encryption {

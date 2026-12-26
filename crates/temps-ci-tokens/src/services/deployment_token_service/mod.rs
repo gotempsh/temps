@@ -839,7 +839,7 @@ impl DeploymentTokenService {
         // Encrypt the token for storage (so we can retrieve it for deployments)
         let encrypted_token = self
             .encryption_service
-            .encrypt_string(&token)
+            .encrypt_string_in("deployment_tokens.encrypted_token", &token)
             .map_err(|e| {
                 DeploymentTokenServiceError::InternalServerError(format!(
                     "Failed to encrypt token: {}",
@@ -1197,7 +1197,7 @@ impl DeploymentTokenService {
 
         let encrypted_token = self
             .encryption_service
-            .encrypt_string(&new_token)
+            .encrypt_string_in("deployment_tokens.encrypted_token", &new_token)
             .map_err(|e| {
                 DeploymentTokenServiceError::InternalServerError(format!(
                     "Failed to encrypt rotated token for deployment token {}: {}",
@@ -1526,7 +1526,7 @@ impl DeploymentTokenService {
         // Encrypt the token for storage
         let encrypted_token = self
             .encryption_service
-            .encrypt_string(&token)
+            .encrypt_string_in("deployment_tokens.encrypted_token", &token)
             .map_err(|e| {
                 DeploymentTokenServiceError::InternalServerError(format!(
                     "Failed to encrypt token: {}",
@@ -1602,7 +1602,7 @@ impl DeploymentTokenService {
         let token = self.generate_token();
         let encrypted_token = self
             .encryption_service
-            .encrypt_string(&token)
+            .encrypt_string_in("deployment_tokens.encrypted_token", &token)
             .map_err(|e| {
                 DeploymentTokenServiceError::InternalServerError(format!(
                     "Failed to encrypt the new value of deployment token {token_id} of project \
@@ -1690,7 +1690,7 @@ impl DeploymentTokenService {
         let token_prefix = token.chars().take(8).collect::<String>();
         let encrypted_token = self
             .encryption_service
-            .encrypt_string(&token)
+            .encrypt_string_in("deployment_tokens.encrypted_token", &token)
             .map_err(|e| {
                 DeploymentTokenServiceError::InternalServerError(format!(
                     "Failed to encrypt the API token of sandbox {}: {}",

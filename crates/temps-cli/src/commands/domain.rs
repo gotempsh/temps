@@ -1956,10 +1956,7 @@ async fn execute_import(mut cmd: ImportCertificateCommand) -> anyhow::Result<()>
     // Encrypt the private key
     println!("{} Encrypting private key...", "→".bright_blue());
     let encrypted_private_key = encryption_service
-        .encrypt_string_for(
-            temps_core::data_keys::KeyPurpose::Certificates,
-            &private_key_pem,
-        )
+        .encrypt_string_in("domains.private_key", &private_key_pem)
         .map_err(|e| anyhow::anyhow!("Failed to encrypt private key: {}", e))?;
 
     // Check if domain already exists

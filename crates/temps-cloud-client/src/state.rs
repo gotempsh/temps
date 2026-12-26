@@ -149,7 +149,7 @@ impl EnrollmentState {
             reason: error.to_string(),
         })?;
         encryption
-            .encrypt_string(&plaintext)
+            .encrypt_string_in("stateless_cloud_link_state.ciphertext", &plaintext)
             .map_err(|error| StateError::Encryption {
                 path: location.to_string(),
                 operation: "encrypt",

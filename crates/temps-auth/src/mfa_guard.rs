@@ -161,13 +161,12 @@ pub(crate) fn seal_mfa_secret(
     user_id: i32,
     secret: &str,
 ) -> Result<String, MfaGuardError> {
-    let ciphertext =
-        encryption
-            .encrypt_string(secret)
-            .map_err(|error| MfaGuardError::SecretEncryption {
-                user_id,
-                reason: error.to_string(),
-            })?;
+    let ciphertext = encryption
+        .encrypt_string_in("users.mfa_secret", secret)
+        .map_err(|error| MfaGuardError::SecretEncryption {
+            user_id,
+            reason: error.to_string(),
+        })?;
     Ok(format!("{MFA_SECRET_ENCRYPTED_PREFIX}{ciphertext}"))
 }
 

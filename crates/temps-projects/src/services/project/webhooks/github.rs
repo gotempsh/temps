@@ -178,7 +178,7 @@ impl ProjectService {
 
         let encrypted_secret = self
             .encryption_service
-            .encrypt_string(&secret)
+            .encrypt_string_in("projects.github_webhook_signing_token", &secret)
             .map_err(|e| format!("Failed to encrypt GitHub webhook secret: {e}"))?;
 
         info!(

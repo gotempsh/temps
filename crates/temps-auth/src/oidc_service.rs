@@ -515,7 +515,10 @@ impl OidcService {
             .await?;
         let encrypted_secret = self
             .encryption_service
-            .encrypt_string(request.client_secret.expose())
+            .encrypt_string_in(
+                "oidc_providers.client_secret_encrypted",
+                request.client_secret.expose(),
+            )
             .map_err(|e| OidcError::DiscoveryFailed {
                 issuer: request.issuer_url.clone(),
                 reason: format!("failed to encrypt client secret: {e}"),
@@ -917,7 +920,10 @@ impl OidcService {
         let client_id = config.client_id.trim().to_string();
         let encrypted_secret = self
             .encryption_service
-            .encrypt_string(&config.client_secret)
+            .encrypt_string_in(
+                "oidc_providers.client_secret_encrypted",
+                &config.client_secret,
+            )
             .map_err(|e| OidcError::DiscoveryFailed {
                 issuer: issuer_url.clone(),
                 reason: format!("failed to encrypt managed console-access client secret: {e}"),

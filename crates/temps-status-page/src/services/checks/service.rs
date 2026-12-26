@@ -203,7 +203,7 @@ impl TargetMonitorService {
         })?;
         self.checks
             .encryption()
-            .encrypt_string(&json)
+            .encrypt_string_in("status_monitors.request_encrypted", &json)
             .map(Some)
             .map_err(|e| TargetMonitorError::Encryption {
                 project_id,

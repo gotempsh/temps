@@ -509,8 +509,8 @@ impl NodePairingAdminService {
         } = self
             .mint_token(name, created_by_user_id, bound_labels)
             .await?;
-        let secret_encrypted = match self.encryption_service.encrypt_for(
-            temps_core::data_keys::KeyPurpose::NodeCredentials,
+        let secret_encrypted = match self.encryption_service.encrypt_in(
+            "node_pairings.secret_encrypted",
             secret.to_base64url().as_bytes(),
         ) {
             Ok(encrypted) => encrypted,

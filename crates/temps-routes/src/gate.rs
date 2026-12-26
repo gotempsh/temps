@@ -241,10 +241,7 @@ impl GateService {
         let key = gate::generate_signing_key()?;
         let sealed = self
             .encryption
-            .encrypt_for(
-                temps_core::data_keys::KeyPurpose::NodeCredentials,
-                &key.to_bytes(),
-            )
+            .encrypt_in("gate_keys.private_key_encrypted", &key.to_bytes())
             .map_err(|error| GateServiceError::Key {
                 operation: "sealed",
                 reason: error.to_string(),

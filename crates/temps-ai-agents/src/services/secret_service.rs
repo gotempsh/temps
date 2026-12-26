@@ -112,7 +112,7 @@ impl SecretService {
 
         let encrypted = self
             .encryption_service
-            .encrypt_string_for(temps_core::data_keys::KeyPurpose::EnvironmentSecrets, value)
+            .encrypt_string_in("agent_secrets.encrypted_value", value)
             .map_err(|e| AgentError::EncryptionError {
                 message: format!("Failed to encrypt secret '{}': {}", name, e),
             })?;

@@ -1096,6 +1096,66 @@ mod tests {
         );
     }
 
+    /// The file can be sealed with a data key, which only the restored database
+    /// has. It is the same key there, so the file stays; another database cannot
+    /// open it, and then it is kept under another name.
+    #[tokio::test]
+    async fn cloud_link_state_under_a_data_key_of_the_restored_database_stays() {
+        use std::sync::Arc;
+        let mut databases = Vec::new();
+        for _ in 0..2 {
+            match temps_test_utils::TestDatabase::with_migrations().await {
+                Ok(database) => databases.push(database),
+                Err(error)
+                    if temps_test_utils::is_container_runtime_unavailable(&format!(
+                        "{error:#}"
+                    )) =>
+                {
+                    println!("Skipping: no database and no container runtime: {error:#}");
+                    return;
+                }
+                Err(error) => panic!("could not migrate a test database: {error:#}"),
+            }
+        }
+        let key = "a".repeat(64);
+        let start = |db: Arc<sea_orm::DatabaseConnection>| {
+            let encryption = Arc::new(temps_core::EncryptionService::new(&key).expect("key"));
+            let provider = Arc::new(encryption.local_key_provider());
+            let keys = temps_config::data_keys::DataKeys::new(db, encryption.clone(), provider);
+            async move {
+                keys.ensure_derivation_key().await.expect("a first start");
+                encryption
+            }
+        };
+        let (own, other) = (databases[0].connection_arc(), databases[1].connection_arc());
+        let encryption = start(own.clone()).await;
+        start(other.clone()).await;
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let state = directory.path().join("cloud-link").join("state.json");
+        temps_cloud_client::EnrollmentState::new("https://cloud.example.com")
+            .save_encrypted(&state, &encryption)
+            .expect("write state");
+        let original = std::fs::read_to_string(&state).expect("read state");
+        assert!(original.contains("tk1:"), "{original}");
+
+        assert_eq!(
+            reconcile_cloud_link_state(directory.path(), &key, Some(own.as_ref())).await,
+            CloudLinkOutcome::Untouched
+        );
+        assert_eq!(
+            std::fs::read_to_string(&state).expect("it is there"),
+            original
+        );
+
+        let outcome =
+            reconcile_cloud_link_state(directory.path(), &key, Some(other.as_ref())).await;
+        let CloudLinkOutcome::MovedAside { to, .. } = outcome else {
+            panic!("the other database has no such key: {outcome:?}");
+        };
+        assert_eq!(std::fs::read_to_string(&to).expect("the copy"), original);
+    }
+
     #[tokio::test]
     async fn corrupt_cloud_link_state_is_reported_not_moved() {
         let directory = tempfile::tempdir().expect("tempdir");

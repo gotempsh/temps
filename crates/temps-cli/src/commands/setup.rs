@@ -507,7 +507,7 @@ async fn create_dns_provider(
     let credentials_json = serde_json::to_string(&credentials)
         .map_err(|e| anyhow::anyhow!("Failed to serialize credentials: {}", e))?;
     let encrypted_credentials = encryption_service
-        .encrypt_string(&credentials_json)
+        .encrypt_string_in("dns_providers.credentials", &credentials_json)
         .map_err(|e| anyhow::anyhow!("Failed to encrypt credentials: {}", e))?;
 
     // Create provider
@@ -556,7 +556,7 @@ async fn create_git_provider(
     } else {
         // Encrypt the token in auth_config
         let auth_config = serde_json::json!({
-            "token": encryption_service.encrypt_string(token)
+            "token": encryption_service.encrypt_string_in("git_providers.auth_config/token", token)
                 .map_err(|e| anyhow::anyhow!("Failed to encrypt token: {}", e))?
         });
 
@@ -608,7 +608,7 @@ async fn create_git_provider(
     } else {
         // Encrypt the PAT token for the connection
         let encrypted_token = encryption_service
-            .encrypt_string(token)
+            .encrypt_string_in("git_provider_connections.access_token", token)
             .map_err(|e| anyhow::anyhow!("Failed to encrypt token for connection: {}", e))?;
 
         // Create connection
@@ -1343,10 +1343,7 @@ async fn import_external_certificate(
 
     // Encrypt the private key
     let encrypted_private_key = encryption_service
-        .encrypt_string_for(
-            temps_core::data_keys::KeyPurpose::Certificates,
-            private_key_pem,
-        )
+        .encrypt_string_in("domains.private_key", private_key_pem)
         .map_err(|e| anyhow::anyhow!("Failed to encrypt private key: {}", e))?;
 
     // Check if domain already exists

@@ -190,13 +190,13 @@ impl StatusPageWebhookService {
         self.ensure_page(status_page_id).await?;
         self.check_address(status_page_id, &url).await?;
         let secret = new_secret()?;
-        let secret_encrypted =
-            self.encryption
-                .encrypt_string(&secret)
-                .map_err(|e| WebhookError::Secret {
-                    webhook_id: 0,
-                    reason: e.to_string(),
-                })?;
+        let secret_encrypted = self
+            .encryption
+            .encrypt_string_in("status_page_webhooks.secret_encrypted", &secret)
+            .map_err(|e| WebhookError::Secret {
+                webhook_id: 0,
+                reason: e.to_string(),
+            })?;
 
         let txn = self.db.begin().await?;
         // Locking the page row serializes creates against the limit.

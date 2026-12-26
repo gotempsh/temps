@@ -3748,7 +3748,7 @@ impl NotificationService {
         // Encrypt the config before storing
         let encrypted_config = self
             .encryption_service
-            .encrypt_string(&config_json)
+            .encrypt_string_in("notification_providers.config", &config_json)
             .map_err(|error| NotificationProviderCreateError::Encryption {
                 provider_name: p_name.clone(),
                 reason: error.to_string(),
@@ -3964,7 +3964,7 @@ impl NotificationService {
                 // Encrypt the config before storing
                 let encrypted_config = self
                     .encryption_service
-                    .encrypt_string(&config_json)
+                    .encrypt_string_in("notification_providers.config", &config_json)
                     .map_err(|e| NotificationError::ConfigEncryption {
                         provider_id,
                         reason: e.to_string(),

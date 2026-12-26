@@ -369,9 +369,12 @@ impl CiDispatchService {
             automatic_subject,
         })
         .map_err(|e| CiError::Configuration(e.to_string()))?;
-        let encrypted = self.encryption.encrypt(&bytes).map_err(|_| {
-            CiError::Configuration("Could not encrypt CI executor configuration".into())
-        })?;
+        let encrypted = self
+            .encryption
+            .encrypt_in("ci_build_executor.config_encrypted", &bytes)
+            .map_err(|_| {
+                CiError::Configuration("Could not encrypt CI executor configuration".into())
+            })?;
         transaction.execute(statement("INSERT INTO ci_build_executor (id, config_encrypted) VALUES (1, $1) ON CONFLICT (id) DO UPDATE SET config_encrypted = EXCLUDED.config_encrypted", vec![encrypted.into()])).await?;
         transaction.commit().await?;
         Ok(())
@@ -644,7 +647,7 @@ impl CiDispatchService {
         let spec_bytes = serde_json::to_vec(&spec).map_err(|e| build_error(id, e.to_string()))?;
         let encrypted = self
             .encryption
-            .encrypt(&spec_bytes)
+            .encrypt_in("ci_builds.spec_encrypted", &spec_bytes)
             .map_err(|_| build_error(id, "Cannot encrypt build specification"))?;
         tokio::fs::create_dir_all(&self.root)
             .await
@@ -655,7 +658,7 @@ impl CiDispatchService {
             .map_err(|_| build_error(id, "Cannot encode executor configuration"))?;
         let executor_encrypted = self
             .encryption
-            .encrypt(&config_bytes)
+            .encrypt_in("ci_builds.executor_encrypted", &config_bytes)
             .map_err(|_| build_error(id, "Cannot encrypt pinned executor configuration"))?;
         let transaction = self.db.begin().await.map_err(CiError::from)?;
         transaction

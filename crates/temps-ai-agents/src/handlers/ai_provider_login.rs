@@ -293,7 +293,7 @@ impl LoginCredentialSink for SettingsLoginSink {
     async fn store(&self, request: StoreLoginCredential<'_>) -> Result<(), LoginError> {
         let encrypted = self
             .encryption_service
-            .encrypt_string(request.credential)
+            .encrypt_string_in("settings.data/agent_sandbox", request.credential)
             .map_err(|error| LoginError::CredentialImport {
                 provider_id: request.provider_id.to_string(),
                 reason: format!("could not encrypt the credential: {error}"),

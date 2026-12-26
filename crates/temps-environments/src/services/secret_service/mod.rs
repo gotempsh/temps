@@ -259,7 +259,7 @@ impl SecretService {
 
     fn encrypt_value(&self, key: &str, value: &str) -> Result<String, SecretError> {
         self.encryption_service
-            .encrypt_string_for(temps_core::data_keys::KeyPurpose::EnvironmentSecrets, value)
+            .encrypt_string_in("secrets.value", value)
             .map_err(|e| SecretError::EncryptionFailed {
                 key: key.to_string(),
                 reason: e.to_string(),
@@ -676,10 +676,7 @@ impl SecretService {
                 // key is fetched inside the txn before use.
                 Some(
                     self.encryption_service
-                        .encrypt_string_for(
-                            temps_core::data_keys::KeyPurpose::EnvironmentSecrets,
-                            v,
-                        )
+                        .encrypt_string_in("secrets.value", v)
                         .map_err(|e| SecretError::EncryptionFailed {
                             key: format!("secret_id={}", secret_id),
                             reason: e.to_string(),

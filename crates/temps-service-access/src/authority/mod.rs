@@ -243,9 +243,9 @@ impl AuthorityStore {
         identity: &WorkerIdentity,
     ) -> Result<authorities::Model, AuthorityError> {
         let boot_id = identity.boot_id;
-        let encrypt = |value: &[u8]| {
+        let encrypt = |place: &'static str, value: &[u8]| {
             self.encryption
-                .encrypt_for(temps_core::data_keys::KeyPurpose::Certificates, value)
+                .encrypt_in(place, value)
                 .map_err(|source| AuthorityError::Encryption {
                     boot_id,
                     operation: "persist key",
@@ -275,10 +275,19 @@ impl AuthorityStore {
             node_id,
             sdk_node_id: Uuid::new_v4(),
             seal_public_key: STANDARD.encode(identity.seal_public_key),
-            snapshot_key_encrypted: encrypt(snapshot_key.as_bytes())?,
-            session_key_encrypted: encrypt(session_key.as_bytes())?,
+            snapshot_key_encrypted: encrypt(
+                "sandbox_access_authorities.snapshot_key_encrypted",
+                snapshot_key.as_bytes(),
+            )?,
+            session_key_encrypted: encrypt(
+                "sandbox_access_authorities.session_key_encrypted",
+                session_key.as_bytes(),
+            )?,
             ca_certificate: STANDARD.encode(ca.der()),
-            ca_key_encrypted: encrypt(&Zeroizing::new(ca_key.serialize_der()))?,
+            ca_key_encrypted: encrypt(
+                "sandbox_access_authorities.ca_key_encrypted",
+                &Zeroizing::new(ca_key.serialize_der()),
+            )?,
             snapshot_version: 0,
             desired_revision: 0,
             next_reconcile_at: None,

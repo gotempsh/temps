@@ -2104,10 +2104,7 @@ async fn register_node_inner(
     // with the agent for remote deployments
     let token_encrypted = app_state
         .encryption_service
-        .encrypt_for(
-            temps_core::data_keys::KeyPurpose::NodeCredentials,
-            request.token.as_bytes(),
-        )
+        .encrypt_in("nodes.token_encrypted", request.token.as_bytes())
         .map_err(|e| {
             error!("Failed to encrypt node token: {}", e);
             problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)

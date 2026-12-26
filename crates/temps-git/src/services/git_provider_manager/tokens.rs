@@ -686,9 +686,14 @@ impl GitProviderManager {
         refresh_token: Option<String>,
         expires_at: Option<UtcDateTime>,
     ) -> Result<(), GitProviderManagerError> {
-        let encrypted_access = self.encrypt_string(&access_token).await?;
+        let encrypted_access = self
+            .encrypt_string_in("git_provider_connections.access_token", &access_token)
+            .await?;
         let encrypted_refresh = if let Some(token) = refresh_token {
-            Some(self.encrypt_string(&token).await?)
+            Some(
+                self.encrypt_string_in("git_provider_connections.refresh_token", &token)
+                    .await?,
+            )
         } else {
             None
         };
@@ -828,13 +833,16 @@ impl GitProviderManager {
         )
     }
 
-    pub(super) async fn encrypt_string(
+    pub(super) async fn encrypt_string_in(
         &self,
+        place: &'static str,
         data: &str,
     ) -> Result<String, GitProviderManagerError> {
-        self.encryption_service.encrypt_string(data).map_err(|e| {
-            GitProviderManagerError::InvalidConfiguration(format!("Encryption failed: {}", e))
-        })
+        self.encryption_service
+            .encrypt_string_in(place, data)
+            .map_err(|e| {
+                GitProviderManagerError::InvalidConfiguration(format!("Encryption failed: {}", e))
+            })
     }
 
     pub(super) async fn decrypt_string(
@@ -1050,9 +1058,14 @@ impl GitProviderManager {
             clear_installation_id,
         } = checked;
         // Encrypt the new tokens
-        let encrypted_access = self.encrypt_string(&new_access_token).await?;
+        let encrypted_access = self
+            .encrypt_string_in("git_provider_connections.access_token", &new_access_token)
+            .await?;
         let encrypted_refresh = if let Some(token) = new_refresh_token {
-            Some(self.encrypt_string(&token).await?)
+            Some(
+                self.encrypt_string_in("git_provider_connections.refresh_token", &token)
+                    .await?,
+            )
         } else {
             None
         };

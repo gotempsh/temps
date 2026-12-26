@@ -10,6 +10,11 @@
 //! cannot be confused, and a value without the prefix keeps being read with
 //! the installation key.
 //!
+//! A value sealed for a registered column ([`super::stored`]) also names that
+//! column, `tk1:<key id>:<table>.<column>:<base64>`, and the name is
+//! authenticated: put into another column, it does not open there
+//! ([`EncryptionService::decrypt_in`]).
+//!
 //! Data keys are stored in the database, sealed ("wrapped") by a
 //! [`KeyProvider`](super::provider::KeyProvider). One of them, the derivation key, seals nothing: names,
 //! signatures and tokens Temps derives come from it, so they stay the same
@@ -80,6 +85,8 @@ pub enum KeyPurpose {
 }
 
 impl KeyPurpose {
+    /// A purpose added here has no key on an installation that already seals with
+    /// data keys: whoever adds one creates it there too.
     pub const ALL: [Self; 5] = [
         Self::Derivation,
         Self::Certificates,
@@ -161,10 +168,12 @@ impl fmt::Debug for DataKey {
 /// The data keys a process has opened.
 #[derive(Debug, Clone, Default)]
 pub struct KeyRing {
-    sealing: BTreeMap<KeyId, DataKey>,
+    sealing: BTreeMap<KeyId, (KeyPurpose, DataKey)>,
     derivation: Option<(KeyId, DataKey)>,
     /// The key new values are sealed with, by purpose.
     active: BTreeMap<KeyPurpose, KeyId>,
+    /// The installation key seals nothing new any more.
+    only_data_keys: bool,
 }
 
 impl KeyRing {
@@ -174,7 +183,7 @@ impl KeyRing {
         if purpose == KeyPurpose::Derivation {
             self.derivation = Some((id, key));
         } else {
-            self.sealing.insert(id, key);
+            self.sealing.insert(id, (purpose, key));
         }
     }
 
@@ -187,14 +196,41 @@ impl KeyRing {
         }
     }
 
+    /// From now on a purpose without an active key seals nothing, instead of
+    /// going back to the installation key.
+    pub fn require_data_keys(&mut self) {
+        self.only_data_keys = true;
+    }
+
+    pub fn requires_data_keys(&self) -> bool {
+        self.only_data_keys
+    }
+
     /// The key that seals new values for `purpose`; `None` while the
     /// installation key does.
     pub fn active(&self, purpose: KeyPurpose) -> Option<&KeyId> {
         self.active.get(&purpose)
     }
 
+    /// Whether this process has every key that seals new values. Without one of
+    /// them, values that do not open here say nothing about the values.
+    pub fn seals_every_purpose(&self) -> bool {
+        KeyPurpose::ALL
+            .into_iter()
+            .filter(|purpose| *purpose != KeyPurpose::Derivation)
+            .all(|purpose| {
+                self.active(purpose)
+                    .is_some_and(|id| self.sealing(id).is_some())
+            })
+    }
+
     pub(super) fn sealing(&self, id: &KeyId) -> Option<&DataKey> {
-        self.sealing.get(id)
+        self.sealing.get(id).map(|(_, key)| key)
+    }
+
+    /// What the open key `id` seals.
+    pub fn purpose_of(&self, id: &KeyId) -> Option<KeyPurpose> {
+        self.sealing.get(id).map(|(purpose, _)| *purpose)
     }
 
     pub(super) fn derivation(&self) -> Option<&DataKey> {
@@ -278,22 +314,163 @@ pub(super) fn open_with(
         .map_err(|_| EncryptionError::Decrypt)
 }
 
-/// A stored value's data key and body, or `None` for the original format.
-pub(super) fn split_named(value: &str) -> Result<Option<(KeyId, &str)>, EncryptionError> {
+/// A value sealed with a data key, taken apart.
+pub(super) struct Named<'a> {
+    pub(super) key_id: KeyId,
+    /// The column it was sealed for.
+    pub(super) place: Option<&'a str>,
+    pub(super) body: &'a str,
+}
+
+/// The parts of a value sealed with a data key, or `None` for the original
+/// format.
+pub(super) fn split_named(value: &str) -> Result<Option<Named<'_>>, EncryptionError> {
     let Some(rest) = value.strip_prefix(DATA_KEY_PREFIX) else {
         return Ok(None);
     };
-    rest.split_once(':')
-        .and_then(|(id, body)| Some((KeyId::parse(id)?, body)))
-        .map(Some)
-        .ok_or(EncryptionError::MalformedKeyId)
+    let (id, rest) = rest
+        .split_once(':')
+        .ok_or(EncryptionError::MalformedKeyId)?;
+    let key_id = KeyId::parse(id).ok_or(EncryptionError::MalformedKeyId)?;
+    // Base64 has no `:`.
+    let (place, body) = match rest.split_once(':') {
+        Some((place, body)) => (Some(place), body),
+        None => (None, rest),
+    };
+    Ok(Some(Named {
+        key_id,
+        place,
+        body,
+    }))
+}
+
+/// What a value is authenticated with: the column it is for, and what its owner
+/// binds it to.
+fn authenticated(place: Option<&str>, associated_data: &[u8]) -> Vec<u8> {
+    let Some(place) = place else {
+        return associated_data.to_vec();
+    };
+    // No other associated data starts like this, and the length keeps the two
+    // parts apart.
+    let mut all = format!("temps/stored-in/v1/{}/{place}/", place.len()).into_bytes();
+    all.extend_from_slice(associated_data);
+    all
 }
 
 impl EncryptionService {
     /// The data key that sealed `value`, or `None` when the installation key
     /// did.
     pub fn data_key_of(value: &str) -> Result<Option<KeyId>, EncryptionError> {
-        Ok(split_named(value)?.map(|(id, _)| id))
+        Ok(split_named(value)?.map(|named| named.key_id))
+    }
+
+    /// The column `value` says it was sealed for. Only opening it shows that this
+    /// is true.
+    pub fn place_of(value: &str) -> Result<Option<&str>, EncryptionError> {
+        Ok(split_named(value)?.and_then(|named| named.place))
+    }
+
+    /// Seal a value for the registered column `place` names, as
+    /// `<table>.<column>`, with `/<path>` for a field in a JSON document
+    /// ([`super::stored::EncryptedColumn::place`]). The registry says which data
+    /// key. The value names the column and opens in no other.
+    ///
+    /// Until this installation uses data keys, it is sealed as before.
+    pub fn encrypt_in(&self, place: &str, data: &[u8]) -> Result<String, EncryptionError> {
+        let purpose =
+            super::stored::purpose_of(place).ok_or_else(|| EncryptionError::UnknownPlace {
+                place: place.to_string(),
+            })?;
+        self.seal(purpose, Some(place), data, &[])
+    }
+
+    /// [`Self::encrypt_in`] for a string.
+    pub fn encrypt_string_in(&self, place: &str, data: &str) -> Result<String, EncryptionError> {
+        self.encrypt_in(place, data.as_bytes())
+    }
+
+    /// Open a value read from the column `place` names. One sealed for another
+    /// column is refused, and one sealed with a key for something else. One that
+    /// names no column still opens when its key is the column's or the one
+    /// [`EncryptionService::encrypt`] uses: it is from before data keys, or its
+    /// writer did not say.
+    pub fn decrypt_in(&self, place: &str, value: &str) -> Result<Vec<u8>, EncryptionError> {
+        let purpose =
+            super::stored::purpose_of(place).ok_or_else(|| EncryptionError::UnknownPlace {
+                place: place.to_string(),
+            })?;
+        let Some(named) = split_named(value)? else {
+            return self.decrypt(value);
+        };
+        if let Some(sealed_for) = named.place {
+            if sealed_for != place {
+                return Err(EncryptionError::WrongPlace {
+                    sealed_for: sealed_for.to_string(),
+                    read_from: place.to_string(),
+                });
+            }
+        }
+        let is_for_this = |sealed_with| {
+            sealed_with == purpose
+                || (named.place.is_none() && sealed_with == KeyPurpose::ProviderCredentials)
+        };
+        match self.ring.load().purpose_of(&named.key_id) {
+            Some(sealed_with) if !is_for_this(sealed_with) => Err(EncryptionError::WrongPurpose {
+                place: place.to_string(),
+                key_id: named.key_id,
+            }),
+            Some(_) | None => self.open_named(&named, &[]),
+        }
+    }
+
+    fn seal(
+        &self,
+        purpose: KeyPurpose,
+        place: Option<&str>,
+        data: &[u8],
+        associated_data: &[u8],
+    ) -> Result<String, EncryptionError> {
+        // One ring for the choice and the key.
+        let ring = self.ring.load();
+        let Some(id) = ring.active(purpose) else {
+            if ring.requires_data_keys() {
+                return Err(EncryptionError::NoActiveDataKey {
+                    purpose: purpose.as_str(),
+                });
+            }
+            return seal_with(&self.master_key, data, associated_data);
+        };
+        let key = ring
+            .sealing(id)
+            .ok_or_else(|| EncryptionError::UnknownDataKey { key_id: id.clone() })?;
+        let body = seal_with(key.expose(), data, &authenticated(place, associated_data))?;
+        Ok(match place {
+            Some(place) => format!("{DATA_KEY_PREFIX}{id}:{place}:{body}"),
+            None => format!("{DATA_KEY_PREFIX}{id}:{body}"),
+        })
+    }
+
+    /// Open a value sealed with a data key.
+    pub(super) fn open_named(
+        &self,
+        named: &Named<'_>,
+        associated_data: &[u8],
+    ) -> Result<Vec<u8>, EncryptionError> {
+        let ring = self.ring.load();
+        let Some(key) = ring.sealing(&named.key_id) else {
+            // Another process may just have added it.
+            self.key_missing.notify_one();
+            return Err(EncryptionError::UnknownDataKey {
+                key_id: named.key_id.clone(),
+            });
+        };
+        let authenticated = authenticated(named.place, associated_data);
+        open_with(key.expose(), named.body, &authenticated)
+    }
+
+    /// Resolves once a value named a data key this process has not opened.
+    pub async fn data_key_missing(&self) {
+        self.key_missing.notified().await;
     }
 
     /// Replace the data keys this process has opened. Readers see the old set
@@ -330,16 +507,7 @@ impl EncryptionService {
         data: &[u8],
         associated_data: &[u8],
     ) -> Result<String, EncryptionError> {
-        // One ring for the choice and the key.
-        let ring = self.ring.load();
-        let Some(id) = ring.active(purpose) else {
-            return seal_with(&self.master_key, data, associated_data);
-        };
-        let key = ring
-            .sealing(id)
-            .ok_or_else(|| EncryptionError::UnknownDataKey { key_id: id.clone() })?;
-        let body = seal_with(key.expose(), data, associated_data)?;
-        Ok(format!("{DATA_KEY_PREFIX}{id}:{body}"))
+        self.seal(purpose, None, data, associated_data)
     }
 
     /// Encrypt `data` with the data key `id`. The value names the key.
@@ -435,6 +603,144 @@ mod tests {
                 .unwrap(),
             "x"
         );
+    }
+
+    /// `service_with`, sealing new values for provider credentials with the key.
+    fn sealing_with(id: &str) -> EncryptionService {
+        let service = EncryptionService::new(KEY).unwrap();
+        let id = KeyId::parse(id).unwrap();
+        let mut ring = KeyRing::default();
+        let purpose = KeyPurpose::ProviderCredentials;
+        ring.insert(id.clone(), purpose, DataKey::generate().unwrap());
+        ring.activate(purpose, id);
+        service.install_data_keys(ring);
+        service
+    }
+
+    #[test]
+    fn a_value_opens_only_in_the_column_it_was_sealed_for() {
+        let service = sealing_with("p1");
+        let secret_key = "s3_sources.secret_key";
+        let sealed = service.encrypt_string_in(secret_key, "secret").unwrap();
+        assert!(
+            sealed.starts_with("tk1:p1:s3_sources.secret_key:"),
+            "{sealed}"
+        );
+        assert_eq!(service.decrypt_in(secret_key, &sealed).unwrap(), b"secret");
+        assert_eq!(
+            EncryptionService::place_of(&sealed).unwrap(),
+            Some(secret_key)
+        );
+        // A reader that does not say where it reads still opens it.
+        assert_eq!(service.decrypt_string(&sealed).unwrap(), "secret");
+
+        let webhook = "webhooks.secret";
+        assert!(matches!(
+            service.decrypt_in(webhook, &sealed),
+            Err(EncryptionError::WrongPlace { sealed_for, read_from })
+                if sealed_for == secret_key && read_from == webhook
+        ));
+        // The name is authenticated: it cannot be changed or left out.
+        for forged in [
+            sealed.replace(secret_key, webhook),
+            sealed.replace("s3_sources.secret_key:", ""),
+        ] {
+            assert!(matches!(
+                service.decrypt_in(webhook, &forged),
+                Err(EncryptionError::Decrypt)
+            ));
+        }
+        // Nor can one be given to a value that has none.
+        let unnamed = service.encrypt_string("secret").unwrap();
+        let named = unnamed.replace("tk1:p1:", "tk1:p1:webhooks.secret:");
+        assert!(matches!(
+            service.decrypt_in(webhook, &named),
+            Err(EncryptionError::Decrypt)
+        ));
+    }
+
+    #[test]
+    fn a_value_sealed_with_a_key_for_something_else_does_not_open_in_a_column() {
+        let service = EncryptionService::new(KEY).unwrap();
+        let mut ring = KeyRing::default();
+        for (id, purpose) in [
+            ("c1", KeyPurpose::Certificates),
+            ("p1", KeyPurpose::ProviderCredentials),
+            ("e1", KeyPurpose::EnvironmentSecrets),
+        ] {
+            let id = KeyId::parse(id).unwrap();
+            ring.insert(id.clone(), purpose, DataKey::generate().unwrap());
+            ring.activate(purpose, id);
+        }
+        service.install_data_keys(ring);
+        let certificate = service
+            .encrypt_string_for(KeyPurpose::Certificates, "private key")
+            .unwrap();
+        for place in ["webhooks.secret", "agent_secrets.encrypted_value"] {
+            assert!(matches!(
+                service.decrypt_in(place, &certificate),
+                Err(EncryptionError::WrongPurpose { .. })
+            ));
+        }
+        assert!(service
+            .decrypt_in("domains.private_key", &certificate)
+            .is_ok());
+        // Its writer did not name the column.
+        let unnamed = service.encrypt_string("secret").unwrap();
+        for place in ["webhooks.secret", "agent_secrets.encrypted_value"] {
+            assert_eq!(service.decrypt_in(place, &unnamed).unwrap(), b"secret");
+        }
+    }
+
+    #[test]
+    fn once_data_keys_are_required_a_missing_one_is_an_error() {
+        let service = EncryptionService::new(KEY).unwrap();
+        let old = service.encrypt_string("old").unwrap();
+        let mut ring = KeyRing::default();
+        ring.require_data_keys();
+        service.install_data_keys(ring);
+        for sealed in [
+            service.encrypt_string("x"),
+            service.encrypt_string_in("webhooks.secret", "x"),
+            service.encrypt_string_for(KeyPurpose::Certificates, "x"),
+        ] {
+            assert!(matches!(
+                sealed,
+                Err(EncryptionError::NoActiveDataKey { .. })
+            ));
+        }
+        assert_eq!(service.decrypt_string(&old).unwrap(), "old");
+    }
+
+    #[test]
+    fn before_data_keys_a_value_for_a_column_keeps_the_format_older_releases_read() {
+        let service = EncryptionService::new(KEY).unwrap();
+        let sealed = service
+            .encrypt_string_in("webhooks.secret", "secret")
+            .unwrap();
+        assert!(!sealed.contains(':'));
+        assert_eq!(service.decrypt_string(&sealed).unwrap(), "secret");
+        assert_eq!(
+            service.decrypt_in("webhooks.secret", &sealed).unwrap(),
+            b"secret"
+        );
+        assert!(matches!(
+            service.encrypt_string_in("webhooks.name", "secret"),
+            Err(EncryptionError::UnknownPlace { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_value_with_an_unknown_key_asks_for_the_new_keys() {
+        let sealed = sealing_with("p1").encrypt_string("x").unwrap();
+        let service = EncryptionService::new(KEY).unwrap();
+        assert!(service.decrypt(&sealed).is_err());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            service.data_key_missing(),
+        )
+        .await
+        .expect("it was told");
     }
 
     #[test]

@@ -71,10 +71,34 @@ pub enum EncryptionError {
 
     #[error(
         "This value was encrypted with data key {key_id}, which this process has not opened. \
-         Restart it if the key is new; if that does not help, the installation key it runs \
-         with is not the one that protects the data keys"
+         It looks for new keys now, so try again in a few seconds; if that does not help, the \
+         installation key it runs with is not the one that protects the data keys"
     )]
     UnknownDataKey { key_id: keys::KeyId },
+
+    #[error(
+        "This value was encrypted for {sealed_for} and is stored in {read_from}, where it does not \
+         belong"
+    )]
+    WrongPlace {
+        sealed_for: String,
+        read_from: String,
+    },
+
+    #[error(
+        "The value in {place} was encrypted with data key {key_id}, which is for something else, \
+         so it does not belong there"
+    )]
+    WrongPurpose { place: String, key_id: keys::KeyId },
+
+    #[error(
+        "This installation encrypts with data keys, and none is there for {purpose}, so nothing \
+         was encrypted. The table encryption_data_keys was changed; restore its rows"
+    )]
+    NoActiveDataKey { purpose: &'static str },
+
+    #[error("{place} is not a registered place for an encrypted value")]
+    UnknownPlace { place: String },
 
     #[error("The id of the key that encrypted this value cannot be read")]
     MalformedKeyId,
@@ -195,6 +219,8 @@ pub struct EncryptionService {
     master_key: Arc<[u8; 32]>,
     /// The data keys opened so far; empty until they are loaded.
     ring: arc_swap::ArcSwap<keys::KeyRing>,
+    /// Told when a value names a data key that is not open here.
+    key_missing: tokio::sync::Notify,
 }
 
 impl std::fmt::Debug for EncryptionService {
@@ -235,6 +261,7 @@ impl EncryptionService {
         Ok(Self {
             master_key: Arc::new(key),
             ring: arc_swap::ArcSwap::default(),
+            key_missing: tokio::sync::Notify::new(),
         })
     }
 
@@ -258,6 +285,7 @@ impl EncryptionService {
         Self {
             master_key: Arc::new(key),
             ring: arc_swap::ArcSwap::default(),
+            key_missing: tokio::sync::Notify::new(),
         }
     }
 
@@ -393,14 +421,10 @@ impl EncryptionService {
         encoded_data: &str,
         associated_data: &[u8],
     ) -> Result<Vec<u8>, EncryptionError> {
-        let Some((id, body)) = keys::split_named(encoded_data)? else {
-            return keys::open_with(&self.master_key, encoded_data, associated_data);
-        };
-        let ring = self.ring.load();
-        let key = ring
-            .sealing(&id)
-            .ok_or(EncryptionError::UnknownDataKey { key_id: id })?;
-        keys::open_with(key.expose(), body, associated_data)
+        match keys::split_named(encoded_data)? {
+            Some(named) => self.open_named(&named, associated_data),
+            None => keys::open_with(&self.master_key, encoded_data, associated_data),
+        }
     }
 
     /// Encrypts a string and returns base64 encoded encrypted data
@@ -529,7 +553,7 @@ mod tests {
 
         assert_eq!(
             debug,
-            r#"EncryptionService { master_key: "***", data_keys: KeyRing { sealing: {}, derivation: None, active: {} } }"#
+            r#"EncryptionService { master_key: "***", data_keys: KeyRing { sealing: {}, derivation: None, active: {}, only_data_keys: false } }"#
         );
         assert!(!debug.contains(TEST_KEY));
         assert!(!debug.contains(&debug_key_bytes(TEST_KEY)));

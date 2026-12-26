@@ -1226,7 +1226,7 @@ pub async fn save_ai_provider_credential(
 
     let encrypted = app_state
         .encryption_service
-        .encrypt_string(&credential)
+        .encrypt_string_in("settings.data/agent_sandbox", &credential)
         .map_err(|e| {
             Problem::from(AgentError::EncryptionError {
                 message: format!("Failed to encrypt credential: {}", e),
@@ -1341,7 +1341,7 @@ pub async fn import_local_ai_provider_credential(
 
     let encrypted = app_state
         .encryption_service
-        .encrypt_string(&discovered.credential)
+        .encrypt_string_in("settings.data/agent_sandbox", &discovered.credential)
         .map_err(|error| {
             Problem::from(AgentError::EncryptionError {
                 message: format!(
@@ -1467,7 +1467,7 @@ pub async fn verify_saved_ai_provider_credential(
     )? {
         Some(updated) => app_state
             .encryption_service
-            .encrypt_string(&updated)
+            .encrypt_string_in("settings.data/agent_sandbox", &updated)
             .map_err(|e| {
                 Problem::from(AgentError::EncryptionError {
                     message: format!(

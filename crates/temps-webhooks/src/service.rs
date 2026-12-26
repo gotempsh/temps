@@ -255,7 +255,7 @@ impl WebhookService {
         let encrypted_secret = if let Some(secret) = &request.secret {
             Some(
                 self.encryption_service
-                    .encrypt(secret.as_bytes())
+                    .encrypt_in("webhooks.secret", secret.as_bytes())
                     .map_err(|e| WebhookError::InvalidConfiguration(e.to_string()))?,
             )
         } else {
@@ -379,7 +379,7 @@ impl WebhookService {
                 validate_secret(&secret)?;
                 let encrypted = self
                     .encryption_service
-                    .encrypt(secret.as_bytes())
+                    .encrypt_in("webhooks.secret", secret.as_bytes())
                     .map_err(|e| WebhookError::InvalidConfiguration(e.to_string()))?;
                 active_model.secret = Set(Some(encrypted));
             }

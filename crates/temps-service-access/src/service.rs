@@ -172,7 +172,7 @@ impl ServiceAccessService {
             .as_ref()
             .map(|value| {
                 self.encryption
-                    .encrypt_string(value.expose())
+                    .encrypt_string_in("access_services.credential_encrypted", value.expose())
                     .map_err(|source| AccessError::Encryption { project_id, source })
             })
             .transpose()?;
