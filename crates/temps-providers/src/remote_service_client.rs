@@ -569,9 +569,28 @@ impl RemoteServiceClient {
         if status == reqwest::StatusCode::NOT_FOUND && body.is_empty() {
             return Ok(AgentSupport::Unsupported);
         }
-        let body = self.parse_agent_response(&body, &url)?;
-        self.agent_data(status, body, SERVICE_OPERATION_PATH, &url)
-            .map(AgentSupport::Supported)
+        let answer = self
+            .parse_agent_response(&body, &url)
+            .and_then(|body| self.agent_data(status, body, SERVICE_OPERATION_PATH, &url));
+        match answer {
+            // Typed, so nobody asks again for the same answer.
+            Err(ExternalServiceError::InternalError { reason })
+                if matches!(
+                    status,
+                    reqwest::StatusCode::BAD_REQUEST
+                        | reqwest::StatusCode::UNAUTHORIZED
+                        | reqwest::StatusCode::NOT_FOUND
+                ) =>
+            {
+                Err(ExternalServiceError::ServiceOperationRejected {
+                    node: self.node_name.clone(),
+                    operation: operation.name(),
+                    status: status.as_u16(),
+                    detail: reason,
+                })
+            }
+            answer => answer.map(AgentSupport::Supported),
+        }
     }
 
     /// Initialize the provider and provision its per-project resource on the
@@ -2216,10 +2235,39 @@ mod tests {
             .await
             .expect_err("missing");
         assert!(
-            matches!(&error, ExternalServiceError::InternalError { reason }
-                if reason.contains("no such container")),
+            matches!(&error, ExternalServiceError::ServiceOperationRejected {
+                status: 404, detail, ..
+            } if detail.contains("no such container")),
             "{error:?}"
         );
+        assert!(!error.refused_service_operation(), "{error:?}");
+    }
+
+    /// Asking again changes none of these, unlike an agent that failed. A bad
+    /// token is turned away before the envelope, with an answer of its own.
+    #[tokio::test]
+    async fn an_answer_no_retry_changes_is_typed() {
+        let envelope = serde_json::json!({"success": false, "data": null, "error": "no"});
+        for (status, body, rejected) in [
+            (400, envelope.clone(), true),
+            (401, serde_json::json!({"title": "Unauthorized"}), true),
+            (500, envelope.clone(), false),
+            (504, envelope, false),
+        ] {
+            let status = axum::http::StatusCode::from_u16(status).unwrap();
+            let (url, _) = recording_agent(status, body).await;
+            let error = client_at(url, test_sealing())
+                .run_service_operation("postgres-1", &identity_operation())
+                .await
+                .expect_err("not run");
+            assert_eq!(
+                matches!(&error, ExternalServiceError::ServiceOperationRejected {
+                    status: answered, operation: "read_postgres_identity", ..
+                } if *answered == status),
+                rejected,
+                "{error:?}"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

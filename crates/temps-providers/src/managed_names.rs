@@ -720,6 +720,7 @@ pub fn enable_failure_problem(kind: ManagedServiceKind, error: &ExternalServiceE
         | ExternalServiceError::DuplicateServiceType { .. }
         | ExternalServiceError::InternalError { .. }
         | ExternalServiceError::AgentUnanswered { .. }
+        | ExternalServiceError::ServiceOperationRejected { .. }
         | ExternalServiceError::NodeBusy { .. }
         | ExternalServiceError::HostPolicyDenied { .. }
         | ExternalServiceError::ServiceOperationUnsupported { .. }

@@ -217,6 +217,7 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
         | E::DuplicateServiceType { .. }
         | E::InternalError { .. }
         | E::AgentUnanswered { .. }
+        | E::ServiceOperationRejected { .. }
         | E::NodeBusy { .. }
         | E::HostPolicyDenied { .. }
         | E::ServiceOperationUnsupported { .. }
@@ -300,6 +301,7 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
         | E::DuplicateServiceType { .. }
         | E::InternalError { .. }
         | E::AgentUnanswered { .. }
+        | E::ServiceOperationRejected { .. }
         | E::NodeBusy { .. }
         | E::HostPolicyDenied { .. }
         | E::ServiceOperationUnsupported { .. }
@@ -430,6 +432,7 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         | E::DuplicateServiceType { .. }
         | E::InternalError { .. }
         | E::AgentUnanswered { .. }
+        | E::ServiceOperationRejected { .. }
         // Classified by `service_operation_refused`.
         | E::HostPolicyDenied { .. }
         | E::ServiceOperationUnsupported { .. }

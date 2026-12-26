@@ -556,6 +556,18 @@ pub enum ExternalServiceError {
         detail: String,
     },
 
+    /// The node's agent turned a managed-service operation down for something
+    /// about the request itself: a parameter, the control plane's token, or a
+    /// container it does not have. Asking again gets the same answer.
+    #[error("Node '{node}' rejected '{operation}' ({status}): {detail}")]
+    ServiceOperationRejected {
+        node: String,
+        operation: &'static str,
+        /// The HTTP status of the agent's answer.
+        status: u16,
+        detail: String,
+    },
+
     /// The local Docker daemon is structurally unavailable in this process —
     /// the process was started without a socket (e.g. a containerised
     /// control plane). Use [`Self::LocalWorkloadsDisabled`] when the daemon
@@ -878,6 +890,7 @@ pub fn worker_node_required(error: &ExternalServiceError) -> Option<Problem> {
         | E::DuplicateServiceType { .. }
         | E::InternalError { .. }
         | E::AgentUnanswered { .. }
+        | E::ServiceOperationRejected { .. }
         | E::NodeBusy { .. }
         | E::HostPolicyDenied { .. }
         | E::ServiceOperationUnsupported { .. }

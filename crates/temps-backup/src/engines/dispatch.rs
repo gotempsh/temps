@@ -171,11 +171,15 @@ where
                         })
                     })
             },
-            // Neither a refusal nor a node that stopped sending heartbeats
-            // changes within seconds.
+            // Neither a refusal, a request the agent rejects nor a node that
+            // stopped sending heartbeats changes within seconds.
             |error| {
                 !error.refused_service_operation()
-                    && !matches!(error, ExternalServiceError::ServiceNodeLost { .. })
+                    && !matches!(
+                        error,
+                        ExternalServiceError::ServiceNodeLost { .. }
+                            | ExternalServiceError::ServiceOperationRejected { .. }
+                    )
             },
         )
         .await
@@ -704,20 +708,27 @@ mod tests {
         );
     }
 
-    /// A refusal does not change within seconds, so it is asked for once.
+    /// Neither a refusal nor a rejected request changes within seconds, so
+    /// each is asked for once.
     #[tokio::test]
     async fn a_refused_worker_check_is_not_asked_again() {
-        let calls = AtomicU32::new(0);
-        let denied = worker_probe_answer(3, &quick_retry(), || async {
-            calls.fetch_add(1, Ordering::SeqCst);
-            Err(host_policy_denied())
-        })
-        .await;
-        assert!(
-            matches!(&denied, Err(ExternalServiceError::HostPolicyDenied { .. })),
-            "{denied:?}"
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let rejected = || ExternalServiceError::ServiceOperationRejected {
+            node: "worker-3".to_string(),
+            operation: "check_backup_tools",
+            status: 404,
+            detail: "no such container".to_string(),
+        };
+        for refusal in [host_policy_denied, rejected] {
+            let calls = AtomicU32::new(0);
+            let refused = worker_probe_answer(3, &quick_retry(), || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(refusal())
+            })
+            .await
+            .expect_err("no answer");
+            assert_eq!(refused.to_string(), refusal().to_string());
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
     }
 
     fn host_policy_denied() -> ExternalServiceError {
