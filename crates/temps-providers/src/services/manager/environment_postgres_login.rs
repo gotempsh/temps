@@ -925,6 +925,7 @@ impl ExternalServiceManager {
         // The membership covers every database, also one still handed over.
         let still_members: Vec<Uuid> = handovers::Entity::find()
             .select_only()
+            .distinct()
             .column(handovers::Column::PreviousLogin)
             .filter(handovers::Column::ServiceId.eq(service_id))
             .filter(handovers::Column::CurrentLogin.eq(previous))

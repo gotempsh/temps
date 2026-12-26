@@ -58,14 +58,11 @@ pub const MARIADB_PITR_TOOLS_PROBE: &str = "command -v wal-g >/dev/null 2>&1; w=
 /// Longest text parameter accepted: room for a temporary S3 session token,
 /// and all of an operation's within the 128 KiB Linux passes in one argument.
 const MAX_TEXT_BYTES: usize = 16 * 1024;
-/// Longest statement passed to `psql -c`: one argument, with room to spare
-/// below Linux's 128 KiB.
-const MAX_STATEMENT_BYTES: usize = 120 * 1024;
+/// Longest statement passed to `psql -c`: the longest argument Linux takes,
+/// 128 KiB with its closing NUL.
+const MAX_STATEMENT_BYTES: usize = 128 * 1024 - 1;
 /// Longest PEM accepted: a certificate chain or a private key.
 const MAX_PEM_BYTES: usize = 64 * 1024;
-/// Most logins a release leaves as members: each is a role name in its
-/// statement, which has to fit one argument.
-const MAX_STILL_MEMBERS: usize = 1000;
 const PROJECT_DATABASE_RULE: &str = "must be a project database name: lowercase letters, digits \
      and '_', not starting with a digit, up to 63 characters";
 
@@ -221,17 +218,14 @@ impl Check {
         })
     }
 
-    /// The logins a release leaves as members of the previous one.
-    fn still_members(&self, logins: &[String]) -> Result<Vec<uuid::Uuid>, ServiceOperationRefusal> {
+    /// `sql` fits the one argument psql gets it in; `parameter` is what makes
+    /// it long.
+    fn statement(&self, parameter: &'static str, sql: &str) -> Checked {
         self.rule(
-            logins.len() <= MAX_STILL_MEMBERS,
-            "still_members",
-            format!("must not hold more than {MAX_STILL_MEMBERS} logins"),
-        )?;
-        logins
-            .iter()
-            .map(|login| self.login("still_members", login))
-            .collect()
+            sql.len() <= MAX_STATEMENT_BYTES,
+            parameter,
+            format!("must not make a statement longer than {MAX_STATEMENT_BYTES} bytes"),
+        )
     }
 }
 
@@ -243,11 +237,7 @@ impl Admin<'_> {
         parameter: &'static str,
         sql: &str,
     ) -> Result<ServiceOperationCommand, ServiceOperationRefusal> {
-        self.check.rule(
-            sql.len() <= MAX_STATEMENT_BYTES,
-            parameter,
-            format!("must not make a statement longer than {MAX_STATEMENT_BYTES} bytes"),
-        )?;
+        self.check.statement(parameter, sql)?;
         let (argv, environment) =
             project_login_read_command(self.user, self.password, self.port, database, sql);
         Ok(command(argv, environment, Some("postgres")))
@@ -287,6 +277,24 @@ impl Admin<'_> {
         self.check.psql_database("database", database)?;
         self.check.text("owner", owner)?;
         self.read(database, "owner", &database_preview_sql(owner))
+    }
+
+    fn release(
+        &self,
+        database: &str,
+        previous_login: &str,
+        still_members: &[String],
+    ) -> Result<ServiceOperationCommand, ServiceOperationRefusal> {
+        let previous = self.check.login("previous_login", previous_login)?;
+        let members = still_members
+            .iter()
+            .map(|login| self.check.login("still_members", login))
+            .collect::<Result<Vec<_>, _>>()?;
+        let sql = release_sql(database, previous, &members);
+        if let Ok(sql) = &sql {
+            self.check.statement("still_members", sql)?;
+        }
+        self.write(database, sql)
     }
 
     fn install_access(
@@ -626,13 +634,11 @@ pub fn service_operation_command(
             admin_user,
             admin_password,
             port,
-        } => {
-            let previous = check.login("previous_login", previous_login)?;
-            let members = check.still_members(still_members)?;
-            check
-                .admin(admin_user, admin_password, *port)?
-                .write(database, release_sql(database, previous, &members))?
-        }
+        } => check.admin(admin_user, admin_password, *port)?.release(
+            database,
+            previous_login,
+            still_members,
+        )?,
         ServiceOperation::EndLoginMembership {
             previous_login,
             next_login,

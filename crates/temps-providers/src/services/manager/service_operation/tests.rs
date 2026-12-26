@@ -561,7 +561,7 @@ fn values_outside_a_parameters_rule_are_refused_by_name() {
         (
             "release_login_database",
             "still_members",
-            json!(vec![OTHER_LOGIN_ID; MAX_STILL_MEMBERS + 1]),
+            json!(vec![OTHER_LOGIN_ID; MAX_STATEMENT_BYTES / 48]),
         ),
         (
             "preview_project_login_database",
@@ -595,6 +595,23 @@ fn values_outside_a_parameters_rule_are_refused_by_name() {
             other => panic!("{operation} {parameter} {value}: {other:?}"),
         }
     }
+}
+
+/// A release that would revoke a membership another database still needs must
+/// not be the way around a limit: only the argument's own length is one.
+#[test]
+fn a_release_keeps_as_many_members_as_one_argument_holds() {
+    let mut wire = operations()
+        .into_iter()
+        .map(|(wire, _)| wire)
+        .find(|wire| wire["name"] == "release_login_database")
+        .unwrap();
+    wire["still_members"] = json!(vec![OTHER_LOGIN_ID; 2_000]);
+    let built = build(wire).expect("fits one argument");
+    let statement = built.command.last().unwrap();
+    assert!(statement.len() <= MAX_STATEMENT_BYTES);
+    let role = format!("temps_project_{}", OTHER_LOGIN_ID.replace('-', ""));
+    assert_eq!(statement.matches(&role).count(), 2_000);
 }
 
 /// The commands services depend on, spelled out: an edit that changes one,
