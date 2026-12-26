@@ -8,6 +8,7 @@ pub mod deployment_config;
 pub mod disk_status;
 pub mod domain_ownership;
 pub mod enrollment_tokens;
+mod installation_key_check;
 mod installation_secrets;
 pub mod key_provider_file;
 pub mod key_provider_wait;
@@ -23,6 +24,7 @@ pub mod public_ingress;
 mod retention;
 mod service;
 pub mod settings_guard;
+pub mod vault_key_provider;
 
 pub use app_settings::{
     decide_env_setting_migration, decide_secret_env_migration, normalize_loopback_ja4_header,
@@ -63,6 +65,7 @@ pub use disk_status::{
     DiskSpaceCheckResult, DiskStatusError,
 };
 pub use enrollment_tokens::{EnrollmentError, EnrollmentTokenService, MintParams};
+pub use installation_key_check::{try_installation_key, KeyEvidence};
 pub use installation_secrets::{
     bootstrap_stateless_requested, inspect_installation_secrets_with, installation_key_source,
     resolve_installation_secrets, InspectedSecret, InstallationSecrets,
