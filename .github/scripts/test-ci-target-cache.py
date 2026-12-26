@@ -199,10 +199,17 @@ class VersionBumpTests(unittest.TestCase):
 
     def build(self) -> None:
         subprocess.run(["cargo", "test", "--no-run", "--workspace", "--all-targets", "--offline", "--quiet",
-                        "--target-dir", str(self.target)], cwd=self.root, check=True, capture_output=True)
+                        "--target-dir", str(self.target)], cwd=self.root, check=True, capture_output=True,
+                       env={**os.environ, "CARGO_INCREMENTAL": "0"})
 
-    def outputs(self) -> set[str]:
-        return {path.name for path in (self.target / "debug" / "deps").iterdir()}
+    def outputs(self, crate: str) -> set[str]:
+        """The files built for the crates with this in their name.
+
+        Searched in all of target/, because newer cargo versions arrange it
+        differently, and this test runs with whichever one is installed.
+        """
+        files = {str(path.relative_to(self.target)) for path in self.target.rglob("*") if path.is_file()}
+        return {path for path in files if crate in path}
 
     def prepare(self) -> str:
         printed = io.StringIO()
@@ -217,29 +224,30 @@ class VersionBumpTests(unittest.TestCase):
         run(self.root, "commit", "-qam", "bump")
 
     def test_a_new_version_replaces_the_old_outputs(self) -> None:
-        before = self.outputs()
+        workspace, third_party = self.outputs("app"), self.outputs("outside")
+        self.assertTrue(workspace)
+        self.assertTrue(third_party)
         self.bump()
         self.assertIn("0.1.0-beta.1, this one is 0.1.0-beta.2", self.prepare())
-        kept = self.outputs()
-        self.assertTrue(kept)
-        self.assertEqual({name for name in before if "outside" in name}, kept)
+        self.assertEqual(self.outputs("app"), set())
+        self.assertEqual(self.outputs("outside"), third_party)
         self.build()
-        after = self.outputs()
-        self.assertEqual(len(after), len(before))
-        self.assertEqual(after & before, kept)
+        self.assertEqual(len(self.outputs("app")), len(workspace))
+        self.assertEqual(self.outputs("outside"), third_party)
 
     def test_a_restored_build_without_cargos_marker_is_cleaned_too(self) -> None:
         self.bump()
         (self.target / "CACHEDIR.TAG").unlink()
         self.assertNotIn("failed", self.prepare())
-        self.assertFalse({name for name in self.outputs() if "outside" not in name})
+        self.assertEqual(self.outputs("app"), set())
 
     def test_the_same_version_keeps_every_output(self) -> None:
-        before = self.outputs()
+        before = self.outputs("app")
+        self.assertTrue(before)
         write(self.root, "crates/app/src/lib.rs", "pub fn g() {}\n")
         run(self.root, "commit", "-qam", "change")
         self.assertNotIn("removing", self.prepare())
-        self.assertEqual(self.outputs(), before)
+        self.assertEqual(self.outputs("app"), before)
 
     def test_a_failed_clean_still_reuses_the_build(self) -> None:
         self.bump()
