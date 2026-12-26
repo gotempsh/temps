@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { describe, expect, test } from 'bun:test'
-import type { EncryptionStatusResponse } from '../../api/types.gen.js'
+import { afterEach, describe, expect, test } from 'bun:test'
+import type { EncryptionStatusResponse, StoredSecretsCheckResponse } from '../../api/types.gen.js'
 import { runWithApi } from '../../lib/mock-api.js'
 import { registerSettingsCommands } from './index.js'
+import { describeConnection, describeState, describeValues } from './stored-secrets.js'
 
 const before: EncryptionStatusResponse = { key_provider: 'local', key_ref: 'local:0a1b2c3d', state: 'encryption_key' }
 const during: EncryptionStatusResponse = {
@@ -18,13 +19,28 @@ const during: EncryptionStatusResponse = {
     rows: 400,
     rows_done: 90,
     reencrypted: 80,
-    unreadable: [{ table: 'dns_providers', column: 'credentials', rows: 1 }],
+    unreadable: [{ table: 'dns_providers', column: 'credentials', rows: 1, row_ids: ['7'] }],
+    unregistered: ['outside_table.token'],
   },
+}
+const clean: StoredSecretsCheckResponse = {
+  every_value_opens: true,
+  columns: 70,
+  rows: 400,
+  unreadable: [],
+  old_format: [],
+  undecided: [],
+  unregistered: [],
+  other_connections: [],
 }
 const routes = {
   'GET /settings/encryption': during,
-  'POST /settings/encryption/data-keys': { ...before, state: 'starting' },
+  'GET /settings/encryption/check': clean,
 }
+
+afterEach(() => {
+  process.exitCode = 0
+})
 
 describe('temps settings stored-secrets', () => {
   test('shows the state and what cannot be read, and changes nothing', async () => {
@@ -33,21 +49,64 @@ describe('temps settings stored-secrets', () => {
     expect(run.requests).toEqual(['GET /settings/encryption'])
     expect(run.stdout).toContain('12 of 70 kinds of secrets')
     expect(run.stdout).toContain('local:0a1b2c3d')
-    expect(run.stdout).toContain('dns_providers.credentials: 1')
+    expect(run.stdout).toContain('dns_providers.credentials: 7')
+    expect(run.stdout).toContain('outside_table.token')
   })
 
-  test('--use-data-keys starts them', async () => {
-    const run = await runWithApi(registerSettingsCommands, ['settings', 'stored-secrets', '--use-data-keys', '--yes', '--json'], routes)
-    expect(run.requests).toEqual(['POST /settings/encryption/data-keys'])
-    expect(JSON.parse(run.stdout).state).toBe('starting')
+  test('says where the switch to data keys is, while there is one to make', async () => {
+    const waiting = await runWithApi(registerSettingsCommands, ['settings', 'stored-secrets'], { 'GET /settings/encryption': before })
+    expect(waiting.stdout).toContain('Settings > Security')
+    const run = await runWithApi(registerSettingsCommands, ['settings', 'stored-secrets'], routes)
+    expect(run.stdout).not.toContain('Settings > Security')
   })
 
-  test('a provider that does not answer is reported with the reason', async () => {
-    const run = await runWithApi(registerSettingsCommands, ['settings', 'stored-secrets', '--use-data-keys', '--yes'], {
-      ...routes,
-      'POST /settings/encryption/data-keys': () =>
-        Response.json({ title: 'Key Provider Did Not Protect the Keys', detail: "key provider 'vault' is not available" }, { status: 502 }),
+  test('shows what turned up in the old format after the work was done', async () => {
+    const found = { found_at: '2026-02-01T00:00:00Z', values: [{ table: 'secrets', column: 'value', rows: 1, row_ids: ['3'] }] }
+    const run = await runWithApi(registerSettingsCommands, ['settings', 'stored-secrets'], {
+      'GET /settings/encryption': { ...during, reencryption: { ...during.reencryption, old_format_found: found } },
     })
-    expect(run.error?.message).toMatch(/key provider 'vault' is not available/)
+    expect(run.stderr).toContain('2026-02-01T00:00:00Z')
+    expect(run.stdout).toContain('secrets.value: 3')
   })
+
+  test('--check opens every secret and changes nothing', async () => {
+    const run = await runWithApi(registerSettingsCommands, ['settings', 'stored-secrets', '--check'], routes)
+    expect(run.requests).toEqual(['GET /settings/encryption/check'])
+    expect(run.stdout).toContain('400 rows in 70 columns')
+    expect(run.exitCode).toBe(0)
+  })
+
+  test('--check names what does not open, and ends with an error code', async () => {
+    const run = await runWithApi(registerSettingsCommands, ['settings', 'stored-secrets', '--check'], {
+      ...routes,
+      'GET /settings/encryption/check': {
+        ...clean,
+        every_value_opens: false,
+        unreadable: [{ table: 'secrets', column: 'value', rows: 2, row_ids: ['3', '9'] }],
+        old_format: [{ table: 'webhooks', column: 'secret', rows: 1, row_ids: ['8'] }],
+        undecided: [{ table: 'env_vars', column: 'value', rows: 1, row_ids: ['5'] }],
+        unregistered: ['outside_table.token'],
+        other_connections: [{ pid: 42, application_name: '', user_name: 'temps', client_address: '192.0.2.7' }],
+      },
+    })
+    expect(run.exitCode).toBe(1)
+    for (const named of ['secrets.value: 3, 9', 'env_vars.value: 5', 'webhooks.secret: 8', 'outside_table.token', 'unnamed from 192.0.2.7 (process 42)']) {
+      expect(run.stdout).toContain(named)
+    }
+    expect(run.stdout).not.toContain('Every known stored secret opens')
+  })
+})
+
+test('unfinished work is not described as done', () => {
+  expect(describeState({ ...before, state: 'incomplete' })).toContain('except')
+})
+
+test('rows beyond the named ones are counted', () => {
+  const values = { table: 'secrets', column: 'value', rows: 3 }
+  expect(describeValues({ ...values, row_ids: ['1', '2'] })).toBe('secrets.value: 1, 2 and 1 more')
+  expect(describeValues({ ...values, row_ids: [] })).toBe('secrets.value: 3 more')
+})
+
+test('a named connection keeps its name', () => {
+  expect(describeConnection({ pid: 1, application_name: 'pgadmin' })).toBe('pgadmin (process 1)')
 })

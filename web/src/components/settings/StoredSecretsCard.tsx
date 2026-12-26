@@ -5,26 +5,29 @@ import {
   getEncryptionStatusOptions,
   startDataKeysMutation,
 } from '@/api/client/@tanstack/react-query.gen'
-import type { EncryptionStatusResponse } from '@/api/client/types.gen'
-import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+import { checkStoredSecrets } from '@/api/client/sdk.gen'
+import type {
+  EncryptionStatusResponse,
+  StoredSecretsCheckResponse,
+} from '@/api/client/types.gen'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
-import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { Progress } from '@/components/ui/progress'
 import { ReadFailure } from '@/components/ui/read-failure'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
 import { isForbiddenRead } from '@/lib/read-failure'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlertTriangle } from 'lucide-react'
 import { useState } from 'react'
 import { toast } from 'sonner'
+import { Finding, StoredSecretsFindings } from './StoredSecretsFindings'
 import {
   problemDetail,
   refreshInterval,
   storedSecretsSummary,
-  unreadableRows,
+  valuesLabel,
 } from './stored-secrets'
+import { UseDataKeysDialog } from './UseDataKeysDialog'
 
 /** What protects the stored secrets, and sealing them with data keys. */
 export function StoredSecretsCard() {
@@ -46,6 +49,19 @@ export function StoredSecretsCard() {
       if (handleSensitiveActionError(err, () => start.mutate(variables))) return
       toast.error(problemDetail(err) ?? 'Failed to start using data keys')
     },
+  })
+
+  // Opens every stored secret, so it runs when asked to and is not kept.
+  const check = useMutation({
+    mutationFn: async (_: { thenStart: boolean }) => {
+      const { data } = await checkStoredSecrets({ throwOnError: true })
+      return data
+    },
+    onSuccess: (_result, { thenStart }) => {
+      if (thenStart) setConfirming(true)
+    },
+    onError: (err) =>
+      toast.error(problemDetail(err) ?? 'Failed to check the stored secrets'),
   })
 
   if (isLoading) {
@@ -75,25 +91,34 @@ export function StoredSecretsCard() {
     <Card>
       <CardContent className="space-y-4">
         <StoredSecretsState status={data} />
-        {data.state === 'encryption_key' && (
+        {check.data && !confirming && <CheckResult check={check.data} />}
+        <div className="flex flex-wrap gap-2">
+          {data.state === 'encryption_key' && (
+            <Button
+              type="button"
+              onClick={() => check.mutate({ thenStart: true })}
+              disabled={check.isPending || start.isPending}
+            >
+              Use data keys
+            </Button>
+          )}
           <Button
             type="button"
-            onClick={() => setConfirming(true)}
-            disabled={start.isPending}
+            variant="outline"
+            onClick={() => check.mutate({ thenStart: false })}
+            disabled={check.isPending || start.isPending}
           >
-            Use data keys
+            {check.isPending ? 'Checking…' : 'Check secrets'}
           </Button>
-        )}
-        <ConfirmDialog
+        </div>
+        <UseDataKeysDialog
+          key={check.submittedAt}
           open={confirming}
           onOpenChange={setConfirming}
-          title="Use data keys?"
-          description="Temps releases from before data keys cannot read the stored secrets any more. Update every separate `temps proxy` first, and take a backup if you may want to go back."
-          confirmLabel="Use data keys"
-          destructive={false}
-          onConfirm={() => {
+          check={check.data}
+          onConfirm={(body) => {
             setConfirming(false)
-            start.mutate({})
+            start.mutate({ body })
           }}
         />
         {verificationDialog}
@@ -104,7 +129,7 @@ export function StoredSecretsCard() {
 
 function StoredSecretsState({ status }: { status: EncryptionStatusResponse }) {
   const summary = storedSecretsSummary(status)
-  const unreadable = status.reencryption?.unreadable ?? []
+  const found = status.reencryption?.old_format_found
   return (
     <div className="space-y-4">
       <div className="space-y-1">
@@ -121,28 +146,37 @@ function StoredSecretsState({ status }: { status: EncryptionStatusResponse }) {
           aria-label="Secrets encrypted again"
         />
       )}
-      {unreadable.length > 0 && (
-        <Alert>
-          <AlertTriangle className="h-4 w-4" />
-          <AlertTitle>{unreadableRows(unreadable)} cannot be read</AlertTitle>
-          <AlertDescription>
-            <p>
-              No key of this server opens them, so they were left as they are.
-              Enter these secrets again.
-            </p>
-            <ul className="mt-2 font-mono text-xs">
-              {unreadable.map((entry) => (
-                <li
-                  key={`${entry.table}.${entry.column}`}
-                  className="[overflow-wrap:anywhere]"
-                >
-                  {entry.table}.{entry.column}: {entry.rows}
-                </li>
-              ))}
-            </ul>
-          </AlertDescription>
-        </Alert>
+      <StoredSecretsFindings
+        unreadable={status.reencryption?.unreadable}
+        unregistered={status.reencryption?.unregistered}
+      />
+      {found && (
+        <Finding
+          title="Secrets in the old format turned up"
+          text={`Found ${new Date(found.found_at).toLocaleString()}, after everything was encrypted with data keys: an older Temps wrote them, or someone put them back from a backup. They are encrypted again.`}
+          lines={found.values.map(valuesLabel)}
+        />
       )}
+    </div>
+  )
+}
+
+function CheckResult({ check }: { check: StoredSecretsCheckResponse }) {
+  return (
+    <div className="space-y-4" role="status">
+      {check.every_value_opens && (
+        <p className="text-sm">
+          Every known stored secret opens: {check.rows} rows in {check.columns}{' '}
+          columns.
+        </p>
+      )}
+      <StoredSecretsFindings
+        unreadable={check.unreadable}
+        undecided={check.undecided}
+        oldFormat={check.old_format}
+        unregistered={check.unregistered}
+        connections={check.other_connections}
+      />
     </div>
   )
 }

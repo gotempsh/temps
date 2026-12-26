@@ -6357,7 +6357,7 @@ Manage platform settings
 - `refresh-routes` - Rebuild the proxy route table now instead of waiting for the next change
 - `weekly-digest` - Generate and send the weekly digest now
 - `outbound` - List every address this server contacts and what stops it, or make the server private
-- `stored-secrets` - Show what protects the stored secrets, or encrypt them with data keys
+- `stored-secrets` - Show what protects the stored secrets, or check that every one opens
 - `unenforced-rules` - List rules that are set on this server while the plugin that enforces them is not running
 - `onboarding` - Onboarding commands
 - `oidc` - Oidc commands
@@ -6580,15 +6580,14 @@ List every address this server contacts and what stops it, or make the server pr
 
 ### `settings stored-secrets`
 
-Show what protects the stored secrets, or encrypt them with data keys
+Show what protects the stored secrets, or check that every one opens
 
 **Options:**
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--use-data-keys` | Encrypt new secrets with data keys, and the stored ones again in the background | - | No |
+| `--check` | Open every stored secret and change nothing | - | No |
 | `--json` | Output in JSON format | - | No |
-| `-y, --yes` | Skip the confirmation | - | No |
 
 ### `settings unenforced-rules`
 

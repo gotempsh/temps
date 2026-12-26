@@ -30273,6 +30273,15 @@ export type OidcTestConnectionResponse = {
 };
 
 /**
+ * An older release wrote these values, or somebody put them back from a backup.
+ * They are encrypted again.
+ */
+export type OldFormatFoundResponse = {
+    found_at: string;
+    values: Array<UnreadableValuesResponse>;
+};
+
+/**
  * A single on-demand HTTP-01 issuance attempt from the append-only
  * `on_demand_cert_attempts` audit log. Carries the full forensic detail for one
  * attempt; the current cert state lives on the enclosing row's domain fields.
@@ -31013,6 +31022,19 @@ export type OtelS3ArchiveSettingsMasked = {
      * True when a secret key is stored. The key is never returned.
      */
     secret_key_saved: boolean;
+};
+
+export type OtherConnectionResponse = {
+    /**
+     * Empty when the client gave none, as older releases of Temps do.
+     */
+    application_name: string;
+    client_address?: string | null;
+    /**
+     * PostgreSQL's process, as in `pg_stat_activity`.
+     */
+    pid: number;
+    user_name?: string | null;
 };
 
 /**
@@ -37204,6 +37226,7 @@ export type ReencryptionResponse = {
     columns: number;
     columns_done: number;
     finished_at?: string | null;
+    old_format_found?: OldFormatFoundResponse | null;
     /**
      * Which look over all values this is. One that finds nothing ends it.
      */
@@ -37221,6 +37244,11 @@ export type ReencryptionResponse = {
      * Values that open with no key this server has. They stay as they are.
      */
     unreadable: Array<UnreadableValuesResponse>;
+    /**
+     * Columns, as `table.column`, with stored secrets Temps does not know
+     * about, so it does not seal them again.
+     */
+    unregistered: Array<string>;
 };
 
 export type ReferrerCount = {
@@ -44635,6 +44663,32 @@ export type StartDataImportRequest = {
     timeout_minutes?: number | null;
 };
 
+/**
+ * What the administrator confirms. A field left out is not confirmed.
+ */
+export type StartDataKeysRequest = {
+    /**
+     * Start although other connections to the database are open: none of them
+     * is an older release of Temps.
+     */
+    accept_other_connections?: boolean;
+    /**
+     * Start although some stored values open with no key. They stay as they
+     * are.
+     */
+    accept_unreadable?: boolean;
+    /**
+     * Start although columns Temps does not know about hold stored secrets.
+     * They stay as they are.
+     */
+    accept_unregistered?: boolean;
+    /**
+     * There is a backup of the database and of the encryption key. It is the
+     * only way back to an older release.
+     */
+    backup_taken?: boolean;
+};
+
 export type StartPgUpgradeRequest = {
     from_image: string;
     from_version: string;
@@ -45253,9 +45307,52 @@ export type StorageSummary = {
 };
 
 /**
+ * Whether every stored secret opens, and what else keeps data keys from being
+ * started.
+ */
+export type StoredSecretsCheckResponse = {
+    columns: number;
+    /**
+     * Every stored secret opened.
+     */
+    every_value_opens: boolean;
+    /**
+     * Values that open and are still encrypted with the server's key, although
+     * this installation uses data keys. They are encrypted again in the
+     * background.
+     */
+    old_format: Array<UnreadableValuesResponse>;
+    /**
+     * Connections to the database this release did not open. One of them may
+     * be an older release, which could not read the secrets any more.
+     */
+    other_connections: Array<OtherConnectionResponse>;
+    /**
+     * Rows with a stored secret, all of which were opened.
+     */
+    rows: number;
+    /**
+     * Values that do not open, in columns where an early release stored them
+     * unencrypted: they may be such ones.
+     */
+    undecided: Array<UnreadableValuesResponse>;
+    /**
+     * Values that open with no key this server has, that were sealed for
+     * another column than they are in, or that an older release sealed twice.
+     */
+    unreadable: Array<UnreadableValuesResponse>;
+    /**
+     * Columns, as `table.column`, with stored secrets Temps does not know
+     * about: a program with tables of its own did not register them. Starting
+     * data keys leaves them as they are.
+     */
+    unregistered: Array<string>;
+};
+
+/**
  * How far this installation is with sealing its stored secrets with data keys.
  */
-export type StoredSecretsState = 'encryption_key' | 'starting' | 'reencrypting' | 'data_keys';
+export type StoredSecretsState = 'encryption_key' | 'starting' | 'reencrypting' | 'incomplete' | 'data_keys';
 
 export type StreamStructuredOutputRequest = {
     /**
@@ -47887,6 +47984,10 @@ export type UnpricedModelReport = {
 
 export type UnreadableValuesResponse = {
     column: string;
+    /**
+     * The primary keys of the first hundred.
+     */
+    row_ids: Array<string>;
     rows: number;
     table: string;
 };
@@ -120391,8 +120492,43 @@ export type GetEncryptionStatusResponses = {
 
 export type GetEncryptionStatusResponse = GetEncryptionStatusResponses[keyof GetEncryptionStatusResponses];
 
-export type StartDataKeysData = {
+export type CheckStoredSecretsData = {
     body?: never;
+    path?: never;
+    query?: never;
+    url: '/settings/encryption/check';
+};
+
+export type CheckStoredSecretsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * A check is running already
+     */
+    409: unknown;
+    /**
+     * The stored secrets could not be read
+     */
+    500: unknown;
+};
+
+export type CheckStoredSecretsResponses = {
+    /**
+     * Whether every stored secret opens
+     */
+    200: StoredSecretsCheckResponse;
+};
+
+export type CheckStoredSecretsResponse = CheckStoredSecretsResponses[keyof CheckStoredSecretsResponses];
+
+export type StartDataKeysData = {
+    body: StartDataKeysRequest;
     path?: never;
     query?: never;
     url: '/settings/encryption/data-keys';
@@ -120400,13 +120536,25 @@ export type StartDataKeysData = {
 
 export type StartDataKeysErrors = {
     /**
+     * The backup is not confirmed; nothing was stored
+     */
+    400: unknown;
+    /**
      * Unauthorized
      */
     401: unknown;
     /**
-     * Insufficient permissions, or a recent second factor is needed
+     * Insufficient permissions, or an API key or token instead of a person
      */
     403: unknown;
+    /**
+     * A stored secret does not open or is in an unknown column, or an older release may use the database; nothing was stored
+     */
+    409: unknown;
+    /**
+     * A recent second factor is needed
+     */
+    428: unknown;
     /**
      * The data keys could not be stored
      */

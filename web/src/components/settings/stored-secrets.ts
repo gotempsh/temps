@@ -3,6 +3,8 @@
 
 import type {
   EncryptionStatusResponse,
+  OtherConnectionResponse,
+  StoredSecretsCheckResponse,
   UnreadableValuesResponse,
 } from '@/api/client/types.gen'
 
@@ -48,6 +50,12 @@ export function storedSecretsSummary(
         percent: columns > 0 ? Math.round((100 * columns_done) / columns) : 0,
       }
     }
+    case 'incomplete':
+      return {
+        title: 'Encrypted with data keys, with exceptions',
+        detail:
+          'Everything Temps can encrypt again is done. It goes on once the rest below is dealt with.',
+      }
     case 'data_keys':
       return {
         title: 'Encrypted with data keys',
@@ -63,6 +71,40 @@ export function refreshInterval(
   return status?.state === 'starting' || status?.state === 'reencrypting'
     ? 10_000
     : false
+}
+
+/** `table.column: ids`, and how many rows more there are than ids. */
+export function valuesLabel(values: UnreadableValuesResponse): string {
+  const more = values.rows - values.row_ids.length
+  const named = values.row_ids.join(', ')
+  const rest = more > 0 ? `${named ? ' and ' : ''}${more} more` : ''
+  return `${values.table}.${values.column}: ${named}${rest}`
+}
+
+export function connectionLabel(connection: OtherConnectionResponse): string {
+  const from = connection.client_address
+    ? ` from ${connection.client_address}`
+    : ''
+  return `${connection.application_name || 'unnamed'}${from} (process ${connection.pid})`
+}
+
+/** What an administrator has to confirm by name before data keys start. */
+export type Confirmation =
+  | 'backup_taken'
+  | 'accept_unreadable'
+  | 'accept_unregistered'
+  | 'accept_other_connections'
+
+/** What `check` asks to be confirmed; a backup always is. */
+export function neededConfirmations(
+  check: StoredSecretsCheckResponse
+): Confirmation[] {
+  const needed: Confirmation[] = ['backup_taken']
+  if (!check.every_value_opens) needed.push('accept_unreadable')
+  if (check.unregistered.length > 0) needed.push('accept_unregistered')
+  if (check.other_connections.length > 0)
+    needed.push('accept_other_connections')
+  return needed
 }
 
 export function unreadableRows(unreadable: UnreadableValuesResponse[]): string {

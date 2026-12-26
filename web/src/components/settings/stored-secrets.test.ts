@@ -4,10 +4,13 @@
 import { describe, expect, test } from 'bun:test'
 import type { EncryptionStatusResponse } from '@/api/client/types.gen'
 import {
+  connectionLabel,
+  neededConfirmations,
   problemDetail,
   refreshInterval,
   storedSecretsSummary,
   unreadableRows,
+  valuesLabel,
 } from './stored-secrets'
 
 const status = (
@@ -30,6 +33,7 @@ const reencrypting = (pass: number, columns: number, columnsDone: number) =>
       rows_done: 5,
       reencrypted: 5,
       unreadable: [],
+      unregistered: [],
     },
   })
 
@@ -56,6 +60,12 @@ describe('storedSecretsSummary', () => {
       'once more'
     )
   })
+
+  test('work with exceptions is not called done', () => {
+    const summary = storedSecretsSummary(status({ state: 'incomplete' }))
+    expect(summary.title).toContain('exceptions')
+    expect(summary.percent).toBeUndefined()
+  })
 })
 
 test('the page looks again only while something changes', () => {
@@ -67,9 +77,60 @@ test('the page looks again only while something changes', () => {
 })
 
 test('unreadable values are counted over all columns', () => {
-  const entry = { table: 'secrets', column: 'value', rows: 1 }
+  const entry = { table: 'secrets', column: 'value', rows: 1, row_ids: ['4'] }
   expect(unreadableRows([entry])).toBe('1 secret')
   expect(unreadableRows([entry, { ...entry, rows: 2 }])).toBe('3 secrets')
+})
+
+test('rows are named, and the ones beyond the named are counted', () => {
+  const entry = { table: 'secrets', column: 'value', rows: 3 }
+  expect(valuesLabel({ ...entry, row_ids: ['1', '2'] })).toBe(
+    'secrets.value: 1, 2 and 1 more'
+  )
+  expect(valuesLabel({ ...entry, rows: 1, row_ids: ['1'] })).toBe(
+    'secrets.value: 1'
+  )
+  expect(valuesLabel({ ...entry, row_ids: [] })).toBe('secrets.value: 3 more')
+})
+
+test('a connection without a name says so', () => {
+  expect(
+    connectionLabel({
+      pid: 42,
+      application_name: '',
+      client_address: '192.0.2.7',
+    })
+  ).toBe('unnamed from 192.0.2.7 (process 42)')
+  expect(connectionLabel({ pid: 1, application_name: 'pgadmin' })).toBe(
+    'pgadmin (process 1)'
+  )
+})
+
+test('a backup is always confirmed, and everything found by name', () => {
+  const clean = {
+    every_value_opens: true,
+    columns: 70,
+    rows: 400,
+    unreadable: [],
+    old_format: [],
+    undecided: [],
+    unregistered: [],
+    other_connections: [],
+  }
+  expect(neededConfirmations(clean)).toEqual(['backup_taken'])
+  expect(
+    neededConfirmations({
+      ...clean,
+      every_value_opens: false,
+      unregistered: ['outside_table.token'],
+      other_connections: [{ pid: 42, application_name: '' }],
+    })
+  ).toEqual([
+    'backup_taken',
+    'accept_unreadable',
+    'accept_unregistered',
+    'accept_other_connections',
+  ])
 })
 
 test('a problem without a readable detail has none', () => {

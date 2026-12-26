@@ -3,22 +3,26 @@
 
 /**
  * `temps settings stored-secrets`: what protects the secrets in the database,
- * and the switch to data keys.
+ * and whether they all open. The switch to data keys is in the console: it cannot
+ * be undone, so it needs a person with a second factor, and the CLI has a key.
  */
 import type { Command } from 'commander'
 import { requireAuth } from '../../config/store.js'
 import { client, setupClient } from '../../lib/api-client.js'
-import { getEncryptionStatus, startDataKeys } from '../../api/sdk.gen.js'
-import type { EncryptionStatusResponse } from '../../api/types.gen.js'
+import { checkStoredSecrets, getEncryptionStatus } from '../../api/sdk.gen.js'
+import type {
+  EncryptionStatusResponse,
+  OtherConnectionResponse,
+  StoredSecretsCheckResponse,
+  UnreadableValuesResponse,
+} from '../../api/types.gen.js'
 import { fail } from '../../lib/command-kit.js'
-import { promptConfirm } from '../../ui/prompts.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { info, json, keyValue, newline, success, warning } from '../../ui/output.js'
 
 interface StoredSecretsOptions {
-  useDataKeys?: boolean
+  check?: boolean
   json?: boolean
-  yes?: boolean
 }
 
 export function describeState(status: EncryptionStatusResponse): string {
@@ -32,52 +36,108 @@ export function describeState(status: EncryptionStatusResponse): string {
       const done = progress ? ` (${progress.columns_done} of ${progress.columns} kinds of secrets, pass ${progress.pass})` : ''
       return `being encrypted again with data keys${done}`
     }
+    case 'incomplete':
+      return 'encrypted with data keys, except for the ones listed'
     case 'data_keys':
       return 'encrypted with data keys'
   }
 }
 
+export function describeValues(values: UnreadableValuesResponse): string {
+  const more = values.rows - values.row_ids.length
+  const ids = values.row_ids.join(', ')
+  return `${values.table}.${values.column}: ${ids}${more > 0 ? `${ids ? ' and ' : ''}${more} more` : ''}`
+}
+
+export function describeConnection(connection: OtherConnectionResponse): string {
+  const from = connection.client_address ? ` from ${connection.client_address}` : ''
+  return `${connection.application_name || 'unnamed'}${from} (process ${connection.pid})`
+}
+
 export function registerStoredSecretsCommand(settings: Command): void {
   settings
     .command('stored-secrets')
-    .description('Show what protects the stored secrets, or encrypt them with data keys')
-    .option('--use-data-keys', 'Encrypt new secrets with data keys, and the stored ones again in the background')
+    .description('Show what protects the stored secrets, or check that every one opens')
+    .option('--check', 'Open every stored secret and change nothing')
     .option('--json', 'Output in JSON format')
-    .option('-y, --yes', 'Skip the confirmation')
     .action(storedSecretsAction)
 }
 
 async function storedSecretsAction(options: StoredSecretsOptions): Promise<void> {
   await requireAuth()
   await setupClient()
-  if (options.useDataKeys && !options.yes) {
-    warning('Temps releases from before data keys cannot read the stored secrets any more. Update every separate `temps proxy` first.')
-    const confirmed = await promptConfirm({ message: 'Use data keys?', default: false })
-    if (!confirmed) {
-      info('Nothing was changed')
-      return
-    }
-  }
+  if (options.check) return checkAction(options)
   const status = await withSpinner('Stored secrets...', async () => {
-    const answer = options.useDataKeys ? await startDataKeys({ client }) : await getEncryptionStatus({ client })
-    if (answer.error || !answer.data) {
-      fail(options.useDataKeys ? 'Could not start using data keys' : 'Could not read what protects the stored secrets', answer.error)
-    }
+    const answer = await getEncryptionStatus({ client })
+    if (answer.error || !answer.data) fail('Could not read what protects the stored secrets', answer.error)
     return answer.data
   })
   if (options.json) {
     json(status)
     return
   }
-  if (options.useDataKeys) success('Data keys are ready')
   newline()
   keyValue('Stored secrets', describeState(status))
   keyValue('Key provider', status.key_ref)
-  const unreadable = status.reencryption?.unreadable ?? []
-  if (unreadable.length) {
-    newline()
-    warning('No key of this server opens these, so they were left as they are. Enter them again:')
-    for (const entry of unreadable) console.log(`  ${entry.table}.${entry.column}: ${entry.rows}`)
+  printUnreadable(status.reencryption?.unreadable ?? [])
+  printUnregistered(status.reencryption?.unregistered ?? [])
+  const found = status.reencryption?.old_format_found
+  if (found) {
+    printList(
+      `On ${found.found_at}, these were encrypted with the server's key again, although all had been encrypted with data keys. ` +
+        'An older Temps wrote them, or somebody put them back from a backup:',
+      found.values.map(describeValues),
+    )
+  }
+  if (status.state === 'encryption_key') {
+    info('An administrator can switch to data keys in the console: Settings > Security > Stored secrets')
   }
   newline()
+}
+
+/** Exits with 1 when a secret does not open, so that a script can rely on it. */
+async function checkAction(options: StoredSecretsOptions): Promise<void> {
+  const check = await withSpinner('Opening every stored secret...', async () => {
+    const answer = await checkStoredSecrets({ client })
+    if (answer.error || !answer.data) fail('Could not check the stored secrets', answer.error)
+    return answer.data
+  })
+  if (!check.every_value_opens) process.exitCode = 1
+  if (options.json) {
+    json(check)
+    return
+  }
+  printCheck(check)
+}
+
+function printCheck(check: StoredSecretsCheckResponse): void {
+  newline()
+  if (check.every_value_opens) success(`Every known stored secret opens: ${check.rows} rows in ${check.columns} columns`)
+  printUnreadable(check.unreadable)
+  printList(
+    'These do not open, but an early release stored such values unencrypted, so they may be fine:',
+    check.undecided.map(describeValues),
+  )
+  printList("These are still encrypted with the server's key. They are encrypted again in the background:", check.old_format.map(describeValues))
+  printUnregistered(check.unregistered)
+  printList(
+    'These other database connections are open. Stop or update any that is an older Temps before you start data keys:',
+    check.other_connections.map(describeConnection),
+  )
+  newline()
+}
+
+function printUnreadable(unreadable: UnreadableValuesResponse[]): void {
+  printList('These cannot be read, so they were left as they are. Enter them again:', unreadable.map(describeValues))
+}
+
+function printUnregistered(columns: string[]): void {
+  printList('Temps does not know these columns with secrets, so it leaves them as they are. Update the program they belong to:', columns)
+}
+
+function printList(title: string, lines: string[]): void {
+  if (!lines.length) return
+  newline()
+  warning(title)
+  for (const line of lines) console.log(`  ${line}`)
 }

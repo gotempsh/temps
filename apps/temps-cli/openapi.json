@@ -63906,6 +63906,26 @@
         ],
         "type": "object"
       },
+      "OldFormatFoundResponse": {
+        "description": "An older release wrote these values, or somebody put them back from a backup.\nThey are encrypted again.",
+        "properties": {
+          "found_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "values": {
+            "items": {
+              "$ref": "#/components/schemas/UnreadableValuesResponse"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "found_at",
+          "values"
+        ],
+        "type": "object"
+      },
       "OnDemandCertAttemptResponse": {
         "description": "A single on-demand HTTP-01 issuance attempt from the append-only\n`on_demand_cert_attempts` audit log. Carries the full forensic detail for one\nattempt; the current cert state lives on the enclosing row's domain fields.\n\nContains no private-key or certificate material — only audit metadata — so it\nis safe to return without masking.",
         "properties": {
@@ -65399,6 +65419,36 @@
           "access_key_saved",
           "secret_key_saved",
           "configured"
+        ],
+        "type": "object"
+      },
+      "OtherConnectionResponse": {
+        "properties": {
+          "application_name": {
+            "description": "Empty when the client gave none, as older releases of Temps do.",
+            "type": "string"
+          },
+          "client_address": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pid": {
+            "description": "PostgreSQL's process, as in `pg_stat_activity`.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "user_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "pid",
+          "application_name"
         ],
         "type": "object"
       },
@@ -77982,6 +78032,17 @@
               "null"
             ]
           },
+          "old_format_found": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OldFormatFoundResponse",
+                "description": "Values encrypted with the server's key that turned up after everything was\nencrypted with data keys, the last time that happened."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "pass": {
             "description": "Which look over all values this is. One that finds nothing ends it.",
             "format": "int32",
@@ -78007,6 +78068,13 @@
               "$ref": "#/components/schemas/UnreadableValuesResponse"
             },
             "type": "array"
+          },
+          "unregistered": {
+            "description": "Columns, as `table.column`, with stored secrets Temps does not know\nabout, so it does not seal them again.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -78016,7 +78084,8 @@
           "rows",
           "rows_done",
           "reencrypted",
-          "unreadable"
+          "unreadable",
+          "unregistered"
         ],
         "type": "object"
       },
@@ -93933,6 +94002,33 @@
         ],
         "type": "object"
       },
+      "StartDataKeysRequest": {
+        "additionalProperties": false,
+        "description": "What the administrator confirms. A field left out is not confirmed.",
+        "properties": {
+          "accept_other_connections": {
+            "default": false,
+            "description": "Start although other connections to the database are open: none of them\nis an older release of Temps.",
+            "type": "boolean"
+          },
+          "accept_unreadable": {
+            "default": false,
+            "description": "Start although some stored values open with no key. They stay as they\nare.",
+            "type": "boolean"
+          },
+          "accept_unregistered": {
+            "default": false,
+            "description": "Start although columns Temps does not know about hold stored secrets.\nThey stay as they are.",
+            "type": "boolean"
+          },
+          "backup_taken": {
+            "default": false,
+            "description": "There is a backup of the database and of the encryption key. It is the\nonly way back to an older release.",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
       "StartPgUpgradeRequest": {
         "properties": {
           "from_image": {
@@ -95349,12 +95445,77 @@
         ],
         "type": "object"
       },
+      "StoredSecretsCheckResponse": {
+        "description": "Whether every stored secret opens, and what else keeps data keys from being\nstarted.",
+        "properties": {
+          "columns": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "every_value_opens": {
+            "description": "Every stored secret opened.",
+            "type": "boolean"
+          },
+          "old_format": {
+            "description": "Values that open and are still encrypted with the server's key, although\nthis installation uses data keys. They are encrypted again in the\nbackground.",
+            "items": {
+              "$ref": "#/components/schemas/UnreadableValuesResponse"
+            },
+            "type": "array"
+          },
+          "other_connections": {
+            "description": "Connections to the database this release did not open. One of them may\nbe an older release, which could not read the secrets any more.",
+            "items": {
+              "$ref": "#/components/schemas/OtherConnectionResponse"
+            },
+            "type": "array"
+          },
+          "rows": {
+            "description": "Rows with a stored secret, all of which were opened.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "undecided": {
+            "description": "Values that do not open, in columns where an early release stored them\nunencrypted: they may be such ones.",
+            "items": {
+              "$ref": "#/components/schemas/UnreadableValuesResponse"
+            },
+            "type": "array"
+          },
+          "unreadable": {
+            "description": "Values that open with no key this server has, that were sealed for\nanother column than they are in, or that an older release sealed twice.",
+            "items": {
+              "$ref": "#/components/schemas/UnreadableValuesResponse"
+            },
+            "type": "array"
+          },
+          "unregistered": {
+            "description": "Columns, as `table.column`, with stored secrets Temps does not know\nabout: a program with tables of its own did not register them. Starting\ndata keys leaves them as they are.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "every_value_opens",
+          "columns",
+          "rows",
+          "unreadable",
+          "old_format",
+          "undecided",
+          "unregistered",
+          "other_connections"
+        ],
+        "type": "object"
+      },
       "StoredSecretsState": {
         "description": "How far this installation is with sealing its stored secrets with data keys.",
         "enum": [
           "encryption_key",
           "starting",
           "reencrypting",
+          "incomplete",
           "data_keys"
         ],
         "type": "string"
@@ -100967,6 +101128,13 @@
           "column": {
             "type": "string"
           },
+          "row_ids": {
+            "description": "The primary keys of the first hundred.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "rows": {
             "format": "int64",
             "type": "integer"
@@ -100978,7 +101146,8 @@
         "required": [
           "table",
           "column",
-          "rows"
+          "rows",
+          "row_ids"
         ],
         "type": "object"
       },
@@ -222511,10 +222680,59 @@
         ]
       }
     },
+    "/settings/encryption/check": {
+      "get": {
+        "description": "Run it before starting data keys, and after they are done. It reads the whole\nof every column with secrets, so it can take a while on a large\ninstallation; one runs at a time.",
+        "operationId": "check_stored_secrets",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StoredSecretsCheckResponse"
+                }
+              }
+            },
+            "description": "Whether every stored secret opens"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "A check is running already"
+          },
+          "500": {
+            "description": "The stored secrets could not be read"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Open every stored secret, and change nothing.",
+        "tags": [
+          "Settings"
+        ]
+      }
+    },
     "/settings/encryption/data-keys": {
       "post": {
-        "description": "New values are sealed with data keys ten minutes later, when every running\nprocess has them, and the stored ones are then sealed again in the\nbackground. Releases from before data keys cannot read them any more.\nAsking again changes nothing.",
+        "description": "Refused until a backup is confirmed, while a stored secret does not open or\nis in a column Temps does not know about, and while an older release may still use the database.\n\nNew values are sealed with data keys ten minutes later, when every running\nprocess has them, and the stored ones are then sealed again in the\nbackground. Releases from before data keys cannot read them any more.\nAsking again changes nothing. Only a person signed in to the console can do it,\nwith a recent second factor; an API key cannot.",
         "operationId": "start_data_keys",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartDataKeysRequest"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "content": {
@@ -222526,11 +222744,20 @@
             },
             "description": "The data keys are stored, now or before"
           },
+          "400": {
+            "description": "The backup is not confirmed; nothing was stored"
+          },
           "401": {
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions, or a recent second factor is needed"
+            "description": "Insufficient permissions, or an API key or token instead of a person"
+          },
+          "409": {
+            "description": "A stored secret does not open or is in an unknown column, or an older release may use the database; nothing was stored"
+          },
+          "428": {
+            "description": "A recent second factor is needed"
           },
           "500": {
             "description": "The data keys could not be stored"
