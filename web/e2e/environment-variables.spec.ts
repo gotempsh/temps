@@ -3,8 +3,8 @@
 import { test, expect, type Page } from '@playwright/test'
 
 const environments = [
-  { id: 1, name: 'production', is_preview: false },
-  { id: 2, name: 'preview', is_preview: true },
+  { id: 1, name: 'production', slug: 'production', is_preview: false },
+  { id: 2, name: 'preview', slug: 'preview', is_preview: true },
 ]
 const variable = (
   id: number,
@@ -111,12 +111,12 @@ test('environment and name filters persist, include preview inheritance, and lim
   await page.goto(path)
   await expect(row(page, 'PROD_ONLY')).toBeVisible()
   await expect(row(page, 'PREVIEW_DEFAULT')).toHaveCount(0)
-  await page.getByRole('button', { name: /^Filters/ }).click()
   await page.getByLabel('Environment', { exact: true }).click()
   await page.getByRole('option', { name: 'preview', exact: true }).click()
   await expect(row(page, 'PROD_ONLY')).toHaveCount(0)
   await expect(row(page, 'PREVIEW_DEFAULT')).toBeVisible()
   await expect(row(page, 'SHARED_VALUE')).toBeVisible()
+  await page.getByRole('button', { name: /^Filters/ }).click()
   const search = page.getByRole('textbox', {
     name: 'Filter environment variables by name',
   })
@@ -141,10 +141,12 @@ test('environment and name filters persist, include preview inheritance, and lim
   expect(deleted).toEqual(['/projects/1/env-vars/2'])
   await search.fill('not_present')
   await expect(
-    page.getByText('No variables match this environment and search.')
+    page.getByText('No variables match these filters.')
   ).toBeVisible()
   await page.getByRole('button', { name: 'Clear filters' }).click()
-  await expect(row(page, 'PROD_ONLY')).toBeVisible()
+  // Clearing the filters keeps the environment the bar picked.
+  await expect(row(page, 'PREVIEW_DEFAULT')).toBeVisible()
+  await expect(row(page, 'PROD_ONLY')).toHaveCount(0)
 })
 
 test('full values are available only after reveal and on demand, including integration values', async ({
@@ -182,7 +184,6 @@ test('full values are available only after reveal and on demand, including integ
     .click()
   await expect(page.getByRole('dialog').locator('pre')).toHaveText(fullValue)
   await page.keyboard.press('Escape')
-  await page.getByRole('button', { name: /^Filters/ }).click()
   await page.getByLabel('Environment', { exact: true }).click()
   await page.getByRole('option', { name: 'preview', exact: true }).click()
   await expect(
@@ -272,7 +273,9 @@ test('filters and full-value dialog stay closed until requested', async ({
   const filters = page.getByRole('button', { name: /^Filters/ })
   await expect(row(page, 'SHARED_VALUE')).toBeVisible()
   await expect(filters).toHaveAttribute('aria-expanded', 'false')
-  await expect(filters).toContainText('preview')
+  await expect(page.getByLabel('Environment', { exact: true })).toContainText(
+    'preview'
+  )
   await expect(
     page.getByRole('textbox', { name: 'Filter environment variables by name' })
   ).toBeHidden()
@@ -347,7 +350,7 @@ test('short and empty values stay inline; clipped and multiline values offer exp
   }
 })
 
-test('environment failure keeps manual variable management and preserves an explicit URL scope', async ({
+test('environment failure keeps manual variable management, and recovery applies the URL environment', async ({
   page,
 }) => {
   const { revealed, deleted } = await mockApi(page)
@@ -370,8 +373,10 @@ test('environment failure keeps manual variable management and preserves an expl
   await expect(
     page.getByRole('button', { name: 'Retry environments' })
   ).toBeVisible({ timeout: 20000 })
+  await expect(
+    page.getByText(/variables from every environment are listed/)
+  ).toBeVisible()
   await expect(row(page, 'SHARED_VALUE')).toBeVisible()
-  await expect(row(page, 'PROD_ONLY')).toHaveCount(0)
   await expect(
     page.getByRole('button', { name: /^Add variable/ })
   ).toBeDisabled()
@@ -429,14 +434,19 @@ test('environment failure keeps manual variable management and preserves an expl
   await expect(page.getByLabel('Environment', { exact: true })).toContainText(
     'preview'
   )
-  await expect(page).toHaveURL(/environment=2/)
+  await expect(page).toHaveURL(/env=preview/)
 })
 
 test('Compose missing keys follow the selected environment including preview inheritance', async ({
   page,
 }) => {
   await mockApi(page)
-  const staging = { id: 3, name: 'staging', is_preview: false }
+  const staging = {
+    id: 3,
+    name: 'staging',
+    slug: 'staging',
+    is_preview: false,
+  }
   await page.route('**/api/projects/by-slug/example-app', (route) =>
     route.fulfill({
       json: {
@@ -486,7 +496,7 @@ test('Compose missing keys follow the selected environment including preview inh
     .getByRole('row')
     .filter({ hasText: 'DATABASE_URL' })
   await expect(missingDatabase).toContainText('Not configured')
-  await expect(missingDatabase).toContainText('Value missing')
+  await expect(missingDatabase).toContainText('Not added')
   await expect(row(page, 'DATABASE_URL')).toHaveCount(0)
   await page.screenshot({
     path: '/tmp/pr1153-missing-production-variable.png',
@@ -496,7 +506,6 @@ test('Compose missing keys follow the selected environment including preview inh
     path: '/tmp/pr1153-missing-production-variable.png',
     contentType: 'image/png',
   })
-  await page.getByRole('button', { name: /^Filters/ }).click()
   await page.getByLabel('Environment', { exact: true }).click()
   await page.getByRole('option', { name: 'staging', exact: true }).click()
   await expect(row(page, 'DATABASE_URL')).toBeVisible()
@@ -522,14 +531,12 @@ test('a pending environments request never broadens an explicit variable scope',
     await gate
     await route.fulfill({ json: environments })
   })
+  const variablesLoaded = page.waitForResponse('**/api/projects/1/env-vars')
   await page.goto(path + '?environment=2', { waitUntil: 'domcontentloaded' })
   try {
-    await expect(row(page, 'SHARED_VALUE')).toBeVisible()
+    await variablesLoaded
+    await expect(row(page, 'SHARED_VALUE')).toHaveCount(0)
     await expect(row(page, 'PROD_ONLY')).toHaveCount(0)
-    await expect(row(page, 'PREVIEW_DEFAULT')).toHaveCount(0)
-    await expect(
-      page.getByRole('button', { name: /^Add variable/ })
-    ).toBeDisabled()
   } finally {
     release()
   }

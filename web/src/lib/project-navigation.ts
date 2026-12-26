@@ -293,6 +293,8 @@ export const PROJECT_NAV_SECTIONS: ProjectNavSection[] = [
         icon: Variable,
         url: 'environment-variables',
         aliases: ['settings/environment-variables'],
+        // Lists one environment's variables: the one the bar picks.
+        environmentScope: 'single',
       },
       {
         title: 'Secrets',

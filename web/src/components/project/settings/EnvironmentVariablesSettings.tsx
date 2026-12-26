@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { PageHeader } from '@/components/layout/PageContainer'
+import { useEnvironmentFilter } from '@/components/project-frame/use-environment-filter'
 import { InheritedVariablesPanel } from '@/components/project-groups/InheritedVariablesPanel'
 import {
   EnvironmentVariableResponse,
@@ -1709,29 +1710,24 @@ export function EnvironmentVariablesSettings({
     new Set()
   )
   const [isBulkDeleteDialogOpen, setIsBulkDeleteDialogOpen] = useState(false)
-  const urlState = useUrlState<'environment' | 'q' | 'check'>()
+  const urlState = useUrlState<'q' | 'check'>()
   const { get, patch } = urlState
   // The box keeps what was typed locally; `search` is the committed URL value
   // the list is filtered by.
   const [searchText, setSearchText, search] = useUrlSearchText('q', {
     urlState,
   })
-  const environmentFilter = get('environment')
+  const [barEnvironmentId] = useEnvironmentFilter()
   const checkFilter = parseCheckFilter(get('check'))
   // A variable's bucket is only known once results have loaded; until then, or
   // when they fail, every variable stays listed rather than the list emptying.
   const checkFilterApplied = checkFilter !== 'all' && checksQuery.isSuccess
+  const hasListFilter = search.trim() !== '' || checkFilter !== 'all'
   const [revealAllScope, setRevealAllScope] = useState<string | null>(null)
   const [showComparison, setShowComparison] = useState(false)
   const [filtersOpen, setFiltersOpen] = useState(false)
   const [tableWidthRef, tableWidth] = useElementWidth<HTMLDivElement>()
   const layout = variableTableLayout(tableWidth)
-  // Environment selector — when set, the resolved env-vars view shows the
-  // values a deployment in that environment would actually receive
-  // (per-tenant DB names like `<project>_<env>` for linked services).
-  // `null` means "no specific environment" — falls back to the static
-  // admin-level values for backward compatibility.
-
   const [comparisonFirstId, setComparisonFirstId] = useState<number | null>(
     null
   )
@@ -1784,26 +1780,11 @@ export function EnvironmentVariablesSettings({
       (env) => env.id === comparisonSecondId && env.id !== comparisonFirst?.id
     ) ?? orderedEnvironments.find((env) => env.id !== comparisonFirst?.id)
 
-  // Preserve an explicit URL scope while metadata is unavailable. Manual
-  // bindings come with IDs; preview inheritance needs the environments response.
-  const unavailableEnvironment =
-    environmentFilter &&
-    /^\d+$/.test(environmentFilter) &&
-    !orderedEnvironments.some((env) => String(env.id) === environmentFilter)
-      ? {
-          id: Number(environmentFilter),
-          is_preview: false,
-          name: 'Selected environment',
-        }
-      : undefined
-  const selectedEnvironment =
-    environmentFilter === 'all'
-      ? undefined
-      : (orderedEnvironments.find(
-          (env) => String(env.id) === environmentFilter
-        ) ??
-        unavailableEnvironment ??
-        orderedEnvironments[0])
+  // The project bar picks the environment, so the list shows the variables a
+  // deployment there receives. Undefined while there are no environments to pick.
+  const selectedEnvironment = orderedEnvironments.find(
+    (env) => env.id === barEnvironmentId
+  )
   const selectedEnvId = selectedEnvironment?.id ?? null
   const filterScope = `${project.id}:${selectedEnvId ?? 'all'}:${search}:${checkFilter}`
   const showAllValues = revealAllScope === filterScope
@@ -2218,7 +2199,8 @@ export function EnvironmentVariablesSettings({
     refetch()
   }
 
-  if (isLoading) {
+  // Until the environment is known, the list would mix in the others' variables.
+  if (isLoading || environmentsPending) {
     return <EnvironmentVariablesLoadingState />
   }
 
@@ -2282,10 +2264,8 @@ export function EnvironmentVariablesSettings({
             orderedEnvironments.length > 0 ||
             Boolean(search)) && (
             <div className="flex flex-wrap items-center gap-2">
-              {/* Icon-only: the chosen environment already shows in the
-                  filter row and in every row's Environments column. A dot
-                  flags a name filter that is narrowing the list while the
-                  row is collapsed. */}
+              {/* Icon-only. A dot flags a filter that is narrowing the list
+                  while the row is collapsed. */}
               <Button
                 variant={filtersOpen ? 'secondary' : 'outline'}
                 size="icon"
@@ -2298,7 +2278,7 @@ export function EnvironmentVariablesSettings({
                 <ListFilter className="h-4 w-4" aria-hidden="true" />
                 {/* Named by content, not aria-label (WCAG 2.5.3). */}
                 <span className="sr-only">Filters</span>
-                {!filtersOpen && (search.trim() || checkFilter !== 'all') && (
+                {!filtersOpen && hasListFilter && (
                   <span
                     className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-primary"
                     aria-hidden="true"
@@ -2373,40 +2353,6 @@ export function EnvironmentVariablesSettings({
           <Collapsible open={filtersOpen} onOpenChange={setFiltersOpen}>
             <CollapsibleContent id="variable-filters">
               <div className="flex flex-wrap items-center gap-3 border-b pb-3">
-                {projectEnvironments && projectEnvironments.length > 0 ? (
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Label
-                      htmlFor="env-preview-select"
-                      className="text-xs text-muted-foreground"
-                    >
-                      Environment
-                    </Label>
-                    <Select
-                      disabled={environmentsFailed || environmentsPending}
-                      value={
-                        selectedEnvId !== null ? String(selectedEnvId) : 'all'
-                      }
-                      onValueChange={(environment) =>
-                        patch({ environment }, { replace: false })
-                      }
-                    >
-                      <SelectTrigger
-                        id="env-preview-select"
-                        className="h-8 w-[180px] text-sm"
-                      >
-                        <SelectValue placeholder="Select environment" />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="all">All environments</SelectItem>
-                        {orderedEnvironments.map((env) => (
-                          <SelectItem key={env.id} value={String(env.id)}>
-                            {env.name}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                ) : null}
                 <Input
                   aria-label="Filter environment variables by name"
                   placeholder="Filter by variable name…"
@@ -2476,8 +2422,8 @@ export function EnvironmentVariablesSettings({
               Could not load environments for {project.name}. You can still
               view, edit values, and delete saved variables. Retry to add
               variables or change environments.
-              {unavailableEnvironment &&
-                ' Showing explicit bindings only; preview inheritance is unavailable.'}
+              {!selectedEnvironment &&
+                ' Until then, variables from every environment are listed.'}
             </p>
             <Button
               variant="outline"
@@ -2613,21 +2559,17 @@ export function EnvironmentVariablesSettings({
                         >
                           {resolvedPending
                             ? 'Loading service variables…'
-                            : checkFilterApplied
+                            : hasListFilter
                               ? 'No variables match these filters.'
-                              : 'No variables match this environment and search.'}
-                          <Button
-                            variant="link"
-                            onClick={() =>
-                              patch({
-                                q: null,
-                                environment: 'all',
-                                check: null,
-                              })
-                            }
-                          >
-                            Clear filters
-                          </Button>
+                              : `No variables apply to ${selectedEnvironment?.name ?? 'this environment'}.`}
+                          {hasListFilter && (
+                            <Button
+                              variant="link"
+                              onClick={() => patch({ q: null, check: null })}
+                            >
+                              Clear filters
+                            </Button>
+                          )}
                         </TableCell>
                       </TableRow>
                     )}

@@ -8,10 +8,16 @@ import { MemoryRouter, useLocation } from 'react-router'
 import type { ProjectResponse } from '@/api/client'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
+import { ProjectEnvironmentSelect } from '@/components/project-frame/ProjectEnvironmentBar'
+import { ProjectEnvironmentProvider } from '@/components/project-frame/ProjectEnvironmentProvider'
+import { defaultEnvironmentKey } from '@/components/project-frame/project-environment-context'
 import { EnvironmentVariablesSettings } from './EnvironmentVariablesSettings'
 
 installBrowserWindow()
-afterEach(cleanup)
+afterEach(() => {
+  cleanup()
+  window.localStorage.clear()
+})
 
 const environment = { id: 3, name: 'production', slug: 'production' }
 
@@ -240,4 +246,127 @@ test('without a filter to clear, the selector waits for check results', async ()
       view.getByRole('combobox', { name: 'Checks' }).hasAttribute('disabled')
     ).toBe(true)
   )
+})
+
+const production = { ...environment, is_preview: false }
+const staging = { id: 5, name: 'staging', slug: 'staging', is_preview: false }
+
+/** The list under the project bar's picker, as the project page shows it. */
+function renderInProject(
+  search = '',
+  extra: typeof variables = [],
+  environments: () => Response | Promise<Response> = () =>
+    jsonResponse([production, staging])
+) {
+  const resolvedFor: (string | null)[] = []
+  mockApi({
+    'GET /projects/7/environments': environments,
+    'GET /projects/7/env-vars': () =>
+      jsonResponse([variable(1, 'PRODUCTION_KEY'), ...extra]),
+    'GET /projects/7/http-checks': () => jsonResponse({ items: [], total: 0 }),
+    'GET /projects/7/env-vars/resolved': (request: Request) => {
+      resolvedFor.push(new URL(request.url).searchParams.get('environment_id'))
+      return jsonResponse([])
+    },
+  })
+  const project = {
+    id: 7,
+    slug: 'example',
+    name: 'Example',
+  } as ProjectResponse
+  const view = render(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      <MemoryRouter initialEntries={[`/environment-variables${search}`]}>
+        <ProjectEnvironmentProvider project={project} scope="single">
+          <ProjectEnvironmentSelect />
+          <EnvironmentVariablesSettings project={project} />
+        </ProjectEnvironmentProvider>
+        <CurrentSearch />
+      </MemoryRouter>
+    </QueryClientProvider>
+  )
+  return { view, resolvedFor }
+}
+
+const stagingVariable = {
+  ...variable(2, 'STAGING_KEY'),
+  environments: [
+    { ...variable(2, '').environments[0], id: 5, name: 'staging' },
+  ],
+}
+
+test("the first load lists the default environment's variables, and the bar switches them", async () => {
+  window.localStorage.setItem(defaultEnvironmentKey(7), 'staging')
+  const { view, resolvedFor } = renderInProject('', [stagingVariable])
+
+  await view.findByLabelText('View STAGING_KEY details')
+  await waitFor(() =>
+    expect(view.queryByLabelText('View PRODUCTION_KEY details')).toBeNull()
+  )
+  await waitFor(() => expect(resolvedFor).toContain('5'))
+  expect(resolvedFor).not.toContain('3')
+
+  // The bar is the only environment picker, with the filters open too.
+  fireEvent.click(view.getByRole('button', { name: 'Filters' }))
+  const pickers = view.getAllByRole('combobox', { name: 'Environment' })
+  expect(pickers).toHaveLength(1)
+
+  fireEvent.keyDown(pickers[0], { key: 'Enter' })
+  fireEvent.keyDown(await view.findByRole('option', { name: 'production' }), {
+    key: 'Enter',
+  })
+  await view.findByLabelText('View PRODUCTION_KEY details')
+  expect(view.queryByLabelText('View STAGING_KEY details')).toBeNull()
+  await waitFor(() => expect(resolvedFor).toContain('3'))
+})
+
+test('an older ?environment=<id> link opens on that environment', async () => {
+  const { view } = renderInProject('?environment=5', [stagingVariable])
+
+  await waitFor(() =>
+    expect(view.getByTestId('search').textContent).toBe('?env=staging')
+  )
+  await view.findByLabelText('View STAGING_KEY details')
+  expect(view.queryByLabelText('View PRODUCTION_KEY details')).toBeNull()
+})
+
+test('an environment without variables says so, with no filter to clear', async () => {
+  const { view } = renderInProject('?env=staging')
+
+  await view.findByText('No variables apply to staging.')
+  expect(view.queryByRole('button', { name: 'Clear filters' })).toBeNull()
+})
+
+test("no other environment's variables show while the environments load", async () => {
+  let release!: (response: Response) => void
+  const pending = new Promise<Response>((resolve) => {
+    release = resolve
+  })
+  const { view } = renderInProject(
+    '?env=staging',
+    [stagingVariable],
+    () => pending
+  )
+
+  // Long enough for the variables themselves to have arrived.
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  expect(view.queryByLabelText('View PRODUCTION_KEY details')).toBeNull()
+
+  release(jsonResponse([production, staging]))
+  await view.findByLabelText('View STAGING_KEY details')
+  expect(view.queryByLabelText('View PRODUCTION_KEY details')).toBeNull()
+})
+
+test('when the environments fail to load, the list says it is not narrowed to one', async () => {
+  const { view } = renderInProject('?env=staging', [stagingVariable], () =>
+    jsonResponse({ title: 'Unavailable' }, 500)
+  )
+
+  await view.findByText(/variables from every environment are listed/)
+  await view.findByLabelText('View PRODUCTION_KEY details')
+  await view.findByLabelText('View STAGING_KEY details')
 })
