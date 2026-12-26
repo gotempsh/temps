@@ -14,7 +14,7 @@ use std::io::{Read, Write};
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
 use axum::Router;
 use flate2::read::GzDecoder;
@@ -68,18 +68,20 @@ impl From<ApiDocsError> for Problem {
     }
 }
 
-/// Swagger UI at `/swagger-ui` and the document at [`OPENAPI_PATH`], without
+/// Swagger UI at `/swagger-ui/` and the document at [`OPENAPI_PATH`], without
 /// any authentication. `api_doc` can be dropped afterwards.
 pub(super) fn router(api_doc: &OpenApi) -> Result<Router, ApiDocsError> {
     let document = GzippedDocument::new(api_doc)?;
     // Swagger UI only has to know the URL; passing it the document would keep
     // the whole `OpenApi` value alive.
-    let swagger_ui =
-        SwaggerUi::new("/swagger-ui").config(utoipa_swagger_ui::Config::new([Url::from(
-            SWAGGER_DOCUMENT_URL,
-        )]));
+    let swagger_ui = SwaggerUi::new("/").config(utoipa_swagger_ui::Config::new([Url::from(
+        SWAGGER_DOCUMENT_URL,
+    )]));
     Ok(Router::new()
-        .merge(swagger_ui)
+        // `SwaggerUi::new("/swagger-ui")` would redirect to the absolute
+        // `/swagger-ui/` and lose the prefix this router is nested under.
+        .route("/swagger-ui", get(|| async { Redirect::to("swagger-ui/") }))
+        .nest("/swagger-ui/", swagger_ui.into())
         .route(OPENAPI_PATH, get(openapi_json))
         .with_state(document))
 }
@@ -230,6 +232,23 @@ mod tests {
         );
         // Resolved against `/swagger-ui/`, the relative URL must reach the document route.
         assert_eq!(SWAGGER_DOCUMENT_URL.strip_prefix(".."), Some(OPENAPI_PATH));
+    }
+
+    #[tokio::test]
+    async fn swagger_ui_without_a_trailing_slash_redirects_under_the_prefix() {
+        let app = Router::new().nest("/api", router(&document()).unwrap());
+        let send = |uri: &str| {
+            let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+            app.clone().oneshot(request)
+        };
+
+        let response = send("/api/swagger-ui").await.unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        // Relative, so it stays below whatever prefix the router is nested under.
+        assert_eq!(response.headers()[header::LOCATION], "swagger-ui/");
+
+        let response = send("/api/swagger-ui/").await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[test]
