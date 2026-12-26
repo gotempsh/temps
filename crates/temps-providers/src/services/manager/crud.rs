@@ -1080,6 +1080,11 @@ impl ExternalServiceManager {
                 reason,
             })?;
 
+        let asked = super::worker_update::container_settings_asked_for(
+            &update_params,
+            env_update.is_some(),
+        );
+
         // Merge the updates into the parameters read above
         let previous_image = existing_params.get("docker_image").cloned();
         let previous_replica_set = existing_params.get("replica_set").cloned();
@@ -1099,6 +1104,21 @@ impl ExternalServiceManager {
                 &env_update,
             )?;
         }
+        // A worker's container is not replaced: refuse what needs a new one
+        // before anything else, and leave the running one alone otherwise.
+        let keeps_container = match service.node_id {
+            Some(node_id) => {
+                self.worker_update_keeps_container(
+                    &service,
+                    node_id,
+                    &stored_params,
+                    &existing_params,
+                    &asked,
+                )
+                .await?
+            }
+            None => false,
+        };
         // A new image means a new container. Refuse before saving anything
         // or stopping the service when that container would not see the
         // current one's data (#1415).
@@ -1242,7 +1262,9 @@ impl ExternalServiceManager {
         }
 
         // Reinitialize the service (this will stop, remove, and recreate the container with new image)
-        self.initialize_service(service_id).await?;
+        if !keeps_container {
+            self.initialize_service(service_id).await?;
+        }
 
         self.get_service_info(service_id).await
     }
