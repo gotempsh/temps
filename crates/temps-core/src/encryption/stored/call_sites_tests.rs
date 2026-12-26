@@ -112,6 +112,7 @@ const WRITERS: &[(&str, &[&str])] = &[
             "domains.private_key",
             "git_provider_connections.access_token",
             "git_providers.auth_config",
+            "git_providers.webhook_secret",
         ],
     ),
     (

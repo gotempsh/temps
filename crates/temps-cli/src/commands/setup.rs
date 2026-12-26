@@ -573,7 +573,11 @@ async fn create_git_provider(
             api_url: Set(Some("https://api.github.com".to_string())),
             auth_method: Set("pat".to_string()),
             auth_config: Set(auth_config),
-            webhook_secret: Set(Some(webhook_secret)),
+            webhook_secret: Set(Some(
+                encryption_service
+                    .encrypt_string_in("git_providers.webhook_secret", &webhook_secret)
+                    .map_err(|e| anyhow::anyhow!("Failed to encrypt the webhook secret: {}", e))?,
+            )),
             is_active: Set(true),
             is_default: Set(true),
             ..Default::default()
