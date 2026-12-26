@@ -2962,6 +2962,11 @@ async fn get_cluster_member(
 /// 2-data-member quorum required for HA. Drops it from the failover monitor,
 /// then removes its container and data, deletes the row, and drops the
 /// Tier-2 DNS record. Until the monitor confirms the drop its data is kept.
+///
+/// If the member's node is offline, its container and data are left there and
+/// removed once the node is back and the monitor no longer lists the member. If
+/// the monitor cannot be read either, the member is removed (204) without its
+/// confirmation.
 #[utoipa::path(
     delete,
     path = "/external-services/{id}/members/{member_id}",
@@ -2969,9 +2974,9 @@ async fn get_cluster_member(
     responses(
         (status = 204, description = "Cluster member removed"),
         (status = 400, description = "Validation failed (monitor, primary, or quorum violation)"),
-        (status = 403, description = "Insufficient permissions, deployment-token caller, or the host policy of the failover monitor's worker node denies dropping the member, and this request removed nothing"),
+        (status = 403, description = "Insufficient permissions, deployment-token caller, or the host policy of the failover monitor's worker node denies dropping the member. No data was removed; a member that stays `removing` may already be dropped from the monitor (an earlier attempt got no answer), so remove it again"),
         (status = 404, description = "Service or member not found"),
-        (status = 409, description = "The member is still being provisioned; another request is already removing it; its removal began but could not be finished (its data is kept until the failover monitor confirms dropping it), so remove it again; or the agent of the failover monitor's worker node is too old to drop it from the cluster (error_code NODE_AGENT_UPDATE_REQUIRED), and this request removed nothing"),
+        (status = 409, description = "The member is still being provisioned; another request is already removing it; its removal began but could not be finished (its data is kept until the failover monitor confirms dropping it), so remove it again; or the agent of the failover monitor's worker node is too old to drop it from the cluster (error_code NODE_AGENT_UPDATE_REQUIRED), in which case no data was removed, and a member that stays `removing` may already be dropped from the monitor (an earlier attempt got no answer), so remove it again"),
         (status = 500, description = "Internal server error")
     ),
     params(

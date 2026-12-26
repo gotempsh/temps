@@ -144,27 +144,37 @@ fn cluster_member_node(
 }
 
 impl ExternalServiceManager {
-    /// Push the base backup from `primary`. When it did not happen, `record`
-    /// is marked failed with the reason before the error is returned: a
-    /// refusal (the node's host policy, an older agent) or an unreachable
-    /// agent must not leave it `running`.
+    /// Write the WAL-G settings on `primary`, then push the base backup from
+    /// it. The push takes its destination from the settings file there, so
+    /// without a confirmed write it could go to the place an older file names
+    /// and be recorded at the new one: a write that failed fails the backup.
+    /// When it did not happen, `record` is marked failed with the reason
+    /// before the error is returned: a refusal (the node's host policy, an
+    /// older agent) or an unreachable agent must not leave it `running`.
     async fn push_cluster_base_backup(
         &self,
         primary: &ServiceMemberInfo,
+        walg_settings: &ServiceOperation,
         record: external_service_backups::Model,
     ) -> Result<external_service_backups::Model, ExternalServiceError> {
-        let push = ServiceOperation::PushClusterBaseBackup {};
-        let error = match self.run_operation_in_member(primary, &push).await {
-            Ok((0, _, _)) => return Ok(record),
-            Ok((exit_code, stdout, stderr)) => ExternalServiceError::InternalError {
+        let push = async {
+            self.write_walg_env_file(primary, walg_settings).await?;
+            let push = ServiceOperation::PushClusterBaseBackup {};
+            let (exit_code, stdout, stderr) = self.run_operation_in_member(primary, &push).await?;
+            if exit_code == 0 {
+                return Ok(());
+            }
+            Err(ExternalServiceError::InternalError {
                 reason: format!(
                     "wal-g backup-push failed on '{}' (exit {}): {}",
                     primary.container_name,
                     exit_code,
                     if stderr.is_empty() { stdout } else { stderr }.trim()
                 ),
-            },
-            Err(error) => error,
+            })
+        };
+        let Err(error) = push.await else {
+            return Ok(record);
         };
         let service_id = record.service_id;
         let mut update: external_service_backups::ActiveModel = record.into();
@@ -306,20 +316,20 @@ impl ExternalServiceManager {
             walg_prefix: walg_prefix.clone(),
         };
 
-        // Write walg.env to every running data member. Cheap (kilobytes
+        // Write walg.env to every other running data member; the primary's is
+        // written with the push below, which depends on it. Cheap (kilobytes
         // per file) and means failover doesn't lose archiving — the
         // new primary already has the credentials. This also covers
         // our case where ALTER SYSTEM is replicated via the data
         // directory (postgresql.auto.conf) but the env file isn't.
         for m in members
             .iter()
-            .filter(|m| !is_role_monitor(&m.role) && m.status == "running")
+            .filter(|m| !is_role_monitor(&m.role) && m.status == "running" && m.id != primary.id)
         {
             if let Err(e) = self.write_walg_env_file(m, &walg_settings).await {
-                // Don't fail the backup over an env file on a non-primary;
-                // the primary's the one that matters now. Failover would
-                // lose archiving on this node, but the next backup will
-                // re-write it.
+                // Don't fail the backup over an env file on a non-primary.
+                // Failover would lose archiving on this node, but the next
+                // backup will re-write it.
                 warn!(
                     service_id = service.id,
                     member_id = m.id,
@@ -340,7 +350,7 @@ impl ExternalServiceManager {
         );
 
         let backup_record = self
-            .push_cluster_base_backup(primary, backup_record)
+            .push_cluster_base_backup(primary, &walg_settings, backup_record)
             .await?;
 
         info!(
@@ -617,12 +627,8 @@ mod tests {
         }
     }
 
-    /// A base backup its container never ran leaves a failed row that says
-    /// why, not one that stays `running`.
-    #[tokio::test]
-    async fn a_base_backup_that_could_not_run_marks_its_row_failed() {
-        use sea_orm::{DatabaseBackend, MockDatabase};
-        let record = external_service_backups::Model {
+    fn running_backup() -> external_service_backups::Model {
+        external_service_backups::Model {
             id: 41,
             service_id: 7,
             backup_id: 5,
@@ -640,7 +646,85 @@ mod tests {
             expires_at: None,
             service_name_snapshot: None,
             service_type_snapshot: None,
+        }
+    }
+
+    fn walg_settings() -> ServiceOperation {
+        ServiceOperation::WriteWalgSettings {
+            destination: worker_destination(),
+            walg_prefix: "s3://backups/orders/walg".to_string(),
+        }
+    }
+
+    /// The push reads its destination from the settings file on the primary.
+    /// Without a confirmed write of that file nothing is pushed, or the backup
+    /// would be recorded at a place it did not go to.
+    #[tokio::test]
+    async fn a_base_backup_is_pushed_only_once_its_settings_are_written() {
+        use crate::services::test_support::{control_plane_manager_with_db, service_member_info};
+        use crate::services::test_worker::{
+            TestWorker, DENIED, DONE, HANGS_UP, NO_ROUTE, OPERATION,
         };
+        use sea_orm::{DatabaseBackend, MockDatabase};
+
+        const EXITS_1: (&str, &str) = (
+            "200 OK",
+            r#"{"success":true,"data":{"exit_code":1,"stdout":"","stderr":"disk full"},"error":null}"#,
+        );
+        for (write, pushed) in [
+            (DONE, true),
+            (EXITS_1, false),
+            (HANGS_UP, false),
+            (DENIED, false),
+            (NO_ROUTE, false),
+        ] {
+            let asked = std::sync::atomic::AtomicUsize::new(0);
+            let worker = TestWorker::answering(move |_| {
+                match asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                    0 => write,
+                    _ => DONE,
+                }
+            })
+            .await;
+            let mut mock = MockDatabase::new(DatabaseBackend::Postgres);
+            for _ in 0..if pushed { 2 } else { 1 } {
+                mock = mock
+                    .append_query_results([vec![worker.node.clone()]])
+                    .append_query_results([vec![worker.settings.clone()]]);
+            }
+            let db = std::sync::Arc::new(
+                mock.append_query_results([vec![running_backup()]])
+                    .into_connection(),
+            );
+            let manager = control_plane_manager_with_db(db.clone());
+            let mut primary = service_member_info(1, "pg-1", "primary", "running");
+            primary.node_id = Some(3);
+            let result = manager
+                .push_cluster_base_backup(&primary, &walg_settings(), running_backup())
+                .await;
+            assert_eq!(result.is_ok(), pushed, "{result:?}");
+            assert_eq!(worker.asked(), vec![OPERATION; if pushed { 2 } else { 1 }]);
+            drop(manager);
+            let marked_failed = std::sync::Arc::try_unwrap(db)
+                .expect("the manager released the database")
+                .into_transaction_log()
+                .iter()
+                .flat_map(|transaction| transaction.statements())
+                .any(|statement| {
+                    statement
+                        .sql
+                        .starts_with("UPDATE \"external_service_backups\"")
+                });
+            assert_eq!(marked_failed, !pushed);
+        }
+    }
+
+    /// A base backup its container never ran leaves a failed row that says
+    /// why, not one that stays `running`.
+    #[tokio::test]
+    async fn a_base_backup_that_could_not_run_marks_its_row_failed() {
+        use sea_orm::{DatabaseBackend, MockDatabase};
+        let record = running_backup();
         let db = std::sync::Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results([vec![record.clone()]])
@@ -652,7 +736,7 @@ mod tests {
         let primary =
             crate::services::test_support::service_member_info(1, "pg-1", "primary", "running");
         let error = manager
-            .push_cluster_base_backup(&primary, record)
+            .push_cluster_base_backup(&primary, &walg_settings(), record)
             .await
             .expect_err("nothing ran");
 

@@ -5161,6 +5161,11 @@ export const addClusterMember = <ThrowOnError extends boolean = false>(options: 
  * 2-data-member quorum required for HA. Drops it from the failover monitor,
  * then removes its container and data, deletes the row, and drops the
  * Tier-2 DNS record. Until the monitor confirms the drop its data is kept.
+ *
+ * If the member's node is offline, its container and data are left there and
+ * removed once the node is back and the monitor no longer lists the member. If
+ * the monitor cannot be read either, the member is removed (204) without its
+ * confirmation.
  */
 export const removeClusterMember = <ThrowOnError extends boolean = false>(options: Options<RemoveClusterMemberData, ThrowOnError>): RequestResult<RemoveClusterMemberResponses, RemoveClusterMemberErrors, ThrowOnError> => (options.client ?? client).delete<RemoveClusterMemberResponses, RemoveClusterMemberErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],

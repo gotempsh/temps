@@ -2119,8 +2119,9 @@ export function ServiceDetail() {
           <>
             Drops it from the failover monitor of {service.service.name}, then
             deletes its container, its data volume, and its DNS record. If the
-            monitor does not confirm the drop, its data is kept and it stays
-            listed as being removed: remove it again to finish.
+            monitor does not confirm the drop, its data is kept: remove the
+            member again to finish if it is still listed. On an offline node,
+            the container and its data stay until the node is back.
           </>
         }
         isPending={removeMember.isPending}
