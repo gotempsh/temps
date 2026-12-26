@@ -3,6 +3,7 @@
 
 import {
   getEncryptionStatusOptions,
+  giveUpUnreadableSecretsMutation,
   startDataKeysMutation,
 } from '@/api/client/@tanstack/react-query.gen'
 import { checkStoredSecrets } from '@/api/client/sdk.gen'
@@ -12,6 +13,7 @@ import type {
 } from '@/api/client/types.gen'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
+import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { Progress } from '@/components/ui/progress'
 import { ReadFailure } from '@/components/ui/read-failure'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -20,11 +22,18 @@ import { isForbiddenRead } from '@/lib/read-failure'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { toast } from 'sonner'
-import { Finding, StoredSecretsFindings } from './StoredSecretsFindings'
+import { StartBackupStatus } from './StartBackupStatus'
 import {
+  Finding,
+  type GiveUp,
+  StoredSecretsFindings,
+} from './StoredSecretsFindings'
+import {
+  giveUpQuestion,
   problemDetail,
   refreshInterval,
   storedSecretsSummary,
+  unreadableRows,
   valuesLabel,
 } from './stored-secrets'
 import { UseDataKeysDialog } from './UseDataKeysDialog'
@@ -33,6 +42,7 @@ import { UseDataKeysDialog } from './UseDataKeysDialog'
 export function StoredSecretsCard() {
   const queryClient = useQueryClient()
   const [confirming, setConfirming] = useState(false)
+  const [givingUp, setGivingUp] = useState<GiveUp | null>(null)
   const { data, isLoading, error, refetch } = useQuery({
     ...getEncryptionStatusOptions(),
     refetchInterval: (query) => refreshInterval(query.state.data),
@@ -43,7 +53,11 @@ export function StoredSecretsCard() {
     ...startDataKeysMutation(),
     onSuccess: (next) => {
       queryClient.setQueryData(getEncryptionStatusOptions().queryKey, next)
-      toast.success('Data keys are ready')
+      toast.success(
+        next.state === 'backing_up'
+          ? 'Backing up the database'
+          : 'Data keys are ready'
+      )
     },
     onError: (err, variables) => {
       if (handleSensitiveActionError(err, () => start.mutate(variables))) return
@@ -62,6 +76,26 @@ export function StoredSecretsCard() {
     },
     onError: (err) =>
       toast.error(problemDetail(err) ?? 'Failed to check the stored secrets'),
+  })
+
+  const giveUp = useMutation({
+    ...giveUpUnreadableSecretsMutation(),
+    onSuccess: ({ values }, { body }) => {
+      const rows = unreadableRows([values])
+      toast.success(
+        body.action === 'delete' ? `${rows} deleted` : `${rows} left as is`
+      )
+      void queryClient.invalidateQueries({
+        queryKey: getEncryptionStatusOptions().queryKey,
+      })
+      // What was found before is not up to date any more.
+      if (check.data) check.mutate({ thenStart: false })
+    },
+    onError: (err, variables) => {
+      if (handleSensitiveActionError(err, () => giveUp.mutate(variables)))
+        return
+      toast.error(problemDetail(err) ?? 'Failed to change the stored secrets')
+    },
   })
 
   if (isLoading) {
@@ -90,8 +124,10 @@ export function StoredSecretsCard() {
   return (
     <Card>
       <CardContent className="space-y-4">
-        <StoredSecretsState status={data} />
-        {check.data && !confirming && <CheckResult check={check.data} />}
+        <StoredSecretsState status={data} onGiveUp={setGivingUp} />
+        {check.data && !confirming && (
+          <CheckResult check={check.data} onGiveUp={setGivingUp} />
+        )}
         <div className="flex flex-wrap gap-2">
           {data.state === 'encryption_key' && (
             <Button
@@ -121,13 +157,33 @@ export function StoredSecretsCard() {
             start.mutate({ body })
           }}
         />
+        <ConfirmDialog
+          open={givingUp !== null}
+          onOpenChange={(open) => !open && setGivingUp(null)}
+          {...giveUpQuestion(givingUp)}
+          destructive={givingUp?.action === 'delete'}
+          onConfirm={() => {
+            if (!givingUp) return
+            const { values, action } = givingUp
+            setGivingUp(null)
+            giveUp.mutate({
+              body: { table: values.table, column: values.column, action },
+            })
+          }}
+        />
         {verificationDialog}
       </CardContent>
     </Card>
   )
 }
 
-function StoredSecretsState({ status }: { status: EncryptionStatusResponse }) {
+function StoredSecretsState({
+  status,
+  onGiveUp,
+}: {
+  status: EncryptionStatusResponse
+  onGiveUp: (choice: GiveUp) => void
+}) {
   const summary = storedSecretsSummary(status)
   const found = status.reencryption?.old_format_found
   return (
@@ -146,9 +202,11 @@ function StoredSecretsState({ status }: { status: EncryptionStatusResponse }) {
           aria-label="Secrets encrypted again"
         />
       )}
+      <StartBackupStatus backup={status.backup} />
       <StoredSecretsFindings
         unreadable={status.reencryption?.unreadable}
         unregistered={status.reencryption?.unregistered}
+        onGiveUp={onGiveUp}
       />
       {found && (
         <Finding
@@ -161,7 +219,13 @@ function StoredSecretsState({ status }: { status: EncryptionStatusResponse }) {
   )
 }
 
-function CheckResult({ check }: { check: StoredSecretsCheckResponse }) {
+function CheckResult({
+  check,
+  onGiveUp,
+}: {
+  check: StoredSecretsCheckResponse
+  onGiveUp: (choice: GiveUp) => void
+}) {
   return (
     <div className="space-y-4" role="status">
       {check.every_value_opens && (
@@ -176,7 +240,13 @@ function CheckResult({ check }: { check: StoredSecretsCheckResponse }) {
         oldFormat={check.old_format}
         unregistered={check.unregistered}
         connections={check.other_connections}
+        onGiveUp={onGiveUp}
       />
+      {check.accepted > 0 && (
+        <p className="text-sm text-muted-foreground">
+          {check.accepted} more cannot be read and were accepted as lost.
+        </p>
+      )}
     </div>
   )
 }

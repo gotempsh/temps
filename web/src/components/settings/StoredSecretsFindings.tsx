@@ -6,30 +6,52 @@ import type {
   UnreadableValuesResponse,
 } from '@/api/client/types.gen'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+import { Button } from '@/components/ui/button'
 import { AlertTriangle } from 'lucide-react'
+import type { ReactNode } from 'react'
 import { connectionLabel, unreadableRows, valuesLabel } from './stored-secrets'
 
-/** Stored secrets that need someone, by table, column and row. */
+/** What to do about values in one column that cannot be read. */
+export interface GiveUp {
+  values: UnreadableValuesResponse
+  action: 'accept' | 'delete'
+}
+
+/**
+ * Stored secrets that need someone, by table, column and row. With `onGiveUp`,
+ * the ones that cannot be read can be left as they are or deleted.
+ */
 export function StoredSecretsFindings({
   unreadable = [],
   undecided = [],
   oldFormat = [],
   unregistered = [],
   connections = [],
+  onGiveUp,
 }: {
   unreadable?: UnreadableValuesResponse[]
   undecided?: UnreadableValuesResponse[]
   oldFormat?: UnreadableValuesResponse[]
   unregistered?: string[]
   connections?: OtherConnectionResponse[]
+  onGiveUp?: (choice: GiveUp) => void
 }) {
   return (
     <>
       <Finding
         title={`${unreadableRows(unreadable)} cannot be read`}
-        text="No key of this server opens them where they are stored, or an older Temps encrypted them twice. They are left as they are. Enter them again."
+        text="No key of this server opens them where they are stored, or an older Temps encrypted them twice. Enter the ones you need again."
         lines={unreadable.map(valuesLabel)}
-      />
+      >
+        {onGiveUp &&
+          unreadable.map((values) => (
+            <GiveUpActions
+              key={`${values.table}.${values.column}`}
+              values={values}
+              onGiveUp={onGiveUp}
+            />
+          ))}
+      </Finding>
       <Finding
         title={`${unreadableRows(undecided)} may be unencrypted`}
         text="They do not open, but an early release stored such values unencrypted."
@@ -54,14 +76,51 @@ export function StoredSecretsFindings({
   )
 }
 
+function GiveUpActions({
+  values,
+  onGiveUp,
+}: {
+  values: UnreadableValuesResponse
+  onGiveUp: (choice: GiveUp) => void
+}) {
+  const name = `${values.table}.${values.column}`
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-2">
+      <span className="font-mono text-xs [overflow-wrap:anywhere]">{name}</span>
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        title={`Leave the ones in ${name} as they are`}
+        onClick={() => onGiveUp({ values, action: 'accept' })}
+      >
+        Leave as is
+      </Button>
+      {values.deletable && (
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          title={`Delete the ones in ${name} ${values.deletable}`}
+          onClick={() => onGiveUp({ values, action: 'delete' })}
+        >
+          Delete unused
+        </Button>
+      )}
+    </div>
+  )
+}
+
 export function Finding({
   title,
   text,
   lines,
+  children,
 }: {
   title: string
   text: string
   lines: string[]
+  children?: ReactNode
 }) {
   if (lines.length === 0) return null
   return (
@@ -77,6 +136,7 @@ export function Finding({
             </li>
           ))}
         </ul>
+        {children}
       </AlertDescription>
     </Alert>
   )

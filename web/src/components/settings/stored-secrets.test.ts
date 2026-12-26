@@ -2,9 +2,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, test } from 'bun:test'
-import type { EncryptionStatusResponse } from '@/api/client/types.gen'
+import type {
+  EncryptionStatusResponse,
+  StartBackupResponse,
+} from '@/api/client/types.gen'
 import {
+  backupKeptUntil,
   connectionLabel,
+  giveUpQuestion,
   neededConfirmations,
   problemDetail,
   refreshInterval,
@@ -34,6 +39,7 @@ const reencrypting = (pass: number, columns: number, columnsDone: number) =>
       reencrypted: 5,
       unreadable: [],
       unregistered: [],
+      accepted: 0,
     },
   })
 
@@ -72,6 +78,7 @@ test('the page looks again only while something changes', () => {
   expect(refreshInterval(undefined)).toBe(false)
   expect(refreshInterval(status({}))).toBe(false)
   expect(refreshInterval(status({ state: 'starting' }))).toBe(10_000)
+  expect(refreshInterval(status({ state: 'backing_up' }))).toBe(3_000)
   expect(refreshInterval(reencrypting(1, 1, 0))).toBe(10_000)
   expect(refreshInterval(status({ state: 'data_keys' }))).toBe(false)
 })
@@ -106,7 +113,7 @@ test('a connection without a name says so', () => {
   )
 })
 
-test('a backup is always confirmed, and everything found by name', () => {
+test('a backup is confirmed only where Temps makes none, and everything found by name', () => {
   const clean = {
     every_value_opens: true,
     columns: 70,
@@ -116,11 +123,14 @@ test('a backup is always confirmed, and everything found by name', () => {
     undecided: [],
     unregistered: [],
     other_connections: [],
+    accepted: 0,
+    backup: { automatic: true, fits: true },
   }
-  expect(neededConfirmations(clean)).toEqual(['backup_taken'])
+  expect(neededConfirmations(clean)).toEqual([])
   expect(
     neededConfirmations({
       ...clean,
+      backup: { automatic: false, fits: false },
       every_value_opens: false,
       unregistered: ['outside_table.token'],
       other_connections: [{ pid: 42, application_name: '' }],
@@ -138,4 +148,38 @@ test('a problem without a readable detail has none', () => {
   for (const error of [undefined, 'text', {}, { detail: 5 }]) {
     expect(problemDetail(error)).toBeUndefined()
   }
+})
+
+test('a backup says how long it is kept', () => {
+  const backup: StartBackupResponse = {
+    state: 'kept',
+    started_at: '2026-01-01T00:00:00Z',
+    host: 'server-1',
+    path: '/data/backups/data-keys/a.dump',
+  }
+  expect(backupKeptUntil(backup)).toContain('a week after')
+  expect(backupKeptUntil(backup)).toContain('server-1')
+  const at = '2026-01-09T12:00:00Z'
+  expect(backupKeptUntil({ ...backup, deleted_after: at })).toContain(
+    new Date(at).toLocaleDateString()
+  )
+  expect(backupKeptUntil({ ...backup, state: 'deleted' })).toContain('Deleted')
+})
+
+test('giving up names the column, and deleting says what goes', () => {
+  const values = {
+    table: 'analytics_identity_salts',
+    column: 'salt',
+    rows: 2,
+    row_ids: ['a', 'b'],
+    deletable: 'of past days',
+  }
+  const remove = giveUpQuestion({ values, action: 'delete' })
+  expect(remove.description).toContain(
+    'analytics_identity_salts.salt of past days'
+  )
+  expect(remove.confirmLabel).toBe('Delete')
+  expect(giveUpQuestion({ values, action: 'accept' }).description).toContain(
+    '2 secrets in analytics_identity_salts.salt'
+  )
 })

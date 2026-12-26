@@ -4,9 +4,12 @@
 import type {
   EncryptionStatusResponse,
   OtherConnectionResponse,
+  StartBackupPlanResponse,
+  StartBackupResponse,
   StoredSecretsCheckResponse,
   UnreadableValuesResponse,
 } from '@/api/client/types.gen'
+import { formatBytesDecimal } from '@/lib/server-monitoring'
 
 export interface StoredSecretsSummary {
   title: string
@@ -24,6 +27,12 @@ export function storedSecretsSummary(
         title: 'Encrypted with this server’s encryption key',
         detail:
           'Data keys let you replace that key, or keep it in a service such as Vault.',
+      }
+    case 'backing_up':
+      return {
+        title: 'Backing up the database',
+        detail:
+          'Data keys start once the backup is checked. Everything keeps working meanwhile.',
       }
     case 'starting':
       return {
@@ -68,9 +77,41 @@ export function storedSecretsSummary(
 export function refreshInterval(
   status: EncryptionStatusResponse | undefined
 ): number | false {
-  return status?.state === 'starting' || status?.state === 'reencrypting'
-    ? 10_000
-    : false
+  switch (status?.state) {
+    case 'backing_up':
+      return 3_000
+    case 'starting':
+    case 'reencrypting':
+      return 10_000
+    default:
+      return false
+  }
+}
+
+/** How long the backup from before data keys stays, or since when it is gone. */
+export function backupKeptUntil(backup: StartBackupResponse): string {
+  const on = (at: string) => new Date(at).toLocaleDateString()
+  switch (backup.state) {
+    case 'running':
+      return 'Being made and compared with the database.'
+    case 'failed':
+      return 'Not made.'
+    case 'deleted':
+      return 'Deleted, because every secret was encrypted again and checked.'
+    case 'kept':
+      return backup.deleted_after
+        ? `On ${backup.host}. Temps deletes it on ${on(backup.deleted_after)}.`
+        : `On ${backup.host}. Temps deletes it a week after every secret is encrypted again. It opens only with the encryption key of this server.`
+  }
+}
+
+/** What the backup takes, before anybody asks for it. */
+export function backupNeeds(plan: StartBackupPlanResponse): string {
+  if (!plan.automatic) {
+    return `Temps cannot make the backup here${plan.problem ? `: ${plan.problem}` : ''}.`
+  }
+  if (!plan.fits) return plan.problem ?? 'There is no room for the backup.'
+  return `Temps first backs up the database to ${plan.directory} and checks it. That needs at most ${formatBytesDecimal(plan.needed_bytes)}; ${formatBytesDecimal(plan.free_bytes)} are free.`
 }
 
 /** `table.column: ids`, and how many rows more there are than ids. */
@@ -95,11 +136,11 @@ export type Confirmation =
   | 'accept_unregistered'
   | 'accept_other_connections'
 
-/** What `check` asks to be confirmed; a backup always is. */
+/** What `check` asks to be confirmed; a backup only where Temps makes none. */
 export function neededConfirmations(
   check: StoredSecretsCheckResponse
 ): Confirmation[] {
-  const needed: Confirmation[] = ['backup_taken']
+  const needed: Confirmation[] = check.backup.automatic ? [] : ['backup_taken']
   if (!check.every_value_opens) needed.push('accept_unreadable')
   if (check.unregistered.length > 0) needed.push('accept_unregistered')
   if (check.other_connections.length > 0)
@@ -118,4 +159,27 @@ export function problemDetail(error: unknown): string | undefined {
     return typeof detail === 'string' ? detail : undefined
   }
   return undefined
+}
+
+/** What is asked before values are given up. */
+export function giveUpQuestion(
+  choice: {
+    values: UnreadableValuesResponse
+    action: 'accept' | 'delete'
+  } | null
+): { title: string; description: string; confirmLabel: string } {
+  if (!choice) return { title: '', description: '', confirmLabel: '' }
+  const { values, action } = choice
+  const name = `${values.table}.${values.column}`
+  return action === 'delete'
+    ? {
+        title: 'Delete unused secrets?',
+        description: `Temps deletes the rows in ${name} ${values.deletable ?? ''} that no key opens. This cannot be undone.`,
+        confirmLabel: 'Delete',
+      }
+    : {
+        title: 'Leave these secrets as they are?',
+        description: `${unreadableRows([values])} in ${name} cannot be read. They stay in the database and are not reported any more. A new value in the same place is checked again.`,
+        confirmLabel: 'Leave as is',
+      }
 }

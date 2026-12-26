@@ -18,7 +18,11 @@ import {
 import { Label } from '@/components/ui/label'
 import { useId, useState } from 'react'
 import { StoredSecretsFindings } from './StoredSecretsFindings'
-import { type Confirmation, neededConfirmations } from './stored-secrets'
+import {
+  backupNeeds,
+  type Confirmation,
+  neededConfirmations,
+} from './stored-secrets'
 
 const LABELS: Record<Confirmation, string> = {
   backup_taken: 'I have a backup of the database and the encryption key',
@@ -28,8 +32,8 @@ const LABELS: Record<Confirmation, string> = {
 }
 
 /**
- * Asks for a backup, and for everything `check` found by name. There is no way
- * back afterwards, so nothing is confirmed beforehand. Give it a new `key` for
+ * Says what the backup takes, and asks for everything `check` found by name. There
+ * is no way back afterwards, so nothing is confirmed beforehand. Give it a new `key` for
  * each check: what was ticked belongs to what was shown.
  */
 export function UseDataKeysDialog({
@@ -49,7 +53,9 @@ export function UseDataKeysDialog({
   )
   const needed = check ? neededConfirmations(check) : []
   const complete =
-    check !== undefined && needed.every((item) => confirmed.has(item))
+    check !== undefined &&
+    (check.backup.fits || !check.backup.automatic) &&
+    needed.every((item) => confirmed.has(item))
 
   const toggle = (item: Confirmation, on: boolean) => {
     const next = new Set(confirmed)
@@ -70,6 +76,9 @@ export function UseDataKeysDialog({
         </DialogHeader>
         {check && (
           <div className="min-w-0 space-y-4">
+            <p className="text-sm [overflow-wrap:anywhere]">
+              {backupNeeds(check.backup)}
+            </p>
             <StoredSecretsFindings
               unreadable={check.unreadable}
               undecided={check.undecided}

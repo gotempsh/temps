@@ -13,6 +13,7 @@ import { checkStoredSecrets, getEncryptionStatus } from '../../api/sdk.gen.js'
 import type {
   EncryptionStatusResponse,
   OtherConnectionResponse,
+  StartBackupResponse,
   StoredSecretsCheckResponse,
   UnreadableValuesResponse,
 } from '../../api/types.gen.js'
@@ -29,6 +30,8 @@ export function describeState(status: EncryptionStatusResponse): string {
   switch (status.state) {
     case 'encryption_key':
       return "encrypted with this server's encryption key"
+    case 'backing_up':
+      return "encrypted with this server's encryption key; the database is being backed up before data keys start"
     case 'starting':
       return 'data keys are ready; new secrets use them within ten minutes'
     case 'reencrypting': {
@@ -40,6 +43,20 @@ export function describeState(status: EncryptionStatusResponse): string {
       return 'encrypted with data keys, except for the ones listed'
     case 'data_keys':
       return 'encrypted with data keys'
+  }
+}
+
+/** Where the backup from before data keys is, and until when. */
+export function describeBackup(backup: StartBackupResponse): string {
+  switch (backup.state) {
+    case 'running':
+      return `being made: ${backup.path}`
+    case 'failed':
+      return `failed, and nothing was changed: ${backup.problem ?? 'no reason is known'}`
+    case 'kept':
+      return `${backup.path} on ${backup.host}, deleted ${backup.deleted_after ? `after ${backup.deleted_after}` : 'a week after every secret is encrypted again'}`
+    case 'deleted':
+      return 'deleted, because every secret was encrypted again and checked'
   }
 }
 
@@ -79,6 +96,8 @@ async function storedSecretsAction(options: StoredSecretsOptions): Promise<void>
   newline()
   keyValue('Stored secrets', describeState(status))
   keyValue('Key provider', status.key_ref)
+  if (status.backup) keyValue('Backup from before', describeBackup(status.backup))
+  printAccepted(status.reencryption?.accepted ?? 0)
   printUnreadable(status.reencryption?.unreadable ?? [])
   printUnregistered(status.reencryption?.unregistered ?? [])
   const found = status.reencryption?.old_format_found
@@ -114,6 +133,7 @@ function printCheck(check: StoredSecretsCheckResponse): void {
   newline()
   if (check.every_value_opens) success(`Every known stored secret opens: ${check.rows} rows in ${check.columns} columns`)
   printUnreadable(check.unreadable)
+  printAccepted(check.accepted)
   printList(
     'These do not open, but an early release stored such values unencrypted, so they may be fine:',
     check.undecided.map(describeValues),
@@ -128,7 +148,14 @@ function printCheck(check: StoredSecretsCheckResponse): void {
 }
 
 function printUnreadable(unreadable: UnreadableValuesResponse[]): void {
-  printList('These cannot be read, so they were left as they are. Enter them again:', unreadable.map(describeValues))
+  printList(
+    'These cannot be read. Enter the ones you need again; an administrator can accept or delete the rest in the console, under Settings > Security > Stored secrets:',
+    unreadable.map(describeValues),
+  )
+}
+
+function printAccepted(accepted: number): void {
+  if (accepted > 0) info(`${accepted} secrets cannot be read and were accepted as lost`)
 }
 
 function printUnregistered(columns: string[]): void {

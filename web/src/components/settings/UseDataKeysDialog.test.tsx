@@ -22,6 +22,14 @@ const clean: StoredSecretsCheckResponse = {
   undecided: [],
   unregistered: [],
   other_connections: [],
+  accepted: 0,
+  backup: {
+    automatic: true,
+    fits: true,
+    directory: '/data/backups/data-keys',
+    needed_bytes: 900_000_000,
+    free_bytes: 5_000_000_000,
+  },
 }
 
 function show(check: StoredSecretsCheckResponse) {
@@ -40,8 +48,32 @@ function show(check: StoredSecretsCheckResponse) {
   return { onConfirm, start }
 }
 
-test('starts only after a backup is confirmed', () => {
+test('says what the backup takes and asks for nothing else', () => {
   const { onConfirm, start } = show(clean)
+  const text = document.body.textContent
+  expect(text).toContain('/data/backups/data-keys')
+  expect(text).toContain('at most 900 MB; 5.00 GB are free')
+  expect(screen.queryAllByRole('checkbox')).toHaveLength(0)
+  fireEvent.click(start)
+  expect(onConfirm.mock.calls).toEqual([[{}]])
+})
+
+test('does not start without room for the backup, and says so', () => {
+  const problem = 'the backup needs about 900 MB and 300 MB are free'
+  const { start } = show({
+    ...clean,
+    backup: { ...clean.backup, fits: false, problem },
+  })
+  expect(document.body.textContent).toContain(problem)
+  expect(start.disabled).toBe(true)
+})
+
+test('where Temps cannot make a backup, one is confirmed', () => {
+  const { onConfirm, start } = show({
+    ...clean,
+    backup: { automatic: false, fits: false, problem: 'no pg_dump' },
+  })
+  expect(document.body.textContent).toContain('no pg_dump')
   expect(start.disabled).toBe(true)
   fireEvent.click(screen.getByRole('checkbox', { name: /backup/ }))
   expect(start.disabled).toBe(false)
@@ -64,7 +96,7 @@ test('everything the check found is shown and accepted by itself', () => {
   expect(text).toContain('outside_table.token')
   expect(text).toContain('unnamed (process 42)')
   const boxes = screen.getAllByRole('checkbox')
-  expect(boxes).toHaveLength(4)
+  expect(boxes).toHaveLength(3)
   for (const box of boxes) {
     expect(start.disabled).toBe(true)
     fireEvent.click(box)
@@ -73,7 +105,6 @@ test('everything the check found is shown and accepted by itself', () => {
   expect(onConfirm.mock.calls).toEqual([
     [
       {
-        backup_taken: true,
         accept_unreadable: true,
         accept_unregistered: true,
         accept_other_connections: true,

@@ -5,7 +5,7 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import type { EncryptionStatusResponse, StoredSecretsCheckResponse } from '../../api/types.gen.js'
 import { runWithApi } from '../../lib/mock-api.js'
 import { registerSettingsCommands } from './index.js'
-import { describeConnection, describeState, describeValues } from './stored-secrets.js'
+import { describeBackup, describeConnection, describeState, describeValues } from './stored-secrets.js'
 
 const before: EncryptionStatusResponse = { key_provider: 'local', key_ref: 'local:0a1b2c3d', state: 'encryption_key' }
 const during: EncryptionStatusResponse = {
@@ -21,6 +21,13 @@ const during: EncryptionStatusResponse = {
     reencrypted: 80,
     unreadable: [{ table: 'dns_providers', column: 'credentials', rows: 1, row_ids: ['7'] }],
     unregistered: ['outside_table.token'],
+    accepted: 4,
+  },
+  backup: {
+    state: 'kept',
+    started_at: '2026-01-01T00:00:00Z',
+    host: 'server-1',
+    path: '/data/backups/data-keys/a.dump',
   },
 }
 const clean: StoredSecretsCheckResponse = {
@@ -32,6 +39,8 @@ const clean: StoredSecretsCheckResponse = {
   undecided: [],
   unregistered: [],
   other_connections: [],
+  accepted: 0,
+  backup: { automatic: true, fits: true },
 }
 const routes = {
   'GET /settings/encryption': during,
@@ -51,6 +60,8 @@ describe('temps settings stored-secrets', () => {
     expect(run.stdout).toContain('local:0a1b2c3d')
     expect(run.stdout).toContain('dns_providers.credentials: 7')
     expect(run.stdout).toContain('outside_table.token')
+    expect(run.stdout).toContain('/data/backups/data-keys/a.dump on server-1')
+    expect(run.stdout).toContain('4 secrets cannot be read and were accepted')
   })
 
   test('says where the switch to data keys is, while there is one to make', async () => {
@@ -99,6 +110,15 @@ describe('temps settings stored-secrets', () => {
 
 test('unfinished work is not described as done', () => {
   expect(describeState({ ...before, state: 'incomplete' })).toContain('except')
+})
+
+test('a backup says where it is, why it failed, or that it is gone', () => {
+  const backup = during.backup!
+  expect(describeBackup({ ...backup, state: 'running' })).toContain('being made')
+  expect(describeBackup({ ...backup, state: 'failed', problem: 'the disk is full' })).toContain('nothing was changed: the disk is full')
+  expect(describeBackup({ ...backup, deleted_after: '2026-01-09T00:00:00Z' })).toContain('after 2026-01-09')
+  expect(describeBackup({ ...backup, state: 'deleted' })).toContain('deleted')
+  expect(describeState({ ...before, state: 'backing_up' })).toContain('backed up')
 })
 
 test('rows beyond the named ones are counted', () => {

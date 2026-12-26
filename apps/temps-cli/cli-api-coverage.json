@@ -249,9 +249,10 @@
       ]
     },
     {
-      "reason": "Starting data keys cannot be undone and needs a signed-in browser session with a recently verified second factor; API keys and CLI tokens are refused by design. `temps settings stored-secrets` shows the state and, with `--check`, opens every stored secret.",
+      "reason": "Starting data keys and giving up stored secrets that cannot be read cannot be undone, and need a signed-in browser session with a recently verified second factor; API keys and CLI tokens are refused by design. `temps settings stored-secrets` shows the state and, with `--check`, opens every stored secret.",
       "entries": [
-        "POST /settings/encryption/data-keys"
+        "POST /settings/encryption/data-keys",
+        "POST /settings/encryption/unreadable"
       ]
     }
   ]
