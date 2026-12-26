@@ -102691,7 +102691,7 @@ export type SetEnvironmentPostgresLoginErrors = {
      */
     404: unknown;
     /**
-     * A linked database is shared with another environment or project
+     * A linked database is shared with another environment or project, or its service is older than PostgreSQL 16
      */
     409: unknown;
     /**

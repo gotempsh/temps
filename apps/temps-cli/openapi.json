@@ -194077,7 +194077,7 @@
             "description": "Environment not found in this project"
           },
           "409": {
-            "description": "A linked database is shared with another environment or project"
+            "description": "A linked database is shared with another environment or project, or its service is older than PostgreSQL 16"
           },
           "500": {
             "description": "Internal server error"
