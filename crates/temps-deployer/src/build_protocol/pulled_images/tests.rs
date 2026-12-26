@@ -50,6 +50,45 @@ fn a_file_docker_may_read_differently_names_no_image_for_certain() {
     }
 }
 
+/// Docker 29.5 (BuildKit 0.30) looks up `evil:1` for each of these, and it is
+/// listed with the credentials of its registry.
+#[test]
+fn a_dollar_that_starts_no_name_and_quoted_braces_are_plain_text() {
+    for value in [
+        "5$",
+        "\"5$\"",
+        "$.",
+        "$/",
+        "$:x",
+        "$=",
+        "$'a'",
+        "${X:-5$}",
+        // Neither opens a reference, so the first `}` ends the word.
+        "${X+\\${a}b}",
+        "${X+'${'}b}",
+        "${X+{a}b}",
+    ] {
+        let dockerfile = format!("ARG M={value}\nARG I=${{M:+evil:1}}\nFROM ${{I:-good}}\n");
+        assert_eq!(
+            images(&dockerfile, &[]).all(),
+            Ok(set(&["evil:1"])),
+            "{value}"
+        );
+    }
+    // A quoted or escaped `}` does not end it, and a nested reference's own
+    // does not either.
+    for value in ["${X+'}'b}", "${X+\"}\"b}", "${X+\\}b}", "${X+${Y:-a}b}"] {
+        let dockerfile = format!("ARG M={value}\nFROM ${{M:-evil:1}}\n");
+        assert_eq!(
+            images(&dockerfile, &[]).all(),
+            Ok(set(&["evil:1"])),
+            "{value}"
+        );
+    }
+    // Docker refuses the name.
+    assert!(images("FROM evil:1$\n", &[]).all().is_err());
+}
+
 /// Docker 29.5 (BuildKit 0.30) looks up `evil:1` for each of these.
 #[test]
 fn an_image_docker_pulls_is_named_or_said_to_be_unknown() {

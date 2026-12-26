@@ -94,6 +94,10 @@ const MAX_EXPANDED_VALUE_BYTES: usize = 64 * 1024;
 /// bounds the copying as well as the memory.
 const MAX_EXPANDED_TOTAL_BYTES: usize = 1024 * 1024;
 
+/// The characters that make a parameter of the `$` before them (`$?`), next to
+/// digits and names.
+const SPECIAL_PARAMETERS: [char; 7] = ['@', '*', '#', '?', '-', '$', '!'];
+
 /// Deepest `${A:-${B:-...}}` nesting that is followed. Each level recurses.
 const MAX_REFERENCE_DEPTH: usize = 16;
 
@@ -706,24 +710,29 @@ impl Expander {
         word: &str,
         lookup: &dyn Fn(&str) -> Lookup,
     ) -> Result<String, ExpandError> {
-        self.expand_nested(word, 0, lookup)
+        if word.len() > MAX_EXPANDED_VALUE_BYTES {
+            return Err(ExpandError::OverLimit);
+        }
+        self.expand_until(&mut word.chars().peekable(), None, 0, lookup)
     }
 
-    /// [`Self::expand`] for a word inside `depth` enclosing `${...}`.
-    fn expand_nested(
+    /// [`Self::expand`] up to the first `end` that is neither quoted, escaped
+    /// nor part of a reference, for a word inside `depth` enclosing `${...}`.
+    fn expand_until(
         &mut self,
-        word: &str,
+        chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+        end: Option<char>,
         depth: usize,
         lookup: &dyn Fn(&str) -> Lookup,
     ) -> Result<String, ExpandError> {
-        if depth > MAX_REFERENCE_DEPTH || word.len() > MAX_EXPANDED_VALUE_BYTES {
+        if depth > MAX_REFERENCE_DEPTH {
             return Err(ExpandError::OverLimit);
         }
         let mut out = String::new();
-        let mut chars = word.chars().peekable();
         let mut quote: Option<char> = None;
         while let Some(ch) = chars.next() {
             match (quote, ch) {
+                (None, _) if Some(ch) == end => return Ok(out),
                 (Some('\''), '\'') | (Some('"'), '"') => quote = None,
                 (Some('\''), _) => self.push(&mut out, ch)?,
                 (None, '\'' | '"') => quote = Some(ch),
@@ -731,19 +740,20 @@ impl Expander {
                     let escaped = chars.next().ok_or(ExpandError::Unreadable)?;
                     self.push(&mut out, escaped)?;
                 }
-                (_, '$') => self.expand_reference(&mut out, &mut chars, depth, lookup)?,
+                (_, '$') => self.expand_reference(&mut out, chars, depth, lookup)?,
                 _ => self.push(&mut out, ch)?,
             }
         }
-        match quote {
-            None => Ok(out),
-            Some(_) => Err(ExpandError::Unreadable),
+        match (quote, end) {
+            (None, None) => Ok(out),
+            _ => Err(ExpandError::Unreadable),
         }
     }
 
     /// Append the value of the reference after a `$`: `$NAME`, `${NAME}`,
     /// `${NAME:-word}`, `${NAME-word}`, `${NAME:+word}` or `${NAME+word}`.
-    /// What Docker reads after any other `$` (`$1`, `$?`, `$é`) is not modelled.
+    /// A `$` before anything that cannot start a name is a plain `$`, and what
+    /// Docker reads after the rest (`$1`, `$?`, `$é`) is not modelled.
     fn expand_reference(
         &mut self,
         out: &mut String,
@@ -757,9 +767,16 @@ impl Expander {
         while let Some(ch) = chars.next_if(is_name) {
             name.push(ch);
         }
+        let next = chars.peek().copied();
+        if name.is_empty()
+            && !braced
+            && next.is_none_or(|ch| ch.is_ascii() && !SPECIAL_PARAMETERS.contains(&ch))
+        {
+            return self.push(out, '$');
+        }
         if name.is_empty()
             || name.starts_with(|ch: char| ch.is_ascii_digit())
-            || chars.peek().is_some_and(|ch| !ch.is_ascii())
+            || next.is_some_and(|ch| !ch.is_ascii())
         {
             return Err(ExpandError::Unreadable);
         }
@@ -772,30 +789,9 @@ impl Expander {
             operator @ ('-' | '+') => operator,
             _ => return Err(ExpandError::Unreadable),
         };
-        // The word runs to the matching `}`; nested references are expanded.
-        // It is part of an expanded word, so it is no longer than one.
-        let mut word = String::new();
-        let mut braces = 0_usize;
-        loop {
-            let ch = chars.next().ok_or(ExpandError::Unreadable)?;
-            if ch == self.escape {
-                word.push(ch);
-                word.push(chars.next().ok_or(ExpandError::Unreadable)?);
-                continue;
-            }
-            match ch {
-                '{' if word.ends_with('$') => braces += 1,
-                // Docker ends the word at the first `}` even so.
-                '{' => return Err(ExpandError::Unreadable),
-                '}' if braces == 0 => break,
-                '}' => braces -= 1,
-                _ => {}
-            }
-            word.push(ch);
-        }
         // Expanded even when it is not used, as BuildKit does, so it counts
         // towards the limits either way.
-        let word = self.expand_nested(&word, depth + 1, lookup)?;
+        let word = self.expand_until(chars, Some('}'), depth + 1, lookup)?;
         // `:-`/`:+` treat an empty value like an unset one; `-`/`+` do not.
         let value = match lookup(&name) {
             Lookup::Unknown => return self.push(out, UNKNOWN),
