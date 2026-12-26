@@ -993,6 +993,7 @@ impl ExternalService for PostgresService {
                 None,
                 s3_source,
                 service_config,
+                true,
                 &crate::externalsvc::NoopRestoreGate,
             )
             .await
@@ -1001,7 +1002,7 @@ impl ExternalService for PostgresService {
 
     /// Both restore paths pass the gate before the first write: WAL-G fetches
     /// into `restore_temp` while the server keeps running, and a logical dump
-    /// is opened and its start checked before any of it is applied.
+    /// is read whole and checked before any of it is applied.
     fn defers_target_writes(&self, _backup_location: &str) -> bool {
         true
     }
@@ -1041,6 +1042,7 @@ impl ExternalService for PostgresService {
                 ctx.backup.size_bytes,
                 ctx.s3_source,
                 ctx.source_config,
+                true,
                 ctx.gate,
             )
             .await
@@ -1507,6 +1509,7 @@ impl ExternalService for PostgresService {
                     ctx.backup.size_bytes,
                     ctx.s3_source,
                     new_service_config,
+                    false,
                     ctx.gate,
                 )
                 .await?;

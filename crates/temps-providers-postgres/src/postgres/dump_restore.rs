@@ -3,12 +3,13 @@
 
 //! Restoring managed PostgreSQL from a `pg_dumpall` or `pg_dump` backup.
 //!
-//! The backup is requested from S3 once and streamed into the container's
-//! `psql` or `pg_restore`, which decompresses it on the way: nothing the size
-//! of the dump is stored in the host's temporary directory (often in memory),
-//! on a disk or in Docker's logs. Only the start of it ([`HEAD_LIMIT`]) is
-//! held and checked before the target is written to, so damage further in is
-//! found once the restore reaches it, and fails it.
+//! The backup is streamed from S3 into the container's `psql` or `pg_restore`,
+//! which decompresses it on the way: nothing the size of the dump is stored in
+//! the host's temporary directory (often in memory), on a disk or in Docker's
+//! logs. Before a service that holds data is written to, the whole backup is
+//! read once and checked, so a damaged one is refused while the current
+//! databases are still there. For a new service only the start of it
+//! ([`HEAD_LIMIT`]) is: damage further in fails the restore that reaches it.
 
 use super::*;
 use crate::dump_filter::{is_cluster_dump, PG_DUMPALL_RESTORE_FILTER_AWK};
@@ -97,7 +98,7 @@ impl DumpReadError {
     }
 }
 
-/// A backup being read from S3, once. A connection that drops (a store closes
+/// A backup being read from S3. A connection that drops (a store closes
 /// one that is idle while PostgreSQL builds an index) is continued from the
 /// next byte, only if the object is still the same.
 struct DumpObject {
@@ -113,18 +114,33 @@ struct DumpObject {
 }
 
 impl DumpObject {
+    /// Request the backup, and refuse one that has another size than was
+    /// recorded, or another ETag than `etag`.
     async fn open(
         client: &aws_sdk_s3::Client,
         bucket: &str,
         key: &str,
         recorded_size: Option<i64>,
+        etag: Option<&str>,
     ) -> Result<Self, DumpReadError> {
-        let response = get_from(client, bucket, key, 0, None).await?;
+        // Some backups are recorded with 0 for an unknown size.
+        let recorded_size = recorded_size.filter(|size| *size > 0);
+        let response = get_from(client, bucket, key, 0, etag).await?;
         // A proxy that sends the object in chunks leaves its length out.
         let size = response
             .content_length()
             .or(recorded_size)
             .and_then(|size| u64::try_from(size).ok());
+        if let (Some(recorded), Some(actual)) = (recorded_size, size) {
+            if !is_recorded_size(actual, recorded) {
+                return Err(DumpReadError::SizeMismatch {
+                    bucket: bucket.to_string(),
+                    key: key.to_string(),
+                    actual,
+                    recorded,
+                });
+            }
+        }
         Ok(Self {
             client: client.clone(),
             bucket: bucket.to_string(),
@@ -142,7 +158,8 @@ impl DumpObject {
         let chunk = match read_chunk(&mut self.body).await {
             Ok(Some(chunk)) => chunk,
             Ok(None) if whole || self.size.is_none() => return Ok(None),
-            Err(_) if whole => return Ok(None),
+            // Not known to be the end: there may be more than was recorded.
+            Err(reason) if whole => return Err(self.failed(reason)),
             interrupted => {
                 let reason = interrupted.err().unwrap_or_else(ended_early);
                 warn!(
@@ -175,10 +192,6 @@ impl DumpObject {
             ));
         }
         let response = get_from(&self.client, &self.bucket, &self.key, self.read, etag).await?;
-        // Not every store repeats the ETag here; `If-Match` was sent anyway.
-        if matches!((response.e_tag(), etag), (Some(now), Some(before)) if now != before) {
-            return Err(self.changed("the object was replaced meanwhile".to_string()));
-        }
         let range = response.content_range().unwrap_or_default();
         if self.read > 0 && !range.starts_with(&format!("bytes {}-", self.read)) {
             return Err(self.changed(format!("the store answered with the range '{range}'")));
@@ -187,13 +200,25 @@ impl DumpObject {
         let chunk = read_chunk(&mut body)
             .await
             .and_then(|chunk| chunk.ok_or_else(ended_early))
-            .map_err(|reason| DumpReadError::Read {
-                bucket: self.bucket.clone(),
-                key: self.key.clone(),
-                read: self.read,
-                reason,
-            })?;
+            .map_err(|reason| self.failed(reason))?;
         Ok((body, chunk))
+    }
+
+    fn failed(&self, reason: String) -> DumpReadError {
+        DumpReadError::Read {
+            bucket: self.bucket.clone(),
+            key: self.key.clone(),
+            read: self.read,
+            reason,
+        }
+    }
+
+    fn damaged(&self, error: std::io::Error) -> DumpReadError {
+        DumpReadError::Damaged {
+            bucket: self.bucket.clone(),
+            key: self.key.clone(),
+            reason: error.to_string(),
+        }
     }
 
     fn changed(&self, reason: String) -> DumpReadError {
@@ -212,6 +237,7 @@ fn resume_retries() -> RetryConfig {
     RetryConfig::new(36).with_max_delay(Duration::from_secs(60))
 }
 
+/// Request the object from `offset` on, only if it still has `etag`.
 async fn get_from(
     client: &aws_sdk_s3::Client,
     bucket: &str,
@@ -232,15 +258,20 @@ async fn get_from(
         reason,
         retryable,
     };
+    let replaced = || DumpReadError::Changed {
+        bucket: bucket.to_string(),
+        key: key.to_string(),
+        offset,
+        reason: "the object was replaced meanwhile".to_string(),
+    };
     match tokio::time::timeout(S3_READ_TIMEOUT, request.send()).await {
-        Ok(Ok(response)) => Ok(response),
+        // Not every store honours `If-Match`, or repeats the ETag for a part.
+        Ok(Ok(response)) => match (response.e_tag(), etag) {
+            (Some(now), Some(before)) if now != before => Err(replaced()),
+            _ => Ok(response),
+        },
         Ok(Err(error)) => match error.raw_response().map(|raw| raw.status().as_u16()) {
-            Some(412) => Err(DumpReadError::Changed {
-                bucket: bucket.to_string(),
-                key: key.to_string(),
-                offset,
-                reason: "the object was replaced meanwhile".to_string(),
-            }),
+            Some(412) => Err(replaced()),
             status => Err(failed(
                 DisplayErrorContext(&error).to_string(),
                 !matches!(status, Some(400..=407 | 409..=428 | 430..=499)),
@@ -275,44 +306,52 @@ struct DumpHead {
     project_logins: bool,
 }
 
-/// Open the backup and check what can be checked before the target is
-/// touched: its size, and that it starts as (or, when it fits in
-/// [`HEAD_LIMIT`], is) a gzip file.
+/// Read the whole backup, keeping none of it, and check that it is a complete
+/// gzip file. Returns its size and ETag, for [`open_dump`] to open the same
+/// one: a store that sends no ETag leaves only the size to tell.
+async fn check_dump(
+    client: &aws_sdk_s3::Client,
+    bucket: &str,
+    key: &str,
+    recorded_size: Option<i64>,
+) -> Result<(Option<i64>, Option<String>), DumpReadError> {
+    let mut object = DumpObject::open(client, bucket, key, recorded_size, None).await?;
+    let mut decoder = MultiGzDecoder::new(std::io::sink());
+    while let Some(chunk) = object.next().await? {
+        decoder
+            .write_all(&chunk)
+            .map_err(|error| object.damaged(error))?;
+    }
+    decoder
+        .try_finish()
+        .map_err(|error| object.damaged(error))?;
+    Ok((i64::try_from(object.read).ok(), object.etag))
+}
+
+/// Open the backup and check its size, and that it starts as (or, when it
+/// fits in [`HEAD_LIMIT`], is) a gzip file.
 async fn open_dump(
     client: &aws_sdk_s3::Client,
     bucket: &str,
     key: &str,
     recorded_size: Option<i64>,
+    etag: Option<&str>,
 ) -> Result<(DumpObject, DumpHead), DumpReadError> {
-    // Some backups are recorded with 0 for an unknown size.
-    let recorded_size = recorded_size.filter(|size| *size > 0);
-    let mut object = DumpObject::open(client, bucket, key, recorded_size).await?;
-    if let (Some(recorded), Some(actual)) = (recorded_size, object.size) {
-        if !is_recorded_size(actual, recorded) {
-            return Err(DumpReadError::SizeMismatch {
-                bucket: bucket.to_string(),
-                key: key.to_string(),
-                actual,
-                recorded,
-            });
-        }
-    }
-
-    let damaged = |error: std::io::Error| DumpReadError::Damaged {
-        bucket: bucket.to_string(),
-        key: key.to_string(),
-        reason: error.to_string(),
-    };
+    let mut object = DumpObject::open(client, bucket, key, recorded_size, etag).await?;
     let mut decoder = MultiGzDecoder::new(HeadScan::default());
     let mut chunks = Vec::new();
     let mut held = 0;
     while held < HEAD_LIMIT {
         let Some(chunk) = object.next().await? else {
-            decoder.try_finish().map_err(damaged)?;
+            decoder
+                .try_finish()
+                .map_err(|error| object.damaged(error))?;
             decoder.get_mut().end_globals();
             break;
         };
-        decoder.write_all(&chunk).map_err(damaged)?;
+        decoder
+            .write_all(&chunk)
+            .map_err(|error| object.damaged(error))?;
         held += chunk.len();
         chunks.push(chunk);
     }
@@ -482,6 +521,9 @@ struct DumpTarget<'a> {
     container: &'a str,
     username: &'a str,
     password: &'a str,
+    /// Whether it is a service that already holds data, which the restore
+    /// replaces.
+    in_place: bool,
 }
 
 /// Returns once `gate` reports a cancellation.
@@ -493,7 +535,12 @@ async fn cancelled(gate: &dyn RestoreGate) {
 
 impl PostgresService {
     /// Restore a logical backup (a `.sql.gz` or `.pgdump.gz` object).
-    /// `recorded_size` is the size Temps stored for it, when known.
+    /// `recorded_size` is the size Temps stored for it, when known;
+    /// `in_place` is false only for a service created for this restore.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one restore's own inputs, passed on once"
+    )]
     pub(super) async fn restore_from_legacy(
         &self,
         s3_client: &aws_sdk_s3::Client,
@@ -501,6 +548,7 @@ impl PostgresService {
         recorded_size: Option<i64>,
         s3_source: &temps_entities::s3_sources::Model,
         service_config: ServiceConfig,
+        in_place: bool,
         gate: &dyn RestoreGate,
     ) -> Result<()> {
         info!("Restoring from legacy backup format: {}", backup_location);
@@ -518,6 +566,7 @@ impl PostgresService {
                 container: &self.get_live_container_name(&postgres_config),
                 username: &postgres_config.username,
                 password: &postgres_config.password,
+                in_place,
             },
             gate,
         )
@@ -536,12 +585,20 @@ impl PostgresService {
         target: &DumpTarget<'_>,
         gate: &dyn RestoreGate,
     ) -> Result<()> {
+        let opening = async {
+            if !target.in_place {
+                return open_dump(s3_client, bucket, key, recorded_size, None).await;
+            }
+            info!(%bucket, %key, "Checking the whole backup before the current databases are replaced");
+            let (size, etag) = check_dump(s3_client, bucket, key, recorded_size).await?;
+            open_dump(s3_client, bucket, key, size, etag.as_deref()).await
+        };
         let (object, head) = tokio::select! {
             biased;
             () = cancelled(gate) => {
                 return Err(RestoreCancelled { target: self.name.clone() }.into());
             }
-            opened = open_dump(s3_client, bucket, key, recorded_size) => {
+            opened = opening => {
                 opened.map_err(|error| {
                     EngineError::failed(
                         &self.name,

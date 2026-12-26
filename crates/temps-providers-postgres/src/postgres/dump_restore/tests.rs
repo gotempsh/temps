@@ -171,7 +171,7 @@ fn large_gzip() -> Vec<u8> {
 
 /// Read all of a backup, as a restore does.
 async fn read_all(client: &aws_sdk_s3::Client) -> Result<Vec<u8>, DumpReadError> {
-    let (mut object, head) = open_dump(client, "backups", "db.sql.gz", None).await?;
+    let (mut object, head) = open_dump(client, "backups", "db.sql.gz", None, None).await?;
     let mut read = head.chunks.concat();
     while let Some(chunk) = object.next().await? {
         read.extend_from_slice(&chunk);
@@ -244,7 +244,7 @@ async fn a_backup_is_read_whole_from_a_store_that_leaves_headers_out() {
     .await;
 
     let recorded = i64::try_from(object.len()).ok();
-    let (mut backup, head) = open_dump(&client, "backups", "db.sql.gz", recorded)
+    let (mut backup, head) = open_dump(&client, "backups", "db.sql.gz", recorded, None)
         .await
         .expect("open");
     let mut read = head.chunks.concat();
@@ -280,7 +280,7 @@ async fn more_bytes_than_were_recorded_are_not_ignored() {
     let recorded = i64::try_from(recorded).ok();
     let (client, _store) = store_with(&object, |store| store.terse = true).await;
 
-    let (mut backup, _head) = open_dump(&client, "backups", "db.sql.gz", recorded)
+    let (mut backup, _head) = open_dump(&client, "backups", "db.sql.gz", recorded, None)
         .await
         .expect("open");
     let error = loop {
@@ -291,6 +291,23 @@ async fn more_bytes_than_were_recorded_are_not_ignored() {
         }
     };
     assert!(error.to_string().contains("more than"), "{error}");
+}
+
+/// The connection breaks where the backup should end, so nothing says that it
+/// does.
+#[tokio::test]
+async fn an_error_after_the_recorded_size_is_not_the_end() {
+    let object = large_gzip();
+    let (client, store) = store_with(&object, |store| {
+        store.terse = true;
+        store.breaks = VecDeque::from([object.len()]);
+    })
+    .await;
+    let recorded = i64::try_from(object.len()).ok();
+    let checked = check_dump(&client, "backups", "db.sql.gz", recorded).await;
+    let error = checked.expect_err("no end");
+    assert!(matches!(error, DumpReadError::Read { .. }), "{error}");
+    assert_eq!(requests(&store).len(), 1);
 }
 
 #[test]
@@ -346,18 +363,20 @@ async fn an_unknown_end_of_the_replay_is_not_waited_for_forever() {
 async fn refused(
     object: &[u8],
     recorded_size: Option<i64>,
+    in_place: bool,
     gate: &Gate,
     setup: impl FnOnce(&mut Store),
-) -> EngineError {
-    let (client, _store) = store_with(object, setup).await;
+) -> (EngineError, SharedStore) {
+    let (client, store) = store_with(object, setup).await;
     let docker = Docker::connect_with_http("http://127.0.0.1:1", 5, bollard::API_DEFAULT_VERSION)
         .expect("a client");
     let target = DumpTarget {
         container: "orders-db",
         username: "postgres",
         password: "test-password",
+        in_place,
     };
-    PostgresService::new("orders".to_string(), Arc::new(docker))
+    let error = PostgresService::new("orders".to_string(), Arc::new(docker))
         .restore_dump(
             &client,
             "backups",
@@ -367,7 +386,8 @@ async fn refused(
             gate,
         )
         .await
-        .expect_err("nothing to restore into")
+        .expect_err("nothing to restore into");
+    (error, store)
 }
 
 #[tokio::test]
@@ -385,38 +405,99 @@ async fn an_unusable_backup_is_refused_before_the_target_is_touched() {
         (cut, None, "not a complete gzip file"),
         (b"", None, "not a complete gzip file"),
     ] {
-        let gate = Gate::default();
-        let message = refused(object, recorded, &gate, |_| {}).await.to_string();
-        assert!(message.contains(reason), "{message}");
-        assert!(message.contains("No data was changed"), "{message}");
-        assert!(message.contains("s3://backups/db.sql.gz"), "{message}");
-        assert_eq!(gate.entered.load(Ordering::SeqCst), 0, "{message}");
+        for in_place in [false, true] {
+            let gate = Gate::default();
+            let (error, _) = refused(object, recorded, in_place, &gate, |_| {}).await;
+            let message = error.to_string();
+            assert!(message.contains(reason), "{message}");
+            assert!(message.contains("No data was changed"), "{message}");
+            assert!(message.contains("s3://backups/db.sql.gz"), "{message}");
+            assert_eq!(gate.entered.load(Ordering::SeqCst), 0, "{message}");
+        }
     }
 
     // 0 is how an unknown size is recorded.
     for recorded in [None, Some(0), Some(size)] {
         let gate = Gate::default();
-        refused(&whole, recorded, &gate, |_| {}).await;
+        refused(&whole, recorded, true, &gate, |_| {}).await;
         assert_eq!(gate.entered.load(Ordering::SeqCst), 1, "{recorded:?}");
     }
 }
 
+/// In place, damage anywhere is found while the current databases are still
+/// there; a new service has nothing to lose, and is not read twice.
+#[tokio::test]
+async fn only_a_restore_in_place_checks_the_whole_backup_first() {
+    let whole = large_gzip();
+    let mut damaged = whole.clone();
+    let near_end = damaged.len() - 100_000;
+    damaged[near_end] ^= 0xff;
+    let cut = &whole[..whole.len() - 100_000];
+    for object in [&damaged[..], cut] {
+        for (in_place, entered) in [(true, 0), (false, 1)] {
+            let gate = Gate::default();
+            let (error, store) = refused(object, None, in_place, &gate, |_| {}).await;
+            let message = error.to_string();
+            assert_eq!(gate.entered.load(Ordering::SeqCst), entered, "{message}");
+            assert_eq!(requests(&store).len(), 1, "{message}");
+            if in_place {
+                assert!(message.contains("not a complete gzip file"), "{message}");
+                assert!(message.contains("No data was changed"), "{message}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_backup_replaced_after_its_check_is_refused_before_the_target_is_touched() {
+    let whole = large_gzip();
+    for ignores_conditions in [false, true] {
+        let gate = Gate::default();
+        let (error, store) = refused(&whole, None, true, &gate, |store| {
+            store.replaced_by = Some("\"v2\"".to_string());
+            store.ignores_conditions = ignores_conditions;
+        })
+        .await;
+        let message = error.to_string();
+        assert!(message.contains("replaced meanwhile"), "{message}");
+        assert!(message.contains("No data was changed"), "{message}");
+        assert_eq!(gate.entered.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            requests(&store),
+            [(None, None), (None, Some("\"v1\"".to_string()))]
+        );
+    }
+
+    // Nothing but its size tells it apart without an ETag: good enough here.
+    let gate = Gate::default();
+    let (_, store) = refused(&whole, None, true, &gate, |store| store.etag.clear()).await;
+    assert_eq!(gate.entered.load(Ordering::SeqCst), 1);
+    assert_eq!(requests(&store).len(), 2);
+}
+
 #[tokio::test]
 async fn a_restore_cancelled_while_the_store_stalls_ends_without_writing() {
-    let gate = Arc::new(Gate::default());
-    let cancel = gate.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        cancel.cancelled.store(true, Ordering::SeqCst);
-    });
+    // Before its first answer, and while the rest of the backup is checked.
+    for breaks in [None, Some([5_000_000, 0, 0, 0, 0, 0, 0, 0])] {
+        let gate = Arc::new(Gate::default());
+        let cancel = gate.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            cancel.cancelled.store(true, Ordering::SeqCst);
+        });
 
-    let restore = refused(b"", None, &gate, |store| store.stalls = true);
-    let error = tokio::time::timeout(Duration::from_secs(10), restore)
-        .await
-        .expect("a cancelled restore ends");
+        let object = large_gzip();
+        let restore = refused(&object, None, true, &gate, |store| match breaks {
+            Some(breaks) => store.breaks = breaks.into(),
+            None => store.stalls = true,
+        });
+        let (error, _) = tokio::time::timeout(Duration::from_secs(10), restore)
+            .await
+            .expect("a cancelled restore ends");
 
-    assert!(matches!(error, EngineError::RestoreCancelled(_)), "{error}");
-    assert_eq!(gate.entered.load(Ordering::SeqCst), 0);
+        assert!(matches!(error, EngineError::RestoreCancelled(_)), "{error}");
+        assert_eq!(gate.entered.load(Ordering::SeqCst), 0);
+    }
 }
 
 const PROJECT_ROLE: &str = "temps_project_0123456789abcdef0123456789abcdef";
@@ -459,7 +540,7 @@ async fn the_start_of_a_dump_tells_its_kind_and_its_project_logins() {
         ("CREATE TABLE t (n int);\n".to_string(), false, false),
     ] {
         let (client, _) = store_with(&gzip(text.as_bytes()), |_| {}).await;
-        let (_, head) = open_dump(&client, "backups", "db.sql.gz", None)
+        let (_, head) = open_dump(&client, "backups", "db.sql.gz", None, None)
             .await
             .expect("a dump");
         assert_eq!(
@@ -487,7 +568,7 @@ async fn the_start_of_a_dump_tells_its_kind_and_its_project_logins() {
         endless.extend(format!("-- {:?}\n", rand::random::<[u128; 8]>()).as_bytes());
     }
     let (client, _) = store_with(&gzip(&endless), |_| {}).await;
-    let (object, head) = open_dump(&client, "backups", "db.sql.gz", None)
+    let (object, head) = open_dump(&client, "backups", "db.sql.gz", None, None)
         .await
         .expect("a dump");
     assert!(object.size.is_some_and(|size| object.read < size));

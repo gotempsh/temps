@@ -153,7 +153,7 @@ impl Database {
         object: &[u8],
         setup: impl FnOnce(&mut Store),
     ) -> (Result<()>, SharedStore) {
-        self.restore_gated(docker, key, object, setup, &Gate::default())
+        self.restore_gated(docker, key, object, false, setup, &Gate::default())
             .await
     }
 
@@ -162,6 +162,7 @@ impl Database {
         docker: &Docker,
         key: &str,
         object: &[u8],
+        in_place: bool,
         setup: impl FnOnce(&mut Store),
         gate: &Gate,
     ) -> (Result<()>, SharedStore) {
@@ -176,12 +177,19 @@ impl Database {
                     container: self.container.id(),
                     username: "postgres",
                     password: PASSWORD,
+                    in_place,
                 },
                 gate,
             )
             .await;
-        assert_eq!(gate.entered.load(Ordering::SeqCst), 1, "{result:?}");
         (result, store)
+    }
+
+    /// Restore over the data the database already holds.
+    async fn restore_in_place(&self, key: &str, object: &[u8]) -> Result<()> {
+        self.restore_gated(&self.docker, key, object, true, |_| {}, &Gate::default())
+            .await
+            .0
     }
 
     async fn restore(&self, key: &str, object: &[u8]) -> Result<()> {
@@ -243,6 +251,15 @@ async fn a_backup_is_restored_without_being_stored_and_never_partly() {
     let cut = &backup[..backup.len() - 100_000];
     for (what, object) in [("damaged", damaged.as_slice()), ("cut", cut)] {
         let error = database
+            .restore_in_place("db.sql.gz", object)
+            .await
+            .expect_err(what)
+            .to_string();
+        assert!(error.contains("No data was changed"), "{what}: {error}");
+        assert_eq!(database.orders().await, orders, "{what}");
+    }
+    for (what, object) in [("damaged", damaged.as_slice()), ("cut", cut)] {
+        let error = database
             .restore("db.sql.gz", object)
             .await
             .expect_err(what)
@@ -267,7 +284,10 @@ async fn a_backup_is_restored_without_being_stored_and_never_partly() {
     assert!(error.contains("replaced meanwhile"), "{error}");
 
     // The tool was stopped, so the next restore works.
-    database.restore("db.sql.gz", &backup).await.expect("again");
+    database
+        .restore_in_place("db.sql.gz", &backup)
+        .await
+        .expect("again");
     assert_eq!(database.orders().await, orders);
 
     let archive = database
@@ -334,7 +354,8 @@ async fn a_cut_or_cancelled_restore_ends_on_alpine() {
             cancel.cancelled.store(true, Ordering::SeqCst);
         });
         let setup = |store: &mut Store| store.breaks = breaks.into();
-        let restore = database.restore_gated(&database.docker, "db.sql.gz", object, setup, &gate);
+        let restore =
+            database.restore_gated(&database.docker, "db.sql.gz", object, false, setup, &gate);
         let (result, _) = tokio::time::timeout(Duration::from_secs(20), restore)
             .await
             .expect("a cancelled restore ends");
@@ -554,7 +575,7 @@ async fn pg_dump_restores_stream_into_the_container() {
     }
     assert_eq!(database.sql("postgres", open).await, "1");
     database
-        .restore("db.sql.gz", &backup)
+        .restore_in_place("db.sql.gz", &backup)
         .await
         .expect("a cluster dump");
     let rows = "SELECT string_agg(n::text, ',' ORDER BY n) FROM t";
