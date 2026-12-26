@@ -14,6 +14,7 @@ use temps_config::key_provider_file::{ChosenKeyProvider, KeyProviderFileError};
 use temps_config::key_provider_wait::{
     KeyProviderAway, KeyProviderWait, WaitError, KEY_PROVIDER_STARTUP_WAIT,
 };
+use temps_config::vault_key_provider::VaultKeyProviderFactory;
 use temps_core::key_provider::{
     KeyProvider, KeyProviderFactory, KeyProviderRegistrationError, KeyProviderRegistry,
 };
@@ -24,7 +25,14 @@ use tracing::error;
 /// Every other failed start ends with 1.
 pub(crate) const KEY_PROVIDER_AWAY_EXIT_CODE: i32 = 69;
 
-static REGISTRY: LazyLock<Mutex<KeyProviderRegistry>> = LazyLock::new(Mutex::default);
+static REGISTRY: LazyLock<Mutex<KeyProviderRegistry>> = LazyLock::new(|| {
+    let mut registry = KeyProviderRegistry::default();
+    // Cannot fail: it is the first, under a valid name (tested).
+    if let Err(error) = registry.register(Arc::new(VaultKeyProviderFactory)) {
+        error!(%error, "The Vault key provider is not available");
+    }
+    Mutex::new(registry)
+});
 
 pub(crate) fn register(
     factory: Arc<dyn KeyProviderFactory>,
@@ -318,13 +326,32 @@ mod tests {
         }
     }
 
-    fn name_the_provider(data_dir: &Path) {
+    fn name_the_provider(data_dir: &Path, name: &str) {
         let path = data_dir.join(temps_config::key_provider_file::KEY_PROVIDER_FILE);
-        std::fs::write(&path, "version = 1\nprovider = \"from-outside\"\n").unwrap();
+        std::fs::write(&path, format!("version = 1\nprovider = \"{name}\"\n")).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_key_provider_file_can_name_vault() {
+        let data_dir = tempfile::tempdir().unwrap();
+        name_the_provider(data_dir.path(), "vault");
+        assert_eq!(chosen(data_dir.path()).unwrap().name(), "vault");
+        name_the_provider(data_dir.path(), "vualt");
+        // The other test may have registered one of its own by now.
+        match chosen(data_dir.path()).err().unwrap() {
+            KeyProviderFileError::UnknownProvider {
+                name, available, ..
+            } => {
+                assert_eq!(name, "vualt");
+                assert!(available.iter().any(|known| known == "local"));
+                assert!(available.iter().any(|known| known == "vault"));
+            }
+            error => panic!("not refused by its name: {error}"),
         }
     }
 
@@ -334,7 +361,7 @@ mod tests {
         let data_dir = tempfile::tempdir().unwrap();
         assert_eq!(chosen(data_dir.path()).unwrap().name(), "local");
 
-        name_the_provider(data_dir.path());
+        name_the_provider(data_dir.path(), "from-outside");
         assert!(matches!(
             chosen(data_dir.path()),
             Err(KeyProviderFileError::UnknownProvider { .. })
