@@ -45,7 +45,8 @@ const SETTLE_BATCH: usize = 50;
 
 /// Switches no running container depends on any more: the environment serves
 /// a deployment created after the switch (or serves nothing, and none from
-/// before is still on its way), and every
+/// before is still on its way; one a crash left behind never ends, so a day
+/// is the limit), and every
 /// container of an earlier one is gone. A deployment reads its credentials
 /// after it is created, so a later one cannot hold the previous login. A
 /// container being removed is marked as deleted before it stops. So is one on
@@ -65,6 +66,7 @@ const SETTLED_HANDOVERS: &str = "
                 SELECT 1 FROM deployments d
                 WHERE d.environment_id = e.id AND d.created_at <= h.switched_at
                   AND d.state IN ('pending', 'running', 'deploying', 'built', 'ready')
+                  AND d.created_at > now() - interval '1 day'
             )
         ) OR EXISTS (
             SELECT 1 FROM deployments d
@@ -883,8 +885,9 @@ impl ExternalServiceManager {
             .await?;
         // Otherwise it was dropped, restored or moved since, and only the
         // membership is left.
-        let statements = match handover.current_login {
-            Some(login) if owned_by(login) => Some(settle_sql(database, previous, login)),
+        let logins = settling_logins(handover, server.owners.get(database).map(String::as_str));
+        let statements = match logins {
+            Some((from, to)) if owned_by(to) => Some(settle_sql(database, from, to)),
             None if owned_by(previous) => Some(release_sql(database, previous, &still_members)),
             Some(_) | None => None,
         }
@@ -894,13 +897,16 @@ impl ExternalServiceManager {
             self.run_as_postgres_admin(service_id, &target, database, &statements)
                 .await?;
         }
-        if let Some(login) = handover.current_login {
-            if !self.logins_share_another_database(handover, login).await? {
+        if let Some((from, to)) = logins {
+            if !self
+                .logins_share_another_database(service_id, database, from, to)
+                .await?
+            {
                 self.run_as_postgres_admin(
                     service_id,
                     &target,
                     "postgres",
-                    &end_membership_sql(previous, login),
+                    &end_membership_sql(from, to),
                 )
                 .await?;
             }
@@ -922,18 +928,20 @@ impl ExternalServiceManager {
         Ok(())
     }
 
-    /// Whether containers may still use the previous login of `handover` on
-    /// another database it handed to `login`. The membership covers them all.
+    /// Whether containers may still use the login `from` on another database
+    /// it handed to `to`. The membership covers them all.
     async fn logins_share_another_database(
         &self,
-        handover: &handovers::Model,
-        login: Uuid,
+        service_id: i32,
+        database: &str,
+        from: Uuid,
+        to: Uuid,
     ) -> Result<bool, ExternalServiceError> {
         Ok(handovers::Entity::find()
-            .filter(handovers::Column::ServiceId.eq(handover.service_id))
-            .filter(handovers::Column::PreviousLogin.eq(handover.previous_login))
-            .filter(handovers::Column::CurrentLogin.eq(login))
-            .filter(handovers::Column::DatabaseName.ne(handover.database_name.as_str()))
+            .filter(handovers::Column::ServiceId.eq(service_id))
+            .filter(handovers::Column::PreviousLogin.eq(from))
+            .filter(handovers::Column::CurrentLogin.eq(to))
+            .filter(handovers::Column::DatabaseName.ne(database))
             .one(self.db.as_ref())
             .await?
             .is_some())
@@ -995,6 +1003,20 @@ fn handover_key(handover: &handovers::Model) -> (i32, i32, String) {
         handover.environment_id,
         handover.database_name.clone(),
     )
+}
+
+/// The login whose access a switch between two of them ends, and the one that
+/// keeps the database; `None` for a switch to the administrator's. A move is
+/// recorded before it is made: if it failed, the database still belongs to the
+/// login it should have left, and the other one may still be in that from an
+/// earlier switch.
+fn settling_logins(handover: &handovers::Model, owner: Option<&str>) -> Option<(Uuid, Uuid)> {
+    let (previous, current) = (handover.previous_login, handover.current_login?);
+    if owner == Some(ProjectLoginAccess::role_name(previous).as_str()) {
+        Some((current, previous))
+    } else {
+        Some((previous, current))
+    }
 }
 
 fn handover_failed(error: String) -> ExternalServiceError {

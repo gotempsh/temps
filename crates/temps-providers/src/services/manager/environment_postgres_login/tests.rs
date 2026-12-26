@@ -556,6 +556,44 @@ async fn a_switch_waits_for_a_first_deployment_on_its_way() {
             .await;
         assert_eq!(fixture.settled().await, settled, "{state}");
     }
+    // A crash can leave one behind that nothing ever finishes.
+    fixture
+        .sql(
+            "UPDATE deployments SET state = 'pending', created_at = now() - interval '2 days'
+             WHERE id = 100",
+        )
+        .await;
+    assert_eq!(fixture.settled().await, 1);
+}
+
+/// The way back from the environment's login failed after it was recorded, and
+/// the environment uses another database since.
+#[test]
+fn a_move_that_failed_ends_the_access_of_the_login_that_does_not_own_the_database() {
+    let (project, own) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    let handover = |current_login| handovers::Model {
+        service_id: 4,
+        environment_id: 20,
+        database_name: "shop".into(),
+        previous_login: own,
+        current_login,
+        switched_at: Utc::now(),
+        recorded_at: Utc::now(),
+    };
+    let back = handover(Some(project));
+    let role = ProjectLoginAccess::role_name;
+    assert_eq!(
+        settling_logins(&back, Some(&role(own))),
+        Some((project, own))
+    );
+    for owner in [Some(role(project)), Some("postgres".into()), None] {
+        assert_eq!(
+            settling_logins(&back, owner.as_deref()),
+            Some((own, project)),
+            "{owner:?}"
+        );
+    }
+    assert_eq!(settling_logins(&handover(None), Some(&role(own))), None);
 }
 
 /// Environment 21 was deployed while the project shared one database, which
@@ -656,12 +694,10 @@ async fn every_database_of_a_switch_is_settled_on_its_own() {
     let manager = &fixture.manager;
     let login = manager.environment_postgres_login(10, 20).await.unwrap();
     assert_eq!(login.handing_over, [4]);
-    let first = handovers::Entity::find_by_id((4, 20, "shop".to_string()))
-        .one(fixture.db.as_ref())
-        .await
-        .unwrap()
-        .unwrap();
-    let share = || manager.logins_share_another_database(&first, Uuid::from_u128(2));
+    let share = || {
+        let (from, to) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        manager.logins_share_another_database(4, "shop", from, to)
+    };
     assert!(share().await.unwrap());
     fixture
         .sql("DELETE FROM postgres_login_handovers WHERE database_name = 'shop_two'")
