@@ -21,9 +21,8 @@ until flock -n 9; do
 done
 version=$(q -c 'SHOW server_version_num')
 if [ "$version" -lt 160000 ]; then
-    if [ "${TEMPS_CHECK_LEGACY_RESTORE_DUMP:-}" = 1 ] &&
-       grep -Eq '^(CREATE|ALTER) ROLE "?temps_project_[0-9a-f]{32}"?([ ;]|$)' /backup.sql; then
-        echo 'A dump containing project logins requires PostgreSQL 16 or newer' >&2
+    if [ "${TEMPS_RESTORE_HAS_PROJECT_LOGINS:-}" = 1 ]; then
+        echo 'A dump that contains project logins, or too many roles to tell, requires PostgreSQL 16 or newer' >&2
         exit 1
     fi
     if [ -z "$TEMPS_PROJECT_ROLE" ]; then exit 0; fi

@@ -801,6 +801,53 @@ async fn test_postgres_streamed_dump_backup_and_restore_to_s3() {
             .await
             .map_err(|e| format!("find '{}': {e:?}", backup.location))?;
 
+        // Cut where only a check of the whole backup finds it.
+        let noise: Vec<u8> = (0..5 * 1024 * 1024).map(|_| rand::random()).collect();
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut encoder, &noise).map_err(|e| e.to_string())?;
+        let mut cut = encoder.finish().map_err(|e| e.to_string())?;
+        cut.pop();
+        let location = "backups/postgres/cut.sql.gz";
+        store
+            .s3_client
+            .put_object()
+            .bucket(&store.s3_source.bucket_name)
+            .key(location)
+            .body(cut.into())
+            .send()
+            .await
+            .map_err(|e| format!("store a cut backup: {e:?}"))?;
+        let credentials = store.s3_credentials();
+        let from_s3 = service.restore_from_s3(
+            &store.s3_client,
+            &credentials,
+            location,
+            &store.s3_source,
+            config.clone(),
+        );
+        let row = create_mock_backup(location);
+        let external_service = create_mock_external_service(name.clone(), "postgres", "17");
+        let in_place = service.restore_in_place(crate::externalsvc::RestoreContext {
+            s3_client: &store.s3_client,
+            s3_credentials: &credentials,
+            s3_source: &store.s3_source,
+            backup: &row,
+            backup_location: location,
+            source_service: &external_service,
+            live_target_config: config.clone(),
+            source_config: config.clone(),
+            pool: &database,
+            gate: &crate::externalsvc::NoopRestoreGate,
+            restored_login: crate::externalsvc::RestoredLogin::AsConfigured,
+            container_network: None,
+        });
+        for (what, refused) in [("from S3", from_s3.await), ("in place", in_place.await)] {
+            match refused {
+                Err(error) if error.to_string().contains("No data was changed") => {}
+                other => return Err(format!("a cut backup, {what}: {other:?}")),
+            }
+        }
+
         let pool = connect().await?;
         sqlx::raw_sql("DROP TABLE items")
             .execute(&pool)
