@@ -61,7 +61,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **auth:** Start new installations with an idle limit and a second factor before sensitive actions ([#2714](https://github.com/gotempsh/temps/issues/2714))
 - **deployments:** Record container commands and terminals in the audit log ([#2704](https://github.com/gotempsh/temps/issues/2704))
 - **providers:** Give an environment its own PostgreSQL login ([#2657](https://github.com/gotempsh/temps/issues/2657))
-- **core:** Keep the key that protects secrets in HashiCorp Vault ([#2717](https://github.com/gotempsh/temps/issues/2717))
+- **core:** Let a key in HashiCorp Vault also protect a new installation's data keys (`encryption_key` and its backup are still required) ([#2717](https://github.com/gotempsh/temps/issues/2717))
 
 ### Build
 
