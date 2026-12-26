@@ -329,6 +329,12 @@ pub const NOT_ENCRYPTED: &[(&str, &str, NotEncrypted)] = &[
         "credential_scope",
         NotEncrypted::NotSecret,
     ),
+    // The address a key was used from.
+    (
+        "autofix_incidents",
+        "owner_api_key_source",
+        NotEncrypted::NotSecret,
+    ),
     ("deployment_tokens", "token_hash", NotEncrypted::Derived),
     ("deployment_tokens", "token_prefix", NotEncrypted::Derived),
     ("domains", "dns_challenge_token", NotEncrypted::NotSecret),
@@ -357,6 +363,12 @@ pub const NOT_ENCRYPTED: &[(&str, &str, NotEncrypted)] = &[
         NotEncrypted::Presented,
     ),
     ("project_agents", "webhook_token", NotEncrypted::Presented),
+    // The address a key was used from.
+    (
+        "project_autofix_settings",
+        "owner_api_key_source",
+        NotEncrypted::NotSecret,
+    ),
     ("project_dsns", "secret_key", NotEncrypted::Presented),
     ("projects", "instantiation_token", NotEncrypted::NotSecret),
     ("restore_runs", "resume_token", NotEncrypted::NotSecret),
