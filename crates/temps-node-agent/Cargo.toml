@@ -95,6 +95,10 @@ temps-providers = { path = "../temps-providers" }
 temps-docker-capture = { path = "../temps-docker-capture" }
 # ADR-055 Phase 4: `external_services` rows for the shadow-pass proof.
 temps-entities = { path = "../temps-entities" }
+# The control plane's side of a change to a service on a worker.
+temps-dns = { path = "../temps-dns" }
+temps-test-utils = { path = "../temps-test-utils" }
+sea-orm = { workspace = true }
 # Lists the bucket of the worker WAL-G proof.
 aws-sdk-s3 = { workspace = true }
 tempfile = { workspace = true }

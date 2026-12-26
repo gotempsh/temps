@@ -66081,6 +66081,10 @@ export type BlobUpdateErrors = {
      */
     404: unknown;
     /**
+     * The service runs on a worker node and the change needs a new container; nothing was changed
+     */
+    409: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -71818,7 +71822,7 @@ export type UpdateServiceErrors = {
      */
     404: unknown;
     /**
-     * A major upgrade is in progress, or duplicate service names prevent safe resource control
+     * A major upgrade is in progress, duplicate service names prevent safe resource control, or the service runs on a worker node and the change needs a new container; nothing was changed
      */
     409: unknown;
     /**
@@ -81191,6 +81195,10 @@ export type KvUpdateErrors = {
      * KV service not enabled
      */
     404: unknown;
+    /**
+     * The service runs on a worker node and the change needs a new container; nothing was changed
+     */
+    409: unknown;
     /**
      * Internal server error
      */

@@ -1032,13 +1032,17 @@ export function ServiceDetail() {
                   <Pencil className="h-4 w-4 mr-2" />
                   Edit
                 </DropdownMenuItem>
-                <DropdownMenuItem
-                  className="min-h-12 sm:min-h-8"
-                  onClick={() => setIsUpgradeDialogOpen(true)}
-                >
-                  <ArrowUpCircle className="h-4 w-4 mr-2" />
-                  Upgrade
-                </DropdownMenuItem>
+                {/* An upgrade replaces the container, which the server
+                    refuses for a service on a worker node. */}
+                {service.service.node_id == null ? (
+                  <DropdownMenuItem
+                    className="min-h-12 sm:min-h-8"
+                    onClick={() => setIsUpgradeDialogOpen(true)}
+                  >
+                    <ArrowUpCircle className="h-4 w-4 mr-2" />
+                    Upgrade
+                  </DropdownMenuItem>
+                ) : null}
                 {canMigrateS3 ? (
                   <DropdownMenuItem
                     className="min-h-12 sm:min-h-8"
@@ -1048,7 +1052,8 @@ export function ServiceDetail() {
                     Migrate data from another S3 service…
                   </DropdownMenuItem>
                 ) : null}
-                {service.service.service_type === 'postgres' ? (
+                {service.service.service_type === 'postgres' &&
+                service.service.node_id == null ? (
                   <DropdownMenuItem
                     className="min-h-12 sm:min-h-8"
                     onClick={() => setIsMajorUpgradeDialogOpen(true)}
@@ -1137,7 +1142,11 @@ export function ServiceDetail() {
               readiness={service.service.readiness}
               onRetry={handleServiceAction}
               retryPending={startService.isPending}
-              onTryAnotherImage={() => setIsUpgradeDialogOpen(true)}
+              onTryAnotherImage={
+                service.service.node_id == null
+                  ? () => setIsUpgradeDialogOpen(true)
+                  : undefined
+              }
               onRecreate={() => setIsDeleteDialogOpen(true)}
             />
 

@@ -135022,6 +135022,9 @@
           "404": {
             "description": "Blob service not enabled"
           },
+          "409": {
+            "description": "The service runs on a worker node and the change needs a new container; nothing was changed"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -143614,7 +143617,7 @@
             "description": "Service not found"
           },
           "409": {
-            "description": "A major upgrade is in progress, or duplicate service names prevent safe resource control"
+            "description": "A major upgrade is in progress, duplicate service names prevent safe resource control, or the service runs on a worker node and the change needs a new container; nothing was changed"
           },
           "422": {
             "content": {
@@ -158125,6 +158128,9 @@
           },
           "404": {
             "description": "KV service not enabled"
+          },
+          "409": {
+            "description": "The service runs on a worker node and the change needs a new container; nothing was changed"
           },
           "500": {
             "description": "Internal server error"

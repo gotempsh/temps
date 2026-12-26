@@ -693,6 +693,7 @@ pub fn enable_failure_problem(kind: ManagedServiceKind, error: &ExternalServiceE
         | ExternalServiceError::ArchiveSourceDesynced { .. }
         | ExternalServiceError::ParameterValidationFailed { .. }
         | ExternalServiceError::DataSafetyRefusal { .. }
+        | ExternalServiceError::WorkerContainerFixed { .. }
         | ExternalServiceError::ClusterDnsUnavailable { .. }
         | ExternalServiceError::StartFailed { .. }
         | ExternalServiceError::ClusterRestoreFailed { .. }

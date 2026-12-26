@@ -21,8 +21,11 @@ export interface ServiceReadinessPanelProps {
   /** Start the service again (re-runs the readiness check). */
   onRetry: () => void
   retryPending?: boolean
-  /** Open the image-change (upgrade) dialog. */
-  onTryAnotherImage: () => void
+  /**
+   * Open the image-change (upgrade) dialog. Absent when the image cannot
+   * change (a service on a worker node); the action is then not offered.
+   */
+  onTryAnotherImage?: () => void
   /** Open the delete dialog; the operator confirms there. */
   onRecreate: () => void
   /** Clock override for tests. */
@@ -75,6 +78,9 @@ export function ServiceReadinessPanel({
 
   if (view.kind === 'failed') {
     const { failure } = view
+    const nextActions = failure.next_actions.filter(
+      (action) => action !== 'try_another_image' || onTryAnotherImage
+    )
     return (
       <Callout
         tone="error"
@@ -99,9 +105,9 @@ export function ServiceReadinessPanel({
             Temps has not changed or deleted this service&apos;s container or
             volumes.
           </p>
-          {failure.next_actions.length > 0 ? (
+          {nextActions.length > 0 ? (
             <ul className="space-y-2">
-              {failure.next_actions.map((action) => (
+              {nextActions.map((action) => (
                 <li
                   key={action}
                   className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between"
@@ -144,7 +150,7 @@ function NextActionButton({
   serviceId: number
   onRetry: () => void
   retryPending: boolean
-  onTryAnotherImage: () => void
+  onTryAnotherImage?: () => void
   onRecreate: () => void
 }) {
   const label = NEXT_ACTION_COPY[action].button
