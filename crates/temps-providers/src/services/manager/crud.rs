@@ -1080,6 +1080,11 @@ impl ExternalServiceManager {
                 reason,
             })?;
 
+        let asked = super::worker_update::container_settings_asked_for(
+            &update_params,
+            env_update.is_some(),
+        );
+
         // Merge the updates into the parameters read above
         let previous_image = existing_params.get("docker_image").cloned();
         let previous_replica_set = existing_params.get("replica_set").cloned();
@@ -1108,6 +1113,7 @@ impl ExternalServiceManager {
                     node_id,
                     &stored_params,
                     &existing_params,
+                    &asked,
                 )
                 .await?
             }

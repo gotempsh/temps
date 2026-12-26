@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use bollard::models::ContainerInspectResponse;
 use serde_json::Value;
 use temps_entities::external_services;
 use tracing::warn;
@@ -50,48 +51,81 @@ fn container_settings_changed(
         .collect()
 }
 
-/// Whether the container already runs with the wanted value of `setting`, so
-/// storing it corrects the record and needs no new container. An edit used to
-/// be stored even though the container never got it. `false` when it can't be
-/// told from the container.
-fn container_already_has(
+/// The settings a request names a value for and which a container is created
+/// with, the same or not as the stored one.
+pub(super) fn container_settings_asked_for(
+    parameters: &HashMap<String, Value>,
+    environment: bool,
+) -> BTreeSet<String> {
+    parameters
+        .keys()
+        .map(String::as_str)
+        .chain(environment.then_some(crate::env_overrides::ENV_OVERRIDES_PARAMETER))
+        .filter(|name| !STORED_ONLY.contains(name))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The host ports the container is published on: what Docker reports while it
+/// runs, else what it was created with. Empty when neither names one, as for a
+/// stopped container whose port was left to Docker.
+fn published_host_ports(inspect: &ContainerInspectResponse) -> BTreeSet<&str> {
+    let running = inspect
+        .network_settings
+        .as_ref()
+        .and_then(|network| network.ports.as_ref());
+    let created = inspect
+        .host_config
+        .as_ref()
+        .and_then(|host| host.port_bindings.as_ref());
+    [running, created]
+        .into_iter()
+        .flatten()
+        .map(|ports| {
+            ports
+                .values()
+                .flatten()
+                .flatten()
+                .filter_map(|binding| binding.host_port.as_deref())
+                .filter(|port| !port.is_empty() && *port != "0")
+                .collect::<BTreeSet<_>>()
+        })
+        .find(|ports| !ports.is_empty())
+        .unwrap_or_default()
+}
+
+/// Whether the container runs with the wanted value of `setting`. `None` when
+/// that can't be told from the container.
+///
+/// `Some(true)` for a value that differs from the stored one means that storing
+/// it corrects the record and needs no new container: an edit used to be stored
+/// even though the container never got it.
+fn container_has(
     snapshot: &ContainerSnapshot,
     setting: &str,
     stored: &HashMap<String, Value>,
     wanted: &HashMap<String, Value>,
-) -> bool {
-    let Some(inspect) = &snapshot.inspect else {
-        return false;
-    };
+) -> Option<bool> {
+    let inspect = snapshot.inspect.as_ref()?;
     let config = inspect.config.as_ref();
     let value = value_of(wanted, setting);
     let text = value.as_ref().and_then(Value::as_str);
     match setting {
-        "docker_image" => text.is_some() && config.and_then(|c| c.image.as_deref()) == text,
+        "docker_image" => Some(config?.image.as_deref()? == text?),
         "port" => {
-            text.is_some()
-                && inspect
-                    .host_config
-                    .as_ref()
-                    .and_then(|host| host.port_bindings.as_ref())
-                    .is_some_and(|ports| {
-                        ports
-                            .values()
-                            .flatten()
-                            .flatten()
-                            .any(|binding| binding.host_port.as_deref() == text)
-                    })
+            let published = published_host_ports(inspect);
+            (!published.is_empty()).then_some(published.contains(text?))
         }
-        "max_connections" => text.is_some_and(|number| {
-            let flag = format!("max_connections={number}");
-            config
-                .and_then(|c| c.cmd.as_ref())
-                .is_some_and(|command| command.contains(&flag))
-        }),
+        "max_connections" => {
+            let running = config?
+                .cmd
+                .as_ref()?
+                .iter()
+                .find_map(|argument| argument.strip_prefix("max_connections="))?;
+            Some(running == text?)
+        }
         crate::env_overrides::ENV_OVERRIDES_PARAMETER => {
-            let Some(environment) = config.and_then(|c| c.env.as_ref()) else {
-                return false;
-            };
+            let environment = config?.env.as_ref()?;
             let overrides = |parameters| match value_of(parameters, setting) {
                 Some(Value::Object(map)) => map,
                 _ => serde_json::Map::new(),
@@ -113,9 +147,9 @@ fn container_already_has(
                         .filter(|entry| entry.split_once('=').is_some_and(|(n, _)| n == name))
                         .all(|entry| snapshot.image_env.contains(entry))
                 });
-            set && unset
+            Some(set && unset)
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -146,15 +180,18 @@ impl ExternalServiceManager {
     /// is none, so that storing the edit is followed by creating it.
     ///
     /// Refused with [`ExternalServiceError::WorkerContainerFixed`] when the
-    /// container would have to be replaced. When the node doesn't answer, an
-    /// edit that needs a container fails with the node's error, and one that
-    /// doesn't is accepted.
+    /// container would have to be replaced. That is also so for a value in
+    /// `asked` that is stored already while the container has another: the
+    /// answer must not say that the container got it. When the node doesn't
+    /// answer, an edit that names a container setting fails with the node's
+    /// error, and one that doesn't is accepted.
     pub(super) async fn worker_update_keeps_container(
         &self,
         service: &external_services::Model,
         node_id: i32,
         stored: &HashMap<String, Value>,
         wanted: &HashMap<String, Value>,
+        asked: &BTreeSet<String>,
     ) -> Result<bool, ExternalServiceError> {
         let service_type = ServiceType::from_str(&service.service_type).map_err(|_| {
             ExternalServiceError::InvalidServiceType {
@@ -174,7 +211,7 @@ impl ExternalServiceManager {
         let (client, container) = match found {
             Ok(Some(found)) => found,
             Ok(None) => return Ok(false),
-            Err(error) if changed.is_empty() => {
+            Err(error) if changed.is_empty() && asked.is_empty() => {
                 warn!(
                     service_id = service.id,
                     node_id,
@@ -186,12 +223,29 @@ impl ExternalServiceManager {
             }
             Err(error) => return Err(error),
         };
-        if changed.is_empty() {
+        if changed.is_empty() && asked.is_empty() {
             return Ok(true);
         }
         match client.service_snapshot(&container).await {
             Ok(snapshot) => {
-                changed.retain(|name| !container_already_has(&snapshot, name, stored, wanted))
+                let has = |name: &str| container_has(&snapshot, name, stored, wanted);
+                let resent = asked
+                    .iter()
+                    .filter(|name| !changed.contains(name) && has(name) == Some(false))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                changed.retain(|name| has(name) != Some(true));
+                changed.extend(resent);
+                changed.sort();
+            }
+            Err(error) if changed.is_empty() => {
+                return Err(ExternalServiceError::DockerError {
+                    id: service.id,
+                    reason: format!(
+                        "Nothing was changed: whether the container on node {node_id} has these \
+                         settings could not be read: {error}"
+                    ),
+                })
             }
             Err(error) => warn!(
                 service_id = service.id,
@@ -264,38 +318,83 @@ mod tests {
     }
 
     #[test]
-    fn a_value_the_container_already_has_is_told_from_one_it_does_not_have() {
+    fn a_value_the_container_has_is_told_from_another_and_from_an_unknown_one() {
         let stored = parameters(json!({"env": {"TZ": "Europe/Madrid", "LANG": "C"}}));
         let has = |setting: &str, wanted: Value| {
-            container_already_has(&snapshot(), setting, &stored, &parameters(wanted))
+            container_has(&snapshot(), setting, &stored, &parameters(wanted))
         };
-        assert!(has("docker_image", json!({"docker_image": "postgres:18"})));
-        assert!(!has("docker_image", json!({"docker_image": "postgres:17"})));
-        assert!(!has("docker_image", json!({})));
-        assert!(has("port", json!({"port": "5432"})));
-        assert!(!has("port", json!({"port": "543"})));
-        assert!(has("max_connections", json!({"max_connections": 100})));
-        assert!(!has("max_connections", json!({"max_connections": 10})));
-        // The container never got TZ, and has LANG from its image.
-        assert!(has("env", json!({})));
-        assert!(has("env", json!({"env": {"PGTZ": "UTC"}})));
-        assert!(!has("env", json!({"env": {"PGTZ": "CET"}})));
-        assert!(!has("env", json!({"env": {"TZ": "Europe/Madrid"}})));
+        let (yes, no) = (Some(true), Some(false));
+        for (setting, wanted, expected) in [
+            ("docker_image", json!({"docker_image": "postgres:18"}), yes),
+            ("docker_image", json!({"docker_image": "postgres:17"}), no),
+            ("docker_image", json!({}), None),
+            ("port", json!({"port": "5432"}), yes),
+            ("port", json!({"port": "543"}), no),
+            ("port", json!({}), None),
+            ("max_connections", json!({"max_connections": 100}), yes),
+            ("max_connections", json!({"max_connections": 10}), no),
+            // The container never got TZ, and has LANG from its image.
+            ("env", json!({}), yes),
+            ("env", json!({"env": {"PGTZ": "UTC"}}), yes),
+            ("env", json!({"env": {"PGTZ": "CET"}}), no),
+            ("env", json!({"env": {"TZ": "Europe/Madrid"}}), no),
+            // Not something a container shows.
+            ("replica_set", json!({"replica_set": "rs0"}), None),
+        ] {
+            assert_eq!(
+                has(setting, wanted.clone()),
+                expected,
+                "{setting}: {wanted}"
+            );
+        }
         // PGTZ was set by an override: taking it out needs a new container.
-        assert!(!container_already_has(
-            &snapshot(),
-            "env",
-            &parameters(json!({"env": {"PGTZ": "UTC"}})),
-            &HashMap::new()
-        ));
-        // Not something a container shows.
-        assert!(!has("replica_set", json!({"replica_set": "rs0"})));
-        assert!(!container_already_has(
-            &ContainerSnapshot::default(),
-            "port",
-            &stored,
-            &parameters(json!({"port": "5432"}))
-        ));
+        assert_eq!(
+            container_has(
+                &snapshot(),
+                "env",
+                &parameters(json!({"env": {"PGTZ": "UTC"}})),
+                &HashMap::new()
+            ),
+            no
+        );
+        assert_eq!(
+            container_has(
+                &ContainerSnapshot::default(),
+                "port",
+                &stored,
+                &parameters(json!({"port": "5432"}))
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_port_docker_assigned_is_read_while_it_runs_and_unknown_when_stopped() {
+        let container = |running: Value| -> ContainerInspectResponse {
+            serde_json::from_value(json!({
+                "NetworkSettings": {"Ports": running},
+                "HostConfig": {"PortBindings": {"5432/tcp": [{"HostIp": "", "HostPort": "0"}]}},
+            }))
+            .expect("a container")
+        };
+        let running = container(json!({"5432/tcp": [{"HostIp": "10.0.0.2", "HostPort": "49153"}]}));
+        assert_eq!(published_host_ports(&running), BTreeSet::from(["49153"]));
+        let stopped = container(json!({}));
+        assert_eq!(published_host_ports(&stopped), BTreeSet::new());
+    }
+
+    #[test]
+    fn what_a_request_names_counts_as_asked_for_unless_it_is_only_stored() {
+        let asked = |request: Value, environment| {
+            container_settings_asked_for(&parameters(request), environment)
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        assert!(asked(json!({"ssl_mode": "require", "buckets": []}), false).is_empty());
+        assert_eq!(
+            asked(json!({"port": "1", "ssl_mode": "x"}), true),
+            ["env", "port"]
+        );
     }
 
     #[test]

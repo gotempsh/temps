@@ -486,6 +486,38 @@ async fn a_change_that_needs_a_new_container_leaves_a_worker_database_running() 
         matches!(refused, ExternalServiceError::WorkerContainerFixed { .. }),
         "{refused:?}"
     );
+    // Sending the stored value again must not be answered as if the container
+    // had it: the image would still be the old one.
+    let left = parameters(&manager, service.id).await;
+    for (what, request) in [
+        ("docker_image", change(json!({}), Some("postgres:17"))),
+        (
+            "port",
+            change(json!({"port": (port ^ 1).to_string()}), None),
+        ),
+        (
+            "max_connections",
+            change(json!({"max_connections": 150}), None),
+        ),
+        ("env", change(json!({"env": {"TZ": "Europe/Madrid"}}), None)),
+    ] {
+        let refused = manager
+            .update_service(service.id, request)
+            .await
+            .expect_err("the container has another value");
+        assert!(
+            matches!(refused, ExternalServiceError::WorkerContainerFixed { .. }),
+            "{what}: {refused:?}"
+        );
+        assert!(refused.to_string().contains(what), "{what}: {refused}");
+        assert_eq!(parameters(&manager, service.id).await, left);
+    }
+    // A change that names none of them still works.
+    manager
+        .update_service(service.id, change(json!({"ssl_mode": "prefer"}), None))
+        .await
+        .expect("needs no container");
+    assert_eq!(identity(&docker, &container).await, before);
     manager
         .update_service(
             service.id,
@@ -531,6 +563,10 @@ async fn a_change_that_needs_a_new_container_leaves_a_worker_database_running() 
         .await
         .expect_err("the node does not answer");
     assert_eq!(parameters(&manager, service.id).await, unanswered);
+    manager
+        .update_service(service.id, change(json!({}), Some(IMAGE)))
+        .await
+        .expect_err("whether the container has this image cannot be told");
     manager
         .update_service(service.id, change(json!({"ssl_mode": "disable"}), None))
         .await

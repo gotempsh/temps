@@ -14,17 +14,14 @@ use axum::{
 };
 use std::collections::HashMap;
 use temps_authz::{permission_guard, project_scope_guard, RequireAuth};
-use temps_core::error_builder::{conflict, internal_server_error};
 use temps_core::problemdetails::Problem;
 use temps_core::RequestMetadata;
 use temps_providers::externalsvc::{ExternalService, ServiceType};
 use temps_providers::managed_names::{
-    enable_failure_problem, get_managed_service, ManagedContainerNameSettings, ManagedServiceKind,
-    UpdateManagedContainerName,
+    enable_failure_problem, get_managed_service, update_failure_problem,
+    ManagedContainerNameSettings, ManagedServiceKind, UpdateManagedContainerName,
 };
-use temps_providers::{
-    CreateExternalServiceRequest, ExternalServiceError, UpdateExternalServiceRequest,
-};
+use temps_providers::{CreateExternalServiceRequest, UpdateExternalServiceRequest};
 use tracing::{error, info};
 use utoipa::OpenApi;
 
@@ -707,22 +704,6 @@ pub async fn kv_enable(
     }))
 }
 
-/// The response for an update the service manager did not carry out.
-fn update_problem(error: &ExternalServiceError) -> Problem {
-    error!("Failed to update KV service: {}", error);
-    // Refused with nothing changed: its own status and explanation.
-    if matches!(error, ExternalServiceError::WorkerContainerFixed { .. }) {
-        return conflict()
-            .title("Change Needs A New Container")
-            .detail(error.to_string())
-            .build();
-    }
-    internal_server_error()
-        .title("Failed to Update KV Service")
-        .detail(format!("Could not update Redis service: {}", error))
-        .build()
-}
-
 /// Update KV service configuration
 #[utoipa::path(
     tag = "KV Management",
@@ -733,7 +714,7 @@ fn update_problem(error: &ExternalServiceError) -> Problem {
         (status = 200, description = "KV service updated", body = UpdateKvResponse),
         (status = 401, description = "Unauthorized"),
         (status = 404, description = "KV service not enabled"),
-        (status = 409, description = "The service runs on a worker node and the change needs a new container; nothing was changed"),
+        (status = 409, description = "The service runs on a worker node and the change needs a new container; nothing was changed", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -804,7 +785,10 @@ pub async fn kv_update(
         .external_service_manager
         .update_service(service.id, update_request)
         .await
-        .map_err(|e| update_problem(&e))?;
+        .map_err(|e| {
+            error!("Failed to update KV service: {}", e);
+            update_failure_problem(ManagedServiceKind::Kv, &e)
+        })?;
 
     // Get updated docker image from service details
     let new_docker_image = state
@@ -1098,27 +1082,5 @@ mod idor_tests {
             .await
             .expect("OSS with no checker must remain a no-op");
         assert_eq!(pid, 7);
-    }
-}
-
-#[cfg(test)]
-mod update_problem_tests {
-    use super::*;
-
-    #[test]
-    fn an_update_that_needs_a_new_container_on_a_worker_is_a_409() {
-        let refused = update_problem(&ExternalServiceError::WorkerContainerFixed {
-            service_id: 7,
-            name: "store".to_string(),
-            node_id: 3,
-            settings: "docker_image".to_string(),
-        });
-        assert_eq!(refused.status_code, StatusCode::CONFLICT);
-        assert!(format!("{:?}", refused.body).contains("Nothing was changed"));
-
-        let failed = update_problem(&ExternalServiceError::InternalError {
-            reason: "no answer".to_string(),
-        });
-        assert_eq!(failed.status_code, StatusCode::INTERNAL_SERVER_ERROR);
     }
 }
