@@ -7,10 +7,8 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
+use super::super::command::OperationRefusal;
 use super::*;
-use crate::externalsvc::postgres_switchover::fence::{
-    is_fence_script, is_standby_lift_script, is_unfence_script,
-};
 
 /// A command that never reached the monitor or the member.
 fn not_started(reason: &str) -> CommandError {
@@ -151,18 +149,14 @@ impl SwitchoverHost for Scripted {
     async fn run_in_member(
         &self,
         nodename: &str,
-        script: &str,
+        operation: &ServiceOperation,
     ) -> Result<ScriptOutput, CommandError> {
-        let (kind, queue) = if is_fence_script(script) {
-            ("fence", &self.fence)
-        } else if is_unfence_script(script) {
-            ("unfence", &self.unfence)
-        } else if is_standby_lift_script(script) {
-            ("lift-standby", &self.standby_lift)
-        } else if script.contains("pg_stat_replication") {
-            ("catch-up", &self.catch_up)
-        } else {
-            panic!("unexpected script: {script}")
+        let (kind, queue) = match operation {
+            ServiceOperation::FencePrimary { .. } => ("fence", &self.fence),
+            ServiceOperation::LiftPrimaryFence { .. } => ("unfence", &self.unfence),
+            ServiceOperation::LiftStandbyFence { .. } => ("lift-standby", &self.standby_lift),
+            ServiceOperation::CheckStandbyCatchUp { .. } => ("catch-up", &self.catch_up),
+            other => panic!("unexpected operation: {other:?}"),
         };
         self.record(format!("{kind}:{nodename}"));
         next(queue)
@@ -897,6 +891,111 @@ async fn a_target_whose_earlier_fence_cannot_be_lifted_is_refused_before_the_pri
         );
         assert_eq!(host.calls(), ["monitor", "lift-standby:pg-2"], "{answer:?}");
     }
+}
+
+/// A member's node that does not run a step (its host policy, an older agent)
+/// is a refusal that says so, on the target and on the primary: nothing was
+/// changed, and it is not a fence that could not be lifted.
+#[tokio::test]
+async fn a_node_that_turns_a_step_down_refuses_the_switchover_with_its_reason() {
+    let refusal = OperationRefusal::AgentOutdated {
+        node: "worker-1".to_string(),
+        operation: "fence_primary",
+    };
+    let turned_down = || {
+        Err(CommandError::TurnedDown {
+            command: "the call".to_string(),
+            refusal: refusal.clone(),
+        })
+    };
+    for (on_target, member, calls) in [
+        (true, "pg-2", vec!["monitor", "lift-standby:pg-2"]),
+        (
+            false,
+            "pg-1",
+            vec!["monitor", "lift-standby:pg-2", "fence:pg-1"],
+        ),
+    ] {
+        let host = Scripted::new(vec![protected()]);
+        let queue = if on_target {
+            &host.standby_lift
+        } else {
+            &host.fence
+        };
+        *queue.lock().unwrap() = [turned_down()].into();
+        let error = start(&host).await.expect_err("refused");
+        assert!(
+            matches!(
+                &error,
+                SwitchoverError::Refused(SwitchoverRefusal::OperationRefused {
+                    member: refused,
+                    refusal: kept,
+                    lifted_from: None,
+                }) if refused == member && *kept == refusal
+            ),
+            "{error}"
+        );
+        assert_eq!(host.calls(), calls);
+    }
+}
+
+fn outdated_agent() -> Result<ScriptOutput, CommandError> {
+    Err(CommandError::TurnedDown {
+        command: "the call".to_string(),
+        refusal: OperationRefusal::AgentOutdated {
+            node: "worker-1".to_string(),
+            operation: "check_standby_catch_up",
+        },
+    })
+}
+
+/// The primary's node refuses its fence after the target's earlier one was
+/// lifted: the refusal says so.
+#[tokio::test]
+async fn a_refusal_on_the_primary_names_the_fence_already_lifted_from_the_target() {
+    let host = Scripted::new(vec![protected()]);
+    *host.standby_lift.lock().unwrap() = [ok("temps-standby:lifted\n")].into();
+    *host.fence.lock().unwrap() = [outdated_agent()].into();
+    let error = start(&host).await.expect_err("refused");
+    assert!(
+        matches!(
+            &error,
+            SwitchoverError::Refused(SwitchoverRefusal::OperationRefused {
+                member,
+                lifted_from: Some(target),
+                ..
+            }) if member == "pg-1" && target == "pg-2"
+        ),
+        "{error:?}"
+    );
+}
+
+/// A refused catch-up check is asked for once: the primary is writable again
+/// right away, not after the catch-up deadline.
+#[tokio::test]
+async fn a_refused_catch_up_check_lifts_the_fence_without_asking_again() {
+    let host = Scripted::new(vec![protected()]);
+    *host.catch_up.lock().unwrap() = [outdated_agent()].into();
+    let error = start(&host).await.expect_err("stopped");
+    assert!(
+        matches!(
+            &error,
+            SwitchoverError::Failed {
+                stage: SwitchoverStage::CatchUp,
+                primary_after: PrimaryAfterFailure::WritableAgain,
+                reason,
+                ..
+            } if reason.contains("worker-1") && reason.contains("update the node's agent")
+        ),
+        "{error:?}"
+    );
+    let calls = host.calls();
+    assert_eq!(
+        calls.iter().filter(|c| *c == "catch-up:pg-1").count(),
+        1,
+        "{calls:?}"
+    );
+    assert!(calls.iter().any(|c| c == "unfence:pg-1"), "{calls:?}");
 }
 
 fn back_as_standby_rows() -> Vec<MonitorNode> {

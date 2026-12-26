@@ -1274,16 +1274,6 @@ impl ExternalServiceManager {
         Ok(())
     }
 
-    pub(super) async fn exec_in_local_container(
-        &self,
-        container_name: &str,
-        cmd: &[String],
-        user: Option<&str>,
-    ) -> Result<(i64, String, String), ExternalServiceError> {
-        self.exec_in_local_container_with_env(container_name, cmd, user, None)
-            .await
-    }
-
     /// Run `cmd` in a container on this host, keeping stdout and stderr apart
     /// so the caller can decide which to surface in error messages.
     pub(super) async fn exec_in_local_container_with_env(

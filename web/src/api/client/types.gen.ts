@@ -65194,7 +65194,7 @@ export type RunExternalServiceBackupErrors = {
      */
     401: ProblemDetails;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or the service's worker node denies the check in its host policy (code host_policy_denied)
      */
     403: ProblemDetails;
     /**
@@ -65202,13 +65202,17 @@ export type RunExternalServiceBackupErrors = {
      */
     404: ProblemDetails;
     /**
-     * The backup would restart the database and `confirm_restart` was not true (error_code RESTART_CONFIRMATION_REQUIRED); nothing was started
+     * The backup would restart the database and `confirm_restart` was not true (error_code RESTART_CONFIRMATION_REQUIRED), or the agent of the service's worker node is too old for the check (error_code NODE_AGENT_UPDATE_REQUIRED) or rejected it, for example because it no longer accepts this server's token (error_code NODE_REJECTED_BACKUP_CHECK); nothing was started
      */
     409: ProblemDetails;
     /**
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * The backup tools could not be checked on the service's worker node (nothing was started), or the database is temporarily unavailable; retry
+     */
+    503: ProblemDetails;
 };
 
 export type RunExternalServiceBackupError = RunExternalServiceBackupErrors[keyof RunExternalServiceBackupErrors];
@@ -65240,7 +65244,7 @@ export type ExternalServiceBackupPreflightErrors = {
      */
     401: ProblemDetails;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or the service's worker node denies the check in its host policy (code host_policy_denied)
      */
     403: ProblemDetails;
     /**
@@ -65248,9 +65252,17 @@ export type ExternalServiceBackupPreflightErrors = {
      */
     404: ProblemDetails;
     /**
+     * The agent of the service's worker node is too old for the check (error_code NODE_AGENT_UPDATE_REQUIRED) or rejected it, for example because it no longer accepts this server's token (error_code NODE_REJECTED_BACKUP_CHECK); nothing was checked
+     */
+    409: ProblemDetails;
+    /**
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * The backup tools could not be checked on the service's worker node, or the database is temporarily unavailable; retry
+     */
+    503: ProblemDetails;
 };
 
 export type ExternalServiceBackupPreflightError = ExternalServiceBackupPreflightErrors[keyof ExternalServiceBackupPreflightErrors];
@@ -65738,13 +65750,17 @@ export type TestS3SourceConnectionErrors = {
      */
     401: ProblemDetails;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or the service's worker node denies the check in its host policy (code host_policy_denied)
      */
     403: ProblemDetails;
     /**
      * S3 source or service not found
      */
     404: ProblemDetails;
+    /**
+     * The agent of the service's worker node is too old for the check from the container (error_code NODE_AGENT_UPDATE_REQUIRED), or the container cannot resolve the cluster's addresses and must be recreated: the check from the container did not run
+     */
+    409: ProblemDetails;
     /**
      * Internal server error
      */
@@ -73404,7 +73420,7 @@ export type AddClusterMemberErrors = {
      */
     400: unknown;
     /**
-     * Insufficient permissions or deployment-token caller
+     * Insufficient permissions, deployment-token caller, or the host policy of the worker node of one of the cluster's members denies preparing it for the new member, and no member was added
      */
     403: unknown;
     /**
@@ -73412,7 +73428,7 @@ export type AddClusterMemberErrors = {
      */
     404: unknown;
     /**
-     * The member cannot be placed as requested, or this process has no local Docker daemon
+     * The member cannot be placed as requested; this process has no local Docker daemon; or the agent of the worker node of one of the cluster's members is too old to prepare it for the new member (error_code NODE_AGENT_UPDATE_REQUIRED), and no member was added
      */
     409: unknown;
     /**
@@ -73452,7 +73468,7 @@ export type RemoveClusterMemberErrors = {
      */
     400: unknown;
     /**
-     * Insufficient permissions or deployment-token caller
+     * Insufficient permissions, deployment-token caller, or the host policy of the failover monitor's worker node denies dropping the member. No data was removed; a member that stays `removing` may already be dropped from the monitor (an earlier attempt got no answer), so remove it again
      */
     403: unknown;
     /**
@@ -73460,7 +73476,7 @@ export type RemoveClusterMemberErrors = {
      */
     404: unknown;
     /**
-     * The member is still being provisioned
+     * The member is still being provisioned; another request is already removing it; its node is reachable but the failover monitor cannot be read, so nothing was changed: bring the monitor back, then remove the member; its removal began but could not be finished (its data is kept until the failover monitor confirms dropping it), so remove it again; or the agent of the failover monitor's worker node is too old to drop it from the cluster (error_code NODE_AGENT_UPDATE_REQUIRED), in which case no data was removed, and a member that stays `removing` may already be dropped from the monitor (an earlier attempt got no answer), so remove it again
      */
     409: unknown;
     /**
@@ -73536,7 +73552,7 @@ export type PromoteClusterMemberErrors = {
      */
     400: unknown;
     /**
-     * Insufficient permissions or deployment-token caller
+     * Insufficient permissions, deployment-token caller, or the node of a member denies a step in its host policy (code host_policy_denied): the primary was not changed
      */
     403: unknown;
     /**
@@ -73544,7 +73560,7 @@ export type PromoteClusterMemberErrors = {
      */
     404: unknown;
     /**
-     * Switchover refused because the cluster is not in a state that keeps every acknowledged write (nothing changed), or it stopped part way (`detail` says whether the primary is writable), or the member's node stayed busy and ran nothing: retry
+     * Switchover refused because the cluster is not in a state that keeps every acknowledged write (nothing changed), or it stopped part way (`detail` says whether the primary is writable), or the member's node stayed busy and ran nothing: retry, or the agent of a member's node is too old for a step (error_code NODE_AGENT_UPDATE_REQUIRED): the primary was not changed
      */
     409: unknown;
     /**
@@ -80398,11 +80414,15 @@ export type AdminRemoveNodeErrors = {
      */
     401: unknown;
     /**
+     * Insufficient permissions, or the node running the failover monitor of a cluster with a member here denies dropping it in its host policy (code host_policy_denied); the node was not removed
+     */
+    403: unknown;
+    /**
      * Node not found
      */
     404: unknown;
     /**
-     * Node still has active containers, live sandboxes, or containers Temps could not confirm were removed (retry with force=true only if the host is gone), or it is the only target node of an environment's placement (`placements` names them; change their target nodes first). For a node the control plane cannot reach that live deployments still serve from, `force_removes_serving` is set and `serving_environments` names them: force=true removes it anyway (ADR 057)
+     * Node still has active containers, live sandboxes, or containers Temps could not confirm were removed (retry with force=true only if the host is gone), or it is the only target node of an environment's placement (`placements` names them; change their target nodes first). With force=true on a node that is gone: a cluster member on it was kept (its failover monitor has not confirmed it is dropped, or the cluster would lose its quorum), or the agent of the node running that monitor is too old to drop it (error_code NODE_AGENT_UPDATE_REQUIRED); `retired_members` lists those already retired. For a node the control plane cannot reach that live deployments still serve from, `force_removes_serving` is set and `serving_environments` names them: force=true removes it anyway (ADR 057)
      */
     409: unknown;
     /**

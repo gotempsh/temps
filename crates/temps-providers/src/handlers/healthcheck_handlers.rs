@@ -146,6 +146,7 @@ fn healthcheck_specific_problem(error: &ExternalServiceError) -> Option<Problem>
         | E::SwitchoverRefused { .. }
         | E::SwitchoverFailed { .. }
         | E::ClusterMemberRemovalIncomplete { .. }
+        | E::ClusterMemberRemovalNeedsMonitor { .. }
         | E::ClusterMemberRemovalUnconfirmed { .. }
         | E::ClusterClaimTakenOver { .. }
         | E::ClusterClaimUnconfirmed { .. }
@@ -160,8 +161,13 @@ fn healthcheck_specific_problem(error: &ExternalServiceError) -> Option<Problem>
         | E::DuplicateServiceType { .. }
         | E::InternalError { .. }
         | E::NodeBusy { .. }
+        | E::HostPolicyDenied { .. }
+        | E::ServiceOperationUnsupported { .. }
+        | E::InvalidServiceOperation { .. }
+        | E::SwitchoverRefusedAfterLift { .. }
         | E::ServiceNodeLost { .. }
         | E::AgentUnanswered { .. }
+        | E::ServiceOperationRejected { .. }
         | E::DockerUnavailable(_)
         | E::LocalWorkloadsDisabled { .. }
         | E::ControlPlaneAddressRequired { .. }

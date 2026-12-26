@@ -9,15 +9,15 @@
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use serde::Deserialize;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 pub use temps_providers_core::remote_params::{RemotePortMapping, RemoteServiceCreateParams};
 
 use crate::services::ExternalServiceError;
 use crate::workload::ServiceWorkloadError;
+pub use temps_service_protocol::operation::BackupTools;
 pub use temps_service_protocol::{
     ContainerDnsConfig, ContainerResolver, MariadbBinlogArchiveRequest, MariadbBinlogArchiveResult,
     MariadbBinlogCoordinate, MariadbDumpBackupRequest, MariadbDumpBackupResult,
@@ -37,6 +37,10 @@ pub use temps_service_protocol::{
     WorkerRestoreResult, WorkerS3Destination,
 };
 
+use temps_service_protocol::{ServiceOperation, ServiceOperationRequest, SERVICE_OPERATION_PATH};
+
+use crate::services::{service_operation_command, WriteGuardStep};
+
 /// Whether a node's agent has a route this release added. An agent that
 /// predates it is not failing: the caller says which agent to update rather
 /// than reporting an error.
@@ -52,6 +56,9 @@ struct AgentResponse<T> {
     success: bool,
     data: Option<T>,
     error: Option<String>,
+    /// Set when the worker's own host policy refused (ADR-135).
+    #[serde(default)]
+    host_policy_denied: Option<temps_host_policy::HostPolicyDenialBody>,
 }
 
 /// The agent path that starts or stops (`verb`) service container
@@ -155,21 +162,20 @@ pub struct RemoteServiceStatus {
     pub observed: Option<temps_service_protocol::ObservationStamp>,
 }
 
-/// Request body for `exec_in_service`. Mirrors `temps_node_agent::ServiceExecRequest`
-/// but kept local to avoid a cross-crate dep.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct RemoteExecParams {
-    pub container_name: String,
-    pub command: Vec<String>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub environment: HashMap<String, String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub user: Option<String>,
-    #[serde(default)]
-    pub detach: bool,
+/// The free-form exec route of agents older than the operations.
+const LEGACY_EXEC_PATH: &str = "/agent/services/exec";
+
+/// Body of [`LEGACY_EXEC_PATH`], only for [`RemoteServiceClient::run_write_guard_step`].
+#[derive(serde::Serialize)]
+struct LegacyExecRequest<'a> {
+    container_name: &'a str,
+    command: &'a [String],
+    environment: std::collections::HashMap<String, String>,
+    user: Option<&'static str>,
+    detach: bool,
 }
 
-/// Response from a remote container exec.
+/// What an operation's command printed and exited with.
 #[derive(Debug, Deserialize)]
 pub struct RemoteExecResult {
     pub exit_code: i64,
@@ -456,25 +462,137 @@ impl RemoteServiceClient {
             .await
     }
 
-    /// Run a command inside a service container on the remote node.
-    /// Used for cluster admin operations (e.g. `pg_autoctl perform
-    /// promotion`) that have to run from the container's perspective.
-    /// Bounded admin commands only — never user input — see the
-    /// CLAUDE.md note on docker exec safety.
-    pub async fn exec_in_service(
+    /// Have the node's agent run `operation` in a service container. The
+    /// agent builds the command itself (ADR-135 §5); there is no way to send
+    /// it one, so an agent without the operation is a typed refusal and never
+    /// a reason to fall back to the free-form exec route it still has. The
+    /// write guard is the one exception: [`Self::run_write_guard_step`].
+    pub async fn run_service_operation(
         &self,
-        params: RemoteExecParams,
+        container_name: &str,
+        operation: &ServiceOperation,
     ) -> Result<RemoteExecResult, ExternalServiceError> {
-        // Never the command itself: its arguments can hold a credential.
-        info!(
-            container = %params.container_name,
+        match self.ask_for_operation(container_name, operation).await? {
+            AgentSupport::Supported(result) => Ok(result),
+            AgentSupport::Unsupported => Err(self.operation_unsupported(operation)),
+        }
+    }
+
+    /// [`Self::run_service_operation`] for a step of the PostgreSQL write
+    /// guard, which runs unattended and must work while a worker still waits
+    /// for its update: without it, a primary that lost a failover keeps
+    /// taking writes the new one never sees. An agent that answers that it
+    /// has no operation route gets the step's command through the free-form
+    /// exec route it has instead. Nothing else leads there: not a refusal
+    /// (host policy, an unknown operation), an error, or no answer.
+    pub(crate) async fn run_write_guard_step(
+        &self,
+        container_name: &str,
+        step: WriteGuardStep,
+    ) -> Result<RemoteExecResult, ExternalServiceError> {
+        let operation = step.operation();
+        if let AgentSupport::Supported(result) =
+            self.ask_for_operation(container_name, &operation).await?
+        {
+            return Ok(result);
+        }
+        let built = service_operation_command(&operation).map_err(|source| {
+            ExternalServiceError::InvalidServiceOperation {
+                container: container_name.to_string(),
+                source,
+            }
+        })?;
+        warn!(
+            container = %container_name,
             node = %self.node_name,
-            command_argc = params.command.len(),
-            "Executing command in service container on remote node"
+            operation = operation.name(),
+            "The node's agent has no managed-service operations: sending it the write guard's \
+             command over its older exec route. Update the node's agent"
         );
-        // Always sealed: the command can hold a credential as well.
-        self.agent_post_sealed("/agent/services/exec", &params)
-            .await
+        self.agent_post_sealed(
+            LEGACY_EXEC_PATH,
+            &LegacyExecRequest {
+                container_name,
+                command: &built.command,
+                environment: built.environment.iter().cloned().collect(),
+                user: built.user,
+                detach: false,
+            },
+        )
+        .await
+    }
+
+    fn operation_unsupported(&self, operation: &ServiceOperation) -> ExternalServiceError {
+        ExternalServiceError::ServiceOperationUnsupported {
+            node: self.node_name.clone(),
+            operation: operation.name(),
+        }
+    }
+
+    /// Ask the agent to run `operation`. [`AgentSupport::Unsupported`] only
+    /// when it has no route for operations at all.
+    async fn ask_for_operation(
+        &self,
+        container_name: &str,
+        operation: &ServiceOperation,
+    ) -> Result<AgentSupport<RemoteExecResult>, ExternalServiceError> {
+        // Only the name: the parameters can hold a credential.
+        info!(
+            container = %container_name,
+            node = %self.node_name,
+            operation = operation.name(),
+            "Running a managed-service operation on its remote node"
+        );
+        let request = ServiceOperationRequest {
+            container_name: container_name.to_string(),
+            operation: operation.clone(),
+        };
+        let response = self.send_sealed(SERVICE_OPERATION_PATH, &request).await?;
+        let status = response.status();
+        // An agent without the route matches the path against
+        // `/agent/services/{name}`.
+        if status == reqwest::StatusCode::METHOD_NOT_ALLOWED {
+            return Ok(AgentSupport::Unsupported);
+        }
+        // `415`: an agent that predates sealed requests. `501`: one whose set
+        // of operations lacks this one.
+        if matches!(
+            status,
+            reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE | reqwest::StatusCode::NOT_IMPLEMENTED
+        ) {
+            return Err(self.operation_unsupported(operation));
+        }
+        // A missing route is an empty `404`, read to its end: an agent with the
+        // route says in its envelope that a container is missing, and an
+        // answer that broke off says nothing about the route.
+        let body = self
+            .read_agent_response(response, SERVICE_OPERATION_PATH)
+            .await?;
+        if status == reqwest::StatusCode::NOT_FOUND && body.is_empty() {
+            return Ok(AgentSupport::Unsupported);
+        }
+        let answer = self
+            .parse_agent_response(&body, SERVICE_OPERATION_PATH)
+            .and_then(|body| self.agent_data(status, body, SERVICE_OPERATION_PATH));
+        match answer {
+            // Typed, so nobody asks again for the same answer.
+            Err(ExternalServiceError::InternalError { reason })
+                if matches!(
+                    status,
+                    reqwest::StatusCode::BAD_REQUEST
+                        | reqwest::StatusCode::UNAUTHORIZED
+                        | reqwest::StatusCode::NOT_FOUND
+                ) =>
+            {
+                Err(ExternalServiceError::ServiceOperationRejected {
+                    node: self.node_name.clone(),
+                    operation: operation.name(),
+                    status: status.as_u16(),
+                    detail: reason,
+                })
+            }
+            answer => answer.map(AgentSupport::Supported),
+        }
     }
 
     /// Initialize the provider and provision its per-project resource on the
@@ -1257,6 +1375,34 @@ impl RemoteServiceClient {
         }
     }
 
+    /// Send `body` encrypted to the node and return the answer. An error
+    /// names the node and the route, never the agent's address: callers store
+    /// it with a backup and show it. The address is in the server log.
+    async fn send_sealed<B: serde::Serialize>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<reqwest::Response, ExternalServiceError> {
+        let url = format!("{}{}", self.agent_url, path);
+        let request = self.client.post(&url).bearer_auth(&self.token);
+        let request = self
+            .with_sealed_body(request, path, body)
+            .map_err(|error| ExternalServiceError::InternalError {
+                reason: error.to_string(),
+            })?;
+        request.send().await.map_err(|error| {
+            warn!(node = %self.node_name, %url, %error, "The node's agent could not be reached");
+            ExternalServiceError::InternalError {
+                reason: format!(
+                    "Failed to reach agent on node {} at {}: {}",
+                    self.node_name,
+                    path,
+                    error.without_url()
+                ),
+            }
+        })
+    }
+
     /// POST `body` encrypted to the node. Every route this client calls with a
     /// body can carry a credential somewhere in it, so none of them decide by
     /// looking at one field.
@@ -1265,33 +1411,32 @@ impl RemoteServiceClient {
         path: &str,
         body: &B,
     ) -> Result<T, ExternalServiceError> {
-        let url = format!("{}{}", self.agent_url, path);
-        let request = self.client.post(&url).bearer_auth(&self.token);
-        let request = self
-            .with_sealed_body(request, path, body)
-            .map_err(|error| ExternalServiceError::InternalError {
-                reason: error.to_string(),
-            })?;
-        let response = request
-            .send()
-            .await
-            .map_err(|e| ExternalServiceError::InternalError {
-                reason: format!(
-                    "Failed to reach agent on node {} at {}: {}",
-                    self.node_name, url, e
-                ),
-            })?;
+        let response = self.send_sealed(path, body).await?;
         if response.status() == reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE {
             return Err(self.older_agent_error());
         }
+        let (status, body) = self.decode_agent_response(response, path).await?;
+        self.agent_data(status, body, path)
+    }
 
-        let (status, body) = self.decode_agent_response(response, &url).await?;
-
+    /// The data of the agent's answer, or its refusal, typed.
+    fn agent_data<T>(
+        &self,
+        status: reqwest::StatusCode,
+        body: AgentResponse<T>,
+        path: &str,
+    ) -> Result<T, ExternalServiceError> {
+        if let Some(source) = body
+            .host_policy_denied
+            .and_then(temps_host_policy::HostPolicyDenialBody::into_denied)
+        {
+            return Err(ExternalServiceError::HostPolicyDenied { source });
+        }
         if !body.success {
             let err_msg = body.error.unwrap_or_default();
             error!(
                 "Agent on node {} returned error ({}) at {}: {}",
-                self.node_name, status, url, err_msg
+                self.node_name, status, path, err_msg
             );
             return Err(self.agent_refusal(status, path, err_msg));
         }
@@ -1300,7 +1445,7 @@ impl RemoteServiceClient {
             .ok_or_else(|| ExternalServiceError::InternalError {
                 reason: format!(
                     "Agent on node {} returned success but no data at {}",
-                    self.node_name, url
+                    self.node_name, path
                 ),
             })
     }
@@ -1447,6 +1592,16 @@ impl RemoteServiceClient {
         url: &str,
     ) -> Result<(reqwest::StatusCode, AgentResponse<T>), ExternalServiceError> {
         let status = response.status();
+        let bytes = self.read_agent_response(response, url).await?;
+        Ok((status, self.parse_agent_response(&bytes, url)?))
+    }
+
+    /// The whole body of an agent's answer, within the size limit.
+    async fn read_agent_response(
+        &self,
+        response: reqwest::Response,
+        url: &str,
+    ) -> Result<Vec<u8>, ExternalServiceError> {
         if response
             .content_length()
             .is_some_and(|length| length > MAX_AGENT_RESPONSE_BYTES as u64)
@@ -1465,7 +1620,9 @@ impl RemoteServiceClient {
             let chunk = chunk.map_err(|error| ExternalServiceError::InternalError {
                 reason: format!(
                     "Failed reading response from node {} at {}: {}",
-                    self.node_name, url, error
+                    self.node_name,
+                    url,
+                    error.without_url()
                 ),
             })?;
             if bytes.len().saturating_add(chunk.len()) > MAX_AGENT_RESPONSE_BYTES {
@@ -1478,16 +1635,20 @@ impl RemoteServiceClient {
             }
             bytes.extend_from_slice(&chunk);
         }
+        Ok(bytes)
+    }
 
-        let body = serde_json::from_slice(&bytes).map_err(|error| {
-            ExternalServiceError::InternalError {
-                reason: format!(
-                    "Invalid response from node {} at {}: {}",
-                    self.node_name, url, error
-                ),
-            }
-        })?;
-        Ok((status, body))
+    fn parse_agent_response<T: for<'de> Deserialize<'de>>(
+        &self,
+        body: &[u8],
+        url: &str,
+    ) -> Result<AgentResponse<T>, ExternalServiceError> {
+        serde_json::from_slice(body).map_err(|error| ExternalServiceError::InternalError {
+            reason: format!(
+                "Invalid response from node {} at {}: {}",
+                self.node_name, url, error
+            ),
+        })
     }
 }
 
@@ -1516,6 +1677,7 @@ mod tests {
         routing::post,
         Router,
     };
+    use std::collections::HashMap;
     use temps_core::sealed_request::{open_request, NodeSealing, SEALED_REQUEST_CONTENT_TYPE};
 
     /// The fake worker's key. Handlers are plain `async fn`s, so it is shared.
@@ -1757,7 +1919,7 @@ mod tests {
     /// While exactly one dispatcher is registered, `tracing-core` computes the
     /// interest of a callsite that registers for the first time from the
     /// *registering thread's* default subscriber, and caches it for every
-    /// thread. Other tests here call `exec_in_service` on threads with no
+    /// thread. Other tests here call `run_service_operation` on threads with no
     /// subscriber: when one of them registers its `info!` while the capture
     /// below is the lone dispatcher, the cached answer is "never" and the
     /// capture records nothing. With a second dispatcher registered,
@@ -1770,8 +1932,352 @@ mod tests {
             .get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
     }
 
+    fn identity_operation() -> ServiceOperation {
+        ServiceOperation::ReadPostgresIdentity {
+            admin_user: "app".to_string(),
+            admin_password: "db-password".to_string(),
+            port: 5432,
+        }
+    }
+
+    /// A control plane newer than the worker's agent: the agent has no route
+    /// (an empty `405` or `404`), predates sealed requests (`415`) or lacks
+    /// the operation (`501`). Each is the typed refusal, and exactly one
+    /// request is sent: nothing falls back to the free-form exec route. The
+    /// write guard's own steps, asked for as plain operations, do not either.
+    #[tokio::test]
+    async fn an_older_agent_refuses_an_operation_and_no_command_is_sent_instead() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for status in [404u16, 405, 415, 501] {
+            let requests = std::sync::Arc::new(AtomicUsize::new(0));
+            let (counted, exec_calls) = (requests.clone(), requests.clone());
+            let app = Router::new()
+                .route(
+                    "/agent/services/exec",
+                    post(move || {
+                        exec_calls.fetch_add(100, Ordering::SeqCst);
+                        async { reqwest::StatusCode::OK }
+                    }),
+                )
+                .fallback(move || {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    async move { reqwest::StatusCode::from_u16(status).unwrap() }
+                });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let error = client_at(format!("http://{address}"), test_sealing())
+                .run_service_operation("postgres-1", &identity_operation())
+                .await
+                .expect_err("the agent is older");
+            server.abort();
+            assert!(
+                matches!(
+                    &error,
+                    ExternalServiceError::ServiceOperationUnsupported { node, operation }
+                        if node == "worker-1" && *operation == "read_postgres_identity"
+                ),
+                "{status}: {error:?}"
+            );
+            assert!(error.to_string().contains("Update the node's agent"));
+            assert_eq!(requests.load(Ordering::SeqCst), 1, "{status}");
+        }
+    }
+
+    fn guard_steps() -> [WriteGuardStep; 2] {
+        let token = temps_service_protocol::operation::SwitchoverToken {
+            process: 7,
+            issued: 3,
+        };
+        [WriteGuardStep::Fence(token), WriteGuardStep::Restore(token)]
+    }
+
+    /// Bodies a fake worker's free-form exec route received, opened.
+    type ExecRequests = std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
+
+    /// A fake worker that answers an operation with `answer` (a status, and
+    /// a body unless the route does not exist) and runs what its free-form
+    /// exec route is sent.
+    async fn agent_answering_operations(
+        status: u16,
+        answer: Option<serde_json::Value>,
+    ) -> (String, ExecRequests) {
+        use axum::response::IntoResponse;
+        let ran = ExecRequests::default();
+        let runs = ran.clone();
+        let app = Router::new()
+            .route(
+                LEGACY_EXEC_PATH,
+                post(move |headers: HeaderMap, body: axum::body::Bytes| {
+                    runs.lock()
+                        .unwrap()
+                        .push(open_for_test(&headers, LEGACY_EXEC_PATH, &body));
+                    async {
+                        Json(serde_json::json!({
+                            "success": true,
+                            "data": {"exit_code": 0, "stdout": "done", "stderr": ""},
+                            "error": null
+                        }))
+                    }
+                }),
+            )
+            .fallback(move || {
+                let status = reqwest::StatusCode::from_u16(status).unwrap();
+                let answer = answer.clone();
+                async move {
+                    match answer {
+                        Some(body) => (status, Json(body)).into_response(),
+                        None => status.into_response(),
+                    }
+                }
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{address}"), ran)
+    }
+
+    /// An agent without the operation route still has to fence a primary
+    /// that lost a failover, and to lift that fence: each step goes through
+    /// the exec route it has, once, as the command the operation would run.
+    #[tokio::test]
+    async fn the_write_guard_reaches_an_agent_without_the_operation_route() {
+        for status in [404u16, 405] {
+            for step in guard_steps() {
+                let (url, ran) = agent_answering_operations(status, None).await;
+                let result = client_at(url, test_sealing())
+                    .run_write_guard_step("pg-1", step)
+                    .await
+                    .expect("the step runs");
+                assert_eq!((result.exit_code, result.stdout.as_str()), (0, "done"));
+                let built = service_operation_command(&step.operation()).unwrap();
+                assert_eq!(built.user, Some("postgres"));
+                assert_eq!(
+                    *ran.lock().unwrap(),
+                    [serde_json::json!({
+                        "container_name": "pg-1",
+                        "command": built.command,
+                        "environment": {},
+                        "user": "postgres",
+                        "detach": false
+                    })],
+                    "{status} {step:?}"
+                );
+            }
+        }
+    }
+
+    /// An agent that has the route is never sent a command, whatever it
+    /// answers: the write guard reports the refusal or the failure.
+    #[tokio::test]
+    async fn the_write_guard_sends_no_command_after_any_other_answer() {
+        let refusal =
+            |error: &str| serde_json::json!({"success": false, "data": null, "error": error});
+        let denied = serde_json::json!({
+            "success": false,
+            "data": null,
+            "error": "refused",
+            "host_policy_denied": {"capability": "container_exec", "node": "worker-1"}
+        });
+        type Expected = fn(&ExternalServiceError) -> bool;
+        let answers: [(u16, Option<serde_json::Value>, Expected); 10] = [
+            (403, Some(denied), |error| {
+                matches!(error, ExternalServiceError::HostPolicyDenied { source }
+                    if source.node == "worker-1")
+            }),
+            // No body the client can read: still a refusal, not a missing route.
+            (403, None, |error| !unsupported(error)),
+            (401, Some(refusal("bad token")), |error| !unsupported(error)),
+            // The route is there; the container is not.
+            (404, Some(refusal("no such container")), |error| {
+                !unsupported(error)
+            }),
+            // Not from an agent's router, which answers without a body.
+            (404, Some(serde_json::json!("not found")), |error| {
+                !unsupported(error)
+            }),
+            (409, Some(refusal("not a managed service")), |error| {
+                !unsupported(error)
+            }),
+            (415, None, unsupported),
+            (501, None, unsupported),
+            (500, Some(refusal("docker failed")), |error| {
+                !unsupported(error)
+            }),
+            (504, None, |error| !unsupported(error)),
+        ];
+        fn unsupported(error: &ExternalServiceError) -> bool {
+            matches!(error, ExternalServiceError::ServiceOperationUnsupported { node, .. }
+                if node == "worker-1")
+        }
+        for (status, answer, expected) in answers {
+            for step in guard_steps() {
+                let (url, ran) = agent_answering_operations(status, answer.clone()).await;
+                let error = client_at(url, test_sealing())
+                    .run_write_guard_step("pg-1", step)
+                    .await
+                    .expect_err("the agent did not run it");
+                assert!(expected(&error), "{status} {step:?}: {error:?}");
+                assert!(ran.lock().unwrap().is_empty(), "{status} {step:?}");
+            }
+        }
+    }
+
+    /// A `404` whose body breaks off does not say that the route is missing.
+    #[tokio::test]
+    async fn the_write_guard_sends_no_command_after_an_answer_that_broke_off() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for step in guard_steps() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let connections = std::sync::Arc::new(AtomicUsize::new(0));
+            let accepted = connections.clone();
+            let worker = tokio::spawn(async move {
+                while let Ok((mut connection, _)) = listener.accept().await {
+                    accepted.fetch_add(1, Ordering::SeqCst);
+                    let mut request = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    // The request's head is enough to answer.
+                    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        let read = connection.read(&mut chunk).await.unwrap();
+                        request.extend_from_slice(&chunk[..read]);
+                    }
+                    connection
+                        .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 64\r\n\r\n{")
+                        .await
+                        .unwrap();
+                    // Send what was written before the connection closes.
+                    connection.shutdown().await.unwrap();
+                    while connection.read(&mut chunk).await.is_ok_and(|read| read > 0) {}
+                }
+            });
+            let error = client_at(format!("http://{address}"), test_sealing())
+                .run_write_guard_step("pg-1", step)
+                .await
+                .expect_err("the answer broke off");
+            worker.abort();
+            assert!(
+                error.to_string().contains("Failed reading response"),
+                "{step:?}: {error}"
+            );
+            assert_eq!(connections.load(Ordering::SeqCst), 1, "{step:?}");
+        }
+    }
+
+    /// A worker that takes the request and never answers it, or that is not
+    /// there: the step may have run or not, so nothing else is sent.
+    #[tokio::test]
+    async fn the_write_guard_sends_no_command_to_a_worker_that_does_not_answer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for step in guard_steps() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let connections = std::sync::Arc::new(AtomicUsize::new(0));
+            let accepted = connections.clone();
+            let worker = tokio::spawn(async move {
+                while let Ok((mut connection, _)) = listener.accept().await {
+                    accepted.fetch_add(1, Ordering::SeqCst);
+                    // Read some of the request, then drop the connection.
+                    let _ = tokio::io::AsyncReadExt::read(&mut connection, &mut [0u8; 1024]).await;
+                }
+            });
+            let client = client_at(format!("http://{address}"), test_sealing());
+            let dropped = client.run_write_guard_step("pg-1", step).await;
+            assert_eq!(connections.load(Ordering::SeqCst), 1, "{step:?}");
+            worker.abort();
+            let _ = worker.await;
+            let unreachable = client.run_write_guard_step("pg-1", step).await;
+            for error in [dropped, unreachable].map(|result| result.expect_err("no answer")) {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("Failed to reach agent on node worker-1"),
+                    "{step:?}: {error}"
+                );
+            }
+        }
+    }
+
+    /// The worker's own policy refused: the caller gets the typed denial,
+    /// naming the worker, not an internal error.
+    #[tokio::test]
+    async fn a_workers_host_policy_refusal_stays_typed() {
+        let (url, _) = recording_agent(
+            axum::http::StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "success": false,
+                "data": null,
+                "error": "refused",
+                "host_policy_denied": {"capability": "container_exec", "node": "worker-1"}
+            }),
+        )
+        .await;
+        let error = client_at(url, test_sealing())
+            .run_service_operation("postgres-1", &identity_operation())
+            .await
+            .expect_err("refused");
+        assert!(
+            matches!(
+                &error,
+                ExternalServiceError::HostPolicyDenied { source }
+                    if source.node == "worker-1"
+                        && source.capability == temps_host_policy::HostCapability::ContainerExec
+            ),
+            "{error:?}"
+        );
+    }
+
+    /// A missing container is not a missing route.
+    #[tokio::test]
+    async fn a_missing_container_is_not_an_older_agent() {
+        let (url, _) = recording_agent(
+            axum::http::StatusCode::NOT_FOUND,
+            serde_json::json!({"success": false, "data": null, "error": "no such container"}),
+        )
+        .await;
+        let error = client_at(url, test_sealing())
+            .run_service_operation("postgres-1", &identity_operation())
+            .await
+            .expect_err("missing");
+        assert!(
+            matches!(&error, ExternalServiceError::ServiceOperationRejected {
+                status: 404, detail, ..
+            } if detail.contains("no such container")),
+            "{error:?}"
+        );
+        assert!(!error.refused_service_operation(), "{error:?}");
+    }
+
+    /// Asking again changes none of these, unlike an agent that failed. A bad
+    /// token is turned away before the envelope, with an answer of its own.
+    #[tokio::test]
+    async fn an_answer_no_retry_changes_is_typed() {
+        let envelope = serde_json::json!({"success": false, "data": null, "error": "no"});
+        for (status, body, rejected) in [
+            (400, envelope.clone(), true),
+            (401, serde_json::json!({"title": "Unauthorized"}), true),
+            (500, envelope.clone(), false),
+            (504, envelope, false),
+        ] {
+            let status = axum::http::StatusCode::from_u16(status).unwrap();
+            let (url, _) = recording_agent(status, body).await;
+            let error = client_at(url, test_sealing())
+                .run_service_operation("postgres-1", &identity_operation())
+                .await
+                .expect_err("not run");
+            assert_eq!(
+                matches!(&error, ExternalServiceError::ServiceOperationRejected {
+                    status: answered, operation: "read_postgres_identity", ..
+                } if *answered == status),
+                rejected,
+                "{error:?}"
+            );
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
-    async fn a_credential_in_a_service_exec_command_is_not_logged() {
+    async fn a_credential_in_a_service_operation_is_not_logged() {
         let (url, _seen) = recording_agent(
             axum::http::StatusCode::OK,
             serde_json::json!({"success": false, "data": null, "error": "stop here"}),
@@ -1790,23 +2296,20 @@ mod tests {
         tracing::callsite::rebuild_interest_cache();
 
         let _ = client
-            .exec_in_service(RemoteExecParams {
-                container_name: "redis-1".to_string(),
-                command: vec!["redis-cli".into(), "-a".into(), "db-password".into()],
-                environment: HashMap::new(),
-                user: None,
-                detach: false,
-            })
+            .run_service_operation("postgres-1", &identity_operation())
             .await;
 
         let captured = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
-        assert!(captured.contains("redis-1"), "logs: {captured}");
-        assert!(captured.contains("command_argc"), "logs: {captured}");
+        assert!(captured.contains("postgres-1"), "logs: {captured}");
+        assert!(
+            captured.contains("read_postgres_identity"),
+            "logs: {captured}"
+        );
         assert!(!captured.contains("db-password"), "logs: {captured}");
     }
 
     #[tokio::test]
-    async fn a_credential_in_a_service_exec_command_crosses_the_wire_encrypted() {
+    async fn a_credential_in_a_service_operation_crosses_the_wire_encrypted() {
         let (url, seen) = recording_agent(
             axum::http::StatusCode::OK,
             serde_json::json!({"success": false, "data": null, "error": "stop here"}),
@@ -1814,19 +2317,13 @@ mod tests {
         .await;
 
         let _ = client_at(url, test_sealing())
-            .exec_in_service(RemoteExecParams {
-                container_name: "redis-1".to_string(),
-                command: vec!["redis-cli".into(), "-a".into(), "db-password".into()],
-                environment: HashMap::new(),
-                user: None,
-                detach: false,
-            })
+            .run_service_operation("postgres-1", &identity_operation())
             .await;
 
         let (content_type, body) = seen.lock().unwrap().take().unwrap();
         assert_eq!(content_type, SEALED_REQUEST_CONTENT_TYPE);
         assert!(!String::from_utf8_lossy(&body).contains("db-password"));
-        assert!(open_request(&test_keys().0, "/agent/services/exec", &body).is_ok());
+        assert!(open_request(&test_keys().0, SERVICE_OPERATION_PATH, &body).is_ok());
     }
 
     #[tokio::test]
@@ -3168,20 +3665,13 @@ mod tests {
                 })),
             )
         }
-        let exec = |container: &str| RemoteExecParams {
-            container_name: container.to_string(),
-            command: vec!["pg_autoctl".to_string(), "perform".to_string()],
-            environment: HashMap::new(),
-            user: Some("postgres".to_string()),
-            detach: false,
-        };
         for (handler, busy) in [(post(owned), true), (post(failed), false)] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let server = tokio::spawn(async move {
                 axum::serve(
                     listener,
-                    Router::new().route("/agent/services/exec", handler),
+                    Router::new().route(SERVICE_OPERATION_PATH, handler),
                 )
                 .await
                 .unwrap();
@@ -3194,7 +3684,7 @@ mod tests {
             .unwrap()
             .with_sealing(test_sealing());
             let error = client
-                .exec_in_service(exec("postgres-orders-1"))
+                .run_service_operation("postgres-orders-1", &identity_operation())
                 .await
                 .expect_err("the agent refused the exec");
             server.abort();
@@ -3208,7 +3698,7 @@ mod tests {
                     },
                 ) => {
                     assert_eq!(node, "worker-1");
-                    assert_eq!(route, "/agent/services/exec");
+                    assert_eq!(route, SERVICE_OPERATION_PATH);
                     assert!(detail.contains("already owns that container"), "{detail}");
                 }
                 (false, ExternalServiceError::InternalError { reason }) => {

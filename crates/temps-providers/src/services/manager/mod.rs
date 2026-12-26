@@ -49,6 +49,7 @@ mod runtime_limits;
 mod s3_reach;
 mod server_tls;
 mod service_addresses;
+mod service_operation;
 mod stale_member_links;
 mod stats_poll;
 mod unwritable_primary;
@@ -100,6 +101,8 @@ pub use s3_reach::{
 };
 pub(super) use server_tls::ServiceLocks;
 pub use service_addresses::StandaloneAddressFollower;
+pub(crate) use service_operation::WriteGuardStep;
+pub use service_operation::{service_operation_command, MARIADB_PITR_TOOLS_PROBE};
 pub use stats_poll::{
     cpu_utilization_percent, ContainerStatsBaseline, CpuLimit, PolledContainerStats,
     CPU_LIMIT_REFRESH,

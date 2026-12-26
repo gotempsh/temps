@@ -136,6 +136,13 @@ impl BackupJobProcessor {
                              unavailable on this process",
                         );
                     }
+                    Err(SpawnError::Refused { backup_id, reason }) => {
+                        warn!(
+                            backup_id,
+                            reason = %reason,
+                            "BackupJobProcessor: recorded a backup that could not run as failed",
+                        );
+                    }
                     Err(SpawnError::Database(e)) => {
                         error!(
                             backup_id = req.backup_id,

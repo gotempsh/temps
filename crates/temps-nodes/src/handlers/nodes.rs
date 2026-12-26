@@ -4196,8 +4196,9 @@ async fn admin_undrain_node(
     responses(
         (status = 200, description = "Node removed", body = RemoveNodeResponse),
         (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Insufficient permissions, or the node running the failover monitor of a cluster with a member here denies dropping it in its host policy (code host_policy_denied); the node was not removed"),
         (status = 404, description = "Node not found"),
-        (status = 409, description = "Node still has active containers, live sandboxes, or containers Temps could not confirm were removed (retry with force=true only if the host is gone), or it is the only target node of an environment's placement (`placements` names them; change their target nodes first). For a node the control plane cannot reach that live deployments still serve from, `force_removes_serving` is set and `serving_environments` names them: force=true removes it anyway (ADR 057)"),
+        (status = 409, description = "Node still has active containers, live sandboxes, or containers Temps could not confirm were removed (retry with force=true only if the host is gone), or it is the only target node of an environment's placement (`placements` names them; change their target nodes first). With force=true on a node that is gone: a cluster member on it was kept (its failover monitor has not confirmed it is dropped, or the cluster would lose its quorum), or the agent of the node running that monitor is too old to drop it (error_code NODE_AGENT_UPDATE_REQUIRED); `retired_members` lists those already retired. For a node the control plane cannot reach that live deployments still serve from, `force_removes_serving` is set and `serving_environments` names them: force=true removes it anyway (ADR 057)"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -4526,12 +4527,6 @@ fn describe_retired(retired: &[crate::services::hosted_services::RetiredMember])
         .collect()
 }
 
-/// The problem for a removal that stopped because one of the node's cluster
-/// members was not retired (F-node-8): 409 when a safety rule kept it (its
-/// node came back, it is the confirmed primary, the cluster would lose
-/// quorum), 500 when something failed. The node was not removed; members
-/// already retired stay retired and are listed, and removing it again
-/// retries the rest.
 /// `problem` for a removal that failed after cluster members were already
 /// retired: those stay retired, so the answer names them, each with any
 /// manual monitor-drop command, as a successful removal would.
@@ -4543,6 +4538,13 @@ fn with_retired_members(problem: Problem, retired: &[String]) -> Problem {
     }
 }
 
+/// The problem for a removal that stopped because one of the node's cluster
+/// members was not retired (F-node-8): the refusal of the node that runs the
+/// cluster's monitor, if it refused the drop (403 for its host policy, 409 for
+/// an agent to update); 409 when a safety rule kept the member (its node came
+/// back, it is the confirmed primary, the cluster would lose quorum); 500 when
+/// something failed. The node was not removed; members already retired stay
+/// retired and are listed, and removing it again retries the rest.
 fn member_retirement_problem(
     error: &crate::services::hosted_services::MemberRetirementError,
 ) -> Problem {
@@ -4554,8 +4556,11 @@ fn member_retirement_problem(
             "Cluster Members Not Retired",
         )
     };
-    problemdetails::new(status)
-        .with_title(title)
+    error
+        .refusal
+        .as_deref()
+        .cloned()
+        .unwrap_or_else(|| problemdetails::new(status).with_title(title))
         .with_detail(format!(
             "{error}. The node was not removed; remove it again to retry."
         ))
@@ -5735,6 +5740,42 @@ mod tests {
             assert!(body.contains("was not removed"), "{body}");
             let listed = problem.body.get("retired_members").expect("listed");
             assert!(listed.to_string().contains("orders-node-2"), "{listed}");
+        }
+
+        /// The node running a cluster's monitor refused to drop the member: the
+        /// removal answers that refusal, not a 500, with the members already
+        /// retired and that the node was not removed.
+        #[tokio::test]
+        async fn a_refused_monitor_drop_answers_the_refusal() {
+            let refusal = temps_core::error_builder::conflict()
+                .title("Node Agent Update Required")
+                .detail("replaced")
+                .value("error_code", "NODE_AGENT_UPDATE_REQUIRED")
+                .value("node", "worker-b")
+                .build();
+            let members = RecordingLostNodeMembers {
+                retired: vec![retired("orders-node-2", None)],
+                fail: true,
+                kept: true,
+                refusal: Some(refusal),
+                ..Default::default()
+            };
+
+            let error = retire_lost_node_members(&members, 4, ServingContainers::RecordLost)
+                .await
+                .expect_err("refused");
+            let problem = member_retirement_problem(&error);
+
+            assert_eq!(problem.status_code, StatusCode::CONFLICT);
+            assert_eq!(problem.body["title"], "Node Agent Update Required");
+            assert_eq!(problem.body["error_code"], "NODE_AGENT_UPDATE_REQUIRED");
+            assert_eq!(problem.body["node"], "worker-b");
+            assert_eq!(problem.body["node_id"], 4);
+            let detail = problem.body["detail"].as_str().unwrap_or_default();
+            assert!(detail.contains("was not removed"), "{detail}");
+            assert!(problem.body["retired_members"]
+                .to_string()
+                .contains("orders-node-2"));
         }
 
         /// Members retired before the removal itself was refused stay

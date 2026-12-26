@@ -3,11 +3,13 @@
 
 //! Cluster authentication secrets and auth-version upgrades.
 
+use super::service_operation::auth_step;
 use crate::services::*;
 use chrono::Utc;
 use sea_orm::{ActiveModelTrait, EntityTrait, QuerySelect, Set, TransactionTrait};
 use std::collections::HashMap;
 use temps_entities::external_services;
+use temps_service_protocol::ServiceOperation;
 use tracing::{debug, info, warn};
 
 impl ExternalServiceManager {
@@ -343,8 +345,6 @@ impl ExternalServiceManager {
         version: u64,
         steps: &[crate::externalsvc::postgres_cluster::AuthUpgradeStep],
     ) -> Result<(), ExternalServiceError> {
-        use crate::externalsvc::postgres_cluster::PostgresClusterService;
-
         let (_, auth, _) = self.ensure_cluster_auth_secrets(service_id).await?;
         let members = self.get_service_members(service_id).await?;
         let targeted = |member: &ServiceMemberInfo| {
@@ -389,11 +389,13 @@ impl ExternalServiceManager {
                 .filter(|m| is_role_monitor(&m.role) == step.targets_monitor())
             {
                 let (exit_code, _stdout, stderr) = self
-                    .exec_in_member_with_env(
+                    .run_operation_in_member(
                         member,
-                        PostgresClusterService::auth_upgrade_command(step),
-                        None,
-                        auth.env(),
+                        &ServiceOperation::UpgradeClusterAuth {
+                            step: auth_step(step),
+                            autoctl_node_password: auth.autoctl_node_password.clone(),
+                            replication_password: auth.replication_password.clone(),
+                        },
                     )
                     .await?;
                 if exit_code != 0 {

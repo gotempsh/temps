@@ -67,8 +67,9 @@ pub struct SharedNetwork {
 /// sent, so a worker that denies exec refuses exec health checks too, and a
 /// deployment on it needs an HTTP, TCP or process check instead. Grouping the
 /// routes under one `route_layer` keeps a new exec route from being added
-/// without the gate. The managed-service exec route is not in this group yet;
-/// see ADR-135 "Not implemented".
+/// without the gate. The managed-service exec route is in the group because it
+/// runs the command line it is sent; maintenance goes through
+/// [`service_handlers::operation::service_operation`].
 fn container_exec_routes(
     exec_gate: crate::host_policy_gate::HostPolicyGate,
 ) -> Router<Arc<AgentState>> {
@@ -85,6 +86,7 @@ fn container_exec_routes(
             "/agent/containers/{id}/terminal",
             get(handlers::terminal_container),
         )
+        .route("/agent/services/exec", post(service_handlers::service_exec))
         .route_layer(axum::middleware::from_fn_with_state(
             exec_gate,
             crate::host_policy_gate::refuse_when_denied,
@@ -196,7 +198,7 @@ pub fn build_router(
             "/agent/containers/{id}/start",
             post(handlers::start_container),
         )
-        .merge(container_exec_routes(exec_gate))
+        .merge(container_exec_routes(exec_gate.clone()))
         .route("/agent/containers/{id}", delete(handlers::remove_container))
         .route(
             "/agent/containers/{id}/logs",
@@ -277,10 +279,22 @@ pub fn build_router(
             "/agent/services/{name}/status",
             get(service_handlers::service_status),
         )
-        // Not behind the container_exec gate (ADR-135 "Not implemented"):
-        // managed-service maintenance runs here, and nothing the worker can
-        // check yet proves which containers are managed services.
-        .route("/agent/services/exec", post(service_handlers::service_exec))
+        // Not behind the container_exec gate as a whole: the agent builds
+        // the command of each operation itself, and the handler checks the
+        // container when the policy denies the capability (ADR-135 §5).
+        .route(
+            temps_service_protocol::SERVICE_OPERATION_PATH,
+            post(service_handlers::operation::service_operation)
+                .layer(axum::Extension(exec_gate.clone()))
+                // This path is also `/agent/services/{name}` of a service whose
+                // container is called `operation`, which has to stay removable.
+                .delete(|state| {
+                    service_handlers::remove_service(
+                        state,
+                        axum::extract::Path("operation".to_string()),
+                    )
+                }),
+        )
         // ADR-055 Phase 4: databases created from their workload spec.
         .route(
             "/agent/services/workload",
@@ -2574,6 +2588,29 @@ pub(crate) mod tests {
         request.body(axum::body::Body::from(body)).unwrap()
     }
 
+    /// The operation route shares its path with a service whose container is
+    /// called `operation`: removing that service still reaches the removal.
+    #[tokio::test]
+    async fn a_service_called_operation_can_still_be_removed() {
+        use tower::ServiceExt;
+        let token = test_agent_config(false).token;
+        let mut answers = Vec::new();
+        for name in ["operation", "orders"] {
+            let request = axum::http::Request::delete(format!("/agent/services/{name}"))
+                .header("authorization", format!("Bearer {token}"))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = sealed_test_app(None).oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            answers.push((status, body));
+        }
+        assert_ne!(answers[0].0, axum::http::StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(answers[0], answers[1]);
+    }
+
     #[tokio::test]
     async fn sealed_requests_are_authenticated_then_opened_then_handled_on_every_router() {
         use axum::http::StatusCode;
@@ -2586,6 +2623,7 @@ pub(crate) mod tests {
             "/agent/v2/containers/deploy",
             "/agent/services",
             "/agent/services/exec",
+            "/agent/services/operation",
             "/agent/services/workload",
             "/agent/services/wal-health",
             "/agent/services/data-backup",
@@ -3091,6 +3129,13 @@ pub(crate) mod tests {
                 command.clone(),
             ),
             terminal(),
+            // A control plane from before the typed operations sends a whole
+            // command line here; the worker cannot tell it from any other.
+            post_json(
+                "/agent/services/exec",
+                Some("secret"),
+                br#"{"container_name":"abc","command":["sh","-c","true"]}"#.to_vec(),
+            ),
         ];
         for request in requests {
             let path = request.uri().path().to_string();
@@ -3105,20 +3150,6 @@ pub(crate) mod tests {
                 "{path}: {body}"
             );
         }
-
-        // The managed-service exec route stays outside the gate (ADR-135 "Not
-        // implemented"): refusing it would turn backup tool detection into a
-        // silent fallback to logical dumps. Pinned so it is not regrouped.
-        let response = denying
-            .clone()
-            .oneshot(post_json(
-                "/agent/services/exec",
-                Some("secret"),
-                br#"{"container_name":"abc","command":["sh","-c","true"]}"#.to_vec(),
-            ))
-            .await
-            .unwrap();
-        assert_ne!(response.status().as_u16(), 403);
 
         // Without the denial the probe route reaches its handler: whatever it
         // answers without a container runtime, it is not the policy's 403.

@@ -41,6 +41,7 @@ struct Fixture {
     docker: Arc<Docker>,
     network: String,
     containers: Vec<String>,
+    volumes: Vec<String>,
 }
 
 impl Fixture {
@@ -87,18 +88,26 @@ impl Fixture {
             docker,
             network,
             containers: Vec::new(),
+            volumes: Vec::new(),
         })
     }
 
     /// Run a member listening on `port` inside its container and published
     /// on the host's loopback at the same port, as a control-plane member.
+    /// `data` is where it keeps its data, on the volume `<name>_data` a
+    /// control-plane member has, or `None` for an anonymous one.
     async fn run(
         &mut self,
         name: &str,
         env: &HashMap<String, String>,
         cmd: Vec<String>,
         port: u16,
+        data: Option<&str>,
     ) {
+        let volume = format!("{name}_data");
+        if data.is_some() {
+            self.volumes.push(volume.clone());
+        }
         let key = format!("{port}/tcp");
         let body = ContainerCreateBody {
             image: Some(DEFAULT_CLUSTER_IMAGE.to_string()),
@@ -108,6 +117,7 @@ impl Fixture {
             exposed_ports: Some(vec![key.clone()]),
             host_config: Some(HostConfig {
                 network_mode: Some(self.network.clone()),
+                binds: data.map(|path| vec![format!("{volume}:{path}")]),
                 port_bindings: Some(HashMap::from([(
                     key,
                     Some(vec![PortBinding {
@@ -214,6 +224,15 @@ impl Fixture {
                         v: true,
                         ..Default::default()
                     }),
+                )
+                .await;
+        }
+        for volume in &self.volumes {
+            let _ = self
+                .docker
+                .remove_volume(
+                    volume,
+                    None::<bollard::query_parameters::RemoveVolumeOptions>,
                 )
                 .await;
         }
@@ -339,6 +358,18 @@ impl TestCluster {
 
     /// Start member `ordinal` (0 is the monitor) listening on `port`.
     async fn start_member(&self, fx: &mut Fixture, ordinal: i32, port: u16) -> String {
+        self.start_member_keeping_data(fx, ordinal, port, false)
+            .await
+    }
+
+    /// [`Self::start_member`], with its data on a named volume if `on_volume`.
+    async fn start_member_keeping_data(
+        &self,
+        fx: &mut Fixture,
+        ordinal: i32,
+        port: u16,
+        on_volume: bool,
+    ) -> String {
         let params = self.svc.build_member_params(
             &Self::spec(ordinal, Some(self.name(ordinal, port))),
             &self.config,
@@ -349,8 +380,15 @@ impl TestCluster {
             &self.auth,
         );
         let command = params.command.clone().expect("member command");
-        fx.run(&params.container_name, &params.environment, command, port)
-            .await;
+        let data = on_volume.then_some(params.volume_path.as_str());
+        fx.run(
+            &params.container_name,
+            &params.environment,
+            command,
+            port,
+            data,
+        )
+        .await;
         params.container_name
     }
 
@@ -1388,3 +1426,4 @@ async fn a_partitioned_primary_left_registered_rejoins_as_a_standby_when_its_hos
 mod fence_lifted;
 mod lost_writes;
 mod rejoin;
+mod unconfirmed_drop;

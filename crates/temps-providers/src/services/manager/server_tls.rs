@@ -24,11 +24,10 @@ use temps_providers_core::externalsvc::server_tls::{
     SERVER_TLS_MODE_PARAM,
 };
 use temps_providers_postgres::postgres_cluster_tls::{
-    parse_served_fingerprint, served_certificate_command, server_tls_apply_command,
-    ClusterServerCertificate, CLUSTER_TLS_CERT_ENV, CLUSTER_TLS_KEY_ENV,
-    MEMBER_APPLY_DEADLINE_SECS, MEMBER_KILL_GRACE_SECS, MEMBER_STATUS_DEADLINE_SECS,
-    NOT_INITIALIZED_EXIT_CODE,
+    parse_served_fingerprint, MEMBER_APPLY_DEADLINE_SECS, MEMBER_KILL_GRACE_SECS,
+    MEMBER_STATUS_DEADLINE_SECS, NOT_INITIALIZED_EXIT_CODE,
 };
+use temps_service_protocol::ServiceOperation;
 use tracing::{debug, info, warn};
 
 /// Upper bound for applying the setting on one data node. Longer than the
@@ -500,12 +499,8 @@ impl ExternalServiceManager {
             if member.status != "running" {
                 return unknown(format!("the member is {}", member.status));
             }
-            let exec = self.exec_in_member_with_env(
-                member,
-                served_certificate_command(),
-                None,
-                HashMap::new(),
-            );
+            let exec =
+                self.run_operation_in_member(member, &ServiceOperation::ReadServedCertificate {});
             match tokio::time::timeout(MEMBER_INSPECT_TIMEOUT, exec).await {
                 Err(_) => unknown(format!(
                     "no answer within {}s",
@@ -557,33 +552,27 @@ impl ExternalServiceManager {
         let tls = self.managed_tls();
         let record = tls.record(service.id).await?;
         let members = self.get_service_members(service.id).await?;
-        let (target, material): (ClusterServerCertificate, Option<ServerTlsMaterial>) =
-            if record.mode.offers_tls() {
-                let material = tls
-                    .ensure_server_certificate(
-                        service.id,
-                        &postgres_container_name(&service.name),
-                        &cluster_subject_alt_names(service, &members),
-                    )
-                    .await?;
-                (ClusterServerCertificate::Managed, Some(material))
-            } else if record.certificate.is_some() {
-                (ClusterServerCertificate::SelfSigned, None)
-            } else {
-                debug!(
-                    service_id = service.id,
-                    "Cluster never had managed server TLS; its data nodes keep their certificates"
-                );
-                return Ok(ClusterTlsApplyReport::default());
-            };
-        let env: HashMap<String, String> = material
-            .map(|m| {
-                HashMap::from([
-                    (CLUSTER_TLS_CERT_ENV.to_string(), m.cert_pem),
-                    (CLUSTER_TLS_KEY_ENV.to_string(), m.key_pem),
-                ])
-            })
-            .unwrap_or_default();
+        let operation = if record.mode.offers_tls() {
+            let material = tls
+                .ensure_server_certificate(
+                    service.id,
+                    &postgres_container_name(&service.name),
+                    &cluster_subject_alt_names(service, &members),
+                )
+                .await?;
+            ServiceOperation::UseManagedCertificate {
+                certificate_pem: material.cert_pem,
+                private_key_pem: material.key_pem,
+            }
+        } else if record.certificate.is_some() {
+            ServiceOperation::UseSelfSignedCertificate {}
+        } else {
+            debug!(
+                service_id = service.id,
+                "Cluster never had managed server TLS; its data nodes keep their certificates"
+            );
+            return Ok(ClusterTlsApplyReport::default());
+        };
 
         let mut report = ClusterTlsApplyReport::default();
         for member in members.iter().filter(|m| !is_role_monitor(&m.role)) {
@@ -595,12 +584,7 @@ impl ExternalServiceManager {
                 continue;
             }
             let started = tokio::time::Instant::now();
-            let exec = self.exec_in_member_with_env(
-                member,
-                server_tls_apply_command(target),
-                None,
-                env.clone(),
-            );
+            let exec = self.run_operation_in_member(member, &operation);
             match tokio::time::timeout(MEMBER_APPLY_TIMEOUT, exec).await {
                 Err(_) => report.failed.push((
                     name,

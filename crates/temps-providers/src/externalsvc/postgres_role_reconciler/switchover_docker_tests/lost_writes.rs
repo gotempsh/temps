@@ -31,6 +31,7 @@ use crate::externalsvc::postgres_switchover::driver::{
     SwitchoverTimings,
 };
 use crate::externalsvc::postgres_switchover::stuck_demotions;
+use temps_service_protocol::ServiceOperation;
 
 /// Run `cmd` in `container` as `user`, keeping stdout and stderr apart.
 pub(super) async fn exec_split(
@@ -124,14 +125,17 @@ impl SwitchoverHost for RacingHost {
     async fn run_in_member(
         &self,
         nodename: &str,
-        script: &str,
+        operation: &ServiceOperation,
     ) -> Result<ScriptOutput, CommandError> {
+        // The very command the control plane and a worker's agent run.
+        let built = crate::services::service_operation_command(operation)
+            .expect("the driver's parameters are valid");
         // Members register under their container names.
         Ok(exec_split(
             &self.docker,
             nodename,
-            vec!["sh".into(), "-c".into(), script.into()],
-            "postgres",
+            built.command,
+            built.user.expect("switchover steps run as postgres"),
         )
         .await)
     }
@@ -379,16 +383,16 @@ async fn a_switchover_the_monitor_races_loses_no_acknowledged_write() {
     }
 }
 
-/// `script` in `nodename` through `host`, its result read with `parse`.
+/// `operation` in `nodename` through `host`, its result read with `parse`.
 async fn member_script<T>(
     host: &RacingHost,
     nodename: &str,
     what: &str,
-    script: &str,
+    operation: &ServiceOperation,
     parse: impl FnOnce(&str) -> Result<T, String>,
 ) -> Result<T, MemberScriptError> {
     let out = host
-        .run_in_member(nodename, script)
+        .run_in_member(nodename, operation)
         .await
         .map_err(|source| MemberScriptError::Command {
             what: what.to_string(),
@@ -425,12 +429,14 @@ impl super::super::MemberFence for RecordingFence<'_> {
         node: &MonitorNode,
     ) -> Result<crate::externalsvc::postgres_switchover::fence::FenceReport, MemberScriptError>
     {
-        use crate::externalsvc::postgres_switchover::fence::{fence_script, parse_fence};
+        use crate::externalsvc::postgres_switchover::fence::{parse_fence, FenceToken};
         let report = member_script(
             self.host,
             &node.nodename,
             "the fence",
-            &fence_script(Default::default()),
+            &ServiceOperation::FencePrimary {
+                token: FenceToken::default().into(),
+            },
             parse_fence,
         )
         .await?;
@@ -470,14 +476,14 @@ impl super::super::MemberFence for RecordingFence<'_> {
         Option<crate::externalsvc::postgres_switchover::fence::RestoreOutcome>,
         MemberScriptError,
     > {
-        use crate::externalsvc::postgres_switchover::fence::{
-            parse_restore, restore_if_fenced_script,
-        };
+        use crate::externalsvc::postgres_switchover::fence::{parse_restore, FenceToken};
         member_script(
             self.host,
             &node.nodename,
             "the read-write check",
-            &restore_if_fenced_script(Default::default()),
+            &ServiceOperation::RestoreFencedPrimary {
+                token: FenceToken::default().into(),
+            },
             parse_restore,
         )
         .await

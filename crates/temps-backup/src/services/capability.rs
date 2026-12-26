@@ -3,12 +3,12 @@
 
 use crate::engines::dispatch::{
     container_has_mariadb_pitr_tools, container_has_walg, service_container_name,
-    MARIADB_PITR_TOOLS_PROBE,
 };
 use crate::engines::workload_job::worker_node;
 use bollard::query_parameters::InspectContainerOptions;
 use std::time::Duration;
 use temps_entities::external_services;
+use temps_providers::remote_service_client::BackupTools;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -37,17 +37,24 @@ pub struct ExternalServiceBackupCapability {
     pub recommended_image: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ToolProbe {
     Available,
     Missing,
     Unverified(UnverifiedCause),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum UnverifiedCause {
     Unavailable,
-    TimedOut { stage: &'static str },
+    TimedOut {
+        stage: &'static str,
+    },
+    /// The worker turned the check down (its host policy, an older agent):
+    /// a backup is refused for the same reason.
+    Refused {
+        reason: String,
+    },
 }
 
 const DOCKER_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -194,13 +201,19 @@ async fn probe_on_worker(
     if !running {
         return ToolProbe::Unverified(UnverifiedCause::Unavailable);
     }
-    let exit_code = tokio::time::timeout(
+    let installed = tokio::time::timeout(
         TOOL_PROBE_TIMEOUT,
-        manager.exec_in_worker_service(node_id, &container_name, tool_probe_command(service_type)),
+        manager.worker_has_backup_tools(node_id, &container_name, backup_tools(service_type)),
     )
     .await;
-    match exit_code {
-        Ok(Ok(code)) => tool_probe_from_exit_code(code),
+    match installed {
+        Ok(Ok(true)) => ToolProbe::Available,
+        Ok(Ok(false)) => ToolProbe::Missing,
+        Ok(Err(error)) if error.refused_service_operation() => {
+            ToolProbe::Unverified(UnverifiedCause::Refused {
+                reason: error.to_string(),
+            })
+        }
         Ok(Err(_)) => ToolProbe::Unverified(UnverifiedCause::Unavailable),
         Err(_) => ToolProbe::Unverified(UnverifiedCause::TimedOut {
             stage: "backup tool check",
@@ -208,26 +221,13 @@ async fn probe_on_worker(
     }
 }
 
-/// The command whose exit status tells whether the backup tools exist in a
-/// container; the same checks `container_has_walg` and
-/// `container_has_mariadb_pitr_tools` run locally.
-fn tool_probe_command(service_type: &str) -> Vec<String> {
+/// The tools a backup of `service_type` needs in its container: the check
+/// `container_has_walg` and `container_has_mariadb_pitr_tools` run locally.
+fn backup_tools(service_type: &str) -> BackupTools {
     if service_type == "mariadb" {
-        vec![
-            "sh".to_string(),
-            "-c".to_string(),
-            MARIADB_PITR_TOOLS_PROBE.to_string(),
-        ]
+        BackupTools::MariadbPitr
     } else {
-        vec!["which".to_string(), "wal-g".to_string()]
-    }
-}
-
-fn tool_probe_from_exit_code(exit_code: i64) -> ToolProbe {
-    if exit_code == 0 {
-        ToolProbe::Available
-    } else {
-        ToolProbe::Missing
+        BackupTools::WalG
     }
 }
 
@@ -404,6 +404,10 @@ fn worker_postgres_capability(
                      {stage} timed out.",
                     service.id
                 ),
+                UnverifiedCause::Refused { reason } => format!(
+                    "Service {} on worker node {node} cannot be backed up: {reason}.",
+                    service.id
+                ),
             },
             format!(
                 "Check that worker node {node} and its agent are online and the service is \
@@ -463,6 +467,10 @@ fn unverified(
         ),
         UnverifiedCause::TimedOut { stage } => format!(
             "Backup compatibility for external service {} could not be verified because the {stage} timed out.",
+            service.id
+        ),
+        UnverifiedCause::Refused { reason } => format!(
+            "External service {} cannot be backed up: {reason}.",
             service.id
         ),
     };
@@ -537,7 +545,7 @@ mod tests {
                 stage: "backup tool check",
             }),
         ] {
-            let on_worker = classify_capability(&worker, probe);
+            let on_worker = classify_capability(&worker, probe.clone());
             let here = classify_capability(&local, probe);
             assert_eq!(on_worker, here);
         }
@@ -601,15 +609,15 @@ mod tests {
             worker.node_id = Some(3);
             assert!(worker_capability(&worker).is_none(), "{service_type}");
             assert!(requires_live_tool_probe(service_type, "standalone"));
-            assert_eq!(tool_probe_command(service_type), vec!["which", "wal-g"]);
+            assert_eq!(backup_tools(service_type), BackupTools::WalG);
             for probe in [
                 ToolProbe::Available,
                 ToolProbe::Missing,
                 ToolProbe::Unverified(UnverifiedCause::Unavailable),
             ] {
                 assert_eq!(
-                    classify_capability(&worker, probe),
-                    classify_capability(&local, probe),
+                    classify_capability(&worker, probe.clone()),
+                    classify_capability(&local, probe.clone()),
                     "{service_type} {probe:?}"
                 );
             }
@@ -621,20 +629,32 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_probe_reads_the_tool_check_exit_code() {
-        assert_eq!(tool_probe_from_exit_code(0), ToolProbe::Available);
-        assert_eq!(tool_probe_from_exit_code(1), ToolProbe::Missing);
-        assert_eq!(tool_probe_from_exit_code(127), ToolProbe::Missing);
+    fn a_worker_probe_asks_for_the_tools_a_local_one_checks() {
+        assert_eq!(backup_tools("postgres"), BackupTools::WalG);
+        assert_eq!(backup_tools("redis"), BackupTools::WalG);
+        assert_eq!(backup_tools("mariadb"), BackupTools::MariadbPitr);
     }
 
+    /// A worker that turned the check down is reported with its reason, not
+    /// as a stopped container and never as an image without the tools.
     #[test]
-    fn a_worker_probe_runs_the_same_tool_checks_as_a_local_one() {
-        assert_eq!(tool_probe_command("postgres"), vec!["which", "wal-g"]);
-        assert_eq!(tool_probe_command("redis"), vec!["which", "wal-g"]);
-        assert_eq!(
-            tool_probe_command("mariadb"),
-            vec!["sh", "-c", MARIADB_PITR_TOOLS_PROBE]
-        );
+    fn a_refused_check_is_reported_as_the_refusal_it_is() {
+        let refused = || {
+            ToolProbe::Unverified(UnverifiedCause::Refused {
+                reason: "Host policy on worker-3 denies `container_exec`".to_string(),
+            })
+        };
+        let mut service = service("postgres", "standalone");
+        service.node_id = Some(3);
+        for capability in [
+            worker_postgres_capability(&service, 3, refused()),
+            classify_capability(&service, refused()),
+        ] {
+            assert!(!capability.verified && !capability.cloud_backup_compatible);
+            let reason = capability.reason.expect("a reason");
+            assert!(reason.contains("container_exec"), "{reason}");
+            assert!(reason.contains("cannot be backed up"), "{reason}");
+        }
     }
 
     use super::*;

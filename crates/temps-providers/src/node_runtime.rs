@@ -22,8 +22,8 @@ use temps_service_protocol::{
     PostgresWalgRestoreResult, RecreateHook, RedisRdbBackupRequest, RedisRdbBackupResult,
     RedisRestoreRequest, RedisRestoreResult, RedisWalgBackupRequest, RedisWalgBackupResult,
     RemoteServiceBackupRequest, RemoteServiceBackupResponse, RemoteServiceRestoreRequest,
-    RemoteServiceRestoreResponse, RemoteWalHealthResponse, ServiceConfig, ServiceType,
-    TargetWriteBoundary,
+    RemoteServiceRestoreResponse, RemoteWalHealthResponse, ServiceConfig, ServiceOperation,
+    ServiceOperationCommand, ServiceOperationRefusal, ServiceType, TargetWriteBoundary,
 };
 
 use crate::externalsvc;
@@ -41,6 +41,13 @@ fn engine_error(error: impl std::fmt::Display) -> NodeServiceError {
 
 #[async_trait]
 impl NodeServiceRuntime for ProvidersNodeRuntime {
+    fn service_operation_command(
+        &self,
+        operation: &ServiceOperation,
+    ) -> Result<ServiceOperationCommand, ServiceOperationRefusal> {
+        crate::services::service_operation_command(operation)
+    }
+
     fn admit_workload(
         &self,
         plan: serde_json::Value,

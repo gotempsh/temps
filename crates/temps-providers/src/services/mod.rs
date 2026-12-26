@@ -31,6 +31,10 @@ mod schema;
 mod service_metadata;
 #[cfg(test)]
 mod test_support;
+#[cfg(test)]
+use test_support::worker as test_worker;
+#[cfg(all(test, feature = "docker-tests"))]
+pub(crate) use test_support::worker::{DENIED, HANGS_UP};
 #[cfg(all(test, feature = "docker-tests"))]
 pub(crate) use test_support::LocalClusterHealth;
 #[cfg(test)]
@@ -48,6 +52,7 @@ pub use manager::link_env_aliases::{
 };
 pub(crate) use manager::record_wal_outcome;
 pub use manager::FinishedMemberRemovals;
+pub(crate) use manager::WriteGuardStep;
 pub use manager::{
     abandoned_cluster_claim, member_restart_delay, member_watch_decision, AbandonedClaim,
     ClusterMemberWatchReport, DownMember, MemberContainerState, MemberRestartBackoff,
@@ -66,6 +71,7 @@ pub(crate) use manager::{
     members_to_drop, monitor_has_live_writer, monitor_report_from_rows, MONITOR_NODES_QUERY,
 };
 pub use manager::{routes_to, OverlayRestoreNetwork};
+pub use manager::{service_operation_command, MARIADB_PITR_TOOLS_PROBE};
 pub use manager::{
     service_overrides, HealthcheckApplied, HealthcheckCapability, ServiceHealthcheck,
     ServiceHealthcheckUpdate,
@@ -193,6 +199,9 @@ pub struct ExternalServiceManager {
     /// Keep a link's database assignment stable from validation through
     /// scoped provisioning, without holding a database transaction open.
     project_database_assignment_locks: Arc<manager::ServiceLocks>,
+    /// One lock per cluster member, by its id, held by its removal from
+    /// admission to the end, so two removals never act on it at once.
+    member_removal_locks: Arc<manager::ServiceLocks>,
     /// The control plane's cluster resolver address (ADR-024), published by
     /// the deployer's probe only while cluster DNS is enabled and the
     /// resolver answers. Empty otherwise, and on processes that run no
@@ -259,6 +268,7 @@ impl ExternalServiceManager {
             reconciler_shutdowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             service_tls_locks: Arc::default(),
             project_database_assignment_locks: Arc::default(),
+            member_removal_locks: Arc::default(),
             cluster_dns_slot: Arc::new(std::sync::RwLock::new(None)),
             worker_credentials,
             cpu_limits_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -291,6 +301,7 @@ impl ExternalServiceManager {
             reconciler_shutdowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             service_tls_locks: Arc::default(),
             project_database_assignment_locks: Arc::default(),
+            member_removal_locks: Arc::default(),
             cluster_dns_slot: Arc::new(std::sync::RwLock::new(None)),
             worker_credentials,
             cpu_limits_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),

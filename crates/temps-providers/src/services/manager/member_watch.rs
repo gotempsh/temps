@@ -594,8 +594,19 @@ impl ExternalServiceManager {
         &self,
         member: &service_members::Model,
     ) -> MemberContainerState {
+        self.observe_container(member.node_id, &member.container_name)
+            .await
+    }
+
+    /// [`Self::observe_member_container`] of the container `name` on worker
+    /// `node_id`, or on this host.
+    pub(super) async fn observe_container(
+        &self,
+        node_id: Option<i32>,
+        name: &str,
+    ) -> MemberContainerState {
         let observe = async {
-            match member.node_id {
+            match node_id {
                 Some(node_id) => {
                     let client = match self.get_remote_client(node_id).await {
                         Ok(client) => client,
@@ -605,7 +616,7 @@ impl ExternalServiceManager {
                             }
                         }
                     };
-                    match client.service_status(&member.container_name).await {
+                    match client.service_status(name).await {
                         Ok(status) => MemberContainerState::from_agent_status(&status),
                         Err(error) => MemberContainerState::Unknown {
                             reason: format!("node {node_id} did not report it: {error}"),
@@ -620,7 +631,7 @@ impl ExternalServiceManager {
                     };
                     match docker
                         .inspect_container(
-                            &member.container_name,
+                            name,
                             None::<bollard::query_parameters::InspectContainerOptions>,
                         )
                         .await

@@ -68,6 +68,11 @@ const WRITABLE_STATES: [&str; 5] = [
     "apply_settings",
 ];
 
+/// Whether a node in `state` accepts writes: see [`WRITABLE_STATES`].
+pub(crate) fn state_accepts_writes(state: &str) -> bool {
+    WRITABLE_STATES.contains(&state)
+}
+
 /// Why Temps will not start a switchover now. Nothing has been changed when
 /// one of these is returned.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -103,6 +108,15 @@ pub enum SwitchoverRefusal {
          could not be lifted ({reason}); promoted with it, '{target}' would refuse every write"
     )]
     TargetStillFenced { target: String, reason: String },
+
+    #[error("the node of '{member}' does not run a step the switchover needs: {refusal}")]
+    OperationRefused {
+        member: String,
+        refusal: command::OperationRefusal,
+        /// The target whose earlier fence had been lifted by then: the one
+        /// change such a refusal leaves behind.
+        lifted_from: Option<String>,
+    },
 
     #[error("'{target}' is '{state}', not a streaming secondary")]
     TargetNotSecondary { target: String, state: String },

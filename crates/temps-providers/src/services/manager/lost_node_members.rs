@@ -27,7 +27,9 @@
 use std::collections::HashMap;
 
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+use temps_core::problemdetails::Problem;
 use temps_entities::{external_services, service_members};
+use temps_providers_core::service_errors::service_operation_refused;
 use tracing::{info, warn};
 
 use crate::services::cluster_state::is_role_monitor;
@@ -57,18 +59,31 @@ pub struct LostMemberRetirementStopped {
 
 impl LostMemberRetirementStopped {
     /// Whether a safety rule kept the member (its node came back, it is the
-    /// confirmed primary, the cluster would lose quorum, or it is busy),
-    /// rather than something failing.
+    /// confirmed primary, the cluster would lose quorum, its monitor has not
+    /// confirmed it is dropped, or it is busy) or the monitor's node refused the
+    /// step (see [`Self::refusal`]), rather than something failing.
     pub fn member_kept(&self) -> bool {
-        matches!(
-            self.error,
-            ExternalServiceError::DataSafetyRefusal { .. }
-                | ExternalServiceError::ParameterValidationFailed { .. }
-                | ExternalServiceError::ClusterMemberProvisioning { .. }
-                | ExternalServiceError::ClusterNotSettled { .. }
-                | ExternalServiceError::ClusterBusy { .. }
-                | ExternalServiceError::LockTimeout { .. }
-        )
+        self.error.refused_service_operation()
+            || matches!(
+                self.error,
+                ExternalServiceError::DataSafetyRefusal { .. }
+                    | ExternalServiceError::ParameterValidationFailed { .. }
+                    | ExternalServiceError::ClusterMemberProvisioning { .. }
+                    | ExternalServiceError::ClusterNotSettled { .. }
+                    | ExternalServiceError::ClusterBusy { .. }
+                    | ExternalServiceError::LockTimeout { .. }
+                    | ExternalServiceError::ClusterMemberRemovalNeedsMonitor { .. }
+                    | ExternalServiceError::ClusterMemberRemovalUnconfirmed { .. }
+                    | ExternalServiceError::ClusterMemberRemovalIncomplete { .. }
+            )
+    }
+
+    /// The answer when the node that runs the cluster's monitor refused to drop
+    /// the member, by its host policy or because its agent is too old: the same
+    /// as for any other request it stops, so the operator is told which node to
+    /// see to. `None` for any other reason.
+    pub fn refusal(&self) -> Option<Problem> {
+        service_operation_refused(&self.error)
     }
 }
 
@@ -239,6 +254,46 @@ mod tests {
             .filter(|sql| !sql.starts_with("SELECT"))
             .collect();
         assert!(writes.is_empty(), "nothing is written: {writes:#?}");
+    }
+
+    /// The node that runs the cluster's monitor refused the drop: the member was
+    /// kept, nothing failed, and the answer names that node. So was one whose
+    /// drop the monitor has not confirmed, with no refusal to pass on.
+    #[test]
+    fn a_refused_drop_keeps_the_member_and_names_the_node() {
+        let stopped = |error| LostMemberRetirementStopped {
+            retired: Vec::new(),
+            error,
+        };
+        let outdated = stopped(ExternalServiceError::ServiceOperationUnsupported {
+            node: "worker-b".to_string(),
+            operation: "drop_cluster_node",
+        });
+        assert!(outdated.member_kept());
+        let problem = outdated.refusal().expect("a refusal");
+        assert_eq!(problem.status_code, axum::http::StatusCode::CONFLICT);
+        assert_eq!(problem.body["error_code"], "NODE_AGENT_UPDATE_REQUIRED");
+        assert_eq!(problem.body["node"], "worker-b");
+
+        let denied = stopped(ExternalServiceError::HostPolicyDenied {
+            source: temps_host_policy::HostPolicyDenied {
+                capability: temps_host_policy::HostCapability::ContainerExec,
+                node: "worker-b".to_string(),
+            },
+        });
+        assert!(denied.member_kept());
+        assert_eq!(
+            denied.refusal().map(|problem| problem.status_code),
+            Some(axum::http::StatusCode::FORBIDDEN)
+        );
+
+        let unconfirmed = stopped(ExternalServiceError::ClusterMemberRemovalIncomplete {
+            service_id: 7,
+            member_id: 8,
+            container_name: "orders-node-2".to_string(),
+            reason: "the failover monitor has not confirmed that it dropped the member".to_string(),
+        });
+        assert!(unconfirmed.member_kept() && unconfirmed.refusal().is_none());
     }
 
     #[tokio::test]

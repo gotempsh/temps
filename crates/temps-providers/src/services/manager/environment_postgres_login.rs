@@ -30,12 +30,7 @@ use temps_entities::{
     environments, postgres_login_handovers as handovers, project_postgres_logins, project_services,
 };
 use temps_providers_postgres::postgres::project_login::ProjectLoginAccess;
-use temps_providers_postgres::postgres::project_login_handover::{
-    end_membership_sql, handover_sql, release_sql, settle_sql,
-};
-use temps_providers_postgres::postgres::project_login_preview::{
-    server_preview_sql, ServerPreview,
-};
+use temps_providers_postgres::postgres::project_login_preview::ServerPreview;
 use uuid::Uuid;
 
 const SETTLE_INTERVAL: Duration = Duration::from_secs(60);
@@ -691,7 +686,7 @@ impl ExternalServiceManager {
                     service.id,
                     &target,
                     "postgres",
-                    &server_preview_sql(&[database]),
+                    &target.preview_server(vec![database.to_string()]),
                 )
                 .await?;
             Some((server, target))
@@ -728,12 +723,10 @@ impl ExternalServiceManager {
             self.check_opposite_switch(service.id, project_id, database, previous, login)
                 .await?;
         }
-        let statements = login
-            .map(|login| handover_sql(database, previous, login))
-            .transpose()
-            .map_err(|error| {
-                ExternalServiceError::from_engine(service.id, error, handover_failed)
-            })?;
+        let hand_over = login.map(|login| target.hand_over(database, previous, login));
+        if let Some(hand_over) = &hand_over {
+            target.check(hand_over)?;
+        }
         // Recorded first: a move nobody remembers would leave the previous
         // login its access for good.
         handovers::Entity::insert(handovers::ActiveModel {
@@ -761,11 +754,11 @@ impl ExternalServiceManager {
         )
         .exec(self.db.as_ref())
         .await?;
-        if let Some(statements) = statements {
+        if let Some(hand_over) = hand_over {
             // The second time takes along what the running version created
             // while the first was at work.
             for _ in 0..2 {
-                self.run_as_postgres_admin(service.id, target, database, &statements)
+                self.run_as_postgres_admin(service.id, target, database, &hand_over)
                     .await?;
             }
         }
@@ -923,7 +916,7 @@ impl ExternalServiceManager {
                 service_id,
                 &target,
                 "postgres",
-                &server_preview_sql(&[database]),
+                &target.preview_server(vec![database.to_string()]),
             )
             .await?;
         let previous = handover.previous_login;
@@ -932,6 +925,7 @@ impl ExternalServiceManager {
         // The membership covers every database, also one still handed over.
         let still_members: Vec<Uuid> = handovers::Entity::find()
             .select_only()
+            .distinct()
             .column(handovers::Column::PreviousLogin)
             .filter(handovers::Column::ServiceId.eq(service_id))
             .filter(handovers::Column::CurrentLogin.eq(previous))
@@ -942,15 +936,13 @@ impl ExternalServiceManager {
         // Otherwise it was dropped, restored or moved since, and only the
         // membership is left.
         let logins = settling_logins(handover, server.owners.get(database).map(String::as_str));
-        let statements = match logins {
-            Some((from, to)) if owned_by(to) => Some(settle_sql(database, from, to)),
-            None if owned_by(previous) => Some(release_sql(database, previous, &still_members)),
+        let transfer = match logins {
+            Some((from, to)) if owned_by(to) => Some(target.settle(database, from, to)),
+            None if owned_by(previous) => Some(target.release(database, previous, &still_members)),
             Some(_) | None => None,
-        }
-        .transpose()
-        .map_err(|error| ExternalServiceError::from_engine(service_id, error, handover_failed))?;
-        if let Some(statements) = statements {
-            self.run_as_postgres_admin(service_id, &target, database, &statements)
+        };
+        if let Some(transfer) = transfer {
+            self.run_as_postgres_admin(service_id, &target, database, &transfer)
                 .await?;
         }
         if let Some((from, to)) = logins {
@@ -962,7 +954,7 @@ impl ExternalServiceManager {
                     service_id,
                     &target,
                     "postgres",
-                    &end_membership_sql(from, to),
+                    &target.end_membership(from, to),
                 )
                 .await?;
             }
@@ -1072,12 +1064,6 @@ fn settling_logins(handover: &handovers::Model, owner: Option<&str>) -> Option<(
         Some((current, previous))
     } else {
         Some((previous, current))
-    }
-}
-
-fn handover_failed(error: String) -> ExternalServiceError {
-    ExternalServiceError::InternalError {
-        reason: format!("Could not hand the PostgreSQL database over: {error}"),
     }
 }
 

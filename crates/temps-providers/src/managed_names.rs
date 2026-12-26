@@ -705,6 +705,7 @@ pub fn enable_failure_problem(kind: ManagedServiceKind, error: &ExternalServiceE
         | ExternalServiceError::SwitchoverRefused { .. }
         | ExternalServiceError::SwitchoverFailed { .. }
         | ExternalServiceError::ClusterMemberRemovalIncomplete { .. }
+        | ExternalServiceError::ClusterMemberRemovalNeedsMonitor { .. }
         | ExternalServiceError::ClusterMemberRemovalUnconfirmed { .. }
         | ExternalServiceError::ClusterClaimTakenOver { .. }
         | ExternalServiceError::ClusterClaimUnconfirmed { .. }
@@ -721,7 +722,12 @@ pub fn enable_failure_problem(kind: ManagedServiceKind, error: &ExternalServiceE
         | ExternalServiceError::DuplicateServiceType { .. }
         | ExternalServiceError::InternalError { .. }
         | ExternalServiceError::AgentUnanswered { .. }
+        | ExternalServiceError::ServiceOperationRejected { .. }
         | ExternalServiceError::NodeBusy { .. }
+        | ExternalServiceError::HostPolicyDenied { .. }
+        | ExternalServiceError::ServiceOperationUnsupported { .. }
+        | ExternalServiceError::InvalidServiceOperation { .. }
+        | ExternalServiceError::SwitchoverRefusedAfterLift { .. }
         | ExternalServiceError::ServiceNodeLost { .. }
         | ExternalServiceError::DockerUnavailable { .. }
         | ExternalServiceError::LocalWorkloadsDisabled { .. }
@@ -798,6 +804,7 @@ pub fn update_failure_problem(kind: ManagedServiceKind, error: &ExternalServiceE
         | ExternalServiceError::SwitchoverFailed { .. }
         | ExternalServiceError::ClusterMemberRemovalIncomplete { .. }
         | ExternalServiceError::ClusterMemberRemovalUnconfirmed { .. }
+        | ExternalServiceError::ClusterMemberRemovalNeedsMonitor { .. }
         | ExternalServiceError::ClusterClaimTakenOver { .. }
         | ExternalServiceError::ClusterClaimUnconfirmed { .. }
         | ExternalServiceError::LockTimeout { .. }
@@ -813,6 +820,11 @@ pub fn update_failure_problem(kind: ManagedServiceKind, error: &ExternalServiceE
         | ExternalServiceError::DuplicateServiceType { .. }
         | ExternalServiceError::InternalError { .. }
         | ExternalServiceError::AgentUnanswered { .. }
+        | ExternalServiceError::ServiceOperationRejected { .. }
+        | ExternalServiceError::HostPolicyDenied { .. }
+        | ExternalServiceError::ServiceOperationUnsupported { .. }
+        | ExternalServiceError::InvalidServiceOperation { .. }
+        | ExternalServiceError::SwitchoverRefusedAfterLift { .. }
         | ExternalServiceError::NodeBusy { .. }
         | ExternalServiceError::ServiceNodeLost { .. }
         | ExternalServiceError::DockerUnavailable { .. }

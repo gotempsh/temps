@@ -237,11 +237,6 @@ pub(super) const LIFT_CUT_SHORT_BEFORE_THE_RELOAD: &str = concat!(
     "fence_settings_back || exit 2\nfence_rule_off || exit 2\nexit 9\n"
 );
 
-/// Whether `script` is a [`fence_script`].
-pub fn is_fence_script(script: &str) -> bool {
-    script.contains(FENCE_BODY)
-}
-
 /// The unfence's body, after `own_process=<process>` and
 /// `own_switchover=<switchover>`.
 const UNFENCE_BODY: &str = r#"if [ "$(fence_hba_set)" = t ]; then
@@ -274,11 +269,6 @@ pub fn unfence_script(own: FenceToken) -> String {
         UNFENCE_BODY,
     ]
     .concat()
-}
-
-/// Whether `script` is an [`unfence_script`].
-pub fn is_unfence_script(script: &str) -> bool {
-    script.contains(UNFENCE_BODY)
 }
 
 /// The restore's body, after `seen_process=<process>` and
@@ -316,11 +306,6 @@ pub fn restore_if_fenced_script(seen: FenceToken) -> String {
         RESTORE_BODY,
     ]
     .concat()
-}
-
-/// Whether `script` is a [`restore_if_fenced_script`].
-pub fn is_restore_script(script: &str) -> bool {
-    script.contains(RESTORE_BODY)
 }
 
 /// The standby lift's body, after `own_process=<process>` and
@@ -361,11 +346,6 @@ pub fn lift_standby_fence_script(own: FenceToken) -> String {
         STANDBY_LIFT_BODY,
     ]
     .concat()
-}
-
-/// Whether `script` is a [`lift_standby_fence_script`].
-pub fn is_standby_lift_script(script: &str) -> bool {
-    script.contains(STANDBY_LIFT_BODY)
 }
 
 /// What [`lift_standby_fence_script`] found.
@@ -651,9 +631,6 @@ mod tests {
         assert!(at("flock 9") < at("pg_is_in_recovery()"));
         assert!(at("pg_is_in_recovery()") < at("    fence_lift ||"));
         assert!(script.contains("own_process=00000000000000ab\nown_issued=4\n"));
-        assert!(is_standby_lift_script(&script));
-        assert!(!is_fence_script(&script) && !is_unfence_script(&script));
-        assert!(!is_restore_script(&script));
     }
 
     /// The fence must make a session started afterwards read-only before it
@@ -690,7 +667,6 @@ mod tests {
             script.find("flock 9").unwrap_or(usize::MAX)
                 < script.find("SHOW hba_file").unwrap_or(0)
         );
-        assert!(script.contains("token=00000000000000ab.1\n") && is_fence_script(&script));
-        assert!(!is_restore_script(&script));
+        assert!(script.contains("token=00000000000000ab.1\n"));
     }
 }

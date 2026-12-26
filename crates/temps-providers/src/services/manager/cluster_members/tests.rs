@@ -930,8 +930,27 @@ async fn test_remove_cluster_member_rejects_quorum_drop() {
     )
     .await;
 
+    // No monitor runs here, and without one the removal is refused before
+    // the quorum is judged.
     let err = manager
         .remove_cluster_member(service_id, replica_id)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ExternalServiceError::ClusterMemberRemovalNeedsMonitor { .. }
+        ),
+        "{err}"
+    );
+
+    let replica = service_members::Entity::find_by_id(replica_id)
+        .one(manager.db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    let err = manager
+        .hold_member_for_removal(service_id, &replica, &RemovalQuorum::replaced_by(None))
         .await
         .unwrap_err();
     let msg = err.to_string();
@@ -1229,7 +1248,7 @@ async fn test_promote_cluster_member_rejects_not_running() {
 fn busy(detail: &str) -> ExternalServiceError {
     ExternalServiceError::NodeBusy {
         node: "worker-1".to_string(),
-        route: "/agent/services/exec".to_string(),
+        route: "/agent/services/operation".to_string(),
         detail: detail.to_string(),
     }
 }
@@ -1949,6 +1968,7 @@ async fn a_member_is_dropped_under_whichever_name_the_monitor_lists() {
             }
         })
         .await
+        .map(|_| ())
         .map_err(|e| e.to_string());
         (result, tried.into_inner().unwrap())
     }
@@ -1986,19 +2006,6 @@ async fn a_member_is_dropped_under_whichever_name_the_monitor_lists() {
             .is_err_and(|e| e.contains("monitor refused")),
         "{result:?}"
     );
-}
-
-/// After a graceful drop fails, a member is forced off the monitor only
-/// when nothing can serve under its registration any more: its container
-/// known gone, or its node lost. A container that could not be removed
-/// keeps its registration.
-#[test]
-fn a_failed_drop_is_forced_only_once_the_member_cannot_serve() {
-    use super::may_force_drop_after_failed_drop;
-    assert!(may_force_drop_after_failed_drop(true, false));
-    assert!(may_force_drop_after_failed_drop(false, true));
-    assert!(may_force_drop_after_failed_drop(true, true));
-    assert!(!may_force_drop_after_failed_drop(false, false));
 }
 
 /// A local container is gone when Docker removed it or has no such
@@ -2102,23 +2109,6 @@ fn another_primary_is_confirmed_only_by_a_readable_unambiguous_monitor() {
         .is_none(),
         "two writers are ambiguous"
     );
-}
-
-/// CodeRabbit on #2306: while a monitor that answered still lists the
-/// member, the removal keeps its row for a retry instead of deleting it.
-#[test]
-fn a_removal_keeps_the_member_while_the_monitor_still_lists_it() {
-    use super::removal_left_registered;
-    let failed = Err(ExternalServiceError::InternalError {
-        reason: "drop node timed out".to_string(),
-    });
-    assert!(removal_left_registered(&failed, true, false).is_some_and(|r| r.contains("timed out")));
-    // A first removal with the monitor down from the start: best-effort.
-    assert_eq!(removal_left_registered(&failed, false, false), None);
-    // CodeRabbit on #2306: a retry of a removal that already stopped keeps
-    // the row while the monitor is down, rather than end untracked.
-    assert!(removal_left_registered(&failed, false, true).is_some());
-    assert_eq!(removal_left_registered(&Ok(()), true, true), None);
 }
 
 /// Greptile on #2306: three data members; the primary's worker agent went
@@ -2360,6 +2350,7 @@ async fn a_member_the_monitor_no_longer_lists_is_already_dropped() {
     use super::{drop_output_says_absent, drop_under_either_name, MonitorDropOutcome};
 
     let absent = "Failed to find the node to remove on the monitor";
+    let drop_output_says_absent = |output| drop_output_says_absent("node-2", output);
     assert!(drop_output_says_absent(absent));
     assert!(drop_output_says_absent(
         "15:02:11 812 ERROR Failed to find the node to remove on the monitor"
@@ -2400,6 +2391,35 @@ async fn a_member_the_monitor_no_longer_lists_is_already_dropped() {
     })
     .await;
     assert!(kept.is_err_and(|e| e.to_string().contains("Failed to connect")));
+}
+
+/// A worker that could not be reached for the first name and then refuses the
+/// drop has refused it: read as the first failure, the removal would go on to
+/// delete the member's container and data.
+#[tokio::test]
+async fn a_refused_drop_is_not_hidden_by_an_earlier_failure() {
+    use super::drop_under_either_name;
+
+    let dropped = drop_under_either_name("postgres-orders-2", "node-2", |name| async move {
+        Err(if name == "node-2" {
+            ExternalServiceError::ServiceOperationUnsupported {
+                node: "worker-3".to_string(),
+                operation: "drop_cluster_node",
+            }
+        } else {
+            ExternalServiceError::InternalError {
+                reason: "connection refused".to_string(),
+            }
+        })
+    })
+    .await;
+    assert!(
+        dropped
+            .as_ref()
+            .is_err_and(|failure| failure.may_have_run
+                && failure.error.refused_service_operation()),
+        "{dropped:?}"
+    );
 }
 
 /// CodeRabbit on #2306: in a two-member cluster the monitor can omit a
@@ -2472,5 +2492,112 @@ async fn a_member_that_registered_since_the_request_keeps_the_usual_floor() {
     assert!(
         admitted(false).await,
         "still unlisted: it protects nothing and may go"
+    );
+}
+
+/// A cluster whose monitor runs on a worker that will not drop a member: one
+/// not updated yet, or one whose host policy denies it. The removal ends
+/// before the member's container and data are touched, and the member is what
+/// it was; one an earlier attempt already began removing stays marked.
+#[tokio::test]
+async fn a_removal_the_monitors_worker_refuses_leaves_the_member_as_it_was() {
+    use crate::services::test_worker::{TestWorker, DENIED, NO_ROUTE, OPERATION};
+
+    for (answer, already_admitted) in [(NO_ROUTE, false), (DENIED, false), (NO_ROUTE, true)] {
+        let worker = TestWorker::start(answer).await;
+        let mut monitor = service_member_model(1, 0, "monitor");
+        monitor.node_id = Some(3);
+        let member = service_member_model(8, 3, "replica");
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![monitor, member.clone()]])
+                // Whether the monitor's node is lost, then its address.
+                .append_query_results([vec![worker.node.clone()], vec![worker.node.clone()]])
+                .append_query_results([vec![worker.settings.clone()]])
+                .append_exec_results([sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+        let manager = mock_service_manager_with_db(db.clone());
+        let held = HeldRemoval {
+            standing: None,
+            monitor_readable: Some(true),
+            already_admitted,
+            status_before: "exited".to_string(),
+            marked_at: "2026-01-02T03:04:05.678901Z".parse().unwrap(),
+        };
+
+        let refusal = manager
+            .drop_admitted_member(
+                &encrypted_service_model(7, serde_json::json!({})),
+                &member,
+                MonitorDrop::Graceful,
+                &held,
+            )
+            .await
+            .expect_err("the removal must not go on");
+        assert!(refusal.refused_service_operation(), "{refusal:?}");
+        // Asked once: no older route, and not again under the legacy name.
+        assert_eq!(worker.asked(), [OPERATION]);
+
+        drop(manager);
+        let log = Arc::try_unwrap(db)
+            .expect("database released")
+            .into_transaction_log();
+        let released: Vec<String> = log
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .filter(|statement| statement.sql.starts_with("UPDATE"))
+            .map(|statement| format!("{statement:?}"))
+            .collect();
+        assert_eq!(
+            released.len(),
+            usize::from(!already_admitted),
+            "{released:?}"
+        );
+        for update in released {
+            // Only while the row is still as this removal marked it.
+            assert!(
+                update.contains("exited")
+                    && update.contains(MEMBER_REMOVING_STATUS)
+                    && update.contains("2026-01-02T03:04:05.678901Z"),
+                "{update}"
+            );
+        }
+    }
+}
+
+/// A provisioning step that lands while the member is being removed leaves the
+/// removal's mark alone. With it moved, a removal refused at that moment could
+/// not be taken back, and the member would be deleted later on its own.
+#[tokio::test]
+async fn a_late_provisioning_step_keeps_a_removals_mark() {
+    use sea_orm::{DatabaseBackend, MockDatabase};
+
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_exec_results([sea_orm::MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
+            .into_connection(),
+    );
+    let manager = mock_service_manager_with_db(db.clone());
+    assert!(manager
+        .claim_provisioning_step(8, member_provisioning_step::DONE)
+        .await
+        .unwrap());
+    drop(manager);
+    let log = Arc::try_unwrap(db)
+        .expect("database released")
+        .into_transaction_log();
+    let statement = log[0].statements()[0].to_string();
+    assert!(
+        statement.contains(
+            r#""updated_at" = (CASE WHEN ("status" = 'removing') THEN "updated_at" ELSE "#
+        ),
+        "{statement}"
     );
 }

@@ -24,7 +24,7 @@ use temps_core::{
     },
     problemdetails::Problem,
 };
-use temps_providers_core::service_errors::worker_node_required;
+use temps_providers_core::service_errors::{service_operation_refused, worker_node_required};
 use tracing::{error, info, warn};
 use utoipa::OpenApi;
 
@@ -72,6 +72,7 @@ pub(crate) fn external_service_problem(
     }
     engine_problem(error)
         .or_else(|| worker_node_required(error))
+        .or_else(|| service_operation_refused(error))
         .or_else(|| missing_resource_problem(error))
         .or_else(|| data_safety_problem(error))
         .or_else(|| service_name_problem(error))
@@ -226,7 +227,12 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
         | E::DuplicateServiceType { .. }
         | E::InternalError { .. }
         | E::AgentUnanswered { .. }
+        | E::ServiceOperationRejected { .. }
         | E::NodeBusy { .. }
+        | E::HostPolicyDenied { .. }
+        | E::ServiceOperationUnsupported { .. }
+        | E::InvalidServiceOperation { .. }
+        | E::SwitchoverRefusedAfterLift { .. }
         | E::ServiceNodeLost { .. }
         | E::DockerUnavailable(_)
         | E::LocalWorkloadsDisabled { .. }
@@ -243,6 +249,7 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
         | E::SwitchoverRefused { .. }
         | E::SwitchoverFailed { .. }
         | E::ClusterMemberRemovalIncomplete { .. }
+        | E::ClusterMemberRemovalNeedsMonitor { .. }
         | E::ClusterMemberRemovalUnconfirmed { .. }
         | E::ClusterClaimTakenOver { .. }
         | E::ClusterClaimUnconfirmed { .. }
@@ -306,7 +313,12 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
         | E::DuplicateServiceType { .. }
         | E::InternalError { .. }
         | E::AgentUnanswered { .. }
+        | E::ServiceOperationRejected { .. }
         | E::NodeBusy { .. }
+        | E::HostPolicyDenied { .. }
+        | E::ServiceOperationUnsupported { .. }
+        | E::InvalidServiceOperation { .. }
+        | E::SwitchoverRefusedAfterLift { .. }
         | E::ServiceNodeLost { .. }
         | E::DockerUnavailable(_)
         | E::LocalWorkloadsDisabled { .. }
@@ -324,6 +336,7 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
         | E::SwitchoverRefused { .. }
         | E::SwitchoverFailed { .. }
         | E::ClusterMemberRemovalIncomplete { .. }
+        | E::ClusterMemberRemovalNeedsMonitor { .. }
         | E::ClusterMemberRemovalUnconfirmed { .. }
         | E::ClusterClaimTakenOver { .. }
         | E::ClusterClaimUnconfirmed { .. }
@@ -363,6 +376,8 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         E::SwitchoverFailed { .. } => "Switchover Not Completed",
         // The monitor still lists the member: retrying finishes it.
         E::ClusterMemberRemovalIncomplete { .. } => "Cluster Member Removal Incomplete",
+        // Nothing was changed: the monitor has to answer first.
+        E::ClusterMemberRemovalNeedsMonitor { .. } => "Failover Monitor Unavailable",
         E::ClusterMemberRemovalUnconfirmed { .. } => "Cluster Member Removal Unconfirmed",
         E::ClusterClaimTakenOver { .. } => "Cluster Taken Over",
         E::ClusterClaimUnconfirmed { .. } => "Cluster Claim Unconfirmed",
@@ -433,6 +448,12 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         | E::DuplicateServiceType { .. }
         | E::InternalError { .. }
         | E::AgentUnanswered { .. }
+        | E::ServiceOperationRejected { .. }
+        // Classified by `service_operation_refused`.
+        | E::HostPolicyDenied { .. }
+        | E::ServiceOperationUnsupported { .. }
+        | E::InvalidServiceOperation { .. }
+        | E::SwitchoverRefusedAfterLift { .. }
         | E::DockerUnavailable(_)
         | E::LocalWorkloadsDisabled { .. }
         | E::InvalidHealthcheck { .. }
@@ -2844,9 +2865,9 @@ async fn retry_cluster(
     responses(
         (status = 202, description = "Cluster member provisioning started", body = ServiceMemberInfo),
         (status = 400, description = "Validation failed (wrong topology, status, or role)"),
-        (status = 403, description = "Insufficient permissions or deployment-token caller"),
+        (status = 403, description = "Insufficient permissions, deployment-token caller, or the host policy of the worker node of one of the cluster's members denies preparing it for the new member, and no member was added"),
         (status = 404, description = "Service or requested node not found"),
-        (status = 409, description = "The member cannot be placed as requested, or this process has no local Docker daemon"),
+        (status = 409, description = "The member cannot be placed as requested; this process has no local Docker daemon; or the agent of the worker node of one of the cluster's members is too old to prepare it for the new member (error_code NODE_AGENT_UPDATE_REQUIRED), and no member was added"),
         (status = 500, description = "Internal server error")
     ),
     params(("id" = i32, Path, description = "External service ID")),
@@ -2954,8 +2975,17 @@ async fn get_cluster_member(
 ///
 /// Refuses to remove the monitor (singleton), the current primary
 /// (failover first), or any member if the cluster would drop below the
-/// 2-data-member quorum required for HA. Stops + removes the container,
-/// deletes the row, and drops the Tier-2 DNS record.
+/// 2-data-member quorum required for HA. Drops it from the failover monitor,
+/// then removes its container and data, deletes the row, and drops the
+/// Tier-2 DNS record. Until the monitor confirms the drop its data is kept.
+///
+/// If the member's node is offline, its container and data are left there. They
+/// are removed once the node is back and the monitor no longer lists the member;
+/// if the node is deleted before that, they stay on the host and may be the newest
+/// data: delete them by hand only once the monitor answers and no longer lists the
+/// member, or once the whole service is deleted. If the monitor cannot be read
+/// either, a first request still removes the member (204) without its confirmation,
+/// and a repeat of an unfinished one answers 409.
 #[utoipa::path(
     delete,
     path = "/external-services/{id}/members/{member_id}",
@@ -2963,9 +2993,9 @@ async fn get_cluster_member(
     responses(
         (status = 204, description = "Cluster member removed"),
         (status = 400, description = "Validation failed (monitor, primary, or quorum violation)"),
-        (status = 403, description = "Insufficient permissions or deployment-token caller"),
+        (status = 403, description = "Insufficient permissions, deployment-token caller, or the host policy of the failover monitor's worker node denies dropping the member. No data was removed; a member that stays `removing` may already be dropped from the monitor (an earlier attempt got no answer), so remove it again"),
         (status = 404, description = "Service or member not found"),
-        (status = 409, description = "The member is still being provisioned"),
+        (status = 409, description = "The member is still being provisioned; another request is already removing it; its node is reachable but the failover monitor cannot be read, so nothing was changed: bring the monitor back, then remove the member; its removal began but could not be finished (its data is kept until the failover monitor confirms dropping it), so remove it again; or the agent of the failover monitor's worker node is too old to drop it from the cluster (error_code NODE_AGENT_UPDATE_REQUIRED), in which case no data was removed, and a member that stays `removing` may already be dropped from the monitor (an earlier attempt got no answer), so remove it again"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -3041,9 +3071,9 @@ async fn remove_cluster_member(
     responses(
         (status = 202, description = "The promotion was requested, not yet confirmed: the old primary is read-only, and `detail` says whether the monitor's answer was lost. Follow the outcome in the cluster health report's `switchover`", body = SwitchoverStatus),
         (status = 400, description = "Validation failed (monitor, already primary, not running, etc.)"),
-        (status = 403, description = "Insufficient permissions or deployment-token caller"),
+        (status = 403, description = "Insufficient permissions, deployment-token caller, or the node of a member denies a step in its host policy (code host_policy_denied): the primary was not changed"),
         (status = 404, description = "Service or member not found"),
-        (status = 409, description = "Switchover refused because the cluster is not in a state that keeps every acknowledged write (nothing changed), or it stopped part way (`detail` says whether the primary is writable), or the member's node stayed busy and ran nothing: retry"),
+        (status = 409, description = "Switchover refused because the cluster is not in a state that keeps every acknowledged write (nothing changed), or it stopped part way (`detail` says whether the primary is writable), or the member's node stayed busy and ran nothing: retry, or the agent of a member's node is too old for a step (error_code NODE_AGENT_UPDATE_REQUIRED): the primary was not changed"),
         (status = 500, description = "Internal error")
     ),
     params(
@@ -5359,7 +5389,7 @@ mod tests {
     fn a_busy_member_node_is_a_retryable_conflict_not_a_500() {
         let error = crate::services::ExternalServiceError::NodeBusy {
             node: "worker-1".to_string(),
-            route: "/agent/services/exec".to_string(),
+            route: "/agent/services/operation".to_string(),
             detail: "Cannot execute command in 'postgres-orders-1': another operation already owns that container".to_string(),
         };
         let problem = cluster_operation_problem(&error, "promote cluster member");
@@ -5368,6 +5398,56 @@ mod tests {
         let detail = problem.body["detail"].as_str().unwrap_or_default();
         assert!(detail.contains("worker-1"), "{detail}");
         assert!(detail.contains("already owns that container"), "{detail}");
+    }
+
+    /// The three ways a managed-service operation is refused before anything
+    /// runs keep their own status on every endpoint that needs one.
+    #[test]
+    fn a_refused_service_operation_is_never_a_500() {
+        use crate::services::ExternalServiceError as E;
+        for (error, status, field, value) in [
+            (
+                E::HostPolicyDenied {
+                    source: temps_host_policy::HostPolicyDenied {
+                        capability: temps_host_policy::HostCapability::ContainerExec,
+                        node: "worker-1".to_string(),
+                    },
+                },
+                StatusCode::FORBIDDEN,
+                "capability",
+                "container_exec",
+            ),
+            (
+                E::ServiceOperationUnsupported {
+                    node: "worker-1".to_string(),
+                    operation: "drop_cluster_node",
+                },
+                StatusCode::CONFLICT,
+                "error_code",
+                "NODE_AGENT_UPDATE_REQUIRED",
+            ),
+            (
+                E::InvalidServiceOperation {
+                    container: "postgres-orders-1".to_string(),
+                    source: temps_service_protocol::ServiceOperationRefusal::InvalidParameter {
+                        operation: "drop_cluster_node",
+                        parameter: "node_name",
+                        rule: "must be a node name".to_string(),
+                    },
+                },
+                StatusCode::BAD_REQUEST,
+                "container",
+                "postgres-orders-1",
+            ),
+        ] {
+            for problem in [
+                cluster_operation_problem(&error, "promote cluster member"),
+                external_service_problem(&error, "fallback".to_string()),
+            ] {
+                assert_eq!(problem.status_code, status, "{error}");
+                assert_eq!(problem.body[field], value, "{error}");
+            }
+        }
     }
 
     #[test]
@@ -5612,6 +5692,30 @@ mod tests {
             detail.contains("service 7") && detail.contains("in progress"),
             "{detail}"
         );
+    }
+
+    /// The console and the CLI show `detail` as it is: it names the member
+    /// and says what to do.
+    #[test]
+    fn a_removal_refused_without_the_monitor_says_what_to_do() {
+        let error = crate::services::ExternalServiceError::ClusterMemberRemovalNeedsMonitor {
+            service_id: 7,
+            member_id: 8,
+            container_name: "postgres-ha-3".to_string(),
+            reason: "timed out after 5s".to_string(),
+        };
+        let problem = cluster_operation_problem(&error, "remove cluster member");
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        let shown = |key: &str| problem.body.get(key).and_then(|v| v.as_str()).unwrap();
+        assert_eq!(shown("title"), "Failover Monitor Unavailable");
+        for part in [
+            "'postgres-ha-3' (id 8)",
+            "Nothing was changed",
+            "Bring the monitor back, then remove the member",
+            "timed out after 5s",
+        ] {
+            assert!(shown("detail").contains(part), "{}", shown("detail"));
+        }
     }
 
     fn engine_error(

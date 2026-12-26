@@ -3,6 +3,8 @@
 
 //! Fixtures shared by the external-service manager tests.
 
+pub(super) mod worker;
+
 use super::*;
 use bollard::Docker;
 use chrono::Utc;
@@ -595,6 +597,97 @@ impl LocalClusterHealth {
     /// What the console shows for the cluster now.
     pub(crate) async fn report(&self) -> ClusterHealthReport {
         self.manager.cluster_health(&self.service).await
+    }
+
+    /// Record the monitor as running on a worker whose agent answers every
+    /// request with `answer`, a status line and a body, until the returned
+    /// worker is dropped. The monitor itself keeps running where it is, and
+    /// is still read at the port it publishes on the loopback.
+    pub(crate) async fn put_monitor_on_worker(
+        &self,
+        answer: (&'static str, &'static str),
+    ) -> Result<worker::TestWorker, String> {
+        use sea_orm::IntoActiveModel;
+        use temps_entities::settings;
+
+        let mut worker =
+            worker::TestWorker::known_to(&self.manager.encryption_service, move |_| answer).await;
+        worker.node.private_address = "127.0.0.1".to_string();
+        let db = self.manager.db.as_ref();
+        self.place_monitor(None).await?;
+        nodes::Entity::delete_by_id(worker.node.id)
+            .exec(db)
+            .await
+            .map_err(|error| format!("clear the monitor's worker: {error}"))?;
+        settings::Entity::delete_by_id(worker.settings.id)
+            .exec(db)
+            .await
+            .map_err(|error| format!("clear the settings: {error}"))?;
+        nodes::Entity::insert(worker.node.clone().into_active_model().reset_all())
+            .exec(db)
+            .await
+            .map_err(|error| format!("insert the monitor's worker: {error}"))?;
+        settings::Entity::insert(worker.settings.clone().into_active_model().reset_all())
+            .exec(db)
+            .await
+            .map_err(|error| format!("insert the settings: {error}"))?;
+        self.place_monitor(Some(worker.node.id)).await?;
+        Ok(worker)
+    }
+
+    /// Record the monitor as running on worker `node_id`, or on this host.
+    pub(crate) async fn place_monitor(&self, node_id: Option<i32>) -> Result<(), String> {
+        service_members::Entity::update_many()
+            .col_expr(
+                service_members::Column::NodeId,
+                sea_orm::sea_query::Expr::value(node_id),
+            )
+            .filter(service_members::Column::ServiceId.eq(self.service.id))
+            .filter(service_members::Column::Role.eq("monitor"))
+            .exec(self.manager.db.as_ref())
+            .await
+            .map(|_| ())
+            .map_err(|error| format!("place the monitor on {node_id:?}: {error}"))
+    }
+
+    /// Read the monitor at `port` from now on. At one nothing listens on, it
+    /// cannot be read, while a command in its container still works.
+    pub(crate) async fn read_monitor_at(&self, port: u16) -> Result<(), String> {
+        service_members::Entity::update_many()
+            .col_expr(
+                service_members::Column::Port,
+                sea_orm::sea_query::Expr::value(Some(i32::from(port))),
+            )
+            .filter(service_members::Column::ServiceId.eq(self.service.id))
+            .filter(service_members::Column::Role.eq("monitor"))
+            .exec(self.manager.db.as_ref())
+            .await
+            .map(|_| ())
+            .map_err(|error| format!("read the monitor at port {port}: {error}"))
+    }
+
+    /// Remove the member in `container`, as the console does.
+    pub(crate) async fn remove_member(&self, container: &str) -> Result<(), ExternalServiceError> {
+        let member =
+            self.member(container)
+                .await
+                .ok_or_else(|| ExternalServiceError::InternalError {
+                    reason: format!("no member '{container}'"),
+                })?;
+        self.manager
+            .remove_cluster_member(self.service.id, member.id)
+            .await
+            .map(|_| ())
+    }
+
+    /// The row of the member in `container`, while it has one.
+    pub(crate) async fn member(&self, container: &str) -> Option<service_members::Model> {
+        service_members::Entity::find()
+            .filter(service_members::Column::ServiceId.eq(self.service.id))
+            .filter(service_members::Column::ContainerName.eq(container))
+            .one(self.manager.db.as_ref())
+            .await
+            .expect("read the member's row")
     }
 }
 
