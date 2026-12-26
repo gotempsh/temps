@@ -416,7 +416,7 @@ impl DeploymentTokenService {
 
     /// The injected token of a scope for a plan made outside a deploy: like
     /// [`Self::find_deployment_token`], which never mints one, but nothing
-    /// when the project gives its deployments no token.
+    /// to inject when the project gives its deployments no token.
     pub async fn find_token_to_inject(
         &self,
         project_id: i32,
@@ -424,7 +424,11 @@ impl DeploymentTokenService {
     ) -> Result<Option<DeploymentTokenForDeploy>, DeploymentTokenServiceError> {
         let choice = api_access_choice(self.db.as_ref(), project_id).await?;
         if choice.mode == DeploymentApiAccess::NoToken {
-            return Ok(Some(DeploymentTokenForDeploy::TurnedOff));
+            let token = self.injected_token(project_id, environment_id).await?;
+            return Ok(token
+                .as_ref()
+                .and_then(withheld)
+                .or(Some(DeploymentTokenForDeploy::TurnedOff)));
         }
         self.find_deployment_token(project_id, environment_id).await
     }

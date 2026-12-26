@@ -1395,7 +1395,8 @@ impl DeploymentTokenService {
     /// [withheld](DeploymentTokenForDeploy::Withheld) instead of replaced.
     /// Only when the scope has no injected token at all (none yet, or it was
     /// deleted) is a new one minted, with the permissions the project gives
-    /// its deployments. One that gives them no token gets
+    /// its deployments. One that gives them no token, and
+    /// has none that was stopped, gets
     /// [`TurnedOff`](DeploymentTokenForDeploy::TurnedOff).
     pub async fn get_or_create_deployment_token(
         &self,
@@ -1514,17 +1515,16 @@ impl DeploymentTokenService {
         environment_id: Option<i32>,
         deployment_id: Option<i32>,
     ) -> Result<DeploymentTokenForDeploy, DeploymentTokenServiceError> {
-        if api_access::api_access_choice(self.db.as_ref(), project_id)
-            .await?
-            .mode
-            == DeploymentApiAccess::NoToken
-        {
-            return Ok(DeploymentTokenForDeploy::TurnedOff);
-        }
+        let choice = api_access::api_access_choice(self.db.as_ref(), project_id).await?;
         let existing_token = self.injected_token(project_id, environment_id).await?;
 
+        // A token its owner stopped is said to be stopped whatever the project
+        // chose: a deploy then leaves the project's own exporter headers alone.
         if let Some(withheld) = existing_token.as_ref().and_then(withheld) {
             return Ok(withheld);
+        }
+        if choice.mode == DeploymentApiAccess::NoToken {
+            return Ok(DeploymentTokenForDeploy::TurnedOff);
         }
 
         if let Some(token_model) = existing_token {

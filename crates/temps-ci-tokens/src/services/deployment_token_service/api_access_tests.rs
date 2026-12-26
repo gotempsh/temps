@@ -323,14 +323,23 @@ async fn a_revoked_token_stays_revoked_whatever_is_chosen() {
             .await
             .unwrap();
         assert!(service.validate_token(&token.token).await.is_err());
+        // Said to be stopped with either choice, so that a deploy leaves the
+        // exporter headers the project set itself alone.
+        assert!(matches!(
+            service
+                .get_or_create_deployment_token(project.id, Some(environment), None)
+                .await
+                .unwrap(),
+            DeploymentTokenForDeploy::Withheld { .. }
+        ));
+        assert!(matches!(
+            service
+                .find_token_to_inject(project.id, Some(environment))
+                .await
+                .unwrap(),
+            Some(DeploymentTokenForDeploy::Withheld { .. })
+        ));
     }
-    assert!(matches!(
-        service
-            .get_or_create_deployment_token(project.id, Some(environment), None)
-            .await
-            .unwrap(),
-        DeploymentTokenForDeploy::Withheld { .. }
-    ));
 }
 
 /// One telemetry token per environment, reused, never handed out as the API
