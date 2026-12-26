@@ -53,6 +53,8 @@ impl TempsPlugin for ProjectsPlugin {
                 context.require_service::<temps_environments::EnvironmentService>();
             let encryption_service = context.require_service::<temps_core::EncryptionService>();
 
+            let workload_sources = context.require_service::<temps_core::WorkloadSources>();
+
             // Removes deleted projects' telemetry in the background; the
             // project delete only records what to purge. Several control
             // planes may run it: each purge is leased to one worker at a time.
@@ -63,15 +65,18 @@ impl TempsPlugin for ProjectsPlugin {
             .spawn(queue_service.clone());
 
             // Create ProjectService
-            let project_service = Arc::new(ProjectService::new(
-                db.clone(),
-                queue_service,
-                config_service,
-                external_service_manager,
-                git_provider_manager,
-                environment_service,
-                encryption_service,
-            ));
+            let project_service = Arc::new(
+                ProjectService::new(
+                    db.clone(),
+                    queue_service,
+                    config_service,
+                    external_service_manager,
+                    git_provider_manager,
+                    environment_service,
+                    encryption_service,
+                )
+                .with_workload_sources(workload_sources.as_ref().clone()),
+            );
             if let Some(slot) =
                 context.get_service::<temps_core::environment_address::EnvironmentAddressSlot>()
             {

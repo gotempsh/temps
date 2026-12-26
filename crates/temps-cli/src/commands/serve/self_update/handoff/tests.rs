@@ -87,6 +87,32 @@ fn a_successor_does_not_pass_its_own_finished_handoff_directory_on() {
     }
 }
 
+/// What an operator allowed once does not become the way every update starts.
+#[test]
+fn a_successor_does_not_inherit_the_permission_to_start_without_the_keys() {
+    use clap::Args;
+
+    let command = crate::key_providers::DataKeyArgs::augment_args(clap::Command::new("serve"));
+    let flag = command
+        .get_arguments()
+        .find_map(|argument| argument.get_long())
+        .map(|name| format!("--{name}"))
+        .expect("the flag has a name");
+    let rewritten = successor_args(
+        args(&["serve", &flag, "--address=:80"]),
+        Path::new("/srv/temps/handoff/new"),
+    );
+    assert_eq!(
+        rewritten,
+        args(&[
+            "serve",
+            "--address=:80",
+            "--successor",
+            "/srv/temps/handoff/new"
+        ])
+    );
+}
+
 #[test]
 fn both_sockets_live_under_an_owner_only_directory() {
     let data_dir = scratch("paths");

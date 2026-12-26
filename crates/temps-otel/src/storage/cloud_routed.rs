@@ -65,8 +65,9 @@ use crate::storage::{
 };
 use crate::types::{
     GenAiEvent, GenAiSpanDetail, GenAiTraceSummary, HealthSummary, IngestErrorSummary, Insight,
-    InsightStatus, LogQuery, LogRecord, MetricBucket, MetricPoint, MetricQuery, SpanRecord,
-    SpanStats, SpanStatsQuery, StorageQuota, TraceQuery, TraceSummary,
+    InsightStatus, LogDestination, LogDestinationQuery, LogQuery, LogRecord, MetricBucket,
+    MetricPoint, MetricQuery, SpanRecord, SpanStats, SpanStatsQuery, StorageQuota, TraceQuery,
+    TraceSummary,
 };
 
 /// The Cloud-side half of the read path.
@@ -661,6 +662,13 @@ impl OtelStorage for CloudRoutedOtelStorage {
 
     async fn count_logs(&self, query: LogQuery) -> StorageResult<u64> {
         self.local.count_logs(query).await
+    }
+
+    async fn log_destinations(
+        &self,
+        query: LogDestinationQuery,
+    ) -> StorageResult<Vec<LogDestination>> {
+        self.local.log_destinations(query).await
     }
 
     // ── Span reads: routed ───────────────────────────────────────────────

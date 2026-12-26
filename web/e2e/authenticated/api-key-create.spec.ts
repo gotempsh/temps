@@ -49,8 +49,9 @@ test.describe('API key creation', () => {
     // A fresh, non-MFA-enrolled dev admin is not expected to hit step-up
     // verification, but if the backend ever changes that policy this should
     // fail loudly here rather than hang, so assert directly on the outcome.
+    // The page itself, not the toast that says the same.
     await expect(
-      page.getByText('API key created', { exact: true })
+      page.getByRole('main').getByText('API key created', { exact: true })
     ).toBeVisible({ timeout: 15_000 })
 
     try {

@@ -31,10 +31,10 @@ mod schema;
 mod service_metadata;
 #[cfg(test)]
 mod test_support;
-#[cfg(test)]
-pub(crate) use test_support::environment_preview_project;
 #[cfg(all(test, feature = "docker-tests"))]
 pub(crate) use test_support::LocalClusterHealth;
+#[cfg(test)]
+pub(crate) use test_support::{environment_model, environment_preview_project};
 mod transactions;
 mod types;
 
@@ -81,6 +81,7 @@ pub use manager::{
     MEMBER_STATUS_UNREACHABLE, SERVICE_STATUS_UNAVAILABLE,
 };
 pub use manager::{DatabaseLoginPreview, LoginPreviewOutcome, PostgresLoginPreview};
+pub use manager::{EnvironmentPostgresLogin, PostgresLoginNotSettled, PostgresLoginScope};
 pub use manager::{FencedMemberStatus, SwitchoverPhase, SwitchoverRegistry, SwitchoverStatus};
 pub use manager::{
     InventoryError, InventoryRole, LinkedDatabase, LinkedEnvironment, PostgresInventory,
@@ -218,6 +219,10 @@ pub struct ExternalServiceManager {
     /// The clusters a Retry is rebuilding in this process, which an
     /// in-place restore refuses to tear down. Shared by every clone.
     cluster_retries: Arc<manager::ClusterRetries>,
+    /// Asked before a service runs an image somebody chose. The processes
+    /// that build a manager without [`Self::with_workload_sources`] create no
+    /// service from a request.
+    workload_sources: temps_core::WorkloadSources,
 }
 
 impl ExternalServiceManager {
@@ -260,6 +265,7 @@ impl ExternalServiceManager {
             primary_endpoints: Arc::default(),
             switchovers: Arc::default(),
             cluster_retries: Arc::default(),
+            workload_sources: temps_core::WorkloadSources::default(),
         }
     }
 
@@ -291,6 +297,7 @@ impl ExternalServiceManager {
             primary_endpoints: Arc::default(),
             switchovers: Arc::default(),
             cluster_retries: Arc::default(),
+            workload_sources: temps_core::WorkloadSources::default(),
         }
     }
 
@@ -300,6 +307,13 @@ impl ExternalServiceManager {
         scoper: Arc<crate::worker_s3_scope::WorkerCredentialScoper>,
     ) -> Self {
         self.worker_credentials = scoper;
+        self
+    }
+
+    /// Ask the plugin behind `sources`, if there is one, about the images
+    /// named for new and changed services.
+    pub fn with_workload_sources(mut self, sources: temps_core::WorkloadSources) -> Self {
+        self.workload_sources = sources;
         self
     }
 

@@ -2,7 +2,7 @@
 
 > Auto-generated documentation for the Temps CLI.
 >
-> Generated from: `@temps-sdk/cli@0.2.0-beta.6`
+> Generated from: `@temps-sdk/cli@0.2.0-beta.7`
 >
 > Apply the authorization, target-context, and secret-handling rules in
 > [the Temps CLI skill](../SKILL.md) before executing a command.
@@ -335,6 +335,9 @@ Manage services: each one deployable app (the console calls these Services). To 
 - `get-postgres-login` - Show which PostgreSQL login the project will use on its next deployment
 - `preview-postgres-login` - Show what using the project PostgreSQL login would change, without changing it
 - `set-postgres-login` - Change which PostgreSQL login the project will use on its next deployment
+- `get-environment-postgres-login` - Show which PostgreSQL login an environment will use on its next deployment
+- `preview-environment-postgres-login` - Show what an environment's own PostgreSQL login would change, without changing it
+- `set-environment-postgres-login` - Give an environment its own PostgreSQL login, or make it follow the project again
 - `get-resolved-environment-variables` - Resolved env vars for a project (manual + integration-sourced, merged)
 - `get-resolved-environment-variable-value` - Reveal the plaintext value of a resolved environment variable
 - `get-environment-variable` - Get one environment variable of a project by its ID
@@ -860,6 +863,49 @@ Change which PostgreSQL login the project will use on its next deployment
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--enabled` | Use a login scoped to this project [required] | - | No |
+| `--no-enabled` | Set enabled to false | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `projects get-environment-postgres-login`
+
+Show which PostgreSQL login an environment will use on its next deployment
+
+**Usage:** `projects get-environment-postgres-login <environment-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `projects preview-environment-postgres-login`
+
+Show what an environment's own PostgreSQL login would change, without changing it
+
+**Usage:** `projects preview-environment-postgres-login <environment-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `projects set-environment-postgres-login`
+
+Give an environment its own PostgreSQL login, or make it follow the project again
+
+**Usage:** `projects set-environment-postgres-login <environment-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--enabled` | Use a login that opens only this environment's databases [required] | - | No |
 | `--no-enabled` | Set enabled to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
@@ -16455,6 +16501,8 @@ Manage network policy for workloads: rules, egress/ingress profiles and the effe
 
 - `rules` - Manage network policy rules
 - `effective` - Show the policy in force for a workload: profile, rules, inbound links and where it is enforced. <kind> is one of deployment, sandbox, service, function, job; <id> is the environment id for a deployment
+- `recorded` - List the destinations an environment was recorded connecting to, as a proposed allow-list
+- `allow` - Add allow rules for recorded destinations. The egress profile is not changed
 - `profile` - Manage a workload's egress and ingress profile
 - `environment` - Show an environment's egress and ingress profile, its rules and whether the nodes it runs on enforce them (readable with access to the project)
 - `settings` - Instance-wide network policy settings
@@ -16544,6 +16592,35 @@ Show the policy in force for a workload: profile, rules, inbound links and where
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `network-policy recorded`
+
+List the destinations an environment was recorded connecting to, as a proposed allow-list
+
+**Usage:** `network-policy recorded <environmentId> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--days <n>` | How many days to look back (1-30, default 30) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `network-policy allow`
+
+Add allow rules for recorded destinations. The egress profile is not changed
+
+**Usage:** `network-policy allow <environmentId> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--destination <host\|address:port...>` | A recorded host (every address of it) or address and port | - | No |
+| `--all` | Every recorded destination | - | No |
+| `--days <n>` | How many days to look back (1-30, default 30) | - | No |
+| `-y, --yes` | Skip confirmation | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `network-policy profile`

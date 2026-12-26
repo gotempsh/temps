@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
 use temps_network_policy::NodeRecordingStatus;
 use temps_otel::types::{LogQuery, LogRecord};
 use temps_otel::OtelError;
@@ -56,6 +56,17 @@ pub(crate) fn public_id(id: i64) -> String {
     format!("box_{id}")
 }
 
+/// Writes the switch of sandbox `id`, if there is such a row.
+pub(crate) async fn write_switch(db: &DatabaseConnection, id: i64, enabled: bool) {
+    db.execute(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE sandboxes SET egress_recording = $1 WHERE id = $2",
+        [enabled.into(), id.into()],
+    ))
+    .await
+    .expect("write the switch");
+}
+
 /// A workload kind kept in memory: its rows, and what it was told.
 #[derive(Default)]
 pub(crate) struct FakeAdapter {
@@ -63,6 +74,10 @@ pub(crate) struct FakeAdapter {
     pub changed: Mutex<Vec<(i64, bool)>>,
     /// What `changed` and `not_applied` answer.
     pub not_applied: Mutex<Option<String>>,
+    /// Pretend address rules do not decide what a box reaches.
+    pub no_address_rules: Mutex<bool>,
+    /// Where a box that has a real sandbox row keeps its switch as well.
+    pub db: Option<Arc<DatabaseConnection>>,
 }
 
 impl FakeAdapter {
@@ -95,6 +110,9 @@ impl WorkloadEgressAdapter for FakeAdapter {
         workload: WorkloadRef,
         enabled: bool,
     ) -> Result<bool, EgressRecordingError> {
+        if let Some(db) = &self.db {
+            write_switch(db, workload.id, enabled).await;
+        }
         Ok(match self.rows.lock().unwrap().get_mut(&workload.id) {
             Some(row) if row.enabled != enabled => {
                 row.enabled = enabled;
@@ -114,6 +132,18 @@ impl WorkloadEgressAdapter for FakeAdapter {
 
     fn not_applied(&self, _workload: &RecordedWorkload) -> Option<String> {
         self.not_applied.lock().unwrap().clone()
+    }
+
+    fn allow_list_notes(
+        &self,
+        _workload: &RecordedWorkload,
+    ) -> Option<Vec<crate::proposal::ProposalWarning>> {
+        (!*self.no_address_rules.lock().unwrap()).then(|| {
+            vec![crate::proposal::ProposalWarning::new(
+                "box_note",
+                "what this kind's records miss",
+            )]
+        })
     }
 }
 
@@ -162,7 +192,10 @@ pub(crate) async fn fixture() -> Option<Fixture> {
         workers.push(row.try_get::<i32>("", "id").expect("id"));
     }
     let (worker_a, worker_b) = (workers[0], workers[1]);
-    let adapter = Arc::new(FakeAdapter::default());
+    let adapter = Arc::new(FakeAdapter {
+        db: Some(db.connection_arc()),
+        ..FakeAdapter::default()
+    });
     for (id, project_id, nodes) in [
         (ON_WORKER, Some(PROJECT), vec![worker_a]),
         (PROJECTLESS, None, vec![worker_a]),
@@ -241,6 +274,13 @@ impl EgressLogStore for CollectStore {
 
     async fn count(&self, query: LogQuery) -> Result<u64, OtelError> {
         Ok(self.query(query).await?.len() as u64)
+    }
+
+    async fn destinations(
+        &self,
+        _: temps_otel::types::LogDestinationQuery,
+    ) -> Result<Vec<temps_otel::types::LogDestination>, OtelError> {
+        Ok(Vec::new())
     }
 }
 
@@ -1190,6 +1230,13 @@ impl EgressLogStore for OverQuota {
 
     async fn count(&self, query: LogQuery) -> Result<u64, OtelError> {
         self.inner.count(query).await
+    }
+
+    async fn destinations(
+        &self,
+        _: temps_otel::types::LogDestinationQuery,
+    ) -> Result<Vec<temps_otel::types::LogDestination>, OtelError> {
+        Ok(Vec::new())
     }
 
     fn try_acquire_ingest_permit(

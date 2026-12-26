@@ -634,7 +634,7 @@ pub struct RemoteSandboxProvider {
 /// wherever it runs — the worker's own provider only knows built-in defaults.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RemoteSandboxDefaults {
-    pub image: Option<String>,
+    pub image: Option<super::DefaultImage>,
     pub cpu_limit: Option<f64>,
     pub memory_limit_mb: Option<u64>,
     /// The operator's sandbox network mode. The worker's own provider is
@@ -1452,13 +1452,21 @@ impl RemoteSandboxProvider {
         })
     }
 
+    /// The operator's configured image, if this control plane says one.
+    fn default_image_reference(&self) -> Option<String> {
+        self.defaults
+            .image
+            .as_ref()
+            .map(|image| image.reference.clone())
+    }
+
     /// The image a create on this node uses when the request names none:
     /// the operator's configured image, else the node's own default.
     fn prepare_target(&self, image: Option<&str>) -> Option<String> {
         image
             .filter(|image| !image.is_empty())
             .map(str::to_string)
-            .or_else(|| self.defaults.image.clone())
+            .or_else(|| self.default_image_reference())
     }
 
     /// Status for a node whose agent predates image preparation.
@@ -1841,7 +1849,7 @@ impl SandboxProvider for RemoteSandboxProvider {
             image: config
                 .image
                 .filter(|image| !image.is_empty())
-                .or_else(|| self.defaults.image.clone()),
+                .or_else(|| self.default_image_reference()),
             cpu_is_default: config.cpu_limit.is_none(),
             memory_is_default: config.memory_limit_mb.is_none(),
             cpu_limit: config.cpu_limit.or(self.defaults.cpu_limit),
@@ -2389,6 +2397,23 @@ impl SandboxProvider for RemoteSandboxProvider {
         self.status().await.map(|s| s.available).unwrap_or(false)
     }
 
+    async fn default_image(
+        &self,
+        config: &SandboxCreateConfig,
+    ) -> Result<Option<super::DefaultImage>, AgentError> {
+        match &self.defaults.image {
+            Some(image) => Ok(Some(image.clone())),
+            None => Err(AgentError::SandboxProviderUnavailable {
+                provider: self.node_name.clone(),
+                reason: format!(
+                    "the control plane does not say which image a sandbox runs there when none \
+                     is named (requested backend: {:?})",
+                    config.backend
+                ),
+            }),
+        }
+    }
+
     async fn image_status(&self) -> Result<(bool, String), AgentError> {
         let r = self.status().await?;
         Ok((r.image_ready, sanitize_worker_message(&r.image)))
@@ -2695,7 +2720,7 @@ mod tests {
         )
         .await;
         let provider = provider_at(&url).with_defaults(RemoteSandboxDefaults {
-            image: Some("img:op".into()),
+            image: Some(operators_image("img:op")),
             ..Default::default()
         });
         let status = provider.prepare_image(None, None).await.unwrap();
@@ -2788,6 +2813,13 @@ mod tests {
         let mut h = handle("temps-sandbox-abc");
         h.node_id = Some(2);
         h
+    }
+
+    fn operators_image(reference: &str) -> crate::DefaultImage {
+        crate::DefaultImage {
+            reference: reference.to_string(),
+            chosen_by_operator: true,
+        }
     }
 
     fn create_config() -> SandboxCreateConfig {
@@ -4080,11 +4112,15 @@ mod tests {
         let created = serde_json::to_value(remote_handle()).unwrap();
         let (url, seen) = fake_agent(200, Some(created)).await;
         let provider = provider_at(&url).with_defaults(RemoteSandboxDefaults {
-            image: Some("img:1".into()),
+            image: Some(operators_image("img:1")),
             cpu_limit: Some(1.5),
             memory_limit_mb: Some(512),
             network_mode: Some("none".into()),
         });
+        assert_eq!(
+            provider.default_image(&create_config()).await.unwrap(),
+            Some(operators_image("img:1"))
+        );
         provider.create(create_config()).await.unwrap();
         let body = seen.lock().await.clone().unwrap();
         assert_eq!(body["network_mode"], "none");
@@ -4098,7 +4134,7 @@ mod tests {
         for (requested, expected) in [(Some(""), "img:1"), (Some("custom:2"), "custom:2")] {
             let (url, seen) = fake_agent(200, Some(created.clone())).await;
             let provider = provider_at(&url).with_defaults(RemoteSandboxDefaults {
-                image: Some("img:1".into()),
+                image: Some(operators_image("img:1")),
                 ..Default::default()
             });
             let mut config = create_config();

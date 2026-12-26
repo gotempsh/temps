@@ -15,6 +15,7 @@ mod dump_restore;
 mod lifecycle;
 mod node_recreate;
 pub mod project_login;
+pub mod project_login_handover;
 pub mod project_login_preview;
 mod restore;
 mod restore_swap;

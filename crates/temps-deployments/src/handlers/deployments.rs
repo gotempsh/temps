@@ -686,6 +686,7 @@ pub async fn get_deployment(
         (status = 403, description = "Missing permission or project access, or `APPROVAL_REQUIRED`: the environment is protected and the rollback now waits for a second person's approval"),
         (status = 404, description = "Project or deployment not found"),
         (status = 409, description = "The deployment's image is no longer on this server and it records no commit to rebuild it from, `APPROVED_CHANGE_STALE`: what an approved request would run changed since it was held, or `APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again"),
+        (status = 422, description = "A plugin does not allow this image or this way to deploy", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -828,6 +829,7 @@ where
         (status = 403, description = "Missing permission or project access, or `APPROVAL_REQUIRED`: the target environment is protected and the promotion now waits for a second person's approval"),
         (status = 404, description = "Project, deployment, or target environment not found"),
         (status = 409, description = "`APPROVED_CHANGE_STALE`: what an approved request would run changed since it was held, or `APPROVAL_NOW_REQUIRED`: the environment was protected, or approvals turned on, after the request was checked; send it again"),
+        (status = 422, description = "A plugin does not allow this image or this way to deploy", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -5248,13 +5250,25 @@ pub(crate) mod tests {
         temp_dir: std::path::PathBuf,
         host_policy: temps_host_policy::LocalHostPolicy,
     ) -> Arc<AppState> {
-        let log_service = Arc::new(LogService::new(temp_dir.clone()));
         let docker = Arc::new(
             // Without a local socket, a client that only fails when used.
             bollard::Docker::connect_with_local_defaults()
                 .or_else(|_| bollard::Docker::connect_with_http_defaults())
                 .expect("Failed to create a Docker client"),
         );
+        create_test_app_state_on(db.clone(), db, temp_dir, host_policy, docker).await
+    }
+
+    /// [`create_test_app_state_with_host_policy`] with this Docker client, and
+    /// with the configuration that is read while it is built in `config_db`.
+    pub(crate) async fn create_test_app_state_on(
+        db: Arc<sea_orm::DatabaseConnection>,
+        config_db: Arc<sea_orm::DatabaseConnection>,
+        temp_dir: std::path::PathBuf,
+        host_policy: temps_host_policy::LocalHostPolicy,
+        docker: Arc<bollard::Docker>,
+    ) -> Arc<AppState> {
+        let log_service = Arc::new(LogService::new(temp_dir.clone()));
         let docker_handle = Arc::new(temps_core::DockerHandle::available(docker.clone()));
         let docker_log_service = Arc::new(DockerLogService::new(docker_handle.clone()));
 
@@ -5267,7 +5281,7 @@ pub(crate) mod tests {
             )
             .expect("Failed to create server config"),
         );
-        let config_service = Arc::new(ConfigService::new(server_config, db.clone()));
+        let config_service = Arc::new(ConfigService::new(server_config, config_db));
 
         let (job_sender, _job_receiver) = tokio::sync::broadcast::channel(100);
         let queue_service: Arc<dyn temps_core::JobQueue> =
@@ -5340,7 +5354,7 @@ pub(crate) mod tests {
 
         let rustfs_service = Arc::new(temps_providers::externalsvc::RustfsService::new(
             "test".to_string(),
-            docker,
+            docker.clone(),
             Arc::new(
                 temps_core::EncryptionService::new(
                     "0000000000000000000000000000000000000000000000000000000000000000",
@@ -5369,7 +5383,7 @@ pub(crate) mod tests {
             Arc::new(MockGitProviderManager) as Arc<dyn temps_git::GitProviderManagerTrait>,
             Arc::new(MockImageBuilder) as Arc<dyn temps_deployer::ImageBuilder>,
             Arc::new(temps_deployer::docker::DockerRuntime::new(
-                Arc::new(bollard::Docker::connect_with_local_defaults().expect("docker")),
+                docker.clone(),
                 false,
                 "temps-test".to_string(),
             )) as Arc<dyn temps_deployer::ContainerDeployer>,
@@ -5394,9 +5408,7 @@ pub(crate) mod tests {
             )),
             screenshot_service.clone(),
             capture_guard.clone(),
-            Arc::new(temps_core::DockerHandle::available(Arc::new(
-                bollard::Docker::connect_with_local_defaults().expect("docker"),
-            ))),
+            Arc::new(temps_core::DockerHandle::available(docker.clone())),
             Arc::new(
                 crate::services::ci_dispatch::CiDispatchService::new(
                     db.clone(),
@@ -5465,10 +5477,7 @@ pub(crate) mod tests {
             ))),
             encryption_service,
             config_service,
-            docker: Arc::new(temps_core::DockerHandle::available(Arc::new(
-                bollard::Docker::connect_with_local_defaults()
-                    .unwrap_or_else(|_| bollard::Docker::connect_with_defaults().unwrap()),
-            ))),
+            docker: Arc::new(temps_core::DockerHandle::available(docker)),
             deployment_gate: None,
             project_access_checker: None,
             hostname_resolver: Arc::new(temps_core::StandardHostnameResolver)

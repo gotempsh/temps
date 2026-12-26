@@ -24,6 +24,7 @@ use temps_entities::preset::{Preset as StoredPreset, PresetConfig as StoredPrese
 use temps_presets;
 use tokio::time::{sleep, Duration};
 
+mod base_images;
 mod identical_build;
 mod other_deployments;
 mod registry_credentials;
@@ -1147,6 +1148,8 @@ pub struct BuildImageJob {
     /// instead of reaching `ImageBuilder::build_image_with_callback` and
     /// surfacing a raw `BuilderError::DockerUnavailable`.
     local_workloads_enabled: bool,
+    /// Asked about the Dockerfile's base images, for this scope.
+    base_image_gate: (temps_core::WorkloadSources, temps_core::WorkloadSourceScope),
     /// Untrusted CI execution: apply worker secret policy and fail every rejected platform.
     external_build: bool,
     /// Node whose agent owns the produced image; None means the local daemon.
@@ -1312,6 +1315,7 @@ impl BuildImageJob {
             preset_config: None,
             registry_mirror_prefix: None,
             local_workloads_enabled: true,
+            base_image_gate: Default::default(),
             external_build: false,
             remote_builder_node_id: None,
             remote_builder_node_name: None,
@@ -2714,6 +2718,15 @@ impl BuildImageJob {
 
         let build_args_buildkit: HashMap<String, String> = buildkit_args.into_iter().collect();
 
+        self.check_base_images(
+            context,
+            &dockerfile_path,
+            &build_args,
+            &build_args_buildkit,
+            &output_secrets.redactor,
+        )
+        .await?;
+
         // Only the registries this Dockerfile pulls from get their
         // credentials, so a build that pulls nothing from the configured
         // registry is never handed its account.
@@ -2775,15 +2788,7 @@ impl BuildImageJob {
 
         // One build per requested platform. The empty case (`None` platform)
         // is the single-architecture path every existing deployment takes.
-        let platforms: Vec<Option<String>> = if self.build_config.target_platforms.is_empty() {
-            vec![None]
-        } else {
-            self.build_config
-                .target_platforms
-                .iter()
-                .map(|p| Some(p.clone()))
-                .collect()
-        };
+        let platforms = self.platforms_in_build_order();
 
         let mut image_tags_by_platform: HashMap<String, String> = HashMap::new();
         let mut primary: Option<temps_deployer::BuildResult> = None;
@@ -3178,6 +3183,29 @@ impl BuildImageJob {
             builder_node_ids_by_platform,
             image_ids_by_platform,
         })
+    }
+
+    /// The platforms this job builds for, as [`platform_build_args`] counts
+    /// them. `None` leaves the platform to the builder.
+    fn platforms_in_build_order(&self) -> Vec<Option<String>> {
+        let requested: Vec<Option<String>> = if self.is_per_architecture_worker_build() {
+            self.platform_builders
+                .iter()
+                .map(|target| Some(target.platform.clone()))
+                .collect()
+        } else {
+            self.build_config
+                .target_platforms
+                .iter()
+                .cloned()
+                .map(Some)
+                .collect()
+        };
+        if requested.is_empty() {
+            vec![None]
+        } else {
+            requested
+        }
     }
 
     /// One platform of [`Self::build_on_platform_workers`].
@@ -3771,6 +3799,7 @@ pub struct BuildImageJobBuilder {
     preset_config: Option<StoredPresetConfig>,
     registry_mirror_prefix: Option<String>,
     local_workloads_enabled: bool,
+    base_image_gate: (temps_core::WorkloadSources, temps_core::WorkloadSourceScope),
     external_build: bool,
     remote_builder_node_id: Option<i32>,
     remote_builder_node_name: Option<String>,
@@ -3795,6 +3824,7 @@ impl BuildImageJobBuilder {
             preset_config: None,
             registry_mirror_prefix: None,
             local_workloads_enabled: true,
+            base_image_gate: Default::default(),
             external_build: false,
             remote_builder_node_id: None,
             remote_builder_node_name: None,
@@ -3845,6 +3875,17 @@ impl BuildImageJobBuilder {
     /// profile explicitly disables it. See `BuildImageJob`'s field doc.
     pub fn local_workloads_enabled(mut self, enabled: bool) -> Self {
         self.local_workloads_enabled = enabled;
+        self
+    }
+
+    /// Who is asked whether the build's base images may be used. Without
+    /// this call nobody is.
+    pub fn base_image_gate(
+        mut self,
+        gate: temps_core::WorkloadSources,
+        scope: temps_core::WorkloadSourceScope,
+    ) -> Self {
+        self.base_image_gate = (gate, scope);
         self
     }
 
@@ -3996,6 +4037,7 @@ impl BuildImageJobBuilder {
         job = job.with_registry_mirror_prefix(self.registry_mirror_prefix);
         job = job.with_local_workloads_enabled(self.local_workloads_enabled);
         job.external_build = self.external_build;
+        job.base_image_gate = self.base_image_gate;
         if let Some(node_id) = self.remote_builder_node_id {
             job = job
                 .with_remote_builder_node_id(node_id)
@@ -6844,6 +6886,95 @@ mod tests {
             "RUN |2 API_KEY=*** API_URL=https://api.example.test",
             "only the secret value is masked"
         );
+    }
+
+    /// A refusal repeats the image's name, and a build argument that is a
+    /// secret can be part of it.
+    #[tokio::test]
+    async fn a_refused_base_image_does_not_show_a_secret_build_argument() {
+        let (_dir, repo, context, logs) = worker_checkout(&[(
+            "Dockerfile",
+            "ARG API_KEY\nFROM registry.example.com/$API_KEY/base:1\n",
+        )]);
+        let builder = Arc::new(RecordingImageBuilder::default());
+        let gate = temps_core::WorkloadSources::gated_by(Arc::new(
+            |_: temps_core::WorkloadSourceScope, sources: &[temps_core::WorkloadSource]| {
+                temps_core::GateDecision::Block {
+                    reason: format!("refused: {sources:?}"),
+                }
+            },
+        ));
+        let job = BuildImageJobBuilder::new()
+            .job_id("build".into())
+            .download_job_id("download_repo".into())
+            .image_tag("custom:local".into())
+            .preset(StoredPreset::Dockerfile)
+            .build_args(vec![("API_KEY".into(), "synthetic-secret-1725".into())])
+            .base_image_gate(gate, Default::default())
+            .build(builder.clone())
+            .unwrap();
+        let error = job.build_image(&repo, &context).await.unwrap_err();
+        assert!(builder.requests.lock().unwrap().is_empty());
+        let log = logs.lines.lock().unwrap().join("\n");
+        for shown in [error.to_string(), log] {
+            assert!(shown.contains("registry.example.com/***/base:1"), "{shown}");
+            assert!(!shown.contains("synthetic-secret-1725"), "{shown}");
+        }
+    }
+
+    /// Nor may the server's own log, where the error of a plugin that fails
+    /// goes: it can repeat what it was asked about.
+    #[tokio::test]
+    async fn a_failed_check_does_not_log_a_secret_build_argument() {
+        use crate::services::failure_report_service::tests::{
+            keep_dispatchers_from_being_alone, CapturedLogs,
+        };
+        struct Fails;
+        #[async_trait]
+        impl temps_core::WorkloadSourceGate for Fails {
+            async fn check(
+                &self,
+                _: temps_core::WorkloadSourceScope,
+                sources: &[temps_core::WorkloadSource],
+            ) -> Result<temps_core::GateDecision, Box<dyn std::error::Error + Send + Sync>>
+            {
+                Err(format!("cannot judge {sources:?}").into())
+            }
+        }
+        let (_dir, repo, context, _logs) = worker_checkout(&[(
+            "Dockerfile",
+            "ARG API_KEY\nFROM registry.example.com/$API_KEY/base:1\n",
+        )]);
+        let builder = Arc::new(RecordingImageBuilder::default());
+        let job = BuildImageJobBuilder::new()
+            .job_id("build".into())
+            .download_job_id("download_repo".into())
+            .image_tag("custom:local".into())
+            .preset(StoredPreset::Dockerfile)
+            .build_args(vec![("API_KEY".into(), "synthetic-secret-1725".into())])
+            .base_image_gate(
+                temps_core::WorkloadSources::gated_by(Arc::new(Fails)),
+                Default::default(),
+            )
+            .build(builder.clone())
+            .unwrap();
+
+        keep_dispatchers_from_being_alone();
+        let logs = CapturedLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish();
+        let capturing = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        let outcome = job.build_image(&repo, &context).await;
+        drop(capturing);
+
+        assert!(outcome.is_err());
+        assert!(builder.requests.lock().unwrap().is_empty());
+        let log = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("registry.example.com/***/base:1"), "{log}");
+        assert!(!log.contains("synthetic-secret-1725"), "{log}");
     }
 
     /// A secret that is not passed as a build argument never makes the builder

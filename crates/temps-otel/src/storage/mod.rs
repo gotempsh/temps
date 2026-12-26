@@ -36,8 +36,9 @@ use async_trait::async_trait;
 use crate::error::OtelError;
 use crate::types::{
     GenAiEvent, GenAiSpanDetail, GenAiTraceSummary, HealthSummary, IngestErrorSummary, Insight,
-    InsightStatus, LogQuery, LogRecord, MetricBucket, MetricPoint, MetricQuery, SpanRecord,
-    SpanStats, SpanStatsQuery, StorageQuota, TraceQuery, TraceSummary,
+    InsightStatus, LogDestination, LogDestinationQuery, LogQuery, LogRecord, MetricBucket,
+    MetricPoint, MetricQuery, SpanRecord, SpanStats, SpanStatsQuery, StorageQuota, TraceQuery,
+    TraceSummary,
 };
 
 /// Result type for storage operations.
@@ -298,6 +299,14 @@ pub trait OtelStorage: Send + Sync {
     /// its limit and offset, for pagination. Must apply exactly the same
     /// filters.
     async fn count_logs(&self, query: LogQuery) -> StorageResult<u64>;
+
+    /// The destinations a workload's allowed outbound connections went to,
+    /// most used first: one row per host, port and address, grouped by the
+    /// store so the caller never holds the records themselves.
+    async fn log_destinations(
+        &self,
+        query: LogDestinationQuery,
+    ) -> StorageResult<Vec<LogDestination>>;
 
     // ── Cross-project trace refs (ADR-027 Phase 0) ──────────────────
 

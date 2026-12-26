@@ -311,7 +311,13 @@ fn get_data_dir(data_dir: &Option<PathBuf>) -> anyhow::Result<PathBuf> {
     }
 }
 
-fn setup_encryption_key(data_dir: &Path) -> anyhow::Result<String> {
+/// The installation key, created when it is missing. One is not created when
+/// `db` already holds values encrypted with another.
+pub(crate) async fn setup_encryption_key(
+    data_dir: &Path,
+    db: &sea_orm::DatabaseConnection,
+) -> anyhow::Result<String> {
+    temps_config::refuse_new_key_over_encrypted_values_in(data_dir, db).await?;
     temps_config::resolve_installation_secrets(data_dir)
         .map(|secrets| secrets.encryption_key)
         .map_err(|error| anyhow::anyhow!("Failed to resolve installation secrets: {error}"))
@@ -465,6 +471,13 @@ async fn create_admin_user(
     };
 
     user_role.insert(&txn).await?;
+    temps_config::store_new_installation_rules(&txn, user.id)
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "Failed to store the sign-in rules of the new installation for {email_lower}: {error}"
+            )
+        })?;
     txn.commit().await?;
 
     debug!("Created admin user: {}", email_lower);
@@ -1732,15 +1745,6 @@ impl SetupCommand {
 
         print_info("Data directory", &data_dir.display().to_string());
 
-        // Setup encryption key
-        let encryption_key = setup_encryption_key(&data_dir)?;
-        let encryption_service = std::sync::Arc::new(
-            EncryptionService::new(&encryption_key)
-                .map_err(|e| anyhow::anyhow!("Failed to create encryption service: {}", e))?,
-        );
-
-        print_success("Encryption key configured");
-
         // Check for GeoLite2 database
         let geolite2_exists = check_geolite2_database(&data_dir);
 
@@ -1830,6 +1834,19 @@ impl SetupCommand {
             }
         };
         print_success("Database connected and migrations applied");
+
+        let encryption_key = rt.block_on(setup_encryption_key(&data_dir, db.as_ref()))?;
+        let encryption_service = std::sync::Arc::new(
+            EncryptionService::new(&encryption_key)
+                .map_err(|e| anyhow::anyhow!("Failed to create encryption service: {}", e))?,
+        );
+
+        rt.block_on(crate::key_providers::store_first_data_key(
+            &data_dir,
+            db.clone(),
+            encryption_service.clone(),
+        ))?;
+        print_success("Encryption key configured");
 
         let existing_app_settings = rt.block_on(load_existing_app_settings(db.as_ref()))?;
         self.resolve_acme_contact(
@@ -3287,6 +3304,13 @@ mod tests {
         else {
             panic!("expected a fresh administrator")
         };
+        // The first account brings the sign-in rules of a new installation.
+        let rules = load_existing_app_settings(db).await.unwrap().unwrap();
+        assert_eq!(
+            rules.session_idle_minutes,
+            Some(temps_config::NEW_INSTALLATION_SESSION_IDLE_MINUTES)
+        );
+        assert!(rules.second_factor_awaits_administrator);
         for supplied in [None, Some("different-password")] {
             let AdminUserResult::Existing(existing) =
                 create_admin_user(db, email, "Admin", supplied)

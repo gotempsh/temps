@@ -24,13 +24,14 @@ pub(super) struct ProjectPostgresLogin {
     pub password: String,
 }
 
+/// `recorded` holds the databases by service that the administrator agreed to
+/// transfer when a scoped login was switched on.
 pub(super) fn can_adopt_database(
-    settings: &project_postgres_login_settings::Model,
+    recorded: &serde_json::Value,
     service_id: i32,
     database: &str,
 ) -> bool {
-    settings
-        .legacy_databases
+    recorded
         .get(service_id.to_string())
         .and_then(serde_json::Value::as_array)
         .is_some_and(|names| names.iter().any(|name| name.as_str() == Some(database)))
@@ -122,33 +123,52 @@ impl ExternalServiceManager {
             .await
     }
 
-    /// Project-scoped previews describe the login without exposing a stored
+    /// Previews of a project, or of one environment that may have a login of
+    /// its own, describe the login without exposing a stored
     /// password. Runtime provisioning supplies the credential to deployments.
+    /// A service the deployment refuses is refused here too.
     pub(super) async fn project_postgres_environment_parameters(
         &self,
         mut parameters: HashMap<String, serde_json::Value>,
         service: &external_services::Model,
         project_id: i32,
+        environment_id: Option<i32>,
     ) -> Result<HashMap<String, serde_json::Value>, ExternalServiceError> {
-        if !project_login_applies_to_service(service, &parameters)
-            || self
-                .enabled_postgres_login_settings(project_id)
+        let scope = match environment_id {
+            Some(environment_id) => {
+                self.scoped_postgres_login_on(service, &parameters, project_id, environment_id)
+                    .await?
+                    .scope
+            }
+            None if project_login_applies_to_service(service, &parameters)
+                && self
+                    .enabled_postgres_login_settings(project_id)
+                    .await?
+                    .is_some() =>
+            {
+                PostgresLoginScope::Project
+            }
+            None => PostgresLoginScope::Administrator,
+        };
+        let username = match (scope, environment_id) {
+            (PostgresLoginScope::Administrator, _) => return Ok(parameters),
+            (PostgresLoginScope::Environment, Some(environment_id)) => self
+                .environment_postgres_role(environment_id, service.id)
                 .await?
-                .is_none()
-        {
-            return Ok(parameters);
-        }
-        let login = project_postgres_logins::Entity::find()
-            .select_only()
-            .column(project_postgres_logins::Column::Id)
-            .filter(project_postgres_logins::Column::ProjectId.eq(project_id))
-            .filter(project_postgres_logins::Column::ServiceId.eq(service.id))
-            .into_tuple::<Uuid>()
-            .one(self.db.as_ref())
-            .await?;
-        let username = login
-            .map(ProjectLoginAccess::role_name)
-            .unwrap_or_else(|| "project_login_pending".into());
+                .unwrap_or_else(|| "environment_login_pending".into()),
+            (PostgresLoginScope::Project | PostgresLoginScope::Environment, _) => {
+                project_postgres_logins::Entity::find()
+                    .select_only()
+                    .column(project_postgres_logins::Column::Id)
+                    .filter(project_postgres_logins::Column::ProjectId.eq(project_id))
+                    .filter(project_postgres_logins::Column::ServiceId.eq(service.id))
+                    .into_tuple::<Uuid>()
+                    .one(self.db.as_ref())
+                    .await?
+                    .map(ProjectLoginAccess::role_name)
+                    .unwrap_or_else(|| "project_login_pending".into())
+            }
+        };
         parameters.insert("username".into(), serde_json::Value::String(username));
         parameters.insert("password".into(), serde_json::Value::String("***".into()));
         Ok(parameters)
@@ -618,11 +638,7 @@ mod tests {
 
     #[test]
     fn opt_in_only_authorizes_the_recorded_database_on_its_service() {
-        let settings = project_postgres_login_settings::Model {
-            project_id: 7,
-            enabled: true,
-            legacy_databases: serde_json::json!({"10": ["application", "application_preview"]}),
-        };
+        let settings = serde_json::json!({"10": ["application", "application_preview"]});
         assert!(can_adopt_database(&settings, 10, "application_preview"));
         assert!(!can_adopt_database(&settings, 11, "application_preview"));
         assert!(!can_adopt_database(&settings, 10, "neighbor"));

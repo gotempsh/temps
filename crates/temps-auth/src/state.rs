@@ -76,7 +76,11 @@ impl AuthState {
         }
     }
 
-    /// Create new AuthState with all services
+    /// Create new AuthState with all services.
+    ///
+    /// `oidc_service` is the instance the plugin registers, not one of its
+    /// own: Temps Cloud changes and ends sign-ins through the registered one,
+    /// and the routes only learn of it through state both share.
     pub fn new(
         db: Arc<DatabaseConnection>,
         audit_service: Arc<dyn temps_core::AuditLogger>,
@@ -84,6 +88,7 @@ impl AuthState {
         cookie_crypto: Arc<CookieCrypto>,
         notification_service: DynNotificationService,
         telemetry: Arc<dyn temps_core::telemetry::TelemetryReporter>,
+        oidc_service: Arc<crate::oidc_service::OidcService>,
     ) -> Self {
         let auth_service = Arc::new(AuthService::new(
             db.clone(),
@@ -105,11 +110,6 @@ impl AuthState {
             audit_service.clone(),
         );
         let deployment_token_service = Arc::new(DeploymentTokenValidationService::new(db.clone()));
-        let oidc_service = Arc::new(crate::oidc_service::OidcService::new(
-            db.clone(),
-            encryption_service.clone(),
-            user_service.clone(),
-        ));
         Self {
             db,
             auth_service,

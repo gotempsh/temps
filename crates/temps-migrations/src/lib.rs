@@ -35,6 +35,8 @@ pub use access_foundation_backfill::{
 };
 mod vault_audit_backfill;
 pub use vault_audit_backfill::{backfill_vault_audit_attribution, VaultAuditBackfillSummary};
+#[cfg(test)]
+mod encrypted_columns_tests;
 mod migration;
 #[cfg(test)]
 mod migration_order;

@@ -18,7 +18,12 @@ use tracing::{debug, info, warn};
 
 mod cloud_external_url;
 mod hostname_claim;
+mod new_installation;
 mod second_factor_rule;
+pub use new_installation::{
+    store_new_installation_rules, turn_on_awaited_second_factor_rule,
+    NEW_INSTALLATION_SESSION_IDLE_MINUTES,
+};
 pub use second_factor_rule::another_administrator_has_mfa;
 
 pub use cloud_external_url::{rebase_on_cloud_external_url, CloudExternalUrl};
@@ -85,6 +90,7 @@ pub struct SecuritySettingValues {
     pub require_mfa_for_admins: bool,
     pub require_mfa_for_all_users: bool,
     pub require_mfa_for_sensitive_actions: bool,
+    pub second_factor_awaits_administrator: bool,
     pub require_mtls: bool,
     pub legacy_shared_token_enabled: bool,
 }
@@ -95,6 +101,7 @@ impl SecuritySettingValues {
             require_mfa_for_admins: settings.require_mfa_for_admins,
             require_mfa_for_all_users: settings.require_mfa_for_all_users,
             require_mfa_for_sensitive_actions: settings.require_mfa_for_sensitive_actions,
+            second_factor_awaits_administrator: settings.second_factor_awaits_administrator,
             require_mtls: settings.multi_node.require_mtls,
             legacy_shared_token_enabled: settings.multi_node.legacy_shared_token_enabled,
         }
@@ -163,7 +170,8 @@ pub struct SettingsRevisionCheck {
 /// Sections a generic settings write takes from the locked row whatever the
 /// caller sent (their dedicated writers own them), so a change to them since
 /// the caller's merge base cannot be reverted and does not make it stale.
-const KEPT_FROM_LOCKED_ROW: [&str; 12] = [
+const KEPT_FROM_LOCKED_ROW: [&str; 13] = [
+    "second_factor_awaits_administrator",
     PRIVATE_SERVER_KEY,
     "plugin_installation_reporting_enabled",
     "anonymous_telemetry_enabled",
@@ -699,6 +707,20 @@ pub struct ServerConfig {
     pub docker_extra_networks: Vec<String>,
 }
 
+/// The data directory a server started here uses: `TEMPS_DATA_DIR`, or
+/// `~/.temps`. `None` when neither the variable nor the home directory is
+/// known.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "bootstrap: the data directory holds the key, which is needed before the database"
+)]
+pub fn data_dir_from_environment() -> Option<PathBuf> {
+    std::env::var("TEMPS_DATA_DIR")
+        .ok()
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".temps")))
+}
+
 impl ServerConfig {
     /// Create a new configuration with minimal parameters
     #[allow(
@@ -711,19 +733,12 @@ impl ServerConfig {
         tls_address: Option<String>,
         console_address: Option<String>,
     ) -> anyhow::Result<Self> {
-        // Determine data directory from env or use default
-        let data_dir = std::env::var("TEMPS_DATA_DIR")
-            .map(PathBuf::from)
-            .or_else(|_| {
-                dirs::home_dir()
-                    .map(|home| home.join(".temps"))
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "Cannot determine the data directory: TEMPS_DATA_DIR is unset and \
-                             the home directory is unknown; set TEMPS_DATA_DIR"
-                        )
-                    })
-            })?;
+        let data_dir = data_dir_from_environment().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Cannot determine the data directory: TEMPS_DATA_DIR is unset and \
+                 the home directory is unknown; set TEMPS_DATA_DIR"
+            )
+        })?;
 
         // Create data directory if it doesn't exist
         fs::create_dir_all(&data_dir)?;
@@ -2416,6 +2431,8 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         // Anonymous product telemetry consent likewise has its own locked,
         // audit-logged write path (`set_anonymous_telemetry_enabled`).
         settings.anonymous_telemetry_enabled = locked_settings.anonymous_telemetry_enabled;
+        settings.keep_started_second_factor_rule(&locked_settings);
+        settings.settle_awaited_second_factor_rule(&locked_settings);
         // And so has the private server setting (`set_private_server`).
         settings.private_server = locked_settings.private_server.clone();
         // CA lifecycle and join tokens have dedicated, locked write paths. Generic

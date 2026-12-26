@@ -15,7 +15,7 @@ use super::*;
 
 /// Largest Dockerfile read to find the registries a build pulls from. A
 /// larger one gets no credentials instead of being read whole.
-const MAX_DOCKERFILE_BYTES: u64 = 5 * 1024 * 1024;
+pub(super) const MAX_DOCKERFILE_BYTES: u64 = 5 * 1024 * 1024;
 
 /// The configured credentials a build of `dockerfile` is handed, and the
 /// build-log lines that say so. Lines name registry hosts only.
@@ -77,12 +77,22 @@ pub(super) fn scope_registry_credentials(
 }
 
 /// `path`'s contents when it is UTF-8 and at most `MAX_DOCKERFILE_BYTES`.
-fn read_dockerfile(path: &Path) -> Result<Option<String>, std::io::Error> {
+pub(super) fn read_dockerfile(path: &Path) -> Result<Option<String>, std::io::Error> {
     let mut contents = String::new();
     fs::File::open(path)?
         .take(MAX_DOCKERFILE_BYTES + 1)
         .read_to_string(&mut contents)?;
     Ok((contents.len() as u64 <= MAX_DOCKERFILE_BYTES).then_some(contents))
+}
+
+/// The values BuildKit expands the Dockerfile with.
+fn dockerfile_args(
+    build_args: &HashMap<String, String>,
+    buildkit_args: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    let [with_buildkit, ..] =
+        temps_deployer::docker::possible_build_args(build_args, buildkit_args);
+    with_buildkit
 }
 
 impl BuildImageJob {
@@ -124,11 +134,7 @@ impl BuildImageJob {
                 return Ok(Default::default());
             }
         };
-        // The values Docker expands the Dockerfile with: both maps, an empty
-        // value dropped (see `docker_build_args`).
-        let mut args = build_args.clone();
-        args.extend(buildkit_args.clone());
-        args.retain(|_, value| !value.is_empty());
+        let args = dockerfile_args(build_args, buildkit_args);
         let scoped = scope_registry_credentials(configured, &contents, &args);
         for (level, note) in scoped.notes {
             self.log_with_level(context, level, note).await?;

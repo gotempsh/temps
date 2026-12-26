@@ -1494,6 +1494,33 @@ pub struct LogQuery {
     pub attribute_filter: Option<LogAttributeFilter>,
 }
 
+/// Which recorded connections [`LogDestination`]s are grouped from.
+#[derive(Debug, Clone, Copy)]
+pub struct LogDestinationQuery {
+    /// Only the records the platform stored about this workload, whatever
+    /// project owns them: the caller authorized the workload itself.
+    pub workload: WorkloadRef,
+    /// Only connections that started at or after this.
+    pub start_time: DateTime<Utc>,
+    /// The most destinations returned, most used first.
+    pub limit: u32,
+}
+
+/// One destination a workload connected to, grouped from the platform's
+/// records of its outbound connections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogDestination {
+    /// The host the workload asked for (`server.address`).
+    pub host: Option<String>,
+    /// The port it asked for (`server.port`), as recorded.
+    pub port: Option<String>,
+    /// The address that was connected to (`network.peer.address`).
+    pub address: Option<String>,
+    pub connections: u64,
+    pub first_seen: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+}
+
 /// An explicit-bucket histogram aggregated over a time bucket.
 ///
 /// Carries the reduced scalars (count/sum/min/max) plus the explicit bucket

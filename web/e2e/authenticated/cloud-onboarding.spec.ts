@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import type { Page } from '@playwright/test'
-import { expect, expectAppMounted, test } from '../fixtures'
+import { expect, expectAppMounted, pageAlert, test } from '../fixtures'
 
 const cloudStatus = (linked: boolean) => ({
   account_email: linked ? 'owner@example.com' : null,
@@ -462,7 +462,7 @@ test.describe('Temps Cloud activation onboarding', () => {
     await page.goto('/settings/cloud')
     await expectAppMounted(page)
     await expect(page.getByText('Cloud connection is degraded')).toBeVisible()
-    await expect(page.getByRole('alert')).toContainText(
+    await expect(pageAlert(page)).toContainText(
       'Cloud is unreachable; 12 spans are buffered locally.'
     )
     await expect(

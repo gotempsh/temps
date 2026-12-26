@@ -15,6 +15,7 @@ use std::sync::Arc;
 use temps_core::plugin::{
     PluginContext, PluginError, PluginRoutes, ServiceRegistrationContext, TempsPlugin,
 };
+use temps_core::{WorkloadSourceGate, WorkloadSources};
 use utoipa::{openapi::OpenApi, OpenApi as OpenApiTrait};
 
 use crate::handler::SettingsState;
@@ -91,6 +92,10 @@ impl TempsPlugin for ConfigPlugin {
             ));
             context.register_service(enforced);
 
+            // Held by every service that accepts a workload, and still empty:
+            // a plugin that has something to say registers later.
+            context.register_service(Arc::new(WorkloadSources::default()));
+
             tracing::debug!("Config plugin services registered successfully");
             Ok(())
         })
@@ -126,13 +131,37 @@ impl TempsPlugin for ConfigPlugin {
             if let Some(encryption_service) = context.get_service::<temps_core::EncryptionService>()
             {
                 let config_service = context.require_service::<ConfigService>();
-                temps_config::cluster_ca::ensure_cluster_ca(&config_service, &encryption_service)
-                    .await
-                    .map_err(|error| PluginError::PluginRegistrationFailed {
-                        plugin_name: self.name().to_string(),
-                        error: format!("failed to initialize cluster CA: {error}"),
-                    })?;
-                tracing::info!("Cluster CA is initialized");
+                match temps_config::cluster_ca::ensure_cluster_ca(
+                    &config_service,
+                    &encryption_service,
+                )
+                .await
+                {
+                    Ok(_) => tracing::info!("Cluster CA is initialized"),
+                    // The console is where an administrator repairs this, so
+                    // it starts. Nothing takes the CA's place: whatever needs
+                    // it asks for it again and fails with the same error.
+                    Err(error @ temps_config::cluster_ca::ClusterCaError::Unreadable { .. }) => {
+                        tracing::error!(
+                            %error,
+                            "Nodes cannot be reached or enrolled until the cluster CA can be \
+                             read. Put back the encryption key this installation was using and \
+                             restart; if that key is lost, rotate the cluster CA \
+                             (POST /api/settings/cluster-ca/rotate) and enroll the nodes again"
+                        );
+                    }
+                    Err(error) => {
+                        return Err(PluginError::PluginRegistrationFailed {
+                            plugin_name: self.name().to_string(),
+                            error: format!("failed to initialize cluster CA: {error}"),
+                        });
+                    }
+                }
+            }
+
+            if let Some(gate) = context.get_service::<dyn WorkloadSourceGate>() {
+                context.require_service::<WorkloadSources>().set_gate(gate);
+                tracing::info!("A plugin decides where workloads may come from");
             }
             Ok(())
         })
@@ -263,6 +292,48 @@ mod tests {
         );
         let config_plugin = ConfigPlugin::new(server_config);
         assert_eq!(config_plugin.name(), "config");
+    }
+
+    /// A plugin registers its gate long after the services that ask it were
+    /// built; without one, those services ask nobody.
+    #[tokio::test]
+    async fn a_gate_another_plugin_registered_reaches_the_services_built_before_it() {
+        use temps_core::{GateDecision, WorkloadSource, WorkloadSourceScope};
+
+        let server_config = Arc::new(
+            ServerConfig::new(
+                "127.0.0.1:8000".to_string(),
+                "postgres://localhost/temps".to_string(),
+                None,
+                None,
+            )
+            .expect("valid test server config"),
+        );
+        for with_gate in [false, true] {
+            let registrations = ServiceRegistrationContext::new();
+            let held_by_a_service = WorkloadSources::default();
+            registrations.register_service(Arc::new(held_by_a_service.clone()));
+            if with_gate {
+                let gate: Arc<dyn WorkloadSourceGate> = Arc::new(
+                    |_: WorkloadSourceScope, _: &[WorkloadSource]| GateDecision::Block {
+                        reason: "No".to_string(),
+                    },
+                );
+                registrations.register_service(gate);
+            }
+            ConfigPlugin::new(server_config.clone())
+                .initialize_plugin_services(&registrations.create_plugin_context())
+                .await
+                .expect("initialised");
+            assert_eq!(held_by_a_service.has_gate(), with_gate);
+            assert_eq!(
+                held_by_a_service
+                    .check_for_server(&[WorkloadSource::Git])
+                    .await
+                    .is_err(),
+                with_gate
+            );
+        }
     }
 
     #[test]
@@ -444,6 +515,75 @@ mod tests {
         assert_eq!(
             settings.multi_node.cluster_ca_key_encrypted.as_deref(),
             Some("persisted-encrypted-key")
+        );
+    }
+
+    /// Starts the plugin over settings that already hold a cluster CA, with
+    /// another key than the one that sealed it.
+    async fn start_with_stored_cluster_ca(
+        key_encrypted: Option<String>,
+    ) -> (Result<(), PluginError>, ServiceRegistrationContext) {
+        let mut settings = temps_config::AppSettings::default();
+        settings.multi_node.cluster_ca_cert_pem = Some("persisted-cluster-ca".to_string());
+        settings.multi_node.cluster_ca_key_encrypted = key_encrypted;
+        let row = temps_entities::settings::Model {
+            id: 1,
+            data: settings.to_json(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        // Reads only: a write would find no result to take, and fail.
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![row.clone()], vec![row.clone()], vec![row]])
+            .into_connection();
+        let context = ServiceRegistrationContext::new();
+        context.register_service(Arc::new(db));
+        context.register_service(Arc::new(
+            temps_core::EncryptionService::new(&"22".repeat(32)).unwrap(),
+        ));
+        let plugin = ConfigPlugin::new(Arc::new(
+            ServerConfig::new(
+                "127.0.0.1:8000".to_string(),
+                "postgres://localhost/temps".to_string(),
+                None,
+                None,
+            )
+            .unwrap(),
+        ));
+        plugin.register_services(&context).await.unwrap();
+        let started = plugin
+            .initialize_plugin_services(&context.create_plugin_context())
+            .await;
+        (started, context)
+    }
+
+    #[tokio::test]
+    async fn the_console_starts_when_the_cluster_ca_cannot_be_read_and_keeps_it() {
+        use temps_config::cluster_ca::{ensure_cluster_ca, ClusterCaError};
+        let sealed = temps_core::EncryptionService::new(&"11".repeat(32))
+            .unwrap()
+            .encrypt(b"private key")
+            .unwrap();
+        let (started, context) = start_with_stored_cluster_ca(Some(sealed.clone())).await;
+        started.expect("an administrator needs the console to repair this");
+
+        let config = context.require_service::<ConfigService>();
+        let encryption = context.require_service::<temps_core::EncryptionService>();
+        assert!(matches!(
+            ensure_cluster_ca(&config, &encryption).await,
+            Err(ClusterCaError::Unreadable { .. })
+        ));
+        let settings = config.get_settings().await.unwrap();
+        assert_eq!(settings.multi_node.cluster_ca_key_encrypted, Some(sealed));
+    }
+
+    #[tokio::test]
+    async fn a_half_stored_cluster_ca_still_stops_the_console() {
+        let (started, _) = start_with_stored_cluster_ca(None).await;
+        let error = started.unwrap_err().to_string();
+        assert!(
+            error.contains("cluster CA settings are incomplete"),
+            "{error}"
         );
     }
 }
