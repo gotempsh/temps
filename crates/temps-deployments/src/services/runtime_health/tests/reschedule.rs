@@ -9,7 +9,25 @@ use std::sync::{mpsc, Mutex};
 use temps_runtime_health::{InspectFailure, ProbePermit, RuntimeInspector, RuntimeSnapshot};
 use tokio::sync::oneshot;
 
-/// The database rejects `infinity` as a date, so ask it about the schedule.
+/// The service on a real database with one saved container, or `None` where no
+/// container runtime can provide the database. Any other error fails the test.
+async fn saved() -> Result<
+    Option<(temps_test_utils::TestDatabase, RuntimeHealthService)>,
+    Box<dyn std::error::Error>,
+> {
+    let (database, service) = match setup().await {
+        Ok(ready) => ready,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            eprintln!("Docker unavailable; skipping runtime health reschedule test: {error}");
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    save(&service).await;
+    Ok(Some((database, service)))
+}
+
+/// `infinity` cannot be decoded as a date, so the database compares it.
 #[derive(Debug, PartialEq, FromQueryResult)]
 struct Schedule {
     due: bool,
@@ -99,9 +117,10 @@ struct Monitored {
     _database: temps_test_utils::TestDatabase,
 }
 
-async fn monitored() -> Result<Monitored, Box<dyn std::error::Error>> {
-    let (database, service) = setup().await?;
-    save(&service).await;
+async fn monitored() -> Result<Option<Monitored>, Box<dyn std::error::Error>> {
+    let Some((database, service)) = saved().await? else {
+        return Ok(None);
+    };
     let (gave_up, given_up) = oneshot::channel();
     let (go_on, wait) = mpsc::channel();
     let journal = tempfile::tempdir()?;
@@ -116,13 +135,13 @@ async fn monitored() -> Result<Monitored, Box<dyn std::error::Error>> {
     assert!(service.embedded.set(host).is_ok());
     service.reconcile().await?;
     assert!(schedule(&service).await.leased);
-    Ok(Monitored {
+    Ok(Some(Monitored {
         go_on,
         given_up,
         service,
         _journal: journal,
         _database: database,
-    })
+    }))
 }
 
 /// The next round takes the row and the node monitors the container again.
@@ -135,7 +154,9 @@ async fn assert_monitored_again(service: &RuntimeHealthService) {
 
 #[tokio::test]
 async fn a_pause_that_lasts_stops_the_schedule() -> Result<(), Box<dyn std::error::Error>> {
-    let monitored = monitored().await?;
+    let Some(monitored) = monitored().await? else {
+        return Ok(());
+    };
     let service = &monitored.service;
     monitored.go_on.send(())?;
     set_paused(service, true).await;
@@ -154,7 +175,9 @@ async fn a_pause_that_lasts_stops_the_schedule() -> Result<(), Box<dyn std::erro
 #[tokio::test]
 async fn a_resume_after_the_row_was_read_keeps_the_container_monitored(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let monitored = monitored().await?;
+    let Some(monitored) = monitored().await? else {
+        return Ok(());
+    };
     let service = &monitored.service;
     monitored.go_on.send(())?;
     set_paused(service, true).await;
@@ -204,7 +227,9 @@ async fn while_revoking(
 #[tokio::test]
 async fn a_resume_while_the_node_stops_monitoring_keeps_the_container_monitored(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let monitored = monitored().await?;
+    let Some(monitored) = monitored().await? else {
+        return Ok(());
+    };
     set_paused(&monitored.service, true).await;
     while_revoking(monitored, async |service| set_paused(service, false).await).await
 }
@@ -212,7 +237,9 @@ async fn a_resume_while_the_node_stops_monitoring_keeps_the_container_monitored(
 #[tokio::test]
 async fn a_wake_up_while_the_node_stops_monitoring_keeps_the_container_monitored(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let monitored = monitored().await?;
+    let Some(monitored) = monitored().await? else {
+        return Ok(());
+    };
     set_sleeping(&monitored.service, true).await;
     while_revoking(monitored, async |service| {
         set_sleeping(service, false).await
@@ -225,8 +252,9 @@ async fn a_wake_up_while_the_node_stops_monitoring_keeps_the_container_monitored
 #[tokio::test]
 async fn a_resume_the_parking_write_waits_for_keeps_the_container_monitored(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (_database, service) = setup().await?;
-    save(&service).await;
+    let Some((_database, service)) = saved().await? else {
+        return Ok(());
+    };
     set_paused(&service, true).await;
     let (term, rows) = due(&service).await;
     let rows = service.claim_batch(rows, term).await?;
