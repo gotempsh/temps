@@ -162,6 +162,8 @@ async fn plain_text_is_not_encrypted_with_the_wrong_key() {
     for sealed_before in [
         json!({ "env": { "A": sealed(&right, "one") } }),
         json!({ "url": sealed(&right, "https://mcp.example.test/rpc") }),
+        // Not valid, and so not usable, but it still tells keys apart.
+        json!({ "url": sealed(&right, "https://mcp.example.test/rpc"), "env": [] }),
     ] {
         wrong_key_beside(sealed_before).await;
     }
@@ -188,6 +190,68 @@ async fn wrong_key_beside(sealed_before: Value) {
         .await
         .unwrap();
     assert_eq!((summary.encrypted, summary.unreadable), (1, 0));
+}
+
+/// A value the key opens shows that it is the right one, also without a marker.
+#[tokio::test]
+async fn an_unmarked_value_that_opens_shows_the_key_is_right() {
+    let Some(db) = database().await else { return };
+    let right = key("right");
+    let unmarked = right
+        .encrypt_string("https://mcp.example.test/rpc")
+        .unwrap();
+    let lost = sealed(&key("other"), "lost");
+    let config = json!({ "url": unmarked, "env": { "A": "plain" }, "headers": { "B": lost } });
+    let id = define(&db, "docs", config).await;
+    let summary = DefinitionService::new(db.connection_arc(), right)
+        .encrypt_legacy_mcp_configs()
+        .await
+        .unwrap();
+    assert_eq!((summary.encrypted, summary.unreadable), (1, 2));
+    let now = stored(&db, id).await;
+    assert_eq!(now["url"], unmarked);
+    assert_eq!(now["headers"]["B"], lost);
+    assert!(now["env"]["A"]
+        .as_str()
+        .unwrap()
+        .starts_with(ENCRYPTED_VALUE_PREFIX));
+}
+
+/// With the wrong key, a value entered beside one that is kept would leave a
+/// definition no key opens as a whole.
+#[tokio::test]
+async fn a_save_with_the_wrong_key_does_not_mix_keys() {
+    let Some(db) = database().await else { return };
+    let right = key("right");
+    let config = json!({ "env": { "A": sealed(&right, "one"), "B": sealed(&right, "two") } });
+    let id = define(&db, "docs", config.clone()).await;
+    let service = DefinitionService::new(db.connection_arc(), key("wrong"));
+    let save = |name: Option<String>, config: Value| {
+        service.update_global_mcp(
+            "docs",
+            UpdateMcpDefinitionRequest {
+                name,
+                description: None,
+                config: Some(config),
+            },
+        )
+    };
+    let refused = save(None, json!({ "env": { "A": "***", "B": "new" } })).await;
+    let Err(AgentError::EncryptionError { message }) = refused else {
+        panic!("{refused:?}")
+    };
+    assert!(message.contains("'env.A'"), "{message}");
+    assert_eq!(stored(&db, id).await, config);
+
+    // Nothing new to encrypt, or nothing kept: neither mixes keys.
+    let kept = json!({ "env": { "A": "***", "B": "***" } });
+    save(Some("Docs".to_string()), kept).await.unwrap();
+    assert_eq!(stored(&db, id).await, config);
+    save(None, json!({ "env": { "A": "again", "B": "new" } }))
+        .await
+        .unwrap();
+    let value = service.reveal_mcp_config_value(None, "docs", "env.A").await;
+    assert_eq!(value.unwrap(), "again");
 }
 
 /// The run waits for an edit under way and encrypts what that edit stored.
@@ -281,6 +345,8 @@ async fn an_unreadable_value_can_be_kept_replaced_or_deleted() {
     let (right, other) = (key("right"), key("other"));
     let lost = sealed(&other, "lost");
     let id = define(&db, "docs", json!({ "env": { "A": lost, "B": "old" } })).await;
+    // The key is the right one, and only the one value is lost.
+    define(&db, "good", json!({ "url": sealed(&right, "one") })).await;
     let service = DefinitionService::new(db.connection_arc(), right);
     let save = |config: Value| {
         service.update_global_mcp(

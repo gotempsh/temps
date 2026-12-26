@@ -7,12 +7,14 @@
 //! the key that opens it may come back.
 
 use sea_orm::{
-    ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction, DbErr, Statement,
-    TransactionTrait,
+    ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction, DbErr, EntityTrait,
+    QuerySelect, Statement, TransactionTrait,
 };
 use temps_config::KeyEvidence;
 use temps_core::EncryptionService;
+use temps_entities::project_mcp_definitions;
 
+use super::definition_service::ENCRYPTED_VALUE_PREFIX;
 use crate::error::AgentError;
 
 /// How long to wait for a row someone is editing before leaving it for the
@@ -75,17 +77,69 @@ pub(crate) fn report_unreadable(table: &'static str, id: i32, field: &str, reaso
     );
 }
 
+/// What the encrypted values of the MCP definitions say about the key. The
+/// installation's own check does not read their addresses, and leaves out what
+/// has no marker.
+#[derive(Debug, Default)]
+struct McpValues {
+    opens: bool,
+    does_not_open: bool,
+}
+
+impl McpValues {
+    /// Reads every value there is, also in a definition that is not valid.
+    async fn read(
+        db: &impl ConnectionTrait,
+        encryption: &EncryptionService,
+    ) -> Result<Self, DbErr> {
+        let configs: Vec<serde_json::Value> = project_mcp_definitions::Entity::find()
+            .select_only()
+            .column(project_mcp_definitions::Column::Config)
+            .into_tuple()
+            .all(db)
+            .await?;
+        let mut found = Self::default();
+        for config in &configs {
+            let sections = ["env", "headers"]
+                .into_iter()
+                .filter_map(|name| config.get(name)?.as_object())
+                .flat_map(|section| section.values());
+            for value in config.get("url").into_iter().chain(sections) {
+                if let Some(value) = value.as_str() {
+                    found.count(encryption, value);
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    fn count(&mut self, encryption: &EncryptionService, value: &str) {
+        let marked = value.strip_prefix(ENCRYPTED_VALUE_PREFIX);
+        if encryption.decrypt_string(marked.unwrap_or(value)).is_ok() {
+            self.opens = true;
+        } else if marked.is_some() || has_data_key_form(value) {
+            self.does_not_open = true;
+        }
+    }
+}
+
+/// Whether the key opens at least one stored value. Without one there is no
+/// telling whether it is the right key.
+pub(crate) async fn opens_a_stored_value(
+    db: &impl ConnectionTrait,
+    encryption: &EncryptionService,
+) -> Result<bool, DbErr> {
+    Ok(McpValues::read(db, encryption).await?.opens
+        || temps_config::try_installation_key(db, encryption).await? == KeyEvidence::Opens)
+}
+
 /// Refuse to encrypt anything with a key that does not open what is already
 /// encrypted: the text is readable now and would no longer be once the right
 /// key is back.
-///
-/// `opens_none_here` says that the caller's own column holds encrypted values
-/// and the key opens none of them, for when nothing else tells.
 pub(crate) async fn check_key(
     db: &DatabaseConnection,
     encryption: &EncryptionService,
     what: &'static str,
-    opens_none_here: bool,
 ) -> Result<(), AgentError> {
     let refused = |reason: String| AgentError::EncryptionError {
         message: format!(
@@ -104,9 +158,14 @@ pub(crate) async fn check_key(
             sample.unreadable.join(", ")
         )));
     }
+    let mcp_values = McpValues::read(db, encryption).await?;
+    if mcp_values.opens {
+        return Ok(());
+    }
     match temps_config::try_installation_key(db, encryption).await? {
-        KeyEvidence::NothingStored if opens_none_here => Err(refused(
-            "the server's encryption key opens none of the values already encrypted there"
+        KeyEvidence::NothingStored if mcp_values.does_not_open => Err(refused(
+            "the server's encryption key opens none of the encrypted values stored, which are \
+             those of MCP servers"
                 .to_string(),
         )),
         KeyEvidence::Opens | KeyEvidence::NothingStored => Ok(()),

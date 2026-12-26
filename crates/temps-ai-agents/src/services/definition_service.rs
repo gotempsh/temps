@@ -13,12 +13,12 @@ use utoipa::ToSchema;
 use temps_entities::{project_mcp_definitions, project_skill_definitions};
 
 use super::legacy_encryption::{
-    self, check_key, count_row, is_sealed_without_marker, report_unreadable,
+    self, check_key, count_row, is_sealed_without_marker, opens_a_stored_value, report_unreadable,
     LegacyEncryptionSummary, Unreadable,
 };
 use crate::error::AgentError;
 
-const ENCRYPTED_VALUE_PREFIX: &str = "temps-encrypted-v1:";
+pub(super) const ENCRYPTED_VALUE_PREFIX: &str = "temps-encrypted-v1:";
 /// Named in the log when a stored value does not open.
 const TABLE: &str = "project_mcp_definitions";
 const MASKED_VALUE: &str = "***";
@@ -218,6 +218,45 @@ impl DefinitionService {
             }
             self.seal(path, value)
         })?;
+        Ok(protected)
+    }
+
+    /// What to store for the configuration `entered` in place of `stored`.
+    ///
+    /// Values entered next to one that is kept but does not open are refused
+    /// when the key opens nothing else either. It is then likely the wrong key,
+    /// and no single key would open the whole definition again.
+    async fn changed_config(
+        &self,
+        db: &impl ConnectionTrait,
+        mut entered: serde_json::Value,
+        stored: &serde_json::Value,
+    ) -> Result<serde_json::Value, AgentError> {
+        Self::merge_masked_config(stored, &mut entered, "")?;
+        let protected = self.encrypt_changed_config(&entered, stored)?;
+        let mut kept = Vec::new();
+        let mut entered_any = false;
+        Self::transform_sensitive_config_values(&mut entered, |path, value| {
+            if stored_value(&protected, path) != Some(value) {
+                entered_any = true;
+            } else if self.open(value).is_err() {
+                kept.push(path.to_string());
+            }
+            Ok(value.to_string())
+        })?;
+        if entered_any
+            && !kept.is_empty()
+            && !opens_a_stored_value(db, &self.encryption_service).await?
+        {
+            return Err(AgentError::EncryptionError {
+                message: format!(
+                    "Nothing was saved: the server's encryption key opens none of the values \
+                     stored, so it may be the wrong one. Start the server with the key they were \
+                     encrypted with, or enter '{}' again too",
+                    kept.join("', '")
+                ),
+            });
+        }
         Ok(protected)
     }
 
@@ -754,9 +793,8 @@ impl DefinitionService {
         if let Some(description) = request.description {
             active.description = Set(normalize_description(Some(description)));
         }
-        if let Some(mut config) = request.config {
-            Self::merge_masked_config(&existing_config, &mut config, "")?;
-            active.config = Set(self.encrypt_changed_config(&config, &existing_config)?);
+        if let Some(config) = request.config {
+            active.config = Set(self.changed_config(&txn, config, &existing_config).await?);
         }
 
         let model = active.update(&txn).await?;
@@ -868,9 +906,8 @@ impl DefinitionService {
         if let Some(description) = request.description {
             active.description = Set(normalize_description(Some(description)));
         }
-        if let Some(mut config) = request.config {
-            Self::merge_masked_config(&existing_config, &mut config, "")?;
-            active.config = Set(self.encrypt_changed_config(&config, &existing_config)?);
+        if let Some(config) = request.config {
+            active.config = Set(self.changed_config(&txn, config, &existing_config).await?);
         }
 
         let model = active.update(&txn).await?;
@@ -972,7 +1009,6 @@ impl DefinitionService {
             .await?;
         let mut summary = LegacyEncryptionSummary::default();
         let mut plain = Vec::new();
-        let mut opens_one = false;
         for model in models {
             match self.open_config(&model.config) {
                 Ok((_, unreadable)) => {
@@ -980,7 +1016,6 @@ impl DefinitionService {
                     for (field, reason) in unreadable {
                         report_unreadable(TABLE, model.id, &format!("config.{field}"), reason);
                     }
-                    opens_one |= self.opens_a_sealed_value(&model.config);
                     if self.encrypt_plain_values(&model.config)? != model.config {
                         plain.push(model.id);
                     }
@@ -995,7 +1030,6 @@ impl DefinitionService {
             self.db.as_ref(),
             &self.encryption_service,
             "MCP server configuration",
-            summary.unreadable > 0 && !opens_one,
         )
         .await?;
         for id in plain {
@@ -1007,17 +1041,6 @@ impl DefinitionService {
             )?;
         }
         Ok(summary)
-    }
-
-    fn opens_a_sealed_value(&self, config: &serde_json::Value) -> bool {
-        let mut opens = false;
-        let read = Self::transform_sensitive_config_values(&mut config.clone(), |_, value| {
-            opens |= value
-                .strip_prefix(ENCRYPTED_VALUE_PREFIX)
-                .is_some_and(|sealed| self.encryption_service.decrypt_string(sealed).is_ok());
-            Ok(value.to_string())
-        });
-        read.is_ok() && opens
     }
 
     /// Encrypt what is plain text in one definition. `false` when nothing is

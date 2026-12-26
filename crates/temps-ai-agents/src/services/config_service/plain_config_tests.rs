@@ -134,3 +134,40 @@ async fn a_value_that_does_not_open_is_no_error() {
     assert_eq!((summary.encrypted, summary.unreadable), (0, 1));
     assert_eq!(stored(&db, first).await, (sealed, None));
 }
+
+/// The address of an MCP server can be the only encrypted value there is. This
+/// run is the first at a start, so it must ask that one too.
+#[tokio::test]
+async fn an_encrypted_mcp_address_tells_that_the_key_is_wrong() {
+    let Some(db) = database().await else { return };
+    let tools = json!([{ "type": "custom", "headers": { "Authorization": "one" } }]);
+    let (agent, _) = two_agents(&db, (None, Some(tools.clone())), (None, None)).await;
+    let address = key("right")
+        .encrypt_string("https://mcp.example.test/rpc")
+        .unwrap();
+    temps_entities::project_mcp_definitions::ActiveModel {
+        project_id: Set(None),
+        slug: Set("docs".to_string()),
+        name: Set("Docs".to_string()),
+        config: Set(json!({ "url": format!("temps-encrypted-v1:{address}") })),
+        ..Default::default()
+    }
+    .insert(db.connection())
+    .await
+    .unwrap();
+
+    let refused = AgentConfigService::new(db.connection_arc(), key("wrong"))
+        .encrypt_legacy_inline_configs()
+        .await;
+    assert!(
+        matches!(refused, Err(AgentError::EncryptionError { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(stored(&db, agent).await, (None, Some(tools)));
+
+    let summary = AgentConfigService::new(db.connection_arc(), key("right"))
+        .encrypt_legacy_inline_configs()
+        .await
+        .unwrap();
+    assert_eq!((summary.encrypted, summary.failed), (1, 0));
+}
