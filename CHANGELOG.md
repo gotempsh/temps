@@ -206,6 +206,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **notifications:** Send notification emails only to current administrators ([#2698](https://github.com/gotempsh/temps/issues/2698))
 - **autofix:** Run incidents within the limits of the API key that started them ([#2712](https://github.com/gotempsh/temps/issues/2712))
 - **web:** Keep repository URL errors on the form, and show console UI test failures ([#2700](https://github.com/gotempsh/temps/issues/2700))
+- **environments:** Encrypt environment variables still stored as plain text ([#2716](https://github.com/gotempsh/temps/issues/2716))
 
 ### Miscellaneous
 
