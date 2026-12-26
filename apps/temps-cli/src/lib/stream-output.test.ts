@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -13,6 +13,14 @@ const csv = 'a,b\n1,2\n'
 
 function body(): ReadableStream<Uint8Array> {
   return new Response(csv).body as ReadableStream<Uint8Array>
+}
+
+/** The URL of the module without its types, which Node 20 cannot leave out itself. */
+function moduleForNode(dir: string): string {
+  const path = join(dir, 'stream-output.mjs')
+  const source = readFileSync(join(import.meta.dir, 'stream-output.ts'), 'utf8')
+  writeFileSync(path, new Bun.Transpiler({ loader: 'ts' }).transformSync(source))
+  return pathToFileURL(path).href
 }
 
 describe('writeStream', () => {
@@ -75,13 +83,13 @@ describe('writeStream', () => {
   test.skipIf(!Bun.which('node'))('reports under Node a body that fails before the file is open', () => {
     const dir = mkdtempSync(join(tmpdir(), 'temps-cli-stream-node-'))
     try {
-      const module = pathToFileURL(join(import.meta.dir, 'stream-output.ts')).href
+      const module = moduleForNode(dir)
       const script = `
         const { writeStream } = await import(${JSON.stringify(module)})
         const body = new ReadableStream({ start: (controller) => controller.error(new Error('connection lost')) })
         await writeStream(body, ${JSON.stringify(join(dir, 'new', 'out.csv'))}).catch((error) => console.log('caught:', error.message))
       `
-      const run = Bun.spawnSync(['node', '--experimental-strip-types', '--no-warnings', '--input-type=module', '-e', script])
+      const run = Bun.spawnSync(['node', '--input-type=module', '-e', script])
       expect({ code: run.exitCode, stdout: run.stdout.toString() }).toEqual({ code: 0, stdout: 'caught: connection lost\n' })
     } finally {
       rmSync(dir, { recursive: true, force: true })
@@ -98,14 +106,14 @@ describe('writeStream', () => {
     const dir = mkdtempSync(join(tmpdir(), 'temps-cli-stream-node-'))
     try {
       const path = join(dir, 'out.csv')
-      const module = pathToFileURL(join(import.meta.dir, 'stream-output.ts')).href
+      const module = moduleForNode(dir)
       const script = `
         const { writeStream } = await import(${JSON.stringify(module)})
         const file = await writeStream(new Response(${JSON.stringify(csv)}).body, ${JSON.stringify(path)})
         const out = await writeStream(new Response(${JSON.stringify(csv)}).body)
         process.stderr.write(String(file + out))
       `
-      const run = Bun.spawnSync([node, '--experimental-strip-types', '--no-warnings', '--input-type=module', '-e', script])
+      const run = Bun.spawnSync([node, '--input-type=module', '-e', script])
       expect(run.stderr.toString()).toBe(String(csv.length * 2))
       expect(run.stdout.toString()).toBe(csv)
       expect(run.exitCode).toBe(0)
