@@ -13542,6 +13542,7 @@ dependencies = [
  "temps-test-utils",
  "thiserror 2.0.21",
  "tokio",
+ "toml 1.1.6+spec-1.1.0",
  "tracing",
  "url",
  "utoipa",
@@ -15479,7 +15480,7 @@ dependencies = [
 
 [[package]]
 name = "temps-plugin-protocol"
-version = "0.1.0-beta.68"
+version = "0.1.0-beta.69"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -15491,7 +15492,7 @@ dependencies = [
 
 [[package]]
 name = "temps-plugin-sdk"
-version = "0.1.0-beta.68"
+version = "0.1.0-beta.69"
 dependencies = [
  "axum",
  "chrono",
@@ -16720,7 +16721,7 @@ dependencies = [
 
 [[package]]
 name = "temps-workflows-sdk"
-version = "0.1.0-beta.68"
+version = "0.1.0-beta.69"
 dependencies = [
  "async-trait",
  "axum",
@@ -16797,6 +16798,7 @@ dependencies = [
  "sea-orm 1.1.20",
  "serde",
  "serde_json",
+ "temps-authz",
  "temps-core",
  "temps-entities",
  "temps-network-policy",

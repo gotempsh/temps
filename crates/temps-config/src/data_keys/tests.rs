@@ -1,0 +1,729 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+use super::*;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+use async_trait::async_trait;
+use sea_orm::PaginatorTrait;
+use temps_core::key_provider::LocalKeyProvider;
+use temps_test_utils::TestDatabase;
+
+const KEY: &str = "12345678901234567890123456789012";
+const OTHER_KEY: &str = "abcdefghijklmnopqrstuvwxyz012345";
+const DOMAIN: &str = "temps:test:v1";
+
+fn service(key: &str) -> Arc<EncryptionService> {
+    Arc::new(EncryptionService::new(key).expect("a valid key"))
+}
+
+fn local_keys(db: Arc<DatabaseConnection>, encryption: Arc<EncryptionService>) -> DataKeys {
+    let provider = Arc::new(encryption.local_key_provider());
+    DataKeys::new(db, encryption, provider)
+}
+
+/// What [`Example`] does when it is called.
+#[derive(Clone, Copy, PartialEq)]
+#[repr(u8)]
+enum Answer {
+    Right,
+    Unavailable,
+    Refused,
+    OtherKey,
+    Never,
+}
+
+/// A provider from a program outside core: a key of its own, under a name of
+/// its own.
+struct Example {
+    sealing: LocalKeyProvider,
+    key_ref: KeyRef,
+    answer: AtomicU8,
+    unwraps: AtomicUsize,
+}
+
+impl Example {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            sealing: service(OTHER_KEY).local_key_provider(),
+            key_ref: KeyRef::new("example", "one"),
+            answer: AtomicU8::new(Answer::Right as u8),
+            unwraps: AtomicUsize::new(0),
+        })
+    }
+
+    fn answers(&self, answer: Answer) {
+        self.answer.store(answer as u8, Ordering::SeqCst);
+    }
+
+    fn unwraps(&self) -> usize {
+        self.unwraps.load(Ordering::SeqCst)
+    }
+
+    async fn gate(&self) -> Result<(), KeyProviderError> {
+        let provider = "example".to_string();
+        let reason = "as the test asked".to_string();
+        match self.answer.load(Ordering::SeqCst) {
+            answer if answer == Answer::Unavailable as u8 => {
+                Err(KeyProviderError::Unavailable { provider, reason })
+            }
+            answer if answer == Answer::Refused as u8 => {
+                Err(KeyProviderError::Refused { provider, reason })
+            }
+            answer if answer == Answer::Never as u8 => std::future::pending().await,
+            _ => Ok(()),
+        }
+    }
+}
+
+#[async_trait]
+impl KeyProvider for Example {
+    fn key_ref(&self) -> &KeyRef {
+        &self.key_ref
+    }
+
+    async fn wrap(
+        &self,
+        key: &DataKey,
+        binding: &KeyBinding,
+    ) -> Result<WrappedKey, KeyProviderError> {
+        self.gate().await?;
+        self.sealing.wrap(key, binding).await
+    }
+
+    async fn unwrap(
+        &self,
+        wrapped: &WrappedKey,
+        binding: &KeyBinding,
+    ) -> Result<DataKey, KeyProviderError> {
+        self.unwraps.fetch_add(1, Ordering::SeqCst);
+        self.gate().await?;
+        if self.answer.load(Ordering::SeqCst) == Answer::OtherKey as u8 {
+            return Ok(DataKey::from_bytes([9; 32]));
+        }
+        self.sealing.unwrap(wrapped, binding).await
+    }
+}
+
+/// A migrated database, or `None` when there is none to use here.
+async fn migrated() -> Option<TestDatabase> {
+    match TestDatabase::with_migrations().await {
+        Ok(database) => Some(database),
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&format!("{error:#}")) => {
+            println!("Skipping: no database and no container runtime: {error:#}");
+            None
+        }
+        Err(error) => panic!("could not migrate a test database: {error:#}"),
+    }
+}
+
+async fn store(
+    db: &DatabaseConnection,
+    provider: &dyn KeyProvider,
+    id: &str,
+    purpose: KeyPurpose,
+    key: &DataKey,
+) {
+    let key_id = KeyId::parse(id).expect("a valid id");
+    let installation = installation_id(db).await.expect("an installation id");
+    let wrapped = provider
+        .wrap(key, &KeyBinding::new(installation, key_id.clone(), purpose))
+        .await
+        .expect("the key is sealed");
+    encryption_data_keys::Entity::insert(encryption_data_keys::ActiveModel {
+        id: Set(id.to_string()),
+        purpose: Set(purpose.as_str().to_string()),
+        check_value: Set(key.check_value(&key_id)),
+        created_at: Set(chrono::Utc::now()),
+    })
+    .on_conflict(OnConflict::new().do_nothing().to_owned())
+    .exec_without_returning(db)
+    .await
+    .expect("the key is stored");
+    encryption_data_key_wraps::Entity::insert(encryption_data_key_wraps::ActiveModel {
+        data_key_id: Set(id.to_string()),
+        key_ref: Set(provider.key_ref().to_string()),
+        wrapped_key: Set(wrapped.as_str().to_string()),
+        created_at: Set(chrono::Utc::now()),
+    })
+    .exec_without_returning(db)
+    .await
+    .expect("the sealed key is stored");
+}
+
+#[tokio::test]
+async fn the_first_start_keeps_the_derivation_key_and_later_starts_change_nothing() {
+    let Some(database) = migrated().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let encryption = service(KEY);
+    let before = encryption.derive_subkey(DOMAIN);
+    let keys = local_keys(db.clone(), encryption.clone());
+    for _ in 0..2 {
+        keys.ensure_derivation_key().await.expect("the key is kept");
+        let opened = keys.open(Unopened::Refuse).await.expect("the keys open");
+        assert_eq!(opened.opened, 1);
+        assert!(opened.unopened.is_empty());
+        assert_eq!(encryption.derive_subkey(DOMAIN), before);
+    }
+    assert_eq!(
+        encryption_data_keys::Entity::find()
+            .count(db.as_ref())
+            .await
+            .expect("the keys are counted"),
+        1
+    );
+}
+
+#[tokio::test]
+async fn two_control_planes_starting_together_store_one_derivation_key() {
+    let Some(database) = migrated().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let (one, two) = (
+        local_keys(db.clone(), service(KEY)),
+        local_keys(db.clone(), service(KEY)),
+    );
+    let (first, second) = tokio::join!(one.ensure_derivation_key(), two.ensure_derivation_key());
+    first.expect("the first start succeeds");
+    second.expect("the second start succeeds");
+    for table in ["encryption_data_keys", "encryption_data_key_wraps"] {
+        let rows = database
+            .query_sql(&format!("SELECT count(*) AS total FROM {table}"))
+            .await
+            .expect("the rows are counted");
+        assert_eq!(rows[0].try_get::<i64>("", "total").unwrap(), 1, "{table}");
+    }
+    assert_eq!(
+        two.open(Unopened::Refuse)
+            .await
+            .expect("the keys open")
+            .opened,
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_replaced_installation_key_reads_old_values_and_derives_the_same() {
+    let Some(database) = migrated().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let old = service(KEY);
+    let old_keys = local_keys(db.clone(), old.clone());
+    old_keys
+        .ensure_derivation_key()
+        .await
+        .expect("the key is kept");
+    let data_key = DataKey::generate().expect("a random key");
+    let certificates = KeyPurpose::Certificates;
+    store(
+        &db,
+        &old.local_key_provider(),
+        "c1",
+        certificates,
+        &data_key,
+    )
+    .await;
+    old_keys
+        .open(Unopened::Refuse)
+        .await
+        .expect("the keys open");
+    let sealed = old
+        .encrypt_with_data_key(&KeyId::parse("c1").unwrap(), b"private key")
+        .expect("the value is sealed");
+    let derived = old.derive_subkey(DOMAIN);
+
+    // What replacing the installation key does: seal the same keys again.
+    let new = service(OTHER_KEY);
+    let derivation = encryption_data_keys::Entity::find()
+        .filter(encryption_data_keys::Column::Purpose.eq("derivation"))
+        .one(db.as_ref())
+        .await
+        .expect("the keys are read")
+        .expect("the derivation key is stored");
+    let provider = new.local_key_provider();
+    store(&db, &provider, "c1", certificates, &data_key).await;
+    store(
+        &db,
+        &provider,
+        &derivation.id,
+        KeyPurpose::Derivation,
+        &old.original_derivation_key(),
+    )
+    .await;
+
+    let opened = local_keys(db.clone(), new.clone())
+        .open(Unopened::Refuse)
+        .await
+        .expect("the keys open");
+    assert_eq!(opened.opened, 2);
+    assert_eq!(new.decrypt(&sealed).unwrap(), b"private key");
+    assert_eq!(new.derive_subkey(DOMAIN), derived);
+    // The old key still opens them, until its seals are removed.
+    assert_eq!(old_keys.open(Unopened::Refuse).await.unwrap().opened, 2);
+}
+
+#[tokio::test]
+async fn a_foreign_installation_key_is_refused_unless_an_administrator_says_otherwise() {
+    let Some(database) = migrated().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let old = service(KEY);
+    local_keys(db.clone(), old.clone())
+        .ensure_derivation_key()
+        .await
+        .expect("the key is kept");
+    store(
+        &db,
+        &old.local_key_provider(),
+        "p1",
+        KeyPurpose::ProviderCredentials,
+        &DataKey::generate().unwrap(),
+    )
+    .await;
+
+    let foreign = service(OTHER_KEY);
+    let own = foreign.derive_subkey(DOMAIN);
+    let keys = local_keys(db.clone(), foreign.clone());
+    keys.ensure_derivation_key()
+        .await
+        .expect("a stored key is left alone");
+    let error = keys.open(Unopened::Refuse).await.unwrap_err();
+    assert!(
+        matches!(&error, DataKeyError::NotProtected { key_ref, .. } if key_ref.is_local()),
+        "{error}"
+    );
+    assert!(error.is_unopened_key());
+
+    // An administrator can start it anyway, and is told what is missing.
+    let opened = keys
+        .open(Unopened::Report)
+        .await
+        .expect("the process starts");
+    assert_eq!(opened.opened, 0);
+    assert_eq!(opened.unopened.len(), 2);
+    assert!(opened.unopened.contains(&"p1".to_string()));
+    // Derived values are what this key gave before data keys existed.
+    assert_eq!(foreign.derive_subkey(DOMAIN), own);
+    assert_eq!(
+        foreign
+            .decrypt(&foreign.encrypt(b"own value").unwrap())
+            .unwrap(),
+        b"own value"
+    );
+}
+
+#[tokio::test]
+async fn a_database_without_the_tables_has_no_data_keys() {
+    let Some(database) = migrated().await else {
+        return;
+    };
+    database
+        .execute_sql("DROP TABLE encryption_data_key_wraps, encryption_data_keys")
+        .await
+        .expect("the tables are dropped");
+    let encryption = service(KEY);
+    let before = encryption.derive_subkey(DOMAIN);
+    let opened = local_keys(database.connection_arc(), encryption.clone())
+        .open(Unopened::Refuse)
+        .await
+        .expect("an older database is not an error");
+    assert_eq!(opened, OpenedKeys::default());
+    assert_eq!(encryption.derive_subkey(DOMAIN), before);
+}
+
+#[tokio::test]
+async fn a_key_from_a_newer_release_is_skipped() {
+    let Some(database) = migrated().await else {
+        return;
+    };
+    database
+        .execute_sql(
+            "INSERT INTO encryption_data_keys (id, purpose, check_value) \
+             VALUES ('n1', 'added_later', '00')",
+        )
+        .await
+        .expect("the key is stored");
+    let keys = local_keys(database.connection_arc(), service(KEY));
+    keys.ensure_derivation_key().await.expect("the key is kept");
+    let opened = keys
+        .open(Unopened::Refuse)
+        .await
+        .expect("the other keys open");
+    assert_eq!(opened.opened, 1);
+    assert_eq!(opened.unopened, ["n1"]);
+}
+
+/// An installation whose data keys the example provider protects.
+async fn with_example(
+    db: &Arc<DatabaseConnection>,
+) -> (Arc<EncryptionService>, Arc<Example>, DataKeys) {
+    let encryption = service(KEY);
+    let provider = Example::new();
+    let keys = DataKeys::new(db.clone(), encryption.clone(), provider.clone());
+    keys.ensure_derivation_key()
+        .await
+        .expect("the key is wrapped");
+    (encryption, provider, keys)
+}
+
+#[tokio::test]
+async fn a_named_provider_protects_the_first_key_and_the_installation_key_still_opens_it() {
+    let Some(database) = migrated().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let (encryption, provider, keys) = with_example(&db).await;
+    let before = encryption.derive_subkey(DOMAIN);
+    assert_eq!(
+        keys.open(Unopened::Refuse)
+            .await
+            .expect("the key opens")
+            .opened,
+        1
+    );
+    assert_eq!(encryption.derive_subkey(DOMAIN), before);
+
+    let mut refs: Vec<String> = encryption_data_key_wraps::Entity::find()
+        .all(db.as_ref())
+        .await
+        .expect("the wraps are read")
+        .into_iter()
+        .map(|wrap| wrap.key_ref)
+        .collect();
+    refs.sort();
+    assert_eq!(
+        refs,
+        [
+            provider.key_ref().to_string(),
+            encryption.local_key_provider().key_ref().to_string()
+        ]
+    );
+    // Without the key provider file, the installation starts as before.
+    let opened = local_keys(db.clone(), service(KEY))
+        .open(Unopened::Refuse)
+        .await
+        .unwrap();
+    assert_eq!(opened.opened, 1);
+}
+
+#[tokio::test]
+async fn an_installation_in_use_is_not_moved_by_naming_a_provider() {
+    let Some(database) = migrated().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    database
+        .execute_sql("INSERT INTO users (name, email) VALUES ('Example', 'user@example.com')")
+        .await
+        .expect("a user is stored");
+    let provider = Example::new();
+    let keys = DataKeys::new(db.clone(), service(KEY), provider.clone());
+    for refused in [
+        keys.open(Unopened::Refuse).await.map(|_| ()),
+        keys.ensure_derivation_key().await,
+    ] {
+        let error = refused.unwrap_err();
+        assert!(matches!(error, DataKeyError::NotMoved { .. }), "{error}");
+        assert!(error.to_string().contains("example:one"), "{error}");
+    }
+    assert_eq!(provider.unwraps(), 0);
+    let stored = encryption_data_keys::Entity::find()
+        .count(db.as_ref())
+        .await
+        .expect("the keys are counted");
+    assert_eq!(stored, 0);
+
+    // Without the file it upgrades as before.
+    let local = local_keys(db.clone(), service(KEY));
+    local
+        .open(Unopened::Refuse)
+        .await
+        .expect("the installation key opens");
+    local
+        .ensure_derivation_key()
+        .await
+        .expect("the key is kept");
+    assert_eq!(
+        local
+            .open(Unopened::Refuse)
+            .await
+            .expect("the key opens")
+            .opened,
+        1
+    );
+
+    // The same before the migrations that add the tables.
+    database
+        .execute_sql("DROP TABLE encryption_data_key_wraps, encryption_data_keys")
+        .await
+        .expect("the tables are dropped");
+    let error = keys.open(Unopened::Refuse).await.unwrap_err();
+    assert!(matches!(error, DataKeyError::NotMoved { .. }), "{error}");
+    // A restore of such a backup goes on, and says it.
+    let restored = keys.open(Unopened::Report).await.expect("it goes on");
+    assert_eq!(restored, OpenedKeys::default());
+}
+
+#[tokio::test]
+async fn nothing_is_stored_when_the_provider_fails_or_gives_back_another_key() {
+    let Some(database) = migrated().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let provider = Example::new();
+    let keys = DataKeys::new(db.clone(), service(KEY), provider.clone());
+    for (answer, expected) in [
+        (Answer::Unavailable, "is not available"),
+        (Answer::Refused, "refused"),
+        (Answer::OtherKey, "a different key"),
+    ] {
+        provider.answers(answer);
+        let error = keys.ensure_derivation_key().await.unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+        assert!(error.contains("example:one"), "{error}");
+        let stored = encryption_data_keys::Entity::find()
+            .count(db.as_ref())
+            .await
+            .expect("the keys are counted");
+        assert_eq!(stored, 0);
+    }
+}
+
+#[tokio::test]
+async fn a_named_provider_that_opens_no_key_is_an_error_and_not_the_installation_key() {
+    let Some(database) = migrated().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let (_, provider, _) = with_example(&db).await;
+    for (answer, temporary) in [(Answer::Unavailable, true), (Answer::Refused, false)] {
+        provider.answers(answer);
+        let restarted = service(KEY);
+        let error = DataKeys::new(db.clone(), restarted.clone(), provider.clone())
+            .open(Unopened::Refuse)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, DataKeyError::Unwrap { source, .. } if source.is_temporary() == temporary),
+            "{error}"
+        );
+        assert_eq!(restarted.data_keys().sealing_ids().count(), 0);
+    }
+    provider.answers(Answer::OtherKey);
+    let error = DataKeys::new(db.clone(), service(KEY), provider.clone())
+        .open(Unopened::Refuse)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, DataKeyError::DifferentKey { .. }),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn naming_a_provider_does_not_move_an_installation_to_it() {
+    let Some(database) = migrated().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    local_keys(db.clone(), service(KEY))
+        .ensure_derivation_key()
+        .await
+        .expect("the key is kept");
+    let provider = Example::new();
+    let keys = DataKeys::new(db.clone(), service(KEY), provider.clone());
+    let error = keys.open(Unopened::Refuse).await.unwrap_err();
+    assert!(
+        matches!(&error, DataKeyError::NotProtected { key_ref, .. } if key_ref == provider.key_ref()),
+        "{error}"
+    );
+    assert_eq!(provider.unwraps(), 0);
+}
+
+#[tokio::test]
+async fn an_open_key_stays_open_when_the_provider_stops_answering() {
+    let Some(database) = migrated().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let (encryption, provider, keys) = with_example(&db).await;
+    let certificates = KeyPurpose::Certificates;
+    let key = DataKey::generate().unwrap();
+    store(&db, provider.as_ref(), "c1", certificates, &key).await;
+    keys.open(Unopened::Refuse).await.expect("the keys open");
+    let sealed = encryption
+        .encrypt_with_data_key(&KeyId::parse("c1").unwrap(), b"private key")
+        .expect("the value is sealed");
+    let asked = provider.unwraps();
+
+    let added = DataKey::generate().unwrap();
+    store(&db, provider.as_ref(), "c2", certificates, &added).await;
+    provider.answers(Answer::Unavailable);
+    let error = keys.open(Unopened::Refuse).await.unwrap_err();
+    assert!(error.to_string().contains("c2"), "{error}");
+    // Only the new key was asked for, and the old one still works.
+    assert_eq!(provider.unwraps(), asked + 1);
+    assert_eq!(encryption.decrypt(&sealed).unwrap(), b"private key");
+
+    provider.answers(Answer::Right);
+    assert_eq!(
+        keys.open(Unopened::Refuse)
+            .await
+            .expect("it opens later")
+            .opened,
+        3
+    );
+    assert_eq!(encryption.decrypt(&sealed).unwrap(), b"private key");
+}
+
+#[tokio::test]
+async fn a_key_wrapped_for_another_installation_does_not_open() {
+    let Some(database) = migrated().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let (_, provider, _) = with_example(&db).await;
+    database
+        .execute_sql("UPDATE encryption_installation SET installation_id = 'another-one'")
+        .await
+        .expect("the id is changed");
+    let error = DataKeys::new(db.clone(), service(KEY), provider)
+        .open(Unopened::Refuse)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, DataKeyError::Unwrap { .. }), "{error}");
+
+    database
+        .execute_sql("DELETE FROM encryption_installation")
+        .await
+        .expect("the id is removed");
+    let error = local_keys(db.clone(), service(KEY))
+        .open(Unopened::Refuse)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, DataKeyError::NoInstallationId), "{error}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_provider_that_never_answers_is_unavailable() {
+    let provider = Example::new();
+    provider.answers(Answer::Never);
+    let id = KeyId::parse("k1").unwrap();
+    let binding = KeyBinding::new(
+        InstallationId::parse("inst-1").unwrap(),
+        id.clone(),
+        KeyPurpose::Certificates,
+    );
+    let error = unwrap(
+        provider.as_ref(),
+        &WrappedKey::new("wrapped"),
+        "00",
+        &binding,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&error, DataKeyError::Unwrap { source, .. } if source.is_temporary()),
+        "{error}"
+    );
+    assert!(error.to_string().contains("no answer within 30 seconds"));
+}
+
+#[tokio::test]
+async fn an_unavailable_provider_is_asked_once_and_a_refusal_is_what_gets_reported() {
+    let Some(database) = migrated().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let (_, provider, _) = with_example(&db).await;
+    let certificates = KeyPurpose::Certificates;
+    for id in ["c1", "c2"] {
+        let key = DataKey::generate().unwrap();
+        store(&db, provider.as_ref(), id, certificates, &key).await;
+    }
+    provider.answers(Answer::Unavailable);
+    let before = provider.unwraps();
+    let keys = DataKeys::new(db.clone(), service(KEY), provider.clone());
+    let opened = keys.open(Unopened::Report).await.expect("it goes on");
+    assert_eq!((opened.opened, opened.unopened.len()), (0, 3));
+    assert_eq!(provider.unwraps(), before + 1);
+
+    // A key nobody wrapped for this provider is not solved by waiting.
+    let local = service(KEY).local_key_provider();
+    let key = DataKey::generate().unwrap();
+    store(&db, &local, "zz", certificates, &key).await;
+    let error = keys.open(Unopened::Refuse).await.unwrap_err();
+    assert!(
+        matches!(error, DataKeyError::NotProtected { .. }),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_probe_needs_both_directions_and_stores_nothing() {
+    let provider = Example::new();
+    probe(provider.as_ref()).await.expect("it works");
+    provider.answers(Answer::Refused);
+    let error = probe(provider.as_ref()).await.unwrap_err();
+    assert!(matches!(error, DataKeyError::Wrap { .. }), "{error}");
+    provider.answers(Answer::OtherKey);
+    let error = probe(provider.as_ref()).await.unwrap_err();
+    assert!(
+        matches!(error, DataKeyError::DifferentKey { .. }),
+        "{error}"
+    );
+}
+
+/// The provider opens the data keys, whichever key file is there. The values it
+/// does not protect yet would be unreadable.
+#[tokio::test]
+async fn the_key_file_of_another_installation_is_noticed_behind_a_provider() {
+    let Some(database) = migrated().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let (_, provider, _) = with_example(&db).await;
+    let foreign = DataKeys::new(db.clone(), service(OTHER_KEY), provider.clone());
+    let error = foreign.open(Unopened::Refuse).await.unwrap_err();
+    assert!(
+        matches!(&error, DataKeyError::OtherInstallationKey { key_ref } if key_ref.is_local()),
+        "{error}"
+    );
+    assert!(error.is_unopened_key());
+    foreign
+        .open(Unopened::Report)
+        .await
+        .expect("an administrator can start it anyway");
+
+    // Not when the keys were wrapped again with that file's key, and not when
+    // no key file opens them any more.
+    let resealed = service(OTHER_KEY).local_key_provider();
+    let derivation = encryption_data_keys::Entity::find()
+        .one(db.as_ref())
+        .await
+        .expect("the keys are read")
+        .expect("the derivation key is stored");
+    encryption_data_key_wraps::Entity::insert(encryption_data_key_wraps::ActiveModel {
+        data_key_id: Set(derivation.id),
+        key_ref: Set(resealed.key_ref().to_string()),
+        wrapped_key: Set("AAAA".to_string()),
+        created_at: Set(chrono::Utc::now()),
+    })
+    .exec_without_returning(db.as_ref())
+    .await
+    .expect("the wrap is stored");
+    foreign.open(Unopened::Refuse).await.expect("it is known");
+    database
+        .execute_sql("DELETE FROM encryption_data_key_wraps WHERE key_ref LIKE 'local:%'")
+        .await
+        .expect("the wraps are removed");
+    DataKeys::new(db.clone(), service(KEY), provider)
+        .open(Unopened::Refuse)
+        .await
+        .expect("no key file is needed");
+}

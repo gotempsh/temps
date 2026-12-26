@@ -1,0 +1,211 @@
+<!--
+SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+SPDX-License-Identifier: MIT OR Apache-2.0
+-->
+
+# ADR-141: Key providers protect the data keys
+
+**Status:** Accepted, implemented in steps (see [Steps](#steps))
+**Date:** 2026-12-25
+**Related:** [ADR-135](./135-host-policy-file.md) (host policy file), [ADR-137](./137-workload-credential-delivery.md) (workload credential delivery)
+
+## Context
+
+One 32-byte key encrypts every secret in the database: certificates' private
+keys, node credentials, environment variables, the tokens of Git and cloud
+accounts. It is a file in the data directory (`encryption_key`), or a value
+injected at start. Whoever copies the disk and the database has everything, and
+so does whoever gets a backup of both.
+
+The key cannot be replaced either. A stored value does not say which key sealed
+it, and other values are derived from the key: DNS ownership records, instance
+tokens, workflow signatures. A new key would make the first unreadable and
+change the second.
+
+## Decision
+
+### Data keys encrypt the rows, a key provider wraps the data keys
+
+Values are sealed with **data keys**, one per purpose (certificates, node
+credentials, environment secrets, provider credentials). A sealed value names
+its key: `tk1:<key id>:<base64>`. The original format is plain base64, which
+never contains `:`, so the two cannot be confused, and a value without the
+prefix is read with the installation key as before.
+
+One more data key, the **derivation key**, seals nothing. Names, signatures and
+tokens Temps derives come from it. On an existing installation it starts as the
+installation key itself, so nothing derived changes.
+
+A **key provider** wraps and unwraps data keys. It is asked when a process
+starts and when a data key is added. It never sees a row or a secret. In
+between, the unwrapped keys are in the memory of the process, so requests do not
+wait for the provider and do not notice when it is away.
+
+Core has two providers: `local`, which wraps with the installation key and is
+the default, and `vault`, HashiCorp Vault's transit engine, chosen because an
+operator can host it (OpenBao has the same API). Programs outside core can
+register others.
+
+### What is stored
+
+| Table | Holds |
+|---|---|
+| `encryption_data_keys` | id, purpose and check value of each data key |
+| `encryption_data_key_wraps` | each data key as wrapped by a provider's key, one row per provider key |
+| `encryption_installation` | one row: the random id of this installation |
+
+- A wrapped key is bound, as associated data, to the installation id, the
+  purpose and the key id. A wrapped key copied from another installation, row or
+  purpose does not open, also when both installations use the same key in the
+  same Vault.
+- The **check value** is an HMAC under the data key. An unwrapped key is
+  compared with it before use, so a provider that answers with another key is
+  caught before anything is sealed with that key.
+- A key can be wrapped by several providers at once. That is what makes moving
+  to a provider, and back, possible without a moment in which nothing opens it.
+
+### A file names the provider
+
+`key-provider.toml` in the data directory:
+
+```toml
+version = 1
+provider = "example"
+
+[settings]
+# the provider's own settings
+```
+
+It is a file because it is needed before the database opens, and it is in the
+data directory because it belongs to one installation and takes the place of the
+file next to it. It is not an environment variable, because every command that
+opens the server's secrets has to make the same choice, also one run from a
+shell that does not have the service's environment. It holds no credential, only
+the path of a file that does.
+
+Without the file, or with `provider = "local"`, nothing changes. Anything that is
+not understood in full stops the start and says so: an unknown provider name, an
+unknown setting, a newer `version`, a file other users can write, a link to
+something that is not there. Reading a mistake as "use the installation key"
+would switch the protection off without anyone noticing.
+
+Naming a provider does not move an installation to it. An installation whose data
+keys are not wrapped by the named provider does not start with it. The same holds
+for one that is upgraded with the file already there: it has users and no data
+keys yet, so it refuses before its migrations run. Only a new installation gets
+its first data key wrapped by the provider the file names, at its first start or
+in `temps setup`. Moving is a step of its own, which an administrator takes and
+which is audited.
+
+### The interface for providers outside core
+
+`temps_core::key_provider` has the interface, and
+`temps_cli::register_key_provider` adds a provider. It must be called before the
+command is dispatched: the provider is needed before the database opens, which is
+before plugins exist, and every command that opens the server's secrets needs it,
+not only `serve`.
+
+A provider bounds each call in time and does not retry. It reports one of these,
+and only the first is tried again:
+
+| Error | Meaning |
+|---|---|
+| `Unavailable` | no answer, or "not now" |
+| `Refused` | the credential, the key or the wrapped key is not accepted |
+| `InvalidAnswer` | the answer is no key |
+| `InvalidSettings` | the settings in the file cannot be used |
+
+### A server that cannot open its keys does not start
+
+| At start | What happens |
+|---|---|
+| The provider is unavailable | The server tries again for up to two minutes, with growing pauses, and logs each attempt. An answer after that is not used. Then it exits with code 69, which no other failed start has |
+| The provider refuses, or answers with something else | It stops at once |
+| A stored key does not open with the installation key (another server's `encryption_key` file) | It stops at once |
+| A provider opens the data keys, but the `encryption_key` file is another server's | It stops at once, until nothing is wrapped by a key file any more |
+
+It never uses another key instead. The message names the provider or the file and
+the next step, and `temps doctor` makes the same checks without starting
+anything.
+
+`--start-with-unopened-data-keys` on `temps serve` and `temps proxy` starts the
+server anyway. What the closed keys protect stays unreadable, and derived names
+and signatures come from the installation key the server has. The start is logged
+as an error and written to the audit log. It is a flag and not a stored setting:
+it is needed exactly when the stored settings may be unreadable. It is for one
+start: a self-update does not pass it on to the process that takes over.
+
+A running server is not stopped by any of this. It looks for new keys every
+minute, keeps the ones it has open when that fails, and opens the missing ones
+once it can.
+
+## Consequences
+
+### What this does not protect against
+
+**A running server holds the data keys in memory.** Whoever runs code in the
+server, reads its memory, or is an administrator who can make it show a secret,
+gets what it can open. This protects data at rest: a stolen disk, a copied
+database, a leaked backup, a decommissioned machine.
+
+A machine that can ask the provider can also get the keys. Copying the disk
+*and* the provider's credential, and reaching the provider with it, opens
+everything until the credential is revoked. That revocation is what a key file
+does not offer.
+
+### On a single server, a provider outage during a restart takes the sites down
+
+The proxy runs in the same process and needs the certificates' private keys. With
+one server and an unreachable provider, a restart, an upgrade or a reboot ends
+with the sites down until the provider answers. A provider on the same machine
+does not help with a stolen disk, and one on another machine is one more thing
+that must be up. An installation that does not accept this stays with `local`. A
+server that is already running is not affected by an outage.
+
+### Older releases and `tk1` values
+
+A release from before data keys does not know the `tk1:` prefix. It reads such a
+value as damaged and reports that it cannot decrypt it. It does not delete or
+overwrite the value on its own, but saving a form that contains it does.
+
+| Database | Going back to an older release |
+|---|---|
+| Migrated, no `tk1` value yet | works: the tables are ignored and values are in the original format |
+| Some or all values are `tk1` | the older release cannot read those values |
+
+To go back in the second case, either restore the database backup taken before the
+upgrade, or, with the release that wrote the values, write them back in the
+original format first. The migration refuses to be reverted while a data key that
+seals values exists, because dropping it would lose them for good.
+
+This is why reading `tk1` ships before writing it: the release before the first
+one that writes them can read them.
+
+### The derivation key is the old installation key
+
+On an installation that existed before data keys, the derivation key has the same
+bytes as the installation key. After a move, a copy of the old key file still
+yields what is derived from it, although it opens no stored value any more.
+Replacing the derivation key would change every derived name and signature, which
+is a separate decision.
+
+## Steps
+
+1. The interface, the tables, the file, reading `tk1` values. Values are still
+   written with the installation key, so **naming a provider does not protect the
+   stored values yet**.
+2. Failing closed: waiting for a provider that is away for a limited time,
+   stopping at once when it refuses, `temps doctor`.
+3. Writing `tk1` values and re-encrypting the stored ones.
+4. The `vault` provider.
+5. Moving to a provider and back, and the recovery key.
+6. Backups that name the provider instead of carrying the key.
+
+## Alternatives considered
+
+- **Encrypting each row through the provider.** Every read would be a request to
+  it, an outage would stop a running server, and secrets would leave the machine.
+- **Replacing the key file with one fetched from a secret store.** Simpler, but
+  the store then hands out the key itself, and the key still cannot be replaced
+  because no value names it.
+- **Settings in the database.** The provider is needed to read the settings.

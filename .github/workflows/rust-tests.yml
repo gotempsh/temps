@@ -758,7 +758,8 @@ jobs:
 
   # Every Playwright spec, on its own runner so it adds no wall-clock time to
   # the gate above. Non-blocking by construction (see the `suite` input in
-  # e2e-tests.yml): failures surface as a warning and a step summary.
+  # e2e-tests.yml): a failed spec makes this job's check red, with a warning and
+  # a step summary, and leaves the result of the run as it was.
   #
   # Runs when a pull request changes web/ itself (`console`), and on every
   # push to `main` and in the merge queue. A Rust-only pull request skips it:

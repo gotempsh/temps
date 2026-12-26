@@ -254,6 +254,8 @@ export function Account() {
     onSuccess: () => {
       toast.success('MFA enabled successfully')
       setShowMfaDialog(false)
+      // The first administrator with one turns on a rule that waited for it.
+      queryClient.invalidateQueries({ queryKey: ['platform-settings'] })
       refetch()
     },
   })

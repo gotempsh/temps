@@ -48,7 +48,8 @@ use temps_workload_egress::steering::{
 };
 use temps_workload_egress::{
     EgressActivityPage, EgressOutcomeFilter, EgressRecordingError, EgressRecordingService,
-    EgressRecordingStatus, RecordedWorkload, WorkloadEgressAdapter, CONTROL_PLANE_NODE_ID,
+    EgressRecordingStatus, ProposalWarning, RecordedWorkload, WorkloadEgressAdapter,
+    CONTROL_PLANE_NODE_ID,
 };
 
 /// The attribute every record of an environment carries with its id, which
@@ -419,6 +420,30 @@ impl WorkloadEgressAdapter for EnvironmentEgressAdapter {
             });
         }
         Ok(false)
+    }
+
+    fn allow_list_notes(&self, workload: &RecordedWorkload) -> Option<Vec<ProposalWarning>> {
+        Some(vec![
+            ProposalWarning::new(
+                "https_only",
+                "Only HTTPS from clients that use the proxy settings is recorded. Plain HTTP, \
+                 external databases and other direct connections are missing: add rules for them.",
+            ),
+            // A recorded container's HTTPS goes to the recorder on its host,
+            // which is not among the addresses an allow-list opens.
+            ProposalWarning::new(
+                "recording_and_restricting",
+                if workload.enabled {
+                    "Turn recording off and redeploy before restricting egress: while it records, \
+                     HTTPS goes through this host's recorder, which a restricted environment \
+                     cannot rely on reaching."
+                } else {
+                    "Redeploy before restricting egress if it has not been deployed since \
+                     recording was turned off: until then HTTPS still goes through this host's \
+                     recorder."
+                },
+            ),
+        ])
     }
 
     /// Containers already going through the recorder start or stop being

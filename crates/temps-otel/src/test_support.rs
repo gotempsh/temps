@@ -765,6 +765,10 @@ impl OtelStorage for MockOtelStorage {
         Ok(self.query_logs(query).await?.len() as u64)
     }
 
+    async fn log_destinations(&self, _: LogDestinationQuery) -> StorageResult<Vec<LogDestination>> {
+        Ok(Vec::new())
+    }
+
     async fn record_trace_refs(&self, trace_ids: &[String], project_id: i32) -> StorageResult<u64> {
         let mut refs = self.trace_refs.lock().unwrap();
         for tid in trace_ids {

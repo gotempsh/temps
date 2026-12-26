@@ -16,6 +16,7 @@ pub mod commands;
 pub(crate) mod database_url_source;
 mod docker_context;
 mod file_limit;
+mod key_providers;
 pub mod otel_export;
 pub(crate) mod server_secrets;
 pub(crate) mod service_definition;
@@ -289,6 +290,19 @@ pub fn set_host_credential_limits(
     builder: commands::api_key::HostCredentialLimitsBuilder,
 ) -> Result<(), &'static str> {
     commands::api_key::set_host_credential_limits(builder)
+}
+
+/// Add a key provider: something outside this machine's files that protects the
+/// keys Temps encrypts stored secrets with. An installation uses it when the
+/// key provider file in its data directory (`key-provider.toml`) names it.
+///
+/// Every command that opens the server's secrets needs it, not only `serve`,
+/// and it is needed before the database opens, so plugins come too late to add
+/// one. Call this before [`dispatch`] or [`run`].
+pub fn register_key_provider(
+    factory: std::sync::Arc<dyn temps_core::key_provider::KeyProviderFactory>,
+) -> Result<(), temps_core::key_provider::KeyProviderRegistrationError> {
+    key_providers::register(factory)
 }
 
 /// Dispatch the parsed CLI. `extra_plugins` is forwarded to `temps serve`
@@ -655,6 +669,15 @@ pub fn run(extra_plugins: Vec<Box<dyn temps_core::plugin::TempsPlugin>>) -> anyh
     // Flush queued spans on the paths that return (e.g. `--role=console`).
     // The proxy path exits from its own shutdown handler, which flushes too.
     otel_export::shutdown_blocking();
+    if let Some((error, code)) = result
+        .as_ref()
+        .err()
+        .and_then(|error| Some((error, key_providers::exit_code(error)?)))
+    {
+        // As a returned error is printed.
+        eprintln!("Error: {error:?}");
+        std::process::exit(code);
+    }
     result
 }
 

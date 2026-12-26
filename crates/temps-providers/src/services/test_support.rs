@@ -405,7 +405,7 @@ pub(crate) fn environment_preview_project(id: i32) -> projects::Model {
 }
 
 /// Environment `slug` (row `id`) of project `project_id`, live.
-pub(super) fn environment_model(
+pub(crate) fn environment_model(
     id: i32,
     project_id: i32,
     slug: &str,

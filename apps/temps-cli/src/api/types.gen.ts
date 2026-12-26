@@ -3489,6 +3489,14 @@ export type AppSettings = {
      */
     require_mfa_for_sensitive_actions?: boolean;
     screenshots?: ScreenshotSettings;
+    /**
+     * While `true`, `require_mfa_for_sensitive_actions` turns on by itself as
+     * soon as an administrator has a second factor. Only a new installation
+     * starts with this, and it ends when the rule is on. Send `false` before
+     * that to keep the rule off. `true` does not start it again, and neither
+     * changes a rule that is on.
+     */
+    second_factor_awaits_administrator?: boolean;
     security_headers?: SecurityHeadersSettings;
     self_update?: SelfUpdateSettings | null;
     /**
@@ -3772,6 +3780,13 @@ export type AppSettingsResponse = {
      */
     revision: string;
     screenshots: ScreenshotSettings;
+    /**
+     * While true, `require_mfa_for_sensitive_actions` turns on by itself once
+     * an administrator has a second factor. A new installation starts with
+     * this. Save false before that to keep the rule off; true does not start
+     * it again.
+     */
+    second_factor_awaits_administrator: boolean;
     security_headers: SecurityHeadersSettings;
     /**
      * Whether admins may apply a release from the console. This is the
@@ -4010,6 +4025,27 @@ export type ApplicationWorkspaceResponse = {
 export type ApplyDomainDeliveryBindingRequest = {
     adopt_records?: Array<AdoptDeliveryRecord>;
     preview_id: string;
+};
+
+/**
+ * The destinations to allow, picked from a proposal.
+ */
+export type ApplyEgressProposalRequest = {
+    /**
+     * 1 to 200.
+     */
+    destinations: Array<DestinationToAllow>;
+};
+
+export type ApplyEgressProposalResponse = {
+    /**
+     * How many of the destinations a rule already allowed.
+     */
+    already_allowed: number;
+    /**
+     * The rules this created.
+     */
+    created: Array<NetworkPolicyRuleResponse>;
 };
 
 /**
@@ -4847,6 +4883,12 @@ export type AutofixCapabilityResponse = {
      */
     delivery_reason?: string | null;
     /**
+     * Why automatic incidents cannot run as whoever last saved the settings,
+     * e.g. the API key they used has expired. `null` when they can, or when
+     * autofix is off or paused.
+     */
+    owner_problem?: string | null;
+    /**
      * Why autofix cannot run, when `configured` is false.
      */
     reason?: string | null;
@@ -4991,7 +5033,14 @@ export type AutofixSettingsResponse = {
      */
     mode: string;
     /**
-     * User automatic incidents act as.
+     * `false` when the settings were last saved by an earlier version, which
+     * did not record whether an API key was used. Saving them again records
+     * it.
+     */
+    owner_access_recorded: boolean;
+    /**
+     * User automatic incidents act as. When they saved the settings through
+     * an API key, with no more than that key allows.
      */
     owner_user_id?: number | null;
     paused: boolean;
@@ -14513,6 +14562,18 @@ export type DeploymentWithoutResolver = {
 };
 
 /**
+ * A destination to allow, as the proposal listed it.
+ */
+export type DestinationToAllow = {
+    address: string;
+    /**
+     * Kept as the rule's description. Does not decide what is allowed.
+     */
+    host?: string | null;
+    port: number;
+};
+
+/**
  * The typed detector definition stored (as jsonb) in
  * `metric_alert_rules.detection_config`.
  *
@@ -16854,6 +16915,41 @@ export type EgressMode = 'internet' | 'restricted';
 export type EgressOutcomeFilter = 'allowed' | 'refused' | 'failed';
 
 /**
+ * What a workload was recorded connecting to, as an allow-list to review.
+ */
+export type EgressProposal = {
+    /**
+     * Most used first.
+     */
+    destinations: Array<ProposedDestination>;
+    /**
+     * The workload's egress profile now: `open`, `restricted` or `none`.
+     * Allow rules matter only once it is `restricted`.
+     */
+    egress_profile: string;
+    project_id?: number | null;
+    /**
+     * Recording is on now.
+     */
+    recording: boolean;
+    /**
+     * Since when, when known.
+     */
+    recording_since?: string | null;
+    subject_id: number;
+    subject_kind: string;
+    /**
+     * More destinations were recorded than are listed.
+     */
+    truncated: boolean;
+    warnings: Array<ProposalWarning>;
+    /**
+     * Only connections after this are listed.
+     */
+    window_start: string;
+};
+
+/**
  * Whether one node the workload runs on can record.
  */
 export type EgressRecordingNode = {
@@ -17844,6 +17940,19 @@ export type EnvironmentLiveStatus = {
      * together with `online`.
      */
     sleeping: boolean;
+};
+
+/**
+ * Which PostgreSQL login the environment's next deployment uses.
+ */
+export type EnvironmentPostgresLoginResponse = {
+    enabled: boolean;
+    /**
+     * Services where the previous login still has access, until a new
+     * deployment has replaced the containers using it.
+     */
+    handing_over_service_ids: Array<number>;
+    login: PostgresLoginKind;
 };
 
 /**
@@ -33140,6 +33249,8 @@ export type PostgresLoginDatabasePreview = {
     service_name: string;
 };
 
+export type PostgresLoginKind = 'administrator' | 'project' | 'environment';
+
 export type PostgresLoginPreviewOutcome = 'new' | 'ready' | 'already_scoped' | 'unsupported' | 'blocked' | 'unknown';
 
 export type PostgresWalHealth = {
@@ -35178,6 +35289,52 @@ export type PropertyTimelineResponse = {
     bucket_size: string;
     items: Array<PropertyTimelineItem>;
     property: string;
+};
+
+/**
+ * Something the operator must know before relying on a proposal.
+ */
+export type ProposalWarning = {
+    /**
+     * `recording_off`, `recording_not_working`, `recording_short`,
+     * `recording_start_unknown`, `node_not_recording`, `storage_full`,
+     * `list_truncated`, `changing_addresses`, `denied_by_rules`,
+     * `not_enforced`, `https_only` or `recording_and_restricting`.
+     */
+    code: string;
+    message: string;
+};
+
+/**
+ * One destination the workload connected to.
+ */
+export type ProposedDestination = {
+    /**
+     * The address it connected to. Null when the record carries none: the
+     * destination is listed, and cannot be applied.
+     */
+    address?: string | null;
+    /**
+     * An allow rule of the workload already covers it.
+     */
+    already_allowed: boolean;
+    connections: number;
+    first_seen: string;
+    /**
+     * The host it asked for. Null when it connected to an address directly.
+     */
+    host?: string | null;
+    /**
+     * How many addresses `host` was seen at in this window. More than one
+     * usually means the address will change again.
+     */
+    host_addresses: number;
+    last_seen: string;
+    /**
+     * The port. Null when the record carries none: the destination cannot
+     * be applied.
+     */
+    port?: number | null;
 };
 
 /**
@@ -48472,6 +48629,14 @@ export type UpdateEmailProviderRequest = {
     sns_topic_arn?: string | null;
 };
 
+export type UpdateEnvironmentPostgresLoginRequest = {
+    /**
+     * Give the environment a login that opens its own databases only. Off
+     * follows the project's setting.
+     */
+    enabled: boolean;
+};
+
 export type UpdateEnvironmentSettingsRequest = {
     /**
      * Anti-affinity: spread replicas across different nodes.
@@ -53072,6 +53237,14 @@ export type AppSettingsWritable = {
      */
     require_mfa_for_sensitive_actions?: boolean;
     screenshots?: ScreenshotSettings;
+    /**
+     * While `true`, `require_mfa_for_sensitive_actions` turns on by itself as
+     * soon as an administrator has a second factor. Only a new installation
+     * starts with this, and it ends when the rule is on. Send `false` before
+     * that to keep the rule off. `true` does not start it again, and neither
+     * changes a rule that is on.
+     */
+    second_factor_awaits_administrator?: boolean;
     security_headers?: SecurityHeadersSettings;
     self_update?: SelfUpdateSettings | null;
     /**
@@ -82539,6 +82712,124 @@ export type GetEffectivePolicyResponses = {
 
 export type GetEffectivePolicyResponse = GetEffectivePolicyResponses[keyof GetEffectivePolicyResponses];
 
+export type GetEgressProposalData = {
+    body?: never;
+    path: {
+        /**
+         * `deployment` (an environment)
+         */
+        subject_kind: string;
+        /**
+         * Environment id
+         */
+        subject_id: number;
+    };
+    query?: {
+        /**
+         * How many days of recorded connections to look at. Default and
+         * maximum 30.
+         */
+        days?: number;
+    };
+    url: '/network-policy/subjects/{subject_kind}/{subject_id}/egress-proposal';
+};
+
+export type GetEgressProposalErrors = {
+    /**
+     * Unknown workload kind
+     */
+    400: ProblemDetails;
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Instance administrators only
+     */
+    403: ProblemDetails;
+    /**
+     * No such workload
+     */
+    404: ProblemDetails;
+    /**
+     * Address rules do not decide what this kind reaches
+     */
+    422: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+    /**
+     * The recorded connections cannot be read, or this kind is not recorded
+     */
+    503: ProblemDetails;
+};
+
+export type GetEgressProposalError = GetEgressProposalErrors[keyof GetEgressProposalErrors];
+
+export type GetEgressProposalResponses = {
+    /**
+     * The proposed allow-list
+     */
+    200: EgressProposal;
+};
+
+export type GetEgressProposalResponse = GetEgressProposalResponses[keyof GetEgressProposalResponses];
+
+export type ApplyEgressProposalData = {
+    body: ApplyEgressProposalRequest;
+    path: {
+        /**
+         * `deployment` (an environment)
+         */
+        subject_kind: string;
+        /**
+         * Environment id
+         */
+        subject_id: number;
+    };
+    query?: never;
+    url: '/network-policy/subjects/{subject_kind}/{subject_id}/egress-proposal';
+};
+
+export type ApplyEgressProposalErrors = {
+    /**
+     * Invalid destination, or none or too many
+     */
+    400: ProblemDetails;
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Instance administrators only
+     */
+    403: ProblemDetails;
+    /**
+     * No such workload
+     */
+    404: ProblemDetails;
+    /**
+     * Address rules do not decide what this kind reaches
+     */
+    422: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type ApplyEgressProposalError = ApplyEgressProposalErrors[keyof ApplyEgressProposalErrors];
+
+export type ApplyEgressProposalResponses = {
+    /**
+     * What was added
+     */
+    200: ApplyEgressProposalResponse;
+};
+
+export type ApplyEgressProposalResponse2 = ApplyEgressProposalResponses[keyof ApplyEgressProposalResponses];
+
 export type SetProfileData = {
     body: SetProfileRequest;
     path: {
@@ -102361,6 +102652,142 @@ export type GetEnvironmentNetworkPolicyResponses = {
 };
 
 export type GetEnvironmentNetworkPolicyResponse = GetEnvironmentNetworkPolicyResponses[keyof GetEnvironmentNetworkPolicyResponses];
+
+export type GetEnvironmentPostgresLoginData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/postgres-login';
+};
+
+export type GetEnvironmentPostgresLoginErrors = {
+    /**
+     * Authentication required
+     */
+    401: unknown;
+    /**
+     * Insufficient permission
+     */
+    403: unknown;
+    /**
+     * Environment not found in this project
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetEnvironmentPostgresLoginResponses = {
+    /**
+     * The login of the next deployment
+     */
+    200: EnvironmentPostgresLoginResponse;
+};
+
+export type GetEnvironmentPostgresLoginResponse = GetEnvironmentPostgresLoginResponses[keyof GetEnvironmentPostgresLoginResponses];
+
+export type SetEnvironmentPostgresLoginData = {
+    body: UpdateEnvironmentPostgresLoginRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/postgres-login';
+};
+
+export type SetEnvironmentPostgresLoginErrors = {
+    /**
+     * Authentication required
+     */
+    401: unknown;
+    /**
+     * Instance administrator required
+     */
+    403: unknown;
+    /**
+     * Environment not found in this project
+     */
+    404: unknown;
+    /**
+     * A linked database is shared with another environment or project, or its service is older than PostgreSQL 16
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type SetEnvironmentPostgresLoginResponses = {
+    /**
+     * Setting saved for the next deployment
+     */
+    200: EnvironmentPostgresLoginResponse;
+};
+
+export type SetEnvironmentPostgresLoginResponse = SetEnvironmentPostgresLoginResponses[keyof SetEnvironmentPostgresLoginResponses];
+
+export type PreviewEnvironmentPostgresLoginData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/postgres-login/preview';
+};
+
+export type PreviewEnvironmentPostgresLoginErrors = {
+    /**
+     * Authentication required
+     */
+    401: unknown;
+    /**
+     * Instance administrator required
+     */
+    403: unknown;
+    /**
+     * Environment not found in this project
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type PreviewEnvironmentPostgresLoginResponses = {
+    /**
+     * What the next deployment would do to each linked database
+     */
+    200: ProjectPostgresLoginPreview;
+};
+
+export type PreviewEnvironmentPostgresLoginResponse = PreviewEnvironmentPostgresLoginResponses[keyof PreviewEnvironmentPostgresLoginResponses];
 
 export type GetEnvironmentReachabilityData = {
     body?: never;

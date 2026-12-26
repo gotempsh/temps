@@ -19,6 +19,7 @@ use crate::service_definition::{self, ServiceDefinition, ServiceLocations, Servi
 mod agent_service;
 mod docker_pools;
 mod firecracker;
+mod key_provider;
 mod mesh;
 pub use docker_pools::DockerPoolsDoctorArgs;
 pub use mesh::MeshDoctorArgs;
@@ -276,6 +277,42 @@ impl DoctorCommand {
         println!();
         println!("{}", "  Database".bright_yellow().bold());
         let db = self.check_database(&database, &mut report).await;
+        report.print();
+        report.checks.clear();
+
+        // -- Key provider (the stored keys require DB) --
+        println!();
+        println!("{}", "  Key provider".bright_yellow().bold());
+        let secrets_env = SecretsEnvironment::choose(service.as_ref());
+        if let SecretsEnvironment::Unknown { service, reason } = &secrets_env {
+            report.add(
+                "Provider",
+                environment_unknown_result(&service.path, reason),
+            );
+        } else if let Some(variable) = secrets_env.not_unicode() {
+            report.add(
+                "Provider",
+                CheckResult::Info(format!(
+                    "Not checked: this shell sets {variable} to a value that is not valid Unicode"
+                )),
+            );
+        } else {
+            let secrets = temps_config::inspect_installation_secrets_with(&data_dir, |name| {
+                secrets_env.get(name)
+            });
+            let connection = match &db {
+                DatabaseState::Connected(connection) => Some(connection),
+                DatabaseState::NoUrl | DatabaseState::Unreachable => None,
+            };
+            let checks = key_provider::check(&data_dir, &secrets.encryption_key, connection).await;
+            for (label, result) in checks {
+                report.add(label, result);
+            }
+            // A guessed directory says nothing about the server's own keys.
+            if data_dir_unverified {
+                report.mark_unverified_since(0, &data_dir, &[]);
+            }
+        }
         report.print();
         report.checks.clear();
 
