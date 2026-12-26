@@ -2121,7 +2121,8 @@ export function ServiceDetail() {
             deletes its container, its data volume, and its DNS record. If the
             monitor does not confirm the drop, its data is kept: remove the
             member again to finish if it is still listed. On an offline node,
-            the container and its data stay until the node is back.
+            the container and its data stay until the node is back and the
+            monitor confirms the drop.
           </>
         }
         isPending={removeMember.isPending}

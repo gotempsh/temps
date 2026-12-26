@@ -2967,10 +2967,11 @@ async fn get_cluster_member(
 /// then removes its container and data, deletes the row, and drops the
 /// Tier-2 DNS record. Until the monitor confirms the drop its data is kept.
 ///
-/// If the member's node is offline, its container and data are left there and
-/// removed once the node is back and the monitor no longer lists the member. If
-/// the monitor cannot be read either, the member is removed (204) without its
-/// confirmation.
+/// If the member's node is offline, its container and data are left there. They
+/// are removed once the node is back and the monitor no longer lists the member;
+/// if the node is deleted before that, remove them on the host by hand. If the
+/// monitor cannot be read either, a first request still removes the member (204)
+/// without its confirmation, and a repeat of an unfinished one answers 409.
 #[utoipa::path(
     delete,
     path = "/external-services/{id}/members/{member_id}",
