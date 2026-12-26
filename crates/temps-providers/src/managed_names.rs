@@ -704,6 +704,7 @@ pub fn enable_failure_problem(kind: ManagedServiceKind, error: &ExternalServiceE
         | ExternalServiceError::SwitchoverRefused { .. }
         | ExternalServiceError::SwitchoverFailed { .. }
         | ExternalServiceError::ClusterMemberRemovalIncomplete { .. }
+        | ExternalServiceError::ClusterMemberRemovalNeedsMonitor { .. }
         | ExternalServiceError::ClusterMemberRemovalUnconfirmed { .. }
         | ExternalServiceError::ClusterClaimTakenOver { .. }
         | ExternalServiceError::ClusterClaimUnconfirmed { .. }

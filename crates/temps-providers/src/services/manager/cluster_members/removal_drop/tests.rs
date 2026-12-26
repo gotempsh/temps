@@ -298,6 +298,7 @@ fn a_removal_keeps_the_member_until_its_drop_is_confirmed() {
         (&orphaned, true, false),
         (&orphaned, false, true),
         (&no_daemon, true, false),
+        (&no_daemon, false, false),
         (&no_daemon, false, true),
     ] {
         assert!(
@@ -306,12 +307,10 @@ fn a_removal_keeps_the_member_until_its_drop_is_confirmed() {
             "{container:?} {readable} {retried}"
         );
     }
-    for container in [&orphaned, &no_daemon] {
-        assert_eq!(
-            removal_not_confirmed(&not_dropped(), container, false, false),
-            None
-        );
-    }
+    assert_eq!(
+        removal_not_confirmed(&not_dropped(), &orphaned, false, false),
+        None
+    );
     let dropped = Ok(DroppedFromMonitor(()));
     assert_eq!(removal_not_confirmed(&dropped, &kept, true, true), None);
 }
@@ -669,4 +668,91 @@ async fn a_removal_of_a_member_already_gone_stops_at_the_hold() {
         ),
         "{error:?}"
     );
+}
+
+/// With the monitor down nothing tells the primary from a standby: every data
+/// member is stored as `replica`. A member whose node is reachable is refused,
+/// first try or retry, before it is marked and before its worker, which would
+/// still run the drop, is asked for anything.
+#[tokio::test]
+async fn a_reachable_member_is_not_removed_while_the_monitor_is_down() {
+    let health = |monitor_error: Option<&str>| ClusterHealthReport {
+        configured_standbys: 2,
+        checked_at: Utc::now(),
+        monitor_response_ms: 5,
+        monitor_error: monitor_error.map(str::to_string),
+        members: match monitor_error {
+            None => vec![cluster_member_health("cluster-member-3", "primary")],
+            Some(_) => Vec::new(),
+        },
+        down_members: Vec::new(),
+        data_members: Vec::new(),
+        primary_app_access: None,
+        primary_refusal: None,
+    };
+    for status in ["running", MEMBER_REMOVING_STATUS] {
+        let mut cluster = Cluster::on_a_worker_answering(|_| DONE).await;
+        cluster.member.status = status.to_string();
+        // The member is the real primary, which only an answer shows.
+        let is_primary = |error| {
+            super::super::super::lost_members::standing_of(&cluster.member, false, &health(error))
+                .live_primary
+        };
+        assert_eq!(cluster.member.role, "replica");
+        assert!(is_primary(None) && !is_primary(Some("connection refused")));
+
+        // The worker's agent answers; nothing listens at the monitor's port.
+        cluster.worker.node.private_address = "127.0.0.1".to_string();
+        cluster.monitor.port = Some(1);
+        let service = || [vec![cluster.service.clone()]];
+        let members = || [vec![cluster.monitor.clone(), cluster.member.clone()]];
+        let node = || [vec![cluster.worker.node.clone()]];
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(service())
+                .append_query_results([vec![cluster.member.clone()]])
+                // The request's own read: the monitor's member, node and
+                // credentials, then the members, their nodes and this one's.
+                .append_query_results(members())
+                .append_query_results(node())
+                .append_query_results(service())
+                .append_query_results(members())
+                .append_query_results(node())
+                .append_query_results(node())
+                // The read that decides, the same way.
+                .append_query_results(service())
+                .append_query_results(members())
+                .append_query_results(members())
+                .append_query_results(node())
+                .append_query_results(service())
+                .append_query_results(node())
+                .append_query_results(node())
+                .into_connection(),
+        );
+        let manager = mock_service_manager_with_db(db.clone());
+        let error = manager.remove_cluster_member(7, 8).await.unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                ExternalServiceError::ClusterMemberRemovalNeedsMonitor {
+                    service_id: 7,
+                    member_id: 8,
+                    container_name,
+                    reason,
+                } if container_name == "cluster-member-3" && reason.contains("127.0.0.1:1")
+            ),
+            "{status}: {error:?}"
+        );
+        assert!(cluster.worker.asked().is_empty(), "the drop was not sent");
+        drop(manager);
+        let log = Arc::try_unwrap(db)
+            .expect("database released")
+            .into_transaction_log();
+        assert!(
+            log.iter()
+                .flat_map(|transaction| transaction.statements())
+                .all(|statement| statement.sql.starts_with("SELECT")),
+            "nothing was changed: {log:?}"
+        );
+    }
 }

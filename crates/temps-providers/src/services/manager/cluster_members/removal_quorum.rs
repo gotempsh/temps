@@ -135,7 +135,11 @@ pub(crate) struct QuorumRead {
 
 impl ExternalServiceManager {
     /// Read the monitor and the nodes of `members` now and judge removing
-    /// `member` from that read alone.
+    /// `member` from that read alone. With the monitor unreadable, a member
+    /// whose node is not lost is refused: it may be the primary, whatever
+    /// its stored role says. This runs before the member is marked and
+    /// before anything is asked of the monitor's worker, whose command could
+    /// still work.
     pub(crate) async fn read_removal_quorum(
         &self,
         service: &external_services::Model,
@@ -144,7 +148,15 @@ impl ExternalServiceManager {
     ) -> Result<QuorumRead, ExternalServiceError> {
         let health = self.cluster_health(service).await;
         let standings = self.cluster_standings(members, &health).await?;
-        let (_, node_failed_over) = self.member_node_state(member).await?;
+        let (lost_node, node_failed_over) = self.member_node_state(member).await?;
+        if let (Some(reason), None) = (&health.monitor_error, &lost_node) {
+            return Err(ExternalServiceError::ClusterMemberRemovalNeedsMonitor {
+                service_id: service.id,
+                member_id: member.id,
+                container_name: member.container_name.clone(),
+                reason: reason.clone(),
+            });
+        }
         let standing = super::super::lost_members::standing_of(member, node_failed_over, &health);
         Ok(QuorumRead {
             quorum: removal_quorum(member, standing, &standings, members, &health),

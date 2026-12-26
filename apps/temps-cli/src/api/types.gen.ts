@@ -72638,7 +72638,7 @@ export type RemoveClusterMemberErrors = {
      */
     404: unknown;
     /**
-     * The member is still being provisioned; another request is already removing it; its removal began but could not be finished (its data is kept until the failover monitor confirms dropping it), so remove it again; or the agent of the failover monitor's worker node is too old to drop it from the cluster (error_code NODE_AGENT_UPDATE_REQUIRED), in which case no data was removed, and a member that stays `removing` may already be dropped from the monitor (an earlier attempt got no answer), so remove it again
+     * The member is still being provisioned; another request is already removing it; its node is reachable but the failover monitor cannot be read, so nothing was changed: bring the monitor back, then remove the member; its removal began but could not be finished (its data is kept until the failover monitor confirms dropping it), so remove it again; or the agent of the failover monitor's worker node is too old to drop it from the cluster (error_code NODE_AGENT_UPDATE_REQUIRED), in which case no data was removed, and a member that stays `removing` may already be dropped from the monitor (an earlier attempt got no answer), so remove it again
      */
     409: unknown;
     /**

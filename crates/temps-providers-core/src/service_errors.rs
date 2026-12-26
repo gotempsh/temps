@@ -358,6 +358,23 @@ pub enum ExternalServiceError {
         reason: String,
     },
 
+    /// The removal of a member whose node is reachable was not admitted
+    /// because the failover monitor could not be read. The stored role is
+    /// `replica` for every data member, so only the monitor tells whether
+    /// this one is the primary. Nothing was changed.
+    #[error(
+        "Cannot remove member '{container_name}' (id {member_id}) of cluster service {service_id} \
+         while its failover monitor cannot be read: only the monitor can tell whether this member \
+         is the primary. Nothing was changed. Bring the monitor back, then remove the member. \
+         The monitor's error: {reason}"
+    )]
+    ClusterMemberRemovalNeedsMonitor {
+        service_id: i32,
+        member_id: i32,
+        container_name: String,
+        reason: String,
+    },
+
     /// The removal of a member was not admitted because the failover
     /// monitor could not be read again, under the removal's lock, to
     /// confirm the peers still protecting the cluster. Nothing was changed.
@@ -911,6 +928,7 @@ pub fn worker_node_required(error: &ExternalServiceError) -> Option<Problem> {
         | E::SwitchoverRefused { .. }
         | E::SwitchoverFailed { .. }
         | E::ClusterMemberRemovalIncomplete { .. }
+        | E::ClusterMemberRemovalNeedsMonitor { .. }
         | E::ClusterMemberRemovalUnconfirmed { .. }
         | E::ClusterClaimTakenOver { .. }
         | E::ClusterClaimUnconfirmed { .. }

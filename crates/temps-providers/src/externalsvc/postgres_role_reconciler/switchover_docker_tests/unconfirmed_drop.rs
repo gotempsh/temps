@@ -30,7 +30,8 @@ async fn runs(fx: &Fixture, container: &str) -> Option<bool> {
         .and_then(|state| state.running)
 }
 
-/// A refused drop leaves the standby serving. One whose answer is lost leaves
+/// With the monitor unreadable no reachable member is removed, the primary
+/// included. A refused drop leaves the standby serving. One whose answer is lost leaves
 /// it registered, stopped at most, with its volume. Only once the monitor
 /// drops it are the container and the volume deleted.
 #[tokio::test]
@@ -38,7 +39,7 @@ async fn a_member_keeps_its_data_until_a_real_monitor_drops_it() {
     let Some(mut fx) = Fixture::new().await else {
         return;
     };
-    let ports = free_ports(4);
+    let ports = free_ports(5);
     let cluster = TestCluster::new(&fx, ports[0]);
     let monitor = cluster.monitor.clone();
 
@@ -80,6 +81,45 @@ async fn a_member_keeps_its_data_until_a_real_monitor_drops_it() {
             );
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
+
+        // ---- The monitor cannot be read: not even the primary, stored as a
+        // `replica`, is dropped, though the drop itself would still work ----
+        console
+            .read_monitor_at(ports[4])
+            .await
+            .expect("a monitor that cannot be read");
+        for node in [&n1, &n2] {
+            let refusal = console
+                .remove_member(node)
+                .await
+                .expect_err("a removal without the monitor");
+            assert!(
+                matches!(
+                    &refusal,
+                    ExternalServiceError::ClusterMemberRemovalNeedsMonitor {
+                        container_name, ..
+                    } if container_name == node
+                ),
+                "{refusal:?}"
+            );
+            let member = console.member(node).await.expect("its row is kept");
+            assert_eq!(
+                (member.role.as_str(), member.status.as_str()),
+                ("replica", "running")
+            );
+            assert_eq!(runs(&fx, node).await, Some(true));
+            assert!(listed(&fx, &monitor, node).await);
+        }
+        let (code, out) = member_psql(&fx, &n1, ports[1], "SELECT pg_is_in_recovery()").await;
+        assert_eq!(
+            (code, out.trim()),
+            (0, "f"),
+            "{n1} is the primary as before"
+        );
+        console
+            .read_monitor_at(ports[0])
+            .await
+            .expect("the monitor is readable again");
 
         // ---- The monitor's worker refuses: the standby goes on serving ----
         let _refuses = console

@@ -1750,6 +1750,8 @@ impl ExternalServiceManager {
     ///   * The member must not be the current `primary` (caller must
     ///     trigger a failover via pg_auto_failover first; we never
     ///     forcibly demote a writable primary).
+    ///   * The failover monitor must answer, unless the member's node is
+    ///     lost: only the monitor knows which member is the primary.
     ///   * The remaining data members (excluding the monitor) must still
     ///     have at least 2 entries — anything fewer drops below quorum
     ///     and the cluster loses HA.
@@ -1860,7 +1862,8 @@ impl ExternalServiceManager {
         // `primary_member_from_health`), nor one on a lost node that the
         // monitor still waits on, with no other writer yet (F-ha-11): its
         // removal is what lets the others elect one. If the monitor is
-        // unreachable the stored role decides.
+        // unreachable, the stored role still refuses a `primary`, and the
+        // hold below refuses any member whose node is not lost.
         let health = self.cluster_health(&service).await;
         // The members' nodes that are offline, judged now, not by the
         // members' `unreachable` marks, which lag a returning node by up to

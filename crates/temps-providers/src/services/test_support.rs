@@ -651,6 +651,22 @@ impl LocalClusterHealth {
             .map_err(|error| format!("place the monitor on {node_id:?}: {error}"))
     }
 
+    /// Read the monitor at `port` from now on. At one nothing listens on, it
+    /// cannot be read, while a command in its container still works.
+    pub(crate) async fn read_monitor_at(&self, port: u16) -> Result<(), String> {
+        service_members::Entity::update_many()
+            .col_expr(
+                service_members::Column::Port,
+                sea_orm::sea_query::Expr::value(Some(i32::from(port))),
+            )
+            .filter(service_members::Column::ServiceId.eq(self.service.id))
+            .filter(service_members::Column::Role.eq("monitor"))
+            .exec(self.manager.db.as_ref())
+            .await
+            .map(|_| ())
+            .map_err(|error| format!("read the monitor at port {port}: {error}"))
+    }
+
     /// Remove the member in `container`, as the console does.
     pub(crate) async fn remove_member(&self, container: &str) -> Result<(), ExternalServiceError> {
         let member =

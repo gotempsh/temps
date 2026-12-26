@@ -234,14 +234,15 @@ pub(crate) enum MemberContainer {
 
 /// Why a removal must stop and keep the member's row, `None` when it may
 /// finish: the monitor is not known to have dropped the member, and
-/// - its data is within reach, so it would be deleted; or
+/// - its node is not lost, so the member may still run; or
 /// - the monitor answered the removal's health read, so it still lists it; or
 /// - this retries a removal that already stopped (`retried`: the row was
 ///   `removing`), which must not end untracked just because the monitor is
 ///   down now.
 ///
 /// What is left is a first removal with the monitor unreadable from the
-/// start, of a member whose container is out of reach. It ends with the
+/// start, of a member on a lost node (any other is not admitted then, see
+/// [`ExternalServiceManager::read_removal_quorum`]). It ends with the
 /// container recorded and nothing deleted, so a dead node can be deleted.
 pub(crate) fn removal_not_confirmed(
     dropped: &Result<DroppedFromMonitor, DropFailure>,
@@ -249,12 +250,9 @@ pub(crate) fn removal_not_confirmed(
     monitor_readable: bool,
     retried: bool,
 ) -> Option<String> {
-    let within_reach = !matches!(
-        container,
-        MemberContainer::Orphaned | MemberContainer::NoLocalDaemon
-    );
+    let on_lost_node = matches!(container, MemberContainer::Orphaned);
     match dropped {
-        Err(failure) if within_reach || monitor_readable || retried => Some(failure.to_string()),
+        Err(failure) if !on_lost_node || monitor_readable || retried => Some(failure.to_string()),
         _ => None,
     }
 }

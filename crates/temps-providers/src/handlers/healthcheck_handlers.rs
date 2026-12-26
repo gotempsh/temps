@@ -145,6 +145,7 @@ fn healthcheck_specific_problem(error: &ExternalServiceError) -> Option<Problem>
         | E::SwitchoverRefused { .. }
         | E::SwitchoverFailed { .. }
         | E::ClusterMemberRemovalIncomplete { .. }
+        | E::ClusterMemberRemovalNeedsMonitor { .. }
         | E::ClusterMemberRemovalUnconfirmed { .. }
         | E::ClusterClaimTakenOver { .. }
         | E::ClusterClaimUnconfirmed { .. }

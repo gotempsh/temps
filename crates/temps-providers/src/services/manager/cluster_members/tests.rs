@@ -930,8 +930,27 @@ async fn test_remove_cluster_member_rejects_quorum_drop() {
     )
     .await;
 
+    // No monitor runs here, and without one the removal is refused before
+    // the quorum is judged.
     let err = manager
         .remove_cluster_member(service_id, replica_id)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ExternalServiceError::ClusterMemberRemovalNeedsMonitor { .. }
+        ),
+        "{err}"
+    );
+
+    let replica = service_members::Entity::find_by_id(replica_id)
+        .one(manager.db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    let err = manager
+        .hold_member_for_removal(service_id, &replica, &RemovalQuorum::replaced_by(None))
         .await
         .unwrap_err();
     let msg = err.to_string();
