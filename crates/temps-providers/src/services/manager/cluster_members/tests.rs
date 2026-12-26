@@ -2568,3 +2568,36 @@ async fn a_removal_the_monitors_worker_refuses_leaves_the_member_as_it_was() {
         }
     }
 }
+
+/// A provisioning step that lands while the member is being removed leaves the
+/// removal's mark alone. With it moved, a removal refused at that moment could
+/// not be taken back, and the member would be deleted later on its own.
+#[tokio::test]
+async fn a_late_provisioning_step_keeps_a_removals_mark() {
+    use sea_orm::{DatabaseBackend, MockDatabase};
+
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_exec_results([sea_orm::MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
+            .into_connection(),
+    );
+    let manager = mock_service_manager_with_db(db.clone());
+    assert!(manager
+        .claim_provisioning_step(8, member_provisioning_step::DONE)
+        .await
+        .unwrap());
+    drop(manager);
+    let log = Arc::try_unwrap(db)
+        .expect("database released")
+        .into_transaction_log();
+    let statement = log[0].statements()[0].to_string();
+    assert!(
+        statement.contains(
+            r#""updated_at" = (CASE WHEN ("status" = 'removing') THEN "updated_at" ELSE "#
+        ),
+        "{statement}"
+    );
+}

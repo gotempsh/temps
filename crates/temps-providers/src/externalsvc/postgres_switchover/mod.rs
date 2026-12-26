@@ -68,6 +68,11 @@ const WRITABLE_STATES: [&str; 5] = [
     "apply_settings",
 ];
 
+/// Whether a node in `state` accepts writes: see [`WRITABLE_STATES`].
+pub(crate) fn state_accepts_writes(state: &str) -> bool {
+    WRITABLE_STATES.contains(&state)
+}
+
 /// Why Temps will not start a switchover now. Nothing has been changed when
 /// one of these is returned.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

@@ -504,12 +504,13 @@ pub enum ExternalServiceError {
     },
 
     /// The node's agent has no such managed-service operation: it is older
-    /// than this control plane. Nothing ran, and the control plane has no
+    /// than this control plane. This operation did not run (earlier steps of
+    /// the same request, on other nodes, may have), and the control plane has no
     /// other way to ask: a command line of its own would bypass what the node
     /// verifies.
     #[error(
         "Node '{node}' cannot run managed-service operation '{operation}': its agent is older \
-         than this control plane. Nothing was run. Update the node's agent to this version and \
+         than this control plane, and did not run it. Update the node's agent to this version and \
          try again"
     )]
     ServiceOperationUnsupported {
@@ -696,6 +697,16 @@ impl ExternalServiceError {
                 | Self::ServiceOperationUnsupported { .. }
                 | Self::InvalidServiceOperation { .. }
         )
+    }
+}
+
+impl ExternalServiceError {
+    /// Whether the answer to a managed-service operation says it did not run
+    /// and will not if asked again: it was refused (see
+    /// [`Self::refused_service_operation`]), or the agent rejected the request
+    /// itself. Unlike no answer, which leaves it open whether it ran.
+    pub fn answered_without_running(&self) -> bool {
+        self.refused_service_operation() || matches!(self, Self::ServiceOperationRejected { .. })
     }
 }
 

@@ -26,14 +26,15 @@
 use chrono::{DateTime, Utc};
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
-    ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
+    ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+    TransactionTrait,
 };
 use temps_entities::{nodes, orphaned_service_containers, service_members};
 use temps_providers_postgres::cluster_membership::MonitorDrop;
 use tracing::{info, warn};
 
 use super::cluster_members::{
-    confirm_failed_drop, DropSteps, ForcedDrop, MemberDrop, MonitorListing,
+    confirm_failed_drop, ordinal_in_name, DropSteps, ForcedDrop, MemberDrop, MonitorListing,
 };
 use super::node_loss::{LOST_NODE_RECOVERY_HEARTBEAT_SECS, NODE_STATUS_OFFLINE};
 use crate::services::{ExternalServiceError, ExternalServiceManager, MEMBER_REMOVING_STATUS};
@@ -74,6 +75,31 @@ fn recovered_nodes(now: DateTime<Utc>) -> sea_orm::sea_query::SelectStatement {
         .to_owned()
 }
 
+/// The member rows that hold the name of recorded container `orphan`: under its
+/// container name on its node, or, in the service it belonged to, on any node
+/// under that name or the ordinal it ends in (the monitor's name for a member
+/// of an older cluster, `node-N`, comes from the ordinal).
+fn holds_the_name_of(orphan: &orphaned_service_containers::Model) -> Condition {
+    let same_name = || service_members::Column::ContainerName.eq(orphan.container_name.clone());
+    let holders = Condition::any().add(
+        Condition::all()
+            .add(service_members::Column::NodeId.eq(orphan.node_id))
+            .add(same_name()),
+    );
+    let Some(service_id) = orphan.service_id else {
+        return holders;
+    };
+    let mut known_by_it = Condition::any().add(same_name());
+    if let Some(ordinal) = ordinal_in_name(&orphan.container_name) {
+        known_by_it = known_by_it.add(service_members::Column::Ordinal.eq(ordinal));
+    }
+    holders.add(
+        Condition::all()
+            .add(service_members::Column::ServiceId.eq(service_id))
+            .add(known_by_it),
+    )
+}
+
 /// Drop a member whose row is already gone and whose node is back. The
 /// monitor is read before anything is asked of it: the member runs again, so
 /// one it still lists is dropped as any running standby is, and never while
@@ -87,7 +113,7 @@ pub(super) async fn drop_orphan(steps: &impl DropSteps) -> Result<(), String> {
                 "the monitor reports it as the primary: trigger a failover first".to_string(),
             )
         }
-        MonitorListing::Standby => {}
+        MonitorListing::Standby { .. } => {}
     }
     match steps.drop_member(MonitorDrop::Graceful).await {
         Ok(_) => Ok(()),
@@ -194,6 +220,12 @@ impl ExternalServiceManager {
     /// kept, with the reason, and nothing is removed. A name match never
     /// cancels the cleanup.
     ///
+    /// Nor is anything asked of the monitor while a member of the same service
+    /// holds the name on another node, or would be known to the monitor by it: a
+    /// cluster restored in place takes its names again from the start. What the
+    /// monitor lists under the name is then that member, and dropping it would
+    /// take a healthy one out of its cluster.
+    ///
     /// The member may still be registered: with the monitor down, a removal
     /// on a lost node finishes without its answer. A node that is back has
     /// brought that member back too, perhaps as the primary by now. So the
@@ -204,16 +236,17 @@ impl ExternalServiceManager {
         orphan: &orphaned_service_containers::Model,
     ) -> Result<(), String> {
         if let Some(holder) = service_members::Entity::find()
-            .filter(service_members::Column::NodeId.eq(orphan.node_id))
-            .filter(service_members::Column::ContainerName.eq(orphan.container_name.clone()))
+            .filter(holds_the_name_of(orphan))
             .one(self.db.as_ref())
             .await
             .map_err(|e| e.to_string())?
         {
             return Err(format!(
-                "member {} (status '{}') holds the name '{}' on node {}; the orphaned container \
-                 is kept until that member is gone",
-                holder.id, holder.status, orphan.container_name, orphan.node_id
+                "member {} (status '{}') of service {} holds the name '{}'; the orphaned \
+                 container on node {} is kept until that member is gone. If the cluster was \
+                 restored since, nothing uses the container: remove it on that node by hand once \
+                 its data is not needed",
+                holder.id, holder.status, holder.service_id, orphan.container_name, orphan.node_id
             ));
         }
         self.confirm_orphan_dropped(orphan)
@@ -261,6 +294,26 @@ impl ExternalServiceManager {
             .await
             .map_err(|e| e.to_string())?;
         drop_orphan(&MemberDrop::of_orphan(self, &service, orphan)).await
+    }
+
+    /// Put kept removal `member` behind the others after a try that failed. A
+    /// removal turned away before it held the member (its monitor is down) left
+    /// `updated_at` as it was, and the oldest go first: a few of those would
+    /// take every place in every pass, and a removal on a healthy cluster would
+    /// never get its turn. A row changed since this pass read it was held by
+    /// this try or another request, and is left alone.
+    async fn wait_before_retrying_removal(
+        &self,
+        member: &service_members::Model,
+    ) -> Result<(), ExternalServiceError> {
+        service_members::Entity::update_many()
+            .col_expr(service_members::Column::UpdatedAt, Expr::value(Utc::now()))
+            .filter(service_members::Column::Id.eq(member.id))
+            .filter(service_members::Column::Status.eq(MEMBER_REMOVING_STATUS))
+            .filter(service_members::Column::UpdatedAt.eq(member.updated_at))
+            .exec(self.db.as_ref())
+            .await?;
+        Ok(())
     }
 
     /// Finish what removals left behind on nodes that are back (see the
@@ -332,10 +385,130 @@ impl ExternalServiceManager {
                         "Could not finish removing a cluster member whose node came back; \
                          retrying later"
                     );
+                    self.wait_before_retrying_removal(&member).await?;
                     outcome.still_pending.push((member.id, error.to_string()));
                 }
             }
         }
         Ok(outcome)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::test_support::*;
+    use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult, QueryTrait};
+    use std::sync::Arc;
+
+    fn orphan(service_id: Option<i32>) -> orphaned_service_containers::Model {
+        orphaned_service_containers::Model {
+            id: 5,
+            node_id: 4,
+            container_name: "postgres-orders-2".to_string(),
+            service_id,
+            attempts: 0,
+            last_error: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    /// A kept removal turned away before it held its member (the monitor is
+    /// down) goes behind the others, or a few of them would be the only ones
+    /// ever tried. Only the row as this pass read it: one held meanwhile, by
+    /// this try or another request, keeps its mark.
+    #[tokio::test]
+    async fn a_removal_that_cannot_start_lets_the_others_have_their_turn() {
+        let mut stuck = service_member_model(8, 3, "replica");
+        stuck.status = MEMBER_REMOVING_STATUS.to_string();
+        let since = stuck.updated_at;
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([Vec::<orphaned_service_containers::Model>::new()])
+                .append_query_results([vec![stuck]])
+                // The removal ends at its first read.
+                .append_query_errors([sea_orm::DbErr::Custom("reset".to_string())])
+                .append_exec_results([MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+        let manager = mock_service_manager_with_db(db.clone());
+        let outcome = manager
+            .finish_member_removals_on_recovered_nodes()
+            .await
+            .expect("the pass runs");
+        assert_eq!(outcome.still_pending.len(), 1, "{outcome:?}");
+        drop(manager);
+
+        let log = Arc::try_unwrap(db)
+            .expect("database released")
+            .into_transaction_log();
+        let update = log
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .find(|statement| statement.sql.starts_with("UPDATE \"service_members\""))
+            .expect("put behind the others");
+        let (set, only) = update.sql.split_once(" WHERE ").expect("a condition");
+        assert!(set.contains("\"updated_at\"") && !set.contains("\"status\""));
+        for column in ["\"id\"", "\"status\"", "\"updated_at\""] {
+            assert!(only.contains(column), "{only}");
+        }
+        let values = &update.values.as_ref().expect("values").0;
+        assert_eq!(values.last(), Some(&sea_orm::Value::from(since)));
+    }
+
+    /// A cluster restored in place names its members from the start again. The
+    /// name of a container left on a lost node is then a healthy member's on
+    /// another one, and what the monitor lists under it is that member: nothing
+    /// is asked of the monitor, and the container is kept.
+    #[tokio::test]
+    async fn a_name_a_restored_member_took_is_never_dropped() {
+        let mut restored = service_member_model(9, 2, "replica");
+        restored.container_name = "postgres-orders-2".to_string();
+        restored.node_id = None;
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![restored]])
+                .into_connection(),
+        );
+        let manager = mock_service_manager_with_db(db.clone());
+        let reason = manager
+            .remove_orphaned_container(&orphan(Some(7)))
+            .await
+            .expect_err("kept");
+        assert!(reason.contains("member 9"), "{reason}");
+        assert!(reason.contains("on node 4 is kept"), "{reason}");
+        drop(manager);
+        let log = Arc::try_unwrap(db)
+            .expect("database released")
+            .into_transaction_log();
+        assert_eq!(log.len(), 1, "only the holder was looked up: {log:?}");
+    }
+
+    #[test]
+    fn the_holder_of_a_name_is_looked_for_across_its_service() {
+        let sql = |orphan: &orphaned_service_containers::Model| {
+            let sql = service_members::Entity::find()
+                .filter(holds_the_name_of(orphan))
+                .build(DatabaseBackend::Postgres)
+                .to_string();
+            sql.split_once(" WHERE ")
+                .expect("a condition")
+                .1
+                .replace("\"service_members\".", "")
+        };
+        let on_its_node = r#"("node_id" = 4 AND "container_name" = 'postgres-orders-2')"#;
+        assert_eq!(
+            sql(&orphan(Some(7))),
+            format!(
+                r#"{on_its_node} OR ("service_id" = 7 AND ("container_name" = 'postgres-orders-2' OR "ordinal" = 2))"#
+            )
+        );
+        // Its service is gone, its monitor with it.
+        let alone = sql(&orphan(None));
+        assert_eq!(alone, on_its_node.trim_matches(['(', ')']));
     }
 }

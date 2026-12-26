@@ -203,6 +203,10 @@ pub struct MemberRetirementError {
     /// confirmed primary, the cluster would lose quorum), rather than
     /// something failing.
     pub member_kept: bool,
+    /// The answer the node running the cluster's monitor gave when it refused
+    /// the drop (its host policy, or an agent too old for it), which is also
+    /// the answer to the node's removal. A refusal keeps the member.
+    pub refusal: Option<Box<temps_core::problemdetails::Problem>>,
     /// Members retired before it stopped. They stay retired.
     pub retired: Vec<RetiredMember>,
 }

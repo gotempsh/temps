@@ -9,6 +9,7 @@ use super::cluster_provisioning::{
     MemberAddressing,
 };
 use super::lost_members::MemberStanding;
+use crate::externalsvc::postgres_switchover::state_accepts_writes;
 use crate::externalsvc::{
     postgres_cluster::PostgresClusterService, ClusterMemberSpec, ServiceConfig, ServiceType,
 };
@@ -292,10 +293,11 @@ impl ExternalServiceManager {
     /// pg_auto_failover monitor would otherwise report) without needing a
     /// real monitor connection.
     ///
-    /// Uses `PgAutoFailoverState::is_primary` (not a hand-rolled string
-    /// match) so this gate can't drift from the DNS reconciler's
-    /// definition of "writable primary" again — that exact drift
-    /// previously let a `wait_primary` node (promotion complete, no
+    /// Uses pg_auto_failover's own set of states that accept writes
+    /// ([`state_accepts_writes`]), not a narrower one: a primary applying new
+    /// replication settings (`apply_settings`) or letting a standby join
+    /// (`join_primary`) still takes writes, and must not be dropped as a
+    /// standby. A narrower match previously let a `wait_primary` node (promotion complete, no
     /// standby attached — genuinely writable, and the normal steady state
     /// a 2-node cluster settles into after failover) pass this check as
     /// "not the primary", which would have let `remove_cluster_member`
@@ -315,7 +317,7 @@ impl ExternalServiceManager {
                 .members
                 .iter()
                 .find(|h| &h.nodename == name)
-                .is_some_and(|h| live_state_is_writable_primary(Some(&h.reported_state)))
+                .is_some_and(|h| state_accepts_writes(&h.reported_state))
                 && !primary_superseded(health, name)
         })
     }
@@ -1375,6 +1377,10 @@ impl ExternalServiceManager {
     /// exists, which is what fences each irreversible provisioning step: the
     /// update is a single statement, so it either lands on the live row or
     /// tells the task the member is gone.
+    ///
+    /// On a member being removed, `updated_at` is the removal's mark: it is
+    /// left alone, or a removal refused meanwhile could no longer be taken back
+    /// ([`HeldRemoval::marked_at`]).
     pub(super) async fn claim_provisioning_step(
         &self,
         member_id: i32,
@@ -1382,7 +1388,15 @@ impl ExternalServiceManager {
     ) -> Result<bool, sea_orm::DbErr> {
         let result = service_members::Entity::update_many()
             .col_expr(service_members::Column::ProvisioningStep, Expr::value(step))
-            .col_expr(service_members::Column::UpdatedAt, Expr::value(Utc::now()))
+            .col_expr(
+                service_members::Column::UpdatedAt,
+                Expr::case(
+                    Expr::col(service_members::Column::Status).eq(MEMBER_REMOVING_STATUS),
+                    Expr::col(service_members::Column::UpdatedAt),
+                )
+                .finally(Utc::now())
+                .into(),
+            )
             .filter(service_members::Column::Id.eq(member_id))
             .exec(self.db.as_ref())
             .await?;
@@ -2181,7 +2195,7 @@ impl ExternalServiceManager {
             .run_service_operation(monitor.node_id, &monitor.container_name, &operation)
             .await
             .map_err(|error| match monitor.node_id {
-                Some(node_id) if !error.refused_service_operation() => {
+                Some(node_id) if !error.answered_without_running() => {
                     ExternalServiceError::InternalError {
                         reason: format!(
                             "Failed to drop node {node_name} via monitor on node {node_id}: {error}"

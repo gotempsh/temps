@@ -1,0 +1,947 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Every way a member's removal can go, and what is left of its container,
+//! its data volume and its row.
+
+use super::*;
+use crate::services::manager::pending_removals::drop_orphan;
+use crate::services::test_support::*;
+use crate::services::test_worker::{TestWorker, DENIED, DONE, HANGS_UP, NO_ROUTE, OPERATION};
+use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
+use std::sync::Mutex;
+
+const MEMBER: &str = "/agent/services/cluster-member-3";
+const STOP: &str = "/agent/services/cluster-member-3/stop";
+const FAILED: (&str, &str) = (
+    "500 Internal Server Error",
+    r#"{"success":false,"data":null,"error":"no answer from the engine"}"#,
+);
+
+fn failed(reason: &str) -> ExternalServiceError {
+    ExternalServiceError::InternalError {
+        reason: reason.to_string(),
+    }
+}
+
+fn refused() -> ExternalServiceError {
+    ExternalServiceError::ServiceOperationUnsupported {
+        node: "worker-3".to_string(),
+        operation: "drop_cluster_node",
+    }
+}
+
+fn rejected() -> ExternalServiceError {
+    ExternalServiceError::ServiceOperationRejected {
+        node: "worker-3".to_string(),
+        operation: "drop_cluster_node",
+        status: 401,
+        detail: "invalid token".to_string(),
+    }
+}
+
+/// A member and its monitor, answering as scripted and recording what they
+/// were asked.
+struct Scripted {
+    listing: MonitorListing,
+    stops: bool,
+    /// What a graceful drop, then a forced one, answers.
+    graceful: Option<fn() -> ExternalServiceError>,
+    forced: Option<fn() -> ExternalServiceError>,
+    asked: Mutex<Vec<&'static str>>,
+}
+
+impl Scripted {
+    fn listed_as(listing: MonitorListing) -> Self {
+        Self {
+            listing,
+            stops: true,
+            graceful: None,
+            forced: None,
+            asked: Mutex::default(),
+        }
+    }
+
+    fn asked(&self) -> Vec<&'static str> {
+        std::mem::take(&mut self.asked.lock().unwrap())
+    }
+}
+
+impl DropSteps for Scripted {
+    async fn listing(&self) -> MonitorListing {
+        self.asked.lock().unwrap().push("read the monitor");
+        self.listing.clone()
+    }
+
+    async fn stop_container(&self) -> Result<(), String> {
+        self.asked.lock().unwrap().push("stop");
+        self.stops
+            .then_some(())
+            .ok_or_else(|| "worker did not answer".to_string())
+    }
+
+    async fn drop_member(&self, mode: MonitorDrop) -> Result<DroppedFromMonitor, DropFailure> {
+        let (step, answer) = match mode {
+            MonitorDrop::Graceful => ("drop", self.graceful),
+            MonitorDrop::Force => ("force the drop", self.forced),
+        };
+        self.asked.lock().unwrap().push(step);
+        match answer {
+            Some(error) => {
+                let error = error();
+                Err(DropFailure {
+                    may_have_run: !error.answered_without_running(),
+                    error,
+                })
+            }
+            None => Ok(DroppedFromMonitor(())),
+        }
+    }
+}
+
+fn unanswered() -> DropFailure {
+    DropFailure::unanswered(failed("pg_autoctl drop node timed out after 20s"))
+}
+
+/// A drop that ended without an answer (a timeout, a lost connection, a
+/// worker that restarted) is settled by what the monitor says next.
+#[tokio::test]
+async fn a_drop_without_an_answer_is_settled_by_the_monitor() {
+    // It ran, and only its answer was lost: dropped.
+    let steps = Scripted::listed_as(MonitorListing::Absent);
+    assert!(
+        confirm_failed_drop(&steps, ForcedDrop::OnceStopped, unanswered())
+            .await
+            .is_ok()
+    );
+    assert_eq!(steps.asked(), ["read the monitor"]);
+
+    // Still a standby: stopped, with its data in place, then forced.
+    let steps = Scripted::listed_as(MonitorListing::Standby { serving: true });
+    assert!(
+        confirm_failed_drop(&steps, ForcedDrop::OnceStopped, unanswered())
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        steps.asked(),
+        ["read the monitor", "stop", "force the drop"]
+    );
+
+    // On a lost node there is nothing to stop.
+    let steps = Scripted::listed_as(MonitorListing::Standby { serving: false });
+    assert!(
+        confirm_failed_drop(&steps, ForcedDrop::NodeLost, unanswered())
+            .await
+            .is_ok()
+    );
+    assert_eq!(steps.asked(), ["read the monitor", "force the drop"]);
+}
+
+/// A silent agent is not a dead member: while the monitor vouches for a
+/// member it serves, and forcing it out would leave it running unregistered.
+#[tokio::test]
+async fn a_member_that_serves_is_not_forced_out_because_its_agent_is_silent() {
+    let steps = Scripted::listed_as(MonitorListing::Standby { serving: true });
+    let failure = confirm_failed_drop(&steps, ForcedDrop::NodeLost, unanswered())
+        .await
+        .unwrap_err();
+    assert!(
+        failure
+            .to_string()
+            .contains("still sees the member serving"),
+        "{failure}"
+    );
+    assert_eq!(steps.asked(), ["read the monitor"]);
+}
+
+/// The monitor's agent does not accept this server's token: every drop gets
+/// that answer, so the older name is not tried, nothing is stopped and
+/// nothing is forced. What the monitor already dropped is still finished.
+#[tokio::test]
+async fn a_drop_the_agent_rejects_ends_the_pass() {
+    let mut names = Vec::new();
+    let failure = drop_under_either_name("cluster-member-3", "node-3", |name| {
+        names.push(name);
+        async { Err(rejected()) }
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(names, ["cluster-member-3"]);
+    assert!(!failure.may_have_run);
+
+    let failure = || DropFailure {
+        error: rejected(),
+        may_have_run: false,
+    };
+    for force in [ForcedDrop::OnceStopped, ForcedDrop::NodeLost] {
+        let steps = Scripted::listed_as(MonitorListing::Standby { serving: false });
+        let settled = confirm_failed_drop(&steps, force, failure()).await;
+        assert!(settled.is_err_and(|failure| failure.error.answered_without_running()));
+        assert_eq!(steps.asked(), ["read the monitor"]);
+    }
+    let steps = Scripted::listed_as(MonitorListing::Absent);
+    assert!(
+        confirm_failed_drop(&steps, ForcedDrop::OnceStopped, failure())
+            .await
+            .is_ok()
+    );
+
+    // The clean-up of a container whose node came back, the same way.
+    let steps = Scripted {
+        graceful: Some(rejected),
+        ..Scripted::listed_as(MonitorListing::Standby { serving: true })
+    };
+    assert!(drop_orphan(&steps).await.is_err());
+    assert_eq!(
+        steps.asked(),
+        ["read the monitor", "drop", "read the monitor"]
+    );
+}
+
+/// A repeat the monitor's worker refuses still finishes a removal whose
+/// drop went through before; a member the monitor lists, or may list,
+/// stays, and nothing is stopped or forced.
+#[tokio::test]
+async fn a_refused_repeat_finishes_only_what_the_monitor_already_dropped() {
+    let refusal = || DropFailure {
+        error: refused(),
+        may_have_run: false,
+    };
+    for (listing, dropped) in [
+        (MonitorListing::Absent, true),
+        (MonitorListing::Standby { serving: true }, false),
+        (MonitorListing::Primary, false),
+        (MonitorListing::Unreadable("timed out".to_string()), false),
+    ] {
+        let steps = Scripted::listed_as(listing.clone());
+        let settled = settle_refused_drop(&steps, refusal()).await;
+        assert_eq!(settled.is_ok(), dropped, "{listing:?}");
+        if let Err(failure) = settled {
+            assert!(failure.error.refused_service_operation(), "{listing:?}");
+        }
+        assert_eq!(steps.asked(), ["read the monitor"]);
+    }
+}
+
+/// Everything that leaves the monitor's answer open is a failure, and none of
+/// it goes further than it may: a primary, and a member of a monitor that
+/// does not answer, are not even stopped.
+#[tokio::test]
+async fn a_member_the_monitor_may_still_list_is_not_dropped() {
+    let steps = Scripted::listed_as(MonitorListing::Unreadable("connection refused".into()));
+    let failure = confirm_failed_drop(&steps, ForcedDrop::OnceStopped, unanswered())
+        .await
+        .unwrap_err();
+    assert!(failure.to_string().contains("connection refused"));
+    assert!(failure.to_string().contains("timed out after 20s"));
+    assert_eq!(steps.asked(), ["read the monitor"]);
+
+    let steps = Scripted::listed_as(MonitorListing::Primary);
+    let failure = confirm_failed_drop(&steps, ForcedDrop::OnceStopped, unanswered())
+        .await
+        .unwrap_err();
+    assert!(failure.to_string().contains("trigger a failover first"));
+    assert_eq!(steps.asked(), ["read the monitor"]);
+
+    let steps = Scripted::listed_as(MonitorListing::Standby { serving: true });
+    assert!(confirm_failed_drop(&steps, ForcedDrop::Never, unanswered())
+        .await
+        .is_err());
+    assert_eq!(steps.asked(), ["read the monitor"]);
+
+    // Its container may still run: the registration stays.
+    let steps = Scripted {
+        stops: false,
+        ..Scripted::listed_as(MonitorListing::Standby { serving: true })
+    };
+    let failure = confirm_failed_drop(&steps, ForcedDrop::OnceStopped, unanswered())
+        .await
+        .unwrap_err();
+    assert!(failure.to_string().contains("worker did not answer"));
+    assert_eq!(steps.asked(), ["read the monitor", "stop"]);
+
+    // The forced drop fails, or is refused by a policy changed meanwhile.
+    for forced in [(|| failed("no answer")) as fn() -> _, refused] {
+        let steps = Scripted {
+            forced: Some(forced),
+            ..Scripted::listed_as(MonitorListing::Standby { serving: true })
+        };
+        assert!(
+            confirm_failed_drop(&steps, ForcedDrop::OnceStopped, unanswered())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            steps.asked(),
+            ["read the monitor", "stop", "force the drop"]
+        );
+    }
+}
+
+/// A container recorded on a lost node is back with its node, its member
+/// perhaps still registered. It goes only once the monitor does not list it.
+#[tokio::test]
+async fn a_recorded_container_waits_for_the_monitor_too() {
+    let steps = Scripted::listed_as(MonitorListing::Absent);
+    assert_eq!(drop_orphan(&steps).await, Ok(()));
+    assert_eq!(steps.asked(), ["read the monitor"]);
+
+    for listing in [
+        MonitorListing::Unreadable("connection refused".into()),
+        MonitorListing::Primary,
+    ] {
+        let steps = Scripted::listed_as(listing);
+        assert!(drop_orphan(&steps).await.is_err());
+        assert_eq!(steps.asked(), ["read the monitor"]);
+    }
+
+    let steps = Scripted::listed_as(MonitorListing::Standby { serving: true });
+    assert_eq!(drop_orphan(&steps).await, Ok(()));
+    assert_eq!(steps.asked(), ["read the monitor", "drop"]);
+
+    let steps = Scripted {
+        graceful: Some(|| failed("timed out")),
+        forced: Some(|| failed("timed out")),
+        ..Scripted::listed_as(MonitorListing::Standby { serving: true })
+    };
+    assert!(drop_orphan(&steps).await.is_err());
+    assert_eq!(
+        steps.asked(),
+        [
+            "read the monitor",
+            "drop",
+            "read the monitor",
+            "stop",
+            "force the drop"
+        ]
+    );
+}
+
+#[test]
+fn a_member_is_listed_under_either_of_its_names() {
+    let names = ["cluster-member-3".to_string(), "node-3".to_string()];
+    let listing = |rows, error: Option<&str>| {
+        listing_in(
+            &ClusterHealthReport {
+                configured_standbys: 1,
+                checked_at: Utc::now(),
+                monitor_response_ms: 5,
+                monitor_error: error.map(str::to_string),
+                members: rows,
+                down_members: Vec::new(),
+                data_members: Vec::new(),
+                primary_app_access: None,
+                primary_refusal: None,
+            },
+            &names,
+        )
+    };
+    let primary = cluster_member_health("cluster-member-1", "primary");
+    for name in &names {
+        assert_eq!(
+            listing(
+                vec![primary.clone(), cluster_member_health(name, "secondary")],
+                None
+            ),
+            MonitorListing::Standby { serving: true }
+        );
+        assert_eq!(
+            listing(vec![cluster_member_health(name, "wait_primary")], None),
+            MonitorListing::Primary
+        );
+    }
+    // Applying settings, or letting a standby join, a primary still takes
+    // writes: it is no standby to drop.
+    for state in [
+        "single",
+        "primary",
+        "wait_primary",
+        "join_primary",
+        "apply_settings",
+    ] {
+        assert_eq!(
+            listing(vec![cluster_member_health(&names[0], state)], None),
+            MonitorListing::Primary,
+            "{state}"
+        );
+    }
+    let mut silent = cluster_member_health(&names[0], "secondary");
+    silent.health = 0;
+    silent.seconds_since_report = 600;
+    assert_eq!(
+        listing(vec![primary.clone(), silent], None),
+        MonitorListing::Standby { serving: false }
+    );
+    assert_eq!(listing(vec![primary], None), MonitorListing::Absent);
+    assert_eq!(
+        listing(Vec::new(), Some("timed out")),
+        MonitorListing::Unreadable("timed out".to_string())
+    );
+}
+
+/// Only words about the node itself say it is not listed. A monitor
+/// container without `pg_autoctl`, or whose database is missing, says "not
+/// found" and "does not exist" too, with the member still registered.
+#[test]
+fn only_a_missing_node_reads_as_absent() {
+    let node = "postgres-orders-2";
+    for absent in [
+        "15:02:11 812 ERROR Failed to find the node to remove on the monitor",
+        "ERROR: node \"postgres-orders-2\" not found in formation \"default\"",
+        "ERROR: node 'postgres-orders-2' does not exist",
+    ] {
+        assert!(drop_output_says_absent(node, absent), "{absent}");
+    }
+    for failure in [
+        "exec: \"pg_autoctl\": executable file not found in $PATH",
+        "sh: 1: exec: pg_autoctl: not found",
+        "FATAL: database \"pg_auto_failover\" does not exist",
+        "dropping \"postgres-orders-2\"\nFATAL: role \"autoctl_node\" does not exist",
+        "Failed to connect to \"postgres://autoctl_node@monitor:5432/pg_auto_failover\"",
+        "pg_autoctl drop node timed out",
+    ] {
+        assert!(!drop_output_says_absent(node, failure), "{failure}");
+    }
+}
+
+/// CodeRabbit on #2306: while a monitor that answered still lists the member,
+/// the removal keeps its row for a retry. A member whose data is within reach
+/// is kept whether the monitor answered or not. Only a first removal of a
+/// member out of reach, with the monitor down from the start, may end without
+/// its answer: nothing is deleted then.
+#[test]
+fn a_removal_keeps_the_member_until_its_drop_is_confirmed() {
+    let not_dropped = || Err(unanswered());
+    let kept = MemberContainer::Kept("still there".to_string());
+    let (orphaned, no_daemon) = (MemberContainer::Orphaned, MemberContainer::NoLocalDaemon);
+    for (container, readable, retried) in [
+        (&kept, true, false),
+        (&kept, false, false),
+        (&kept, false, true),
+        (&orphaned, true, false),
+        (&orphaned, false, true),
+        (&no_daemon, true, false),
+        (&no_daemon, false, false),
+        (&no_daemon, false, true),
+    ] {
+        assert!(
+            removal_not_confirmed(&not_dropped(), container, readable, retried)
+                .is_some_and(|reason| reason.contains("timed out")),
+            "{container:?} {readable} {retried}"
+        );
+    }
+    assert_eq!(
+        removal_not_confirmed(&not_dropped(), &orphaned, false, false),
+        None
+    );
+    let dropped = Ok(DroppedFromMonitor(()));
+    assert_eq!(removal_not_confirmed(&dropped, &kept, true, true), None);
+}
+
+/// The worker that runs both the monitor and member 8 of cluster 7.
+struct Cluster {
+    worker: TestWorker,
+    service: external_services::Model,
+    monitor: service_members::Model,
+    member: service_members::Model,
+}
+
+/// What one admitted removal did.
+#[derive(Debug)]
+struct Ran {
+    result: Result<ClusterMemberRemoval, ExternalServiceError>,
+    asked: Vec<String>,
+    row_deleted: bool,
+    status_given_back: bool,
+}
+
+impl Cluster {
+    async fn on_a_worker_answering(
+        answer: impl Fn(&str) -> (&'static str, &'static str) + Send + 'static,
+    ) -> Self {
+        let mut service = encrypted_service_model(7, serde_json::json!({}));
+        service.topology = "cluster".to_string();
+        let mut monitor = service_member_model(1, 0, "monitor");
+        monitor.node_id = Some(3);
+        let mut member = service_member_model(8, 3, "replica");
+        member.node_id = Some(3);
+        Self {
+            worker: TestWorker::answering(answer).await,
+            service,
+            monitor,
+            member,
+        }
+    }
+
+    /// The worker's address and the authority that signed its certificate.
+    fn client_reads(&self, mock: MockDatabase) -> MockDatabase {
+        mock.append_query_results([vec![self.worker.node.clone()]])
+            .append_query_results([vec![self.worker.settings.clone()]])
+    }
+
+    /// Carry out the removal of member 8, whose drop asks the worker `drops`
+    /// times. The monitor itself cannot be read here (no server is running),
+    /// so nothing but a drop's own answer can confirm it.
+    async fn remove(&self, drops: usize, already_admitted: bool, readable: bool) -> Ran {
+        self.remove_writing(drops, already_admitted, readable, &[Some(1); 3])
+            .await
+    }
+
+    /// [`Self::remove`], its writes changing that many rows, or failing.
+    async fn remove_writing(
+        &self,
+        drops: usize,
+        already_admitted: bool,
+        readable: bool,
+        writes: &[Option<u64>],
+    ) -> Ran {
+        let node = || vec![self.worker.node.clone()];
+        let mut mock = MockDatabase::new(DatabaseBackend::Postgres);
+        for _ in 0..drops {
+            mock = mock
+                .append_query_results([vec![self.monitor.clone(), self.member.clone()]])
+                // Whether the monitor's node is lost.
+                .append_query_results([node()]);
+            mock = self.client_reads(mock);
+        }
+        // Whether the member's own node is lost.
+        mock = self.client_reads(mock.append_query_results([node()]));
+        for write in writes {
+            mock = match write {
+                Some(rows_affected) => mock.append_exec_results([MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: *rows_affected,
+                }]),
+                None => mock.append_exec_errors([sea_orm::DbErr::Custom("reset".to_string())]),
+            };
+        }
+        let db = Arc::new(mock.into_connection());
+        let manager = mock_service_manager_with_db(db.clone());
+        let held = HeldRemoval {
+            standing: None,
+            monitor_readable: Some(readable),
+            already_admitted,
+            status_before: "running".to_string(),
+            marked_at: "2026-01-02T03:04:05.678901Z".parse().unwrap(),
+        };
+        let result = manager
+            .carry_out_removal(&self.service, &self.member, &held, false, readable)
+            .await;
+        drop(manager);
+        let statements: Vec<String> = Arc::try_unwrap(db)
+            .expect("database released")
+            .into_transaction_log()
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .map(|statement| statement.sql.clone())
+            .collect();
+        let did = |verb: &str| {
+            statements
+                .iter()
+                .any(|sql| sql.starts_with(&format!("{verb} \"service_members\"")))
+        };
+        Ran {
+            result,
+            asked: self.worker.asked(),
+            row_deleted: did("DELETE FROM"),
+            status_given_back: did("UPDATE"),
+        }
+    }
+}
+
+/// Dropped: the container and its data go next, then the row.
+#[tokio::test]
+async fn a_dropped_member_is_deleted() {
+    let cluster = Cluster::on_a_worker_answering(|_| DONE).await;
+    let ran = cluster.remove(1, false, true).await;
+    assert!(ran.result.is_ok(), "{ran:?}");
+    assert_eq!(ran.asked, [OPERATION, MEMBER]);
+    assert!(ran.row_deleted);
+}
+
+/// The connection is lost, the command fails, or the worker restarts and
+/// answers nothing: the monitor may still list the member. Neither its
+/// container nor its data is touched and it stays `removing`, whether this is
+/// the first try or the background retry, and whether the monitor answered
+/// when the removal was admitted.
+#[tokio::test]
+async fn a_member_whose_drop_got_no_answer_keeps_its_data() {
+    for answer in [HANGS_UP, FAILED] {
+        for (retried, readable) in [(false, true), (false, false), (true, true), (true, false)] {
+            let cluster = Cluster::on_a_worker_answering(move |_| answer).await;
+            let ran = cluster.remove(2, retried, readable).await;
+            assert!(
+                matches!(
+                    &ran.result,
+                    Err(ExternalServiceError::ClusterMemberRemovalIncomplete { reason, .. })
+                        if reason.contains("its data was not deleted")
+                ),
+                "{ran:?}"
+            );
+            assert_eq!(ran.asked, [OPERATION, OPERATION], "asked for nothing else");
+            assert!(!ran.row_deleted && !ran.status_given_back, "{ran:?}");
+        }
+    }
+}
+
+/// A drop that never answers is given up at its bound, the same way.
+#[tokio::test(start_paused = true)]
+async fn a_member_whose_drop_never_answers_keeps_its_data() {
+    let never = |_| std::future::pending::<Result<MonitorDropOutcome, ExternalServiceError>>();
+    assert!(tokio::time::timeout(
+        MEMBER_GRACEFUL_DROP_TIMEOUT,
+        drop_under_either_name("cluster-member-3", "node-3", never),
+    )
+    .await
+    .is_err());
+
+    // Its worker is gone altogether: nothing listens at its address.
+    let mut cluster = Cluster::on_a_worker_answering(|_| DONE).await;
+    cluster.worker.node.address = "https://127.0.0.1:1".to_string();
+    let ran = cluster.remove(2, false, true).await;
+    assert!(
+        matches!(
+            &ran.result,
+            Err(ExternalServiceError::ClusterMemberRemovalIncomplete { .. })
+        ),
+        "{ran:?}"
+    );
+    assert!(!ran.row_deleted && ran.asked.is_empty(), "{ran:?}");
+}
+
+/// Refused outright: nothing changed, so the member is given its status back,
+/// unless an earlier request had begun removing it.
+#[tokio::test]
+async fn a_refused_removal_deletes_nothing() {
+    for answer in [NO_ROUTE, DENIED] {
+        for retried in [false, true] {
+            let cluster = Cluster::on_a_worker_answering(move |_| answer).await;
+            let ran = cluster.remove(1, retried, true).await;
+            assert!(ran
+                .result
+                .as_ref()
+                .is_err_and(ExternalServiceError::refused_service_operation));
+            assert_eq!(ran.asked, [OPERATION]);
+            assert!(!ran.row_deleted);
+            assert_eq!(ran.status_given_back, !retried);
+        }
+    }
+}
+
+/// The refusal is all that happened, but the member could not be given its
+/// status back. It is still marked for removal, and later removed without
+/// anyone asking again: the answer says so, and does not read as "nothing
+/// happened". A write that fails once is made again.
+#[tokio::test]
+async fn a_refused_removal_that_cannot_be_taken_back_says_so() {
+    for (writes, taken_back) in [
+        (&[None, Some(1)][..], true),
+        (&[None, None, None][..], false),
+        (&[Some(0)][..], false),
+    ] {
+        let cluster = Cluster::on_a_worker_answering(|_| NO_ROUTE).await;
+        let ran = cluster.remove_writing(1, false, true, writes).await;
+        assert_eq!(ran.asked, [OPERATION]);
+        assert!(!ran.row_deleted);
+        match ran.result.unwrap_err() {
+            ExternalServiceError::ServiceOperationUnsupported { .. } => {
+                assert!(taken_back, "{writes:?}")
+            }
+            ExternalServiceError::ClusterMemberRemovalIncomplete { reason, .. } => {
+                assert!(!taken_back, "{writes:?}");
+                assert!(reason.contains("Update the node's agent"), "{reason}");
+                assert!(reason.contains("still marked for removal"), "{reason}");
+            }
+            other => panic!("{writes:?}: {other:?}"),
+        }
+    }
+}
+
+/// The agent does not accept this server's token: asked once, the member
+/// kept as being removed for a retry, its data in place.
+#[tokio::test]
+async fn a_removal_whose_drop_is_rejected_asks_once_and_keeps_the_data() {
+    const BAD_TOKEN: (&str, &str) = (
+        "401 Unauthorized",
+        r#"{"success":false,"data":null,"error":"invalid token"}"#,
+    );
+    let cluster = Cluster::on_a_worker_answering(|_| BAD_TOKEN).await;
+    let ran = cluster.remove(1, false, true).await;
+    assert!(
+        matches!(
+            &ran.result,
+            Err(ExternalServiceError::ClusterMemberRemovalIncomplete { reason, .. })
+                if reason.contains("its data was not deleted")
+        ),
+        "{ran:?}"
+    );
+    assert_eq!(ran.asked, [OPERATION]);
+    assert!(!ran.row_deleted && !ran.status_given_back, "{ran:?}");
+}
+
+/// The first name's drop is lost, then the older name's is refused. The
+/// monitor may have run the first one, so the member is not given back as a
+/// healthy one: it stays `removing`, its data in place.
+#[tokio::test]
+async fn a_refusal_after_a_lost_answer_keeps_the_member_removing() {
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    let cluster = Cluster::on_a_worker_answering(move |_| {
+        match asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            0 => HANGS_UP,
+            _ => DENIED,
+        }
+    })
+    .await;
+    let ran = cluster.remove(2, false, true).await;
+    assert!(ran
+        .result
+        .as_ref()
+        .is_err_and(ExternalServiceError::refused_service_operation));
+    assert_eq!(ran.asked, [OPERATION, OPERATION]);
+    assert!(!ran.row_deleted && !ran.status_given_back, "{ran:?}");
+}
+
+/// The monitor dropped the member and the worker then failed halfway through
+/// deleting it: the row stays, and the retry finds the member already dropped
+/// and deletes what is left.
+#[tokio::test]
+async fn a_failure_while_deleting_is_finished_by_the_retry() {
+    for answer in [HANGS_UP, FAILED] {
+        let cluster = Cluster::on_a_worker_answering(
+            move |path| if path == OPERATION { DONE } else { answer },
+        )
+        .await;
+        let ran = cluster.remove(1, false, true).await;
+        assert!(
+            matches!(
+                &ran.result,
+                Err(ExternalServiceError::ClusterMemberRemovalIncomplete { reason, .. })
+                    if reason.contains("could not be removed")
+            ),
+            "{ran:?}"
+        );
+        assert_eq!(ran.asked, [OPERATION, MEMBER]);
+        assert!(!ran.row_deleted && !ran.status_given_back, "{ran:?}");
+    }
+
+    const ABSENT: (&str, &str) = (
+        "200 OK",
+        r#"{"success":true,"data":{"exit_code":1,"stdout":"","stderr":"Failed to find the node to remove on the monitor"},"error":null}"#,
+    );
+    let cluster = Cluster::on_a_worker_answering(|path| match path {
+        OPERATION => ABSENT,
+        _ => DONE,
+    })
+    .await;
+    let ran = cluster.remove(2, true, true).await;
+    assert!(ran.result.is_ok(), "{ran:?}");
+    assert_eq!(ran.asked, [OPERATION, OPERATION, MEMBER]);
+    assert!(ran.row_deleted);
+}
+
+/// Stopping before a forced drop never removes anything. A container that is
+/// already gone counts as stopped; one that may still run does not.
+#[tokio::test]
+async fn a_member_is_stopped_without_removing_it() {
+    const RUNNING: (&str, &str) = (
+        "200 OK",
+        r#"{"success":true,"data":{"container_name":"cluster-member-3","container_id":"c3","running":true,"health":null},"error":null}"#,
+    );
+    const MISSING: (&str, &str) = (
+        "200 OK",
+        r#"{"success":true,"data":{"container_name":"cluster-member-3","container_id":null,"running":false,"health":null},"error":null}"#,
+    );
+    const STOPPED: (&str, &str) = (
+        "200 OK",
+        r#"{"success":true,"data":"stopped","error":null}"#,
+    );
+    for (stop, status, stopped) in [
+        (STOPPED, RUNNING, true),
+        (FAILED, MISSING, true),
+        (FAILED, RUNNING, false),
+        (FAILED, FAILED, false),
+        (HANGS_UP, HANGS_UP, false),
+    ] {
+        let cluster =
+            Cluster::on_a_worker_answering(
+                move |path| {
+                    if path.starts_with(STOP) {
+                        stop
+                    } else {
+                        status
+                    }
+                },
+            )
+            .await;
+        let mut mock = MockDatabase::new(DatabaseBackend::Postgres);
+        for _ in 0..2 {
+            mock = cluster.client_reads(mock);
+        }
+        let manager = mock_service_manager_with_db(Arc::new(mock.into_connection()));
+        let steps = MemberDrop::of_member(&manager, &cluster.service, &cluster.member);
+        assert_eq!(steps.stop_container().await.is_ok(), stopped);
+        let asked = cluster.worker.asked();
+        assert!(asked[0].starts_with(STOP), "{asked:?}");
+        assert!(asked[1..]
+            .iter()
+            .all(|path| path == &format!("{MEMBER}/status")));
+    }
+}
+
+/// A second removal of a member while the first still runs is turned away
+/// before it does anything.
+#[tokio::test]
+async fn overlapping_removals_of_a_member_never_both_act() {
+    let mut service = encrypted_service_model(7, serde_json::json!({}));
+    service.topology = "cluster".to_string();
+    let member = service_member_model(8, 3, "replica");
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![service.clone()]])
+            .append_query_results([vec![member]])
+            .into_connection(),
+    );
+    let manager = mock_service_manager_with_db(db.clone());
+    let first = manager.member_removal_locks.for_service(8).await;
+    let _running = first.lock().await;
+    let error = manager.remove_cluster_member(7, 8).await.unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            ExternalServiceError::ClusterMemberRemovalIncomplete { member_id: 8, reason, .. }
+                if reason == "another request is already removing it"
+        ),
+        "{error:?}"
+    );
+    drop(manager);
+    let log = Arc::try_unwrap(db)
+        .expect("database released")
+        .into_transaction_log();
+    assert_eq!(log.len(), 2, "only the service and member lookups ran");
+}
+
+/// A removal that read the member before another one finished it stops at the
+/// hold: the container name may already belong to a new member.
+#[tokio::test]
+async fn a_removal_of_a_member_already_gone_stops_at_the_hold() {
+    let mut service = encrypted_service_model(7, serde_json::json!({}));
+    service.topology = "cluster".to_string();
+    let member = service_member_model(8, 3, "replica");
+    let replacement = service_member_model(9, 3, "replica");
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![service]])
+            .append_query_results([vec![replacement]])
+            .into_connection(),
+    );
+    let manager = mock_service_manager_with_db(db);
+    let quorum = RemovalQuorum {
+        lost_replacement: None,
+        member_out_of_quorum: true,
+        not_protecting: HashSet::new(),
+        protecting: None,
+        vouched: HashSet::new(),
+    };
+    let error = manager
+        .hold_member_for_removal(7, &member, &quorum)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ExternalServiceError::ClusterMemberNotFound {
+                service_id: 7,
+                member_id: 8
+            }
+        ),
+        "{error:?}"
+    );
+}
+
+/// With the monitor down nothing tells the primary from a standby: every data
+/// member is stored as `replica`. A member whose node is reachable is refused,
+/// first try or retry, before it is marked and before its worker, which would
+/// still run the drop, is asked for anything.
+#[tokio::test]
+async fn a_reachable_member_is_not_removed_while_the_monitor_is_down() {
+    let health = |monitor_error: Option<&str>| ClusterHealthReport {
+        configured_standbys: 2,
+        checked_at: Utc::now(),
+        monitor_response_ms: 5,
+        monitor_error: monitor_error.map(str::to_string),
+        members: match monitor_error {
+            None => vec![cluster_member_health("cluster-member-3", "primary")],
+            Some(_) => Vec::new(),
+        },
+        down_members: Vec::new(),
+        data_members: Vec::new(),
+        primary_app_access: None,
+        primary_refusal: None,
+    };
+    for status in ["running", MEMBER_REMOVING_STATUS] {
+        let mut cluster = Cluster::on_a_worker_answering(|_| DONE).await;
+        cluster.member.status = status.to_string();
+        // The member is the real primary, which only an answer shows.
+        let is_primary = |error| {
+            super::super::super::lost_members::standing_of(&cluster.member, false, &health(error))
+                .live_primary
+        };
+        assert_eq!(cluster.member.role, "replica");
+        assert!(is_primary(None) && !is_primary(Some("connection refused")));
+
+        // The worker's agent answers; nothing listens at the monitor's port.
+        cluster.worker.node.private_address = "127.0.0.1".to_string();
+        cluster.monitor.port = Some(1);
+        let service = || [vec![cluster.service.clone()]];
+        let members = || [vec![cluster.monitor.clone(), cluster.member.clone()]];
+        let node = || [vec![cluster.worker.node.clone()]];
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(service())
+                .append_query_results([vec![cluster.member.clone()]])
+                // The request's own read: the monitor's member, node and
+                // credentials, then the members, their nodes and this one's.
+                .append_query_results(members())
+                .append_query_results(node())
+                .append_query_results(service())
+                .append_query_results(members())
+                .append_query_results(node())
+                .append_query_results(node())
+                // The read that decides, the same way.
+                .append_query_results(service())
+                .append_query_results(members())
+                .append_query_results(members())
+                .append_query_results(node())
+                .append_query_results(service())
+                .append_query_results(node())
+                .append_query_results(node())
+                .into_connection(),
+        );
+        let manager = mock_service_manager_with_db(db.clone());
+        let error = manager.remove_cluster_member(7, 8).await.unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                ExternalServiceError::ClusterMemberRemovalNeedsMonitor {
+                    service_id: 7,
+                    member_id: 8,
+                    container_name,
+                    reason,
+                } if container_name == "cluster-member-3" && reason.contains("127.0.0.1:1")
+            ),
+            "{status}: {error:?}"
+        );
+        assert!(cluster.worker.asked().is_empty(), "the drop was not sent");
+        drop(manager);
+        let log = Arc::try_unwrap(db)
+            .expect("database released")
+            .into_transaction_log();
+        assert!(
+            log.iter()
+                .flat_map(|transaction| transaction.statements())
+                .all(|statement| statement.sql.starts_with("SELECT")),
+            "nothing was changed: {log:?}"
+        );
+    }
+}

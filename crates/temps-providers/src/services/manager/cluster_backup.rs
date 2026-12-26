@@ -214,9 +214,10 @@ impl ExternalServiceManager {
     ) -> Result<external_service_backups::Model, ExternalServiceError> {
         let service_id = record.service_id;
         let push = async {
-            // A lost answer leaves it open which settings the primary has.
-            // Writing them again is harmless and settles it; a refusal or a
-            // rejected request is an answer already.
+            // A worker's lost answer leaves it open which settings the primary
+            // has. Writing them again is harmless and settles it. A refusal or
+            // a rejected request is an answer already, and so is this server's
+            // own Docker saying it cannot run the write.
             let (exit_code, _stdout, stderr) = PRIMARY_SETTINGS_RETRY
                 .retry_if(
                     || {
@@ -226,13 +227,7 @@ impl ExternalServiceManager {
                             walg_settings,
                         )
                     },
-                    |error| {
-                        !error.refused_service_operation()
-                            && !matches!(
-                                error,
-                                ExternalServiceError::ServiceOperationRejected { .. }
-                            )
-                    },
+                    |error| primary.node_id.is_some() && !error.answered_without_running(),
                 )
                 .await
                 .map_err(|error| member_operation_error(primary, error))?;
@@ -795,6 +790,19 @@ mod tests {
                 .await;
             assert_eq!(result.is_ok(), pushed, "{result:?}");
             assert_eq!(worker.asked(), vec![OPERATION; answers.len()]);
+            // The write is repeated on the primary until it is answered, then
+            // comes the standby's, and the push last.
+            let answered = answers.iter().take_while(|a| **a == HANGS_UP).count() + 1;
+            let order: Vec<(String, String)> =
+                std::iter::repeat_n(("write_walg_settings", "pg-1"), answered)
+                    .chain([
+                        ("write_walg_settings", "pg-2"),
+                        ("push_cluster_base_backup", "pg-1"),
+                    ])
+                    .take(answers.len())
+                    .map(|(operation, container)| (operation.to_string(), container.to_string()))
+                    .collect();
+            assert_eq!(worker.operations(), order);
             drop(manager);
             let marked_failed = std::sync::Arc::try_unwrap(db)
                 .expect("the manager released the database")
@@ -808,6 +816,39 @@ mod tests {
                 });
             assert_eq!(marked_failed, !pushed);
         }
+    }
+
+    /// A primary on this server whose Docker cannot run the write has said so:
+    /// it is not asked again, and nothing is pushed.
+    #[tokio::test(start_paused = true)]
+    async fn a_local_docker_that_cannot_write_the_settings_is_asked_once() {
+        use crate::services::test_support::{control_plane_manager_with_db, service_member_info};
+        use sea_orm::{DatabaseBackend, MockDatabase};
+
+        let db = std::sync::Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![running_backup()]])
+                .into_connection(),
+        );
+        // It has no Docker at all.
+        let manager = control_plane_manager_with_db(db);
+        let primary = service_member_info(1, "pg-1", "primary", "running");
+        let started = tokio::time::Instant::now();
+        let error = manager
+            .push_cluster_base_backup(
+                std::slice::from_ref(&primary),
+                &primary,
+                &walg_settings(),
+                running_backup(),
+            )
+            .await
+            .expect_err("there is no Docker to write with");
+        assert!(
+            matches!(&error, ExternalServiceError::DockerUnavailable(_)),
+            "{error:?}"
+        );
+        // A retry would have waited first.
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
     }
 
     /// Settings no `walg.env` can hold are refused before a backup is

@@ -29,8 +29,8 @@ pub(crate) const DONE: (&str, &str) = (
 /// An agent that hangs up without answering what it was asked.
 pub(crate) const HANGS_UP: (&str, &str) = ("", "");
 
-/// The path of the one HTTP/1 request on `stream`, read to its end.
-async fn read_request(stream: &mut (impl AsyncReadExt + Unpin)) -> String {
+/// The path and body of the one HTTP/1 request on `stream`, read to its end.
+async fn read_request(stream: &mut (impl AsyncReadExt + Unpin)) -> (String, Vec<u8>) {
     let mut request = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
@@ -47,7 +47,8 @@ async fn read_request(stream: &mut (impl AsyncReadExt + Unpin)) -> String {
             .map(|value| value.trim().parse().unwrap())
             .unwrap_or_default();
         if request.len() >= end + 4 + length {
-            return head.split(' ').nth(1).unwrap().to_string();
+            let path = head.split(' ').nth(1).unwrap().to_string();
+            return (path, request.split_off(end + 4));
         }
     }
 }
@@ -58,6 +59,7 @@ pub(crate) struct TestWorker {
     /// The settings row holding the CA the worker's certificate is from.
     pub settings: settings::Model,
     asked: Arc<Mutex<Vec<String>>>,
+    operations: Arc<Mutex<Vec<(String, String)>>>,
     agent: tokio::task::JoinHandle<()>,
 }
 
@@ -101,10 +103,24 @@ impl TestWorker {
         let address = listener.local_addr().unwrap();
         let asked = Arc::new(Mutex::new(Vec::new()));
         let paths = asked.clone();
+        let operations = Arc::new(Mutex::new(Vec::new()));
+        let named = operations.clone();
+        let (private_key, public_key) = temps_core::worker_ingress::generate_ingress_key().unwrap();
         let agent = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let mut stream = acceptor.accept(stream).await.unwrap();
-                let path = read_request(&mut stream).await;
+                let (path, body) = read_request(&mut stream).await;
+                if path == OPERATION {
+                    let request =
+                        temps_core::sealed_request::open_request(&private_key, &path, &body)
+                            .unwrap();
+                    let request: serde_json::Value = serde_json::from_slice(&request).unwrap();
+                    let text = |value: &serde_json::Value| value.as_str().unwrap().to_string();
+                    named.lock().unwrap().push((
+                        text(&request["operation"]["name"]),
+                        text(&request["container_name"]),
+                    ));
+                }
                 let (status, body) = if path == EXEC {
                     (
                         "200 OK",
@@ -140,15 +156,12 @@ impl TestWorker {
         let mut node = nodes_test_model(3);
         node.address = format!("https://{address}");
         node.token_encrypted = Some(encryption.encrypt_string("node-token").unwrap());
-        node.edge_public_key = Some(
-            temps_core::worker_ingress::generate_ingress_key()
-                .unwrap()
-                .1,
-        );
+        node.edge_public_key = Some(public_key);
         Self {
             node,
             settings,
             asked,
+            operations,
             agent,
         }
     }
@@ -156,6 +169,11 @@ impl TestWorker {
     /// The paths the agent was asked for, in order.
     pub fn asked(&self) -> Vec<String> {
         self.asked.lock().unwrap().clone()
+    }
+
+    /// The operations it was asked to run, each with its container, in order.
+    pub fn operations(&self) -> Vec<(String, String)> {
+        self.operations.lock().unwrap().clone()
     }
 }
 
