@@ -285,7 +285,15 @@ pub fn build_router(
         .route(
             temps_service_protocol::SERVICE_OPERATION_PATH,
             post(service_handlers::operation::service_operation)
-                .layer(axum::Extension(exec_gate.clone())),
+                .layer(axum::Extension(exec_gate.clone()))
+                // This path is also `/agent/services/{name}` of a service whose
+                // container is called `operation`, which has to stay removable.
+                .delete(|state| {
+                    service_handlers::remove_service(
+                        state,
+                        axum::extract::Path("operation".to_string()),
+                    )
+                }),
         )
         // ADR-055 Phase 4: databases created from their workload spec.
         .route(
@@ -2578,6 +2586,29 @@ pub(crate) mod tests {
             request = request.header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"));
         }
         request.body(axum::body::Body::from(body)).unwrap()
+    }
+
+    /// The operation route shares its path with a service whose container is
+    /// called `operation`: removing that service still reaches the removal.
+    #[tokio::test]
+    async fn a_service_called_operation_can_still_be_removed() {
+        use tower::ServiceExt;
+        let token = test_agent_config(false).token;
+        let mut answers = Vec::new();
+        for name in ["operation", "orders"] {
+            let request = axum::http::Request::delete(format!("/agent/services/{name}"))
+                .header("authorization", format!("Bearer {token}"))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = sealed_test_app(None).oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            answers.push((status, body));
+        }
+        assert_ne!(answers[0].0, axum::http::StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(answers[0], answers[1]);
     }
 
     #[tokio::test]

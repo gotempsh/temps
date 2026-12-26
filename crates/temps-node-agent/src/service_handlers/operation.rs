@@ -492,40 +492,55 @@ mod tests {
         let suffix = uuid::Uuid::new_v4().simple().to_string();
         let service = format!("agent-operation-{}", &suffix[..12]);
         let other = format!("{service}-other");
-        for (name, labels) in [
-            (&service, service_labels(&service)),
-            (&other, HashMap::new()),
-        ] {
-            docker
-                .create_container(
-                    Some(CreateContainerOptionsBuilder::new().name(name).build()),
-                    ContainerCreateBody {
-                        image: Some(IMAGE.to_string()),
-                        cmd: Some(vec!["sleep".to_string(), "120".to_string()]),
-                        labels: Some(labels),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .expect("create a test container");
-            docker
-                .start_container(name, None::<StartContainerOptions>)
-                .await
-                .expect("start a test container");
-        }
+        // On a task of its own: whatever fails or panics in it, the containers it
+        // created are removed before the test ends.
+        let ran = tokio::spawn({
+            let (docker, service, other) = (docker.clone(), service.clone(), other.clone());
+            async move {
+                for (name, labels) in [
+                    (&service, service_labels(&service)),
+                    (&other, HashMap::new()),
+                ] {
+                    docker
+                        .create_container(
+                            Some(CreateContainerOptionsBuilder::new().name(name).build()),
+                            ContainerCreateBody {
+                                image: Some(IMAGE.to_string()),
+                                cmd: Some(vec!["sleep".to_string(), "120".to_string()]),
+                                labels: Some(labels),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .expect("create a test container");
+                    docker
+                        .start_container(name, None::<StartContainerOptions>)
+                        .await
+                        .expect("start a test container");
+                }
 
-        let check = || json!({"name": "check_backup_tools", "tools": "wal_g"});
-        let served = call(app(docker.clone(), true), &service, check()).await;
-        let refused = call(app(docker.clone(), true), &other, check()).await;
-        let unrestricted = call(app(docker.clone(), false), &other, check()).await;
+                let check = || json!({"name": "check_backup_tools", "tools": "wal_g"});
+                let served = call(app(docker.clone(), true), &service, check()).await;
+                let refused = call(app(docker.clone(), true), &other, check()).await;
+                let unrestricted = call(app(docker.clone(), false), &other, check()).await;
+                (served, refused, unrestricted)
+            }
+        })
+        .await;
+        let mut left_behind = Vec::new();
         for name in [&service, &other] {
-            let _ = docker
-                .remove_container(
-                    name,
-                    Some(RemoveContainerOptionsBuilder::new().force(true).build()),
-                )
-                .await;
+            let options = RemoveContainerOptionsBuilder::new().force(true).build();
+            match docker.remove_container(name, Some(options)).await {
+                // Not created: the setup failed before it.
+                Ok(())
+                | Err(bollard::errors::Error::DockerResponseServerError {
+                    status_code: 404, ..
+                }) => {}
+                Err(error) => left_behind.push(format!("{name}: {error}")),
+            }
         }
+        let (served, refused, unrestricted) = ran.expect("the operations ran");
+        assert!(left_behind.is_empty(), "not removed: {left_behind:?}");
 
         // The image has no wal-g: the command ran and said so.
         for (status, body) in [served, unrestricted] {
