@@ -1421,13 +1421,30 @@ impl AgentExecutor {
                     .get_all_available_mcps(config.project_id, &mcp_slugs)
                     .await?;
 
-                for def in &mcp_defs {
+                for def in &mcp_defs.ready {
                     merged.insert(def.slug.clone(), def.config.clone());
+                }
+                for skipped in &mcp_defs.unavailable {
+                    self.run_service
+                        .append_log(
+                            run_id,
+                            "error",
+                            &format!(
+                                "MCP server '{}' is unavailable, so the agent runs without it: {}",
+                                skipped.slug, skipped.reason
+                            ),
+                            None,
+                        )
+                        .await?;
                 }
 
                 // Warn about unresolved slugs
-                let resolved: std::collections::HashSet<&str> =
-                    mcp_defs.iter().map(|d| d.slug.as_str()).collect();
+                let resolved: std::collections::HashSet<&str> = mcp_defs
+                    .ready
+                    .iter()
+                    .map(|d| d.slug.as_str())
+                    .chain(mcp_defs.unavailable.iter().map(|d| d.slug.as_str()))
+                    .collect();
                 for slug in &mcp_slugs {
                     if !resolved.contains(slug.as_str()) {
                         self.run_service
