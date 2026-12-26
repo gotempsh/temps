@@ -519,6 +519,45 @@ async fn a_deployment_never_takes_the_database_of_another_live_environment() {
     check(held_by(Some(20)), 21).await.unwrap();
 }
 
+/// The first deployment read the previous credential and is still building
+/// when a second one, after the switch, moves the database.
+#[tokio::test]
+async fn a_switch_waits_for_a_first_deployment_on_its_way() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    fixture
+        .sql(
+            "INSERT INTO postgres_login_handovers
+                (service_id, environment_id, database_name, previous_login, current_login, switched_at)
+             VALUES (4, 20, 'shop', '00000000-0000-0000-0000-000000000001',
+                '00000000-0000-0000-0000-000000000002', now() - interval '10 minutes');
+             INSERT INTO deployments
+                (id, project_id, environment_id, slug, state, metadata, created_at, updated_at)
+             VALUES
+                (100, 10, 20, 'first', 'pending', '{}', now() - interval '1 hour', now()),
+                (101, 10, 20, 'second', 'running', '{}', now(), now()),
+                (102, 10, 21, 'other', 'running', '{}', now() - interval '1 hour', now());",
+        )
+        .await;
+    for (state, settled) in [
+        ("pending", 0),
+        ("running", 0),
+        ("deploying", 0),
+        ("built", 0),
+        ("ready", 0),
+        ("failed", 1),
+        ("cancelled", 1),
+    ] {
+        fixture
+            .sql(&format!(
+                "UPDATE deployments SET state = '{state}' WHERE id = 100"
+            ))
+            .await;
+        assert_eq!(fixture.settled().await, settled, "{state}");
+    }
+}
+
 /// Environment 21 was deployed while the project shared one database, which
 /// is now environment 20's own: 21's container still uses it.
 #[tokio::test]

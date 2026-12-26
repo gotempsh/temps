@@ -44,7 +44,8 @@ const SETTLE_INTERVAL: Duration = Duration::from_secs(60);
 const SETTLE_BATCH: usize = 50;
 
 /// Switches no running container depends on any more: the environment serves
-/// a deployment created after the switch (or serves nothing), and every
+/// a deployment created after the switch (or serves nothing, and none from
+/// before is still on its way), and every
 /// container of an earlier one is gone. A deployment reads its credentials
 /// after it is created, so a later one cannot hold the previous login. A
 /// container being removed is marked as deleted before it stops. So is one on
@@ -59,7 +60,13 @@ const SETTLED_HANDOVERS: &str = "
     SELECT h.* FROM postgres_login_handovers h
     LEFT JOIN environments e ON e.id = h.environment_id
     WHERE (
-        e.id IS NULL OR e.deleted_at IS NOT NULL OR e.current_deployment_id IS NULL OR EXISTS (
+        e.id IS NULL OR e.deleted_at IS NOT NULL OR (
+            e.current_deployment_id IS NULL AND NOT EXISTS (
+                SELECT 1 FROM deployments d
+                WHERE d.environment_id = e.id AND d.created_at <= h.switched_at
+                  AND d.state IN ('pending', 'running', 'deploying', 'built', 'ready')
+            )
+        ) OR EXISTS (
             SELECT 1 FROM deployments d
             WHERE d.id = e.current_deployment_id AND d.created_at > h.switched_at
         )
