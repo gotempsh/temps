@@ -783,7 +783,13 @@ async fn a_login_that_is_kept_after_all_ends_the_access_of_the_one_before() {
         for _ in 0..2 {
             fixture
                 .manager
-                .keep_postgres_login((4, 20, "shop".into()), own, &siblings, Some(switched_at))
+                .keep_postgres_login(
+                    (4, 20, "shop".into()),
+                    own,
+                    &siblings,
+                    &[],
+                    Some(switched_at),
+                )
                 .await
                 .unwrap();
         }
@@ -802,6 +808,61 @@ async fn a_login_that_is_kept_after_all_ends_the_access_of_the_one_before() {
         assert_eq!(logins(21).0, own);
         fixture.sql("DELETE FROM postgres_login_handovers").await;
     }
+}
+
+/// A backup made during a switch brings the previous login's access back, after
+/// Temps ended it and forgot the switch.
+#[tokio::test]
+async fn access_that_a_restored_backup_brings_back_is_ended_again() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let (project, own) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    let siblings = [RecordedPostgresLogin {
+        id: project,
+        environment_id: None,
+    }];
+    let deploy = |still_in: Vec<String>| {
+        let siblings = &siblings;
+        let manager = &fixture.manager;
+        async move {
+            manager
+                .keep_postgres_login((4, 20, "shop".into()), own, siblings, &still_in, None)
+                .await
+                .unwrap()
+        }
+    };
+    let recorded = || async {
+        handovers::Entity::find()
+            .filter(handovers::Column::DatabaseName.eq("shop"))
+            .all(fixture.db.as_ref())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.previous_login, row.current_login))
+            .collect::<Vec<_>>()
+    };
+    // Nobody but a login of this project is touched.
+    deploy(vec![]).await;
+    deploy(vec![ProjectLoginAccess::role_name(Uuid::from_u128(9))]).await;
+    assert!(recorded().await.is_empty());
+    // Another database still being handed over explains it.
+    fixture
+        .sql(&format!(
+            "INSERT INTO postgres_login_handovers
+                (service_id, environment_id, database_name, previous_login, current_login, switched_at)
+             VALUES (4, 20, 'other', '{project}', '{own}', now())"
+        ))
+        .await;
+    let member = vec![ProjectLoginAccess::role_name(project)];
+    deploy(member.clone()).await;
+    assert!(recorded().await.is_empty());
+    fixture.sql("DELETE FROM postgres_login_handovers").await;
+    for _ in 0..2 {
+        deploy(member.clone()).await;
+        assert_eq!(recorded().await, [(project, Some(own))]);
+    }
+    assert_eq!(fixture.settled().await, 1);
 }
 
 /// PostgreSQL has one login in the other, for the whole server. Undoing the

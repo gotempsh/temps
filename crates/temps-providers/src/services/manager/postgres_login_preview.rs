@@ -994,6 +994,7 @@ mod tests {
                 version,
                 managed_hba,
                 owners: Default::default(),
+                members: Default::default(),
                 templates: Vec::new(),
             })
         };

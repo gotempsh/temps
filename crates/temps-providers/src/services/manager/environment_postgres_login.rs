@@ -673,7 +673,7 @@ impl ExternalServiceManager {
                 None => sibling.environment_id == Some(environment_id),
             })
             .collect();
-        let owner = if siblings.is_empty() {
+        let server = if siblings.is_empty() {
             None
         } else {
             let target = self.postgres_admin_target(service, parameters).await?;
@@ -685,20 +685,32 @@ impl ExternalServiceManager {
                     &server_preview_sql(&[database]),
                 )
                 .await?;
-            previous_login(server.owners.get(database).map(String::as_str), &siblings)
-                .map(|previous| (previous, target))
+            Some((server, target))
         };
-        let Some((previous, target)) = owner else {
-            if let Some(login) = login {
-                self.keep_postgres_login(
-                    (service.id, environment_id, database.to_string()),
-                    login,
-                    &siblings,
-                    switched_at,
-                )
-                .await?;
+        let owner = server
+            .as_ref()
+            .and_then(|(server, _)| server.owners.get(database))
+            .map(String::as_str);
+        let (previous, target) = match (previous_login(owner, &siblings), &server) {
+            (Some(previous), Some((_, target))) => (previous, target),
+            (_, server) => {
+                if let Some(login) = login {
+                    let still_in = server
+                        .as_ref()
+                        .and_then(|(server, _)| server.members.get(database))
+                        .filter(|_| owner == Some(ProjectLoginAccess::role_name(login).as_str()))
+                        .map_or(&[][..], Vec::as_slice);
+                    self.keep_postgres_login(
+                        (service.id, environment_id, database.to_string()),
+                        login,
+                        &siblings,
+                        still_in,
+                        switched_at,
+                    )
+                    .await?;
+                }
+                return Ok(());
             }
-            return Ok(());
         };
         self.check_previous_login(previous, service.id, database, (project_id, environment_id))
             .await?;
@@ -744,7 +756,7 @@ impl ExternalServiceManager {
             // The second time takes along what the running version created
             // while the first was at work.
             for _ in 0..2 {
-                self.run_as_postgres_admin(service.id, &target, database, &statements)
+                self.run_as_postgres_admin(service.id, target, database, &statements)
                     .await?;
             }
         }
@@ -761,20 +773,50 @@ impl ExternalServiceManager {
     /// `login` was given up and is used again, before that settled or because
     /// the move to the other login failed. The login it had the database from
     /// may still be in it, so that access is ended in place of its own.
+    ///
+    /// Without a record, no login should be in `login`. One of `still_in` that
+    /// is came back with a backup from the time of a switch, and is recorded to
+    /// be ended like then.
     async fn keep_postgres_login(
         &self,
         key: (i32, i32, String),
         login: Uuid,
         siblings: &[RecordedPostgresLogin],
+        still_in: &[String],
         switched_at: Option<DateTime<Utc>>,
     ) -> Result<(), ExternalServiceError> {
-        let Some(given_up) = handovers::Entity::find_by_id(key)
+        let switched_at = switched_at.unwrap_or(DateTime::UNIX_EPOCH);
+        let Some(given_up) = handovers::Entity::find_by_id(key.clone())
             .one(self.db.as_ref())
             .await?
-            .filter(|handover| handover.previous_login == login)
         else {
+            let (service_id, environment_id, database) = key;
+            for sibling in siblings {
+                if !still_in.contains(&ProjectLoginAccess::role_name(sibling.id))
+                    || self
+                        .logins_share_another_database(service_id, &database, sibling.id, login)
+                        .await?
+                {
+                    continue;
+                }
+                handovers::Entity::insert(handovers::ActiveModel {
+                    service_id: Set(service_id),
+                    environment_id: Set(environment_id),
+                    database_name: Set(database),
+                    previous_login: Set(sibling.id),
+                    current_login: Set(Some(login)),
+                    switched_at: Set(switched_at),
+                    recorded_at: Set(Utc::now()),
+                })
+                .exec(self.db.as_ref())
+                .await?;
+                break;
+            }
             return Ok(());
         };
+        if given_up.previous_login != login {
+            return Ok(());
+        }
         let former = given_up.current_login.or_else(|| {
             siblings
                 .iter()
@@ -786,7 +828,7 @@ impl ExternalServiceManager {
                 let mut handover = given_up.into_active_model();
                 handover.previous_login = Set(former);
                 handover.current_login = Set(Some(login));
-                handover.switched_at = Set(switched_at.unwrap_or(DateTime::UNIX_EPOCH));
+                handover.switched_at = Set(switched_at);
                 handover.recorded_at = Set(Utc::now());
                 handover.update(self.db.as_ref()).await?;
             }

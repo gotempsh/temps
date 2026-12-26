@@ -268,8 +268,10 @@ $membership$;"#
 #[cfg(test)]
 mod tests {
     use super::super::project_login::{project_login_identity_command, ProjectLoginServer};
+    use super::super::project_login_preview::{server_preview_sql, ServerPreview};
     use super::*;
     use bollard::Docker;
+    use std::collections::HashMap;
     use std::time::Duration;
     use temps_providers_core::externalsvc::exec_util::run_exec_as;
     use temps_test_containers::TestContainerExt;
@@ -442,6 +444,19 @@ mod tests {
         server.deploy(production, "shop_production").await;
         let new_app = server.app(production, "shop_production").await.unwrap();
         assert_eq!(rows(&new_app, "meanwhile").await, 0);
+        let members = || async {
+            let read = server_preview_sql(&["shop_production", "shop_preview"]);
+            let view: serde_json::Value = admin.query_one(&read, &[]).await.unwrap().get(0);
+            let view: ServerPreview = serde_json::from_value(view).unwrap();
+            view.members
+        };
+        assert_eq!(
+            members().await,
+            HashMap::from([(
+                "shop_production".to_string(),
+                vec![ProjectLoginAccess::role_name(project)]
+            )])
+        );
         // Another environment deploys with the shared login meanwhile.
         server.deploy(project, "shop_preview").await;
 
@@ -496,6 +511,7 @@ mod tests {
         );
         admin.batch_execute(&settle).await.unwrap();
         admin.batch_execute(&settle).await.unwrap();
+        assert!(members().await.is_empty());
         assert_eq!(rows(&new_app, "late").await, 2);
         let defaults = "SELECT count(*) FROM pg_default_acl";
         let left: i64 = admin.query_one(defaults, &[]).await.unwrap().get(0);
