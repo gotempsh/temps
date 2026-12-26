@@ -97,6 +97,10 @@ async fn the_rule_stops_a_key_from_handing_out_access_only() {
             key.clone(),
         ),
         (
+            SensitiveAction::WidenDefaultDeploymentApiAccess,
+            key.clone(),
+        ),
+        (
             SensitiveAction::PublishEnvironmentHosts { connector_id: None },
             key.clone(),
         ),
@@ -215,6 +219,7 @@ async fn actions_added_with_the_rule_ask_only_while_it_is_on() {
         },
         SensitiveAction::CreateNodeToken,
         SensitiveAction::AllowDeploymentApiAccess { project_id: 3 },
+        SensitiveAction::WidenDefaultDeploymentApiAccess,
     ] {
         for rule in [None, Some(false)] {
             for enrolled in [true, false] {

@@ -434,6 +434,7 @@ fn action_assurance(action: &SensitiveAction) -> ActionAssurance {
         | SensitiveAction::WidenDeploymentToken { .. }
         | SensitiveAction::CreateNodeToken
         | SensitiveAction::AllowDeploymentApiAccess { .. }
+        | SensitiveAction::WidenDefaultDeploymentApiAccess
         | SensitiveAction::ChangeConsoleAccess
         | SensitiveAction::RelaxSignInRules
         | SensitiveAction::RetentionRetroactiveApply { .. }
