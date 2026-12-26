@@ -80,6 +80,7 @@ impl BackupEngine for PostgresPgDumpEngine {
             .ok_or_else(|| BackupError::PermanentFailure {
                 reason: format!("service {} not found", service_id),
             })?;
+        let settings = v2_common::open_service_settings(&service, &deps.encryption_service)?;
 
         let (s3_source, s3_client) = v2_common::load_and_build_s3_client(
             deps.db.as_ref(),
@@ -107,12 +108,8 @@ impl BackupEngine for PostgresPgDumpEngine {
             "PostgresPgDumpEngine: starting dump",
         );
 
-        // ── Decode service config ────────────────────────────────────────────
-        let config_json = deps
-            .encryption_service
-            .decrypt_string(service.config.as_deref().unwrap_or("{}"))
-            .unwrap_or_else(|_| "{}".to_string());
-        let mut pg = load_postgres_params(&config_json);
+        // ── Client image ─────────────────────────────────────────────────────
+        let mut pg = load_postgres_params(&settings);
         pg.docker_image = super::image_pull::ensure_image_pulled_v2(&pg.docker_image, ENGINE_KEY)
             .await?
             .into_reference();
@@ -221,8 +218,7 @@ struct PgParams {
     docker_image: String,
 }
 
-fn load_postgres_params(config_json: &str) -> PgParams {
-    let params: Value = serde_json::from_str(config_json).unwrap_or_else(|_| json!({}));
+fn load_postgres_params(params: &Value) -> PgParams {
     PgParams {
         username: params
             .get("username")
@@ -254,7 +250,7 @@ mod tests {
 
     #[test]
     fn pgdump_spec_streams_and_is_attempt_scoped() {
-        let pg = load_postgres_params(r#"{"username":"u","password":"p","database":"d"}"#);
+        let pg = load_postgres_params(&json!({"username": "u", "password": "p", "database": "d"}));
 
         let spec = pgdump_spec("b-uuid", 9, "orders", &pg);
         let retry_spec = pgdump_spec("b-uuid", 9, "orders", &pg);

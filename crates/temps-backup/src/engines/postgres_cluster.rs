@@ -114,6 +114,18 @@ impl BackupEngine for PostgresClusterEngine {
 
         let service_id = v2_common::require_i32_param(&ctx.params, "service_id")?;
         let s3_source_id = v2_common::require_i32_param(&ctx.params, "s3_source_id")?;
+
+        // ── Service ──────────────────────────────────────────────────────────
+        let service = temps_entities::external_services::Entity::find_by_id(service_id)
+            .one(deps.db.as_ref())
+            .await
+            .map_err(|e| BackupError::Failed {
+                reason: format!("db error loading service {}: {}", service_id, e),
+            })?
+            .ok_or_else(|| BackupError::PermanentFailure {
+                reason: format!("service {} not found", service_id),
+            })?;
+        let settings = v2_common::open_service_settings(&service, &deps.encryption_service)?;
         let backup_uuid = v2_common::load_backup_uuid(deps.db.as_ref(), backup_id).await?;
 
         // ── Locate the cluster primary ───────────────────────────────────────
@@ -148,17 +160,7 @@ impl BackupEngine for PostgresClusterEngine {
             "PostgresClusterEngine: primary located",
         );
 
-        // ── Service + S3 source ──────────────────────────────────────────────
-        let service = temps_entities::external_services::Entity::find_by_id(service_id)
-            .one(deps.db.as_ref())
-            .await
-            .map_err(|e| BackupError::Failed {
-                reason: format!("db error loading service {}: {}", service_id, e),
-            })?
-            .ok_or_else(|| BackupError::PermanentFailure {
-                reason: format!("service {} not found", service_id),
-            })?;
-
+        // ── S3 source ────────────────────────────────────────────────────────
         let s3_source = v2_common::load_s3_source(deps.db.as_ref(), s3_source_id).await?;
         let s3_client = v2_common::build_s3_client(
             &s3_source,
@@ -196,6 +198,7 @@ impl BackupEngine for PostgresClusterEngine {
                     &deps,
                     ctx,
                     &service,
+                    &settings,
                     &primary_member,
                     &s3_source,
                     &backup_uuid,
@@ -300,6 +303,7 @@ async fn backup_on_this_host(
     deps: &PostgresClusterDeps,
     ctx: &BackupContext,
     service: &temps_entities::external_services::Model,
+    settings: &Value,
     primary: &ServiceMemberInfo,
     s3_source: &temps_entities::s3_sources::Model,
     backup_uuid: &str,
@@ -343,11 +347,6 @@ async fn backup_on_this_host(
         bucket_path: s3_source.bucket_path.clone(),
         force_path_style: s3_source.effective_path_style(true).force_path_style,
     };
-    let config_json = deps
-        .encryption_service
-        .decrypt_string(service.config.as_deref().unwrap_or("{}"))
-        .unwrap_or_else(|_| "{}".to_string());
-    let parameters: Value = serde_json::from_str(&config_json).unwrap_or(Value::Null);
     cluster_walg_base_backup(
         docker,
         ClusterWalgBaseBackup {
@@ -355,7 +354,7 @@ async fn backup_on_this_host(
             service: service.name.clone(),
             container_name: primary.container_name.clone(),
             pg_port: member_pg_port(primary),
-            login: PostgresLogin::from_parameters(&parameters),
+            login: PostgresLogin::from_parameters(settings),
             s3,
             backup_uuid: backup_uuid.to_string(),
         },

@@ -855,37 +855,13 @@ impl RestoreService {
                     .unwrap_or(Err(()))
                 {
                     // Build an S3 client from the source and probe.
-                    let decrypted_access_key = self
-                        .encryption_service
-                        .decrypt_string(&s3_source.access_key_id)
-                        .ok();
-                    let decrypted_secret_key = self
-                        .encryption_service
-                        .decrypt_string(&s3_source.secret_key)
-                        .ok();
-                    // A source without a session token yields `None` here; a
-                    // decrypt failure is also treated as "no token" on this
-                    // best-effort probe path, exactly like the two keys above.
-                    let decrypted_session_token =
-                        temps_entities::s3_sources::decrypt_session_token(
-                            self.encryption_service.as_ref(),
-                            &s3_source,
-                        )
-                        .ok()
-                        .flatten();
-                    if let (Some(a), Some(s)) = (decrypted_access_key, decrypted_secret_key) {
-                        let creds = S3Credentials {
-                            access_key_id: a,
-                            secret_key: s,
-                            session_token: decrypted_session_token,
-                            region: s3_source.region.clone(),
-                            endpoint: s3_source.endpoint.clone(),
-                            bucket_name: s3_source.bucket_name.clone(),
-                            bucket_path: s3_source.bucket_path.clone(),
-                            force_path_style: s3_source.effective_path_style(true).force_path_style,
-                        };
-                        let client = build_s3_client(&creds);
-                        match resolve_backup_location_from_s3(
+                    match open_s3_credentials(&self.encryption_service, &s3_source) {
+                        Err(error) => {
+                            errors.push(format!("Could not look for backup {backup_uuid}: {error}"))
+                        }
+                        Ok(creds) => {
+                            let client = build_s3_client(&creds);
+                            match resolve_backup_location_from_s3(
                             &client,
                             &s3_source,
                             &target.service_type,
@@ -901,6 +877,7 @@ impl RestoreService {
                             Ok(None) => {}
                             Err(error) => errors.push(format!("Could not locate backup {backup_uuid} on S3 source {s3_source_id}: {error}")),
 
+                        }
                         }
                     }
                 }
@@ -2897,6 +2874,37 @@ async fn record_restored_login(
         });
     }
     Ok(())
+}
+
+/// The credentials of `source`. Fails if any of them does not open, the
+/// session token included: a request without it would be refused by the store,
+/// which reads like a missing backup.
+fn open_s3_credentials(
+    enc: &temps_core::EncryptionService,
+    source: &temps_entities::s3_sources::Model,
+) -> Result<S3Credentials, String> {
+    let unopened = |field: &str, error: String| {
+        format!(
+            "the stored {field} of S3 source {} ('{}') does not open with this server's \
+             encryption key: {error}",
+            source.id, source.name
+        )
+    };
+    let open = |field: &str, value: &str| {
+        enc.decrypt_string(value)
+            .map_err(|e| unopened(field, e.to_string()))
+    };
+    Ok(S3Credentials {
+        access_key_id: open("access key", &source.access_key_id)?,
+        secret_key: open("secret key", &source.secret_key)?,
+        session_token: temps_entities::s3_sources::decrypt_session_token(enc, source)
+            .map_err(|e| unopened("session token", e.to_string()))?,
+        region: source.region.clone(),
+        endpoint: source.endpoint.clone(),
+        bucket_name: source.bucket_name.clone(),
+        bucket_path: source.bucket_path.clone(),
+        force_path_style: source.effective_path_style(true).force_path_style,
+    })
 }
 
 /// The login a resumed worker restore patches its target to: the one
@@ -9871,6 +9879,89 @@ mod tests {
             dns_registry,
         ));
         RestoreService::new(db, mgr, enc)
+    }
+
+    /// The check of a restore whose backup has to be looked up says that the
+    /// stored login of the storage does not open, not that there is no backup.
+    #[tokio::test]
+    async fn a_restore_check_says_that_the_storage_login_does_not_open() {
+        let enc = |key: &str| Arc::new(EncryptionService::new(&key.repeat(32)).unwrap());
+        let (this_server, another) = (enc("0a"), enc("0b"));
+        let sealed = |by: &EncryptionService, value: &str| by.encrypt_string(value).unwrap();
+        // One of the three does not open, in turn.
+        for unopened in ["access key", "secret key", "session token"] {
+            let by = |field: &str| {
+                if field == unopened {
+                    &another
+                } else {
+                    &this_server
+                }
+            };
+            let source = temps_entities::s3_sources::Model {
+                id: 3,
+                name: "offsite".to_string(),
+                backing_service_id: None,
+                bucket_name: "backups".to_string(),
+                region: "us-east-1".to_string(),
+                endpoint: Some("http://127.0.0.1:9".to_string()),
+                bucket_path: String::new(),
+                access_key_id: sealed(by("access key"), "access"),
+                secret_key: sealed(by("secret key"), "secret"),
+                session_token: Some(sealed(by("session token"), "session")),
+                credentials_expire_at: None,
+                force_path_style: Some(true),
+                is_default: false,
+                managed_by_cloud: false,
+                lifecycle_reconcile_failed_at: None,
+                lifecycle_reconcile_generation: 0,
+                worker_credentials: "scoped".to_string(),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            };
+            let mut backup = tracked_backup(41);
+            backup.s3_location = String::new();
+            backup.metadata =
+                serde_json::json!({"service_name": "cache", "service_type": "redis"}).to_string();
+            let mut service = crashed_run_service();
+            service.service_type = "redis".to_string();
+            let db = Arc::new(
+                sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                    .append_query_results([vec![service]])
+                    .append_query_results([vec![backup]])
+                    .append_query_results([Vec::<(
+                        temps_entities::external_service_backups::Model,
+                        Option<temps_entities::external_services::Model>,
+                    )>::new()])
+                    .append_query_results([vec![source]])
+                    .append_query_results(vec![
+                        Vec::<temps_entities::external_service_backups::Model>::new();
+                        4
+                    ])
+                    .into_connection(),
+            );
+            let handle = Arc::new(temps_core::DockerHandle::disabled(
+                temps_core::PROFILE_CONTROL_PLANE,
+                temps_core::CONTROL_PLANE_DOCKER_REASON,
+            ));
+            let mgr = Arc::new(temps_providers::ExternalServiceManager::new_with_handle(
+                db.clone(),
+                this_server.clone(),
+                handle,
+                false,
+                Arc::new(temps_providers::DnsRegistry::new(db.clone())),
+            ));
+            let plan = RestoreService::new(db, mgr, this_server.clone())
+                .plan_restore(1, BackupSelector::Id(41), RestoreRequestMode::InPlace)
+                .await
+                .unwrap();
+            let expected =
+                format!("the stored {unopened} of S3 source 3 ('offsite') does not open");
+            assert!(
+                plan.errors.iter().any(|error| error.contains(&expected)),
+                "{unopened}: {:?}",
+                plan.errors
+            );
+        }
     }
 
     /// The restore page of a database on a worker node, read from a server
