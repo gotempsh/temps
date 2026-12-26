@@ -231,15 +231,14 @@ impl VaultKeyProvider {
         struct Answer {
             ciphertext: String,
         }
-        let answer: Answer = self
-            .transit(
-                "encrypt",
-                &Request {
-                    plaintext,
-                    associated_data: BASE64.encode(associated_data),
-                },
-            )
-            .await?;
+        let request = Request {
+            plaintext,
+            associated_data: BASE64.encode(associated_data),
+        };
+        let answer: Answer = match self.transit("encrypt", &request).await? {
+            Answered::Yes(answer) => answer,
+            Answered::No(status) => return Err(self.refusal("encrypt", status)),
+        };
         if !answer.ciphertext.starts_with("vault:v") {
             return Err(unusable("the encrypted key has another format"));
         }
@@ -250,7 +249,7 @@ impl VaultKeyProvider {
         &self,
         ciphertext: &str,
         associated_data: &[u8],
-    ) -> Result<Zeroizing<String>, KeyProviderError> {
+    ) -> Result<Answered<Zeroizing<String>>, KeyProviderError> {
         #[derive(Serialize)]
         struct Request<'a> {
             ciphertext: &'a str,
@@ -260,16 +259,14 @@ impl VaultKeyProvider {
         struct Answer {
             plaintext: Zeroizing<String>,
         }
-        let answer: Answer = self
-            .transit(
-                "decrypt",
-                &Request {
-                    ciphertext,
-                    associated_data: BASE64.encode(associated_data),
-                },
-            )
-            .await?;
-        Ok(answer.plaintext)
+        let request = Request {
+            ciphertext,
+            associated_data: BASE64.encode(associated_data),
+        };
+        Ok(match self.transit::<Answer>("decrypt", &request).await? {
+            Answered::Yes(answer) => Answered::Yes(answer.plaintext),
+            Answered::No(status) => Answered::No(status),
+        })
     }
 
     /// `operation` with the transit key. A token that stopped working is
@@ -278,7 +275,7 @@ impl VaultKeyProvider {
         &self,
         operation: &str,
         body: &(impl Serialize + Sync),
-    ) -> Result<T, KeyProviderError> {
+    ) -> Result<Answered<T>, KeyProviderError> {
         #[derive(Deserialize)]
         struct Answer<T> {
             data: T,
@@ -286,17 +283,23 @@ impl VaultKeyProvider {
         let path = format!("{}/{operation}/{}", self.mount, self.key);
         let token = self.token().await?;
         let mut status = match self.call(&path, Some(&token), body).await? {
-            Answered::Yes(Answer { data }) => return Ok(data),
+            Answered::Yes(Answer { data }) => return Ok(Answered::Yes(data)),
             Answered::No(status) => status,
         };
         if status == StatusCode::FORBIDDEN && self.forget(&token).await {
             let token = self.token().await?;
             status = match self.call(&path, Some(&token), body).await? {
-                Answered::Yes(Answer { data }) => return Ok(data),
+                Answered::Yes(Answer { data }) => return Ok(Answered::Yes(data)),
                 Answered::No(status) => status,
             };
         }
-        Err(refused(match status {
+        Ok(Answered::No(status))
+    }
+
+    /// Why `operation` was refused, from the status alone.
+    fn refusal(&self, operation: &str, status: StatusCode) -> KeyProviderError {
+        let path = format!("{}/{operation}/{}", self.mount, self.key);
+        refused(match status {
             StatusCode::FORBIDDEN => format!(
                 "the credential is not accepted, or its policy does not allow 'update' on {path}"
             ),
@@ -311,7 +314,7 @@ impl VaultKeyProvider {
                  this, or the wrapped key belongs to another key or installation",
                 status.as_u16()
             ),
-        }))
+        })
     }
 
     async fn token(&self) -> Result<Zeroizing<String>, KeyProviderError> {
@@ -501,10 +504,12 @@ impl KeyProvider for VaultKeyProvider {
         // has none, would ignore it without a word.
         let mut other = bound_to;
         other.push(b'x');
-        match self.decrypt(&ciphertext, &other).await {
-            Err(KeyProviderError::Refused { .. }) => Ok(WrappedKey::new(ciphertext)),
-            Err(error) => Err(error),
-            Ok(_) => Err(unusable(format!(
+        match self.decrypt(&ciphertext, &other).await? {
+            // What transit answers when a value does not open. Any other refusal
+            // is about the credential or the path and shows nothing.
+            Answered::No(StatusCode::BAD_REQUEST) => Ok(WrappedKey::new(ciphertext)),
+            Answered::No(status) => Err(self.refusal("decrypt", status)),
+            Answered::Yes(_) => Err(unusable(format!(
                 "{} does not bind what it encrypts to its associated data: use a transit key of \
                  type aes256-gcm96 on a release that supports 'associated_data'",
                 self.key_ref
@@ -517,9 +522,11 @@ impl KeyProvider for VaultKeyProvider {
         wrapped: &WrappedKey,
         binding: &KeyBinding,
     ) -> Result<DataKey, KeyProviderError> {
-        let plaintext = self
-            .decrypt(wrapped.as_str(), &binding.associated_data())
-            .await?;
+        let bound_to = binding.associated_data();
+        let plaintext = match self.decrypt(wrapped.as_str(), &bound_to).await? {
+            Answered::Yes(plaintext) => plaintext,
+            Answered::No(status) => return Err(self.refusal("decrypt", status)),
+        };
         let not_a_key = || unusable("what it decrypted is not a data key");
         let bytes = Zeroizing::new(BASE64.decode(&*plaintext).map_err(|_| not_a_key())?);
         let key = <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| not_a_key())?;
@@ -950,6 +957,36 @@ mod tests {
         let (provider, _directory) = with_token(&server.uri());
         let error = provider.wrap(&key, &binding("k1")).await.err().unwrap();
         assert!(error.to_string().contains("aes256-gcm96"), "{error}");
+    }
+
+    /// Such a refusal does not come from the binding, so it proves nothing.
+    #[tokio::test]
+    async fn a_refusal_for_another_reason_does_not_show_that_a_key_is_bound() {
+        for status in [403, 404] {
+            let server = MockServer::start().await;
+            Mock::given(path("/v1/transit/encrypt/temps"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({"data": {"ciphertext": "vault:v1:sealed"}})),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(path("/v1/transit/decrypt/temps"))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+            let (provider, _directory) = with_token(&server.uri());
+            let error = provider
+                .wrap(&DataKey::generate().unwrap(), &binding("k1"))
+                .await
+                .err()
+                .unwrap();
+            assert!(matches!(error, KeyProviderError::Refused { .. }), "{error}");
+            assert!(
+                error.to_string().contains("transit/decrypt/temps"),
+                "{error}"
+            );
+        }
     }
 
     #[tokio::test]

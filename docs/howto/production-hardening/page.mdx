@@ -208,11 +208,11 @@ secret_id_file = "vault-secret-id"
 
 File names are relative to the data directory. With a token instead of an AppRole, leave out `[settings.app_role]` and set `token_file`. Temps reads that file for every request, so whatever renews the token only has to replace the file. The optional settings are `mount` (`transit`), `namespace`, and `mount` in `[settings.app_role]` (`approle`).
 
-4. Run `temps doctor`. Its **Key provider** section asks Vault and says what is missing.
+4. Start Temps. If Vault refuses something, Temps stops and says what. From then on, the **Key provider** section of `temps doctor` asks Vault too.
 
 - The address must start with `https://`, unless Vault runs on the same machine.
 - **Temps does not start while Vault is sealed or unreachable.** It asks again for two minutes and then exits. A server that is running is not affected. On a single server, a restart during an outage of Vault takes your sites down.
-- If the Vault key is lost, so is what it wraps. Include Vault in your backups.
+- Include Vault in your backups. For now, losing its key does not lose the secrets as long as you have `encryption_key`: remove `key-provider.toml`, and Temps starts with that file again.
 
 ---
 
