@@ -5,7 +5,7 @@
 //! and its audit record.
 
 use axum::http::StatusCode;
-use temps_config::AppSettings;
+use temps_config::{AppSettings, SecuritySettingValues};
 use temps_core::{
     error_builder::ErrorBuilder, problemdetails::Problem, AuditContext, AuditLogger, AuditOperation,
 };
@@ -20,8 +20,8 @@ pub(crate) struct SecondFactorRules {
     second_factor_awaits_administrator: bool,
 }
 
-impl From<&AppSettings> for SecondFactorRules {
-    fn from(settings: &AppSettings) -> Self {
+impl From<SecuritySettingValues> for SecondFactorRules {
+    fn from(settings: SecuritySettingValues) -> Self {
         Self {
             require_mfa_for_all_users: settings.require_mfa_for_all_users,
             require_mfa_for_admins: settings.require_mfa_for_admins,

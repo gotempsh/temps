@@ -139,6 +139,16 @@ impl AppSettings {
             stored.second_factor_awaits_administrator && !self.require_mfa_for_sensitive_actions;
     }
 
+    /// Leave the rule on where these settings were read while it still waited
+    /// and it is on in `stored` by now. Such a save is about something else and
+    /// would turn the rule off without anybody asking. The settings API never
+    /// gets here with one: it compares what it read with the stored settings.
+    pub fn keep_started_second_factor_rule(&mut self, stored: &Self) {
+        self.require_mfa_for_sensitive_actions |= self.second_factor_awaits_administrator
+            && !stored.second_factor_awaits_administrator
+            && stored.require_mfa_for_sensitive_actions;
+    }
+
     /// Whether somebody needs a second factor to sign in.
     pub fn requires_mfa(&self, is_admin: bool) -> bool {
         self.require_mfa_for_all_users || (self.require_mfa_for_admins && is_admin)

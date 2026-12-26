@@ -163,6 +163,17 @@ mod tests {
         )
     }
 
+    fn config_service(db: &TestDatabase) -> crate::ConfigService {
+        let config = crate::ServerConfig::new(
+            "127.0.0.1:3000".to_string(),
+            "postgresql://test".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+        crate::ConfigService::new(std::sync::Arc::new(config), db.db.clone())
+    }
+
     async fn turn_on(db: &TestDatabase) -> bool {
         turn_on_awaited_second_factor_rule(db.db.as_ref())
             .await
@@ -205,14 +216,7 @@ mod tests {
     #[tokio::test]
     async fn the_wait_ends_with_a_save_that_says_so() {
         let Some(db) = database().await else { return };
-        let config = crate::ServerConfig::new(
-            "127.0.0.1:3000".to_string(),
-            "postgresql://test".to_string(),
-            None,
-            None,
-        )
-        .unwrap();
-        let service = crate::ConfigService::new(std::sync::Arc::new(config), db.db.clone());
+        let service = config_service(&db);
         let admin = person(&db, "admin", RoleType::Admin, false, false).await;
         assert!(first_account(&db, admin).await);
         let read_before = service.get_settings_uncached().await.unwrap();
@@ -229,6 +233,30 @@ mod tests {
         assert!(!rules(&db).await.2, "saved from an older read");
         person(&db, "admin-with", RoleType::Admin, true, false).await;
         assert!(!turn_on(&db).await);
+        assert!(!rules(&db).await.1);
+    }
+
+    /// A save about something else, prepared before the rule started and stored
+    /// after it, leaves it on. One that has seen it on can turn it off.
+    #[tokio::test]
+    async fn an_older_read_never_turns_the_started_rule_off() {
+        let Some(db) = database().await else { return };
+        let service = config_service(&db);
+        let admin = person(&db, "admin", RoleType::Admin, false, false).await;
+        assert!(first_account(&db, admin).await);
+        let mut read_before = service.get_settings_uncached().await.unwrap();
+        read_before.control_plane_resources.enforce_reservations = true;
+
+        person(&db, "admin-with", RoleType::Admin, true, false).await;
+        assert!(turn_on(&db).await);
+        service.update_settings(read_before).await.unwrap();
+        let on = (Some(NEW_INSTALLATION_SESSION_IDLE_MINUTES), true, false);
+        assert_eq!(rules(&db).await, on);
+
+        let mut off = service.get_settings_uncached().await.unwrap();
+        assert!(off.control_plane_resources.enforce_reservations);
+        off.require_mfa_for_sensitive_actions = false;
+        service.update_settings(off).await.unwrap();
         assert!(!rules(&db).await.1);
     }
 

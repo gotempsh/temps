@@ -4689,8 +4689,6 @@ async fn save_settings(
     };
 
     let body_proxy_cidrs = settings.trusted_proxy_cidrs.clone();
-    let previous_second_factor_rules = SecondFactorRules::from(&stored_settings);
-    let next_second_factor_rules = SecondFactorRules::from(&settings);
     let save = save_settings_recording_security_changes(
         app_state,
         settings,
@@ -4737,8 +4735,8 @@ async fn save_settings(
                     ip_address: Some(metadata.ip_address.clone()),
                     user_agent: metadata.user_agent.clone(),
                 },
-                previous_second_factor_rules,
-                next_second_factor_rules,
+                SecondFactorRules::from(saved.previous_security),
+                SecondFactorRules::from(saved.security),
             )
             .await;
 
@@ -10156,23 +10154,37 @@ mod tests {
         record: Result<(), sea_orm::DbErr>,
         moves: usize,
     ) -> SettingsSave {
+        // No two reads agree while the settings keep changing.
+        let changing = (0..moves * SETTINGS_READS_OF_A_REFUSED_ATTEMPT)
+            .map(|save| AppSettings {
+                external_url: Some(format!("https://save-{save}.example.test")),
+                ..AppSettings::default()
+            })
+            .collect();
+        save_settings_after_reading(payload, record, changing, SETTINGS_READS_BEFORE_RECORD).await
+    }
+
+    /// Save `payload` on a database whose first reads of the settings return
+    /// `first_reads`, and the `other_reads` before the record the defaults.
+    async fn save_settings_after_reading(
+        payload: &'static str,
+        record: Result<(), sea_orm::DbErr>,
+        first_reads: Vec<AppSettings>,
+        other_reads: usize,
+    ) -> SettingsSave {
         use sea_orm::MockExecResult;
         use tower::ServiceExt;
         let now = chrono::Utc::now();
-        let row_with = |external_url: Option<String>| temps_entities::settings::Model {
+        let row_with = |settings: AppSettings| temps_entities::settings::Model {
             id: 1,
-            data: AppSettings {
-                external_url,
-                ..AppSettings::default()
-            }
-            .to_json(),
+            data: settings.to_json(),
             created_at: now,
             updated_at: now,
         };
-        let row = || row_with(None);
-        // No two reads agree while the settings keep changing.
-        let changing = (0..moves * SETTINGS_READS_OF_A_REFUSED_ATTEMPT)
-            .map(|save| vec![row_with(Some(format!("https://save-{save}.example.test")))]);
+        let row = || row_with(AppSettings::default());
+        let changing = first_reads
+            .into_iter()
+            .map(|settings| vec![row_with(settings)]);
         let stored = |last_insert_id| MockExecResult {
             last_insert_id,
             rows_affected: 1,
@@ -10180,7 +10192,7 @@ mod tests {
         let changes_security = payload.contains("require_m");
         let mut db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Sqlite)
             .append_query_results(changing)
-            .append_query_results(vec![vec![row()]; SETTINGS_READS_BEFORE_RECORD])
+            .append_query_results(vec![vec![row()]; other_reads])
             .append_exec_results([stored(1)]);
         if changes_security {
             db = match record {
@@ -10304,6 +10316,40 @@ mod tests {
             .audited
             .iter()
             .any(|(event, _)| event == "SECURITY_SETTINGS_UPDATED"));
+    }
+
+    /// Somebody else says that the rule of a new installation stays off while
+    /// this save, which turns it on, is being prepared. The record starts from
+    /// what the save replaced and not from what it had read.
+    #[tokio::test]
+    async fn the_second_factor_record_starts_from_the_replaced_settings() {
+        let waiting = AppSettings {
+            second_factor_awaits_administrator: true,
+            ..AppSettings::default()
+        };
+        let save = save_settings_after_reading(
+            r#"{"require_mfa_for_sensitive_actions":true}"#,
+            Ok(()),
+            vec![waiting],
+            SETTINGS_READS_BEFORE_RECORD - 1,
+        )
+        .await;
+
+        assert_eq!(save.status, StatusCode::OK, "{}", save.body);
+        let (_, record) = save
+            .audited
+            .iter()
+            .find(|(event, _)| event == "SECOND_FACTOR_RULES_UPDATED")
+            .unwrap_or_else(|| panic!("not recorded: {:?}", save.audited));
+        let record: serde_json::Value = serde_json::from_str(record).unwrap();
+        assert_eq!(
+            record["previous"]["second_factor_awaits_administrator"], false,
+            "{record}"
+        );
+        assert_eq!(
+            record["new"]["require_mfa_for_sensitive_actions"], true,
+            "{record}"
+        );
     }
 
     /// The record is the evidence and the alert. When it cannot be written

@@ -57,9 +57,14 @@ pub(crate) async fn turn_on(state: &AuthState, context: AuditContext) {
                 user_id = context.user_id,
                 "An administrator has a second factor: it is now required before sensitive actions"
             );
+            let user_id = context.user_id;
             let audit = SecondFactorRuleTurnedOnAudit { context };
             if let Err(error) = state.audit_service.create_audit_log(&audit).await {
-                error!("Failed to create the second factor rule audit log: {error}");
+                error!(
+                    user_id,
+                    "Failed to create the audit log of the second factor rule that turned on: \
+                     {error}"
+                );
             }
         }
         Err(error) => error!(
