@@ -70,6 +70,21 @@ describe('writeStream', () => {
     expect(written).toBe(csv.length)
   })
 
+  test('leaves no listener on stdout, whatever fails', async () => {
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 20))
+    const failing = new Writable({ write: (_chunk, _encoding, done) => done(new Error('disk full')) })
+    await expect(writeStream(body(), undefined, failing)).rejects.toThrow('disk full')
+    await settle()
+    expect(failing.listenerCount('error')).toBe(0)
+
+    const working = new PassThrough()
+    await writeStream(body(), undefined, working)
+    expect(working.listenerCount('error')).toBe(0)
+    const broken = new ReadableStream<Uint8Array>({ start: (controller) => controller.error(new Error('connection lost')) })
+    await expect(writeStream(broken, undefined, working)).rejects.toThrow('connection lost')
+    expect(working.listenerCount('error')).toBe(0)
+  })
+
   test('writes to stdout without ending it', async () => {
     const out = new PassThrough()
     const chunks: Buffer[] = []
