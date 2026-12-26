@@ -125,8 +125,17 @@ impl Fixture {
                 .unwrap();
         }
         external_services::Entity::insert(
-            encrypted_service_model(4, serde_json::json!({"username": "postgres"}))
-                .into_active_model(),
+            encrypted_service_model(
+                4,
+                serde_json::json!({
+                    "username": "postgres",
+                    "password": "administrator",
+                    "database": "postgres",
+                    "host": "localhost",
+                    "port": "5432",
+                }),
+            )
+            .into_active_model(),
         )
         .exec(db.as_ref())
         .await

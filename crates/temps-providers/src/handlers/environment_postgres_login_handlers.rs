@@ -475,7 +475,10 @@ mod tests {
                 project_services::Model,
                 Option<external_services::Model>,
             )>::new()])
-            .append_query_results([on()])
+            .append_exec_results([sea_orm::MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
             // Its answer, and the read after it.
             .append_query_results([environment()])
             .append_query_results([on()])
