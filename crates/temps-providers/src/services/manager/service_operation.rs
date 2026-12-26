@@ -58,6 +58,9 @@ pub const MARIADB_PITR_TOOLS_PROBE: &str = "command -v wal-g >/dev/null 2>&1; w=
 /// Longest text parameter accepted: room for a temporary S3 session token,
 /// and all of an operation's within the 128 KiB Linux passes in one argument.
 const MAX_TEXT_BYTES: usize = 16 * 1024;
+/// Longest statement passed to `psql -c`: one argument, with room to spare
+/// below Linux's 128 KiB.
+const MAX_STATEMENT_BYTES: usize = 120 * 1024;
 /// Longest PEM accepted: a certificate chain or a private key.
 const MAX_PEM_BYTES: usize = 64 * 1024;
 /// Most logins a release leaves as members: each is a role name in its
@@ -233,10 +236,21 @@ impl Check {
 }
 
 impl Admin<'_> {
-    fn read(&self, database: &str, sql: &str) -> ServiceOperationCommand {
+    /// `sql`, whose length `parameter` decides, in `database`.
+    fn read(
+        &self,
+        database: &str,
+        parameter: &'static str,
+        sql: &str,
+    ) -> Result<ServiceOperationCommand, ServiceOperationRefusal> {
+        self.check.rule(
+            sql.len() <= MAX_STATEMENT_BYTES,
+            parameter,
+            format!("must not make a statement longer than {MAX_STATEMENT_BYTES} bytes"),
+        )?;
         let (argv, environment) =
             project_login_read_command(self.user, self.password, self.port, database, sql);
-        command(argv, environment, Some("postgres"))
+        Ok(command(argv, environment, Some("postgres")))
     }
 
     /// `sql` in `database`, which it was built for: building it fails only
@@ -257,18 +271,22 @@ impl Admin<'_> {
         databases: &[String],
     ) -> Result<ServiceOperationCommand, ServiceOperationRefusal> {
         // Any name a server can hold, so not the stricter rule of a database
-        // Temps creates. `server_preview_sql` writes each as one string
-        // literal, three times, and all of them into one argument.
+        // Temps creates.
         for name in databases {
             self.check.text("databases", name)?;
         }
-        self.check.rule(
-            databases.iter().map(String::len).sum::<usize>() <= MAX_TEXT_BYTES,
-            "databases",
-            format!("must not exceed {MAX_TEXT_BYTES} bytes in total"),
-        )?;
         let names: Vec<&str> = databases.iter().map(String::as_str).collect();
-        Ok(self.read("postgres", &server_preview_sql(&names)))
+        self.read("postgres", "databases", &server_preview_sql(&names))
+    }
+
+    fn preview_database(
+        &self,
+        database: &str,
+        owner: &str,
+    ) -> Result<ServiceOperationCommand, ServiceOperationRefusal> {
+        self.check.psql_database("database", database)?;
+        self.check.text("owner", owner)?;
+        self.read(database, "owner", &database_preview_sql(owner))
     }
 
     fn install_access(
@@ -570,13 +588,9 @@ pub fn service_operation_command(
             admin_user,
             admin_password,
             port,
-        } => {
-            check.psql_database("database", database)?;
-            check.text("owner", owner)?;
-            check
-                .admin(admin_user, admin_password, *port)?
-                .read(database, &database_preview_sql(owner))
-        }
+        } => check
+            .admin(admin_user, admin_password, *port)?
+            .preview_database(database, owner)?,
         ServiceOperation::HandOverLoginDatabase {
             database,
             previous_login,

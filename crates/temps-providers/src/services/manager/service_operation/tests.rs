@@ -539,11 +539,17 @@ fn values_outside_a_parameters_rule_are_refused_by_name() {
         ("read_postgres_identity", "port", json!(0)),
         ("install_project_login_access", "port", json!(0)),
         ("preview_project_login_server", "port", json!(0)),
-        // Each fits; together they would not fit one argument.
+        // Each name fits; the statement holding them all would not fit one
+        // argument, even when the names themselves are short.
         (
             "preview_project_login_server",
             "databases",
-            json!(["x".repeat(MAX_TEXT_BYTES), "y"]),
+            json!(vec!["a"; 10_000]),
+        ),
+        (
+            "preview_project_login_server",
+            "databases",
+            json!(vec!["'".repeat(MAX_TEXT_BYTES); 2]),
         ),
         ("preview_project_login_database", "port", json!(0)),
         ("hand_over_login_database", "port", json!(0)),
