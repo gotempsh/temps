@@ -693,6 +693,7 @@ pub fn enable_failure_problem(kind: ManagedServiceKind, error: &ExternalServiceE
         | ExternalServiceError::ArchiveSourceDesynced { .. }
         | ExternalServiceError::ParameterValidationFailed { .. }
         | ExternalServiceError::DataSafetyRefusal { .. }
+        | ExternalServiceError::WorkerContainerFixed { .. }
         | ExternalServiceError::ClusterDnsUnavailable { .. }
         | ExternalServiceError::StartFailed { .. }
         | ExternalServiceError::ClusterRestoreFailed { .. }
@@ -740,6 +741,100 @@ pub fn enable_failure_problem(kind: ManagedServiceKind, error: &ExternalServiceE
                 kind.label()
             ))
             .build(),
+    }
+}
+
+/// Turn a failure while updating the KV or Blob service into a response.
+///
+/// A service on a worker node whose container would have to be replaced is a
+/// conflict that explains itself, with nothing changed. The rest is listed so
+/// that a new `ExternalServiceError` has to be given a decision here.
+pub fn update_failure_problem(kind: ManagedServiceKind, error: &ExternalServiceError) -> Problem {
+    match error {
+        ExternalServiceError::WorkerContainerFixed { service_id, .. } => error_builder::conflict()
+            .title("Change Needs A New Container")
+            .detail(error.to_string())
+            .value("error_code", "WORKER_CONTAINER_FIXED")
+            .value("service_id", *service_id)
+            .build(),
+        ExternalServiceError::ServiceResourceConflict { .. }
+        | ExternalServiceError::ServiceNameConflict { .. }
+        | ExternalServiceError::ServiceNameRestoreConflict { .. }
+        | ExternalServiceError::ServiceContainerRestoreConflict { .. }
+        | ExternalServiceError::ServiceContainerConflict { .. }
+        | ExternalServiceError::AmbiguousServiceName { .. }
+        | ExternalServiceError::SandboxNamespaceConflict { .. }
+        | ExternalServiceError::Engine { .. }
+        | ExternalServiceError::SourceRefused(_)
+        | ExternalServiceError::ServiceNotFound { .. }
+        | ExternalServiceError::ServiceNotFoundByName { .. }
+        | ExternalServiceError::ServiceNotFoundBySlug { .. }
+        | ExternalServiceError::ClusterMemberNotFound { .. }
+        | ExternalServiceError::NodeNotFound { .. }
+        | ExternalServiceError::InitializationFailed { .. }
+        | ExternalServiceError::UpgradeRejected { .. }
+        | ExternalServiceError::EncryptionFailed { .. }
+        | ExternalServiceError::DecryptionFailed { .. }
+        | ExternalServiceError::InvalidServiceType { .. }
+        | ExternalServiceError::ServiceNotLinkedToProject { .. }
+        | ExternalServiceError::ServiceClaimDenied { .. }
+        | ExternalServiceError::InvalidDatabaseProvisioning { .. }
+        | ExternalServiceError::ProjectNotFound { .. }
+        | ExternalServiceError::EnvironmentNotFound { .. }
+        | ExternalServiceError::DatabaseError { .. }
+        | ExternalServiceError::MonitorDropNotRecorded { .. }
+        | ExternalServiceError::ArchiveSourceDesynced { .. }
+        | ExternalServiceError::ParameterValidationFailed { .. }
+        | ExternalServiceError::DataSafetyRefusal { .. }
+        | ExternalServiceError::ClusterDnsUnavailable { .. }
+        | ExternalServiceError::StartFailed { .. }
+        | ExternalServiceError::ClusterRestoreFailed { .. }
+        | ExternalServiceError::UpgradeInProgress { .. }
+        | ExternalServiceError::StopFailed { .. }
+        | ExternalServiceError::ClusterMemberProvisioning { .. }
+        | ExternalServiceError::ClusterNotSettled { .. }
+        | ExternalServiceError::ClusterBusy { .. }
+        | ExternalServiceError::SwitchoverRefused { .. }
+        | ExternalServiceError::SwitchoverFailed { .. }
+        | ExternalServiceError::ClusterMemberRemovalIncomplete { .. }
+        | ExternalServiceError::ClusterMemberRemovalUnconfirmed { .. }
+        | ExternalServiceError::ClusterClaimTakenOver { .. }
+        | ExternalServiceError::ClusterClaimUnconfirmed { .. }
+        | ExternalServiceError::LockTimeout { .. }
+        | ExternalServiceError::HealthcheckSettingsBusy { .. }
+        | ExternalServiceError::SettingsRefused(_)
+        | ExternalServiceError::DeletionFailed { .. }
+        | ExternalServiceError::ServiceHasLinkedProjects { .. }
+        | ExternalServiceError::EnvironmentVariableNotFound { .. }
+        | ExternalServiceError::ParameterNotFound { .. }
+        | ExternalServiceError::ParameterNotSensitive { .. }
+        | ExternalServiceError::EncryptedVariableAccessDenied { .. }
+        | ExternalServiceError::DockerError { .. }
+        | ExternalServiceError::DuplicateServiceType { .. }
+        | ExternalServiceError::InternalError { .. }
+        | ExternalServiceError::AgentUnanswered { .. }
+        | ExternalServiceError::NodeBusy { .. }
+        | ExternalServiceError::ServiceNodeLost { .. }
+        | ExternalServiceError::DockerUnavailable { .. }
+        | ExternalServiceError::LocalWorkloadsDisabled { .. }
+        | ExternalServiceError::ControlPlaneAddressRequired { .. }
+        | ExternalServiceError::ControlPlaneMemberUnreachable { .. }
+        | ExternalServiceError::ClusterPortsUnavailable { .. }
+        | ExternalServiceError::ClusterMemberLimitExceeded { .. }
+        | ExternalServiceError::InvalidHealthcheck { .. }
+        | ExternalServiceError::HealthcheckUnsupported { .. }
+        | ExternalServiceError::ContinuousArchiveUnsupported { .. }
+        | ExternalServiceError::HealthcheckDefaultConflictsWithService { .. }
+        | ExternalServiceError::NoSandboxAccessEngine { .. }
+        | ExternalServiceError::SandboxAccessUnsupported { .. } => {
+            error_builder::internal_server_error()
+                .title(format!("Failed to Update {} Service", kind.label()))
+                .detail(format!(
+                    "Could not update the {} service: {error}",
+                    kind.label()
+                ))
+                .build()
+        }
     }
 }
 
@@ -933,6 +1028,33 @@ mod tests {
         assert!(detail.contains("blob.container_name"), "{detail}");
         assert!(detail.contains("/blob/settings"), "{detail}");
         assert!(detail.contains("rustfs-"), "{detail}");
+    }
+
+    #[test]
+    fn an_update_that_needs_a_new_container_on_a_worker_is_a_409() {
+        for kind in [KV, BLOB] {
+            let refused = update_failure_problem(
+                kind,
+                &ExternalServiceError::WorkerContainerFixed {
+                    service_id: 7,
+                    name: "store".to_string(),
+                    node_id: 3,
+                    settings: "docker_image".to_string(),
+                },
+            );
+            assert_eq!(refused.status_code, StatusCode::CONFLICT);
+            assert_eq!(refused.body["error_code"], "WORKER_CONTAINER_FIXED");
+            let detail = refused.body["detail"].as_str().unwrap_or_default();
+            assert!(detail.contains("Nothing was changed"), "{detail}");
+
+            let failed = update_failure_problem(
+                kind,
+                &ExternalServiceError::InternalError {
+                    reason: "no answer".to_string(),
+                },
+            );
+            assert_eq!(failed.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+        }
     }
 
     #[test]

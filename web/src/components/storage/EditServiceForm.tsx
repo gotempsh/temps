@@ -7,6 +7,7 @@ import {
 } from '@/api/client/@tanstack/react-query.gen'
 import { ExternalServiceInfo, ServiceTypeRoute } from '@/api/client/types.gen'
 import { Button } from '@/components/ui/button'
+import { Callout } from '@temps-sdk/ds'
 import {
   Form,
   FormControl,
@@ -43,8 +44,10 @@ import {
 } from './env-overrides'
 import {
   buildUpdateParameters,
+  containerSettingsUnavailableReason,
   envOverridesUnavailableReason,
   formatParameterValue,
+  isParameterEditable,
   refreshParameterInputs,
 } from './edit-service-payload'
 
@@ -76,7 +79,7 @@ export function EditServiceForm({
 
   // Extract and filter parameters array from response
   // Only includes parameters where x-editable is true (excludes immutable parameters)
-  const parameters = useMemo(() => {
+  const listedParameters = useMemo(() => {
     if (!parametersResponse) return undefined
 
     if (Array.isArray(parametersResponse)) return parametersResponse
@@ -133,6 +136,19 @@ export function EditServiceForm({
 
     return undefined
   }, [parametersResponse, currentParameters])
+  // A service on a worker node keeps its container: offer only what can
+  // change without a new one, and say why the rest is missing.
+  const nodeId = service.node_id
+  const containerFixedReason = containerSettingsUnavailableReason({ nodeId })
+  const parameters = useMemo(
+    () =>
+      Array.isArray(listedParameters)
+        ? listedParameters.filter((param) =>
+            isParameterEditable(String(param?.name), { nodeId })
+          )
+        : listedParameters,
+    [listedParameters, nodeId]
+  )
 
   // Container environment overrides: offered when this service type's
   // schema has an `env` parameter (every managed engine except legacy MinIO;
@@ -164,6 +180,7 @@ export function EditServiceForm({
   const envUnavailableReason = envOverridesUnavailableReason({
     topology: service.topology,
     backend: currentParameters?.backend,
+    nodeId,
   })
 
   // Dynamically create the form schema based on parameters
@@ -316,6 +333,10 @@ export function EditServiceForm({
     })
   }
 
+  const nothingToEdit =
+    containerFixedReason !== undefined &&
+    (!Array.isArray(parameters) || parameters.length === 0)
+
   if (isLoadingParameters) {
     return (
       <div className="space-y-4 p-4">
@@ -332,6 +353,9 @@ export function EditServiceForm({
   return (
     <Form {...form}>
       <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-4">
+        {containerFixedReason && (
+          <Callout tone="info">{containerFixedReason}</Callout>
+        )}
         {Array.isArray(parameters) &&
           parameters.map((param) => {
             if (!param || typeof param !== 'object' || !('name' in param)) {
@@ -525,14 +549,16 @@ export function EditServiceForm({
             onClick={onCancel}
             disabled={updateServiceMut.isPending}
           >
-            Cancel
+            {nothingToEdit ? 'Close' : 'Cancel'}
           </Button>
-          <Button
-            type="submit"
-            disabled={updateServiceMut.isPending || !form.formState.isValid}
-          >
-            {updateServiceMut.isPending ? 'Saving…' : 'Save'}
-          </Button>
+          {!nothingToEdit && (
+            <Button
+              type="submit"
+              disabled={updateServiceMut.isPending || !form.formState.isValid}
+            >
+              {updateServiceMut.isPending ? 'Saving…' : 'Save'}
+            </Button>
+          )}
         </div>
       </form>
     </Form>
