@@ -474,12 +474,17 @@ fn split_first_word(line: &str) -> (&str, &str) {
 /// `extractBuilderFlags` reads them: quotes and escapes are removed and a quoted
 /// space does not end a flag. They stop at the first word that is not a flag,
 /// or at a bare `--`.
-fn instruction_flags(mut arguments: &str, escape: char) -> Vec<String> {
+fn instruction_flags(arguments: &str, escape: char) -> Vec<String> {
+    split_instruction_flags(arguments, escape).0
+}
+
+/// [`instruction_flags`], and the arguments after them.
+fn split_instruction_flags(mut arguments: &str, escape: char) -> (Vec<String>, &str) {
     let mut flags = Vec::new();
     loop {
         arguments = arguments.trim_start();
         if !arguments.starts_with("--") {
-            return flags;
+            return (flags, arguments);
         }
         let mut flag = String::new();
         let mut quote = None;
@@ -494,7 +499,7 @@ fn instruction_flags(mut arguments: &str, escape: char) -> Vec<String> {
             }
         }
         if flag == "--" {
-            return flags;
+            return (flags, chars.as_str());
         }
         flags.push(flag);
         arguments = chars.as_str();
