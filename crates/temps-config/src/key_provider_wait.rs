@@ -24,7 +24,8 @@ pub const KEY_PROVIDER_STARTUP_WAIT: Duration = Duration::from_secs(120);
 
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
 const LONGEST_PAUSE: Duration = Duration::from_secs(30);
-/// What the last attempt has at least. With less left, none is made.
+/// What the last attempt has at least. With less left, none is made, except the
+/// first one of a step: an answer that came late leaves time for what follows.
 const LAST_ATTEMPT: Duration = Duration::from_secs(5);
 
 /// The provider stayed away.
@@ -103,7 +104,8 @@ impl KeyProviderWait {
         F: Future<Output = Result<T, E>>,
     {
         let started = Instant::now();
-        let result = self.run_until(started + self.left, provider, call).await;
+        let deadline = started + self.left.max(LAST_ATTEMPT);
+        let result = self.run_until(deadline, provider, call).await;
         self.left = self.left.saturating_sub(started.elapsed());
         result.map_err(|error| match error {
             Stopped::Failed(error) => WaitError::Failed(error),
@@ -275,6 +277,19 @@ mod tests {
             start.elapsed(),
             KEY_PROVIDER_STARTUP_WAIT - LAST_ATTEMPT + Duration::from_secs(1200)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_follows_an_answer_just_in_time_can_still_be_done() {
+        let mut wait = KeyProviderWait::new(KEY_PROVIDER_STARTUP_WAIT);
+        for needs in [KEY_PROVIDER_STARTUP_WAIT, LAST_ATTEMPT] {
+            wait.run("example", || async move {
+                tokio::time::sleep(needs - Duration::from_millis(1)).await;
+                Ok::<_, KeyProviderFileError>(())
+            })
+            .await
+            .expect("it was in time");
+        }
     }
 
     #[tokio::test(start_paused = true)]

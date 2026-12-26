@@ -170,6 +170,11 @@ impl ServerKeys {
     /// Store the derivation key unless there is one, waiting for a provider
     /// that is away.
     pub(crate) async fn ensure_derivation_key(&mut self, keys: &DataKeys) -> anyhow::Result<()> {
+        if self.unopened.is_some() {
+            // Keys that do not open are keys that exist, and the provider was
+            // waited for already.
+            return Ok(());
+        }
         self.wait
             .run(self.chosen.name(), || keys.ensure_derivation_key())
             .await
@@ -458,6 +463,84 @@ mod tests {
 
         // Nothing was replaced: the right key still starts.
         start(&db, KEY, false, &audit).await.expect("it starts");
+    }
+
+    /// Its provider is not there, and nothing after that asks for it again.
+    #[tokio::test]
+    async fn an_operator_can_start_without_the_provider() {
+        struct Away(KeyRef);
+
+        #[async_trait]
+        impl KeyProvider for Away {
+            fn key_ref(&self) -> &KeyRef {
+                &self.0
+            }
+            async fn wrap(
+                &self,
+                _: &DataKey,
+                _: &KeyBinding,
+            ) -> Result<WrappedKey, KeyProviderError> {
+                panic!("nothing new is wrapped")
+            }
+            async fn unwrap(
+                &self,
+                _: &WrappedKey,
+                _: &KeyBinding,
+            ) -> Result<DataKey, KeyProviderError> {
+                Err(KeyProviderError::Unavailable {
+                    provider: "example".to_string(),
+                    reason: "connection refused".to_string(),
+                })
+            }
+        }
+
+        let database = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&format!("{error:#}")) =>
+            {
+                eprintln!("skipping: no test database ({error:#})");
+                return;
+            }
+            Err(error) => panic!("could not migrate a test database: {error:#}"),
+        };
+        let db = database.connection_arc();
+        let encryption = Arc::new(EncryptionService::new(KEY).unwrap());
+        let key_ref = KeyRef::new("example", "one");
+        let there = NamedApart(encryption.local_key_provider(), key_ref.clone());
+        DataKeys::new(db.clone(), encryption.clone(), Arc::new(there))
+            .ensure_derivation_key()
+            .await
+            .unwrap();
+
+        let keys = DataKeys::new(db, encryption, Arc::new(Away(key_ref)));
+        let data_dir = tempfile::tempdir().unwrap();
+        for anyway in [false, true] {
+            let mut server = ServerKeys::new(
+                "temps serve",
+                data_dir.path(),
+                DataKeyArgs {
+                    start_with_unopened_data_keys: anyway,
+                },
+            )
+            .unwrap();
+            server.wait = KeyProviderWait::new(std::time::Duration::ZERO);
+            let opened = server.open(&keys).await;
+            if !anyway {
+                let error = opened.unwrap_err();
+                assert_eq!(exit_code(&error), Some(KEY_PROVIDER_AWAY_EXIT_CODE));
+                continue;
+            }
+            opened.expect("the operator asked for it");
+            server.wait = KeyProviderWait::new(std::time::Duration::ZERO);
+            server
+                .ensure_derivation_key(&keys)
+                .await
+                .expect("nothing is created");
+            let audit = Recorded::default();
+            server.audit(&audit).await;
+            assert_eq!(audit.0.lock().unwrap().len(), 1);
+        }
     }
 
     #[test]
