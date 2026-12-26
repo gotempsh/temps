@@ -856,7 +856,7 @@ async fn the_keys_of_the_release_before_open_before_its_database_is_migrated() {
     for statement in [
         "DROP TABLE encryption_progress",
         "ALTER TABLE encryption_installation DROP COLUMN sealing_from, \
-         DROP COLUMN reencryption_pass, DROP COLUMN reencryption_checked_pass, \
+         DROP COLUMN sealing_began_at, DROP COLUMN reencryption_pass, DROP COLUMN reencryption_checked_pass, \
          DROP COLUMN reencrypted_at, DROP COLUMN checked_at, \
          DROP COLUMN old_format_found, DROP COLUMN old_format_found_at",
         "ALTER TABLE encryption_data_keys DROP COLUMN active_from",
@@ -1003,4 +1003,79 @@ async fn a_missing_active_key_stops_the_start_and_seals_nothing() {
         // Nor can it be started a second time.
         assert!(!keys.start_sealing(Duration::ZERO).await.unwrap());
     }
+}
+
+/// Sealing begins once. A database clock that is set back after that does not
+/// bring the installation key back.
+#[tokio::test]
+async fn new_values_stay_with_the_data_keys_when_the_clock_is_set_back() {
+    let Some(database) = migrated().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let encryption = service(&"a".repeat(64));
+    let keys = local_keys(db.clone(), encryption.clone());
+    keys.ensure_derivation_key().await.unwrap();
+    keys.start_sealing(Duration::ZERO).await.unwrap();
+    keys.open(Unopened::Refuse).await.unwrap();
+    let is_sealed = |value: String| value.starts_with(temps_core::data_keys::DATA_KEY_PREFIX);
+    assert!(is_sealed(encryption.encrypt_string("before").unwrap()));
+
+    // The same as a clock set back by two days, for everything stored.
+    for statement in [
+        "UPDATE encryption_installation SET sealing_from = sealing_from + interval '2 days'",
+        "UPDATE encryption_data_keys SET active_from = active_from + interval '2 days'",
+    ] {
+        database.execute_sql(statement).await.unwrap();
+    }
+    assert!(keys.is_sealing().await.unwrap());
+    let restarted = service(&"a".repeat(64));
+    let keys = local_keys(db.clone(), restarted.clone());
+    keys.open(Unopened::Refuse).await.unwrap();
+    assert!(is_sealed(restarted.encrypt_string("after").unwrap()));
+}
+
+/// The clock ran ahead when data keys were started, and is right again: they start
+/// ten minutes from now, not in two days.
+#[tokio::test]
+async fn a_start_far_ahead_is_moved_to_the_usual_time() {
+    let Some(database) = migrated().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let encryption = service(&"a".repeat(64));
+    // From before data keys: a new installation seals with them at once.
+    let salt = encryption.encrypt_string("salt").unwrap();
+    database
+        .execute_sql(&format!(
+            "INSERT INTO analytics_identity_salts (day, salt) VALUES ('2026-01-01', '{salt}')"
+        ))
+        .await
+        .unwrap();
+    let keys = local_keys(db.clone(), encryption.clone());
+    keys.ensure_derivation_key().await.unwrap();
+    keys.start_sealing(SEALING_DELAY).await.unwrap();
+    for statement in [
+        "UPDATE encryption_installation SET sealing_from = sealing_from + interval '2 days'",
+        "UPDATE encryption_data_keys SET active_from = active_from + interval '2 days' \
+         WHERE active_from IS NOT NULL AND purpose <> 'derivation'",
+    ] {
+        database.execute_sql(statement).await.unwrap();
+    }
+    keys.open(Unopened::Refuse).await.unwrap();
+    assert!(!keys.is_sealing().await.unwrap());
+    let row = db
+        .query_one(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT i.sealing_from BETWEEN now() + interval '9 minutes' \
+                    AND now() + interval '10 minutes' AS moved, \
+                    (SELECT count(*) FROM encryption_data_keys k \
+                     WHERE k.active_from = i.sealing_from) AS keys \
+             FROM encryption_installation i",
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.try_get::<bool>("", "moved").unwrap());
+    assert!(row.try_get::<i64>("", "keys").unwrap() > 0);
 }

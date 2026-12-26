@@ -98,8 +98,10 @@ pub const STEP_UP_TTL_MINUTES: i64 = 5;
 ///
 /// # Always a person with a second factor
 ///
-/// Sealing the stored secrets with data keys ([`SensitiveAction::UseDataKeys`])
-/// cannot be undone, so it needs both whatever the settings say.
+/// Sealing the stored secrets with data keys ([`SensitiveAction::UseDataKeys`]) and
+/// giving up ones that cannot be read
+/// ([`SensitiveAction::GiveUpUnreadableSecrets`]) cannot be undone, so both need
+/// both whatever the settings say.
 ///
 /// # Operators who want the stricter posture
 ///
@@ -475,7 +477,9 @@ fn action_assurance(action: &SensitiveAction) -> ActionAssurance {
         | SensitiveAction::ChangeTailnetPrincipals { .. }
         | SensitiveAction::PublishEnvironmentHosts { .. }
         | SensitiveAction::AllowContainerCapabilities { .. } => ActionAssurance::StepUp,
-        SensitiveAction::UseDataKeys => ActionAssurance::PersonWithSecondFactor,
+        SensitiveAction::UseDataKeys | SensitiveAction::GiveUpUnreadableSecrets => {
+            ActionAssurance::PersonWithSecondFactor
+        }
         SensitiveAction::CreateOidcProvider
         | SensitiveAction::UpdateOidcProvider { .. }
         | SensitiveAction::CreateOidcRoleMapping { .. }

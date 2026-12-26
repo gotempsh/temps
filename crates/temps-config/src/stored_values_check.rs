@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use base64::Engine;
 use sea_orm::{
     AccessMode, ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction, DbErr,
     IsolationLevel, QueryResult, Statement, TransactionTrait,
@@ -24,6 +25,7 @@ use crate::reencryption::{
     page_of, parameters, primary_key, quoted, sealed_parts, Filter, KeyColumn, SealedPart,
     UnreadableValues, ROWS_NAMED,
 };
+use crate::unreadable_values::{accepted, digest};
 use crate::unregistered_values::{holds_unregistered, text_columns};
 
 /// Rows read at a time, at most: large ones are read in smaller pages.
@@ -65,6 +67,8 @@ pub struct StoredValuesCheck {
     /// Rows with a value that opens with no key of this server, that was sealed
     /// for another column than it is in, or that was sealed twice.
     pub unreadable: Vec<UnreadableValues>,
+    /// Rows like these that somebody accepted ([`crate::unreadable_values`]).
+    pub accepted: i64,
     /// Rows whose value does not open, in columns where an early release stored
     /// it unsealed: it may be such a one. Nothing is changed about them.
     pub undecided: Vec<UnreadableValues>,
@@ -100,9 +104,26 @@ pub async fn check_stored_values(
     db: &DatabaseConnection,
     encryption: &EncryptionService,
 ) -> Result<StoredValuesCheck, StoredValuesCheckError> {
-    let Ok(_running) = RUNNING.try_lock() else {
+    let Ok(running) = RUNNING.try_lock() else {
         return Err(StoredValuesCheckError::Running);
     };
+    check_alone(db, encryption, running).await
+}
+
+/// The same, after a check that is running: for work nobody waits for, which
+/// should not fail because somebody else looked.
+pub(crate) async fn check_stored_values_next(
+    db: &DatabaseConnection,
+    encryption: &EncryptionService,
+) -> Result<StoredValuesCheck, StoredValuesCheckError> {
+    check_alone(db, encryption, RUNNING.lock().await).await
+}
+
+async fn check_alone(
+    db: &DatabaseConnection,
+    encryption: &EncryptionService,
+    _running: tokio::sync::MutexGuard<'static, ()>,
+) -> Result<StoredValuesCheck, StoredValuesCheckError> {
     let failed =
         |operation| move |source| StoredValuesCheckError::Transaction { operation, source };
     let transaction = db
@@ -280,22 +301,32 @@ async fn check_column(
             return Ok(());
         };
         let rows = db.query_all(page).await?;
+        let mut closed = BTreeMap::new();
         for row in &rows {
-            let row_key = (0..key.len())
-                .map(|index| row.try_get::<String>("", &format!("k{index}")))
-                .collect::<Result<Vec<_>, _>>()?;
+            let row_key = row_key_of(row, key.len())?;
             check.rows += 1;
             match opens(encryption, column, row)? {
                 Opens::WithActiveKey => {}
-                Opens::WithInstallationKey => old_format.add(&row_key),
+                Opens::WithInstallationKey => old_format.add(row_key.join(",")),
                 Opens::WithOtherKey => check.other_key += 1,
-                Opens::No => unreadable.add(&row_key),
-                Opens::MayBePlain => undecided.add(&row_key),
+                Opens::No => {
+                    let stored: String = row.try_get("", "stored")?;
+                    closed.insert(row_key.join(","), digest(&stored));
+                }
+                Opens::MayBePlain => undecided.add(row_key.join(",")),
             }
             after = Some(row_key);
         }
         if rows.is_empty() {
             break;
+        }
+        let accepted = accepted(db, column, &closed).await?;
+        for id in closed.into_keys() {
+            if accepted.contains(&id) {
+                check.accepted += 1;
+            } else {
+                unreadable.add(id);
+            }
         }
         pause(started, rest).await;
     }
@@ -303,6 +334,60 @@ async fn check_column(
     check.undecided.extend(undecided.of(column));
     check.old_format.extend(old_format.of(column));
     Ok(())
+}
+
+fn row_key_of(row: &QueryResult, parts: usize) -> Result<Vec<String>, DbErr> {
+    (0..parts)
+        .map(|index| row.try_get::<String>("", &format!("k{index}")))
+        .collect()
+}
+
+/// A row with a value that opens with no key.
+pub(crate) struct UnreadableRow {
+    pub(crate) key: Vec<String>,
+    pub(crate) digest: String,
+    /// Somebody accepted it as it is.
+    pub(crate) accepted: bool,
+}
+
+/// Every such row of one column.
+pub(crate) async fn unreadable_rows(
+    db: &impl ConnectionTrait,
+    encryption: &EncryptionService,
+    column: &'static EncryptedColumn,
+) -> Result<Vec<UnreadableRow>, DbErr> {
+    let key = primary_key(db, column.table).await?;
+    let mut found = Vec::new();
+    if key.is_empty() {
+        return Ok(found);
+    }
+    let mut after = None;
+    while let Some(page) = page(column, &key, after.take()) {
+        let rows = db.query_all(page).await?;
+        if rows.is_empty() {
+            break;
+        }
+        let mut closed = BTreeMap::new();
+        for row in &rows {
+            let row_key = row_key_of(row, key.len())?;
+            if opens(encryption, column, row)? == Opens::No {
+                let stored: String = row.try_get("", "stored")?;
+                closed.insert(row_key.join(","), digest(&stored));
+                found.push(UnreadableRow {
+                    key: row_key.clone(),
+                    digest: digest(&stored),
+                    accepted: false,
+                });
+            }
+            after = Some(row_key);
+        }
+        let accepted = accepted(db, column, &closed).await?;
+        let page_starts = found.len() - closed.len();
+        for row in &mut found[page_starts..] {
+            row.accepted = accepted.contains(&row.key.join(","));
+        }
+    }
+    Ok(found)
 }
 
 /// Rows of a column, counted, and the first ones named.
@@ -313,10 +398,10 @@ struct Named {
 }
 
 impl Named {
-    fn add(&mut self, row_key: &[String]) {
+    fn add(&mut self, id: String) {
         self.rows += 1;
         if self.ids.len() < ROWS_NAMED {
-            self.ids.push(row_key.join(","));
+            self.ids.push(id);
         }
     }
 
@@ -438,7 +523,10 @@ fn opens(
             if !part.may_be_plain() || part.part.starts_with(DATA_KEY_PREFIX) {
                 return Ok(Opens::No);
             }
-            opens = Opens::MayBePlain;
+            // Nothing to say about one that cannot be anything else.
+            if !is_plain(&part.part) {
+                opens = Opens::MayBePlain;
+            }
             continue;
         };
         if part.is_sealed_twice(&plain) {
@@ -457,6 +545,19 @@ fn opens(
         }
     }
     Ok(opens)
+}
+
+/// Whether a value was never sealed for sure: too short, or not the text a sealed
+/// one is, or only hexadecimal digits, as `temps setup` wrote its webhook secret
+/// for a while. A sealed one is random, and has other letters too.
+fn is_plain(value: &str) -> bool {
+    let sealed = base64::engine::general_purpose::STANDARD
+        .decode(value)
+        .is_ok_and(|bytes| bytes.len() >= 12 + 16);
+    !sealed
+        || value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 impl SealedPart {

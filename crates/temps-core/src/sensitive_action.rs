@@ -136,6 +136,9 @@ pub enum SensitiveAction {
     /// Seal the stored secrets with data keys from now on: releases from before
     /// data keys cannot read them any more.
     UseDataKeys,
+    /// Accept stored secrets that open with no key as lost, or delete the rows of
+    /// ones nothing uses.
+    GiveUpUnreadableSecrets,
     RestoreExternalService {
         service_id: i32,
     },
@@ -347,6 +350,7 @@ impl SensitiveAction {
             | Self::EvictNodeSandboxes { .. }
             | Self::RotateClusterCa
             | Self::UseDataKeys
+            | Self::GiveUpUnreadableSecrets
             | Self::RestoreExternalService { .. }
             | Self::ReplaceServiceDatabase { .. }
             | Self::DeleteBackup { .. }
@@ -431,6 +435,7 @@ impl SensitiveAction {
             Self::UpdateAccountEmail => "update_account_email",
             Self::RotateClusterCa => "rotate_cluster_ca",
             Self::UseDataKeys => "use_data_keys",
+            Self::GiveUpUnreadableSecrets => "give_up_unreadable_secrets",
             Self::RestoreExternalService { .. } => "restore_external_service",
             Self::ReplaceServiceDatabase { .. } => "replace_service_database",
             Self::DeleteBackup { .. } => "delete_backup",

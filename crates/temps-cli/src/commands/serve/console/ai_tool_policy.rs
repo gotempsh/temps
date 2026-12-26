@@ -872,6 +872,7 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "enroll_cloud",
             "generate_join_token",
             "get_encryption_status",
+            "give_up_unreadable_secrets",
             "mint_enrollment_token",
             "refresh_route_table",
             "revoke_enrollment_token",

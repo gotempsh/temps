@@ -4,9 +4,9 @@
 //! What has to be true before an installation starts sealing with data keys.
 //!
 //! There is no way back afterwards but the backup from before, so the start is
-//! refused until an administrator says there is one, every stored value opens,
-//! and no other release of Temps uses the database. The last two can be waived
-//! by name, for a value that is lost already or a connection that is not Temps.
+//! refused until there is one ([`super::backup`]), every stored value opens, and no
+//! other release of Temps uses the database. The last two can be waived by name,
+//! for a value that is lost already or a connection that is not Temps.
 
 use std::time::Duration;
 
@@ -16,9 +16,12 @@ use sea_orm::{
 };
 use temps_database::APPLICATION_NAME;
 
+use super::backup::{keep, BackupError, MadeBackup};
 use super::{DataKeyError, DataKeys};
 use crate::reencryption::UnreadableValues;
-use crate::stored_values_check::{check_stored_values, StoredValuesCheck, StoredValuesCheckError};
+use crate::stored_values_check::{
+    check_stored_values, check_stored_values_next, StoredValuesCheck, StoredValuesCheckError,
+};
 
 /// PostgreSQL's own tools an administrator may have open. Temps never connects
 /// under these names.
@@ -30,7 +33,8 @@ const NAMED: usize = 5;
 /// What an administrator confirms. Every field left out is a refusal.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StartRequest {
-    /// There is a backup of the database, and of the encryption key, from before.
+    /// The administrator has a backup of the database, and of the encryption key,
+    /// from before. Accepted only where Temps cannot make one itself.
     pub backup_taken: bool,
     /// Start although some values open with no key. They stay as they are, and
     /// the work is not reported as finished while they do.
@@ -47,6 +51,8 @@ pub struct StartRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Started {
     pub sealing_from: temps_core::DBDateTime,
+    /// The backup Temps made; `None` when the administrator confirmed their own.
+    pub backup: Option<MadeBackup>,
     pub accepted_unreadable: Vec<UnreadableValues>,
     pub accepted_unregistered: Vec<String>,
     pub accepted_connections: Vec<OtherConnection>,
@@ -83,6 +89,17 @@ pub enum StartError {
     )]
     BackupNotConfirmed,
     #[error(
+        "Temps backs up the database itself before it starts data keys, so `backup_taken` is not \
+         needed and not accepted. Leave it out"
+    )]
+    OwnBackupNotNeeded,
+    #[error("a backup for the start of data keys is being made already")]
+    BackupRunning,
+    #[error("data keys were not started, and nothing was changed: {0}")]
+    Backup(#[from] BackupError),
+    #[error("database error while keeping the records of the backup: {source}")]
+    Records { source: DbErr },
+    #[error(
         "{rows} stored values open with no key of this server: {}. Enter them again or remove \
          them, or start with `accept_unreadable` to leave them as they are", listed(.values)
     )]
@@ -111,6 +128,42 @@ pub enum StartError {
     Check(#[from] StoredValuesCheckError),
     #[error(transparent)]
     DataKey(#[from] DataKeyError),
+}
+
+impl StartError {
+    /// Whether an administrator may confirm a backup of their own instead.
+    pub fn allows_own_backup(&self) -> bool {
+        matches!(self, Self::Backup(error) if error.allows_own())
+    }
+
+    /// The text without what the database said, which is for the log.
+    pub fn for_an_administrator(&self) -> String {
+        match self {
+            Self::Connections { .. }
+            | Self::Records { .. }
+            | Self::Audit(_)
+            | Self::Check(_)
+            | Self::DataKey(DataKeyError::Database { .. }) => {
+                "The server could not start data keys. Its log has the reason".to_string()
+            }
+            Self::BackupNotConfirmed
+            | Self::OwnBackupNotNeeded
+            | Self::BackupRunning
+            | Self::Backup(_)
+            | Self::Unreadable { .. }
+            | Self::Unregistered { .. }
+            | Self::OtherConnections { .. }
+            | Self::DataKey(_) => self.to_string(),
+        }
+    }
+}
+
+/// What the look before the start found, and the administrator accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Accepted {
+    unreadable: Vec<UnreadableValues>,
+    unregistered: Vec<String>,
+    connections: Vec<OtherConnection>,
 }
 
 fn listed(things: &[impl ToString]) -> String {
@@ -155,13 +208,54 @@ impl DataKeys {
             .map_err(|source| StartError::Connections { source })
     }
 
-    /// [`Self::start_sealing`], once everything `request` does not waive holds.
-    /// `record` writes the audit entry in the same transaction: there is no start
-    /// without one. An installation that has started already is left alone, and the
-    /// answer is `None`.
+    /// Whether everything holds that `request` does not waive.
+    pub async fn check_start(&self, request: StartRequest) -> Result<Accepted, StartError> {
+        self.look_before_start(request, false).await
+    }
+
+    /// `waits` for a check that is running already, instead of refusing.
+    async fn look_before_start(
+        &self,
+        request: StartRequest,
+        waits: bool,
+    ) -> Result<Accepted, StartError> {
+        self.require_own_keys(self.db.as_ref()).await?;
+        let connections = self.other_connections().await?;
+        if !connections.is_empty() && !request.accept_other_connections {
+            return Err(StartError::OtherConnections { connections });
+        }
+        let check = if waits {
+            check_stored_values_next(self.db.as_ref(), &self.encryption).await?
+        } else {
+            self.check_stored_values().await?
+        };
+        if !check.every_value_opens() && !request.accept_unreadable {
+            return Err(StartError::Unreadable {
+                rows: check.unreadable.iter().map(|values| values.rows).sum(),
+                values: check.unreadable,
+            });
+        }
+        if !check.unregistered.is_empty() && !request.accept_unregistered {
+            return Err(StartError::Unregistered {
+                columns: check.unregistered,
+            });
+        }
+        Ok(Accepted {
+            unreadable: check.unreadable,
+            unregistered: check.unregistered,
+            connections,
+        })
+    }
+
+    /// [`Self::start_sealing`], once [`Self::check_start`] passes and there is a
+    /// `backup`: the one Temps made, or one the administrator confirms with
+    /// `request`. `record` writes the audit entry in the same transaction: there is
+    /// no start without one. An installation that has started already is left alone,
+    /// and the answer is `None`.
     pub async fn start_checked<T, R>(
         &self,
         request: StartRequest,
+        backup: Option<(uuid::Uuid, MadeBackup)>,
         delay: Duration,
         record: R,
     ) -> Result<Option<T>, StartError>
@@ -177,34 +271,39 @@ impl DataKeys {
         if self.sealing_from().await?.is_some() {
             return Ok(None);
         }
-        if !request.backup_taken {
+        if backup.is_none() && !request.backup_taken {
             return Err(StartError::BackupNotConfirmed);
         }
-        self.require_own_keys(self.db.as_ref()).await?;
-        let connections = self.other_connections().await?;
-        if !connections.is_empty() && !request.accept_other_connections {
-            return Err(StartError::OtherConnections { connections });
-        }
-        let check = self.check_stored_values().await?;
-        if !check.every_value_opens() && !request.accept_unreadable {
-            return Err(StartError::Unreadable {
-                rows: check.unreadable.iter().map(|values| values.rows).sum(),
-                values: check.unreadable,
-            });
-        }
-        if !check.unregistered.is_empty() && !request.accept_unregistered {
-            return Err(StartError::Unregistered {
-                columns: check.unregistered,
-            });
-        }
+        // Somebody looking at the settings must not cost a backup its start.
+        let accepted = self.look_before_start(request, backup.is_some()).await?;
         self.start_sealing_and(delay, move |sealing_from, transaction| {
-            let started = Started {
-                sealing_from,
-                accepted_unreadable: check.unreadable,
-                accepted_unregistered: check.unregistered,
-                accepted_connections: connections,
-            };
-            Box::pin(async move { Ok(record(started, transaction).await?) })
+            Box::pin(async move {
+                let backup = match backup {
+                    Some((id, made)) => {
+                        // It is not running any more when another process took this
+                        // one for ended, and deleted the file.
+                        if !keep(transaction, id, &made)
+                            .await
+                            .map_err(|source| StartError::Records { source })?
+                        {
+                            return Err(StartError::Backup(BackupError::Failed {
+                                reason: "it took too long to answer. Start again".to_string(),
+                                external: false,
+                            }));
+                        }
+                        Some(made)
+                    }
+                    None => None,
+                };
+                let started = Started {
+                    sealing_from,
+                    backup,
+                    accepted_unreadable: accepted.unreadable,
+                    accepted_unregistered: accepted.unregistered,
+                    accepted_connections: accepted.connections,
+                };
+                Ok(record(started, transaction).await?)
+            })
         })
         .await
     }

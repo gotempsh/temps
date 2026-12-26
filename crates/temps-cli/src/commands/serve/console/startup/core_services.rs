@@ -13,6 +13,7 @@ pub(super) struct CoreServices {
     pub(super) config: Arc<ServerConfig>,
     pub(super) encryption_service: Arc<EncryptionService>,
     pub(super) data_keys: Arc<temps_config::data_keys::DataKeys>,
+    pub(super) data_keys_start: Arc<temps_config::data_keys::backup::GuardedStart>,
     pub(super) cookie_crypto: Arc<CookieCrypto>,
     pub(super) docker_handle: Arc<temps_core::DockerHandle>,
     pub(super) docker_available: bool,
@@ -54,6 +55,7 @@ pub(super) async fn register_core_services(
         config,
         encryption_service,
         data_keys,
+        data_keys_start,
         cookie_crypto,
         docker_handle,
         docker_available,
@@ -80,6 +82,7 @@ pub(super) async fn register_core_services(
     service_context.register_service(db.clone());
     service_context.register_service(encryption_service.clone());
     service_context.register_service(data_keys);
+    service_context.register_service(data_keys_start);
     service_context.register_service(cookie_crypto.clone());
     // The Docker client handle is ALWAYS registered; the daemon behind it is
     // not always there. Plugins resolve the handle with `require_service` (it

@@ -1075,12 +1075,20 @@ async fn a_value_put_back_from_a_backup_is_found_after_the_work_is_finished() {
     let pass = state().await.pass;
     check_at_start(&db, &encryption).await.unwrap();
     assert_eq!(state().await.pass, pass);
-    let row = encryption_installation::Entity::find_by_id(encryption_installation::ROW_ID)
-        .one(db.as_ref())
+    assert!(checked_within(db.as_ref(), CHECKED_BEFORE_START)
         .await
-        .unwrap()
-        .unwrap();
-    assert!(checked_within(&row, CHECKED_BEFORE_START));
+        .unwrap());
+
+    // A look in the future is one before the clock was set back: it does not put
+    // off the next one.
+    sql(
+        db.as_ref(),
+        "UPDATE encryption_installation SET checked_at = now() + interval '3 days'",
+    )
+    .await;
+    assert!(!checked_within(db.as_ref(), CHECKED_BEFORE_START)
+        .await
+        .unwrap());
 }
 
 /// Large values are read a few at a time, and none is left out.
@@ -1120,4 +1128,71 @@ async fn large_values_are_read_in_smaller_pages() {
             .unwrap()
             .ends_with(&format!("x{id}")));
     }
+}
+
+/// The database's clock was set back between two passes: the pause between them is
+/// over, and does not last until the time comes round again.
+#[tokio::test]
+async fn a_clock_that_is_set_back_does_not_hold_up_the_next_pass() {
+    let Some(database) = migrated().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let Before { encryption, .. } = before(&db, 3).await;
+    sealing(&db, &encryption).await;
+    assert_eq!(work(&db, &encryption, 500).await, Step::PassEnded);
+    assert_eq!(work(&db, &encryption, 500).await, Step::PassEnded);
+    sql(
+        db.as_ref(),
+        "UPDATE encryption_progress SET finished_at = finished_at + interval '5 days'",
+    )
+    .await;
+    assert_eq!(work(&db, &encryption, 500).await, Step::Finished);
+    every_login_opens(db.as_ref(), &encryption).await;
+}
+
+/// What a person accepted does not keep the work from being finished, and stays as
+/// it is.
+#[tokio::test]
+async fn accepted_values_are_left_alone_and_the_work_is_finished() {
+    let Some(database) = migrated().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let Before { encryption, .. } = before(&db, 3).await;
+    let earlier = EncryptionService::new(&"b".repeat(64)).unwrap();
+    let lost = earlier.encrypt_string("lost").unwrap();
+    insert_login(db.as_ref(), 100, &lost).await;
+    sealing(&db, &encryption).await;
+    assert_eq!(work(&db, &encryption, 500).await, Step::PassEnded);
+    rested(db.as_ref()).await;
+    assert_eq!(work(&db, &encryption, 500).await, Step::Incomplete);
+    let state = progress(db.as_ref()).await.unwrap().unwrap();
+    assert_eq!(state.finished_at, None);
+    assert_eq!(state.unreadable[0].row_ids, ["100"]);
+
+    let (decided, ()) = keys(&db, &encryption)
+        .decide_unreadable(
+            "registry_logins",
+            "password_encrypted",
+            crate::unreadable_values::Decision::Accept,
+            1,
+            |_, _| Box::pin(async { Ok(()) }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(decided.values.rows, 1);
+    let state = progress(db.as_ref()).await.unwrap().unwrap();
+    assert!(state.unreadable.is_empty(), "{state:?}");
+    for _ in 0..4 {
+        rested(db.as_ref()).await;
+        if work(&db, &encryption, 500).await == Step::Finished {
+            break;
+        }
+    }
+    let state = progress(db.as_ref()).await.unwrap().unwrap();
+    assert!(state.finished_at.is_some(), "{state:?}");
+    assert_eq!(state.accepted, 1);
+    let kept = logins(db.as_ref()).await;
+    assert_eq!(kept.last().unwrap(), &(100, lost));
 }

@@ -139,7 +139,7 @@ async fn nothing_is_stored_until_everything_holds_or_is_accepted() {
         .await
         .unwrap();
     let start = |request| {
-        keys.start_checked(request, Duration::from_secs(600), |started, _| {
+        keys.start_checked(request, None, Duration::from_secs(600), |started, _| {
             Box::pin(async move { Ok(started) })
         })
     };
@@ -210,7 +210,7 @@ async fn nothing_is_stored_until_everything_holds_or_is_accepted() {
     // Without its audit entry there is no start.
     let error = loop {
         let unrecorded = keys
-            .start_checked(request, Duration::from_secs(600), |_, _| {
+            .start_checked(request, None, Duration::from_secs(600), |_, _| {
                 Box::pin(async {
                     let source = std::io::Error::other("the disk is full");
                     Err::<(), _>(temps_core::AuditError::write("DATA_KEYS_STARTED", source))
@@ -245,6 +245,7 @@ async fn nothing_is_stored_until_everything_holds_or_is_accepted() {
         Some(started.sealing_from),
         keys.sealing_from().await.unwrap()
     );
+    assert_eq!(started.backup, None);
     assert_eq!(started.accepted_unreadable[0].row_ids, ["2026-01-02"]);
     assert_eq!(started.accepted_unregistered, ["outside_unlisted.value"]);
     // Asking again needs nothing and changes nothing.

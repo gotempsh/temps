@@ -39,6 +39,7 @@ temps-test-utils = { path = "../temps-test-utils" }
 temps-geo = { path = "../temps-geo" }
 tower = { workspace = true }
 async-trait = { workspace = true }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

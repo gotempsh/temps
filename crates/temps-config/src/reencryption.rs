@@ -28,6 +28,7 @@
 //! One batch is a few rows, with a pause after it that grows with the time it
 //! took, so the job uses a small part of one connection.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use sea_orm::{
@@ -47,6 +48,7 @@ use tracing::{debug, info, warn};
 use crate::stored_values_check::{
     verify_stored_values, StoredValuesCheck, StoredValuesCheckError, PROJECT_KEY_PREFIX,
 };
+use crate::unreadable_values::{accepted, count_accepted, digest};
 
 /// Nothing else may wait long for this job. The other two say that the value
 /// stays the same: the triggers that react to a new value let it pass
@@ -146,6 +148,8 @@ pub struct Progress {
     pub looked_at: i64,
     pub resealed: i64,
     pub unreadable: Vec<UnreadableValues>,
+    /// Values like these that somebody accepted as they are.
+    pub accepted: i64,
     /// Columns, as `table.column`, with sealed values that are on no list.
     pub unregistered: Vec<String>,
     /// Values sealed with the installation key that turned up after the work was
@@ -277,7 +281,7 @@ pub async fn step(
                 return Ok(Step::Worked);
             }
             if row.reencrypted_at.is_some() {
-                if checked_within(&row, BETWEEN_CHECKS) {
+                if checked_within(db, BETWEEN_CHECKS).await? {
                     return Ok(Step::Finished);
                 }
                 return check_again(db, encryption, &row, rest).await;
@@ -323,7 +327,7 @@ pub async fn step(
         Some(column) => batch(&transaction, encryption, column, &row).await?,
         None => Batch::end(),
     };
-    let now = chrono::Utc::now();
+    let now = now(&transaction).await.map_err(progress("storing"))?;
     let mut update = row.clone().into_active_model();
     update.total = Set(done.total.or(row.total));
     update.looked_at = Set(row.looked_at + done.looked_at);
@@ -386,6 +390,7 @@ pub async fn progress(db: &impl ConnectionTrait) -> Result<Option<Progress>, Ree
         total: rows.iter().filter_map(|row| row.total).sum(),
         looked_at: rows.iter().map(|row| row.looked_at).sum(),
         resealed: rows.iter().map(|row| row.resealed).sum(),
+        accepted: count_accepted(db).await.map_err(failed)?,
         old_format_found: installation.old_format_found_at.map(|at| OldFormatFound {
             at,
             values: serde_json::from_value(installation.old_format_found).unwrap_or_default(),
@@ -418,14 +423,42 @@ fn is_only_found(row: &encryption_progress::Model) -> bool {
     row.unregistered && row.total.is_none()
 }
 
-/// Whether every value was opened, and was in order, in the last `age`.
-fn checked_within(row: &encryption_installation::Model, age: Duration) -> bool {
-    row.checked_at.is_some_and(|at| {
-        (chrono::Utc::now() - at)
-            .to_std()
-            // A clock that was set back.
-            .map_or(true, |since| since < age)
+/// Whether every value was opened, and was in order, in the last `age`. The
+/// database's clock says so, as it did when it was noted; a look in the future
+/// means that it was set back, and does not count.
+async fn checked_within(
+    db: &impl ConnectionTrait,
+    age: Duration,
+) -> Result<bool, ReencryptionError> {
+    db.query_one(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "SELECT COALESCE(checked_at > now() - make_interval(secs => $2) AND checked_at <= now(), \
+                         false) AS recent \
+         FROM encryption_installation WHERE id = $1",
+        [
+            encryption_installation::ROW_ID.into(),
+            age.as_secs_f64().into(),
+        ],
+    ))
+    .await
+    .and_then(|row| row.map_or(Ok(false), |row| row.try_get("", "recent")))
+    .map_err(|source| ReencryptionError::Progress {
+        operation: "reading",
+        source,
     })
+}
+
+/// The moment by the database's clock. Every time in the progress is one of
+/// these: the clocks of two servers differ, and a pause measured with both of
+/// them can last for ever.
+async fn now(db: &impl ConnectionTrait) -> Result<temps_core::DBDateTime, DbErr> {
+    db.query_one(Statement::from_string(
+        DatabaseBackend::Postgres,
+        "SELECT clock_timestamp() AS now",
+    ))
+    .await?
+    .ok_or_else(|| DbErr::RecordNotFound("the time".to_string()))?
+    .try_get("", "now")
 }
 
 async fn check_at_start(
@@ -443,7 +476,7 @@ async fn check_at_start(
             source,
         })?;
     if let Some(row) = row {
-        if row.reencrypted_at.is_some() && !checked_within(&row, CHECKED_BEFORE_START) {
+        if row.reencrypted_at.is_some() && !checked_within(db, CHECKED_BEFORE_START).await? {
             check_again(db, encryption, &row, REST_FACTOR).await?;
         }
     }
@@ -584,7 +617,7 @@ async fn add_new_columns(db: &DatabaseConnection) -> Result<usize, DbErr> {
             .exec(&transaction)
             .await?;
         }
-        let now = chrono::Utc::now();
+        let now = now(&transaction).await?;
         encryption_progress::Entity::insert_many(
             missing.iter().map(|column| untouched(column, now)),
         )
@@ -601,6 +634,34 @@ async fn add_new_columns(db: &DatabaseConnection) -> Result<usize, DbErr> {
     }
     transaction.commit().await?;
     Ok(missing.len())
+}
+
+/// Look at one column of the pass once more, because somebody decided about values
+/// in it, and then open every value again.
+pub(crate) async fn look_again(
+    db: &DatabaseConnection,
+    column: &EncryptedColumn,
+) -> Result<(), DbErr> {
+    let transaction = db.begin().await?;
+    transaction
+        .execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE encryption_installation SET reencryption_checked_pass = 0 \
+             WHERE id = $1 AND reencrypted_at IS NULL",
+            [encryption_installation::ROW_ID.into()],
+        ))
+        .await?;
+    transaction
+        .execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE encryption_progress \
+             SET cursor = NULL, total = NULL, looked_at = 0, unreadable = 0, \
+                 unreadable_rows = '[]', finished_at = NULL, updated_at = now() \
+             WHERE table_name = $1 AND column_name = $2 AND unreadable > 0",
+            [column.table.into(), column.column.into()],
+        ))
+        .await?;
+    transaction.commit().await
 }
 
 /// Start a pass at the first column, unless another process just did.
@@ -620,7 +681,7 @@ async fn begin_pass(db: &DatabaseConnection, after: i32) -> Result<(), DbErr> {
         encryption_progress::Entity::delete_many()
             .exec(&transaction)
             .await?;
-        let now = chrono::Utc::now();
+        let now = now(&transaction).await?;
         encryption_progress::Entity::insert_many(
             columns().into_iter().map(|column| untouched(column, now)),
         )
@@ -647,7 +708,7 @@ async fn end_pass(
         resealed: i64,
         unreadable: i64,
         unregistered: i64,
-        latest: Option<temps_core::DBDateTime>,
+        rested: Option<f64>,
     }
     let failed = |source| ReencryptionError::Progress {
         operation: "finishing",
@@ -680,7 +741,7 @@ async fn end_pass(
                 COALESCE(sum(p.resealed), 0)::bigint AS resealed, \
                 COALESCE(sum(p.unreadable), 0)::bigint AS unreadable, \
                 count(*) FILTER (WHERE p.unregistered) AS unregistered, \
-                max(p.finished_at) AS latest \
+                extract(epoch FROM now() - max(p.finished_at))::float8 AS rested \
          FROM encryption_installation i CROSS JOIN encryption_progress p \
          GROUP BY i.reencryption_pass, i.reencryption_checked_pass",
     ))
@@ -693,12 +754,12 @@ async fn end_pass(
     if state.unfinished > 0 {
         return Ok(Step::Busy);
     }
+    // Less than nothing means that the clock was set back: a pass too many finds
+    // little to do, and waiting for the clock could take for ever.
     let rested = |pause: Duration| {
-        state.latest.is_none_or(|latest| {
-            (chrono::Utc::now() - latest)
-                .to_std()
-                .is_ok_and(|since| since >= pause)
-        })
+        state
+            .rested
+            .is_none_or(|seconds| seconds < 0.0 || seconds >= pause.as_secs_f64())
     };
     if state.resealed > 0 {
         if rested(BETWEEN_PASSES) {
@@ -1036,6 +1097,7 @@ async fn batch(
         .map_err(failed("reading"))?;
 
     let mut last = None;
+    let mut closed = BTreeMap::new();
     for row in &rows {
         let read = |name: &str| row.try_get::<String>("", name);
         let stored = read("stored").map_err(failed("reading"))?;
@@ -1057,7 +1119,9 @@ async fn batch(
         done.looked_at += 1;
         match resealed(encryption, column, &stored, bound_to.as_deref())? {
             Resealed::Nothing => {}
-            Resealed::Unreadable => done.unreadable.push(row_key.join(",")),
+            Resealed::Unreadable => {
+                closed.insert(row_key.join(","), digest(&stored));
+            }
             Resealed::Value(replacement) => {
                 let replaced = replace(
                     transaction,
@@ -1082,6 +1146,11 @@ async fn batch(
         }
         last = Some(row_key);
     }
+    let accepted = accepted(transaction, column, &closed)
+        .await
+        .map_err(failed("reading what is accepted of"))?;
+    done.unreadable
+        .extend(closed.into_keys().filter(|id| !accepted.contains(id)));
     // Rows may be left also when these are few, because they were large.
     done.next = last.and_then(|key| serde_json::to_string(&key).ok());
     Ok(done)

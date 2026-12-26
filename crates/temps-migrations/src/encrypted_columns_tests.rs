@@ -340,9 +340,12 @@ async fn sealing_with_data_keys_cannot_be_undone_by_a_rollback() {
     run(key("00000000000000d1", "derivation")).await;
 
     run("UPDATE encryption_installation SET sealing_from = now()".into()).await;
-    let error = migration.down(&manager).await.expect_err("it has started");
-    assert!(error.to_string().contains("cannot undo sealing"), "{error}");
-    assert!(has_started().await);
+    let backups = crate::migration::m20261226_000003_data_keys_backup::Migration;
+    for migration in [&backups as &dyn MigrationTrait, &migration] {
+        let error = migration.down(&manager).await.expect_err("it has started");
+        assert!(error.to_string().contains("cannot undo sealing"), "{error}");
+        assert!(has_started().await);
+    }
 
     run("UPDATE encryption_installation SET sealing_from = NULL".into()).await;
     run(key("00000000000000c1", "certificates")).await;
@@ -351,8 +354,10 @@ async fn sealing_with_data_keys_cannot_be_undone_by_a_rollback() {
     assert!(has_started().await);
 
     run("DELETE FROM encryption_data_keys WHERE id = '00000000000000c1'".into()).await;
+    backups.down(&manager).await.expect("nothing to lose");
     migration.down(&manager).await.expect("nothing to lose");
     assert!(!has_started().await);
     migration.up(&manager).await.expect("up again");
+    backups.up(&manager).await.expect("up again");
     assert!(has_started().await);
 }

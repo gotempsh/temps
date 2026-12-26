@@ -11,6 +11,7 @@ pub mod node_busy;
 pub mod plugin;
 pub mod pre_migration;
 pub mod services;
+pub mod start_backup;
 pub mod telemetry;
 
 #[cfg(test)]

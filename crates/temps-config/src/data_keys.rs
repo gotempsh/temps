@@ -17,6 +17,7 @@
 //! every value the closed key sealed, without anybody having asked for that. An
 //! administrator can ask for it ([`Unopened::Report`]).
 
+pub mod backup;
 pub mod start;
 
 use std::collections::{BTreeMap, HashMap};
@@ -35,7 +36,7 @@ use temps_core::key_provider::{
 };
 use temps_core::{EncryptionError, EncryptionService};
 use temps_entities::{encryption_data_key_wraps, encryption_data_keys, encryption_installation};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// How soon a process opens a key another one added.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
@@ -221,8 +222,8 @@ pub struct OpenedKeys {
 
 /// Opens the stored data keys into one [`EncryptionService`].
 pub struct DataKeys {
-    db: Arc<DatabaseConnection>,
-    encryption: Arc<EncryptionService>,
+    pub(crate) db: Arc<DatabaseConnection>,
+    pub(crate) encryption: Arc<EncryptionService>,
     provider: Arc<dyn KeyProvider>,
 }
 
@@ -457,6 +458,24 @@ impl DataKeys {
     /// The provider key that protects the data keys of this process.
     pub fn key_ref(&self) -> &KeyRef {
         self.provider.key_ref()
+    }
+
+    /// Whether data keys seal new values now, by the database's clock or because they
+    /// did before.
+    pub async fn is_sealing(&self) -> Result<bool, DataKeyError> {
+        let row = self
+            .db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT COALESCE(sealing_from <= now(), false) OR sealing_began_at IS NOT NULL \
+                        AS sealing \
+                 FROM encryption_installation WHERE id = $1",
+                [encryption_installation::ROW_ID.into()],
+            ))
+            .await
+            .map_err(database("reading"))?;
+        row.map_or(Ok(false), |row| row.try_get("", "sealing"))
+            .map_err(database("reading"))
     }
 
     /// From when on new values are sealed with data keys; `None` while the
@@ -786,6 +805,44 @@ async fn installation_id(db: &impl ConnectionTrait) -> Result<InstallationId, Da
         .ok_or(DataKeyError::NoInstallationId)
 }
 
+/// Keep on record that data keys seal from now on, once their time has come. The
+/// time itself decides nothing afterwards: a clock that is set back would else
+/// make the next start seal with the installation key again.
+///
+/// A start that lies further ahead than it is ever put there says that the clock
+/// was set back before sealing began. It is then put [`SEALING_DELAY`] ahead once
+/// more, instead of waiting for the clock to catch up.
+///
+/// It can fail where the database is read-only, or not migrated yet. Whether data
+/// keys seal is then up to the time, and the next look a minute later tries again.
+async fn note_sealing_began(db: &DatabaseConnection) {
+    let noted = db
+        .execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "WITH late AS ( \
+                 UPDATE encryption_data_keys k \
+                 SET active_from = now() + make_interval(secs => $2) \
+                 FROM encryption_installation i \
+                 WHERE i.id = $1 AND i.sealing_began_at IS NULL \
+                   AND i.sealing_from > now() + make_interval(secs => $2 + 60) \
+                   AND k.active_from = i.sealing_from) \
+             UPDATE encryption_installation \
+             SET sealing_began_at = CASE WHEN sealing_from <= now() THEN now() END, \
+                 sealing_from = CASE WHEN sealing_from <= now() THEN sealing_from \
+                                     ELSE now() + make_interval(secs => $2) END \
+             WHERE id = $1 AND sealing_began_at IS NULL \
+               AND (sealing_from <= now() OR sealing_from > now() + make_interval(secs => $2 + 60))",
+            [
+                encryption_installation::ROW_ID.into(),
+                SEALING_DELAY.as_secs_f64().into(),
+            ],
+        ))
+        .await;
+    if let Err(error) = noted {
+        debug!(%error, "Could not note that data keys seal from now on");
+    }
+}
+
 /// The stored keys, or `None` when there are none.
 async fn stored(
     db: &DatabaseConnection,
@@ -794,14 +851,22 @@ async fn stored(
     if !is_migrated(db).await.map_err(database("looking for"))? {
         return Ok(None);
     }
-    // Read before the migrations run, so `active_from` may not exist yet. The
-    // database's clock decides, for every process the same.
-    let keys = KeyRow::find_by_statement(Statement::from_string(
+    note_sealing_began(db).await;
+    // Read before the migrations run, so these columns may not exist yet. The
+    // database's clock decides, for every process the same, until sealing has
+    // begun: from then on the keys it began with are active whatever the clock
+    // says.
+    let keys = KeyRow::find_by_statement(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
-        "SELECT id, purpose, check_value, \
-                COALESCE((to_jsonb(k) ->> 'active_from')::timestamptz <= now(), false) AS active \
-         FROM encryption_data_keys k \
-         ORDER BY (to_jsonb(k) ->> 'active_from')::timestamptz NULLS FIRST, id",
+        "SELECT k.id, k.purpose, k.check_value, \
+                COALESCE((to_jsonb(k) ->> 'active_from')::timestamptz <= now() \
+                         OR (to_jsonb(i) ->> 'sealing_began_at' IS NOT NULL \
+                             AND (to_jsonb(k) ->> 'active_from')::timestamptz \
+                                 <= (to_jsonb(i) ->> 'sealing_from')::timestamptz), \
+                         false) AS active \
+         FROM encryption_data_keys k LEFT JOIN encryption_installation i ON i.id = $1 \
+         ORDER BY (to_jsonb(k) ->> 'active_from')::timestamptz NULLS FIRST, k.id",
+        [encryption_installation::ROW_ID.into()],
     ))
     .all(db)
     .await
@@ -810,7 +875,7 @@ async fn stored(
         .query_one(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             "SELECT COALESCE((to_jsonb(i) ->> 'sealing_from')::timestamptz <= now(), false) \
-                    AS sealing \
+                    OR to_jsonb(i) ->> 'sealing_began_at' IS NOT NULL AS sealing \
              FROM encryption_installation i WHERE id = $1",
             [encryption_installation::ROW_ID.into()],
         ))

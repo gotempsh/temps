@@ -26,6 +26,7 @@ mod retention;
 mod service;
 pub mod settings_guard;
 pub mod stored_values_check;
+pub mod unreadable_values;
 pub mod unregistered_values;
 pub mod vault_key_provider;
 

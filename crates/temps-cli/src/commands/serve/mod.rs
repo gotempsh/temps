@@ -935,6 +935,22 @@ impl ServeCommand {
             "re-encryption of stored values",
             temps_config::reencryption::run(db.clone(), encryption_service.clone()),
         ));
+        // Data keys start with a backup of the database, which needs a directory
+        // that is still there tomorrow.
+        let data_keys_start = Arc::new(temps_config::data_keys::backup::GuardedStart::new(
+            db.clone(),
+            data_keys.clone(),
+            Arc::new(temps_backup::start_backup::StartBackup::new(
+                db.clone(),
+                database_url.clone(),
+                (!stateless_mode).then(|| serve_config.data_dir.clone()),
+            )),
+        ));
+        rt.spawn(self_update::handoff::scoped(
+            &handoff_gates,
+            "the backup from before data keys",
+            data_keys_start.clone().keep_tidy(),
+        ));
         // From this point onward runtime behavior follows only the durable
         // database binding. The environment value above was consumed solely
         // to bootstrap or authenticate adoption/replacement.
@@ -1873,6 +1889,7 @@ impl ServeCommand {
             cookie_crypto: cookie_crypto.clone(),
             encryption_service: encryption_service.clone(),
             data_keys: data_keys.clone(),
+            data_keys_start: data_keys_start.clone(),
             route_table: route_table.clone(),
             runtime_context: runtime_context.clone(),
             queue: queue.clone(),

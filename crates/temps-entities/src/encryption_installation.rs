@@ -21,6 +21,9 @@ pub struct Model {
     /// From when on new values are sealed with data keys. Once it is set, a
     /// missing active key is an error; `None` while the installation key seals.
     pub sealing_from: Option<DBDateTime>,
+    /// When the first process did so. From then on `sealing_from` decides nothing
+    /// any more, whatever the clock says.
+    pub sealing_began_at: Option<DBDateTime>,
     /// The pass over the stored values: each one starts at the first column.
     pub reencryption_pass: i32,
     /// The last pass that found nothing to seal again, after which every value was

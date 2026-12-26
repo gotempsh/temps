@@ -120,8 +120,11 @@ async fn every_kind_of_value_is_opened_and_the_ones_that_do_not_are_named() {
             bound("step-4-error")
         ),
         "INSERT INTO git_providers (id, name, provider_type, auth_method, auth_config, \
-         webhook_secret, is_active, is_default, created_at, updated_at) VALUES (1, 'g', 'gitea', \
-         'pat', '{\"token\":\"plain\"}', NULL, true, false, now(), now())"
+         webhook_secret, is_active, is_default, created_at, updated_at) VALUES \
+         (1, 'g', 'gitea', 'pat', '{\"token\":\"YSB0b2tlbiBvZiBmb3J0eSBjaGFyYWN0ZXJzLCBsaWtlIG1hbnkgYXJl\"}', NULL, true, false, now(), now()), \
+         (2, 'h', 'gitea', 'pat', '{\"token\":\"plain\"}', \
+          '3f786850e387550fdab836ed7e6dc881de23001b9d2a4d06a0b3cb8fcc2fd1e4', true, false, \
+          now(), now())"
             .to_string(),
     ] {
         database
@@ -139,12 +142,14 @@ async fn every_kind_of_value_is_opened_and_the_ones_that_do_not_are_named() {
 
     let check = checked(&db, &right).await;
     assert_eq!(check.unreadable, []);
-    // Nobody can tell a token stored as it is from one that does not open.
+    // Nobody can tell a token stored as it is from one that does not open, unless it
+    // cannot be a sealed one, like the second and the webhook secret `temps setup`
+    // wrote.
     assert_eq!(
         check.undecided,
         [unreadable("git_providers", "auth_config", &["1"])]
     );
-    assert_eq!(check.rows, PAGE as i64 + 5 + 1 + 2 + 2 + 1);
+    assert_eq!(check.rows, PAGE as i64 + 5 + 1 + 2 + 2 + 3);
 
     // A value another key sealed, a damaged one, and two that were put where they
     // do not belong.

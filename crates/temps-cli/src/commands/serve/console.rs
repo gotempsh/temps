@@ -2103,6 +2103,8 @@ pub struct ConsoleApiParams {
     pub encryption_service: Arc<EncryptionService>,
     /// The keys `encryption_service` seals with, for the settings page.
     pub data_keys: Arc<temps_config::data_keys::DataKeys>,
+    /// Starts them, with a backup of the database before.
+    pub data_keys_start: Arc<temps_config::data_keys::backup::GuardedStart>,
     pub route_table: Arc<temps_proxy::CachedPeerTable>,
     /// The process runtime context (host or container), registered for
     /// plugins that resolve a deployment container's internal address.

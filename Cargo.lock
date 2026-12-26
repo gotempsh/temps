@@ -13571,6 +13571,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "tempfile",
  "temps-audit",
  "temps-auth",
  "temps-clickhouse",
