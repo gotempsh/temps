@@ -144,16 +144,16 @@ fn cluster_member_node(
 }
 
 impl ExternalServiceManager {
-    /// Write the WAL-G settings on `primary`, push the base backup from it,
-    /// then write the settings on every other running data member of
-    /// `members`.
+    /// Write the WAL-G settings on `primary`, then on every other running
+    /// data member of `members`, then push the base backup from `primary`.
     ///
     /// The push takes its destination from the settings file on the primary,
     /// so without a confirmed write it could go to the place an older file
     /// names and be recorded at the new one: a write that failed fails the
-    /// backup. The standbys come last because a member archives where its
-    /// file says once it is promoted: only a destination that holds a base
-    /// backup can be restored from.
+    /// backup. It comes before the standbys' so that a primary that takes no
+    /// settings leaves every member on the ones it had, and before the push so
+    /// that a push that fails leaves every member it reached on the same ones:
+    /// whichever is promoted then archives where the primary did.
     ///
     /// When it did not happen, `record` is marked failed with the reason
     /// before the error is returned: a refusal (the node's host policy, an
@@ -165,24 +165,9 @@ impl ExternalServiceManager {
         walg_settings: &ServiceOperation,
         record: external_service_backups::Model,
     ) -> Result<external_service_backups::Model, ExternalServiceError> {
+        let service_id = record.service_id;
         let push = async {
             self.write_walg_env_file(primary, walg_settings).await?;
-            let push = ServiceOperation::PushClusterBaseBackup {};
-            let (exit_code, stdout, stderr) = self.run_operation_in_member(primary, &push).await?;
-            if exit_code == 0 {
-                return Ok(());
-            }
-            Err(ExternalServiceError::InternalError {
-                reason: format!(
-                    "wal-g backup-push failed on '{}' (exit {}): {}",
-                    primary.container_name,
-                    exit_code,
-                    if stderr.is_empty() { stdout } else { stderr }.trim()
-                ),
-            })
-        };
-        let service_id = record.service_id;
-        let Err(error) = push.await else {
             for m in members.iter().filter(|m| {
                 !is_role_monitor(&m.role) && m.status == "running" && m.id != primary.id
             }) {
@@ -199,6 +184,21 @@ impl ExternalServiceManager {
                     );
                 }
             }
+            let push = ServiceOperation::PushClusterBaseBackup {};
+            let (exit_code, stdout, stderr) = self.run_operation_in_member(primary, &push).await?;
+            if exit_code == 0 {
+                return Ok(());
+            }
+            Err(ExternalServiceError::InternalError {
+                reason: format!(
+                    "wal-g backup-push failed on '{}' (exit {}): {}",
+                    primary.container_name,
+                    exit_code,
+                    if stderr.is_empty() { stdout } else { stderr }.trim()
+                ),
+            })
+        };
+        let Err(error) = push.await else {
             return Ok(record);
         };
         let mut update: external_service_backups::ActiveModel = record.into();
@@ -219,8 +219,7 @@ impl ExternalServiceManager {
     ///
     /// Routes the backup to the **current primary** (resolved from
     /// `service_members` — kept fresh by the role reconciler). Writes
-    /// the WAL-G env file to **every running data member** (the primary
-    /// before the push, the others once it succeeded) so failover
+    /// the WAL-G env file to **every running data member** so failover
     /// doesn't break continuous WAL archiving — the new primary picks
     /// up the same env file and `archive_command` (which lives in
     /// `postgresql.auto.conf`, replicated through streaming).
@@ -341,10 +340,10 @@ impl ExternalServiceManager {
             walg_prefix: walg_prefix.clone(),
         };
 
-        // Run the basebackup against the primary, then hand its settings to
-        // the other data members (kilobytes per file): a failover then doesn't
-        // lose archiving. ALTER SYSTEM below is replicated via the data
-        // directory (postgresql.auto.conf), but the env file isn't.
+        // Hand the settings to every data member (kilobytes per file) and run
+        // the basebackup against the primary. With the file on the standbys a
+        // failover doesn't lose archiving: ALTER SYSTEM below is replicated
+        // via the data directory (postgresql.auto.conf), but the file isn't.
         info!(
             service_id = service.id,
             primary_container = %primary.container_name,
@@ -662,9 +661,9 @@ mod tests {
 
     /// The push reads its destination from the settings file on the primary.
     /// Without a confirmed write of that file nothing is pushed, or the backup
-    /// would be recorded at a place it did not go to. The standby gets the
-    /// settings only after the push went through: a failed backup leaves it
-    /// archiving where it did before.
+    /// would be recorded at a place it did not go to, and the standby is not
+    /// asked either: no member then archives anywhere new. A push comes after
+    /// both, so one that fails leaves them on the same settings.
     #[tokio::test]
     async fn a_base_backup_is_pushed_only_once_its_settings_are_written() {
         use crate::services::test_support::{control_plane_manager_with_db, service_member_info};
@@ -677,24 +676,26 @@ mod tests {
             "200 OK",
             r#"{"success":true,"data":{"exit_code":1,"stdout":"","stderr":"disk full"},"error":null}"#,
         );
-        // What the primary's node answers to the write and to the push, how
-        // often the node is asked, and whether the backup succeeds.
-        for (write, push, asked_for, pushed) in [
-            (DONE, DONE, 3, true),
-            (DONE, EXITS_1, 2, false),
-            (DONE, HANGS_UP, 2, false),
-            (EXITS_1, DONE, 1, false),
-            (HANGS_UP, DONE, 1, false),
-            (DENIED, DONE, 1, false),
-            (NO_ROUTE, DONE, 1, false),
+        // What the node answers to the write on the primary, to the one on the
+        // standby and to the push, how often it is asked, and whether the
+        // backup succeeds: only the standby's answer does not matter.
+        for (write, standby, push, asked_for, pushed) in [
+            (DONE, DONE, DONE, 3, true),
+            (DONE, DENIED, DONE, 3, true),
+            (DONE, HANGS_UP, DONE, 3, true),
+            (DONE, DONE, EXITS_1, 3, false),
+            (DONE, DONE, HANGS_UP, 3, false),
+            (EXITS_1, DONE, DONE, 1, false),
+            (HANGS_UP, DONE, DONE, 1, false),
+            (DENIED, DONE, DONE, 1, false),
+            (NO_ROUTE, DONE, DONE, 1, false),
         ] {
             let asked = std::sync::atomic::AtomicUsize::new(0);
             let worker = TestWorker::answering(move |_| {
                 match asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
                     0 => write,
-                    1 => push,
-                    // The standby's node refuses: the backup still succeeds.
-                    _ => DENIED,
+                    1 => standby,
+                    _ => push,
                 }
             })
             .await;
