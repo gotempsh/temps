@@ -259,7 +259,7 @@ pub(super) mod tests {
 
     pub(in crate::handlers) fn state(
         db: MockDatabase,
-        audit: RecordingAuditLogger,
+        audit: impl temps_core::AuditLogger + 'static,
     ) -> Arc<AppState> {
         let db = Arc::new(db.into_connection());
         let docker = Arc::new(temps_core::DockerHandle::disabled(

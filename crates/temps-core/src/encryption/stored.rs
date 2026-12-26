@@ -170,6 +170,7 @@ pub const ENCRYPTED_COLUMNS: &[EncryptedColumn] = &[
     whole("domains", "private_key"),
     whole("email_providers", "credentials"),
     placed("env_vars", "value", Placement::WhenTrue("is_encrypted")),
+    whole("environment_postgres_logins", "password_encrypted"),
     whole("external_service_tls", "private_key_encrypted"),
     whole("external_services", "config"),
     whole("gate_keys", "private_key_encrypted"),

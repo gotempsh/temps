@@ -29,6 +29,9 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 - [`projects get-postgres-login`](#projects-get-postgres-login)
 - [`projects preview-postgres-login`](#projects-preview-postgres-login)
 - [`projects set-postgres-login`](#projects-set-postgres-login)
+- [`projects get-environment-postgres-login`](#projects-get-environment-postgres-login)
+- [`projects preview-environment-postgres-login`](#projects-preview-environment-postgres-login)
+- [`projects set-environment-postgres-login`](#projects-set-environment-postgres-login)
 - [`projects get-resolved-environment-variables`](#projects-get-resolved-environment-variables)
 - [`projects get-resolved-environment-variable-value`](#projects-get-resolved-environment-variable-value)
 - [`projects get-environment-variable`](#projects-get-environment-variable)
@@ -75,6 +78,9 @@ Manage services: each one deployable app (the console calls these Services). To 
 - `get-postgres-login` - Show which PostgreSQL login the project will use on its next deployment
 - `preview-postgres-login` - Show what using the project PostgreSQL login would change, without changing it
 - `set-postgres-login` - Change which PostgreSQL login the project will use on its next deployment
+- `get-environment-postgres-login` - Show which PostgreSQL login an environment will use on its next deployment
+- `preview-environment-postgres-login` - Show what an environment's own PostgreSQL login would change, without changing it
+- `set-environment-postgres-login` - Give an environment its own PostgreSQL login, or make it follow the project again
 - `get-resolved-environment-variables` - Resolved env vars for a project (manual + integration-sourced, merged)
 - `get-resolved-environment-variable-value` - Reveal the plaintext value of a resolved environment variable
 - `get-environment-variable` - Get one environment variable of a project by its ID
@@ -600,6 +606,49 @@ Change which PostgreSQL login the project will use on its next deployment
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--enabled` | Use a login scoped to this project [required] | - | No |
+| `--no-enabled` | Set enabled to false | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `projects get-environment-postgres-login`
+
+Show which PostgreSQL login an environment will use on its next deployment
+
+**Usage:** `projects get-environment-postgres-login <environment-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `projects preview-environment-postgres-login`
+
+Show what an environment's own PostgreSQL login would change, without changing it
+
+**Usage:** `projects preview-environment-postgres-login <environment-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `projects set-environment-postgres-login`
+
+Give an environment its own PostgreSQL login, or make it follow the project again
+
+**Usage:** `projects set-environment-postgres-login <environment-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--enabled` | Use a login that opens only this environment's databases [required] | - | No |
 | `--no-enabled` | Set enabled to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |

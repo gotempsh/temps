@@ -204,7 +204,11 @@ export const OPERATION_GROUPS: OperationGroup[] = [
   },
   {
     label: 'Containers',
-    operations: [{ value: 'CONTAINER_ACTION', label: 'Container action' }],
+    operations: [
+      { value: 'CONTAINER_ACTION', label: 'Container action' },
+      { value: 'CONTAINER_COMMAND', label: 'Container command' },
+      { value: 'CONTAINER_TERMINAL', label: 'Container terminal' },
+    ],
   },
   {
     label: 'Workspaces',

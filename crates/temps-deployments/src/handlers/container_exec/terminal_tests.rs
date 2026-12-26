@@ -172,6 +172,7 @@ impl ControlPlane {
             .layer(axum::middleware::from_fn(
                 |mut request: axum::extract::Request, next: axum::middleware::Next| async move {
                     request.extensions_mut().insert(create_test_auth_context());
+                    request.extensions_mut().insert(super::audit_tests::metadata());
                     next.run(request).await
                 },
             ))

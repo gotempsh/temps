@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { AuditLogIpInfo, AuditLogUserInfo } from '@/api/client'
+import { isContainerAccess } from '@/lib/container-access-audit'
 import { vaultAuditLabel } from '@/lib/vault-audit'
 import { TERMS } from '@/lib/terminology'
 import {
@@ -99,7 +100,7 @@ export function categorize(op: string): Category {
     op.startsWith('EXTERNAL_IMAGE_')
   )
     return 'deployment'
-  if (op === 'CONTAINER_ACTION') return 'container'
+  if (op === 'CONTAINER_ACTION' || isContainerAccess(op)) return 'container'
   if (op.startsWith('WORKSPACE_')) return 'workspace'
   // Project groups are the console's "Projects"; checked before the broader
   // PROJECT_ prefix, which covers single services.

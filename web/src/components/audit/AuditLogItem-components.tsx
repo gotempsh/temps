@@ -7,6 +7,10 @@ import { AuditLogUserInfo } from '@/api/client'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { TableCell, TableRow } from '@/components/ui/table'
+import {
+  containerAccessTokenActor,
+  describeContainerAccess,
+} from '@/lib/container-access-audit'
 import { describePermissionDenial } from '@/lib/permission-denial-display'
 import { pluginAuditActor } from '@/lib/plugin-audit-actor'
 import {
@@ -476,6 +480,9 @@ function describe(
         : ''
       return `Performed ${verb}${tail}`
     }
+    case 'CONTAINER_COMMAND':
+    case 'CONTAINER_TERMINAL':
+      return describeContainerAccess(op, data)
 
     // Workspaces
     case 'WORKSPACE_TERMINAL_ATTACHED':
@@ -669,7 +676,8 @@ export function AuditLogItemRow({
   // record genuinely has no user attached.
   const tokenActor = user
     ? null
-    : deploymentTokenAuditActor(operation_type, data)
+    : (deploymentTokenAuditActor(operation_type, data) ??
+      containerAccessTokenActor(operation_type, data))
   const location = ip_address
     ? [ip_address.city, ip_address.country].filter(Boolean).join(', ')
     : ''

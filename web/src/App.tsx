@@ -7,6 +7,7 @@ import { RedirectWithQuery } from '@/components/routing/RedirectWithQuery'
 import { RetiredAiWorkspaceRedirect } from '@/components/routing/RetiredAiWorkspaceRedirect'
 import { CommandPalette } from '@/components/command/CommandPalette'
 import {
+  BannerBoundary,
   CompactErrorFallback,
   ErrorBoundary,
   ErrorFallback,
@@ -723,26 +724,44 @@ const FullAppRoutes = () => {
                   : undefined
               }
             >
+              {/* Each banner has its own boundary: one that throws hides
+              itself, and the page under it stays usable. */}
               {/* App-wide disk-space banner — sits above the header inside the
               content column (to the right of the fixed sidebar, so it's never
               clipped by it), full content width, on every page. */}
-              <DiskSpaceAlert />
+              <BannerBoundary name="DiskSpaceAlert">
+                <DiskSpaceAlert />
+              </BannerBoundary>
               {/* App-wide "newer release published" banner — informational, per-
               version dismissible, links the upgrade docs. */}
-              <UpdateAvailableBanner />
-              <AiHarnessPendingBanner />
+              <BannerBoundary name="UpdateAvailableBanner">
+                <UpdateAvailableBanner />
+              </BannerBoundary>
+              <BannerBoundary name="AiHarnessPendingBanner">
+                <AiHarnessPendingBanner />
+              </BannerBoundary>
               {/* Docker Compose CLI too old/missing for Compose deployments. */}
-              <ComposeVersionAlert />
+              <BannerBoundary name="ComposeVersionAlert">
+                <ComposeVersionAlert />
+              </BannerBoundary>
               {/* HTTPS for environment URLs needs a Let's Encrypt contact; asks
               for it inline while on-demand TLS is on and nothing else blocks. */}
-              <AcmeContactEmailBanner />
+              <BannerBoundary name="AcmeContactEmailBanner">
+                <AcmeContactEmailBanner />
+              </BannerBoundary>
               {/* A plugin's rule is set and the plugin is not running. */}
-              <UnenforcedRulesBanner />
+              <BannerBoundary name="UnenforcedRulesBanner">
+                <UnenforcedRulesBanner />
+              </BannerBoundary>
               {/* No allowlist limits who can open the console. */}
-              <ConsoleOpenBanner />
+              <BannerBoundary name="ConsoleOpenBanner">
+                <ConsoleOpenBanner />
+              </BannerBoundary>
               {/* Deployed containers cannot reach this instance: their API
               calls, telemetry and error reports are being lost. */}
-              <ControlPlaneReachBanner />
+              <BannerBoundary name="ControlPlaneReachBanner">
+                <ControlPlaneReachBanner />
+              </BannerBoundary>
               {/* Wrap header with independent error boundary */}
               <ErrorBoundary
                 fallback={(error, _errorInfo, resetError) => (

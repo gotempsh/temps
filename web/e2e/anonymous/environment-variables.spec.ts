@@ -277,6 +277,7 @@ test('filters and full-value dialog stay closed until requested', async ({
   await expect(page.getByLabel('Environment', { exact: true })).toContainText(
     'preview'
   )
+  await expect(row(page, 'PROD_ONLY')).toHaveCount(0)
   await expect(
     page.getByRole('textbox', { name: 'Filter environment variables by name' })
   ).toBeHidden()
@@ -296,6 +297,9 @@ test('filters and full-value dialog stay closed until requested', async ({
   await expect(
     page.getByRole('textbox', { name: 'Filter environment variables by name' })
   ).toHaveValue('shared')
+  await expect(page.getByLabel('Environment', { exact: true })).toContainText(
+    'preview'
+  )
   await page.screenshot({
     path: '/tmp/temps-variables-filters-open.png',
     fullPage: true,
@@ -424,8 +428,12 @@ test('environment failure keeps manual variable management, and recovery applies
     path: '/tmp/pr1153-environments-failure.png',
     contentType: 'image/png',
   })
+  // Saving and deleting ask for the environments again. Let that fail too, so
+  // that it is the button that recovers the page.
+  const retry = page.getByRole('button', { name: 'Retry environments' })
+  await expect(retry).toBeVisible({ timeout: 20000 })
   fail = false
-  await page.getByRole('button', { name: 'Retry environments' }).click()
+  await retry.click()
   await expect(
     page.getByRole('button', { name: 'Retry environments' })
   ).toHaveCount(0)
@@ -497,7 +505,9 @@ test('Compose missing keys follow the selected environment including preview inh
     .getByRole('row')
     .filter({ hasText: 'DATABASE_URL' })
   await expect(missingDatabase).toContainText('Not configured')
-  await expect(missingDatabase).toContainText('Not added')
+  await expect(
+    missingDatabase.getByRole('button', { name: 'Checks: Value missing' })
+  ).toBeVisible()
   await expect(row(page, 'DATABASE_URL')).toHaveCount(0)
   await page.screenshot({
     path: '/tmp/pr1153-missing-production-variable.png',
@@ -587,9 +597,11 @@ for (const mode of ['Add', 'Import'] as const) {
         json: { detail: 'Environments unavailable' },
       })
     )
-    await page.evaluate(() =>
-      window.dispatchEvent(new Event('visibilitychange'))
-    )
+    // What a dropped connection does: the console asks again once it is back.
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('offline'))
+      window.dispatchEvent(new Event('online'))
+    })
     const dialog = page.getByRole('dialog')
     await expect(dialog.getByRole('alert')).toContainText(
       'Environment choices are unavailable',
