@@ -2452,6 +2452,9 @@ mod tests {
         let db = Arc::new(
             sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
                 .append_query_results([vec![service.clone()], vec![service]])
+                .append_query_results([Vec::<
+                    temps_entities::environment_postgres_login_settings::Model,
+                >::new()])
                 .append_query_results([
                     Vec::<temps_entities::project_postgres_login_settings::Model>::new(),
                 ])
@@ -2465,7 +2468,12 @@ mod tests {
         );
 
         let error = manager
-            .preview_service_environment_variables(11, &link, "shop", "production")
+            .preview_service_environment_variables(
+                11,
+                &link,
+                "shop",
+                &environment_model(20, 10, "production"),
+            )
             .await
             .expect_err("a plain-http node is never sent the service's credentials");
 

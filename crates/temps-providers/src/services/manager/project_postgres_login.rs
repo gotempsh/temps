@@ -136,38 +136,35 @@ impl ExternalServiceManager {
         if !project_login_applies_to_service(service, &parameters) {
             return Ok(parameters);
         }
-        if let Some(environment_id) = environment_id {
-            let scoped = self
+        let scope = match environment_id {
+            Some(environment_id) => self
                 .scoped_postgres_login(project_id, environment_id)
-                .await?;
-            if scoped.is_some_and(|login| login.scope == PostgresLoginScope::Environment) {
-                let username = self
-                    .environment_postgres_role(environment_id, service.id)
+                .await?
+                .map(|login| login.scope),
+            None => self
+                .enabled_postgres_login_settings(project_id)
+                .await?
+                .map(|_| PostgresLoginScope::Project),
+        };
+        let username = match (scope, environment_id) {
+            (Some(PostgresLoginScope::Environment), Some(environment_id)) => self
+                .environment_postgres_role(environment_id, service.id)
+                .await?
+                .unwrap_or_else(|| "environment_login_pending".into()),
+            (Some(PostgresLoginScope::Project | PostgresLoginScope::Environment), _) => {
+                project_postgres_logins::Entity::find()
+                    .select_only()
+                    .column(project_postgres_logins::Column::Id)
+                    .filter(project_postgres_logins::Column::ProjectId.eq(project_id))
+                    .filter(project_postgres_logins::Column::ServiceId.eq(service.id))
+                    .into_tuple::<Uuid>()
+                    .one(self.db.as_ref())
                     .await?
-                    .unwrap_or_else(|| "environment_login_pending".into());
-                parameters.insert("username".into(), serde_json::Value::String(username));
-                parameters.insert("password".into(), serde_json::Value::String("***".into()));
-                return Ok(parameters);
+                    .map(ProjectLoginAccess::role_name)
+                    .unwrap_or_else(|| "project_login_pending".into())
             }
-        }
-        if self
-            .enabled_postgres_login_settings(project_id)
-            .await?
-            .is_none()
-        {
-            return Ok(parameters);
-        }
-        let login = project_postgres_logins::Entity::find()
-            .select_only()
-            .column(project_postgres_logins::Column::Id)
-            .filter(project_postgres_logins::Column::ProjectId.eq(project_id))
-            .filter(project_postgres_logins::Column::ServiceId.eq(service.id))
-            .into_tuple::<Uuid>()
-            .one(self.db.as_ref())
-            .await?;
-        let username = login
-            .map(ProjectLoginAccess::role_name)
-            .unwrap_or_else(|| "project_login_pending".into());
+            (Some(PostgresLoginScope::Administrator) | None, _) => return Ok(parameters),
+        };
         parameters.insert("username".into(), serde_json::Value::String(username));
         parameters.insert("password".into(), serde_json::Value::String("***".into()));
         Ok(parameters)
