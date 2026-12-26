@@ -140,12 +140,14 @@ import {
   type DiscoveredEnvironmentVariable,
 } from '@/lib/compose-environment-discovery'
 import { repositoryFilePath } from '@/lib/repository-file-path'
+import { legacyEnvironmentSlug } from '@/lib/project-environment-selection'
 import {
   compareEnvironmentVariableKeys,
   groupVariableEnvironments,
   setEnvironmentSelection,
   toggleEnvironmentSelection,
   variableAppliesToEnvironment,
+  variablesToList,
   orderEnvironments,
 } from '@/lib/environment-variable-comparison'
 
@@ -1710,7 +1712,7 @@ export function EnvironmentVariablesSettings({
     new Set()
   )
   const [isBulkDeleteDialogOpen, setIsBulkDeleteDialogOpen] = useState(false)
-  const urlState = useUrlState<'q' | 'check'>()
+  const urlState = useUrlState<'env' | 'environment' | 'q' | 'check'>()
   const { get, patch } = urlState
   // The box keeps what was typed locally; `search` is the committed URL value
   // the list is filtered by.
@@ -1785,6 +1787,15 @@ export function EnvironmentVariablesSettings({
   const selectedEnvironment = orderedEnvironments.find(
     (env) => env.id === barEnvironmentId
   )
+  // Links saved from this page's former picker carry `?environment=<id>` next to
+  // the bar's `?env=`, and the table followed the former.
+  const linkedSlug = legacyEnvironmentSlug(
+    orderedEnvironments,
+    get('environment')
+  )
+  useEffect(() => {
+    if (linkedSlug) patch({ env: linkedSlug, environment: null })
+  }, [linkedSlug, patch])
   const selectedEnvId = selectedEnvironment?.id ?? null
   const filterScope = `${project.id}:${selectedEnvId ?? 'all'}:${search}:${checkFilter}`
   const showAllValues = revealAllScope === filterScope
@@ -2096,12 +2107,12 @@ export function EnvironmentVariablesSettings({
   const matchesName = (variable: { key: string }) =>
     variable.key.toLowerCase().includes(search.trim().toLowerCase())
   // Alphabetical, so saving a variable never moves it in the list.
-  const listedVariables = (envVariables ?? [])
-    .filter(
-      (variable) =>
-        matchesName(variable) &&
-        variableAppliesToEnvironment(variable, selectedEnvironment)
-    )
+  const listedVariables = variablesToList(
+    envVariables ?? [],
+    orderedEnvironments,
+    selectedEnvironment
+  )
+    .filter(matchesName)
     .sort((a, b) => a.key.localeCompare(b.key) || a.id - b.id)
   const matchesCheckFilter = (variableId: number) =>
     !checkFilterApplied ||
@@ -2200,7 +2211,7 @@ export function EnvironmentVariablesSettings({
   }
 
   // Until the environment is known, the list would mix in the others' variables.
-  if (isLoading || environmentsPending) {
+  if (isLoading || environmentsPending || linkedSlug) {
     return <EnvironmentVariablesLoadingState />
   }
 

@@ -334,6 +334,34 @@ test('an older ?environment=<id> link opens on that environment', async () => {
   expect(view.queryByLabelText('View PRODUCTION_KEY details')).toBeNull()
 })
 
+test("a link saved from the page's former picker opens the environment it showed", async () => {
+  const { view, resolvedFor } = renderInProject(
+    '?env=production&environment=5',
+    [stagingVariable]
+  )
+
+  await view.findByLabelText('View STAGING_KEY details')
+  expect(view.queryByLabelText('View PRODUCTION_KEY details')).toBeNull()
+  expect(view.getByTestId('search').textContent).toBe('?env=staging')
+  expect(resolvedFor).toContain('5')
+})
+
+test('project-wide variables and those of deleted environments stay reachable', async () => {
+  const { view } = renderInProject('?env=staging', [
+    { ...variable(2, 'PROJECT_WIDE_KEY'), environments: [] },
+    {
+      ...variable(4, 'DELETED_KEY'),
+      environments: [
+        { ...variable(4, '').environments[0], id: 9, name: 'old-branch' },
+      ],
+    },
+  ])
+
+  await view.findByLabelText('View PROJECT_WIDE_KEY details')
+  await view.findByLabelText('View DELETED_KEY details')
+  expect(view.queryByLabelText('View PRODUCTION_KEY details')).toBeNull()
+})
+
 test('an environment without variables says so, with no filter to clear', async () => {
   const { view } = renderInProject('?env=staging')
 

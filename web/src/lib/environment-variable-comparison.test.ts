@@ -12,6 +12,7 @@ import {
   setEnvironmentSelection,
   toggleEnvironmentSelection,
   variableAppliesToEnvironment,
+  variablesToList,
   orderEnvironments,
   orderVariableEnvironments,
 } from './environment-variable-comparison'
@@ -47,7 +48,7 @@ describe('environment variable comparison', () => {
     const variables = [
       variable('SHARED', [1, 2]),
       variable('PROD_ONLY', [1]),
-      variable('PREVIEW_DEFAULT', [], true),
+      variable('PREVIEW_DEFAULT', [1], true),
       variable('PROD_ONLY', [2]),
     ]
     expect(
@@ -63,7 +64,7 @@ describe('environment variable comparison', () => {
   })
 })
 
-test('environment filtering includes explicit bindings and preview inheritance only', () => {
+test('environment filtering includes bindings, preview inheritance and project-wide variables', () => {
   const prod = environment(1, 'production')
   const preview = environment(3, 'preview', true)
   expect(variableAppliesToEnvironment(variable('PROD', [1]), prod)).toBe(true)
@@ -74,14 +75,38 @@ test('environment filtering includes explicit bindings and preview inheritance o
     variableAppliesToEnvironment(variable('PREVIEW', [], true), preview)
   ).toBe(true)
   expect(
-    variableAppliesToEnvironment(variable('PREVIEW', [], true), prod)
+    variableAppliesToEnvironment(variable('PREVIEW', [2], true), prod)
   ).toBe(false)
-  expect(variableAppliesToEnvironment(variable('UNBOUND', []), prod)).toBe(
+  expect(variableAppliesToEnvironment(variable('UNBOUND', []), prod)).toBe(true)
+  expect(variableAppliesToEnvironment(variable('UNBOUND', []), preview)).toBe(
     false
   )
   expect(variableAppliesToEnvironment(variable('UNBOUND', []), undefined)).toBe(
     true
   )
+})
+
+test('the list shows what an environment receives, and what none does', () => {
+  const production = environment(1, 'production')
+  const staging = environment(2, 'staging')
+  const preview = environment(3, 'preview', true)
+  const all = [
+    { ...variable('URL', []), id: 1 },
+    { ...variable('URL', [2]), id: 2 },
+    { ...variable('PROD_ONLY', [1]), id: 3 },
+    { ...variable('DELETED_ONLY', [9]), id: 4 },
+    { ...variable('INHERITED', [2], true), id: 5 },
+  ]
+  const listed = (selected?: typeof production) =>
+    variablesToList(all, [production, staging, preview], selected).map(
+      (entry) => entry.id
+    )
+  // The project-wide URL, not staging's override.
+  expect(listed(production)).toEqual([1, 3, 4])
+  // Staging's override replaces the project-wide URL.
+  expect(listed(staging)).toEqual([2, 4, 5])
+  expect(listed(preview)).toEqual([4, 5])
+  expect(listed(undefined)).toEqual([1, 2, 3, 4, 5])
 })
 
 describe('variable environment grouping', () => {

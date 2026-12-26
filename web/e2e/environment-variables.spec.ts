@@ -110,7 +110,8 @@ test('environment and name filters persist, include preview inheritance, and lim
   const { deleted } = await mockApi(page)
   await page.goto(path)
   await expect(row(page, 'PROD_ONLY')).toBeVisible()
-  await expect(row(page, 'PREVIEW_DEFAULT')).toHaveCount(0)
+  // Bound to no environment, so every stable environment receives it too.
+  await expect(row(page, 'PREVIEW_DEFAULT')).toBeVisible()
   await page.getByLabel('Environment', { exact: true }).click()
   await page.getByRole('option', { name: 'preview', exact: true }).click()
   await expect(row(page, 'PROD_ONLY')).toHaveCount(0)
