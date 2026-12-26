@@ -6,7 +6,7 @@
 use sea_orm::{
     ConnectOptions, ConnectionTrait, Database, DatabaseConnection, SqlxPostgresConnector, Statement,
 };
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions};
 use sqlx::{ConnectOptions as _, Connection as _};
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,6 +15,47 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 pub type DbConnection = DatabaseConnection;
+
+/// What the `application_name` of every connection of this release starts with.
+///
+/// Releases from before it leave the name empty, which is how one of them can be
+/// told from this one in `pg_stat_activity`: they cannot read a secret sealed
+/// with a data key.
+pub const APPLICATION_NAME: &str = "temps:data-keys";
+
+/// [`APPLICATION_NAME`], followed by the name the operator gave in the database
+/// URL or `PGAPPNAME`.
+fn named(options: PgConnectOptions) -> PgConnectOptions {
+    let name = match options.get_application_name() {
+        Some(theirs) if !theirs.is_empty() && !theirs.starts_with(APPLICATION_NAME) => {
+            format!("{APPLICATION_NAME} {theirs}")
+        }
+        _ => APPLICATION_NAME.to_string(),
+    };
+    options.application_name(&name)
+}
+
+/// The options for a connection to Temps' own database outside Sea-ORM. Connecting
+/// with the URL alone leaves the connection without a name, and an administrator
+/// who starts data keys is then warned about this very process.
+pub fn postgres_options(database_url: &str) -> Result<PgConnectOptions, sqlx::Error> {
+    Ok(named(database_url.parse()?))
+}
+
+/// One connection to Temps' own database that listens for notifications and
+/// belongs to no pool, named like the others.
+pub async fn connect_listener(database_url: &str) -> Result<PgListener, sqlx::Error> {
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .max_lifetime(None)
+        .idle_timeout(None)
+        .connect_with(postgres_options(database_url)?)
+        .await?;
+    let mut listener = PgListener::connect_with(&pool).await?;
+    // As `PgListener::connect` does with the pool it makes.
+    listener.ignore_pool_close_event(true);
+    Ok(listener)
+}
 
 /// Statements slower than this are reported at WARN (`sqlx::query` target).
 const SLOW_STATEMENT_THRESHOLD: Duration = Duration::from_secs(1);
@@ -33,7 +74,8 @@ pub fn connect_options(database_url: impl Into<String>) -> ConnectOptions {
     let mut opt = ConnectOptions::new(database_url);
     opt.sqlx_logging(true)
         .sqlx_logging_level(log::LevelFilter::Trace)
-        .sqlx_slow_statements_logging_settings(log::LevelFilter::Warn, SLOW_STATEMENT_THRESHOLD);
+        .sqlx_slow_statements_logging_settings(log::LevelFilter::Warn, SLOW_STATEMENT_THRESHOLD)
+        .map_sqlx_postgres_opts(named);
     opt
 }
 
@@ -413,8 +455,7 @@ const STATEMENT_CACHE_CAPACITY: usize = 32;
 /// policy (the one [`connect_options`] documents) and
 /// [`STATEMENT_CACHE_CAPACITY`].
 fn pooled_connect_options(database_url: &str) -> Result<PgConnectOptions, sqlx::Error> {
-    Ok(database_url
-        .parse::<PgConnectOptions>()?
+    Ok(named(database_url.parse()?)
         .statement_cache_capacity(STATEMENT_CACHE_CAPACITY)
         .log_statements(log::LevelFilter::Trace)
         .log_slow_statements(log::LevelFilter::Warn, SLOW_STATEMENT_THRESHOLD))
@@ -691,6 +732,58 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use temps_test_containers::TestContainerExt;
     use testcontainers::{core::WaitFor, runners::AsyncRunner, GenericImage, ImageExt};
+
+    /// A process that connects without its name looks like an older release to an
+    /// administrator who starts data keys. Before a file's tests, nothing connects
+    /// to a database with nothing but its URL.
+    #[test]
+    fn no_source_file_opens_a_connection_without_a_name() {
+        let connects =
+            ["PgPool", "PgListener", "PgConnection"].map(|name| format!("{name}::connect("));
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut pending: Vec<_> = std::fs::read_dir(crates)
+            .expect("the crates")
+            .map(|entry| entry.expect("a crate").path().join("src"))
+            // The tests of a migration are in its file, and the providers connect to
+            // the databases they manage.
+            .filter(|src| {
+                let path = src.to_string_lossy();
+                src.is_dir()
+                    && !path.contains("temps-migrations")
+                    && !path.contains("temps-providers")
+            })
+            .collect();
+        let mut unnamed = Vec::new();
+        while let Some(directory) = pending.pop() {
+            for entry in std::fs::read_dir(&directory).expect("a directory") {
+                let path = entry.expect("an entry").path();
+                if path.is_dir() {
+                    pending.push(path);
+                    continue;
+                }
+                let name = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                if !name.ends_with(".rs") || name.contains("tests") {
+                    continue;
+                }
+                let source = std::fs::read_to_string(&path).expect("a source file");
+                let code = source.split("#[cfg(test)]").next().unwrap_or_default();
+                if connects
+                    .iter()
+                    .any(|connect| code.contains(connect.as_str()))
+                {
+                    unnamed.push(path);
+                }
+            }
+        }
+        assert!(
+            unnamed.is_empty(),
+            "connect with `temps_database::postgres_options`, or `connect_listener`: {unnamed:?}"
+        );
+    }
 
     #[test]
     fn startup_retry_backs_off_exponentially_up_to_a_ceiling() {

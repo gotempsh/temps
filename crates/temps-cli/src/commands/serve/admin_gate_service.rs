@@ -482,11 +482,13 @@ impl AdminGateService {
             // Sea-ORM pool for everything else and this runs on a 4 GB box
             // alongside the proxy.
             let pool = loop {
-                match PgPoolOptions::new()
-                    .max_connections(1)
-                    .connect(&database_url)
-                    .await
-                {
+                let connected = async {
+                    PgPoolOptions::new()
+                        .max_connections(1)
+                        .connect_with(temps_database::postgres_options(&database_url)?)
+                        .await
+                };
+                match connected.await {
                     Ok(pool) => break pool,
                     Err(e) => {
                         tracing::warn!(

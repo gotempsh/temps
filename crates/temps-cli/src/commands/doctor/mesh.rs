@@ -108,7 +108,7 @@ async fn diagnose_this_host(
             not_found
         ),
     };
-    let db = sea_orm::Database::connect(database_url)
+    let db = sea_orm::Database::connect(temps_database::connect_options(database_url))
         .await
         .map_err(|error| anyhow::anyhow!("could not connect to the database: {error}"))?;
     Ok(MeshDiagnosis {

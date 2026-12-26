@@ -136,7 +136,8 @@ impl ProjectChangeListener {
         use sqlx::postgres::{PgListener, PgPool};
 
         // Create PostgreSQL listener using sqlx
-        let pool = PgPool::connect(&self.database_url).await?;
+        let pool =
+            PgPool::connect_with(temps_database::postgres_options(&self.database_url)?).await?;
         let mut pg_listener = PgListener::connect_with(&pool).await?;
 
         pg_listener.listen("project_route_change").await?;
