@@ -471,6 +471,13 @@ async fn create_admin_user(
     };
 
     user_role.insert(&txn).await?;
+    temps_config::store_new_installation_rules(&txn, user.id)
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "Failed to store the sign-in rules of the new installation for {email_lower}: {error}"
+            )
+        })?;
     txn.commit().await?;
 
     debug!("Created admin user: {}", email_lower);
@@ -3297,6 +3304,13 @@ mod tests {
         else {
             panic!("expected a fresh administrator")
         };
+        // The first account brings the sign-in rules of a new installation.
+        let rules = load_existing_app_settings(db).await.unwrap().unwrap();
+        assert_eq!(
+            rules.session_idle_minutes,
+            Some(temps_config::NEW_INSTALLATION_SESSION_IDLE_MINUTES)
+        );
+        assert!(rules.second_factor_awaits_administrator);
         for supplied in [None, Some("different-password")] {
             let AdminUserResult::Existing(existing) =
                 create_admin_user(db, email, "Admin", supplied)

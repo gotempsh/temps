@@ -91,7 +91,7 @@ export function categorize(op: string): Category {
   )
     return 'auth'
   if (op.startsWith('USER_') || op.startsWith('ROLE_')) return 'user'
-  if (op.startsWith('MFA_')) return 'mfa'
+  if (op.startsWith('MFA_') || op.startsWith('SECOND_FACTOR_')) return 'mfa'
   if (
     op.startsWith('DEPLOYMENT_') ||
     op.startsWith('DEPLOY_FROM_') ||

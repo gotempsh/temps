@@ -3489,6 +3489,14 @@ export type AppSettings = {
      */
     require_mfa_for_sensitive_actions?: boolean;
     screenshots?: ScreenshotSettings;
+    /**
+     * While `true`, `require_mfa_for_sensitive_actions` turns on by itself as
+     * soon as an administrator has a second factor. Only a new installation
+     * starts with this, and it ends when the rule is on. Send `false` before
+     * that to keep the rule off. `true` does not start it again, and neither
+     * changes a rule that is on.
+     */
+    second_factor_awaits_administrator?: boolean;
     security_headers?: SecurityHeadersSettings;
     self_update?: SelfUpdateSettings | null;
     /**
@@ -3772,6 +3780,13 @@ export type AppSettingsResponse = {
      */
     revision: string;
     screenshots: ScreenshotSettings;
+    /**
+     * While true, `require_mfa_for_sensitive_actions` turns on by itself once
+     * an administrator has a second factor. A new installation starts with
+     * this. Save false before that to keep the rule off; true does not start
+     * it again.
+     */
+    second_factor_awaits_administrator: boolean;
     security_headers: SecurityHeadersSettings;
     /**
      * Whether admins may apply a release from the console. This is the
@@ -53186,6 +53201,14 @@ export type AppSettingsWritable = {
      */
     require_mfa_for_sensitive_actions?: boolean;
     screenshots?: ScreenshotSettings;
+    /**
+     * While `true`, `require_mfa_for_sensitive_actions` turns on by itself as
+     * soon as an administrator has a second factor. Only a new installation
+     * starts with this, and it ends when the rule is on. Send `false` before
+     * that to keep the rule off. `true` does not start it again, and neither
+     * changes a rule that is on.
+     */
+    second_factor_awaits_administrator?: boolean;
     security_headers?: SecurityHeadersSettings;
     self_update?: SelfUpdateSettings | null;
     /**
