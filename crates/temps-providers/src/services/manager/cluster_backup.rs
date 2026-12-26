@@ -719,6 +719,53 @@ mod tests {
         }
     }
 
+    /// The reason of a failed backup is shown and sent in notifications: when
+    /// the agent cannot be reached, or its answer cannot be read, it names the
+    /// member and the node, not the agent's address.
+    #[tokio::test]
+    async fn a_failed_base_backup_records_no_agent_address() {
+        use crate::services::test_support::{control_plane_manager_with_db, service_member_info};
+        use crate::services::test_worker::{TestWorker, HANGS_UP};
+        use sea_orm::{DatabaseBackend, MockDatabase};
+
+        for (answer, reachable) in [
+            (HANGS_UP, false),
+            (HANGS_UP, true),
+            (("200 OK", "not an answer"), true),
+        ] {
+            let mut worker = TestWorker::start(answer).await;
+            if !reachable {
+                worker.node.address = "https://127.0.0.1:1".to_string();
+            }
+            let address = worker.node.address.trim_start_matches("https://");
+            let db = std::sync::Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([vec![worker.node.clone()]])
+                    .append_query_results([vec![worker.settings.clone()]])
+                    .append_query_results([vec![running_backup()]])
+                    .into_connection(),
+            );
+            let manager = control_plane_manager_with_db(db.clone());
+            let mut primary = service_member_info(1, "pg-1", "primary", "running");
+            primary.node_id = Some(3);
+            let error = manager
+                .push_cluster_base_backup(&primary, &walg_settings(), running_backup())
+                .await
+                .expect_err("nothing was pushed")
+                .to_string();
+            assert!(error.contains("'pg-1' (node 3)"), "{error}");
+            drop(manager);
+            let log = std::sync::Arc::try_unwrap(db)
+                .expect("the manager released the database")
+                .into_transaction_log();
+            let recorded = format!("{:?}", log.last().expect("the row was updated"));
+            assert!(recorded.contains("'pg-1' (node 3)"), "{recorded}");
+            for text in [error, recorded] {
+                assert!(!text.contains(address), "{text}");
+            }
+        }
+    }
+
     /// A base backup its container never ran leaves a failed row that says
     /// why, not one that stays `running`.
     #[tokio::test]

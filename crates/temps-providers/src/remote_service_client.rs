@@ -547,7 +547,7 @@ impl RemoteServiceClient {
             container_name: container_name.to_string(),
             operation: operation.clone(),
         };
-        let (response, url) = self.send_sealed(SERVICE_OPERATION_PATH, &request).await?;
+        let response = self.send_sealed(SERVICE_OPERATION_PATH, &request).await?;
         let status = response.status();
         // An agent without the route matches the path against
         // `/agent/services/{name}`.
@@ -565,13 +565,15 @@ impl RemoteServiceClient {
         // A missing route is an empty `404`, read to its end: an agent with the
         // route says in its envelope that a container is missing, and an
         // answer that broke off says nothing about the route.
-        let body = self.read_agent_response(response, &url).await?;
+        let body = self
+            .read_agent_response(response, SERVICE_OPERATION_PATH)
+            .await?;
         if status == reqwest::StatusCode::NOT_FOUND && body.is_empty() {
             return Ok(AgentSupport::Unsupported);
         }
         let answer = self
-            .parse_agent_response(&body, &url)
-            .and_then(|body| self.agent_data(status, body, SERVICE_OPERATION_PATH, &url));
+            .parse_agent_response(&body, SERVICE_OPERATION_PATH)
+            .and_then(|body| self.agent_data(status, body, SERVICE_OPERATION_PATH));
         match answer {
             // Typed, so nobody asks again for the same answer.
             Err(ExternalServiceError::InternalError { reason })
@@ -1373,12 +1375,14 @@ impl RemoteServiceClient {
         }
     }
 
-    /// Send `body` encrypted to the node and return the answer with its URL.
+    /// Send `body` encrypted to the node and return the answer. An error
+    /// names the node and the route, never the agent's address: callers store
+    /// it with a backup and show it. The address is in the server log.
     async fn send_sealed<B: serde::Serialize>(
         &self,
         path: &str,
         body: &B,
-    ) -> Result<(reqwest::Response, String), ExternalServiceError> {
+    ) -> Result<reqwest::Response, ExternalServiceError> {
         let url = format!("{}{}", self.agent_url, path);
         let request = self.client.post(&url).bearer_auth(&self.token);
         let request = self
@@ -1386,16 +1390,17 @@ impl RemoteServiceClient {
             .map_err(|error| ExternalServiceError::InternalError {
                 reason: error.to_string(),
             })?;
-        let response = request
-            .send()
-            .await
-            .map_err(|e| ExternalServiceError::InternalError {
+        request.send().await.map_err(|error| {
+            warn!(node = %self.node_name, %url, %error, "The node's agent could not be reached");
+            ExternalServiceError::InternalError {
                 reason: format!(
                     "Failed to reach agent on node {} at {}: {}",
-                    self.node_name, url, e
+                    self.node_name,
+                    path,
+                    error.without_url()
                 ),
-            })?;
-        Ok((response, url))
+            }
+        })
     }
 
     /// POST `body` encrypted to the node. Every route this client calls with a
@@ -1406,12 +1411,12 @@ impl RemoteServiceClient {
         path: &str,
         body: &B,
     ) -> Result<T, ExternalServiceError> {
-        let (response, url) = self.send_sealed(path, body).await?;
+        let response = self.send_sealed(path, body).await?;
         if response.status() == reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE {
             return Err(self.older_agent_error());
         }
-        let (status, body) = self.decode_agent_response(response, &url).await?;
-        self.agent_data(status, body, path, &url)
+        let (status, body) = self.decode_agent_response(response, path).await?;
+        self.agent_data(status, body, path)
     }
 
     /// The data of the agent's answer, or its refusal, typed.
@@ -1420,7 +1425,6 @@ impl RemoteServiceClient {
         status: reqwest::StatusCode,
         body: AgentResponse<T>,
         path: &str,
-        url: &str,
     ) -> Result<T, ExternalServiceError> {
         if let Some(source) = body
             .host_policy_denied
@@ -1432,7 +1436,7 @@ impl RemoteServiceClient {
             let err_msg = body.error.unwrap_or_default();
             error!(
                 "Agent on node {} returned error ({}) at {}: {}",
-                self.node_name, status, url, err_msg
+                self.node_name, status, path, err_msg
             );
             return Err(self.agent_refusal(status, path, err_msg));
         }
@@ -1441,7 +1445,7 @@ impl RemoteServiceClient {
             .ok_or_else(|| ExternalServiceError::InternalError {
                 reason: format!(
                     "Agent on node {} returned success but no data at {}",
-                    self.node_name, url
+                    self.node_name, path
                 ),
             })
     }
@@ -1616,7 +1620,9 @@ impl RemoteServiceClient {
             let chunk = chunk.map_err(|error| ExternalServiceError::InternalError {
                 reason: format!(
                     "Failed reading response from node {} at {}: {}",
-                    self.node_name, url, error
+                    self.node_name,
+                    url,
+                    error.without_url()
                 ),
             })?;
             if bytes.len().saturating_add(chunk.len()) > MAX_AGENT_RESPONSE_BYTES {

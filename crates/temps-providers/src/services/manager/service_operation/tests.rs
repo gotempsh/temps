@@ -450,6 +450,59 @@ fn no_parameter_can_change_the_command_it_is_part_of() {
     }
 }
 
+/// The script that writes the settings file, without the container's path and
+/// owner, which this host does not have.
+#[cfg(unix)]
+fn on_this_host(script: &str) -> String {
+    script
+        .replace("/var/lib/postgresql/", "./")
+        .replace("chown postgres:postgres", "true")
+}
+
+/// A step that fails while the settings are written fails the operation, so
+/// no backup is pushed, and leaves the settings that were there: a full disk
+/// must not end in half a file that reads as written.
+#[cfg(unix)]
+#[test]
+fn walg_settings_that_were_not_written_whole_change_nothing() {
+    let (wire, _) = operations()
+        .into_iter()
+        .find(|(wire, _)| wire["name"] == "write_walg_settings")
+        .unwrap();
+    let script = on_this_host(&build(wire).unwrap().command[2]);
+    let run = |broken: Option<&str>| {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("walg.env"), "the older settings").unwrap();
+        // Writes part of its output, then fails.
+        let shadow = broken.map_or_else(String::new, |step| {
+            format!("{step}() {{ printf half; return 1; }}\n")
+        });
+        let output = std::process::Command::new("sh")
+            .current_dir(dir.path())
+            .args(["-c", &format!("{shadow}{script}")])
+            .output()
+            .unwrap();
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["walg.env"], "no partial file stays behind");
+        (
+            output.status.success(),
+            std::fs::read_to_string(dir.path().join("walg.env")).unwrap(),
+        )
+    };
+    for step in ["cat", "chmod", "mv"] {
+        assert_eq!(
+            run(Some(step)),
+            (false, "the older settings".to_string()),
+            "{step}"
+        );
+    }
+    let (written, settings) = run(None);
+    assert!(written && settings.contains("WALG_S3_PREFIX"), "{settings}");
+}
+
 /// Runs the script that writes the settings file, and the shell that sources
 /// it, with every payload in every value.
 #[cfg(unix)]
@@ -483,10 +536,7 @@ fn walg_settings_survive_the_shell_that_reads_them() {
             let built = built.unwrap();
             assert_eq!(built.command[..2], ["sh", "-c"]);
             let dir = tempfile::tempdir().unwrap();
-            // The container's path and owner, which this host does not have.
-            let script = built.command[2]
-                .replace("/var/lib/postgresql/walg.env", "walg.env")
-                .replace("chown postgres:postgres walg.env", "true");
+            let script = on_this_host(&built.command[2]);
             let output = std::process::Command::new("sh")
                 .current_dir(dir.path())
                 .args([

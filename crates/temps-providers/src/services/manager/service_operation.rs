@@ -501,12 +501,17 @@ pub fn service_operation_command(
                 })?;
             // chmod 0600: credentials. Written as root because the file may
             // not exist yet and chown needs it; owned by postgres because the
-            // archiver and the backups run as that user.
+            // archiver and the backups run as that user. The new file takes
+            // the old one's place only once it is whole: a step that fails
+            // fails the operation and leaves the settings that were there.
             shell(
                 format!(
-                    "umask 077 && cat > /var/lib/postgresql/walg.env <<'WALG_ENV_EOF'\n{}\nWALG_ENV_EOF\n\
-                     chown postgres:postgres /var/lib/postgresql/walg.env && \
-                     chmod 0600 /var/lib/postgresql/walg.env",
+                    "set -e\numask 077\nnext=/var/lib/postgresql/walg.env.$$\n\
+                     trap 'rm -f \"$next\"' EXIT\n\
+                     cat > \"$next\" <<'WALG_ENV_EOF'\n{}\nWALG_ENV_EOF\n\
+                     chown postgres:postgres \"$next\"\n\
+                     chmod 0600 \"$next\"\n\
+                     mv -f \"$next\" /var/lib/postgresql/walg.env",
                     lines.join("\n")
                 ),
                 None,
