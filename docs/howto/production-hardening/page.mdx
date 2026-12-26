@@ -160,7 +160,41 @@ Without `encryption_key`, nothing encrypted with it can be read. If the file is 
 - To manage the secrets outside the data directory, provide them with `TEMPS_ENCRYPTION_KEY_FILE` and `TEMPS_AUTH_SECRET_FILE` (or `TEMPS_ENCRYPTION_KEY` and `TEMPS_AUTH_SECRET`). With `TEMPS_STATELESS=true`, Temps refuses to start without them instead of generating new ones.
 - `temps doctor` checks that both files exist, that the key has the expected format, and that it opens the secrets in the database.
 - If you put the wrong `encryption_key` file in place, Temps can start but cannot read the stored secrets, and the log says so. Put the original file back and restart.
-- **Settings** → **Security** → **Stored secrets** shows what encrypts them. An installation from before data keys can switch to them there: `encryption_key` then only protects the data keys, which is what makes it possible to replace it later. Older releases cannot read the secrets afterwards, so take a backup first. The stored secrets are encrypted again in the background while everything keeps working.
+- **Settings** → **Security** → **Stored secrets** shows what encrypts them. An installation from before data keys can switch to them there; see [Use data keys](#data-keys).
+
+### Use data keys on an existing installation {{ anchor: true, id: 'data-keys' }}
+
+With data keys, `encryption_key` only protects the keys that encrypt the secrets, which is what makes it possible to replace it later. New installations use them from the start. An existing one keeps encrypting with `encryption_key` until you switch.
+
+<Warning>
+You cannot switch back. Releases from before data keys cannot read the stored secrets afterwards, and only a backup from before opens with them.
+</Warning>
+
+1. Update every Temps process that uses this database, also a separate `temps proxy`.
+2. Check that every stored secret opens. This changes nothing, and names the table, column and row of each one that does not:
+
+```bash
+bunx @temps-sdk/cli settings stored-secrets --check
+```
+
+3. [Back up](#backups) the database and the `encryption_key` file.
+4. In the console, choose **Settings** → **Security** → **Stored secrets** → **Use data keys**. You need a second factor on your account and confirm it here. An API key cannot do this, so the CLI cannot either.
+
+New secrets use the data keys ten minutes later. The stored ones are then encrypted again in the background, slowly on purpose, while everything keeps working. A restart does not lose the progress. At the end every secret is opened once more, and only then does the page say **Encrypted with data keys**.
+
+If something could go wrong, the dialog lists it. Fix it, or tick its box:
+
+| Temps found | What to do |
+|---|---|
+| A secret that does not open | Enter it again, or delete it |
+| A column it does not know, with secrets | Update the program that owns it. Its secrets need `encryption_key` until it registers the column |
+| Another connection to the database | Stop it if it is an older Temps. A database client or a monitoring tool is fine |
+
+What you accepted stays as it is and is in the audit log. The page then says **Encrypted with data keys, with exceptions** and lists them until they are dealt with.
+
+Temps opens every secret again at each start and once a day. If one encrypted the old way turns up, for example from a restored table, the page says when and where, and Temps encrypts it again.
+
+Keep protecting `encryption_key` and its backup: together with the database it still opens everything, and so does every backup from before. If someone else may have a copy of it, replace the secrets themselves.
 
 ### Keep the key in Vault {{ anchor: true, id: 'vault-key-provider' }}
 

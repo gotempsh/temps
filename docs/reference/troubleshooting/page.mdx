@@ -189,6 +189,14 @@ TEMPS_DATABASE_URL=postgresql://... temps restore-admin --email admin@example.co
 
 A restored administrator can approve changes once their second factor and their admin role are both older than the minimum age in the approval settings (24 hours by default). Both commands write an event to the audit log.
 
+### A stored secret cannot be read
+
+`bunx @temps-sdk/cli settings stored-secrets --check` opens every stored secret, changes nothing, and names the table, column and row of each one that does not open.
+
+- **Most of them do not open.** The `encryption_key` file is not the one they were encrypted with. Put the right one back and restart.
+- **A few do not open.** They were encrypted with a key this server no longer has. Or an older release encrypted them a second time. Enter them again where they are used.
+- **They stopped opening after going back to an older release.** That release does not know [data keys](/docs/production-hardening#data-keys). Go back to the newer release, or restore the backup from before.
+
 ### The GeoLite2 database is missing
 
 ```
