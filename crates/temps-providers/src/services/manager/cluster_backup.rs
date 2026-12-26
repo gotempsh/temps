@@ -152,6 +152,25 @@ const PRIMARY_SETTINGS_RETRY: temps_core::retry::RetryConfig = temps_core::retry
     backoff_factor: 2,
 };
 
+/// `error` of an operation in `member`, naming the member and its node. A
+/// refusal keeps its type, which the API answers by.
+fn member_operation_error(
+    member: &ServiceMemberInfo,
+    error: ExternalServiceError,
+) -> ExternalServiceError {
+    match member.node_id {
+        Some(node_id) if !error.refused_service_operation() => {
+            ExternalServiceError::InternalError {
+                reason: format!(
+                    "Remote exec failed on member '{}' (node {}): {}",
+                    member.container_name, node_id, error
+                ),
+            }
+        }
+        _ => error,
+    }
+}
+
 /// Whether the script that writes `walg.env` on `member` ended well.
 fn walg_env_written(
     member: &ServiceMemberInfo,
@@ -196,14 +215,27 @@ impl ExternalServiceManager {
         let service_id = record.service_id;
         let push = async {
             // A lost answer leaves it open which settings the primary has.
-            // Writing them again is harmless and settles it; a refusal is an
-            // answer already.
+            // Writing them again is harmless and settles it; a refusal or a
+            // rejected request is an answer already.
             let (exit_code, _stdout, stderr) = PRIMARY_SETTINGS_RETRY
                 .retry_if(
-                    || self.run_operation_in_member(primary, walg_settings),
-                    |error| !error.refused_service_operation(),
+                    || {
+                        self.run_service_operation(
+                            primary.node_id,
+                            &primary.container_name,
+                            walg_settings,
+                        )
+                    },
+                    |error| {
+                        !error.refused_service_operation()
+                            && !matches!(
+                                error,
+                                ExternalServiceError::ServiceOperationRejected { .. }
+                            )
+                    },
                 )
-                .await?;
+                .await
+                .map_err(|error| member_operation_error(primary, error))?;
             walg_env_written(primary, exit_code, &stderr)?;
             for m in members.iter().filter(|m| {
                 !is_role_monitor(&m.role) && m.status == "running" && m.id != primary.id
@@ -295,6 +327,27 @@ impl ExternalServiceManager {
             });
         }
 
+        // Single stable WAL-G prefix per cluster. WAL-G needs every
+        // basebackup + WAL segment under the same prefix so
+        // backup-fetch + wal-fetch can find each other.
+        let walg_prefix = format!(
+            "s3://{}/{}/walg",
+            s3_credentials.bucket_name,
+            subpath_root.trim_matches('/'),
+        );
+
+        // Before anything is read or recorded: settings that cannot be written
+        // to `walg.env` back nothing up.
+        build_walg_env(
+            s3_credentials,
+            &walg_prefix,
+            s3_credentials.endpoint.as_deref(),
+        )
+        .map_err(|reason| ExternalServiceError::ParameterValidationFailed {
+            service_id: service.id,
+            reason: format!("Invalid WAL-G S3 configuration: {reason}"),
+        })?;
+
         let members = self.get_service_members(service.id).await?;
         let health = self.cluster_health(service).await;
         // Resolve the sole healthy, fresh writer back through persisted member
@@ -307,9 +360,39 @@ impl ExternalServiceManager {
                 reason: "Cannot run backup: cluster has no unique healthy, recently reporting primary (monitor unreachable, election incomplete, or primary state ambiguous)".to_string(),
             })?;
 
-        // Write the external_service_backups row up front so the UI's
-        // backup listing reflects an in-progress backup. Updated to
-        // completed/failed at the end.
+        // Resolve the S3 endpoint relative to the primary's container.
+        // Important for self-hosted MinIO setups where the endpoint
+        // looks like `localhost:9000` from the host but needs to be
+        // a Docker-routable address from inside the container.
+        let resolved_endpoint = if primary.node_id.is_none() {
+            let docker = self.require_docker()?;
+            s3_credentials
+                .resolve_endpoint_for_container(&docker, &primary.container_name)
+                .await
+        } else {
+            // Remote primary — we can't introspect the worker's docker
+            // from here. Use the configured endpoint as-is; the agent
+            // sees the same network the user supplied.
+            s3_credentials.endpoint.clone()
+        };
+
+        let walg_settings = ServiceOperation::WriteWalgSettings {
+            destination: WorkerS3Destination {
+                bucket: s3_credentials.bucket_name.clone(),
+                region: s3_credentials.region.clone(),
+                force_path_style: s3_credentials.uses_path_style(),
+                endpoint: resolved_endpoint,
+                access_key_id: s3_credentials.access_key_id.clone(),
+                secret_access_key: s3_credentials.secret_key.clone(),
+                session_token: s3_credentials.session_token.clone(),
+            },
+            walg_prefix: walg_prefix.clone(),
+        };
+
+        // Write the external_service_backups row before the backup starts so
+        // the UI's backup listing reflects it in progress. Updated to
+        // completed/failed at the end: nothing between here and the push may
+        // return early, or the row would stay `running`.
         let metadata = serde_json::json!({
             "service_type": "postgres",
             "service_name": service.name,
@@ -332,50 +415,6 @@ impl ExternalServiceManager {
         }
         .insert(self.db.as_ref())
         .await?;
-
-        // Single stable WAL-G prefix per cluster. WAL-G needs every
-        // basebackup + WAL segment under the same prefix so
-        // backup-fetch + wal-fetch can find each other.
-        let walg_prefix = format!(
-            "s3://{}/{}/walg",
-            s3_credentials.bucket_name,
-            subpath_root.trim_matches('/'),
-        );
-
-        // Resolve the S3 endpoint relative to the primary's container.
-        // Important for self-hosted MinIO setups where the endpoint
-        // looks like `localhost:9000` from the host but needs to be
-        // a Docker-routable address from inside the container.
-        let resolved_endpoint = if primary.node_id.is_none() {
-            let docker = self.require_docker()?;
-            s3_credentials
-                .resolve_endpoint_for_container(&docker, &primary.container_name)
-                .await
-        } else {
-            // Remote primary — we can't introspect the worker's docker
-            // from here. Use the configured endpoint as-is; the agent
-            // sees the same network the user supplied.
-            s3_credentials.endpoint.clone()
-        };
-
-        build_walg_env(s3_credentials, &walg_prefix, resolved_endpoint.as_deref()).map_err(
-            |reason| ExternalServiceError::ParameterValidationFailed {
-                service_id: service.id,
-                reason: format!("Invalid WAL-G S3 configuration: {reason}"),
-            },
-        )?;
-        let walg_settings = ServiceOperation::WriteWalgSettings {
-            destination: WorkerS3Destination {
-                bucket: s3_credentials.bucket_name.clone(),
-                region: s3_credentials.region.clone(),
-                force_path_style: s3_credentials.uses_path_style(),
-                endpoint: resolved_endpoint,
-                access_key_id: s3_credentials.access_key_id.clone(),
-                secret_access_key: s3_credentials.secret_key.clone(),
-                session_token: s3_credentials.session_token.clone(),
-            },
-            walg_prefix: walg_prefix.clone(),
-        };
 
         // Hand the settings to every data member (kilobytes per file) and run
         // the basebackup against the primary. With the file on the standbys a
@@ -528,17 +567,7 @@ impl ExternalServiceManager {
     ) -> Result<(i64, String, String), ExternalServiceError> {
         self.run_service_operation(member.node_id, &member.container_name, operation)
             .await
-            .map_err(|error| match member.node_id {
-                Some(node_id) if !error.refused_service_operation() => {
-                    ExternalServiceError::InternalError {
-                        reason: format!(
-                            "Remote exec failed on member '{}' (node {}): {}",
-                            member.container_name, node_id, error
-                        ),
-                    }
-                }
-                _ => error,
-            })
+            .map_err(|error| member_operation_error(member, error))
     }
 
     /// Take a WAL-G base backup of PostgreSQL HA cluster `service_id` from
@@ -703,10 +732,18 @@ mod tests {
             "200 OK",
             r#"{"success":true,"data":{"exit_code":1,"stdout":"","stderr":"disk full"},"error":null}"#,
         );
+        const BAD_TOKEN: (&str, &str) = (
+            "401 Unauthorized",
+            r#"{"success":false,"data":null,"error":"invalid token"}"#,
+        );
+        const NO_CONTAINER: (&str, &str) = (
+            "404 Not Found",
+            r#"{"success":false,"data":null,"error":"no such container"}"#,
+        );
         // Everything the node is asked for and answers, in order, and whether
         // the backup succeeds: the write on the primary, again while its
         // answer is lost, then the one on the standby, then the push.
-        let cases: [(&'static [(&str, &str)], bool); 11] = [
+        let cases: [(&'static [(&str, &str)], bool); 13] = [
             (&[DONE, DONE, DONE], true),
             (&[HANGS_UP, DONE, DONE, DONE], true),
             (&[HANGS_UP, HANGS_UP, DONE, DONE, DONE], true),
@@ -718,6 +755,8 @@ mod tests {
             (&[HANGS_UP, HANGS_UP, HANGS_UP], false),
             (&[DENIED], false),
             (&[NO_ROUTE], false),
+            (&[BAD_TOKEN], false),
+            (&[NO_CONTAINER], false),
         ];
         for (answers, pushed) in cases {
             let asked = std::sync::atomic::AtomicUsize::new(0);
@@ -769,6 +808,40 @@ mod tests {
                 });
             assert_eq!(marked_failed, !pushed);
         }
+    }
+
+    /// Settings no `walg.env` can hold are refused before a backup is
+    /// recorded, or its row would stay `running`.
+    #[tokio::test]
+    async fn unusable_settings_leave_no_running_backup() {
+        use crate::services::test_support::{
+            control_plane_manager_with_db, encrypted_service_model,
+        };
+        use sea_orm::{DatabaseBackend, MockDatabase};
+
+        let db =
+            std::sync::Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        let manager = control_plane_manager_with_db(db.clone());
+        let mut service = encrypted_service_model(7, serde_json::json!({}));
+        service.topology = "cluster".to_string();
+        let mut credentials = test_s3_credentials();
+        credentials.region = "us-east-1\nexport X=1".to_string();
+        let error = manager
+            .backup_postgres_cluster(&service, &credentials, "orders", 5)
+            .await
+            .expect_err("the region cannot be written");
+        assert!(
+            matches!(
+                &error,
+                ExternalServiceError::ParameterValidationFailed { service_id: 7, .. }
+            ),
+            "{error}"
+        );
+        drop(manager);
+        let log = std::sync::Arc::try_unwrap(db)
+            .expect("the manager released the database")
+            .into_transaction_log();
+        assert!(log.is_empty(), "{log:?}");
     }
 
     /// The reason of a failed backup is shown and sent in notifications: when
