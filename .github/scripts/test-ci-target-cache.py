@@ -254,6 +254,22 @@ class VersionBumpTests(unittest.TestCase):
         (self.root / "Cargo.lock").unlink()  # --locked refuses to run without it
         self.assertIn("cargo clean failed", self.prepare())
 
+    def test_a_marker_that_cannot_be_written_still_reuses_the_build(self) -> None:
+        self.bump()
+        marker = self.target / "CACHEDIR.TAG"
+        marker.unlink()
+        # A link to nowhere: it does not exist, and writing through it fails.
+        marker.symlink_to(self.target / "missing" / "marker")
+        self.assertIn("cargo clean failed", self.prepare())
+
+    def test_a_relative_target_is_the_one_that_is_cleaned(self) -> None:
+        self.bump()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.root / "crates")
+        self.target = Path("../target")
+        self.prepare()
+        self.assertEqual(self.outputs("app"), set())
+
 
 class UntrackedEmbedTests(unittest.TestCase):
     """A restored build keeps build scripts fresh, so a script that writes into

@@ -145,15 +145,24 @@ def drop_outputs_of_another_version(sha: str, target: Path, root: Path) -> bool:
     # Cargo refuses to clean a directory without its marker, which it writes only
     # when it creates the directory itself. The recorded commit proves that this
     # one is a build directory.
+    # Resolved, because cargo runs from the root and would read a relative path
+    # from there.
+    target = target.resolve()
     marker = target / "CACHEDIR.TAG"
-    if not marker.exists():
-        marker.write_text(CACHEDIR_TAG, encoding="utf-8")
-    cleaned = subprocess.run(
-        ["cargo", "clean", "--workspace", "--locked", "--target-dir", str(target)], cwd=root, check=False
-    )
-    if cleaned.returncode != 0:
+    try:
+        if not marker.exists():
+            marker.write_text(CACHEDIR_TAG, encoding="utf-8")
+        failure = subprocess.run(
+            ["cargo", "clean", "--workspace", "--locked", "--target-dir", str(target)], cwd=root, check=False
+        ).returncode
+    except OSError as error:
+        failure = error
+    if failure:
         # Only space is at stake: cargo never reuses these outputs.
-        print("::warning title=Old build output kept::cargo clean failed, so this build needs about twice the space.")
+        print(
+            "::warning title=Old build output kept::cargo clean failed "
+            f"({failure}), so this build needs about twice the space."
+        )
         return False
     return True
 
