@@ -214,6 +214,11 @@ function AutomationList({ project }: { project: ProjectResponse }) {
                 )}
               </span>
             )}
+            {cap?.owner_problem && (
+              <span className="min-w-0 text-warning-strong [overflow-wrap:anywhere]">
+                Automatic incidents are not starting. {cap.owner_problem}.
+              </span>
+            )}
             {autofix.isError && (
               <span className="text-destructive">
                 {getErrorMessage(autofix.error, 'Could not load crash autofix')}

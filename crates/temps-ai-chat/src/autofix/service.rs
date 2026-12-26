@@ -25,6 +25,7 @@ use sea_orm::{
 use temps_auth::context::AuthContext;
 use temps_auth::permissions::Permission;
 use temps_core::{AuditContext, AuditLogger, ErrorGroupOpenedJob, ProjectAccessChecker};
+use temps_entities::source_type::SourceType;
 use temps_entities::{
     ai_application_projects, ai_applications, ai_conversations, ai_messages,
     autofix_incident_events, autofix_incidents, deployments, environments, error_events,
@@ -252,7 +253,7 @@ impl AutofixService {
     /// act as: changing who the server acts for always takes an explicit
     /// write by that person. Through an API key, incidents act with what that
     /// key allows, so a policy that starts them is refused to a key that could
-    /// not run one.
+    /// not run one, or not read the repository they would copy.
     pub async fn update_settings(
         &self,
         project_id: i32,
@@ -270,7 +271,7 @@ impl AutofixService {
         request: UpdateAutofixSettingsRequest,
         paused: Option<bool>,
     ) -> Result<AutofixSettingsResponse, AutofixError> {
-        self.project(project_id).await?;
+        let project = self.project(project_id).await?;
         let validation = |message: String| AutofixError::Validation {
             project_id,
             message,
@@ -333,7 +334,9 @@ impl AutofixService {
             mode.is_some_and(|mode| mode != "off") && !paused
         };
         if starts_incidents {
-            self.owner_authorization(project_id, &owner).await?;
+            let auth = self.owner_authorization(project_id, &owner).await?;
+            self.require_repository_read(&project, &owner, &auth)
+                .await?;
         }
         let now = Utc::now();
         let clear = |value: Option<String>, current: Option<String>| match value {
@@ -395,6 +398,51 @@ impl AutofixService {
             .map_err(AutofixError::db("creating the project's autofix settings"))?,
         };
         Ok(AutofixSettingsResponse::from_row(project_id, Some(row)))
+    }
+
+    /// Refuse automatic incidents to an owner who may not read the repository
+    /// they would copy into their sandbox. A project whose incidents copy none
+    /// needs no such permission.
+    async fn require_repository_read(
+        &self,
+        project: &projects::Model,
+        owner: &UnattendedPrincipal,
+        auth: &AuthContext,
+    ) -> Result<(), AutofixError> {
+        let needed = Permission::GitRepositoriesRead;
+        if auth.has_permission(&needed) || !self.incidents_copy_repository(project).await? {
+            return Ok(());
+        }
+        Err(AutofixError::OwnerCannotAct {
+            project_id: project.id,
+            owner_user_id: owner.user_id,
+            reason: format!(
+                "{}, which incidents need to copy the project's repository into their sandbox",
+                lacks_permission(owner, &needed)
+            ),
+        })
+    }
+
+    /// Whether the project's incidents work on a copy of its Git repository:
+    /// always when it deploys from one, otherwise when its latest production
+    /// deployment came from one.
+    async fn incidents_copy_repository(
+        &self,
+        project: &projects::Model,
+    ) -> Result<bool, AutofixError> {
+        if linked_repository(project).is_err() {
+            return Ok(false);
+        }
+        if project.source_type == SourceType::Git {
+            return Ok(true);
+        }
+        Ok(self
+            .latest_production_deployment(project.id)
+            .await?
+            .is_some_and(|deployment| {
+                source_bundle_id(&deployment).is_none()
+                    && repository_source(project, &deployment).is_ok()
+            }))
     }
 
     /// Pause or resume all autofix work of a project. A paused project's
@@ -762,10 +810,7 @@ impl AutofixService {
             }
         };
         if let Some(missing) = missing_permission(&auth) {
-            return Err(cannot_act(match owner.api_key_id() {
-                Some(key_id) => format!("API key {key_id} does not hold the {missing} permission"),
-                None => format!("user {owner_user_id} does not hold the {missing} permission"),
-            }));
+            return Err(cannot_act(lacks_permission(owner, &missing)));
         }
         let allowed =
             owner_may_access_project(&auth, project_id, self.project_access_checker.get())
@@ -1879,17 +1924,12 @@ impl AutofixService {
         project: &projects::Model,
         deployment: Option<&deployments::Model>,
     ) -> Result<SourcePlan, AutofixError> {
-        use temps_entities::source_type::SourceType;
         let Some(deployment) = deployment else {
             return Ok(SourcePlan::ReportOnly {
                 reason: "the crash is not tied to a deployment".into(),
             });
         };
-        let bundle_id = deployment
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.source_bundle_id);
-        if let Some(bundle_id) = bundle_id {
+        if let Some(bundle_id) = source_bundle_id(deployment) {
             let bundle = source_bundles::Entity::find_by_id(bundle_id)
                 .one(self.db.as_ref())
                 .await
@@ -1920,47 +1960,10 @@ impl AutofixService {
             return Ok(SourcePlan::Bundle { bundle_id, archive });
         }
 
-        match project.source_type {
-            SourceType::Git | SourceType::External | SourceType::Manual => {}
-            SourceType::DockerImage => {
-                return Ok(SourcePlan::ReportOnly {
-                    reason: "the deployment is a prebuilt Docker image with no linked source"
-                        .into(),
-                })
-            }
-            SourceType::StaticFiles => {
-                return Ok(SourcePlan::ReportOnly {
-                    reason: "the deployment is static files with no linked source".into(),
-                })
-            }
-            SourceType::UploadedSource => {
-                return Ok(SourcePlan::ReportOnly {
-                    reason: format!(
-                        "deployment #{} does not reference its uploaded source bundle",
-                        deployment.id
-                    ),
-                })
-            }
-        }
-        let Some(commit_sha) = deployment
-            .commit_sha
-            .clone()
-            .filter(|sha| !sha.trim().is_empty())
-        else {
-            return Ok(SourcePlan::ReportOnly {
-                reason: format!("deployment #{} has no commit SHA", deployment.id),
-            });
+        let (commit_sha, connection_id) = match repository_source(project, deployment) {
+            Ok(source) => source,
+            Err(reason) => return Ok(SourcePlan::ReportOnly { reason }),
         };
-        let Some(connection_id) = project.git_provider_connection_id else {
-            return Ok(SourcePlan::ReportOnly {
-                reason: "the project has no Git connection, so the fix cannot be pushed".into(),
-            });
-        };
-        if project.repo_owner.trim().is_empty() || project.repo_name.trim().is_empty() {
-            return Ok(SourcePlan::ReportOnly {
-                reason: "the project has no repository".into(),
-            });
-        }
         let clone_url = self.clone_url(incident_id, project, connection_id).await?;
         Ok(SourcePlan::Git {
             clone_url,
@@ -4062,6 +4065,67 @@ fn missing_permission(auth: &AuthContext) -> Option<Permission> {
     [Permission::ProjectsWrite, Permission::SandboxesExec]
         .into_iter()
         .find(|permission| !auth.has_permission(permission))
+}
+
+/// Why `owner` may not go on, naming the credential that lacks `missing`.
+fn lacks_permission(owner: &UnattendedPrincipal, missing: &Permission) -> String {
+    match owner.api_key_id() {
+        Some(key_id) => format!("API key {key_id} does not hold the {missing} permission"),
+        None => format!(
+            "user {} does not hold the {missing} permission",
+            owner.user_id
+        ),
+    }
+}
+
+/// The uploaded source `deployment` was built from, if it was.
+fn source_bundle_id(deployment: &deployments::Model) -> Option<i32> {
+    deployment
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.source_bundle_id)
+}
+
+/// The commit and Git connection an incident copies the source of
+/// `deployment` from, or why there is none to copy. A deployment with a
+/// [`source_bundle_id`] uses that instead.
+fn repository_source(
+    project: &projects::Model,
+    deployment: &deployments::Model,
+) -> Result<(String, i32), String> {
+    match project.source_type {
+        SourceType::Git | SourceType::External | SourceType::Manual => {}
+        SourceType::DockerImage => {
+            return Err("the deployment is a prebuilt Docker image with no linked source".into())
+        }
+        SourceType::StaticFiles => {
+            return Err("the deployment is static files with no linked source".into())
+        }
+        SourceType::UploadedSource => {
+            return Err(format!(
+                "deployment #{} does not reference its uploaded source bundle",
+                deployment.id
+            ))
+        }
+    }
+    let commit_sha = deployment
+        .commit_sha
+        .clone()
+        .filter(|sha| !sha.trim().is_empty())
+        .ok_or_else(|| format!("deployment #{} has no commit SHA", deployment.id))?;
+    Ok((commit_sha, linked_repository(project)?))
+}
+
+/// The Git connection the project's repository is reached through, or why it
+/// has none.
+fn linked_repository(project: &projects::Model) -> Result<i32, String> {
+    let connection_id = project
+        .git_provider_connection_id
+        .ok_or("the project has no Git connection, so the fix cannot be pushed")?;
+    if project.repo_owner.trim().is_empty() || project.repo_name.trim().is_empty() {
+        return Err("the project has no repository".into());
+    }
+    Ok(connection_id)
 }
 
 fn incident_owner(incident: &autofix_incidents::Model) -> UnattendedPrincipal {

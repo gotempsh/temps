@@ -221,6 +221,73 @@ impl Fixture {
         key.update(self.db.as_ref()).await.expect("change API key");
     }
 
+    async fn change_project(&self, change: impl FnOnce(&mut projects::ActiveModel)) {
+        let mut project = projects::ActiveModel {
+            id: Set(self.project_id),
+            ..Default::default()
+        };
+        change(&mut project);
+        project
+            .update(self.db.as_ref())
+            .await
+            .expect("change project");
+    }
+
+    /// Put a new deployment in production, built from `commit`, from an
+    /// uploaded source bundle, or from neither.
+    async fn production_deployment(&self, commit: Option<&str>, bundle_id: Option<i32>) {
+        let existing = environments::Entity::find()
+            .filter(environments::Column::ProjectId.eq(self.project_id))
+            .one(self.db.as_ref())
+            .await
+            .expect("read environments");
+        let environment_id = match existing {
+            Some(environment) => environment.id,
+            None => {
+                environments::ActiveModel {
+                    project_id: Set(self.project_id),
+                    name: Set("Production".into()),
+                    slug: Set("production".into()),
+                    subdomain: Set("storefront-production".into()),
+                    host: Set("storefront.example.test".into()),
+                    upstreams: Set(Default::default()),
+                    created_at: Set(Utc::now()),
+                    updated_at: Set(Utc::now()),
+                    ..Default::default()
+                }
+                .insert(self.db.as_ref())
+                .await
+                .expect("insert environment")
+                .id
+            }
+        };
+        let deployment = deployments::ActiveModel {
+            project_id: Set(self.project_id),
+            environment_id: Set(environment_id),
+            slug: Set(uuid::Uuid::new_v4().to_string()),
+            state: Set("completed".into()),
+            commit_sha: Set(commit.map(str::to_string)),
+            metadata: Set(Some(deployments::DeploymentMetadata {
+                source_bundle_id: bundle_id,
+                ..Default::default()
+            })),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(self.db.as_ref())
+        .await
+        .expect("insert deployment");
+        environments::ActiveModel {
+            id: Set(environment_id),
+            current_deployment_id: Set(Some(deployment.id)),
+            ..Default::default()
+        }
+        .update(self.db.as_ref())
+        .await
+        .expect("deploy to production");
+    }
+
     async fn error_group(&self) -> i32 {
         error_groups::ActiveModel {
             title: Set("TypeError: total is undefined".into()),
@@ -541,6 +608,123 @@ async fn a_key_that_cannot_run_an_incident_starts_none() {
         .update_settings(fixture.project_id, key, settings(Some("off")))
         .await
         .expect("turn off");
+}
+
+/// A policy that starts incidents needs `git_repositories:read` where the
+/// incidents copy the project's repository, and only there.
+#[tokio::test]
+async fn settings_need_repository_read_where_incidents_copy_the_repository() {
+    let Some(fixture) =
+        Fixture::new("settings_need_repository_read_where_incidents_copy_the_repository").await
+    else {
+        return;
+    };
+    let without_read = fixture.key(&RUNS_INCIDENTS).await;
+    let with_read = fixture
+        .key(&[
+            Permission::ProjectsWrite,
+            Permission::SandboxesExec,
+            Permission::GitRepositoriesRead,
+        ])
+        .await;
+    let save = |owner| {
+        fixture
+            .service
+            .update_settings(fixture.project_id, owner, settings(Some("propose")))
+    };
+
+    // No Git connection: incidents have no repository to copy.
+    save(without_read).await.expect("nothing to copy");
+
+    let connection_id = fixture.git_connection().await;
+    fixture
+        .change_project(|project| project.git_provider_connection_id = Set(Some(connection_id)))
+        .await;
+    for owner in [with_read, fixture.signed_in()] {
+        save(owner).await.expect("may read the repository");
+        assert_eq!(settings_owner(&fixture.settings_row().await), Some(owner));
+    }
+    let error = refusal(save(without_read).await);
+    assert!(
+        error.contains(&format!(
+            "API key {} does not hold the git_repositories:read permission",
+            without_read.api_key_id().expect("a key")
+        )),
+        "{error}"
+    );
+    assert_eq!(
+        settings_owner(&fixture.settings_row().await),
+        Some(fixture.signed_in()),
+        "a refused change keeps the previous owner"
+    );
+
+    // The route answers with the reason, as a 403.
+    let Err(problem) = autofix_handlers::update_settings(
+        fixture.request(&without_read).await,
+        fixture.state(),
+        metadata(),
+        Path(fixture.project_id),
+        Json(settings(Some("auto_merge"))),
+    )
+    .await
+    else {
+        panic!("the route must refuse the key");
+    };
+    assert_eq!(problem.status_code, axum::http::StatusCode::FORBIDDEN);
+    assert_eq!(fixture.settings_row().await.mode, "propose");
+
+    // Pausing, changing a paused policy and turning it off start nothing.
+    // Resuming does.
+    let set_paused = |owner, paused| {
+        fixture
+            .service
+            .set_paused(fixture.project_id, owner, paused)
+    };
+    set_paused(without_read, true).await.expect("pause");
+    save(without_read).await.expect("change while paused");
+    let error = refusal(set_paused(without_read, false).await);
+    assert!(error.contains("git_repositories:read"), "{error}");
+    assert!(fixture.settings_row().await.paused);
+    set_paused(with_read, false).await.expect("resume");
+    fixture
+        .service
+        .update_settings(fixture.project_id, without_read, settings(Some("off")))
+        .await
+        .expect("turn off");
+}
+
+/// A project that takes any kind of deployment is held to what its latest
+/// production deployment came from.
+#[tokio::test]
+async fn a_flexible_project_needs_repository_read_for_a_repository_deployment() {
+    let Some(fixture) =
+        Fixture::new("a_flexible_project_needs_repository_read_for_a_repository_deployment").await
+    else {
+        return;
+    };
+    let connection_id = fixture.git_connection().await;
+    fixture
+        .change_project(|project| {
+            project.git_provider_connection_id = Set(Some(connection_id));
+            project.source_type = Set(SourceType::Manual);
+        })
+        .await;
+    let key = fixture.key(&RUNS_INCIDENTS).await;
+    let save = || {
+        fixture
+            .service
+            .update_settings(fixture.project_id, key, settings(Some("propose")))
+    };
+
+    save().await.expect("nothing deployed yet");
+    fixture.production_deployment(None, None).await;
+    save().await.expect("an image has no source to copy");
+    let commit = Some("0123456789abcdef0123456789abcdef01234567");
+    fixture.production_deployment(commit, None).await;
+    let error = refusal(save().await);
+    assert!(error.contains("git_repositories:read"), "{error}");
+    fixture.production_deployment(commit, Some(41)).await;
+    save().await.expect("an upload is not copied through Git");
 }
 
 /// Everything that ends a key, or narrows it past what an incident needs,
