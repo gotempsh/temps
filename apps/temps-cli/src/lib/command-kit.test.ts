@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { expect, spyOn, test } from 'bun:test'
-import { printFields } from './command-kit.js'
+import { confirmRisk, printFields } from './command-kit.js'
+import * as prompts from '../ui/prompts.js'
 
 /** The lines `printFields` writes, without the colour codes of the key labels. */
 function printed(value: unknown): string[] {
@@ -35,3 +36,22 @@ test('a short nested value stays on its key line', () => {
   const lines = printed({ labels: ['bug', 'prod'] })
   expect(lines).toContain('  labels: ["bug","prod"]')
 })
+
+for (const json of [false, true]) {
+  test(`declining a risky change exits 1 and says so on ${json ? 'stderr, keeping stdout for the JSON' : 'stdout'}`, async () => {
+    const prompt = spyOn(prompts, 'promptConfirm').mockResolvedValue(false)
+    const out = spyOn(console, 'log').mockImplementation(() => {})
+    const err = spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      process.exitCode = 0
+      expect(await confirmRisk(['Every node restarts.'], 'Continue?', false, json)).toBe(false)
+      expect(process.exitCode).toBe(1)
+      const says = (spy: typeof out) => spy.mock.calls.flat().join('\n').includes('Cancelled; nothing was changed.')
+      expect({ stdout: says(out), stderr: says(err) }).toEqual({ stdout: !json, stderr: json })
+      if (json) expect(out).not.toHaveBeenCalled()
+    } finally {
+      process.exitCode = 0
+      for (const spy of [prompt, out, err]) spy.mockRestore()
+    }
+  })
+}
