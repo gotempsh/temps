@@ -12,6 +12,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -161,6 +162,89 @@ class TargetCacheTests(unittest.TestCase):
         messages = Path(self.temp.name) / "messages.json"
         messages.write_text("\n".join([artifact("a", True), artifact("b", True)]), encoding="utf-8")
         self.assertEqual(self.quietly(cache.verify, self.base, [messages], self.root), 0)
+
+
+@unittest.skipUnless(shutil.which("cargo"), "needs cargo to build a throwaway workspace")
+class VersionBumpTests(unittest.TestCase):
+    """A release bump must not leave a second copy of the workspace in target/."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        # Resolved, because cargo reports real paths (macOS links /var).
+        root = self.root = Path(self.temp.name).resolve()
+        self.set_version("0.1.0-beta.1")
+        # `app-core` starts with another member's name; `outside` stands for a
+        # third-party crate, whose output has to stay.
+        dependency = '[dependencies]\noutside = { path = "../../outside" }\n'
+        for name in ("app", "app-core"):
+            write(root, f"crates/{name}/Cargo.toml",
+                  f'[package]\nname = "{name}"\nversion.workspace = true\nedition = "2021"\n{dependency}')
+            write(root, f"crates/{name}/src/lib.rs", "pub fn f() { outside::f() }\n#[test]\nfn t() {}\n")
+        write(root, "outside/Cargo.toml", '[package]\nname = "outside"\nversion = "1.0.0"\nedition = "2021"\n')
+        write(root, "outside/src/lib.rs", "pub fn f() {}\n")
+        write(root, ".gitignore", "/target\n")
+        self.target = root / "target"
+        self.build()
+        run(root, "init", "-q")
+        run(root, "add", ".")
+        run(root, "commit", "-qm", "base")
+        with contextlib.redirect_stdout(io.StringIO()):
+            cache.record(self.target, root)
+
+    def set_version(self, version: str) -> None:
+        write(self.root, "Cargo.toml",
+              '[workspace]\nresolver = "2"\nmembers = ["crates/*"]\nexclude = ["outside"]\n'
+              f'[workspace.package]\nversion = "{version}"\n')
+
+    def build(self) -> None:
+        subprocess.run(["cargo", "test", "--no-run", "--workspace", "--all-targets", "--offline", "--quiet",
+                        "--target-dir", str(self.target)], cwd=self.root, check=True, capture_output=True)
+
+    def outputs(self) -> set[str]:
+        return {path.name for path in (self.target / "debug" / "deps").iterdir()}
+
+    def prepare(self) -> str:
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            self.assertIsNotNone(cache.prepare(self.target, self.root))
+        return printed.getvalue()
+
+    def bump(self) -> None:
+        self.set_version("0.1.0-beta.2")
+        subprocess.run(["cargo", "update", "--workspace", "--offline", "--quiet"],
+                       cwd=self.root, check=True, capture_output=True)
+        run(self.root, "commit", "-qam", "bump")
+
+    def test_a_new_version_replaces_the_old_outputs(self) -> None:
+        before = self.outputs()
+        self.bump()
+        self.assertIn("0.1.0-beta.1, this one is 0.1.0-beta.2", self.prepare())
+        kept = self.outputs()
+        self.assertTrue(kept)
+        self.assertEqual({name for name in before if "outside" in name}, kept)
+        self.build()
+        after = self.outputs()
+        self.assertEqual(len(after), len(before))
+        self.assertEqual(after & before, kept)
+
+    def test_a_restored_build_without_cargos_marker_is_cleaned_too(self) -> None:
+        self.bump()
+        (self.target / "CACHEDIR.TAG").unlink()
+        self.assertNotIn("failed", self.prepare())
+        self.assertFalse({name for name in self.outputs() if "outside" not in name})
+
+    def test_the_same_version_keeps_every_output(self) -> None:
+        before = self.outputs()
+        write(self.root, "crates/app/src/lib.rs", "pub fn g() {}\n")
+        run(self.root, "commit", "-qam", "change")
+        self.assertNotIn("removing", self.prepare())
+        self.assertEqual(self.outputs(), before)
+
+    def test_a_failed_clean_still_reuses_the_build(self) -> None:
+        self.bump()
+        (self.root / "Cargo.lock").unlink()  # --locked refuses to run without it
+        self.assertIn("cargo clean failed", self.prepare())
 
 
 class UntrackedEmbedTests(unittest.TestCase):
