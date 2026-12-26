@@ -111,6 +111,14 @@ impl Drop for Held {
 struct Node {
     held: Mutex<Option<Held>>,
     running: Arc<AtomicBool>,
+    checks: Arc<Checks>,
+}
+
+/// A check reports that it started and ends once `may_end` is free.
+#[derive(Default)]
+struct Checks {
+    started: tokio::sync::Notify,
+    may_end: tokio::sync::Mutex<()>,
 }
 #[async_trait::async_trait]
 impl RuntimeInspector for Node {
@@ -121,6 +129,8 @@ impl RuntimeInspector for Node {
         })
     }
     async fn inspect(&self, assignment: &Assignment) -> Result<RuntimeSnapshot, InspectFailure> {
+        self.checks.started.notify_one();
+        let _may_end = self.checks.may_end.lock().await;
         Ok(RuntimeSnapshot {
             container_id: assignment.container_id.clone(),
             running: self.running.load(Ordering::Acquire),
@@ -139,6 +149,7 @@ struct Monitored {
     given_up: oneshot::Receiver<()>,
     host: Arc<ProbeHost>,
     running: Arc<AtomicBool>,
+    checks: Arc<Checks>,
     service: RuntimeHealthService,
     _journal: tempfile::TempDir,
     _database: temps_test_utils::TestDatabase,
@@ -152,6 +163,7 @@ async fn monitored() -> Result<Option<Monitored>, Box<dyn std::error::Error>> {
     let (go_on, wait) = mpsc::channel();
     let journal = tempfile::tempdir()?;
     let running = Arc::new(AtomicBool::new(true));
+    let checks = Arc::new(Checks::default());
     let host = Arc::new(ProbeHost::open(
         ExecutionOwner::Embedded(Uuid::new_v4()),
         journal.path().join("journal"),
@@ -161,6 +173,7 @@ async fn monitored() -> Result<Option<Monitored>, Box<dyn std::error::Error>> {
                 go_on: wait,
             })),
             running: running.clone(),
+            checks: checks.clone(),
         }),
     )?);
     assert!(service.embedded.set(host.clone()).is_ok());
@@ -171,6 +184,7 @@ async fn monitored() -> Result<Option<Monitored>, Box<dyn std::error::Error>> {
         given_up,
         host,
         running,
+        checks,
         service,
         _journal: journal,
         _database: database,
@@ -269,6 +283,51 @@ async fn a_wake_up_after_the_row_was_read_drops_what_was_observed_asleep(
     assert_eq!(count(service, "runtime_health_samples").await, 1);
     assert_ne!(placement_state(service).await, "unhealthy");
     assert_eq!(count(service, "runtime_health_alarm_outbox").await, 0);
+    Ok(())
+}
+
+/// After the wake-up the node is busy with a check from before and refuses the
+/// new grant. It still holds the old one, so a pause must reach it.
+#[tokio::test]
+async fn a_pause_after_a_refused_grant_still_stops_the_node(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(mut monitored) = monitored().await? else {
+        return Ok(());
+    };
+    let (service, checks) = (&monitored.service, &monitored.checks);
+    monitored.go_on.send(())?;
+    set_sleeping(service, true).await;
+    let (term, rows) = due(service).await;
+    set_sleeping(service, false).await;
+    service
+        .reconcile_node(None, rows, term, &mut Default::default())
+        .await?;
+
+    let busy = checks.may_end.lock().await;
+    let host = monitored.host.clone();
+    let check = tokio::spawn(async move { host.run_due().await });
+    tokio::time::timeout(Duration::from_secs(30), checks.started.notified()).await?;
+    service.reconcile().await?;
+    let refused = service
+        .db
+        .query_one(sql("SELECT reason FROM runtime_health_assignments", vec![]))
+        .await?
+        .unwrap();
+    assert_eq!(
+        refused.try_get::<String>("", "reason")?,
+        "authorization_failed"
+    );
+    assert!(!schedule(service).await.leased);
+    drop(busy);
+    check.await?;
+
+    set_paused(service, true).await;
+    service.reconcile().await?;
+    monitored
+        .given_up
+        .try_recv()
+        .expect("the node gives the container up");
+    assert!(schedule(service).await.parked);
     Ok(())
 }
 

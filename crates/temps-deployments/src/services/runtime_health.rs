@@ -179,8 +179,8 @@ struct Placement {
     /// Host session whose observations count. Without one nothing is accepted
     /// and the next grant takes a new epoch.
     session: Option<Uuid>,
-    /// How long the node may still probe. Only a stop the node confirmed (or a
-    /// grant it refused) ends it early, whether or not a session is left.
+    /// How long the node may still probe. Only a stop the node confirmed ends
+    /// it early, whether or not a session is left.
     lease_until: Option<DateTime<Utc>>,
     current: bool,
     monitoring: bool,
@@ -197,6 +197,14 @@ impl Placement {
     /// Read as a container that must not be monitored now.
     fn inactive(&self) -> bool {
         (!self.current && self.terminal) || !self.monitoring
+    }
+
+    /// Until when the host with this session may still probe under the grant of
+    /// this row. An ended session does not say that the node stopped. Only
+    /// another host session does, because grants do not outlive it.
+    fn held_until(&self, host: Uuid) -> Option<DateTime<Utc>> {
+        self.lease_until
+            .filter(|until| *until > Utc::now() && self.session.is_none_or(|held| held == host))
     }
 }
 
@@ -600,10 +608,7 @@ impl RuntimeHealthService {
                 if !row.current && !row.terminal {
                     continue;
                 }
-                // An ended session does not say that the node stopped. Only
-                // another host session does, because leases do not outlive it.
-                let mut quiescent = row.session.is_some_and(|held| held != identity.session)
-                    || row.lease_until.is_none_or(|until| until <= Utc::now());
+                let mut quiescent = row.held_until(identity.session).is_none();
                 if !quiescent {
                     quiescent = transport
                         .revoke(identity.session, row.id, row.epoch as u64)
@@ -673,7 +678,11 @@ impl RuntimeHealthService {
                     .await
                     .is_err()
                 {
-                    // Do not keep an unacknowledged lease looking authorized.
+                    // Do not keep an unacknowledged lease looking authorized. A
+                    // grant the node held before is not stopped by the refusal
+                    // (it may be busy with a check), so it stays recorded.
+                    let held = row.held_until(identity.session);
+                    let held_epoch = held.map_or(epoch, |_| row.epoch);
                     let rejection = self
                         .db
                         .begin()
@@ -682,7 +691,7 @@ impl RuntimeHealthService {
                     // Match policy updates' environment-before-assignment lock
                     // order while ending the previous coverage atomically.
                     rejection.query_one(sql("SELECT environment_id FROM runtime_health_environments WHERE environment_id=$1 FOR UPDATE",vec![row.environment_id.into()])).await.map_err(|e| db_error("lock rejected authorization coverage", e))?;
-                    rejection.execute(sql("WITH rejected AS (UPDATE runtime_health_assignments SET lease_until=clock_timestamp(),valid_until=clock_timestamp(),unknown_since=CASE WHEN state='unknown' AND reason='authorization_failed' THEN COALESCE(unknown_since,clock_timestamp()) ELSE clock_timestamp() END,state='unknown',reason='authorization_failed' WHERE id=$1 AND epoch=$2 AND renewal=$3 AND EXISTS(SELECT 1 FROM runtime_health_coordinator WHERE owner=$4 AND term=$5 AND expires_at>clock_timestamp()) RETURNING revision_id,valid_until) UPDATE runtime_health_environments h SET valid_until=LEAST(h.valid_until,rejected.valid_until) FROM rejected WHERE h.revision_id=rejected.revision_id",vec![row.id.into(),epoch.into(),renewal.into(),self.coordinator.into(),term.into()])).await.map_err(|e| db_error("expire rejected lease", e))?;
+                    rejection.execute(sql("WITH rejected AS (UPDATE runtime_health_assignments SET session=NULL,epoch=$6,lease_until=COALESCE($7,clock_timestamp()),valid_until=clock_timestamp(),unknown_since=CASE WHEN state='unknown' AND reason='authorization_failed' THEN COALESCE(unknown_since,clock_timestamp()) ELSE clock_timestamp() END,state='unknown',reason='authorization_failed' WHERE id=$1 AND epoch=$2 AND renewal=$3 AND EXISTS(SELECT 1 FROM runtime_health_coordinator WHERE owner=$4 AND term=$5 AND expires_at>clock_timestamp()) RETURNING revision_id,valid_until) UPDATE runtime_health_environments h SET valid_until=LEAST(h.valid_until,rejected.valid_until) FROM rejected WHERE h.revision_id=rejected.revision_id",vec![row.id.into(),epoch.into(),renewal.into(),self.coordinator.into(),term.into(),held_epoch.into(),held.into()])).await.map_err(|e| db_error("expire rejected lease", e))?;
                     rejection
                         .commit()
                         .await
