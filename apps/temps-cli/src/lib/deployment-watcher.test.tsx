@@ -151,8 +151,12 @@ async function summary(
         apiKey="test-token" onComplete={resolve} />,
       { stdout: output as unknown as NodeJS.WriteStream, stderr: output as unknown as NodeJS.WriteStream, stdin: new PassThrough() as unknown as NodeJS.ReadStream, exitOnCtrlC: false, patchConsole: false })
     })
-    // The summary is drawn with the render that follows the result.
+    // The summary is drawn with the render that follows the result. Unmount
+    // before reading it, as `watchDeployment` does before it returns: with CI
+    // set, Ink writes only the last frame, and only then.
     await new Promise((resolve) => setTimeout(resolve, 100))
+    instance?.unmount()
+    await new Promise((resolve) => setImmediate(resolve))
     return written
   } finally {
     instance?.unmount()
