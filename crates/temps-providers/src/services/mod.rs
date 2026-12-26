@@ -31,6 +31,8 @@ mod schema;
 mod service_metadata;
 #[cfg(test)]
 mod test_support;
+#[cfg(test)]
+mod test_worker;
 #[cfg(all(test, feature = "docker-tests"))]
 pub(crate) use test_support::LocalClusterHealth;
 #[cfg(test)]

@@ -2474,3 +2474,68 @@ async fn a_member_that_registered_since_the_request_keeps_the_usual_floor() {
         "still unlisted: it protects nothing and may go"
     );
 }
+
+/// A cluster whose monitor runs on a worker that will not drop a member: one
+/// not updated yet, or one whose host policy denies it. The removal ends
+/// before the member's container and data are touched, and the member is what
+/// it was; one an earlier attempt already began removing stays marked.
+#[tokio::test]
+async fn a_removal_the_monitors_worker_refuses_leaves_the_member_as_it_was() {
+    use crate::services::test_worker::{TestWorker, DENIED, NO_ROUTE, OPERATION};
+
+    for (answer, already_admitted) in [(NO_ROUTE, false), (DENIED, false), (NO_ROUTE, true)] {
+        let worker = TestWorker::start(answer).await;
+        let mut monitor = service_member_model(1, 0, "monitor");
+        monitor.node_id = Some(3);
+        let member = service_member_model(8, 3, "replica");
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![monitor, member.clone()]])
+                // Whether the monitor's node is lost, then its address.
+                .append_query_results([vec![worker.node.clone()], vec![worker.node.clone()]])
+                .append_query_results([vec![worker.settings.clone()]])
+                .append_exec_results([sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+        let manager = mock_service_manager_with_db(db.clone());
+        let held = HeldRemoval {
+            standing: None,
+            monitor_readable: Some(true),
+            already_admitted,
+            status_before: "exited".to_string(),
+        };
+
+        let refusal = manager
+            .drop_admitted_member(&member, MonitorDrop::Graceful, &held)
+            .await
+            .expect_err("the removal must not go on");
+        assert!(refusal.refused_service_operation(), "{refusal:?}");
+        // Asked once: no older route, and not again under the legacy name.
+        assert_eq!(worker.asked(), [OPERATION]);
+
+        drop(manager);
+        let log = Arc::try_unwrap(db)
+            .expect("database released")
+            .into_transaction_log();
+        let released: Vec<String> = log
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .filter(|statement| statement.sql.starts_with("UPDATE"))
+            .map(|statement| format!("{statement:?}"))
+            .collect();
+        assert_eq!(
+            released.len(),
+            usize::from(!already_admitted),
+            "{released:?}"
+        );
+        for update in released {
+            assert!(
+                update.contains("exited") && update.contains(MEMBER_REMOVING_STATUS),
+                "{update}"
+            );
+        }
+    }
+}

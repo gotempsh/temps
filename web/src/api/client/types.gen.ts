@@ -73470,7 +73470,7 @@ export type RemoveClusterMemberErrors = {
      */
     404: unknown;
     /**
-     * The member is still being provisioned
+     * The member is still being provisioned, its removal could not be finished, or the agent of the failover monitor's worker node is too old to drop it from the cluster (error_code NODE_AGENT_UPDATE_REQUIRED): then nothing was removed
      */
     409: unknown;
     /**

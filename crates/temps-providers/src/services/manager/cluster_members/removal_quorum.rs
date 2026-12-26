@@ -88,7 +88,7 @@ pub(crate) fn removal_quorum(
 
 /// What [`ExternalServiceManager::hold_member_for_removal`] found under
 /// the cluster's lock.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct HeldRemoval {
     /// The member's standing from the monitor read taken under the lock;
     /// `None` when the quorum was given.
@@ -100,6 +100,8 @@ pub(crate) struct HeldRemoval {
     /// retries a removal admitted before, by this request's caller or a
     /// concurrent one.
     pub already_admitted: bool,
+    /// The member's status under the lock, before this removal marked it.
+    pub status_before: String,
 }
 
 /// Where [`ExternalServiceManager::hold_member_for_removal`] takes the

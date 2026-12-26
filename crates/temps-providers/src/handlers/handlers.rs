@@ -2970,7 +2970,7 @@ async fn get_cluster_member(
         (status = 400, description = "Validation failed (monitor, primary, or quorum violation)"),
         (status = 403, description = "Insufficient permissions or deployment-token caller"),
         (status = 404, description = "Service or member not found"),
-        (status = 409, description = "The member is still being provisioned"),
+        (status = 409, description = "The member is still being provisioned, its removal could not be finished, or the agent of the failover monitor's worker node is too old to drop it from the cluster (error_code NODE_AGENT_UPDATE_REQUIRED): then nothing was removed"),
         (status = 500, description = "Internal server error")
     ),
     params(

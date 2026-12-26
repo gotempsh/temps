@@ -1637,9 +1637,11 @@ impl ExternalServiceManager {
                 .filter(service_members::Column::ServiceId.eq(service_id))
                 .all(&txn)
                 .await?;
-            let already_admitted = members
+            let status_before = members
                 .iter()
-                .any(|m| m.id == member.id && m.status == MEMBER_REMOVING_STATUS);
+                .find(|m| m.id == member.id)
+                .map_or_else(|| member.status.clone(), |m| m.status.clone());
+            let already_admitted = status_before == MEMBER_REMOVING_STATUS;
             // The decision comes from the monitor read taken right before
             // the lock, not from the one the request made before: a peer
             // may have died or come back meanwhile (see `confirm_quorum`).
@@ -1716,6 +1718,7 @@ impl ExternalServiceManager {
                 standing: fresh_standing,
                 monitor_readable,
                 already_admitted,
+                status_before,
             })
         }
         .await;
@@ -1938,8 +1941,8 @@ impl ExternalServiceManager {
             MonitorDrop::Graceful
         };
         let drop_result = self
-            .drop_member_from_monitor_within(service_id, &primary_name, &legacy_name, first_mode)
-            .await;
+            .drop_admitted_member(&member, first_mode, &held)
+            .await?;
 
         // 2. Stop and remove the container, noting whether it is known gone.
         //    Its node is read again, whatever the earlier read found: the
@@ -2057,6 +2060,66 @@ impl ExternalServiceManager {
             .await;
 
         Ok(removal)
+    }
+
+    /// The first monitor drop of an admitted removal. `Err` when the monitor's
+    /// worker refused to run it at all: a forced one would be refused too, so
+    /// going on would delete the member's container and data and leave it
+    /// registered. The removal ends there, and the member is given back the
+    /// status it had, unless an earlier attempt already began removing it. The
+    /// inner result is the drop's own, which the removal carries on with.
+    pub(super) async fn drop_admitted_member(
+        &self,
+        member: &service_members::Model,
+        mode: MonitorDrop,
+        held: &HeldRemoval,
+    ) -> Result<Result<(), ExternalServiceError>, ExternalServiceError> {
+        let dropped = self
+            .drop_member_from_monitor_within(
+                member.service_id,
+                &member.container_name,
+                &format!("node-{}", member.ordinal),
+                mode,
+            )
+            .await;
+        match dropped {
+            Err(refusal) if refusal.refused_service_operation() => {
+                warn!(
+                    service_id = member.service_id,
+                    member_id = member.id,
+                    error = %refusal,
+                    "The failover monitor's worker refused to drop the member; it is not removed"
+                );
+                if !held.already_admitted {
+                    self.release_refused_removal(member, &held.status_before)
+                        .await;
+                }
+                Err(refusal)
+            }
+            dropped => Ok(dropped),
+        }
+    }
+
+    /// Give a member held for a removal that was refused before anything
+    /// changed its earlier status back. Best effort: a member left `removing`
+    /// is finished by removing it again.
+    async fn release_refused_removal(&self, member: &service_members::Model, status: &str) {
+        let released = service_members::Entity::update_many()
+            .col_expr(service_members::Column::Status, Expr::value(status))
+            .col_expr(service_members::Column::UpdatedAt, Expr::value(Utc::now()))
+            .filter(service_members::Column::Id.eq(member.id))
+            .filter(service_members::Column::Status.eq(MEMBER_REMOVING_STATUS))
+            .exec(self.db.as_ref())
+            .await;
+        if let Err(error) = released {
+            error!(
+                service_id = member.service_id,
+                member_id = member.id,
+                status,
+                %error,
+                "Could not take back the removal of a cluster member; remove it again"
+            );
+        }
     }
 
     /// The removal's monitor drop once the container step is done: a
@@ -2420,7 +2483,8 @@ pub(super) enum MonitorDropOutcome {
 /// Drop a member registered under `container_name` or, on older clusters,
 /// `legacy_name`, with `drop` running one attempt. The legacy name is tried
 /// when the container name is absent or its drop failed. A failure is only
-/// excused by the member being dropped under the other name: when the legacy
+/// excused by the member being dropped under the other name, and a refusal to
+/// run the drop at all ends it there: when the legacy
 /// name is absent too, the container name's failure is returned, so a
 /// registration that may still be listed is never reported as gone.
 pub(super) async fn drop_under_either_name<'a, F, Fut>(
@@ -2434,6 +2498,8 @@ where
 {
     let first = match drop(container_name).await {
         Ok(MonitorDropOutcome::Dropped) => return Ok(()),
+        // The worker refuses the drop under any name.
+        Err(error) if error.refused_service_operation() => return Err(error),
         first => first,
     };
     if let Err(error) = &first {
