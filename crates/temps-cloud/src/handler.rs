@@ -266,6 +266,7 @@ fn problem(error: CloudServiceError) -> Problem {
         CloudServiceError::ManagedBackupSchedule(
             temps_core::ManagedBackupScheduleError::Lookup { .. }
             | temps_core::ManagedBackupScheduleError::Create { .. }
+            | temps_core::ManagedBackupScheduleError::RenewArchiveKeys { .. }
             | temps_core::ManagedBackupScheduleError::Release { .. },
         ) => StatusCode::CONFLICT,
         CloudServiceError::ConsoleAccessTurnedOn | CloudServiceError::ConsoleAccessTurnedOff => {

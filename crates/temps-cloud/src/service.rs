@@ -1766,9 +1766,42 @@ impl CloudService {
     /// Existing destinations may still hold restorable data after opt-out.
     /// Keep their credentials fresh without creating or retargeting a source.
     pub(crate) async fn rotate_managed_backup_credentials(&self) {
-        let _backup = self.managed_backup_reconcile_lock.lock().await;
-        self.provision_managed_backup_source(BackupScheduleAuthority::InstanceAdmin)
-            .await;
+        let outcome = {
+            let _backup = self.managed_backup_reconcile_lock.lock().await;
+            self.provision_managed_backup_source(BackupScheduleAuthority::InstanceAdmin)
+                .await
+        };
+        if matches!(outcome, ManagedBackupOutcome::Provisioned) {
+            self.renew_archive_keys().await;
+        }
+    }
+
+    /// Databases that archive to the managed destination all day keep their own
+    /// copy of its key: give them the one just fetched, before theirs expires.
+    async fn renew_archive_keys(&self) {
+        let Some(provisioner) = self.schedule_provisioner.get() else {
+            return;
+        };
+        let source_id = match self.managed_backup_source_id().await {
+            Ok(Some(id)) => id,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%error, "could not look up the managed backup source to renew the keys of databases that archive to it");
+                return;
+            }
+        };
+        match provisioner.renew_archive_keys_for_source(source_id).await {
+            Ok(0) => {}
+            Ok(databases) => tracing::info!(
+                databases,
+                "renewed the Temps Cloud key of continuous WAL archiving"
+            ),
+            Err(error) => tracing::warn!(
+                %error,
+                "could not renew the Temps Cloud key of continuous WAL archiving; it is tried \
+                 again at the next renewal, and a backup of each database writes it too"
+            ),
+        }
     }
 
     /// Fetch (or refresh) the tenant's managed backup credential and upsert
@@ -2682,6 +2715,93 @@ mod tests {
             .expect("rotation against the same bucket should succeed");
 
         assert!(matches!(outcome, UpsertOutcome::SameBucket));
+    }
+
+    /// The sources it was asked to renew the archiving keys of.
+    #[derive(Default)]
+    struct RecordingProvisioner(std::sync::Mutex<Vec<i32>>);
+
+    #[async_trait::async_trait]
+    impl ManagedBackupScheduleProvisioner for RecordingProvisioner {
+        async fn schedule_for_source(
+            &self,
+            _: i32,
+        ) -> Result<Option<temps_core::ManagedBackupSchedule>, temps_core::ManagedBackupScheduleError>
+        {
+            Ok(None)
+        }
+
+        async fn ensure_schedule_for_source(
+            &self,
+            s3_source_id: i32,
+            _: u16,
+            _: BackupScheduleAuthority,
+        ) -> Result<temps_core::ManagedBackupSchedule, temps_core::ManagedBackupScheduleError>
+        {
+            Err(temps_core::ManagedBackupScheduleError::NotAuthorized { s3_source_id })
+        }
+
+        async fn archive_conflicts_for_source(
+            &self,
+            _: i32,
+        ) -> Result<
+            Vec<temps_core::ManagedBackupArchiveConflict>,
+            temps_core::ManagedBackupScheduleError,
+        > {
+            Ok(Vec::new())
+        }
+
+        async fn renew_archive_keys_for_source(
+            &self,
+            s3_source_id: i32,
+        ) -> Result<usize, temps_core::ManagedBackupScheduleError> {
+            self.0.lock().unwrap().push(s3_source_id);
+            Ok(1)
+        }
+
+        async fn release_schedules_for_source(
+            &self,
+            s3_source_id: i32,
+        ) -> Result<
+            temps_core::ReleasedManagedBackupSchedules,
+            temps_core::ManagedBackupScheduleError,
+        > {
+            Err(temps_core::ManagedBackupScheduleError::NotAuthorized { s3_source_id })
+        }
+    }
+
+    /// A renewed key reaches the databases that archive with a copy of it.
+    #[tokio::test]
+    async fn renewing_the_managed_key_renews_the_archiving_copies() {
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![managed_row(7, "bucket")], vec![]])
+                .into_connection(),
+        );
+        let service = test_cloud_service(db);
+        let provisioner = Arc::new(RecordingProvisioner::default());
+        service.set_schedule_provisioner(provisioner.clone());
+
+        service.renew_archive_keys().await;
+        // Without a managed source there is nothing to renew.
+        service.renew_archive_keys().await;
+
+        assert_eq!(*provisioner.0.lock().unwrap(), [7]);
+    }
+
+    /// Nothing new was fetched, so the copies are left as they are.
+    #[tokio::test]
+    async fn a_renewal_that_fetched_nothing_leaves_the_archiving_copies_alone() {
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        let service = test_cloud_service(db);
+        let provisioner = Arc::new(RecordingProvisioner::default());
+        service.set_schedule_provisioner(provisioner.clone());
+
+        service.rotate_managed_backup_credentials().await;
+
+        assert!(provisioner.0.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
