@@ -444,6 +444,11 @@ test('environment failure keeps manual variable management, and recovery applies
     'preview'
   )
   await expect(page).toHaveURL(/env=preview/)
+  await page
+    .getByRole('textbox', { name: 'Filter environment variables by name' })
+    .fill('')
+  await expect(row(page, 'PREVIEW_DEFAULT')).toBeVisible()
+  await expect(row(page, 'PROD_ONLY')).toHaveCount(0)
 })
 
 test('Compose missing keys follow the selected environment including preview inheritance', async ({
@@ -546,6 +551,9 @@ test('a pending environments request never broadens an explicit variable scope',
   await page.goto(path + '?environment=2', { waitUntil: 'domcontentloaded' })
   try {
     await variablesLoaded
+    await expect(
+      page.getByRole('status', { name: 'Loading environment variables' })
+    ).toBeVisible()
     await expect(row(page, 'SHARED_VALUE')).toHaveCount(0)
     await expect(row(page, 'PROD_ONLY')).toHaveCount(0)
   } finally {

@@ -1602,7 +1602,11 @@ EmptyPlaceholder.Description = function EmptyPlaceholderDescription({
 
 function EnvironmentVariablesLoadingState() {
   return (
-    <div className="space-y-6">
+    <div
+      className="space-y-6"
+      role="status"
+      aria-label="Loading environment variables"
+    >
       <div>
         <div className="flex flex-row items-center justify-between mb-6">
           <div className="space-y-1.5">
