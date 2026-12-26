@@ -205,6 +205,55 @@ async fn two_control_planes_starting_together_store_one_derivation_key() {
     );
 }
 
+/// The first start with this release, with the wrong key file in place and then
+/// with the right one again.
+#[tokio::test]
+async fn a_key_that_opens_no_stored_secret_is_not_recorded_until_the_right_one_is_back() {
+    let Some(database) = migrated().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let recorded = || async {
+        encryption_data_keys::Entity::find()
+            .count(db.as_ref())
+            .await
+            .expect("the keys are counted")
+    };
+    let secret = service(KEY).encrypt_string("api key").unwrap();
+    database
+        .execute_sql(&format!(
+            "INSERT INTO ai_provider_keys (provider, display_name, api_key_encrypted) \
+             VALUES ('p', 'p', '{secret}')"
+        ))
+        .await
+        .expect("the secret is stored");
+
+    // As often as it starts, the wrong key changes nothing.
+    let wrong = service(OTHER_KEY);
+    let derived = wrong.derive_subkey(DOMAIN);
+    for _ in 0..2 {
+        let keys = local_keys(db.clone(), wrong.clone());
+        assert_eq!(keys.open(Unopened::Refuse).await.unwrap().opened, 0);
+        keys.ensure_derivation_key().await.expect("it starts");
+        assert_eq!(recorded().await, 0);
+        assert_eq!(wrong.derive_subkey(DOMAIN), derived);
+    }
+
+    let right = service(KEY);
+    let keys = local_keys(db.clone(), right.clone());
+    assert_eq!(keys.open(Unopened::Refuse).await.unwrap().opened, 0);
+    keys.ensure_derivation_key().await.expect("it starts");
+    assert_eq!(recorded().await, 1);
+    assert_eq!(keys.open(Unopened::Refuse).await.unwrap().opened, 1);
+    assert_eq!(right.decrypt_string(&secret).unwrap(), "api key");
+
+    // From here on the wrong one is refused.
+    assert!(local_keys(db.clone(), service(OTHER_KEY))
+        .open(Unopened::Refuse)
+        .await
+        .is_err());
+}
+
 #[tokio::test]
 async fn a_replaced_installation_key_reads_old_values_and_derives_the_same() {
     let Some(database) = migrated().await else {

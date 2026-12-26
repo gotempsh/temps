@@ -22,6 +22,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::installation_key_check::{try_installation_key, KeyEvidence};
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, EntityTrait,
@@ -205,6 +206,10 @@ impl DataKeys {
     /// Values Temps derives then survive a new installation key. Only the
     /// control plane does this, after its migrations.
     ///
+    /// A key that opens none of the stored secrets is not this installation's,
+    /// and is not recorded: the process goes on as it would have before data
+    /// keys, and a later start records the right one.
+    ///
     /// The key is always wrapped with the installation key, and with the named
     /// provider's as well when there is one: an installation goes back to its
     /// key file by removing the key provider file, until an administrator
@@ -221,6 +226,32 @@ impl DataKeys {
             return Ok(());
         }
         refuse_unasked_move(self.db.as_ref(), self.provider.as_ref()).await?;
+        let evidence = try_installation_key(self.db.as_ref(), &self.encryption)
+            .await
+            .map_err(database("checking the encryption key before storing"))?;
+        match evidence {
+            KeyEvidence::NothingStored | KeyEvidence::Opens => {}
+            KeyEvidence::OpensNone { columns } => {
+                warn!(
+                    key_ref = %self.encryption.local_key_provider().key_ref(),
+                    tried = columns.join(", "),
+                    "This server's encryption key opens none of the secrets in the database, so \
+                     it is probably not the one they were encrypted with. Temps starts, but those \
+                     secrets cannot be read. Put the original encryption_key file back and start \
+                     again. Until a key opens one of them, none is recorded as this \
+                     installation's own"
+                );
+                return Ok(());
+            }
+            KeyEvidence::CannotTell => {
+                info!(
+                    "The secrets in the database do not show whether this server's encryption key \
+                     is the one they were encrypted with, so it is not recorded yet as this \
+                     installation's own"
+                );
+                return Ok(());
+            }
+        }
         let id = KeyId::generate().map_err(|source| DataKeyError::Create {
             purpose: purpose.as_str(),
             source,
