@@ -669,6 +669,15 @@ pub fn run(extra_plugins: Vec<Box<dyn temps_core::plugin::TempsPlugin>>) -> anyh
     // Flush queued spans on the paths that return (e.g. `--role=console`).
     // The proxy path exits from its own shutdown handler, which flushes too.
     otel_export::shutdown_blocking();
+    if let Some((error, code)) = result
+        .as_ref()
+        .err()
+        .and_then(|error| Some((error, key_providers::exit_code(error)?)))
+    {
+        // As a returned error is printed.
+        eprintln!("Error: {error:?}");
+        std::process::exit(code);
+    }
     result
 }
 

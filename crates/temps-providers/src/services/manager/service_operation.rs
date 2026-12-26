@@ -15,7 +15,10 @@
 use temps_providers_postgres::cluster_membership::{drop_node_command, MonitorDrop};
 use temps_providers_postgres::postgres::project_login::{
     cluster_start_guard_installer, project_login_identity_command, project_login_read_command,
-    ProjectLoginAccess,
+    project_login_write_command, ProjectLoginAccess,
+};
+use temps_providers_postgres::postgres::project_login_handover::{
+    end_membership_sql, handover_sql, release_sql, settle_sql,
 };
 use temps_providers_postgres::postgres::project_login_preview::{
     database_preview_sql, server_preview_sql,
@@ -57,6 +60,11 @@ pub const MARIADB_PITR_TOOLS_PROBE: &str = "command -v wal-g >/dev/null 2>&1; w=
 const MAX_TEXT_BYTES: usize = 16 * 1024;
 /// Longest PEM accepted: a certificate chain or a private key.
 const MAX_PEM_BYTES: usize = 64 * 1024;
+/// Most logins a release leaves as members: each is a role name in its
+/// statement, which has to fit one argument.
+const MAX_STILL_MEMBERS: usize = 1000;
+const PROJECT_DATABASE_RULE: &str = "must be a project database name: lowercase letters, digits \
+     and '_', not starting with a digit, up to 63 characters";
 
 /// The checks on one operation's parameters. A refusal names the parameter
 /// and the rule, never the value.
@@ -69,11 +77,24 @@ impl Check {
         if holds {
             return Ok(());
         }
-        Err(ServiceOperationRefusal::InvalidParameter {
+        Err(self.invalid(parameter, rule))
+    }
+
+    fn invalid(&self, parameter: &'static str, rule: impl Into<String>) -> ServiceOperationRefusal {
+        ServiceOperationRefusal::InvalidParameter {
             operation: self.0,
             parameter,
             rule: rule.into(),
-        })
+        }
+    }
+
+    /// The id of a Temps login, which its role name is made from.
+    fn login(
+        &self,
+        parameter: &'static str,
+        value: &str,
+    ) -> Result<uuid::Uuid, ServiceOperationRefusal> {
+        uuid::Uuid::parse_str(value).map_err(|_| self.invalid(parameter, "must be a UUID"))
     }
 
     /// Text that reaches its program as one whole argument or environment
@@ -435,23 +456,11 @@ pub fn service_operation_command(
             check.text("admin_password", admin_password)?;
             check.port("port", *port)?;
             check.server_identity("server_identity", server_identity)?;
-            let login_id = uuid::Uuid::parse_str(login_id).map_err(|_| {
-                ServiceOperationRefusal::InvalidParameter {
-                    operation: operation.name(),
-                    parameter: "login_id",
-                    rule: "must be a UUID".to_string(),
-                }
-            })?;
+            let login_id = check.login("login_id", login_id)?;
             // The role and the pg_hba.conf rules are made here from the login
             // and its databases; the sender never supplies a rule.
             let access = ProjectLoginAccess::new(login_id, databases.iter().map(String::as_str))
-                .map_err(|_| ServiceOperationRefusal::InvalidParameter {
-                    operation: operation.name(),
-                    parameter: "databases",
-                    rule: "must be project database names: lowercase letters, digits and '_', \
-                           not starting with a digit, up to 63 characters"
-                        .to_string(),
-                })?;
+                .map_err(|_| check.invalid("databases", PROJECT_DATABASE_RULE))?;
             let (argv, mut environment) = access.install_command(admin_user, admin_password, *port);
             environment.insert("TEMPS_KEEP_PROJECT_HBA".into(), "1".into());
             environment.insert(
@@ -492,11 +501,13 @@ pub fn service_operation_command(
         }
         ServiceOperation::PreviewProjectLoginDatabase {
             database,
+            owner,
             admin_user,
             admin_password,
             port,
         } => {
             check.psql_database("database", database)?;
+            check.text("owner", owner)?;
             check.text("admin_user", admin_user)?;
             check.text("admin_password", admin_password)?;
             check.port("port", *port)?;
@@ -505,7 +516,93 @@ pub fn service_operation_command(
                 admin_password,
                 *port,
                 database,
-                &database_preview_sql(admin_user),
+                &database_preview_sql(owner),
+            );
+            command(argv, environment, Some("postgres"))
+        }
+        ServiceOperation::HandOverLoginDatabase {
+            database,
+            previous_login,
+            next_login,
+            admin_user,
+            admin_password,
+            port,
+        } => {
+            check.text("admin_user", admin_user)?;
+            check.text("admin_password", admin_password)?;
+            check.port("port", *port)?;
+            let previous = check.login("previous_login", previous_login)?;
+            let next = check.login("next_login", next_login)?;
+            let sql = handover_sql(database, previous, next)
+                .map_err(|_| check.invalid("database", PROJECT_DATABASE_RULE))?;
+            let (argv, environment) =
+                project_login_write_command(admin_user, admin_password, *port, database, &sql);
+            command(argv, environment, Some("postgres"))
+        }
+        ServiceOperation::SettleLoginHandover {
+            database,
+            previous_login,
+            next_login,
+            admin_user,
+            admin_password,
+            port,
+        } => {
+            check.text("admin_user", admin_user)?;
+            check.text("admin_password", admin_password)?;
+            check.port("port", *port)?;
+            let previous = check.login("previous_login", previous_login)?;
+            let next = check.login("next_login", next_login)?;
+            let sql = settle_sql(database, previous, next)
+                .map_err(|_| check.invalid("database", PROJECT_DATABASE_RULE))?;
+            let (argv, environment) =
+                project_login_write_command(admin_user, admin_password, *port, database, &sql);
+            command(argv, environment, Some("postgres"))
+        }
+        ServiceOperation::ReleaseLoginDatabase {
+            database,
+            previous_login,
+            still_members,
+            admin_user,
+            admin_password,
+            port,
+        } => {
+            check.text("admin_user", admin_user)?;
+            check.text("admin_password", admin_password)?;
+            check.port("port", *port)?;
+            let previous = check.login("previous_login", previous_login)?;
+            check.rule(
+                still_members.len() <= MAX_STILL_MEMBERS,
+                "still_members",
+                format!("must not hold more than {MAX_STILL_MEMBERS} logins"),
+            )?;
+            let still_members = still_members
+                .iter()
+                .map(|login| check.login("still_members", login))
+                .collect::<Result<Vec<_>, _>>()?;
+            let sql = release_sql(database, previous, &still_members)
+                .map_err(|_| check.invalid("database", PROJECT_DATABASE_RULE))?;
+            let (argv, environment) =
+                project_login_write_command(admin_user, admin_password, *port, database, &sql);
+            command(argv, environment, Some("postgres"))
+        }
+        ServiceOperation::EndLoginMembership {
+            previous_login,
+            next_login,
+            admin_user,
+            admin_password,
+            port,
+        } => {
+            check.text("admin_user", admin_user)?;
+            check.text("admin_password", admin_password)?;
+            check.port("port", *port)?;
+            let previous = check.login("previous_login", previous_login)?;
+            let next = check.login("next_login", next_login)?;
+            let (argv, environment) = project_login_write_command(
+                admin_user,
+                admin_password,
+                *port,
+                "postgres",
+                &end_membership_sql(previous, next),
             );
             command(argv, environment, Some("postgres"))
         }

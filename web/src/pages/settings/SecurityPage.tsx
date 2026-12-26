@@ -183,7 +183,9 @@ export function SecurityPage() {
             settings.require_mfa_for_all_users ?? false,
           require_mfa_for_admins: settings.require_mfa_for_admins ?? false,
           require_mfa_for_sensitive_actions:
-            settings.require_mfa_for_sensitive_actions ?? false,
+            settings.require_mfa_for_sensitive_actions ||
+            settings.second_factor_awaits_administrator ||
+            false,
           session_idle_minutes_text:
             settings.session_idle_minutes?.toString() ?? '',
         },
@@ -219,7 +221,13 @@ export function SecurityPage() {
           ? { require_mfa_for_admins }
           : {}),
         ...(dirtyFields.require_mfa_for_sensitive_actions
-          ? { require_mfa_for_sensitive_actions }
+          ? {
+              require_mfa_for_sensitive_actions,
+              // Off also means that the rule no longer waits to start.
+              ...(require_mfa_for_sensitive_actions
+                ? {}
+                : { second_factor_awaits_administrator: false }),
+            }
           : {}),
         ...(dirtyFields.session_idle_minutes_text
           ? {
@@ -370,6 +378,9 @@ export function SecurityPage() {
           control={control}
           setValue={setValue}
           saving={isSubmitting}
+          awaitsAdministrator={
+            settings?.second_factor_awaits_administrator ?? false
+          }
         />
         <SettingsSection
           id="setting-response-branding"

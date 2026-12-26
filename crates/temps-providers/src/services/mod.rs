@@ -31,10 +31,10 @@ mod schema;
 mod service_metadata;
 #[cfg(test)]
 mod test_support;
-#[cfg(test)]
-pub(crate) use test_support::environment_preview_project;
 #[cfg(all(test, feature = "docker-tests"))]
 pub(crate) use test_support::LocalClusterHealth;
+#[cfg(test)]
+pub(crate) use test_support::{environment_model, environment_preview_project};
 mod transactions;
 mod types;
 
@@ -83,6 +83,7 @@ pub use manager::{
     MEMBER_STATUS_UNREACHABLE, SERVICE_STATUS_UNAVAILABLE,
 };
 pub use manager::{DatabaseLoginPreview, LoginPreviewOutcome, PostgresLoginPreview};
+pub use manager::{EnvironmentPostgresLogin, PostgresLoginNotSettled, PostgresLoginScope};
 pub use manager::{FencedMemberStatus, SwitchoverPhase, SwitchoverRegistry, SwitchoverStatus};
 pub use manager::{
     InventoryError, InventoryRole, LinkedDatabase, LinkedEnvironment, PostgresInventory,

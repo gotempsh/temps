@@ -3581,6 +3581,14 @@ export type AppSettings = {
      */
     require_mfa_for_sensitive_actions?: boolean;
     screenshots?: ScreenshotSettings;
+    /**
+     * While `true`, `require_mfa_for_sensitive_actions` turns on by itself as
+     * soon as an administrator has a second factor. Only a new installation
+     * starts with this, and it ends when the rule is on. Send `false` before
+     * that to keep the rule off. `true` does not start it again, and neither
+     * changes a rule that is on.
+     */
+    second_factor_awaits_administrator?: boolean;
     security_headers?: SecurityHeadersSettings;
     self_update?: SelfUpdateSettings | null;
     /**
@@ -3864,6 +3872,13 @@ export type AppSettingsResponse = {
      */
     revision: string;
     screenshots: ScreenshotSettings;
+    /**
+     * While true, `require_mfa_for_sensitive_actions` turns on by itself once
+     * an administrator has a second factor. A new installation starts with
+     * this. Save false before that to keep the rule off; true does not start
+     * it again.
+     */
+    second_factor_awaits_administrator: boolean;
     security_headers: SecurityHeadersSettings;
     /**
      * Whether admins may apply a release from the console. This is the
@@ -4988,6 +5003,12 @@ export type AutofixCapabilityResponse = {
      */
     delivery_reason?: string | null;
     /**
+     * Why automatic incidents cannot run as whoever last saved the settings,
+     * e.g. the API key they used has expired. `null` when they can, or when
+     * autofix is off or paused.
+     */
+    owner_problem?: string | null;
+    /**
      * Why autofix cannot run, when `configured` is false.
      */
     reason?: string | null;
@@ -5132,7 +5153,14 @@ export type AutofixSettingsResponse = {
      */
     mode: string;
     /**
-     * User automatic incidents act as.
+     * `false` when the settings were last saved by an earlier version, which
+     * did not record whether an API key was used. Saving them again records
+     * it.
+     */
+    owner_access_recorded: boolean;
+    /**
+     * User automatic incidents act as. When they saved the settings through
+     * an API key, with no more than that key allows.
      */
     owner_user_id?: number | null;
     paused: boolean;
@@ -18032,6 +18060,19 @@ export type EnvironmentLiveStatus = {
      * together with `online`.
      */
     sleeping: boolean;
+};
+
+/**
+ * Which PostgreSQL login the environment's next deployment uses.
+ */
+export type EnvironmentPostgresLoginResponse = {
+    enabled: boolean;
+    /**
+     * Services where the previous login still has access, until a new
+     * deployment has replaced the containers using it.
+     */
+    handing_over_service_ids: Array<number>;
+    login: PostgresLoginKind;
 };
 
 /**
@@ -33803,6 +33844,8 @@ export type PostgresLoginDatabasePreview = {
     service_name: string;
 };
 
+export type PostgresLoginKind = 'administrator' | 'project' | 'environment';
+
 export type PostgresLoginPreviewOutcome = 'new' | 'ready' | 'already_scoped' | 'unsupported' | 'blocked' | 'unknown';
 
 export type PostgresWalHealth = {
@@ -49418,6 +49461,14 @@ export type UpdateEmailProviderRequest = {
     sns_topic_arn?: string | null;
 };
 
+export type UpdateEnvironmentPostgresLoginRequest = {
+    /**
+     * Give the environment a login that opens its own databases only. Off
+     * follows the project's setting.
+     */
+    enabled: boolean;
+};
+
 export type UpdateEnvironmentSettingsRequest = {
     /**
      * Anti-affinity: spread replicas across different nodes.
@@ -54018,6 +54069,14 @@ export type AppSettingsWritable = {
      */
     require_mfa_for_sensitive_actions?: boolean;
     screenshots?: ScreenshotSettings;
+    /**
+     * While `true`, `require_mfa_for_sensitive_actions` turns on by itself as
+     * soon as an administrator has a second factor. Only a new installation
+     * starts with this, and it ends when the rule is on. Send `false` before
+     * that to keep the rule off. `true` does not start it again, and neither
+     * changes a rule that is on.
+     */
+    second_factor_awaits_administrator?: boolean;
     security_headers?: SecurityHeadersSettings;
     self_update?: SelfUpdateSettings | null;
     /**
@@ -103403,6 +103462,142 @@ export type GetEnvironmentNetworkPolicyResponses = {
 };
 
 export type GetEnvironmentNetworkPolicyResponse = GetEnvironmentNetworkPolicyResponses[keyof GetEnvironmentNetworkPolicyResponses];
+
+export type GetEnvironmentPostgresLoginData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/postgres-login';
+};
+
+export type GetEnvironmentPostgresLoginErrors = {
+    /**
+     * Authentication required
+     */
+    401: unknown;
+    /**
+     * Insufficient permission
+     */
+    403: unknown;
+    /**
+     * Environment not found in this project
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetEnvironmentPostgresLoginResponses = {
+    /**
+     * The login of the next deployment
+     */
+    200: EnvironmentPostgresLoginResponse;
+};
+
+export type GetEnvironmentPostgresLoginResponse = GetEnvironmentPostgresLoginResponses[keyof GetEnvironmentPostgresLoginResponses];
+
+export type SetEnvironmentPostgresLoginData = {
+    body: UpdateEnvironmentPostgresLoginRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/postgres-login';
+};
+
+export type SetEnvironmentPostgresLoginErrors = {
+    /**
+     * Authentication required
+     */
+    401: unknown;
+    /**
+     * Instance administrator required
+     */
+    403: unknown;
+    /**
+     * Environment not found in this project
+     */
+    404: unknown;
+    /**
+     * A linked database is shared with another environment or project, or its service is older than PostgreSQL 16
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type SetEnvironmentPostgresLoginResponses = {
+    /**
+     * Setting saved for the next deployment
+     */
+    200: EnvironmentPostgresLoginResponse;
+};
+
+export type SetEnvironmentPostgresLoginResponse = SetEnvironmentPostgresLoginResponses[keyof SetEnvironmentPostgresLoginResponses];
+
+export type PreviewEnvironmentPostgresLoginData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Environment ID
+         */
+        environment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/environments/{environment_id}/postgres-login/preview';
+};
+
+export type PreviewEnvironmentPostgresLoginErrors = {
+    /**
+     * Authentication required
+     */
+    401: unknown;
+    /**
+     * Instance administrator required
+     */
+    403: unknown;
+    /**
+     * Environment not found in this project
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type PreviewEnvironmentPostgresLoginResponses = {
+    /**
+     * What the next deployment would do to each linked database
+     */
+    200: ProjectPostgresLoginPreview;
+};
+
+export type PreviewEnvironmentPostgresLoginResponse = PreviewEnvironmentPostgresLoginResponses[keyof PreviewEnvironmentPostgresLoginResponses];
 
 export type GetEnvironmentReachabilityData = {
     body?: never;

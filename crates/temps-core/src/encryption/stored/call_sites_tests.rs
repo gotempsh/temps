@@ -295,6 +295,10 @@ const WRITERS: &[(&str, &[&str])] = &[
         &["external_services.config"],
     ),
     (
+        "temps-providers/src/services/manager/environment_postgres_login.rs",
+        &["environment_postgres_logins.password_encrypted"],
+    ),
+    (
         "temps-providers/src/services/manager/import.rs",
         &["external_services.config"],
     ),

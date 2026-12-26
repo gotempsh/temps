@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use super::*;
 
 const LOGIN_ID: &str = "7f1f8a3e-3f0c-4f43-9d0b-0a5a3c5f2b11";
+const OTHER_LOGIN_ID: &str = "2c9e4b70-51d8-4a6e-8b1f-6d3e0f7a9c42";
 
 /// What each parameter may do with text a hostile control plane puts in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,11 +175,72 @@ fn operations() -> Vec<(Value, BTreeMap<&'static str, Handling>)> {
         (
             json!({
                 "name": "preview_project_login_database", "database": "benign-database",
+                "owner": "benign-owner",
                 "admin_user": "benign-user", "admin_password": "benign-password", "port": 5432
             }),
             table(&[
                 ("database", DatabaseName),
-                ("admin_user", Literal),
+                ("owner", Literal),
+                ("admin_user", Whole),
+                ("admin_password", Whole),
+                ("port", Typed),
+            ]),
+        ),
+        (
+            json!({
+                "name": "hand_over_login_database", "database": "shop",
+                "previous_login": LOGIN_ID, "next_login": OTHER_LOGIN_ID,
+                "admin_user": "benign-user", "admin_password": "benign-password", "port": 5432
+            }),
+            table(&[
+                ("database", Refused),
+                ("previous_login", Refused),
+                ("next_login", Refused),
+                ("admin_user", Whole),
+                ("admin_password", Whole),
+                ("port", Typed),
+            ]),
+        ),
+        (
+            json!({
+                "name": "settle_login_handover", "database": "shop",
+                "previous_login": LOGIN_ID, "next_login": OTHER_LOGIN_ID,
+                "admin_user": "benign-user", "admin_password": "benign-password", "port": 5432
+            }),
+            table(&[
+                ("database", Refused),
+                ("previous_login", Refused),
+                ("next_login", Refused),
+                ("admin_user", Whole),
+                ("admin_password", Whole),
+                ("port", Typed),
+            ]),
+        ),
+        (
+            json!({
+                "name": "release_login_database", "database": "shop",
+                "previous_login": LOGIN_ID, "still_members": [OTHER_LOGIN_ID],
+                "admin_user": "benign-user", "admin_password": "benign-password", "port": 5432
+            }),
+            table(&[
+                ("database", Refused),
+                ("previous_login", Refused),
+                ("still_members.0", Refused),
+                ("admin_user", Whole),
+                ("admin_password", Whole),
+                ("port", Typed),
+            ]),
+        ),
+        (
+            json!({
+                "name": "end_login_membership", "previous_login": LOGIN_ID,
+                "next_login": OTHER_LOGIN_ID,
+                "admin_user": "benign-user", "admin_password": "benign-password", "port": 5432
+            }),
+            table(&[
+                ("previous_login", Refused),
+                ("next_login", Refused),
+                ("admin_user", Whole),
                 ("admin_password", Whole),
                 ("port", Typed),
             ]),
@@ -484,6 +546,17 @@ fn values_outside_a_parameters_rule_are_refused_by_name() {
             json!(["x".repeat(MAX_TEXT_BYTES), "y"]),
         ),
         ("preview_project_login_database", "port", json!(0)),
+        ("hand_over_login_database", "port", json!(0)),
+        ("settle_login_handover", "port", json!(0)),
+        ("release_login_database", "port", json!(0)),
+        ("end_login_membership", "port", json!(0)),
+        ("hand_over_login_database", "database", json!("Shop")),
+        ("settle_login_handover", "database", json!("")),
+        (
+            "release_login_database",
+            "still_members",
+            json!(vec![OTHER_LOGIN_ID; MAX_STILL_MEMBERS + 1]),
+        ),
         (
             "preview_project_login_database",
             "database",
@@ -632,6 +705,41 @@ fn login_previews_run_read_only() {
             .find(|(key, _)| key == "PGOPTIONS")
             .expect("PGOPTIONS");
         assert!(options.1.contains("default_transaction_read_only=on"));
+    }
+}
+
+/// What moves a database between two logins names their roles, runs in that
+/// database as one statement list, and is not held to reading.
+#[test]
+fn login_handovers_name_only_the_roles_of_their_logins() {
+    let role = |id: &str| ProjectLoginAccess::role_name(uuid::Uuid::parse_str(id).unwrap());
+    for (name, database) in [
+        ("hand_over_login_database", "shop"),
+        ("settle_login_handover", "shop"),
+        ("release_login_database", "shop"),
+        ("end_login_membership", "postgres"),
+    ] {
+        let (wire, _) = operations()
+            .into_iter()
+            .find(|(wire, _)| wire["name"] == name)
+            .unwrap();
+        let built = build(wire).unwrap();
+        assert_eq!(built.user, Some("postgres"));
+        assert!(
+            !built
+                .environment
+                .iter()
+                .any(|(_, value)| value.contains("read_only")),
+            "{name}"
+        );
+        let after = |flag: &str| {
+            let at = built.command.iter().position(|arg| arg == flag).unwrap();
+            built.command[at + 1].as_str()
+        };
+        assert_eq!(after("-d"), database, "{name}");
+        let statements = after("-c");
+        assert!(statements.contains(&role(LOGIN_ID)), "{name}");
+        assert!(statements.contains(&role(OTHER_LOGIN_ID)), "{name}");
     }
 }
 

@@ -141,10 +141,50 @@ pub enum ServiceOperation {
         admin_password: String,
         port: u16,
     },
-    /// Read what a project-login switch would change in one database.
-    /// Read-only.
+    /// Read what a project-login switch would change in one database, among
+    /// the objects of `owner`. Read-only.
     PreviewProjectLoginDatabase {
         database: String,
+        owner: String,
+        admin_user: String,
+        admin_password: String,
+        port: u16,
+    },
+    /// Make one Temps login the owner of a database in place of another,
+    /// which keeps its access.
+    HandOverLoginDatabase {
+        database: String,
+        /// Login UUIDs; the role names derive from them.
+        previous_login: String,
+        next_login: String,
+        admin_user: String,
+        admin_password: String,
+        port: u16,
+    },
+    /// Transfer what the previous login created since
+    /// [`Self::HandOverLoginDatabase`].
+    SettleLoginHandover {
+        database: String,
+        previous_login: String,
+        next_login: String,
+        admin_user: String,
+        admin_password: String,
+        port: u16,
+    },
+    /// Give a login's database back to the administrator.
+    ReleaseLoginDatabase {
+        database: String,
+        previous_login: String,
+        /// Logins that keep their membership in the previous one.
+        still_members: Vec<String>,
+        admin_user: String,
+        admin_password: String,
+        port: u16,
+    },
+    /// End the access the previous login has through the next one.
+    EndLoginMembership {
+        previous_login: String,
+        next_login: String,
         admin_user: String,
         admin_password: String,
         port: u16,
@@ -168,7 +208,7 @@ pub enum ServiceOperation {
 
 impl ServiceOperation {
     /// Every operation's wire name.
-    pub const NAMES: [&'static str; 23] = [
+    pub const NAMES: [&'static str; 27] = [
         "check_backup_tools",
         "check_s3_reach",
         "list_postgres_databases",
@@ -186,6 +226,10 @@ impl ServiceOperation {
         "install_project_login_access",
         "preview_project_login_server",
         "preview_project_login_database",
+        "hand_over_login_database",
+        "settle_login_handover",
+        "release_login_database",
+        "end_login_membership",
         "fence_primary",
         "lift_primary_fence",
         "restore_fenced_primary",
@@ -215,6 +259,10 @@ impl ServiceOperation {
             Self::InstallProjectLoginAccess { .. } => "install_project_login_access",
             Self::PreviewProjectLoginServer { .. } => "preview_project_login_server",
             Self::PreviewProjectLoginDatabase { .. } => "preview_project_login_database",
+            Self::HandOverLoginDatabase { .. } => "hand_over_login_database",
+            Self::SettleLoginHandover { .. } => "settle_login_handover",
+            Self::ReleaseLoginDatabase { .. } => "release_login_database",
+            Self::EndLoginMembership { .. } => "end_login_membership",
             Self::FencePrimary { .. } => "fence_primary",
             Self::LiftPrimaryFence { .. } => "lift_primary_fence",
             Self::RestoreFencedPrimary { .. } => "restore_fenced_primary",
@@ -391,6 +439,38 @@ mod tests {
             },
             ServiceOperation::PreviewProjectLoginDatabase {
                 database: text(),
+                owner: text(),
+                admin_user: text(),
+                admin_password: secret(),
+                port: 5432,
+            },
+            ServiceOperation::HandOverLoginDatabase {
+                database: text(),
+                previous_login: text(),
+                next_login: text(),
+                admin_user: text(),
+                admin_password: secret(),
+                port: 5432,
+            },
+            ServiceOperation::SettleLoginHandover {
+                database: text(),
+                previous_login: text(),
+                next_login: text(),
+                admin_user: text(),
+                admin_password: secret(),
+                port: 5432,
+            },
+            ServiceOperation::ReleaseLoginDatabase {
+                database: text(),
+                previous_login: text(),
+                still_members: vec![text()],
+                admin_user: text(),
+                admin_password: secret(),
+                port: 5432,
+            },
+            ServiceOperation::EndLoginMembership {
+                previous_login: text(),
+                next_login: text(),
                 admin_user: text(),
                 admin_password: secret(),
                 port: 5432,

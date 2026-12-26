@@ -297,8 +297,13 @@ async fn execute_setup_multi_node(cmd: SetupMultiNodeCommand) -> anyhow::Result<
     let db = temps_schema::establish_connection(database.url())
         .await
         .map_err(|error| anyhow::anyhow!("could not connect to the Temps database: {error}"))?;
-    temps_config::data_keys::open_data_keys(db.as_ref(), &encryption, key_provider.as_ref())
-        .await?;
+    temps_config::data_keys::open_data_keys(
+        db.as_ref(),
+        &encryption,
+        key_provider.as_ref(),
+        temps_config::data_keys::Unopened::Refuse,
+    )
+    .await?;
 
     let allocator = temps_network::allocator::PostgresAllocator::new(db.clone());
     let current_network = allocator

@@ -580,6 +580,11 @@ fn security_setting_changes(
             next.require_mfa_for_sensitive_actions,
         ),
         (
+            "second_factor_awaits_administrator",
+            previous.second_factor_awaits_administrator,
+            next.second_factor_awaits_administrator,
+        ),
+        (
             "multi_node.require_mtls",
             previous.require_mtls,
             next.require_mtls,
@@ -904,6 +909,12 @@ pub struct AppSettingsResponse {
     /// cannot do the ones that hand out access, except that an API key can
     /// still rotate itself.
     pub require_mfa_for_sensitive_actions: bool,
+
+    /// While true, `require_mfa_for_sensitive_actions` turns on by itself once
+    /// an administrator has a second factor. A new installation starts with
+    /// this. Save false before that to keep the rule off; true does not start
+    /// it again.
+    pub second_factor_awaits_administrator: bool,
 
     /// On-demand (lazy) HTTP-01 TLS issuance (ADR-018). No sensitive content,
     /// passed through as-is so operators can see whether on-demand
@@ -1619,6 +1630,7 @@ impl From<AppSettings> for AppSettingsResponse {
             session_lifetime_hours: settings.session_lifetime_hours,
             session_idle_minutes: settings.session_idle_minutes,
             require_mfa_for_sensitive_actions: settings.require_mfa_for_sensitive_actions,
+            second_factor_awaits_administrator: settings.second_factor_awaits_administrator,
             on_demand_tls: settings.on_demand_tls,
             cluster_dns: settings.cluster_dns,
             build_limits: settings.build_limits,
@@ -4417,6 +4429,8 @@ async fn save_settings(
             .value("field", "session_idle_minutes")
             .build()
     })?;
+    // As the service stores it, for the check and the audit record below.
+    settings.settle_awaited_second_factor_rule(&stored_settings);
     // Otherwise a stolen session or key could switch the rules off instead of
     // meeting them.
     if stored_settings.sign_in_rules_relaxed_by(&settings) {
@@ -4675,8 +4689,6 @@ async fn save_settings(
     };
 
     let body_proxy_cidrs = settings.trusted_proxy_cidrs.clone();
-    let previous_second_factor_rules = SecondFactorRules::from(&stored_settings);
-    let next_second_factor_rules = SecondFactorRules::from(&settings);
     let save = save_settings_recording_security_changes(
         app_state,
         settings,
@@ -4723,8 +4735,8 @@ async fn save_settings(
                     ip_address: Some(metadata.ip_address.clone()),
                     user_agent: metadata.user_agent.clone(),
                 },
-                previous_second_factor_rules,
-                next_second_factor_rules,
+                SecondFactorRules::from(saved.previous_security),
+                SecondFactorRules::from(saved.security),
             )
             .await;
 
@@ -9769,11 +9781,10 @@ mod tests {
         )
         .await
         .expect("the administrator who saves");
-        let mut state = Arc::into_inner(settings_test_state(
-            test_db.connection_arc(),
-            Arc::new(NoopAuditLogger),
-        ))
-        .expect("the only handle");
+        let audit = Arc::new(IdentityAudit::default());
+        let mut state =
+            Arc::into_inner(settings_test_state(test_db.connection_arc(), audit.clone()))
+                .expect("the only handle");
         state.sensitive_action_authorizer =
             Arc::new(AskBefore(temps_core::SensitiveAction::RelaxSignInRules));
         let state = Arc::new(state);
@@ -9817,6 +9828,29 @@ mod tests {
         };
         let stored = || async { state.config_service.get_settings_uncached().await.unwrap() };
 
+        // The rule of a new installation, which waits for an administrator with
+        // a second factor: a save that says nothing about it changes nothing.
+        sea_orm::ActiveModelTrait::insert(
+            temps_entities::settings::ActiveModel {
+                id: sea_orm::Set(1),
+                data: sea_orm::Set(
+                    serde_json::json!({ "second_factor_awaits_administrator": true }),
+                ),
+                created_at: sea_orm::Set(chrono::Utc::now()),
+                updated_at: sea_orm::Set(chrono::Utc::now()),
+            },
+            test_db.connection_arc().as_ref(),
+        )
+        .await
+        .expect("the settings of a new installation");
+        let (status, body) = save(serde_json::json!({ "session_lifetime_hours": 24 })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(stored().await.second_factor_awaits_administrator);
+        let keep_off = serde_json::json!({ "second_factor_awaits_administrator": false });
+        let (status, body) = save(keep_off).await;
+        assert_eq!(status, StatusCode::PRECONDITION_REQUIRED, "{body}");
+        assert!(stored().await.second_factor_awaits_administrator);
+
         let (status, body) = save(serde_json::json!({
             "session_idle_minutes": 30,
             "require_mfa_for_sensitive_actions": true,
@@ -9824,8 +9858,28 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(stored().await.session_idle_minutes, Some(30));
+        // The record says what was stored: the rule is on and waits no longer.
+        let changes: Vec<serde_json::Value> = audit
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(operation, _)| operation == "SECOND_FACTOR_RULES_UPDATED")
+            .map(|(_, record)| serde_json::from_str(record).unwrap())
+            .collect();
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        for (side, waits, on) in [("previous", true, false), ("new", false, true)] {
+            let rules = &changes[0][side];
+            assert_eq!(rules["second_factor_awaits_administrator"], waits, "{side}");
+            assert_eq!(rules["require_mfa_for_sensitive_actions"], on, "{side}");
+        }
 
         for loosened in [
+            // Back to waiting would be off: nothing starts the wait again.
+            serde_json::json!({
+                "require_mfa_for_sensitive_actions": false,
+                "second_factor_awaits_administrator": true,
+            }),
             serde_json::json!({ "session_idle_minutes": null }),
             serde_json::json!({ "session_idle_minutes": 60 }),
             serde_json::json!({ "require_mfa_for_sensitive_actions": false }),
@@ -9841,6 +9895,7 @@ mod tests {
         let unchanged = stored().await;
         assert_eq!(unchanged.session_idle_minutes, Some(30));
         assert!(unchanged.require_mfa_for_sensitive_actions);
+        assert!(!unchanged.second_factor_awaits_administrator);
 
         let (status, body) = save(serde_json::json!({ "session_idle_minutes": 4 })).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
@@ -10099,23 +10154,37 @@ mod tests {
         record: Result<(), sea_orm::DbErr>,
         moves: usize,
     ) -> SettingsSave {
+        // No two reads agree while the settings keep changing.
+        let changing = (0..moves * SETTINGS_READS_OF_A_REFUSED_ATTEMPT)
+            .map(|save| AppSettings {
+                external_url: Some(format!("https://save-{save}.example.test")),
+                ..AppSettings::default()
+            })
+            .collect();
+        save_settings_after_reading(payload, record, changing, SETTINGS_READS_BEFORE_RECORD).await
+    }
+
+    /// Save `payload` on a database whose first reads of the settings return
+    /// `first_reads`, and the `other_reads` before the record the defaults.
+    async fn save_settings_after_reading(
+        payload: &'static str,
+        record: Result<(), sea_orm::DbErr>,
+        first_reads: Vec<AppSettings>,
+        other_reads: usize,
+    ) -> SettingsSave {
         use sea_orm::MockExecResult;
         use tower::ServiceExt;
         let now = chrono::Utc::now();
-        let row_with = |external_url: Option<String>| temps_entities::settings::Model {
+        let row_with = |settings: AppSettings| temps_entities::settings::Model {
             id: 1,
-            data: AppSettings {
-                external_url,
-                ..AppSettings::default()
-            }
-            .to_json(),
+            data: settings.to_json(),
             created_at: now,
             updated_at: now,
         };
-        let row = || row_with(None);
-        // No two reads agree while the settings keep changing.
-        let changing = (0..moves * SETTINGS_READS_OF_A_REFUSED_ATTEMPT)
-            .map(|save| vec![row_with(Some(format!("https://save-{save}.example.test")))]);
+        let row = || row_with(AppSettings::default());
+        let changing = first_reads
+            .into_iter()
+            .map(|settings| vec![row_with(settings)]);
         let stored = |last_insert_id| MockExecResult {
             last_insert_id,
             rows_affected: 1,
@@ -10123,7 +10192,7 @@ mod tests {
         let changes_security = payload.contains("require_m");
         let mut db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Sqlite)
             .append_query_results(changing)
-            .append_query_results(vec![vec![row()]; SETTINGS_READS_BEFORE_RECORD])
+            .append_query_results(vec![vec![row()]; other_reads])
             .append_exec_results([stored(1)]);
         if changes_security {
             db = match record {
@@ -10247,6 +10316,40 @@ mod tests {
             .audited
             .iter()
             .any(|(event, _)| event == "SECURITY_SETTINGS_UPDATED"));
+    }
+
+    /// Somebody else says that the rule of a new installation stays off while
+    /// this save, which turns it on, is being prepared. The record starts from
+    /// what the save replaced and not from what it had read.
+    #[tokio::test]
+    async fn the_second_factor_record_starts_from_the_replaced_settings() {
+        let waiting = AppSettings {
+            second_factor_awaits_administrator: true,
+            ..AppSettings::default()
+        };
+        let save = save_settings_after_reading(
+            r#"{"require_mfa_for_sensitive_actions":true}"#,
+            Ok(()),
+            vec![waiting],
+            SETTINGS_READS_BEFORE_RECORD - 1,
+        )
+        .await;
+
+        assert_eq!(save.status, StatusCode::OK, "{}", save.body);
+        let (_, record) = save
+            .audited
+            .iter()
+            .find(|(event, _)| event == "SECOND_FACTOR_RULES_UPDATED")
+            .unwrap_or_else(|| panic!("not recorded: {:?}", save.audited));
+        let record: serde_json::Value = serde_json::from_str(record).unwrap();
+        assert_eq!(
+            record["previous"]["second_factor_awaits_administrator"], false,
+            "{record}"
+        );
+        assert_eq!(
+            record["new"]["require_mfa_for_sensitive_actions"], true,
+            "{record}"
+        );
     }
 
     /// The record is the evidence and the alert. When it cannot be written
