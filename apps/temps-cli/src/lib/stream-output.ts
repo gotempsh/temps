@@ -12,7 +12,7 @@
 import { createWriteStream } from 'node:fs'
 import { mkdir } from 'node:fs/promises'
 import { dirname } from 'node:path'
-import { Readable, Transform, type Writable } from 'node:stream'
+import { Readable, Transform, Writable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import type { ReadableStream as WebReadableStream } from 'node:stream/web'
 
@@ -41,8 +41,14 @@ export async function writeStream(
     await mkdir(dirname(output), { recursive: true })
     await pipeline(source, count, createWriteStream(output))
   } else {
-    // stdout belongs to the process: never end it.
-    await pipeline(source, count, stdout, { end: false })
+    // stdout belongs to the process: never end it. Every write is waited for,
+    // the last one too, which `{ end: false }` would not do.
+    const write = new Writable({ write: (chunk, _encoding, done) => void stdout.write(chunk, done) })
+    // A failed write is also emitted, later. It is reported from here.
+    const reported = () => {}
+    stdout.on('error', reported)
+    await pipeline(source, count, write)
+    stdout.off('error', reported)
   }
   return bytes
 }

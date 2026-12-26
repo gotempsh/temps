@@ -6,7 +6,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { PassThrough } from 'node:stream'
+import { PassThrough, Writable } from 'node:stream'
 import { writeStream } from './stream-output'
 
 const csv = 'a,b\n1,2\n'
@@ -42,6 +42,24 @@ describe('writeStream', () => {
     const out = new PassThrough()
     await expect(writeStream(body(), '', out)).rejects.toThrow('no name')
     expect(out.readableLength).toBe(0)
+  })
+
+  test('waits for the last write to stdout, and fails when it fails', async () => {
+    const failing = new Writable({
+      write: (_chunk, _encoding, done) => void setTimeout(() => done(new Error('disk full')), 20),
+    })
+    await expect(writeStream(body(), undefined, failing)).rejects.toThrow('disk full')
+    let written = 0
+    const slow = new Writable({
+      write(chunk: Buffer, _encoding, done) {
+        setTimeout(() => {
+          written += chunk.length
+          done()
+        }, 20)
+      },
+    })
+    await writeStream(body(), undefined, slow)
+    expect(written).toBe(csv.length)
   })
 
   test('writes to stdout without ending it', async () => {
