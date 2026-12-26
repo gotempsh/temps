@@ -8,7 +8,11 @@ export interface ClusterDnsWarning {
   title: string
   /** The server's reason: names the service and the node. */
   detail: string
-  /** The one thing that fixes it, or `null` when the server named none. */
+  /**
+   * The one thing that fixes it, or `null` when the server named none: when a
+   * new container would not see the data, or that could not be checked,
+   * `detail` says what to do instead.
+   */
   remedy: string | null
 }
 
@@ -18,7 +22,7 @@ function remedyFor(action: ServiceClusterDnsStatus['action']): string | null {
     case 'stop_and_start_service':
       return 'Stop and Start the service to recreate the container (data is kept).'
     case 'recreate_container':
-      return 'Recreate the container to fix it; restarting keeps the old resolver. Mount the existing data volume in the new container to keep the data.'
+      return 'Recreate the container to fix it; restarting keeps the old resolver. Mount its existing data volume in the new container at the same path, with the same PGDATA. Dump the database first.'
     case null:
     case undefined:
       return null
