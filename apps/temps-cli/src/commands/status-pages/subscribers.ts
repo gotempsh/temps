@@ -6,6 +6,7 @@
 import type { Command } from 'commander'
 import { requireAuth } from '../../config/store.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
+import { saveFile } from '../../lib/files.js'
 import {
   getStatusPageSubscriptions,
   updateStatusPageSubscriptions,
@@ -237,7 +238,7 @@ export function registerSubscriberCommands(pages: Command): void {
           parseAs: 'text',
         }) as Promise<{ data?: string; error?: unknown }>)
       if (options.output) {
-        await Bun.write(options.output, csv)
+        await saveFile(options.output, csv)
         success(`Wrote ${options.output}`)
         return
       }

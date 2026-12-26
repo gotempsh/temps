@@ -7,7 +7,7 @@ export const metadata = {
 
 > Auto-generated documentation for the Temps CLI.
 >
-> Generated on: 2026-12-25
+> Generated on: 2026-12-26
 
 ## Installation
 
@@ -15723,7 +15723,7 @@ Search collected logs across every project and database you can access
 - `global-capabilities` - Global log capabilities
 - `global-facets-attrs` - Global log facets attrs
 - `global-histogram` - Global log histogram
-- `ingest` - Ingest newline-delimited JSON log lines with a log ingest key
+- `ingest` - Ingest newline-delimited JSON log lines with a log ingest key. If the server fails while storing them, the lines before the failure are kept, and sending the input again stores those twice. Keep a copy of what you pipe in
 - `ingest-budget` - The ingestion budget and the containers dropping lines over it, for the warnings on the log views
 - `tail` - Live tail logs via Server-Sent Events
 - `purge` - Purge all logs for a project before a given timestamp
@@ -16121,7 +16121,7 @@ Global log histogram
 
 ### `logs ingest`
 
-Ingest newline-delimited JSON log lines with a log ingest key
+Ingest newline-delimited JSON log lines with a log ingest key. If the server fails while storing them, the lines before the failure are kept, and sending the input again stores those twice. Keep a copy of what you pipe in
 
 **Options:**
 
