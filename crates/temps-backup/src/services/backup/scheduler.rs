@@ -5,6 +5,24 @@
 
 use super::*;
 
+const SECS_PER_HOUR: i64 = 60 * 60;
+
+/// The hour `at` falls in, counted from the epoch.
+fn hour_of(at: DateTime<Utc>) -> i64 {
+    at.timestamp().div_euclid(SECS_PER_HOUR)
+}
+
+/// How long the scheduler waits at `now`, having `handled` an hour: until the
+/// next one begins, or `None` when `now` is in an hour not handled yet.
+fn wait_for_next_hour(handled: Option<i64>, now: DateTime<Utc>) -> Option<time::Duration> {
+    if handled != Some(hour_of(now)) {
+        return None;
+    }
+    let into_hour = time::Duration::from_secs(now.timestamp().rem_euclid(SECS_PER_HOUR) as u64)
+        + time::Duration::from_nanos(u64::from(now.timestamp_subsec_nanos()));
+    Some(time::Duration::from_secs(SECS_PER_HOUR as u64).saturating_sub(into_hour))
+}
+
 impl BackupService {
     /// Start the backup scheduler with graceful cancellation support.
     ///
@@ -32,29 +50,26 @@ impl BackupService {
             );
         }
 
+        // The hour whose schedules were handled. A start in the middle of an
+        // hour waits for the next one.
+        let started = Utc::now();
+        let mut handled = (started.minute() != 0).then(|| hour_of(started));
+
         loop {
+            // Read after the last pass's work: that can take minutes (a worker
+            // that does not answer is asked several times), and an hour that
+            // began meanwhile is handled at once instead of skipped.
             let now = Utc::now();
-
-            // Only run at the start of each hour
-            if now.minute() != 0 {
-                // Sleep until next hour or cancellation
-                let next_hour = (now + chrono::Duration::hours(1))
-                    .with_minute(0)
-                    .and_then(|t| t.with_second(0))
-                    .and_then(|t| t.with_nanosecond(0))
-                    .unwrap_or(now + chrono::Duration::hours(1));
-                let sleep_duration = next_hour - now;
-
+            if let Some(wait) = wait_for_next_hour(handled, now) {
                 tokio::select! {
-                    _ = time::sleep(time::Duration::from_secs(sleep_duration.num_seconds() as u64)) => {
-                        continue;
-                    }
+                    _ = time::sleep(wait) => continue,
                     _ = cancellation_token.cancelled() => {
                         info!("Backup scheduler received cancellation signal");
                         return Ok(());
                     }
                 }
             }
+            handled = Some(hour_of(now));
 
             // Process scheduled backups with cancellation check
             tokio::select! {
@@ -78,22 +93,6 @@ impl BackupService {
                 }
                 _ = cancellation_token.cancelled() => {
                     info!("Backup scheduler received cancellation signal during retention cleanup");
-                    return Ok(());
-                }
-            }
-
-            // Sleep until next hour or cancellation
-            let next_hour = (now + chrono::Duration::hours(1))
-                .with_minute(0)
-                .and_then(|t| t.with_second(0))
-                .and_then(|t| t.with_nanosecond(0))
-                .unwrap_or(now + chrono::Duration::hours(1));
-            let sleep_duration = next_hour - now;
-
-            tokio::select! {
-                _ = time::sleep(time::Duration::from_secs(sleep_duration.num_seconds() as u64)) => {}
-                _ = cancellation_token.cancelled() => {
-                    info!("Backup scheduler received cancellation signal");
                     return Ok(());
                 }
             }
@@ -218,6 +217,40 @@ mod tests {
     use super::super::test_support::*;
     use super::*;
     use sea_orm::{DatabaseBackend, MockDatabase, Value};
+
+    /// A pass that runs into the next hour (workers that do not answer are asked
+    /// again and again) handles that hour as soon as it ends, and only once. The
+    /// wait is counted from after the work, so it never runs past an hour.
+    #[test]
+    fn an_hour_that_began_during_a_pass_is_not_skipped() {
+        let at = |time: &str| -> DateTime<Utc> { time.parse().expect("a time") };
+        let noon = Some(hour_of(at("2026-01-02T12:00:00Z")));
+        let one = Some(hour_of(at("2026-01-02T13:00:00Z")));
+        let secs = |s| Some(time::Duration::from_secs(s));
+
+        // The pass ended within its hour: wait for the next.
+        assert_eq!(
+            wait_for_next_hour(noon, at("2026-01-02T12:00:01Z")),
+            secs(3599)
+        );
+        assert_eq!(
+            wait_for_next_hour(noon, at("2026-01-02T12:59:30Z")),
+            secs(30)
+        );
+        // Woken a moment early: the rest of the wait, not a second pass.
+        assert_eq!(
+            wait_for_next_hour(noon, at("2026-01-02T12:59:59.750Z")),
+            Some(time::Duration::from_millis(250))
+        );
+        // It ran past 13:00: 13:00 is handled now, then waits for 14:00.
+        assert_eq!(wait_for_next_hour(noon, at("2026-01-02T13:01:30Z")), None);
+        assert_eq!(
+            wait_for_next_hour(one, at("2026-01-02T13:01:30Z")),
+            secs(3510)
+        );
+        // Nothing handled yet, as after a start on the hour.
+        assert_eq!(wait_for_next_hour(None, at("2026-01-02T12:00:10Z")), None);
+    }
 
     fn schedule_without_next_run(
         id: i32,

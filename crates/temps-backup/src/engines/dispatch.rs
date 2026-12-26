@@ -37,7 +37,9 @@
 //! or, for a worker's PostgreSQL, ask its node's agent.
 //! [`resolve_engine_key_on_this_host`] opens the local daemon only for a
 //! local probe, so a server without one (`--profile control-plane`) still
-//! resolves every worker service.
+//! resolves every worker service. [`resolve_engine_key_for_request`] is what a
+//! manual run and its preflight call: it also asks the worker of a Redis or a
+//! MongoDB, so a refusal answers the request.
 
 use async_trait::async_trait;
 use std::time::Duration;
@@ -123,32 +125,50 @@ pub(super) fn tool_check_failed(
         service.name,
         recorded_reason(service.id, error)
     );
-    if retry_changes_nothing(error) {
+    if error.answered_without_running() {
         crate::execution::BackupError::PermanentFailure { reason }
     } else {
         crate::execution::BackupError::Failed { reason }
     }
 }
 
-/// Whether asking a worker again gets the same answer: it refused the check,
-/// or rejected the request (a bad token, a container it does not have).
-fn retry_changes_nothing(error: &ExternalServiceError) -> bool {
-    error.refused_service_operation()
-        || matches!(error, ExternalServiceError::ServiceOperationRejected { .. })
-}
-
 /// What a failed backup records of a tool check without an answer: a refusal
-/// as it is, and of anything else only that there was no answer. Its message
-/// can name the agent's address, and the reason is also sent in
-/// notifications, so that goes to the server log.
+/// as it is, why the agent rejected the request, and of anything else only that
+/// there was no answer. The error's own message can name the agent's address,
+/// and the reason is also sent in notifications, so that goes to the server log.
 fn recorded_reason(service_id: i32, error: &ExternalServiceError) -> String {
     if error.refused_service_operation() {
         return error.to_string();
     }
     tracing::warn!(service_id, %error, "A worker gave no answer to the backup tool check");
-    "the node gave no answer. Check that the node and the service are running; the server log has \
-     the details"
-        .to_string()
+    rejected_check(error).unwrap_or_else(|| {
+        "the node gave no answer. Check that the node and the service are running; the server log \
+         has the details"
+            .to_string()
+    })
+}
+
+/// Why a worker's agent rejected the tool check, and what to look at: asking
+/// again gets the same answer. `None` for any other error. The agent's own
+/// words are left out: they can name its address.
+pub(crate) fn rejected_check(error: &ExternalServiceError) -> Option<String> {
+    let ExternalServiceError::ServiceOperationRejected { node, status, .. } = error else {
+        return None;
+    };
+    Some(match status {
+        401 => format!(
+            "the agent of node '{node}' did not accept this server's token (HTTP 401). A retry \
+             gets the same answer: check that the node is still joined to this server"
+        ),
+        404 => format!(
+            "node '{node}' has no container of the service (HTTP 404). A retry gets the same \
+             answer: check that the service still runs there"
+        ),
+        status => format!(
+            "the agent of node '{node}' rejected the check (HTTP {status}). A retry gets the same \
+             answer; the server log has the details"
+        ),
+    })
 }
 
 /// Ask a worker for its tool check, again after a failure that can pass: see
@@ -181,7 +201,7 @@ where
             // Neither a refusal, a request the agent rejects nor a node that
             // stopped sending heartbeats changes within seconds.
             |error| {
-                !retry_changes_nothing(error)
+                !error.answered_without_running()
                     && !matches!(error, ExternalServiceError::ServiceNodeLost { .. })
             },
         )
@@ -345,6 +365,33 @@ pub async fn resolve_engine_key_on_this_host(
         }
     })?;
     resolve_engine_key(service, &docker, workers).await
+}
+
+/// [`resolve_engine_key_on_this_host`] for a backup someone asks for now. The
+/// Redis and MongoDB engines check their worker for WAL-G once they run, so a
+/// worker that turns the check down would fail a backup already accepted. It is
+/// asked here first, and what it says is the answer to the request. The engine
+/// still checks for itself: the worker can change in between.
+pub async fn resolve_engine_key_for_request(
+    service: &temps_entities::external_services::Model,
+    workers: &dyn WorkerToolProbe,
+) -> Result<&'static str, ResolveEngineError> {
+    let engine = resolve_engine_key_on_this_host(service, workers).await?;
+    if matches!(engine, "redis" | "mongodb") {
+        if let Some(node_id) = super::workload_job::worker_node(service) {
+            workers
+                .worker_has_walg(node_id, &service_container_name(service))
+                .await
+                .map_err(|source| ResolveEngineError::WorkerCheckFailed {
+                    service_id: service.id,
+                    service_type: service.service_type.clone(),
+                    node_id,
+                    engine,
+                    source: Box::new(source),
+                })?;
+        }
+    }
+    Ok(engine)
 }
 
 /// The engine of a standalone PostgreSQL on a worker: WAL-G as on the
@@ -581,7 +628,7 @@ pub(crate) async fn container_has_mariadb_pitr_tools(
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -657,6 +704,89 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    /// A Redis or MongoDB on a worker asks it for its tools once the backup runs.
+    /// Someone asking for the backup now hears the worker's refusal instead of
+    /// an accepted backup that then fails; a schedule keeps the engine's own check.
+    #[tokio::test]
+    async fn a_requested_redis_or_mongodb_backup_asks_its_worker_first() {
+        for (service_type, container) in [
+            ("redis", "redis-test-svc"),
+            ("mongodb", "temps-mongodb-test-svc"),
+        ] {
+            let mut service = make_service(service_type, "standalone");
+            // On this server nobody is asked.
+            assert_eq!(
+                resolve_engine_key_for_request(&service, &OutdatedWorkers)
+                    .await
+                    .ok(),
+                Some(service_type)
+            );
+
+            service.node_id = Some(3);
+            let error = resolve_engine_key_for_request(&service, &OutdatedWorkers)
+                .await
+                .expect_err("the worker turned the check down");
+            assert!(
+                matches!(
+                    &error,
+                    ResolveEngineError::WorkerCheckFailed { node_id: 3, engine, .. }
+                        if *engine == service_type
+                ),
+                "{error:?}"
+            );
+            assert_eq!(
+                resolve_engine_key_on_this_host(&service, &OutdatedWorkers)
+                    .await
+                    .ok(),
+                Some(service_type)
+            );
+
+            // Either answer will do: the engine picks its kind of backup from it.
+            let workers = WalgWorkers::default();
+            assert_eq!(
+                resolve_engine_key_for_request(&service, &workers)
+                    .await
+                    .ok(),
+                Some(service_type)
+            );
+            assert_eq!(
+                *workers.0.lock().expect("asked"),
+                vec![(3, container.to_string())]
+            );
+            assert_eq!(
+                resolve_engine_key_for_request(&service, &NoWorkers)
+                    .await
+                    .ok(),
+                Some(service_type)
+            );
+        }
+    }
+
+    /// A rejected request says what to look at, and none of it is the agent's
+    /// own text. An agent that never answered has rejected nothing.
+    #[test]
+    fn a_rejected_check_is_not_reported_as_no_answer() {
+        for (status, says) in [
+            (401, "did not accept this server's token"),
+            (404, "has no container of the service"),
+            (400, "rejected the check (HTTP 400)"),
+        ] {
+            let error = ExternalServiceError::ServiceOperationRejected {
+                node: "worker-3".to_string(),
+                operation: "check_backup_tools",
+                status,
+                detail: "http://10.0.0.9:3100: refused".to_string(),
+            };
+            let reason = recorded_reason(7, &error);
+            assert!(reason.contains(says), "{reason}");
+            assert!(reason.contains("'worker-3'"), "{reason}");
+            assert!(!reason.contains("gave no answer"), "{reason}");
+            assert!(!reason.contains("10.0.0.9"), "{reason}");
+        }
+        assert_eq!(rejected_check(&unreachable()), None);
+        assert!(recorded_reason(7, &unreachable()).contains("gave no answer"));
     }
 
     fn quick_retry() -> RetryConfig {
@@ -754,7 +884,7 @@ mod tests {
         for (error, permanent, named) in [
             (unreachable(), false, false),
             (host_policy_denied(), true, true),
-            (rejected(), true, false),
+            (rejected(), true, true),
         ] {
             let failed = tool_check_failed(&service, &error);
             assert_eq!(failed.is_permanent(), permanent, "{failed}");
@@ -855,7 +985,7 @@ mod tests {
         assert!(workers.0.lock().expect("asked").is_empty());
     }
 
-    fn make_service(
+    pub(crate) fn make_service(
         service_type: &str,
         topology: &str,
     ) -> temps_entities::external_services::Model {

@@ -75,6 +75,83 @@ fn a_refused_worker_check_becomes_a_failed_backup_not_a_skipped_one() {
     assert!(scheduled_engine(Err(unsupported)).is_err());
 }
 
+/// A backup its trigger already knows cannot run is recorded as failed in the
+/// transaction that starts the run, with its reason and that it never ran.
+/// Were it `pending` until the executor failed it, a write lost there would
+/// block every later run of the schedule. Any other backup starts `pending`.
+#[tokio::test]
+async fn a_refused_backup_is_recorded_as_failed_when_it_is_inserted() {
+    for refused in [Some("worker-3 gave no answer"), None] {
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![crate::engines::dispatch::tests::make_service(
+                    "postgres",
+                    "standalone",
+                )]])
+                .append_query_results([vec![make_test_backup_model(1)]])
+                .append_query_results([vec![make_external_service_backup(2, 1, 42)]])
+                .into_connection(),
+        );
+        let service = make_scope_test_service(db.clone());
+        let schedule = make_test_schedule(1, 1);
+        let trigger = BackupTriggerParams {
+            engine: "postgres_walg".to_string(),
+            params: service_params(42, &schedule, 9, refused),
+            max_runtime_secs: None,
+        };
+        let txn = db.begin().await.expect("begin");
+        service
+            .insert_pending_external_service_backup_in_txn(
+                &txn,
+                42,
+                1,
+                "full",
+                0,
+                "gzip",
+                Some(ScheduleRunContext {
+                    schedule_id: 1,
+                    schedule_run_id: 9,
+                    retention_period: 7,
+                }),
+                &trigger,
+            )
+            .await
+            .expect("inserted");
+        txn.commit().await.expect("commit");
+        drop(service);
+
+        let log = Arc::try_unwrap(db)
+            .expect("database released")
+            .into_transaction_log();
+        for table in ["\"backups\"", "\"external_service_backups\""] {
+            let insert = log
+                .iter()
+                .flat_map(|transaction| transaction.statements())
+                .find(|statement| statement.sql.starts_with(&format!("INSERT INTO {table}")))
+                .expect("inserted");
+            let values = format!("{:?}", insert.values);
+            assert_eq!(values.contains("\"failed\""), refused.is_some(), "{values}");
+            assert_eq!(
+                values.contains("\"pending\""),
+                refused.is_none(),
+                "{values}"
+            );
+            assert_eq!(
+                values.contains("worker-3 gave no answer"),
+                refused.is_some(),
+                "{values}"
+            );
+            if table == "\"backups\"" {
+                assert_eq!(
+                    values.contains(NEVER_RAN_KEY),
+                    refused.is_some(),
+                    "{values}"
+                );
+            }
+        }
+    }
+}
+
 /// Helper: build a minimal `ScheduleRunSummary` row value for MockDatabase.
 ///
 /// The new fan-out shape returns one row per scheduler tick with aggregate

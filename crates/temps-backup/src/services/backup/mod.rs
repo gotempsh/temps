@@ -108,6 +108,7 @@ pub use retention::{
 };
 pub use s3_sources::{DefaultS3SourceChange, PromotedDefaultSource, S3SourceDeletion};
 pub use schedule_runs::BackupCancellation;
+use schedule_runs::NEVER_RAN_KEY;
 use schedules::exclude_source_backing_services;
 pub use schedules::SCHEDULE_BACKUP_TYPE;
 pub use types::{
@@ -223,9 +224,6 @@ impl BackupService {
         self
     }
 
-    /// Why running a backup of external service `service_id` with
-    /// `engine_key` would restart its database now, or `None`. Only the
-    /// WAL-G PostgreSQL engine can restart a service (to turn archiving on).
     /// The backup engine of `service`: [`crate::engines::dispatch`]'s choice,
     /// asking a worker's agent where the service runs on one.
     pub async fn resolve_engine_key(
@@ -239,6 +237,23 @@ impl BackupService {
         .await
     }
 
+    /// [`Self::resolve_engine_key`] for a backup someone asks for now: a worker
+    /// that will not let the engine check its tools is an error here, for
+    /// every kind of service, and not a backup that fails after it was accepted.
+    pub async fn resolve_engine_key_for_request(
+        &self,
+        service: &temps_entities::external_services::Model,
+    ) -> Result<&'static str, crate::engines::dispatch::ResolveEngineError> {
+        crate::engines::dispatch::resolve_engine_key_for_request(
+            service,
+            self.external_service_manager.as_ref(),
+        )
+        .await
+    }
+
+    /// Why running a backup of external service `service_id` with
+    /// `engine_key` would restart its database now, or `None`. Only the
+    /// WAL-G PostgreSQL engine can restart a service (to turn archiving on).
     pub async fn backup_restart_reason(
         &self,
         service_id: i32,
