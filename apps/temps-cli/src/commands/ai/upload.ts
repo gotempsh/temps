@@ -16,6 +16,7 @@
 import type { Command } from 'commander'
 import { basename } from 'node:path'
 import { client, getErrorMessage } from '../../lib/api-client.js'
+import { contentTypeOf, openFile } from '../../lib/files.js'
 import { appendAttachmentChunk, completeAttachmentUpload, startAttachmentUpload } from '../../api/sdk.gen.js'
 import { connect, output, parseIntegerFlag } from '../../lib/command-kit.js'
 import { subgroup } from '../../lib/endpoint.js'
@@ -48,8 +49,8 @@ function detailOf(error: unknown): string {
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 export async function uploadAction(conversation: string, file: string, options: UploadOptions): Promise<void> {
-  const source = Bun.file(file)
-  if (!(await source.exists())) throw new ValidationError(`File not found: ${file}`)
+  const source = await openFile(file)
+  if (!source) throw new ValidationError(`File not found: ${file}`)
   const size = source.size
   if (size === 0) throw new ValidationError(`${file} is empty; an attachment needs at least one byte`)
   await connect()
@@ -60,7 +61,7 @@ export async function uploadAction(conversation: string, file: string, options: 
     const { data, error } = await startAttachmentUpload({
       client,
       path: { public_id: conversation },
-      body: { name: options.name ?? basename(file), size_bytes: size, mime_type: options.mimeType ?? (source.type || null) },
+      body: { name: options.name ?? basename(file), size_bytes: size, mime_type: options.mimeType ?? (contentTypeOf(file) || null) },
     })
     if (error || !data) throw new Error(`Could not start uploading ${file} to conversation ${conversation}: ${getErrorMessage(error)}`)
     uploadId = data.upload_id

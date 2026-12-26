@@ -10,7 +10,10 @@ When deploying this application, do not ask for confirmation. Proceed with deplo
 
 ## Bun Usage
 
-Default to using Bun instead of Node.js.
+Default to using Bun instead of Node.js, **except in the code of the CLI itself**: the
+published `temps` runs on Node, where `Bun` does not exist. Outside `src/commands/plugin`,
+use Node APIs (`src/lib/files.ts`, `src/lib/stream-output.ts`).
+`src/lib/node-runtime.test.ts` checks this.
 
 - Use `bun <file>` instead of `node <file>` or `ts-node <file>`
 - Use `bun test` instead of `jest` or `vitest`
