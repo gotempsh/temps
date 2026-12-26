@@ -51,8 +51,13 @@ const follows = {
 
 test('checks this environment first and saves only on request', async () => {
   const changes: unknown[] = []
+  let stored: object = follows
+  let reads = 0
   const api = mockApi({
-    [`GET ${PATH}`]: () => jsonResponse(follows),
+    [`GET ${PATH}`]: () => {
+      reads += 1
+      return jsonResponse(stored)
+    },
     [`GET ${PATH}/preview`]: () =>
       jsonResponse({
         databases: [
@@ -71,11 +76,12 @@ test('checks this environment first and saves only on request', async () => {
       }),
     [`PUT ${PATH}`]: async (request) => {
       changes.push(await request.json())
-      return jsonResponse({
+      stored = {
         enabled: true,
         login: 'environment',
         handing_over_service_ids: [4],
-      })
+      }
+      return jsonResponse(stored)
     },
   })
   const screen = renderCard('admin')
@@ -109,10 +115,13 @@ test('checks this environment first and saves only on request', async () => {
   await waitFor(() =>
     expect(screen.queryByText('You have unsaved changes')).toBeNull()
   )
+  // The saved answer is shown at once and read again.
+  await waitFor(() => expect(reads).toBe(2))
 })
 
 test('a poll that read the setting before the save does not undo it', async () => {
   let reads = 0
+  let stored: object = follows
   let answerPoll = () => {}
   const poll = new Promise<void>((resolve) => {
     answerPoll = resolve
@@ -120,15 +129,18 @@ test('a poll that read the setting before the save does not undo it', async () =
   mockApi({
     [`GET ${PATH}`]: async () => {
       reads += 1
-      if (reads > 1) await poll
-      return jsonResponse(follows)
+      const read = stored
+      if (reads === 2) await poll
+      return jsonResponse(read)
     },
-    [`PUT ${PATH}`]: () =>
-      jsonResponse({
+    [`PUT ${PATH}`]: () => {
+      stored = {
         enabled: true,
         login: 'environment',
         handing_over_service_ids: [],
-      }),
+      }
+      return jsonResponse(stored)
+    },
   })
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },

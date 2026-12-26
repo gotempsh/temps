@@ -61,6 +61,7 @@ export function EnvironmentPostgresLoginCard({
       // A poll still on its way may have read the setting before the save.
       await queryClient.cancelQueries({ queryKey: options.queryKey })
       queryClient.setQueryData(options.queryKey, updated)
+      void queryClient.invalidateQueries({ queryKey: options.queryKey })
       form.reset({ enabled: updated.enabled }, { keepDirtyValues: false })
       toast.success('Login setting saved. Redeploy to apply it.')
     },
