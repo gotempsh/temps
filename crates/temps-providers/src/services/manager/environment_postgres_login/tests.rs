@@ -863,6 +863,34 @@ async fn access_that_a_restored_backup_brings_back_is_ended_again() {
         assert_eq!(recorded().await, [(project, Some(own))]);
     }
     assert_eq!(fixture.settled().await, 1);
+
+    // The other way round, the project's login finds that of environment 20.
+    // Another environment's deployment leaves it alone while 20 exists.
+    let of_environment = [RecordedPostgresLogin {
+        id: own,
+        environment_id: Some(20),
+    }];
+    let still_in = [ProjectLoginAccess::role_name(own)];
+    for (deployed, deleted, expected) in [(21, false, 0), (20, false, 1), (21, true, 1)] {
+        fixture.sql("DELETE FROM postgres_login_handovers").await;
+        if deleted {
+            fixture
+                .sql("UPDATE environments SET deleted_at = now() WHERE id = 20")
+                .await;
+        }
+        fixture
+            .manager
+            .keep_postgres_login(
+                (4, deployed, "shop".into()),
+                project,
+                &of_environment,
+                &still_in,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(recorded().await.len(), expected, "{deployed} {deleted}");
+    }
 }
 
 /// PostgreSQL has one login in the other, for the whole server. Undoing the

@@ -586,6 +586,22 @@ impl ExternalServiceManager {
             .collect())
     }
 
+    /// The environment `login` belongs to, if that is another one than
+    /// `environment_id` and still exists.
+    async fn other_live_holder(
+        &self,
+        login: RecordedPostgresLogin,
+        environment_id: i32,
+    ) -> Result<Option<environments::Model>, ExternalServiceError> {
+        let Some(holder) = login.environment_id.filter(|id| *id != environment_id) else {
+            return Ok(None);
+        };
+        Ok(environments::Entity::find_by_id(holder)
+            .filter(environments::Column::DeletedAt.is_null())
+            .one(self.db.as_ref())
+            .await?)
+    }
+
     /// Refuse to take a database from the login of another environment that
     /// still exists: its containers depend on it, and only its own next
     /// deployment knows when they are gone.
@@ -596,14 +612,7 @@ impl ExternalServiceManager {
         database: &str,
         (project_id, environment_id): (i32, i32),
     ) -> Result<(), ExternalServiceError> {
-        let Some(holder) = previous.environment_id.filter(|id| *id != environment_id) else {
-            return Ok(());
-        };
-        let holder = environments::Entity::find_by_id(holder)
-            .filter(environments::Column::DeletedAt.is_null())
-            .one(self.db.as_ref())
-            .await?;
-        match holder {
+        match self.other_live_holder(previous, environment_id).await? {
             None => Ok(()),
             Some(holder) => Err(ExternalServiceError::InvalidDatabaseProvisioning {
                 service_id,
@@ -776,7 +785,8 @@ impl ExternalServiceManager {
     ///
     /// Without a record, no login should be in `login`. One of `still_in` that
     /// is came back with a backup from the time of a switch, and is recorded to
-    /// be ended like then.
+    /// be ended like then. That of another environment is left to its own next
+    /// deployment, because its containers may need it until then.
     async fn keep_postgres_login(
         &self,
         key: (i32, i32, String),
@@ -796,6 +806,10 @@ impl ExternalServiceManager {
                     || self
                         .logins_share_another_database(service_id, &database, sibling.id, login)
                         .await?
+                    || self
+                        .other_live_holder(*sibling, environment_id)
+                        .await?
+                        .is_some()
                 {
                     continue;
                 }

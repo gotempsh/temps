@@ -252,9 +252,9 @@ The running version keeps its access while the new one starts, so the switch cau
 
 Turning the setting off works the same way in the other direction: the next deployment uses the project's setting again, and no data is dropped. If that is the administrator login, the databases go back to the administrator once the old containers are gone.
 
-Before you downgrade Temps to a version without this setting, turn it off for every environment and redeploy. Then wait until no login is being handed over: `bunx @temps-sdk/cli projects get-environment-postgres-login 20 --project my-app --json` shows an empty `handing_over_service_ids` for each environment. An older version does not finish a handover. It also does not know these logins, and its deployments fail with a message that the database belongs to a different owner. The same goes for a database the project linked earlier and an environment's login still owns. If you still need it, link it again and complete the steps above before you downgrade. If that environment was deleted, first turn the setting on for the environment that uses the database now and redeploy it, so that it takes the database over.
+Before you downgrade Temps to a version without this setting, turn it off for every environment and redeploy. Then wait until no login is being handed over: `bunx @temps-sdk/cli projects get-environment-postgres-login 20 --project my-app --json` shows an empty `handing_over_service_ids` for each environment. An older version does not finish a handover. It also does not know these logins, and its deployments fail with a message that the database belongs to a different owner. The same goes for a database the project linked earlier and an environment's login still owns. If you still need it, link it again and complete the steps above before you downgrade. If that environment was deleted, turn on the project's login instead and redeploy, so that it takes the database over. An older version knows that login.
 
-If you restore a backup of the PostgreSQL service that was made during a switch, redeploy the environment. That ends the access of the previous login again.
+If you restore a backup of the PostgreSQL service that was made during a switch, redeploy the project's environments. That ends the access of the previous logins again.
 
 ---
 
