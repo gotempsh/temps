@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use sea_orm::DatabaseConnection;
+use sea_orm::{DatabaseConnection, DbErr};
 use temps_config::data_keys::{open_data_keys, probe, OpenedKeys, Unopened};
 use temps_config::key_provider_file::{KeyProviderFileError, KEY_PROVIDER_FILE};
 use temps_config::{try_installation_key, ConfigServiceError, InspectedSecret, KeyEvidence};
@@ -78,7 +78,7 @@ pub(super) async fn check(
             Ok(OpenedKeys {
                 opened: 0,
                 unopened,
-            }) if unopened.is_empty() => none_stored(db, &encryption).await,
+            }) if unopened.is_empty() => none_stored(try_installation_key(db, &encryption).await),
             Ok(opened) if opened.unopened.is_empty() => {
                 CheckResult::Pass(format!("{} stored, all open", opened.opened))
             }
@@ -96,18 +96,21 @@ pub(super) async fn check(
 }
 
 /// Before the first is stored, the secrets show whether the key is the right one.
-async fn none_stored(db: &DatabaseConnection, encryption: &EncryptionService) -> CheckResult {
-    match try_installation_key(db, encryption).await {
+fn none_stored(evidence: Result<KeyEvidence, DbErr>) -> CheckResult {
+    match evidence {
         Ok(KeyEvidence::OpensNone { columns }) => CheckResult::Warn(format!(
             "This server's encryption key opens none of the secrets in the database (tried in \
              {}). Put the original encryption_key file back",
             columns.join(", ")
         )),
-        Ok(KeyEvidence::NothingStored | KeyEvidence::Opens | KeyEvidence::CannotTell) => {
-            CheckResult::Info(
-                "None stored yet: `temps serve` stores the first when it starts".to_string(),
-            )
-        }
+        Ok(KeyEvidence::NothingStored | KeyEvidence::Opens) => CheckResult::Info(
+            "None stored yet: `temps serve` stores the first when it starts".to_string(),
+        ),
+        Ok(KeyEvidence::CannotTell) => CheckResult::Info(
+            "None stored yet. `temps serve` stores the first once a secret in the database shows \
+             that this server's encryption key is the right one: those there now do not"
+                .to_string(),
+        ),
         Err(error) => CheckResult::Info(format!(
             "None stored yet, and whether the encryption key opens the secrets in the database \
              could not be checked: {error}"
@@ -144,6 +147,18 @@ mod tests {
                 if text.contains(KEY_PROVIDER_FILE)),
             "{checks:?}"
         );
+    }
+
+    #[test]
+    fn a_first_data_key_is_only_promised_when_the_next_start_stores_it() {
+        let text = |evidence| match none_stored(Ok(evidence)) {
+            CheckResult::Info(text) => text,
+            other => panic!("{other:?}"),
+        };
+        for stores_it in [KeyEvidence::NothingStored, KeyEvidence::Opens] {
+            assert!(text(stores_it).ends_with("when it starts"));
+        }
+        assert!(text(KeyEvidence::CannotTell).contains("once a secret"));
     }
 
     #[tokio::test]
