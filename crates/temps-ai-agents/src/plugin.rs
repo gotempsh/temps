@@ -1096,6 +1096,13 @@ impl TempsPlugin for AgentsPlugin {
                     updated,
                     "Encrypted legacy inline agent MCP and custom-tool configurations"
                 ),
+                // Without its keys the server still has to start, because that is
+                // how an administrator gets in (--start-with-unopened-data-keys).
+                // The values stay as they are until a start with the keys.
+                Err(crate::error::AgentError::EncryptionError { message }) => tracing::error!(
+                    error = message,
+                    "Legacy inline agent credentials could not be encrypted"
+                ),
                 Err(error) => {
                     return Err(PluginError::InitializationFailed(format!(
                         "agents: failed to encrypt legacy inline agent credentials: {}",
@@ -1133,6 +1140,13 @@ impl TempsPlugin for AgentsPlugin {
                 Ok(updated) => tracing::info!(
                     updated,
                     "Encrypted legacy MCP environment and header credentials"
+                ),
+                // Without its keys the server still has to start, because that is
+                // how an administrator gets in (--start-with-unopened-data-keys).
+                // The values stay as they are until a start with the keys.
+                Err(crate::error::AgentError::EncryptionError { message }) => tracing::error!(
+                    error = message,
+                    "Legacy MCP credentials could not be encrypted"
                 ),
                 Err(error) => {
                     return Err(PluginError::InitializationFailed(format!(

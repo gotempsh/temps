@@ -25,6 +25,12 @@ pub struct Model {
     pub resealed: i64,
     /// Rows left as they are, because a value in them opens with no key.
     pub unreadable: i64,
+    /// The primary keys of the first of them, as a JSON array of texts.
+    #[sea_orm(column_type = "JsonBinary")]
+    pub unreadable_rows: serde_json::Value,
+    /// The column holds sealed values and is on no list, so nobody seals them
+    /// again. A document can be on the list and hold one in another field.
+    pub unregistered: bool,
     pub finished_at: Option<DBDateTime>,
     pub updated_at: DBDateTime,
 }

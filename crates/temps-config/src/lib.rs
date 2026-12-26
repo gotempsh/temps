@@ -25,6 +25,8 @@ pub mod reencryption;
 mod retention;
 mod service;
 pub mod settings_guard;
+pub mod stored_values_check;
+pub mod unregistered_values;
 pub mod vault_key_provider;
 
 pub use app_settings::{

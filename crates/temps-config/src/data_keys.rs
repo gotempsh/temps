@@ -17,6 +17,8 @@
 //! every value the closed key sealed, without anybody having asked for that. An
 //! administrator can ask for it ([`Unopened::Report`]).
 
+pub mod start;
+
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::Arc;
@@ -25,8 +27,7 @@ use std::time::Duration;
 use crate::installation_key_check::{try_installation_key, KeyEvidence};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction, DbErr,
-    EntityTrait, FromQueryResult, QueryFilter, QueryOrder, QuerySelect, Set, Statement,
-    TransactionTrait,
+    EntityTrait, FromQueryResult, QueryFilter, QuerySelect, Set, Statement, TransactionTrait,
 };
 use temps_core::data_keys::{DataKey, KeyId, KeyPurpose};
 use temps_core::key_provider::{
@@ -38,6 +39,9 @@ use tracing::{error, info, warn};
 
 /// How soon a process opens a key another one added.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How long it waits when a value named a key it has not opened.
+const REFRESH_WHEN_MISSING: Duration = Duration::from_secs(5);
 
 /// How long after a sealing key is stored the first value is sealed with it:
 /// several refreshes of a slow process.
@@ -121,6 +125,13 @@ pub enum DataKeyError {
          stored values encrypted with that one cannot be read"
     )]
     OtherInstallationKey { key_ref: KeyRef },
+
+    #[error(
+        "this installation encrypts with data keys, and none is active for {purpose}: a row of \
+         encryption_data_keys was removed or its active_from was cleared. Restore it from a \
+         backup; nothing goes back to the installation key"
+    )]
+    NoActiveKey { purpose: &'static str },
 }
 
 fn database(operation: &'static str) -> impl Fn(DbErr) -> DataKeyError {
@@ -139,7 +150,8 @@ impl DataKeyError {
             | Self::NotProtected { .. }
             | Self::NotMoved { .. }
             | Self::InstallationKeyNotRecorded { .. }
-            | Self::OtherInstallationKey { .. } => None,
+            | Self::OtherInstallationKey { .. }
+            | Self::NoActiveKey { .. } => None,
         }
     }
 
@@ -150,7 +162,8 @@ impl DataKeyError {
             Self::Unwrap { .. }
             | Self::DifferentKey { .. }
             | Self::NotProtected { .. }
-            | Self::OtherInstallationKey { .. } => true,
+            | Self::OtherInstallationKey { .. }
+            | Self::NoActiveKey { .. } => true,
             Self::Database { .. }
             | Self::Create { .. }
             | Self::NoInstallationId
@@ -175,6 +188,8 @@ pub enum Unopened {
 struct StoredKeys {
     installation: InstallationId,
     keys: Vec<StoredKey>,
+    /// Every new value is sealed with a data key.
+    sealing: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,7 +214,8 @@ struct KeyRow {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OpenedKeys {
     pub opened: usize,
-    /// Ids of keys that are stored and did not open here.
+    /// Ids of keys that are stored and did not open here, and the purposes no key
+    /// is active for although one has to be.
     pub unopened: Vec<String>,
 }
 
@@ -239,7 +255,7 @@ impl DataKeys {
     /// releases before data keys cannot read what they seal.
     pub async fn ensure_derivation_key(&self) -> Result<(), DataKeyError> {
         let purpose = KeyPurpose::Derivation;
-        if self.is_recorded().await? {
+        if self.is_recorded(self.db.as_ref()).await? {
             return Ok(());
         }
         refuse_unasked_move(self.db.as_ref(), self.provider.as_ref()).await?;
@@ -305,46 +321,90 @@ impl DataKeys {
     /// `delay` gives every running process the time to open the keys before the
     /// first value names one: [`SEALING_DELAY`].
     ///
-    /// Refused until the installation key is recorded: with the wrong key file
-    /// in place the new keys would be wrapped with the wrong key.
+    /// Refused unless the installation key of this process and its provider open
+    /// the stored derivation key: with the wrong key file in place the new keys
+    /// would be wrapped with the wrong key.
     pub async fn start_sealing(&self, delay: Duration) -> Result<bool, DataKeyError> {
-        if self.is_sealing(self.db.as_ref()).await? {
-            return Ok(false);
+        let started: Option<()> = self
+            .start_sealing_and(delay, |_, _| Box::pin(async { Ok::<_, DataKeyError>(()) }))
+            .await?;
+        Ok(started.is_some())
+    }
+
+    /// [`Self::start_sealing`], with what `record` writes in the same transaction:
+    /// it gets the moment from which on data keys seal, and both are stored or
+    /// neither is. `None` when the installation had started already.
+    pub(crate) async fn start_sealing_and<T, E, R>(
+        &self,
+        delay: Duration,
+        record: R,
+    ) -> Result<Option<T>, E>
+    where
+        E: From<DataKeyError>,
+        R: for<'t> FnOnce(
+            temps_core::DBDateTime,
+            &'t DatabaseTransaction,
+        ) -> futures::future::BoxFuture<'t, Result<T, E>>,
+    {
+        if self.sealing_from().await?.is_some() {
+            return Ok(None);
         }
-        if !self.is_recorded().await? {
-            return Err(DataKeyError::InstallationKeyNotRecorded {
-                key_ref: self.encryption.local_key_provider().key_ref().clone(),
-            });
-        }
+        self.require_own_keys(self.db.as_ref()).await?;
         let keys = self.new_sealing_keys(delay).await?;
         let transaction = self.db.begin().await.map_err(database("storing"))?;
         lock_installation(&transaction).await?;
-        let started = !self.is_sealing(&transaction).await?;
-        if started {
-            insert(&transaction, keys).await?;
+        if sealing_from(&transaction).await?.is_some() {
+            transaction.rollback().await.map_err(database("reading"))?;
+            return Ok(None);
         }
+        // Again, on what is stored now.
+        self.require_installation_key(&transaction).await?;
+        insert(&transaction, keys).await?;
+        let from = sealing_from(&transaction)
+            .await?
+            .ok_or(DataKeyError::NoInstallationId)?;
+        let recorded = record(from, &transaction).await?;
         transaction.commit().await.map_err(database("storing"))?;
-        Ok(started)
+        Ok(Some(recorded))
     }
 
-    /// Whether the installation key is stored as the derivation key.
-    async fn is_recorded(&self) -> Result<bool, DataKeyError> {
-        Ok(encryption_data_keys::Entity::find()
-            .filter(encryption_data_keys::Column::Purpose.eq(KeyPurpose::Derivation.as_str()))
-            .one(self.db.as_ref())
-            .await
-            .map_err(database("reading"))?
-            .is_some())
+    /// Refuse unless this process has the keys of this installation: its
+    /// installation key and, when it is another one, its provider's.
+    pub(crate) async fn require_own_keys(
+        &self,
+        db: &impl ConnectionTrait,
+    ) -> Result<(), DataKeyError> {
+        self.require_installation_key(db).await?;
+        if !self.provider.key_ref().is_local() {
+            opens_derivation_key(db, self.provider.as_ref()).await?;
+        }
+        Ok(())
     }
 
-    /// Whether there is a data key for new values, active or about to be.
-    async fn is_sealing(&self, db: &impl ConnectionTrait) -> Result<bool, DataKeyError> {
-        Ok(encryption_data_keys::Entity::find()
-            .filter(encryption_data_keys::Column::ActiveFrom.is_not_null())
-            .one(db)
-            .await
-            .map_err(database("reading"))?
-            .is_some())
+    /// Refuse unless the installation key opens the stored derivation key. That
+    /// one is stored says nothing: with the wrong key file, somebody can start the
+    /// server all the same ([`Unopened::Report`]).
+    async fn require_installation_key(
+        &self,
+        db: &impl ConnectionTrait,
+    ) -> Result<(), DataKeyError> {
+        let local = self.encryption.local_key_provider();
+        if !self.is_recorded(db).await? {
+            return Err(DataKeyError::InstallationKeyNotRecorded {
+                key_ref: local.key_ref().clone(),
+            });
+        }
+        match opens_derivation_key(db, &local).await {
+            Err(error) if error.is_unopened_key() => Err(DataKeyError::OtherInstallationKey {
+                key_ref: local.key_ref().clone(),
+            }),
+            answer => answer,
+        }
+    }
+
+    /// Whether an installation key is stored as the derivation key.
+    async fn is_recorded(&self, db: &impl ConnectionTrait) -> Result<bool, DataKeyError> {
+        Ok(derivation_key(db).await?.is_some())
     }
 
     async fn new_sealing_keys(&self, delay: Duration) -> Result<Vec<NewKey>, DataKeyError> {
@@ -376,7 +436,8 @@ impl DataKeys {
             purpose: purpose.as_str(),
             source,
         })?;
-        let binding = KeyBinding::new(installation_id(&self.db).await?, id.clone(), purpose);
+        let installation = installation_id(self.db.as_ref()).await?;
+        let binding = KeyBinding::new(installation, id.clone(), purpose);
         let local = self.encryption.local_key_provider();
         let mut wraps = vec![(local.key_ref().clone(), wrap(&local, &key, &binding).await?)];
         if self.provider.key_ref() != local.key_ref() {
@@ -401,13 +462,7 @@ impl DataKeys {
     /// From when on new values are sealed with data keys; `None` while the
     /// installation key seals them.
     pub async fn sealing_from(&self) -> Result<Option<temps_core::DBDateTime>, DataKeyError> {
-        Ok(encryption_data_keys::Entity::find()
-            .filter(encryption_data_keys::Column::ActiveFrom.is_not_null())
-            .order_by_asc(encryption_data_keys::Column::ActiveFrom)
-            .one(self.db.as_ref())
-            .await
-            .map_err(database("reading"))?
-            .and_then(|key| key.active_from))
+        sealing_from(self.db.as_ref()).await
     }
 
     /// Open every stored key that is not open yet and hand it to the encryption
@@ -424,7 +479,16 @@ impl DataKeys {
         let mut interval = tokio::time::interval(REFRESH_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            interval.tick().await;
+            // A value that names a key this process has not opened does not wait
+            // for the interval, but a value nobody can open does not make it ask
+            // all the time either.
+            tokio::select! {
+                _ = interval.tick() => {}
+                () = async {
+                    self.encryption.data_key_missing().await;
+                    tokio::time::sleep(REFRESH_WHEN_MISSING).await;
+                } => {}
+            }
             match stored(self.db.as_ref(), self.provider.key_ref()).await {
                 Ok(Some(stored)) => {
                     let (result, failures) =
@@ -468,7 +532,77 @@ async fn lock_installation(transaction: &DatabaseTransaction) -> Result<(), Data
         .ok_or(DataKeyError::NoInstallationId)
 }
 
+/// The stored derivation key.
+async fn derivation_key(
+    db: &impl ConnectionTrait,
+) -> Result<Option<encryption_data_keys::Model>, DataKeyError> {
+    encryption_data_keys::Entity::find()
+        .filter(encryption_data_keys::Column::Purpose.eq(KeyPurpose::Derivation.as_str()))
+        .one(db)
+        .await
+        .map_err(database("reading"))
+}
+
+/// Fails unless `provider` opens the stored derivation key.
+async fn opens_derivation_key(
+    db: &impl ConnectionTrait,
+    provider: &dyn KeyProvider,
+) -> Result<(), DataKeyError> {
+    let Some(key) = derivation_key(db).await? else {
+        return Err(DataKeyError::NoActiveKey {
+            purpose: KeyPurpose::Derivation.as_str(),
+        });
+    };
+    let id = KeyId::parse(&key.id).ok_or(DataKeyError::NoInstallationId)?;
+    let wrap = encryption_data_key_wraps::Entity::find_by_id((
+        key.id.clone(),
+        provider.key_ref().to_string(),
+    ))
+    .one(db)
+    .await
+    .map_err(database("reading the wraps of"))?
+    .ok_or_else(|| DataKeyError::NotProtected {
+        key_id: id.clone(),
+        purpose: KeyPurpose::Derivation.as_str(),
+        key_ref: provider.key_ref().clone(),
+    })?;
+    let binding = KeyBinding::new(installation_id(db).await?, id, KeyPurpose::Derivation);
+    let wrapped = WrappedKey::new(wrap.wrapped_key);
+    unwrap(provider, &wrapped, &key.check_value, &binding)
+        .await
+        .map(|_| ())
+}
+
+/// From when on this installation seals with data keys. Kept apart from the
+/// keys, so that losing one does not look like not having started.
+async fn sealing_from(
+    db: &impl ConnectionTrait,
+) -> Result<Option<temps_core::DBDateTime>, DataKeyError> {
+    encryption_installation::Entity::find_by_id(encryption_installation::ROW_ID)
+        .select_only()
+        .column(encryption_installation::Column::SealingFrom)
+        .into_tuple::<Option<temps_core::DBDateTime>>()
+        .one(db)
+        .await
+        .map_err(database("reading"))?
+        .ok_or(DataKeyError::NoInstallationId)
+}
+
 async fn insert(transaction: &DatabaseTransaction, keys: Vec<NewKey>) -> Result<(), DataKeyError> {
+    if let Some(delay) = keys.iter().filter_map(|key| key.active_in).max() {
+        transaction
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE encryption_installation \
+                 SET sealing_from = now() + make_interval(secs => $2) WHERE id = $1",
+                [
+                    encryption_installation::ROW_ID.into(),
+                    delay.as_secs_f64().into(),
+                ],
+            ))
+            .await
+            .map_err(database("storing"))?;
+    }
     for key in keys {
         // The database's clock, which also decides when the key is active.
         transaction
@@ -534,8 +668,8 @@ pub async fn open_data_keys(
 /// The failure when this process has another installation's key file. A named
 /// provider opens the data keys without it, but not the values it sealed.
 ///
-/// The keys are wrapped by the installation key too, which says which one it
-/// was. Without such a wrap nothing needs the file any more.
+/// The derivation key is wrapped by the installation key too, which says which
+/// one it was. Without such a wrap nothing needs the file any more.
 async fn check_installation_key(
     db: &DatabaseConnection,
     encryption: &EncryptionService,
@@ -546,10 +680,13 @@ async fn check_installation_key(
         // Opening the keys was the check.
         return Ok(None);
     }
+    let Some(derivation) = derivation_key(db).await? else {
+        return Ok(None);
+    };
     let known: Vec<String> = encryption_data_key_wraps::Entity::find()
         .select_only()
         .column(encryption_data_key_wraps::Column::KeyRef)
-        .distinct()
+        .filter(encryption_data_key_wraps::Column::DataKeyId.eq(derivation.id))
         .filter(encryption_data_key_wraps::Column::KeyRef.starts_with("local:"))
         .into_tuple()
         .all(db)
@@ -637,7 +774,7 @@ async fn is_migrated(db: &DatabaseConnection) -> Result<bool, DbErr> {
 }
 
 /// Read before the migrations run, so only this column is there for sure.
-async fn installation_id(db: &DatabaseConnection) -> Result<InstallationId, DataKeyError> {
+async fn installation_id(db: &impl ConnectionTrait) -> Result<InstallationId, DataKeyError> {
     encryption_installation::Entity::find_by_id(encryption_installation::ROW_ID)
         .select_only()
         .column(encryption_installation::Column::InstallationId)
@@ -669,7 +806,18 @@ async fn stored(
     .all(db)
     .await
     .map_err(database("reading"))?;
-    if keys.is_empty() {
+    let sealing = db
+        .query_one(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT COALESCE((to_jsonb(i) ->> 'sealing_from')::timestamptz <= now(), false) \
+                    AS sealing \
+             FROM encryption_installation i WHERE id = $1",
+            [encryption_installation::ROW_ID.into()],
+        ))
+        .await
+        .and_then(|row| row.map_or(Ok(false), |row| row.try_get("", "sealing")))
+        .map_err(database("reading"))?;
+    if keys.is_empty() && !sealing {
         return Ok(None);
     }
     let mut wraps: HashMap<String, String> = encryption_data_key_wraps::Entity::find()
@@ -682,6 +830,7 @@ async fn stored(
         .collect();
     Ok(Some(StoredKeys {
         installation: installation_id(db).await?,
+        sealing,
         keys: keys
             .into_iter()
             .map(|key| StoredKey {
@@ -826,6 +975,22 @@ async fn open_missing(
         if ring.active(purpose) != Some(&id) {
             ring.activate(purpose, id);
             added = true;
+        }
+    }
+    if stored.sealing {
+        if !ring.requires_data_keys() {
+            ring.require_data_keys();
+            added = true;
+        }
+        for purpose in KeyPurpose::ALL {
+            if purpose != KeyPurpose::Derivation && ring.active(purpose).is_none() {
+                failures.push(DataKeyError::NoActiveKey {
+                    purpose: purpose.as_str(),
+                });
+                result
+                    .unopened
+                    .push(format!("the active one for {}", purpose.as_str()));
+            }
         }
     }
     if added {

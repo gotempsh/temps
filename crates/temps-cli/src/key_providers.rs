@@ -221,7 +221,9 @@ impl ServerKeys {
         let server = self.server;
         let is_the_key_file = self.chosen.name() == temps_core::key_provider::LOCAL_KEY_PROVIDER
             || matches!(error, DataKeyError::OtherInstallationKey { .. });
-        let fix = if is_the_key_file {
+        let fix = if let DataKeyError::NoActiveKey { .. } = error {
+            "Restore the table encryption_data_keys from a database backup.".to_string()
+        } else if is_the_key_file {
             "Put the original encryption_key file back, or point TEMPS_DATA_DIR at the data \
              directory that has it. A control plane backup carries the key: restore it with \
              `temps backup restore`."

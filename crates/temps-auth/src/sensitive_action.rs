@@ -96,6 +96,11 @@ pub const STEP_UP_TTL_MINUTES: i64 = 5;
 ///   one. It keeps everything else its permissions allow, and an API key may
 ///   still rotate itself.
 ///
+/// # Always a person with a second factor
+///
+/// Sealing the stored secrets with data keys ([`SensitiveAction::UseDataKeys`])
+/// cannot be undone, so it needs both whatever the settings say.
+///
 /// # Operators who want the stricter posture
 ///
 /// `AppSettings::require_mfa_for_admins` covers both sign-in paths: a
@@ -172,6 +177,28 @@ impl SensitiveActionAuthorizer for DefaultSensitiveActionAuthorizer {
     ) -> Result<SensitiveActionDecision, SensitiveActionAuthorizationError> {
         match action_assurance(action) {
             ActionAssurance::StepUp => {}
+            ActionAssurance::PersonWithSecondFactor => match principal {
+                SensitiveActionPrincipal::UserSession {
+                    mfa_enabled: true, ..
+                } => {}
+                SensitiveActionPrincipal::UserSession {
+                    mfa_enabled: false, ..
+                } => {
+                    return Ok(SensitiveActionDecision::RequireVerification {
+                        mfa_setup_required: true,
+                    });
+                }
+                SensitiveActionPrincipal::ApiKey { .. }
+                | SensitiveActionPrincipal::CliToken { .. }
+                | SensitiveActionPrincipal::DeploymentToken { .. }
+                | SensitiveActionPrincipal::Unattended { .. } => {
+                    return Ok(SensitiveActionDecision::Deny {
+                        reason: "it cannot be undone, so it needs a person signed in to the \
+                                 console with a second factor, not a key or a token"
+                            .to_string(),
+                    });
+                }
+            },
             ActionAssurance::SecondPerson => {
                 if self.approvals_on(action).await? {
                     return Ok(SensitiveActionDecision::RequireApproval);
@@ -366,6 +393,10 @@ enum ActionAssurance {
     /// account, which could then be the second person. While approvals are
     /// off it is [`StepUp`](Self::StepUp), as it always was.
     SecondPersonElseStepUp,
+    /// [`StepUp`](Self::StepUp), whatever the settings say: a person who has no
+    /// second factor sets one up first, and a machine credential is refused. For
+    /// what nobody can undo.
+    PersonWithSecondFactor,
     /// [`StepUp`](Self::StepUp) for the account's own browser session. While
     /// approvals are on, a machine credential is refused.
     StepUpInPerson,
@@ -379,7 +410,7 @@ pub(crate) fn may_need_second_person(
     principal: &SensitiveActionPrincipal,
 ) -> bool {
     match action_assurance(action) {
-        ActionAssurance::StepUp => false,
+        ActionAssurance::StepUp | ActionAssurance::PersonWithSecondFactor => false,
         ActionAssurance::SecondPerson | ActionAssurance::SecondPersonElseStepUp => true,
         ActionAssurance::StepUpInPerson => is_machine_credential(principal),
     }
@@ -417,7 +448,6 @@ fn action_assurance(action: &SensitiveAction) -> ActionAssurance {
         | SensitiveAction::ChangeClusterNetworkId
         | SensitiveAction::EvictNodeSandboxes { .. }
         | SensitiveAction::RotateClusterCa
-        | SensitiveAction::UseDataKeys
         | SensitiveAction::RestoreExternalService { .. }
         | SensitiveAction::ReplaceServiceDatabase { .. }
         | SensitiveAction::DeleteBackup { .. }
@@ -445,6 +475,7 @@ fn action_assurance(action: &SensitiveAction) -> ActionAssurance {
         | SensitiveAction::ChangeTailnetPrincipals { .. }
         | SensitiveAction::PublishEnvironmentHosts { .. }
         | SensitiveAction::AllowContainerCapabilities { .. } => ActionAssurance::StepUp,
+        SensitiveAction::UseDataKeys => ActionAssurance::PersonWithSecondFactor,
         SensitiveAction::CreateOidcProvider
         | SensitiveAction::UpdateOidcProvider { .. }
         | SensitiveAction::CreateOidcRoleMapping { .. }
@@ -676,7 +707,7 @@ mod tests {
         }
     }
 
-    fn authorizer_with_sessions(
+    pub(super) fn authorizer_with_sessions(
         sessions: Vec<temps_entities::sessions::Model>,
     ) -> DefaultSensitiveActionAuthorizer {
         let db = MockDatabase::new(DatabaseBackend::Postgres)

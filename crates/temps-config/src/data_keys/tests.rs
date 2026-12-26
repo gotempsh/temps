@@ -652,6 +652,47 @@ async fn an_open_key_stays_open_when_the_provider_stops_answering() {
     assert_eq!(encryption.decrypt(&sealed).unwrap(), b"private key");
 }
 
+/// A process that was already running learns of a key when a value names it, and
+/// does not wait for the next minute.
+#[tokio::test]
+async fn a_value_with_a_key_not_opened_yet_opens_soon() {
+    let Some(database) = migrated().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let writer = service(KEY);
+    let writing = local_keys(db.clone(), writer.clone());
+    writing.ensure_derivation_key().await.unwrap();
+    let reader = service(KEY);
+    let running = tokio::spawn(Arc::new(local_keys(db.clone(), reader.clone())).keep_open());
+    let known = writer.encrypt_string("before").unwrap();
+    let opens = |value: String, limit: Duration| {
+        let reader = reader.clone();
+        async move {
+            let opened = async {
+                while reader.decrypt(&value).is_err() {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            };
+            tokio::time::timeout(limit, opened).await.is_ok()
+        }
+    };
+    assert!(opens(known, Duration::from_secs(20)).await, "at its start");
+
+    let key = DataKey::generate().unwrap();
+    let provider = writer.local_key_provider();
+    store(&db, &provider, "later", KeyPurpose::Certificates, &key).await;
+    writing.open(Unopened::Refuse).await.unwrap();
+    let id = KeyId::parse("later").unwrap();
+    let sealed = writer.encrypt_with_data_key(&id, b"new").unwrap();
+    assert!(reader.decrypt(&sealed).is_err());
+    assert!(
+        opens(sealed, REFRESH_WHEN_MISSING + Duration::from_secs(20)).await,
+        "long before the next regular look"
+    );
+    running.abort();
+}
+
 #[tokio::test]
 async fn a_key_wrapped_for_another_installation_does_not_open() {
     let Some(database) = migrated().await else {
@@ -814,8 +855,10 @@ async fn the_keys_of_the_release_before_open_before_its_database_is_migrated() {
         .expect("the keys are stored");
     for statement in [
         "DROP TABLE encryption_progress",
-        "ALTER TABLE encryption_installation \
-         DROP COLUMN reencryption_pass, DROP COLUMN reencrypted_at",
+        "ALTER TABLE encryption_installation DROP COLUMN sealing_from, \
+         DROP COLUMN reencryption_pass, DROP COLUMN reencryption_checked_pass, \
+         DROP COLUMN reencrypted_at, DROP COLUMN checked_at, \
+         DROP COLUMN old_format_found, DROP COLUMN old_format_found_at",
         "ALTER TABLE encryption_data_keys DROP COLUMN active_from",
     ] {
         database
@@ -830,4 +873,134 @@ async fn the_keys_of_the_release_before_open_before_its_database_is_migrated() {
         .expect("the keys open");
     assert_eq!(opened.opened, KEYS);
     assert_eq!(encryption.derive_subkey(DOMAIN), derived);
+}
+
+/// Somebody starts the server with the wrong key file because its keys do not
+/// open, and then starts data keys. They would be wrapped with the wrong key, and
+/// the right one would not open them.
+#[tokio::test]
+async fn data_keys_are_not_started_with_the_wrong_key_file() {
+    let Some(database) = migrated().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let right = service(KEY);
+    // An installation in use, whose key is recorded.
+    encryption_data_keys::Entity::delete_many()
+        .exec(db.as_ref())
+        .await
+        .unwrap();
+    store(
+        db.as_ref(),
+        &right.local_key_provider(),
+        "d1",
+        KeyPurpose::Derivation,
+        &right.original_derivation_key(),
+    )
+    .await;
+    let count = || async {
+        encryption_data_keys::Entity::find()
+            .count(db.as_ref())
+            .await
+            .unwrap()
+    };
+    let wrong = local_keys(db.clone(), service(OTHER_KEY));
+    wrong
+        .open(Unopened::Report)
+        .await
+        .expect("an administrator can start it anyway");
+    assert!(matches!(
+        wrong.start_sealing(Duration::ZERO).await,
+        Err(DataKeyError::OtherInstallationKey { .. })
+    ));
+    // Behind a provider that opens the derivation key it is refused as well.
+    let provider = Example::new();
+    let binding = KeyBinding::new(
+        installation_id(db.as_ref()).await.unwrap(),
+        KeyId::parse("d1").unwrap(),
+        KeyPurpose::Derivation,
+    );
+    let wrapped = provider
+        .wrap(&right.original_derivation_key(), &binding)
+        .await
+        .unwrap();
+    encryption_data_key_wraps::Entity::insert(encryption_data_key_wraps::ActiveModel {
+        data_key_id: Set("d1".to_string()),
+        key_ref: Set(provider.key_ref().to_string()),
+        wrapped_key: Set(wrapped.as_str().to_string()),
+        created_at: Set(chrono::Utc::now()),
+    })
+    .exec_without_returning(db.as_ref())
+    .await
+    .unwrap();
+    let behind = DataKeys::new(db.clone(), service(OTHER_KEY), provider.clone());
+    assert!(matches!(
+        behind.start_sealing(Duration::ZERO).await,
+        Err(DataKeyError::OtherInstallationKey { .. })
+    ));
+    // And so is a provider that does not open it, with the right key file.
+    provider.answers(Answer::OtherKey);
+    let other = DataKeys::new(db.clone(), right.clone(), provider);
+    assert!(matches!(
+        other.start_sealing(Duration::ZERO).await,
+        Err(DataKeyError::DifferentKey { .. })
+    ));
+    assert_eq!(count().await, 1);
+    assert_eq!(other.sealing_from().await.unwrap(), None);
+
+    assert!(local_keys(db.clone(), right)
+        .start_sealing(Duration::ZERO)
+        .await
+        .unwrap());
+    assert_eq!(count().await, KEYS as u64);
+}
+
+/// Once an installation seals with data keys, one that is gone or not active any
+/// more is an error: going back to the installation key would undo the protection
+/// without a word.
+#[tokio::test]
+async fn a_missing_active_key_stops_the_start_and_seals_nothing() {
+    let Some(database) = migrated().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    local_keys(db.clone(), service(KEY))
+        .ensure_derivation_key()
+        .await
+        .expect("a new installation seals with data keys");
+    let run = |statement: &'static str| {
+        let db = db.clone();
+        async move { db.execute_unprepared(statement).await.unwrap() }
+    };
+    run("CREATE TABLE kept AS SELECT * FROM encryption_data_keys").await;
+    for change in [
+        "UPDATE encryption_data_keys SET active_from = NULL WHERE purpose = 'certificates'",
+        "DELETE FROM encryption_data_keys WHERE purpose = 'certificates'",
+        "DELETE FROM encryption_data_keys",
+    ] {
+        run(change).await;
+        let encryption = service(KEY);
+        let keys = local_keys(db.clone(), encryption.clone());
+        let error = keys.open(Unopened::Refuse).await.expect_err(change);
+        assert!(
+            matches!(
+                error,
+                DataKeyError::NoActiveKey {
+                    purpose: "certificates"
+                }
+            ),
+            "{change}: {error}"
+        );
+        assert!(error.is_unopened_key());
+        // An administrator can start it anyway, and then nothing is sealed with
+        // the installation key.
+        let opened = keys.open(Unopened::Report).await.expect("it goes on");
+        assert!(!opened.unopened.is_empty());
+        assert!(matches!(
+            encryption.encrypt_string_in("domains.private_key", "x"),
+            Err(EncryptionError::NoActiveDataKey { .. })
+        ));
+        // Nor can it be started a second time.
+        assert!(!keys.start_sealing(Duration::ZERO).await.unwrap());
+    }
 }

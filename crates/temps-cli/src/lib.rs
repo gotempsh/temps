@@ -305,6 +305,22 @@ pub fn register_key_provider(
     key_providers::register(factory)
 }
 
+/// Add the encrypted columns of tables this program has and core does not. Temps
+/// then seals their values with data keys, opens them in its check of the stored
+/// secrets, and does not call its work finished before they are done.
+///
+/// Every command that opens the server's secrets needs them, not only `serve`,
+/// and the values are visited before plugins exist. Call this before
+/// [`dispatch`] or [`run`]. Seal the values with
+/// [`EncryptionService::encrypt_in`](temps_core::EncryptionService::encrypt_in),
+/// and test with [`temps_config::stored_values_check::misfits`] that the columns
+/// are in the migrated schema.
+pub fn register_encrypted_columns(
+    columns: &'static [temps_core::stored_encryption::EncryptedColumn],
+) -> Result<(), temps_core::stored_encryption::RegisterColumnError> {
+    temps_core::stored_encryption::register(columns)
+}
+
 /// Dispatch the parsed CLI. `extra_plugins` is forwarded to `temps serve`
 /// only; every other subcommand ignores it (they have no plugin lifecycle).
 pub fn dispatch(

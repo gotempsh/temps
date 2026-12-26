@@ -239,7 +239,7 @@ impl TempsPlugin for ConfigPlugin {
                 Arc::new(crate::encryption::EncryptionHandlerState {
                     db: db.clone(),
                     data_keys,
-                    audit_service: audit_service.clone(),
+                    audit_service: context.require_service::<temps_audit::AuditService>(),
                     sensitive_action_authorizer: sensitive_action_authorizer.clone(),
                 })
             });

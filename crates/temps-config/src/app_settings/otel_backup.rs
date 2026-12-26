@@ -279,7 +279,7 @@ fn resolve_credential(
     match (submitted, clear) {
         // A real value wins over a stale clear flag from a form that sent both.
         (Some(plaintext), _) => encryption
-            .encrypt_string(&plaintext)
+            .encrypt_string_in("settings.data/otel_ingest", &plaintext)
             .map(Some)
             .map_err(|e| OtelIngestSettingsError::EncryptCredential {
                 field,

@@ -867,6 +867,7 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
         "the node platform's own platform lifecycle and trust root; operator only",
         &[
             "check_for_update",
+            "check_stored_secrets",
             "disconnect_cloud",
             "enroll_cloud",
             "generate_join_token",

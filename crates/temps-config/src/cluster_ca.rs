@@ -79,10 +79,7 @@ pub async fn ensure_cluster_ca(
     let generated = temps_core::node_pki::generate_cluster_ca()
         .map_err(|error| ClusterCaError::Pki(error.to_string()))?;
     let encrypted_key = encryption_service
-        .encrypt_for(
-            temps_core::data_keys::KeyPurpose::Certificates,
-            generated.key_pem.as_bytes(),
-        )
+        .encrypt_in("settings.data/multi_node", generated.key_pem.as_bytes())
         .map_err(|error| ClusterCaError::Encryption(error.to_string()))?;
     let (cert_pem, encrypted_key) = config_service
         .initialize_cluster_ca_material(generated.cert_pem, encrypted_key)
@@ -103,10 +100,7 @@ pub async fn rotate_cluster_ca(
     let generated = temps_core::node_pki::generate_cluster_ca()
         .map_err(|error| ClusterCaError::Pki(error.to_string()))?;
     let encrypted_key = encryption_service
-        .encrypt_for(
-            temps_core::data_keys::KeyPurpose::Certificates,
-            generated.key_pem.as_bytes(),
-        )
+        .encrypt_in("settings.data/multi_node", generated.key_pem.as_bytes())
         .map_err(|error| ClusterCaError::Encryption(error.to_string()))?;
     let result = config_service
         .rotate_cluster_ca_material(
