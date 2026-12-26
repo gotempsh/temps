@@ -328,3 +328,30 @@ async fn a_worker_whose_agent_reports_no_limit_still_records_usage() {
     assert_eq!(polled[0].cpu_utilization_percent(), None);
     assert!(baselines.contains_key("postgres-orders"));
 }
+
+/// A new /dev/shm size needs a new container, which Temps does not make on a
+/// worker. The refusal used to say only "recreate it on that node", which
+/// loses a PostgreSQL database whose data is not on the service's volume.
+#[test]
+fn a_worker_postgres_is_not_to_be_recreated_before_its_data_is_found() {
+    let mut service = worker_postgres();
+    let reason = worker_recreate_reason(&service, ContainerRecreate::SHM_SIZE.what);
+    assert!(
+        reason.contains("only a new container applies the new shm size"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("Do not stop, recreate or remove the container before"),
+        "{reason}"
+    );
+    assert!(reason.contains("SHOW data_directory;"), "{reason}");
+    assert!(reason.contains("restore it into a new service"), "{reason}");
+    assert!(!reason.contains("recreate it on that node"), "{reason}");
+
+    // Other engines keep their data on the volume on a worker too.
+    service.service_type = "redis".to_string();
+    assert_eq!(
+        worker_recreate_reason(&service, ContainerRecreate::SHM_SIZE.what),
+        "Service 11 runs on a remote node; recreate it on that node to apply the new shm size"
+    );
+}
