@@ -963,28 +963,14 @@ impl WorkflowPlanner {
                         }
                     },
                 };
-                let telemetry_token = match token_access {
-                    DeploymentTokenAccess::MintIfMissing => {
-                        super::env_resolver::telemetry_token_for_deploy(
-                            &self.deployment_token_service,
-                            &injected,
-                            project.id,
-                            environment.id,
-                        )
-                        .await
-                    }
-                    DeploymentTokenAccess::ExistingOnly => {
-                        self.deployment_token_service
-                            .find_telemetry_token(project.id, environment.id)
-                            .await
-                    }
-                };
-                otel_token = super::env_resolver::telemetry_credential(
-                    telemetry_token,
-                    injected.otel_token,
-                    project.id,
-                    environment.id,
-                );
+                otel_token = token_access
+                    .telemetry_credential(
+                        &self.deployment_token_service,
+                        &injected,
+                        project.id,
+                        environment.id,
+                    )
+                    .await;
                 token_uploads_source_maps = injected.uploads_source_maps;
             }
             Err(e) => {

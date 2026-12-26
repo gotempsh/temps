@@ -8,6 +8,10 @@
 use std::collections::{BTreeSet, HashMap};
 
 use crate::services::credential_delivery::SecretVariables;
+use crate::services::deployment_token_service::DeploymentTokenService;
+use crate::services::env_resolver::{
+    telemetry_credential, telemetry_token_for_deploy, InjectedDeploymentToken,
+};
 
 /// Values the planner knows to be public: the project's variables that are
 /// not marked secret, and the platform's own non-secret values (the bind
@@ -68,6 +72,35 @@ pub(super) enum DeploymentTokenAccess {
     /// a worker): only the injected token that exists. A deleted one is not
     /// replaced and a withheld one is not injected.
     ExistingOnly,
+}
+
+impl DeploymentTokenAccess {
+    /// What the OTLP exporter authenticates with: the environment's telemetry
+    /// token, minted only by a deploy, or what `injected` leaves it.
+    pub(super) async fn telemetry_credential(
+        self,
+        tokens: &DeploymentTokenService,
+        injected: &InjectedDeploymentToken,
+        project_id: i32,
+        environment_id: i32,
+    ) -> Option<String> {
+        let outcome = match self {
+            Self::MintIfMissing => {
+                telemetry_token_for_deploy(tokens, injected, project_id, environment_id).await
+            }
+            Self::ExistingOnly => {
+                tokens
+                    .find_telemetry_token(project_id, environment_id)
+                    .await
+            }
+        };
+        telemetry_credential(
+            outcome,
+            injected.otel_token.clone(),
+            project_id,
+            environment_id,
+        )
+    }
 }
 
 /// What `gather_environment_variables` resolves, before the deployment's own
