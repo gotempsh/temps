@@ -17,6 +17,7 @@ use bytes::Bytes;
 use futures::TryStreamExt;
 use std::collections::HashMap;
 use temps_authz::{permission_guard, project_scope_guard, RequireAuth};
+use temps_core::error_builder::{conflict, internal_server_error};
 use temps_core::problemdetails::{Problem, ProblemDetails};
 use temps_core::RequestMetadata;
 use temps_providers::externalsvc::{ExternalService, ServiceType};
@@ -798,13 +799,15 @@ fn update_problem(error: &ExternalServiceError) -> Problem {
     error!("Failed to update Blob service: {}", error);
     // Refused with nothing changed: its own status and explanation.
     if matches!(error, ExternalServiceError::WorkerContainerFixed { .. }) {
-        return temps_core::problemdetails::new(StatusCode::CONFLICT)
-            .with_title("Change Needs A New Container")
-            .with_detail(error.to_string());
+        return conflict()
+            .title("Change Needs A New Container")
+            .detail(error.to_string())
+            .build();
     }
-    temps_core::problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-        .with_title("Failed to Update Blob Service")
-        .with_detail(format!("Could not update S3/Blob service: {}", error))
+    internal_server_error()
+        .title("Failed to Update Blob Service")
+        .detail(format!("Could not update S3/Blob service: {}", error))
+        .build()
 }
 
 /// Update Blob service configuration
