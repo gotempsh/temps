@@ -461,9 +461,15 @@ impl AutofixService {
         )))
     }
 
-    /// Whether the project's incidents work on a copy of its Git repository:
-    /// always when it deploys from one, otherwise when its latest production
-    /// deployment came from one.
+    /// Whether the project's incidents work on a copy of its Git repository.
+    ///
+    /// Always for a project that deploys from Git only. One that takes other
+    /// sources too is judged by its latest production deployment. When that
+    /// does not say, or there is none yet, a Git project is taken to deploy
+    /// from Git.
+    ///
+    /// This answers for the project. An incident works on the deployment that
+    /// crashed, so copying its repository is authorized again each time.
     async fn incidents_copy_repository(
         &self,
         project: &projects::Model,
@@ -471,16 +477,18 @@ impl AutofixService {
         if linked_repository(project).is_err() {
             return Ok(false);
         }
-        if project.source_type == SourceType::Git {
+        let is_git = project.source_type == SourceType::Git;
+        if is_git && !project.allow_alternate_sources.unwrap_or(false) {
             return Ok(true);
         }
-        Ok(self
-            .latest_production_deployment(project.id)
-            .await?
-            .is_some_and(|deployment| {
-                source_bundle_id(&deployment).is_none()
-                    && repository_source(project, &deployment).is_ok()
-            }))
+        let Some(deployment) = self.latest_production_deployment(project.id).await? else {
+            return Ok(is_git);
+        };
+        if source_bundle_id(&deployment).is_some() {
+            return Ok(false);
+        }
+        Ok(repository_source(project, &deployment).is_ok()
+            || (is_git && !came_from_elsewhere(&deployment)))
     }
 
     /// Pause or resume all autofix work of a project. A paused project's
@@ -2188,6 +2196,31 @@ impl AutofixService {
 
     /// Create the incident's own sandbox from the crashing deployment's
     /// source. Returns its public id and work directory.
+    /// The clone acts as the incident's owner, through a connection they
+    /// connected or one shared with the team. Checked before a sandbox exists,
+    /// so a refusal is the incident's error.
+    async fn authorize_repository_copy(
+        &self,
+        incident: &autofix_incidents::Model,
+        connection_id: i32,
+    ) -> Result<(), AutofixError> {
+        let git = self.git.as_ref().ok_or_else(|| AutofixError::Unavailable {
+            project_id: incident.project_id,
+            reason: "Git integration is not available on this server".into(),
+        })?;
+        let caller = temps_git::ConnectionCaller::from_auth(
+            &self
+                .owner_authorization(incident.project_id, &incident_owner(incident))
+                .await?,
+        );
+        git.authorize(&caller, connection_id, temps_git::ConnectionAccess::Read)
+            .await
+            .map_err(|error| {
+                AutofixError::step(&incident.public_id, "clone the repository", error)
+            })?;
+        Ok(())
+    }
+
     async fn build_sandbox(
         &self,
         incident: &autofix_incidents::Model,
@@ -2210,21 +2243,8 @@ impl AutofixService {
                 connection_id,
                 ..
             } => {
-                // The clone acts as the incident's owner, through a connection
-                // they connected or one shared with the team. Checked here so
-                // a refusal is the incident's error, before a sandbox exists.
-                let git = self.git.as_ref().ok_or_else(|| AutofixError::Unavailable {
-                    project_id: project.id,
-                    reason: "Git integration is not available on this server".into(),
-                })?;
-                let caller = temps_git::ConnectionCaller::from_auth(
-                    &self
-                        .owner_authorization(project.id, &incident_owner(incident))
-                        .await?,
-                );
-                git.authorize(&caller, *connection_id, temps_git::ConnectionAccess::Read)
-                    .await
-                    .map_err(|error| AutofixError::step(id, "clone the repository", error))?;
+                self.authorize_repository_copy(incident, *connection_id)
+                    .await?;
                 (
                     Some(SandboxSource::Git {
                         url: clone_url.clone(),
@@ -4126,6 +4146,21 @@ fn source_bundle_id(deployment: &deployments::Model) -> Option<i32> {
         .metadata
         .as_ref()
         .and_then(|metadata| metadata.source_bundle_id)
+}
+
+/// Whether `deployment` was recorded as made from something other than a
+/// repository: an image, static files or an upload.
+fn came_from_elsewhere(deployment: &deployments::Model) -> bool {
+    let recorded = deployment
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.deployment_source_type);
+    match recorded {
+        Some(SourceType::DockerImage | SourceType::StaticFiles | SourceType::UploadedSource) => {
+            true
+        }
+        Some(SourceType::Git | SourceType::External | SourceType::Manual) | None => false,
+    }
 }
 
 /// The commit and Git connection an incident copies the source of

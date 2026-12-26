@@ -237,6 +237,21 @@ impl Fixture {
     /// Put a new deployment in production, built from `commit`, from an
     /// uploaded source bundle, or from neither.
     async fn production_deployment(&self, commit: Option<&str>, bundle_id: Option<i32>) {
+        self.deploy_to_production(
+            commit,
+            deployments::DeploymentMetadata {
+                source_bundle_id: bundle_id,
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+
+    async fn deploy_to_production(
+        &self,
+        commit: Option<&str>,
+        metadata: deployments::DeploymentMetadata,
+    ) {
         let existing = environments::Entity::find()
             .filter(environments::Column::ProjectId.eq(self.project_id))
             .one(self.db.as_ref())
@@ -268,10 +283,7 @@ impl Fixture {
             slug: Set(uuid::Uuid::new_v4().to_string()),
             state: Set("completed".into()),
             commit_sha: Set(commit.map(str::to_string)),
-            metadata: Set(Some(deployments::DeploymentMetadata {
-                source_bundle_id: bundle_id,
-                ..Default::default()
-            })),
+            metadata: Set(Some(metadata)),
             created_at: Set(Utc::now()),
             updated_at: Set(Utc::now()),
             ..Default::default()
@@ -949,12 +961,140 @@ async fn a_flexible_project_needs_repository_read_for_a_repository_deployment() 
     save().await.expect("nothing deployed yet");
     fixture.production_deployment(None, None).await;
     save().await.expect("an image has no source to copy");
-    let commit = Some("0123456789abcdef0123456789abcdef01234567");
-    fixture.production_deployment(commit, None).await;
+    fixture.production_deployment(COMMIT, None).await;
     let error = refusal(save().await);
     assert!(error.contains("git_repositories:read"), "{error}");
-    fixture.production_deployment(commit, Some(41)).await;
+    fixture.production_deployment(COMMIT, Some(41)).await;
     save().await.expect("an upload is not copied through Git");
+}
+
+const COMMIT: Option<&str> = Some("0123456789abcdef0123456789abcdef01234567");
+
+/// A Git project that also takes other sources is held to what its latest
+/// production deployment came from, and to Git when that is not known.
+#[tokio::test]
+async fn a_git_project_open_to_other_sources_is_judged_by_its_deployment() {
+    let Some(fixture) =
+        Fixture::new("a_git_project_open_to_other_sources_is_judged_by_its_deployment").await
+    else {
+        return;
+    };
+    let connection_id = fixture.git_connection().await;
+    let accept_other_sources = |accept| {
+        fixture.change_project(move |project| {
+            project.git_provider_connection_id = Set(Some(connection_id));
+            project.source_type = Set(SourceType::Git);
+            project.allow_alternate_sources = Set(Some(accept));
+        })
+    };
+    let made_from = |source_type| deployments::DeploymentMetadata {
+        deployment_source_type: Some(source_type),
+        ..Default::default()
+    };
+    let key = fixture.key(&RUNS_INCIDENTS).await;
+    let save = || {
+        fixture
+            .service
+            .update_settings(fixture.project_id, key, settings(Some("propose")))
+    };
+    accept_other_sources(true).await;
+
+    let error = refusal(save().await);
+    assert!(
+        error.contains("git_repositories:read"),
+        "nothing deployed yet: {error}"
+    );
+    fixture.production_deployment(None, None).await;
+    let error = refusal(save().await);
+    assert!(
+        error.contains("git_repositories:read"),
+        "deployed from an unknown source: {error}"
+    );
+
+    // An image or an upload leaves no repository to copy.
+    fixture
+        .deploy_to_production(None, made_from(SourceType::DockerImage))
+        .await;
+    save().await.expect("an image is running");
+    fixture
+        .deploy_to_production(
+            COMMIT,
+            deployments::DeploymentMetadata {
+                source_bundle_id: Some(41),
+                ..made_from(SourceType::UploadedSource)
+            },
+        )
+        .await;
+    save().await.expect("an upload is running");
+    assert_eq!(fixture.owner_problem().await, None, "an upload is running");
+    let set_paused = |paused| fixture.service.set_paused(fixture.project_id, key, paused);
+    set_paused(true).await.expect("pause");
+    set_paused(false).await.expect("resume");
+
+    // Without the opt-in the project deploys from Git, whatever is running.
+    accept_other_sources(false).await;
+    refusal(save().await);
+    assert!(fixture.owner_problem().await.is_some());
+    accept_other_sources(true).await;
+    assert_eq!(fixture.owner_problem().await, None);
+
+    // A later deployment from Git: the settings stand and the page warns.
+    fixture.production_deployment(COMMIT, None).await;
+    assert_eq!(fixture.settings_row().await.mode, "propose");
+    let problem = fixture.owner_problem().await.expect("a problem");
+    assert!(problem.contains("git_repositories:read"), "{problem}");
+    let error = refusal(save().await);
+    assert!(error.contains("git_repositories:read"), "{error}");
+    fixture.turn_on(fixture.signed_in()).await;
+    assert_eq!(fixture.owner_problem().await, None);
+}
+
+/// Whatever the settings were saved with, copying the repository asks for
+/// `git_repositories:read` each time.
+#[tokio::test]
+async fn copying_the_repository_always_needs_repository_read() {
+    let Some(fixture) = Fixture::new("copying_the_repository_always_needs_repository_read").await
+    else {
+        return;
+    };
+    let connection_id = fixture.git_connection().await;
+    fixture
+        .change_project(|project| {
+            project.git_provider_connection_id = Set(Some(connection_id));
+            project.allow_alternate_sources = Set(Some(true));
+        })
+        .await;
+    fixture.production_deployment(None, Some(41)).await;
+    let without_read = fixture.key(&RUNS_INCIDENTS).await;
+    fixture.turn_on(without_read).await;
+
+    fixture.production_deployment(COMMIT, None).await;
+    let incidents = fixture.incidents_after_a_crash().await;
+    assert_eq!(incidents.len(), 1, "the settings still start incidents");
+    let error = fixture
+        .service
+        .authorize_repository_copy(&incidents[0], connection_id)
+        .await
+        .expect_err("the key may not read the repository");
+    assert!(
+        matches!(error, AutofixError::Step { .. })
+            && error.to_string().contains("git_repositories:read"),
+        "{error}"
+    );
+
+    let with_read = fixture
+        .key(&[
+            Permission::ProjectsWrite,
+            Permission::SandboxesExec,
+            Permission::GitRepositoriesRead,
+        ])
+        .await;
+    let incident = fixture.incident(with_read).await;
+    fixture
+        .service
+        .authorize_repository_copy(&incident, connection_id)
+        .await
+        .expect("the key may read the repository");
 }
 
 /// Everything that ends a key, or narrows it past what an incident needs,

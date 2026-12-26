@@ -62,7 +62,9 @@ sees the accepted blueprint.
   key is held to that key: its permissions, scope, networks, expiry and
   revocation, within their current role. Where incidents copy the project's
   repository, saving settings that start them, or resuming them, is refused
-  to an owner without `git_repositories:read`. If the owner loses access,
+  to an owner without `git_repositories:read`. A project that takes other
+  sources besides Git is judged by its latest production deployment; the
+  copy itself checks the permission every time. If the owner loses access,
   the incident pauses as "needs you".
 
 ### 2. Each incident gets its own sandbox, built from the crashing deployment
