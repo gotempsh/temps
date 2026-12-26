@@ -441,6 +441,60 @@ pub fn walg_identity_env(backup_uuid: &str) -> [String; 2] {
     temps_providers::externalsvc::postgres_walg_backup::walg_identity_env(backup_uuid)
 }
 
+/// The stored settings of a service, its login among them.
+///
+/// Settings that do not open fail the backup for good. The engines have a
+/// default for every setting that is absent (user, password, image), so with
+/// empty settings a backup would run against the wrong login. A service without
+/// stored settings has none to open.
+///
+/// Engines call this as soon as they have the service, before they reach for
+/// its container or the backup storage.
+pub fn open_service_settings(
+    service: &temps_entities::external_services::Model,
+    encryption_service: &EncryptionService,
+) -> Result<Value, BackupError> {
+    let Some(stored) = service.config.as_deref() else {
+        return Ok(json!({}));
+    };
+    let refused = |problem: String| BackupError::PermanentFailure {
+        reason: format!(
+            "nothing was backed up, because the stored settings and login of service {} ('{}') \
+             {problem}",
+            service.id, service.name
+        ),
+    };
+    let opened = encryption_service.decrypt_string(stored).map_err(|e| {
+        refused(format!(
+            "do not open with this server's encryption key ({e}). Restore the key they were \
+             saved with"
+        ))
+    })?;
+    // The error's position only: its text can quote the settings.
+    serde_json::from_str(&opened).map_err(|e| {
+        refused(format!(
+            "are not valid JSON (line {}, column {})",
+            e.line(),
+            e.column()
+        ))
+    })
+}
+
+/// Why `field` of an S3 source could not be used.
+fn unopened_s3_source(
+    s3_source: &temps_entities::s3_sources::Model,
+    field: &str,
+    error: impl std::fmt::Display,
+) -> BackupError {
+    BackupError::PermanentFailure {
+        reason: format!(
+            "the stored {field} of S3 source {} ('{}') does not open with this server's \
+             encryption key: {error}",
+            s3_source.id, s3_source.name
+        ),
+    }
+}
+
 /// Decrypt the optional STS session token on an S3 source row.
 ///
 /// `Ok(None)` for every long-lived, operator-configured credential — which is
@@ -451,11 +505,8 @@ pub fn decrypt_session_token(
     s3_source: &temps_entities::s3_sources::Model,
     encryption_service: &Arc<EncryptionService>,
 ) -> Result<Option<String>, BackupError> {
-    temps_entities::s3_sources::decrypt_session_token(encryption_service, s3_source).map_err(|e| {
-        BackupError::PermanentFailure {
-            reason: format!("failed to decrypt S3 session token: {}", e),
-        }
-    })
+    temps_entities::s3_sources::decrypt_session_token(encryption_service, s3_source)
+        .map_err(|e| unopened_s3_source(s3_source, "session token", e))
 }
 
 /// Build an S3 client from an already-loaded S3 source row. Decrypts the
@@ -468,14 +519,10 @@ pub fn build_s3_client(
 ) -> Result<S3Client, BackupError> {
     let access_key = encryption_service
         .decrypt_string(&s3_source.access_key_id)
-        .map_err(|e| BackupError::PermanentFailure {
-            reason: format!("failed to decrypt S3 access key: {}", e),
-        })?;
+        .map_err(|e| unopened_s3_source(s3_source, "access key", e))?;
     let secret_key = encryption_service
         .decrypt_string(&s3_source.secret_key)
-        .map_err(|e| BackupError::PermanentFailure {
-            reason: format!("failed to decrypt S3 secret key: {}", e),
-        })?;
+        .map_err(|e| unopened_s3_source(s3_source, "secret key", e))?;
     // `None` for a long-lived credential, which leaves the signer behaving
     // exactly as it always has. `Some` only for a temporary (prefix-scoped)
     // credential, which SigV4 rejects unless the token is signed alongside it.
@@ -1217,7 +1264,7 @@ pub async fn best_effort_remove(path: &std::path::Path) {
 mod tests {
     use std::sync::Arc;
 
-    use super::{decrypt_session_token, walg_identity_env};
+    use super::{build_s3_client, decrypt_session_token, walg_identity_env};
     use temps_core::EncryptionService;
 
     fn s3_source_row(session_token: Option<String>) -> temps_entities::s3_sources::Model {
@@ -2078,6 +2125,34 @@ mod tests {
                 retention_mode(client, key).await.as_deref(),
                 Some("GOVERNANCE"),
                 "{key} is stored under the bucket's default retention"
+            );
+        }
+    }
+
+    #[test]
+    fn a_storage_login_that_does_not_open_names_the_source() {
+        let enc = |key: &str| Arc::new(EncryptionService::new(&key.repeat(32)).unwrap());
+        let (this_server, another) = (enc("0a"), enc("0b"));
+        for unopened in ["access key", "secret key", "session token"] {
+            let sealed = |field: &str| {
+                let by = if field == unopened {
+                    &another
+                } else {
+                    &this_server
+                };
+                by.encrypt_string("value").unwrap()
+            };
+            let mut source = s3_source_row(Some(sealed("session token")));
+            source.access_key_id = sealed("access key");
+            source.secret_key = sealed("secret key");
+            let error = build_s3_client(&source, &this_server, "test")
+                .expect_err("a client without the login")
+                .to_string();
+            assert!(
+                error.contains(&format!(
+                    "stored {unopened} of S3 source 1 ('operator-source')"
+                )),
+                "{error}"
             );
         }
     }

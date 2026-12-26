@@ -92,6 +92,7 @@ impl BackupEngine for MongodbEngine {
             .ok_or_else(|| BackupError::PermanentFailure {
                 reason: format!("service {} not found", service_id),
             })?;
+        let settings = v2_common::open_service_settings(&service, &deps.encryption_service)?;
 
         let (s3_source, s3_client) = v2_common::load_and_build_s3_client(
             deps.db.as_ref(),
@@ -116,7 +117,10 @@ impl BackupEngine for MongodbEngine {
                 )
                 .await?
             }
-            None => backup_on_this_host(&deps, ctx, &service, &s3_source, &backup_uuid).await?,
+            None => {
+                backup_on_this_host(&deps, ctx, &service, settings, &s3_source, &backup_uuid)
+                    .await?
+            }
         };
         if ctx.cancel.is_cancelled() {
             return Err(BackupError::Cancelled);
@@ -146,6 +150,7 @@ async fn backup_on_this_host(
     deps: &MongodbDeps,
     ctx: &BackupContext,
     service: &temps_entities::external_services::Model,
+    settings: Value,
     s3_source: &temps_entities::s3_sources::Model,
     backup_uuid: &str,
 ) -> Result<MongodbBackupOutcome, BackupError> {
@@ -175,15 +180,11 @@ async fn backup_on_this_host(
         bucket_path: s3_source.bucket_path.clone(),
         force_path_style: s3_source.effective_path_style(true).force_path_style,
     };
-    let config_json = deps
-        .encryption_service
-        .decrypt_string(service.config.as_deref().unwrap_or("{}"))
-        .unwrap_or_else(|_| "{}".to_string());
     let service_config = temps_providers::externalsvc::ServiceConfig {
         name: service.name.clone(),
         service_type: temps_providers::externalsvc::ServiceType::Mongodb,
         version: None,
-        parameters: serde_json::from_str(&config_json).unwrap_or(Value::Null),
+        parameters: settings,
     };
     node_half::mongodb_backup(
         Arc::new(docker),

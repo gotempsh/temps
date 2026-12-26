@@ -1509,7 +1509,10 @@ impl BackupEngine for PostgresWorkloadJobEngine {
             .encryption_service
             .decrypt_string(service.config.as_deref().unwrap_or("{}"))
             .map_err(|e| BackupError::PermanentFailure {
-                reason: format!("decrypting the config of database {service_id}: {e}"),
+                reason: format!(
+                    "decrypting the config of database {service_id} ('{}'): {e}",
+                    service.name
+                ),
             })?;
         let parameters: Value = serde_json::from_str(&config_json).unwrap_or_else(|_| json!({}));
         let (target, password) = pg_target(&service, node_id, &parameters);
