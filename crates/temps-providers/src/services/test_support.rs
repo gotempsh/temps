@@ -3,6 +3,8 @@
 
 //! Fixtures shared by the external-service manager tests.
 
+pub(super) mod worker;
+
 use super::*;
 use bollard::Docker;
 use chrono::Utc;
@@ -604,15 +606,12 @@ impl LocalClusterHealth {
     pub(crate) async fn put_monitor_on_worker(
         &self,
         answer: (&'static str, &'static str),
-    ) -> Result<super::test_worker::TestWorker, String> {
+    ) -> Result<worker::TestWorker, String> {
         use sea_orm::IntoActiveModel;
         use temps_entities::settings;
 
         let mut worker =
-            super::test_worker::TestWorker::known_to(&self.manager.encryption_service, move |_| {
-                answer
-            })
-            .await;
+            worker::TestWorker::known_to(&self.manager.encryption_service, move |_| answer).await;
         worker.node.private_address = "127.0.0.1".to_string();
         let db = self.manager.db.as_ref();
         self.place_monitor(None).await?;

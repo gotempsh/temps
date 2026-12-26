@@ -4,7 +4,7 @@
 //! A worker node for the manager's tests: its database row and an agent that
 //! answers over mTLS and records what it was asked for.
 
-use super::test_support::nodes_test_model;
+use super::nodes_test_model;
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use std::sync::{Arc, Mutex};
 use temps_core::node_pki::{generate_cluster_ca, generate_node_keypair_csr, sign_node_csr};

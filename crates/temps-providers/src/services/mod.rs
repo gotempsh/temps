@@ -32,13 +32,13 @@ mod service_metadata;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]
-mod test_worker;
+use test_support::worker as test_worker;
+#[cfg(all(test, feature = "docker-tests"))]
+pub(crate) use test_support::worker::{DENIED, HANGS_UP};
 #[cfg(all(test, feature = "docker-tests"))]
 pub(crate) use test_support::LocalClusterHealth;
 #[cfg(test)]
 pub(crate) use test_support::{environment_model, environment_preview_project};
-#[cfg(all(test, feature = "docker-tests"))]
-pub(crate) use test_worker::{DENIED, HANGS_UP};
 mod transactions;
 mod types;
 
