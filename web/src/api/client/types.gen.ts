@@ -73414,7 +73414,7 @@ export type AddClusterMemberErrors = {
      */
     400: unknown;
     /**
-     * Insufficient permissions, deployment-token caller, or the host policy of the failover monitor's worker node denies dropping the member, and this request removed nothing
+     * Insufficient permissions or deployment-token caller
      */
     403: unknown;
     /**
@@ -73462,7 +73462,7 @@ export type RemoveClusterMemberErrors = {
      */
     400: unknown;
     /**
-     * Insufficient permissions or deployment-token caller
+     * Insufficient permissions, deployment-token caller, or the host policy of the failover monitor's worker node denies dropping the member, and this request removed nothing
      */
     403: unknown;
     /**

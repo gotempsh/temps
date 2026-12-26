@@ -2402,6 +2402,34 @@ async fn a_member_the_monitor_no_longer_lists_is_already_dropped() {
     assert!(kept.is_err_and(|e| e.to_string().contains("Failed to connect")));
 }
 
+/// A worker that could not be reached for the first name and then refuses the
+/// drop has refused it: read as the first failure, the removal would go on to
+/// delete the member's container and data.
+#[tokio::test]
+async fn a_refused_drop_is_not_hidden_by_an_earlier_failure() {
+    use super::drop_under_either_name;
+
+    let dropped = drop_under_either_name("postgres-orders-2", "node-2", |name| async move {
+        Err(if name == "node-2" {
+            ExternalServiceError::ServiceOperationUnsupported {
+                node: "worker-3".to_string(),
+                operation: "drop_cluster_node",
+            }
+        } else {
+            ExternalServiceError::InternalError {
+                reason: "connection refused".to_string(),
+            }
+        })
+    })
+    .await;
+    assert!(
+        dropped
+            .as_ref()
+            .is_err_and(ExternalServiceError::refused_service_operation),
+        "{dropped:?}"
+    );
+}
+
 /// CodeRabbit on #2306: in a two-member cluster the monitor can omit a
 /// standby while its keeper starts. The lower floor for a member the
 /// monitor does not list comes from the read taken under the removal's

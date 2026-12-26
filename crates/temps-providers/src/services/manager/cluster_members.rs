@@ -2499,10 +2499,11 @@ pub(super) enum MonitorDropOutcome {
 /// Drop a member registered under `container_name` or, on older clusters,
 /// `legacy_name`, with `drop` running one attempt. The legacy name is tried
 /// when the container name is absent or its drop failed. A failure is only
-/// excused by the member being dropped under the other name, and a refusal to
-/// run the drop at all ends it there: when the legacy
+/// excused by the member being dropped under the other name: when the legacy
 /// name is absent too, the container name's failure is returned, so a
-/// registration that may still be listed is never reported as gone.
+/// registration that may still be listed is never reported as gone. A refusal
+/// to run the drop at all, under either name, is returned over any other
+/// failure.
 pub(super) async fn drop_under_either_name<'a, F, Fut>(
     container_name: &'a str,
     legacy_name: &'a str,
@@ -2528,6 +2529,8 @@ where
     }
     match (first, drop(legacy_name).await) {
         (_, Ok(MonitorDropOutcome::Dropped)) => Ok(()),
+        // Also after a failed first attempt: a caller must not go on deleting.
+        (_, Err(error)) if error.refused_service_operation() => Err(error),
         // The container name's failure stands unless the legacy name dropped it.
         (Err(error), _) => Err(error),
         (Ok(_), Err(error)) => Err(error),
