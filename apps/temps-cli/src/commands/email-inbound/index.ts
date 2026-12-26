@@ -8,6 +8,7 @@
  */
 
 import type { Command } from 'commander'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { requireAuth } from '../../config/store.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
 import {
@@ -547,7 +548,7 @@ async function testAction(options: { id: string; probeId?: string; wait: boolean
     probe = await withSpinner('Waiting for the message to arrive...', async () => {
       let current = probe
       while (!roundTripFinished(current) && Date.now() < deadline) {
-        await Bun.sleep(ROUND_TRIP_POLL_MS)
+        await sleep(ROUND_TRIP_POLL_MS)
         current = await fetchProbe(id, current.id)
       }
       return current
