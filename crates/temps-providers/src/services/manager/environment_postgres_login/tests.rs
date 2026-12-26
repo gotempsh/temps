@@ -428,8 +428,20 @@ async fn a_switch_settles_only_when_no_older_container_is_left() {
         )
         .await;
     assert_eq!(fixture.settled().await, 0);
+    // A drained node stops it later, and one that is lost never says so.
+    for status in ["retired", "failed_over", "failed_over_recovering"] {
+        for (hidden, settled) in [("5 minutes", 0), ("2 days", 1)] {
+            fixture
+                .sql(&format!(
+                    "UPDATE deployment_containers SET status = '{status}',
+                        deleted_at = now() - interval '{hidden}' WHERE id = 1"
+                ))
+                .await;
+            assert_eq!(fixture.settled().await, settled, "{status} {hidden}");
+        }
+    }
     fixture
-        .sql("UPDATE deployment_containers SET status = 'removed' WHERE id = 1")
+        .sql("UPDATE deployment_containers SET deleted_at = now(), status = 'removed' WHERE id = 1")
         .await;
     assert_eq!(fixture.settled().await, 1);
     // An older deployment is current without containers, as while paused.

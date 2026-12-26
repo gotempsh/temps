@@ -47,7 +47,9 @@ const SETTLE_BATCH: usize = 50;
 /// a deployment created after the switch (or serves nothing), and every
 /// container of an earlier one is gone. A deployment reads its credentials
 /// after it is created, so a later one cannot hold the previous login. A
-/// container being removed is marked as deleted before it stops.
+/// container being removed is marked as deleted before it stops. So is one on
+/// a node that is drained or lost, whose end may never be confirmed: it is out
+/// of routing, and a day is well over the longest time it may take to stop.
 ///
 /// The project's other environments count too when the service was linked
 /// differently after they were deployed: their containers still use the
@@ -64,7 +66,12 @@ const SETTLED_HANDOVERS: &str = "
     ) AND NOT EXISTS (
         SELECT 1 FROM deployment_containers c
         JOIN deployments d ON d.id = c.deployment_id
-        WHERE d.environment_id = h.environment_id AND (c.deleted_at IS NULL OR c.status = 'removing')
+        WHERE d.environment_id = h.environment_id AND (
+              c.deleted_at IS NULL OR c.status = 'removing' OR (
+                  c.status IN ('retired', 'failed_over', 'failed_over_recovering')
+                  AND c.deleted_at > now() - interval '1 day'
+              )
+          )
           AND d.created_at <= h.switched_at
     ) AND NOT EXISTS (
         SELECT 1 FROM environment_postgres_logins l
@@ -72,7 +79,12 @@ const SETTLED_HANDOVERS: &str = "
         JOIN deployments d ON d.project_id = l.project_id
         JOIN deployment_containers c ON c.deployment_id = d.id
         WHERE l.id IN (h.previous_login, h.current_login)
-          AND d.environment_id <> h.environment_id AND (c.deleted_at IS NULL OR c.status = 'removing')
+          AND d.environment_id <> h.environment_id AND (
+              c.deleted_at IS NULL OR c.status = 'removing' OR (
+                  c.status IN ('retired', 'failed_over', 'failed_over_recovering')
+                  AND c.deleted_at > now() - interval '1 day'
+              )
+          )
           AND d.created_at <= COALESCE(s.updated_at, h.recorded_at)
     ) AND (h.service_id, h.environment_id, h.database_name) > ($1, $2, $3)
     ORDER BY h.service_id, h.environment_id, h.database_name
@@ -852,11 +864,21 @@ impl ExternalServiceManager {
         let previous = handover.previous_login;
         let owned_by =
             |login| server.owners.get(database) == Some(&ProjectLoginAccess::role_name(login));
+        // The membership covers every database, also one still handed over.
+        let still_members: Vec<Uuid> = handovers::Entity::find()
+            .select_only()
+            .column(handovers::Column::PreviousLogin)
+            .filter(handovers::Column::ServiceId.eq(service_id))
+            .filter(handovers::Column::CurrentLogin.eq(previous))
+            .filter(handovers::Column::DatabaseName.ne(database))
+            .into_tuple()
+            .all(self.db.as_ref())
+            .await?;
         // Otherwise it was dropped, restored or moved since, and only the
         // membership is left.
         let statements = match handover.current_login {
             Some(login) if owned_by(login) => Some(settle_sql(database, previous, login)),
-            None if owned_by(previous) => Some(release_sql(database, previous)),
+            None if owned_by(previous) => Some(release_sql(database, previous, &still_members)),
             Some(_) | None => None,
         }
         .transpose()

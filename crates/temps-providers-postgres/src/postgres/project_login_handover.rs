@@ -188,9 +188,15 @@ $settle$;"
 /// Give `database` and everything `previous` owns in it back to the
 /// administrator this runs as, also what a login that handed the database to
 /// `previous` created before that settled. Connected to `database`, once no container
-/// connects as `previous`, which cannot open it afterwards.
-pub fn release_sql(database: &str, previous: Uuid) -> Result<String> {
+/// connects as `previous`, which cannot open it afterwards. The logins in
+/// `still_members` stay in `previous`, for another database that they handed
+/// to it and still use.
+pub fn release_sql(database: &str, previous: Uuid, still_members: &[Uuid]) -> Result<String> {
     PostgresService::validate_database_name(database)?;
+    let keep: String = still_members
+        .iter()
+        .map(|login| format!(", {}", project_role_literal(*login)))
+        .collect();
     let previous = project_role_literal(previous);
     let transfer = transfer_loop("login.name", "current_user::text");
     let revoke = revoke_grants("login.name");
@@ -226,7 +232,7 @@ BEGIN
     LOOP
         {transfer}
         {revoke}
-        IF login.member THEN
+        IF login.member AND login.name NOT IN (''{keep}) THEN
             EXECUTE pg_catalog.format('REVOKE %I FROM %I', {previous}, login.name);
         END IF;
     END LOOP;
@@ -541,7 +547,7 @@ mod tests {
             .await
             .unwrap();
         // Only from the login it belongs to.
-        let other = release_sql("shop_production", preview).unwrap();
+        let other = release_sql("shop_production", preview, &[]).unwrap();
         assert!(admin.batch_execute(&other).await.is_err());
 
         // The project's login handed it over and that never settled.
@@ -559,8 +565,26 @@ mod tests {
             .await
             .unwrap();
 
-        let release = release_sql("shop_production", production).unwrap();
-        admin.batch_execute(&release).await.unwrap();
+        // Another database that the project's login handed over has containers
+        // that still use it.
+        server.deploy(production, "shop_old").await;
+        server.deploy(project, "shop").await;
+        let old_app = || server.app(project, "shop_old");
+        assert!(old_app().await.is_ok());
+        let release = |still_members: &[Uuid]| {
+            release_sql("shop_production", production, still_members).unwrap()
+        };
+        admin.batch_execute(&release(&[project])).await.unwrap();
+        assert!(old_app().await.is_ok());
+        assert!(server.app(project, "shop_production").await.is_err());
+        // Without one, nothing is left of the membership.
+        admin
+            .batch_execute(&format!(
+                "ALTER DATABASE shop_production OWNER TO \"{login}\""
+            ))
+            .await
+            .unwrap();
+        admin.batch_execute(&release(&[])).await.unwrap();
         let members: i64 = admin
             .query_one(
                 "SELECT count(*) FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.roleid
@@ -571,6 +595,7 @@ mod tests {
             .unwrap()
             .get(0);
         assert_eq!(members, 0);
+        assert!(old_app().await.is_err());
         assert_eq!(rows(&admin, "orders").await, 1);
         assert!(app.query("SELECT * FROM orders", &[]).await.is_err());
         assert!(server.app(production, "shop_production").await.is_err());
@@ -631,7 +656,7 @@ mod tests {
         for name in ["", "app'; DROP ROLE x; --", "app\"", "app$handover$"] {
             assert!(handover_sql(name, Uuid::nil(), Uuid::from_u128(1)).is_err());
             assert!(settle_sql(name, Uuid::nil(), Uuid::from_u128(1)).is_err());
-            assert!(release_sql(name, Uuid::nil()).is_err());
+            assert!(release_sql(name, Uuid::nil(), &[]).is_err());
         }
     }
 
@@ -640,7 +665,7 @@ mod tests {
         for sql in [
             handover_sql("app", Uuid::nil(), Uuid::from_u128(1)).unwrap(),
             settle_sql("app", Uuid::nil(), Uuid::from_u128(1)).unwrap(),
-            release_sql("app", Uuid::nil()).unwrap(),
+            release_sql("app", Uuid::nil(), &[Uuid::from_u128(1)]).unwrap(),
         ] {
             assert!(!sql.contains("$1") && !sql.contains("$2"), "{sql}");
         }
