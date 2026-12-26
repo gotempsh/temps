@@ -195,6 +195,69 @@ async fn active_user(
         .ok_or(ToolAuthorizationRefreshError::PrincipalInactive)
 }
 
+/// What an API key allows right now: its row, held to its expiry, its networks
+/// and its owner's current role. `source` is the address the request that
+/// started the work came from; a key limited to some networks is refused when
+/// it was not recorded.
+async fn current_api_key_authorization(
+    db: &DatabaseConnection,
+    user_id: i32,
+    key_id: i32,
+    source: Option<std::net::IpAddr>,
+) -> Result<AuthContext, ToolAuthorizationRefreshError> {
+    let key = temps_entities::api_keys::Entity::find_by_id(key_id)
+        .filter(temps_entities::api_keys::Column::UserId.eq(user_id))
+        .filter(temps_entities::api_keys::Column::IsActive.eq(true))
+        .one(db)
+        .await?
+        .filter(|key| {
+            key.expires_at
+                .is_none_or(|expires_at| expires_at > Utc::now())
+        })
+        // The networks it may be used from now, against where the
+        // request that started the work came from.
+        .filter(|key| {
+            temps_core::source_networks::source_allowed(key.allowed_cidrs.as_deref(), source)
+        })
+        .ok_or(ToolAuthorizationRefreshError::PrincipalInactive)?;
+    let user = active_user(db, key.user_id).await?;
+    let (role, permissions) = if key.role_type == "custom" {
+        let values: Vec<String> = serde_json::from_str(
+            key.permissions
+                .as_deref()
+                .ok_or(ToolAuthorizationRefreshError::InvalidPermissions)?,
+        )
+        .map_err(|_| ToolAuthorizationRefreshError::InvalidPermissions)?;
+        let permissions = values
+            .into_iter()
+            .map(|value| {
+                Permission::from_str(&value)
+                    .ok_or(ToolAuthorizationRefreshError::InvalidPermissions)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        (None, Some(permissions))
+    } else {
+        let role = Role::from_str(&key.role_type).ok_or_else(|| {
+            ToolAuthorizationRefreshError::InvalidRole {
+                role: key.role_type.clone(),
+            }
+        })?;
+        (Some(role), None)
+    };
+    // A key never exceeds what its owner holds right now; a demoted
+    // owner's admin key must not drive tools with admin authority.
+    let owner_role = current_user_role(db, user.id).await?;
+    let (role, permissions) = temps_auth::cap_api_key_grant(role, permissions, &owner_role);
+    Ok(
+        AuthContext::new_api_key(user, role, permissions, key.name, key.id)
+            .with_api_key_scope(
+                temps_auth::context::ApiKeyScope::from_ids(key.project_id, key.environment_id)
+                    .map_err(|_| ToolAuthorizationRefreshError::InvalidPermissions)?,
+            )
+            .with_api_key_source(source),
+    )
+}
+
 /// Re-resolve a stable credential identity immediately before a tool call.
 /// A long-running turn may outlive a role edit, logout, or API-key revocation;
 /// the request-time `AuthContext` is therefore never itself execution authority.
@@ -222,63 +285,7 @@ async fn refresh_tool_authorization(
             session_id: None, ..
         } => Err(ToolAuthorizationRefreshError::MissingSessionIdentity),
         AuthSource::ApiKey { user, key_id, .. } => {
-            let key = temps_entities::api_keys::Entity::find_by_id(*key_id)
-                .filter(temps_entities::api_keys::Column::UserId.eq(user.id))
-                .filter(temps_entities::api_keys::Column::IsActive.eq(true))
-                .one(db)
-                .await?
-                .filter(|key| {
-                    key.expires_at
-                        .is_none_or(|expires_at| expires_at > Utc::now())
-                })
-                // The networks it may be used from now, against where this
-                // turn's request came from.
-                .filter(|key| {
-                    temps_core::source_networks::source_allowed(
-                        key.allowed_cidrs.as_deref(),
-                        captured.api_key_source(),
-                    )
-                })
-                .ok_or(ToolAuthorizationRefreshError::PrincipalInactive)?;
-            let user = active_user(db, key.user_id).await?;
-            let (role, permissions) = if key.role_type == "custom" {
-                let values: Vec<String> = serde_json::from_str(
-                    key.permissions
-                        .as_deref()
-                        .ok_or(ToolAuthorizationRefreshError::InvalidPermissions)?,
-                )
-                .map_err(|_| ToolAuthorizationRefreshError::InvalidPermissions)?;
-                let permissions = values
-                    .into_iter()
-                    .map(|value| {
-                        Permission::from_str(&value)
-                            .ok_or(ToolAuthorizationRefreshError::InvalidPermissions)
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                (None, Some(permissions))
-            } else {
-                let role = Role::from_str(&key.role_type).ok_or_else(|| {
-                    ToolAuthorizationRefreshError::InvalidRole {
-                        role: key.role_type.clone(),
-                    }
-                })?;
-                (Some(role), None)
-            };
-            // A key never exceeds what its owner holds right now; a demoted
-            // owner's admin key must not drive tools with admin authority.
-            let owner_role = current_user_role(db, user.id).await?;
-            let (role, permissions) = temps_auth::cap_api_key_grant(role, permissions, &owner_role);
-            Ok(
-                AuthContext::new_api_key(user, role, permissions, key.name, key.id)
-                    .with_api_key_scope(
-                        temps_auth::context::ApiKeyScope::from_ids(
-                            key.project_id,
-                            key.environment_id,
-                        )
-                        .map_err(|_| ToolAuthorizationRefreshError::InvalidPermissions)?,
-                    )
-                    .with_api_key_source(captured.api_key_source()),
-            )
+            current_api_key_authorization(db, user.id, *key_id, captured.api_key_source()).await
         }
         AuthSource::CliToken { user } => {
             let user = active_user(db, user.id).await?;
@@ -1784,16 +1791,20 @@ impl ConversationService {
 
     /// Authorization for work the server runs on a user's behalf with no
     /// browser session behind it, such as an autofix incident (ADR-054). It
-    /// is re-derived from the user's current account and role on every call,
-    /// and every tool call refreshes it again, so a removed or demoted user
-    /// stops acting immediately.
-    pub async fn authorization_for_unattended(&self, user_id: i32) -> Result<AuthContext, String> {
-        let user = active_user(self.db.as_ref(), user_id)
-            .await
-            .map_err(|error| format!("user {user_id} cannot act: {error}"))?;
-        let role = current_user_role(self.db.as_ref(), user.id)
-            .await
-            .map_err(|error| format!("could not read the role of user {user_id}: {error}"))?;
+    /// is re-derived on every call from the user's current account and role
+    /// and, when they acted through an API key, from what that key allows
+    /// now. Every tool call refreshes it again, so a removed or demoted user,
+    /// or a revoked or expired key, stops acting immediately.
+    pub async fn authorization_for_unattended(
+        &self,
+        principal: &crate::unattended::UnattendedPrincipal,
+    ) -> Result<AuthContext, ToolAuthorizationRefreshError> {
+        let db = self.db.as_ref();
+        if let Some(key) = &principal.api_key {
+            return current_api_key_authorization(db, principal.user_id, key.id, key.source).await;
+        }
+        let user = active_user(db, principal.user_id).await?;
+        let role = current_user_role(db, user.id).await?;
         Ok(AuthContext::new_cli_token(user, role))
     }
 

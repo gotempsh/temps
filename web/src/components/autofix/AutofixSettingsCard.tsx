@@ -8,6 +8,7 @@ import {
   updateAutofixSettingsMutation,
 } from '@/api/client/@tanstack/react-query.gen'
 import type { AutofixSettingsResponse } from '@/api/client/types.gen'
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
 import { Check, Minus } from 'lucide-react'
@@ -199,6 +200,29 @@ export function AutofixSettingsCard({
                 </Link>
               )}
             </p>
+          )}
+          {cap.owner_problem ? (
+            <Alert variant="warning">
+              <AlertTitle>Automatic incidents are not starting</AlertTitle>
+              <AlertDescription>{cap.owner_problem}.</AlertDescription>
+            </Alert>
+          ) : (
+            !cap.settings.owner_access_recorded &&
+            cap.settings.mode !== 'off' && (
+              <Alert variant="warning">
+                <AlertTitle>Save these settings again</AlertTitle>
+                <AlertDescription>
+                  They were last saved by an earlier version of Temps, which did
+                  not record whether an API key was used. Automatic incidents
+                  act with the role of{' '}
+                  {cap.settings.owner_user_id != null
+                    ? `user ${cap.settings.owner_user_id}`
+                    : 'whoever saved them'}{' '}
+                  until someone saves them. After that they act as that person,
+                  within the limits of the API key if they used one.
+                </AlertDescription>
+              </Alert>
+            )
           )}
           {showPause && (
             <div className="flex flex-row items-center justify-between rounded-lg border p-4">

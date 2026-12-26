@@ -10105,6 +10105,13 @@
               "null"
             ]
           },
+          "owner_problem": {
+            "description": "Why automatic incidents cannot run as whoever last saved the settings,\ne.g. the API key they used has expired. `null` when they can, or when\nautofix is off or paused.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "reason": {
             "description": "Why autofix cannot run, when `configured` is false.",
             "type": [
@@ -10492,8 +10499,12 @@
             "description": "`off`, `propose` or `auto_merge`.",
             "type": "string"
           },
+          "owner_access_recorded": {
+            "description": "`false` when the settings were last saved by an earlier version, which\ndid not record whether an API key was used. Saving them again records\nit.",
+            "type": "boolean"
+          },
           "owner_user_id": {
-            "description": "User automatic incidents act as.",
+            "description": "User automatic incidents act as. When they saved the settings through\nan API key, with no more than that key allows.",
             "format": "int32",
             "type": [
               "integer",
@@ -10533,7 +10544,8 @@
           "mode",
           "min_confidence",
           "protected_paths",
-          "paused"
+          "paused",
+          "owner_access_recorded"
         ],
         "type": "object"
       },
@@ -181973,7 +181985,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Ask autofix to reproduce and fix an error group. Returns the open\nincident of the group when there already is one.",
+        "summary": "Ask autofix to reproduce and fix an error group. Returns the open\nincident of the group when there already is one. Started through an API\nkey, the work can do no more than that key allows, and stops when the key\nexpires or is revoked.",
         "tags": [
           "Autofix"
         ]
@@ -182626,7 +182638,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Change the project's autofix policy. The caller becomes the user that\nautomatic incidents act as.",
+        "summary": "Change the project's autofix policy. The caller becomes the user that\nautomatic incidents act as; through an API key, they can do no more than\nthat key allows, and stop when it expires or is revoked.",
         "tags": [
           "Autofix"
         ]

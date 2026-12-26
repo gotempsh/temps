@@ -190,7 +190,7 @@ pub enum AutofixError {
         limit: u64,
     },
 
-    #[error("Autofix for project {project_id} acts as user {owner_user_id}, who cannot act on it any more: {reason}. Someone with access must save the project's autofix settings to take it over")]
+    #[error("Autofix for project {project_id} cannot act as user {owner_user_id}: {reason}. Someone with access must start the fix, or save the project's autofix settings, to take it over")]
     OwnerCannotAct {
         project_id: i32,
         owner_user_id: i32,
@@ -297,8 +297,13 @@ pub struct AutofixSettingsResponse {
     /// reproduction.
     pub test_command: Option<String>,
     pub paused: bool,
-    /// User automatic incidents act as.
+    /// User automatic incidents act as. When they saved the settings through
+    /// an API key, with no more than that key allows.
     pub owner_user_id: Option<i32>,
+    /// `false` when the settings were last saved by an earlier version, which
+    /// did not record whether an API key was used. Saving them again records
+    /// it.
+    pub owner_access_recorded: bool,
     pub ai_provider: Option<String>,
     pub ai_model: Option<String>,
     #[schema(value_type = Option<String>, format = DateTime)]
@@ -316,6 +321,7 @@ impl AutofixSettingsResponse {
                 test_command: row.test_command,
                 paused: row.paused,
                 owner_user_id: row.owner_user_id,
+                owner_access_recorded: row.owner_access_recorded,
                 ai_provider: row.ai_provider,
                 ai_model: row.ai_model,
                 updated_at: Some(row.updated_at),
@@ -328,6 +334,8 @@ impl AutofixSettingsResponse {
                 test_command: None,
                 paused: false,
                 owner_user_id: None,
+                // Nothing was saved, so nothing is missing.
+                owner_access_recorded: true,
                 ai_provider: None,
                 ai_model: None,
                 updated_at: None,
@@ -352,6 +360,10 @@ pub struct AutofixCapabilityResponse {
     pub delivery: String,
     /// Why the delivery is what it is, e.g. the Git connection is missing.
     pub delivery_reason: Option<String>,
+    /// Why automatic incidents cannot run as whoever last saved the settings,
+    /// e.g. the API key they used has expired. `null` when they can, or when
+    /// autofix is off or paused.
+    pub owner_problem: Option<String>,
     pub settings: AutofixSettingsResponse,
 }
 

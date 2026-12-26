@@ -21799,7 +21799,9 @@ export const listAutofixIncidentsInfiniteOptions = (options: Options<ListAutofix
 
 /**
  * Ask autofix to reproduce and fix an error group. Returns the open
- * incident of the group when there already is one.
+ * incident of the group when there already is one. Started through an API
+ * key, the work can do no more than that key allows, and stops when the key
+ * expires or is revoked.
  */
 export const openAutofixIncidentMutation = (options?: Partial<Options<OpenAutofixIncidentData>>): UseMutationOptions<OpenAutofixIncidentResponse, OpenAutofixIncidentError, Options<OpenAutofixIncidentData>> => {
     const mutationOptions: UseMutationOptions<OpenAutofixIncidentResponse, OpenAutofixIncidentError, Options<OpenAutofixIncidentData>> = {
@@ -21926,7 +21928,8 @@ export const setAutofixPausedMutation = (options?: Partial<Options<SetAutofixPau
 
 /**
  * Change the project's autofix policy. The caller becomes the user that
- * automatic incidents act as.
+ * automatic incidents act as; through an API key, they can do no more than
+ * that key allows, and stop when it expires or is revoked.
  */
 export const updateAutofixSettingsMutation = (options?: Partial<Options<UpdateAutofixSettingsData>>): UseMutationOptions<UpdateAutofixSettingsResponse, UpdateAutofixSettingsError, Options<UpdateAutofixSettingsData>> => {
     const mutationOptions: UseMutationOptions<UpdateAutofixSettingsResponse, UpdateAutofixSettingsError, Options<UpdateAutofixSettingsData>> = {
