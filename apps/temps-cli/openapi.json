@@ -36882,6 +36882,31 @@
         ],
         "type": "object"
       },
+      "EnvironmentPostgresLoginResponse": {
+        "description": "Which PostgreSQL login the environment's next deployment uses.",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "handing_over_service_ids": {
+            "description": "Services where the previous login still has access, until a new\ndeployment has replaced the containers using it.",
+            "items": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "login": {
+            "$ref": "#/components/schemas/PostgresLoginKind"
+          }
+        },
+        "required": [
+          "enabled",
+          "login",
+          "handing_over_service_ids"
+        ],
+        "type": "object"
+      },
       "EnvironmentReachability": {
         "description": "Everything about one environment's addresses.",
         "properties": {
@@ -70090,6 +70115,14 @@
         ],
         "type": "object"
       },
+      "PostgresLoginKind": {
+        "enum": [
+          "administrator",
+          "project",
+          "environment"
+        ],
+        "type": "string"
+      },
       "PostgresLoginPreviewOutcome": {
         "enum": [
           "new",
@@ -102396,6 +102429,18 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "UpdateEnvironmentPostgresLoginRequest": {
+        "properties": {
+          "enabled": {
+            "description": "Give the environment a login that opens its own databases only. Off\nfollows the project's setting.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
         "type": "object"
       },
       "UpdateEnvironmentSettingsRequest": {
@@ -193937,6 +193982,197 @@
         "summary": "An environment's network policy, for the people who work on its project",
         "tags": [
           "Network Policy"
+        ]
+      }
+    },
+    "/projects/{project_id}/environments/{environment_id}/postgres-login": {
+      "get": {
+        "operationId": "get_environment_postgres_login",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Environment ID",
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentPostgresLoginResponse"
+                }
+              }
+            },
+            "description": "The login of the next deployment"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Insufficient permission"
+          },
+          "404": {
+            "description": "Environment not found in this project"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Show which PostgreSQL login an environment uses",
+        "tags": [
+          "External Services"
+        ]
+      },
+      "put": {
+        "operationId": "set_environment_postgres_login",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Environment ID",
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateEnvironmentPostgresLoginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentPostgresLoginResponse"
+                }
+              }
+            },
+            "description": "Setting saved for the next deployment"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Instance administrator required"
+          },
+          "404": {
+            "description": "Environment not found in this project"
+          },
+          "409": {
+            "description": "A linked database is shared with another environment or project, or its service is older than PostgreSQL 16"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Give an environment its own PostgreSQL login, or follow the project again",
+        "tags": [
+          "External Services"
+        ]
+      }
+    },
+    "/projects/{project_id}/environments/{environment_id}/postgres-login/preview": {
+      "get": {
+        "operationId": "preview_environment_postgres_login",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Environment ID",
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectPostgresLoginPreview"
+                }
+              }
+            },
+            "description": "What the next deployment would do to each linked database"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Instance administrator required"
+          },
+          "404": {
+            "description": "Environment not found in this project"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Report what an environment login would change, without changing it",
+        "tags": [
+          "External Services"
         ]
       }
     },
