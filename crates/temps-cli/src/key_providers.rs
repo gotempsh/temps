@@ -356,8 +356,17 @@ mod tests {
         name_the_provider(data_dir.path(), "vault");
         assert_eq!(chosen(data_dir.path()).unwrap().name(), "vault");
         name_the_provider(data_dir.path(), "vualt");
-        let error = chosen(data_dir.path()).err().unwrap().to_string();
-        assert!(error.contains("local, vault"), "{error}");
+        // The other test may have registered one of its own by now.
+        match chosen(data_dir.path()).err().unwrap() {
+            KeyProviderFileError::UnknownProvider {
+                name, available, ..
+            } => {
+                assert_eq!(name, "vualt");
+                assert!(available.iter().any(|known| known == "local"));
+                assert!(available.iter().any(|known| known == "vault"));
+            }
+            error => panic!("not refused by its name: {error}"),
+        }
     }
 
     /// One test, because what is registered lasts as long as the process.

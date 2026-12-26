@@ -374,6 +374,11 @@ pub const NOT_ENCRYPTED: &[(&str, &str, NotEncrypted)] = &[
         "credential_scope",
         NotEncrypted::NotSecret,
     ),
+    (
+        "autofix_incidents",
+        "owner_api_key_source",
+        NotEncrypted::NotSecret,
+    ),
     ("deployment_tokens", "token_hash", NotEncrypted::Derived),
     ("deployment_tokens", "token_prefix", NotEncrypted::Derived),
     ("domains", "dns_challenge_token", NotEncrypted::NotSecret),
@@ -400,6 +405,11 @@ pub const NOT_ENCRYPTED: &[(&str, &str, NotEncrypted)] = &[
         "oidc_login_states",
         "pkce_verifier",
         NotEncrypted::Presented,
+    ),
+    (
+        "project_autofix_settings",
+        "owner_api_key_source",
+        NotEncrypted::NotSecret,
     ),
     ("project_agents", "webhook_token", NotEncrypted::Presented),
     ("project_dsns", "secret_key", NotEncrypted::Presented),
