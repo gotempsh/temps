@@ -3,12 +3,7 @@
 
 import { lstat, readdir, readFile } from "node:fs/promises";
 import { basename, extname, join, relative, sep } from "node:path";
-import { CORE_SCHEMA, load, mergeTag } from "js-yaml";
-
-/** A template may repeat settings with an anchor and a merge key (`<<: *name`). */
-const YAML_SCHEMA = CORE_SCHEMA.withTags(mergeTag);
-
-const parseYaml = (text: string) => load(text, { schema: YAML_SCHEMA });
+import { load } from "js-yaml";
 
 export interface NativeTemplateValidationResult {
   valid: boolean;
@@ -764,7 +759,7 @@ export async function readAndValidateTemplatePath(
   if (files.length === 1 && files[0] === path) {
     try {
       return validateNativeTemplateConfig(
-        parseYaml(await readFile(path, "utf8")),
+        load(await readFile(path, "utf8")),
       );
     } catch (error) {
       return {
@@ -782,7 +777,7 @@ export async function readAndValidateTemplatePath(
   for (const file of files) {
     const filePath = relative(path, file).split(sep).join("/");
     try {
-      const document = parseYaml(await readFile(file, "utf8"));
+      const document = load(await readFile(file, "utf8"));
       if (!isRecord(document) || Array.isArray(document.templates)) {
         errors.push(`${filePath} must contain one template object directly`);
         continue;
