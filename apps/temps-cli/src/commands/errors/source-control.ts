@@ -7,6 +7,7 @@
 import type { Command } from 'commander'
 import { requireAuth } from '../../config/store.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
+import { readStdinText, readTextFile } from '../../lib/files.js'
 import {
   createErrorGroupIssue,
   getErrorGroupSuspectCommits,
@@ -377,11 +378,8 @@ async function ownershipSetAction(options: {
   }
   let rules: OwnershipRuleRequest[] = []
   if (options.file) {
-    const source = options.file === '-' ? Bun.stdin : Bun.file(options.file)
-    if (options.file !== '-' && !(await source.exists())) {
-      throw new Error(`No rules file at ${options.file}`)
-    }
-    const text = await source.text()
+    const text = options.file === '-' ? await readStdinText() : await readTextFile(options.file)
+    if (text === undefined) throw new Error(`No rules file at ${options.file}`)
     rules = parseOwnershipRules(text)
   }
   await requireAuth()

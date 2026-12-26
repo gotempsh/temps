@@ -271,7 +271,9 @@ export function registerGlobalLogsEndpoints(program: Command): void {
     name: "ingest",
     description: "Ingest newline-delimited JSON log lines with a log ingest key",
     body: '@raw',
-  })
+  }).description(
+    'Ingest newline-delimited JSON log lines with a log ingest key. If the server fails while storing them, the lines before the failure are kept, and sending the input again stores those twice. Keep a copy of what you pipe in',
+  )
 
   endpoint(group, logIngestBudget, {
     name: "ingest-budget",

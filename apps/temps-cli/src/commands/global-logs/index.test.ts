@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, test } from 'bun:test'
+import { Command } from 'commander'
+import { registerGlobalLogsEndpoints } from './endpoints.js'
 import {
   buildFilters,
   describeCollection,
@@ -294,5 +296,17 @@ describe('facetValueName', () => {
   test('leaves readable fields, and servers that send no names, alone', () => {
     expect(facetValueName(result, 'env', 'production')).toBeUndefined()
     expect(facetValueName({}, 'project_id', '3')).toBeUndefined()
+  })
+})
+
+describe('logs ingest', () => {
+  test('its help says what a failure while storing leaves behind', () => {
+    const program = new Command()
+    registerGlobalLogsEndpoints(program)
+    const ingest = program.commands
+      .find((c) => c.name() === 'logs')
+      ?.commands.find((c) => c.name() === 'ingest')
+    const help = ingest?.helpInformation().replace(/\s+/g, ' ')
+    expect(help).toContain('the lines before the failure are kept, and sending the input again stores those twice')
   })
 })

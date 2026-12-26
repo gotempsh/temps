@@ -4,6 +4,7 @@
 // Monitors for targets outside Temps (ADR 108 D3, D4).
 
 import type { Command } from 'commander'
+import { createReadStream } from 'node:fs'
 import { requireAuth } from '../../config/store.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
 import { createTargetMonitor, getMonitorProbeLocations, updateTargetMonitor } from '../../api/sdk.gen.js'
@@ -149,16 +150,10 @@ export async function readBounded(path: string, limit: number, what: string): Pr
   const chunks: Uint8Array[] = []
   let size = 0
   try {
-    const reader = Bun.file(path).stream().getReader()
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) break
-      size += value.byteLength
-      if (size > limit) {
-        await reader.cancel()
-        throw new RangeError(`${what} ${path} is larger than ${limit} bytes`)
-      }
-      chunks.push(value)
+    for await (const chunk of createReadStream(path) as AsyncIterable<Uint8Array>) {
+      size += chunk.byteLength
+      if (size > limit) throw new RangeError(`${what} ${path} is larger than ${limit} bytes`)
+      chunks.push(chunk)
     }
   } catch (error) {
     if (error instanceof RangeError) throw new Error(error.message)
