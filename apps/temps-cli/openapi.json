@@ -7300,7 +7300,7 @@
           },
           "second_factor_awaits_administrator": {
             "default": false,
-            "description": "While `true`, `require_mfa_for_sensitive_actions` turns on by itself as\nsoon as an administrator has a second factor. Only a new installation\nstarts with this, and it ends when the rule is on. Send `false` to keep\nthe rule off; `true` does not start it again.",
+            "description": "While `true`, `require_mfa_for_sensitive_actions` turns on by itself as\nsoon as an administrator has a second factor. Only a new installation\nstarts with this, and it ends when the rule is on. Send `false` before\nthat to keep the rule off. `true` does not start it again, and neither\nchanges a rule that is on.",
             "type": "boolean"
           },
           "security_headers": {
@@ -7641,7 +7641,7 @@
             "$ref": "#/components/schemas/ScreenshotSettings"
           },
           "second_factor_awaits_administrator": {
-            "description": "While true, `require_mfa_for_sensitive_actions` turns on by itself once\nan administrator has a second factor. A new installation starts with\nthis. Save false to keep the rule off.",
+            "description": "While true, `require_mfa_for_sensitive_actions` turns on by itself once\nan administrator has a second factor. A new installation starts with\nthis. Save false before that to keep the rule off; true does not start\nit again.",
             "type": "boolean"
           },
           "security_headers": {
