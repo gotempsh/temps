@@ -29,7 +29,7 @@ struct Store {
     /// Never answer.
     stalls: bool,
     /// Leave out the headers a store or a proxy may: the length of the whole
-    /// object, and the ETag of a part of it.
+    /// object, and the ETag in the answer to `If-Match`.
     terse: bool,
     /// The `Range` and `If-Match` of every request.
     requests: Vec<(Option<String>, Option<String>)>,
@@ -51,6 +51,7 @@ async fn serve_object(State(store): State<SharedStore>, headers: HeaderMap) -> R
     let (range, if_match) = (header("range"), header("if-match"));
     store.requests.push((range.clone(), if_match.clone()));
     let etag = store.etag.clone();
+    let conditional = if_match.is_some();
     if let Some(replacement) = store.replaced_by.take() {
         store.etag = replacement;
     }
@@ -82,7 +83,7 @@ async fn serve_object(State(store): State<SharedStore>, headers: HeaderMap) -> R
     if range.is_some() || !store.terse {
         response = response.header("content-length", length);
     }
-    if !etag.is_empty() && (range.is_none() || !store.terse) {
+    if !etag.is_empty() && !(conditional && store.terse) {
         response = response.header("etag", etag);
     }
     if range.is_some() {
@@ -270,6 +271,31 @@ async fn a_download_without_an_etag_is_read_but_not_continued() {
     let error = read.expect_err("no identity");
     assert!(error.to_string().contains("no ETag"), "{error}");
     assert_eq!(requests(&store).len(), 2, "it was continued");
+}
+
+/// The checked backup is still the same one when the store does not repeat its
+/// ETag, so a download that drops once the restore started is continued.
+#[tokio::test]
+async fn a_checked_backup_is_continued_although_its_etag_is_not_repeated() {
+    let object = large_gzip();
+    let (client, store) = store_with(&object, |store| store.terse = true).await;
+    let (size, etag) = check_dump(&client, "backups", "db.sql.gz", None)
+        .await
+        .expect("a whole backup");
+    store.lock().expect("store").breaks = VecDeque::from([5_000_000]);
+
+    let (mut backup, head) = open_dump(&client, "backups", "db.sql.gz", size, etag.as_deref())
+        .await
+        .expect("open");
+    let mut read = head.chunks.concat();
+    while let Some(chunk) = backup.next().await.expect("continued") {
+        read.extend_from_slice(&chunk);
+    }
+
+    assert!(read == object);
+    let requests = requests(&store);
+    assert_eq!(requests.len(), 3, "{requests:?}");
+    assert_eq!(requests[2].1.as_deref(), Some("\"v1\""));
 }
 
 #[tokio::test]

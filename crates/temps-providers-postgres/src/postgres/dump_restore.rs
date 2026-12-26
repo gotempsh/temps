@@ -145,7 +145,8 @@ impl DumpObject {
             client: client.clone(),
             bucket: bucket.to_string(),
             key: key.to_string(),
-            etag: response.e_tag().map(str::to_string),
+            // A store may leave it out of its answer to `If-Match`.
+            etag: response.e_tag().or(etag).map(str::to_string),
             size,
             read: 0,
             body: response.body,
@@ -750,12 +751,17 @@ impl PostgresService {
             }
         };
         let replay = match (read_error, exit_code) {
-            (Some(error), _) => Err(EngineError::failed(
+            (Some(error), exit_code) => Err(EngineError::failed(
                 &self.name,
                 format!(
                     "The restore into container '{container}' had started when its backup could \
                      no longer be read: {error}. The database is only partly restored; restore it \
-                     again before using it"
+                     again before using it{}",
+                    if exit_code.is_none() {
+                        ", but first make sure that this restore ended: it may still be running"
+                    } else {
+                        ""
+                    }
                 ),
             )),
             (None, None) => Err(EngineError::failed(
