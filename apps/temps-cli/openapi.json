@@ -102989,7 +102989,7 @@
       "UpdateExternalServiceRequest": {
         "properties": {
           "docker_image": {
-            "description": "Docker image to use for the service (e.g., \"gotempsh/postgres-walg:18-bookworm\", \"timescale/timescaledb-ha:pg18\")\nWhen provided, the service will be recreated with the new image while preserving data",
+            "description": "Docker image to use for the service (e.g., \"gotempsh/postgres-walg:18-bookworm\", \"timescale/timescaledb-ha:pg18\")\nOn the control plane, the container is recreated with the new image and keeps its data;\nthe change is refused when it would not. For a service on a worker node, do not use this: it\nstops the service, whose container is not replaced there. Back the data up and restore it into\na new service with the new image.",
             "type": [
               "string",
               "null"

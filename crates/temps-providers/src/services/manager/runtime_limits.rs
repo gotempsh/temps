@@ -630,10 +630,7 @@ impl ExternalServiceManager {
         // redeploy/recreate the service on that node.
         if service.node_id.is_some() {
             return Err(ExternalServiceError::InternalError {
-                reason: format!(
-                    "Service {} runs on a remote node; recreate it on that node to apply {}",
-                    service.id, purpose.what
-                ),
+                reason: worker_recreate_reason(service, purpose.what),
             });
         }
 
@@ -944,6 +941,33 @@ impl ExternalServiceManager {
             applied,
             shm_not_applied,
         })
+    }
+}
+
+/// What to check before the container of a PostgreSQL service on a worker is
+/// replaced by hand. Workers used to create it without `PGDATA`, so images that
+/// keep their data outside `/var/lib/postgresql/<version>/docker` never wrote
+/// it to the service's volume, and it is lost with the container.
+const WORKER_DATA_CHECK: &str =
+    "Do not stop, recreate or remove the container before you know where its data is: on a \
+     worker, PostgreSQL data can be outside the service's volume, and is then lost with the \
+     container. Run SHOW data_directory; in the database. Only \
+     /var/lib/postgresql/<version>/docker is on the volume. With any other directory, back the \
+     database up with pg_dumpall and restore it into a new service";
+
+/// Why a setting that needs a new container is not applied to a service on a
+/// worker node, whose container this process does not replace. For PostgreSQL
+/// it says what to check before anybody replaces it by hand.
+fn worker_recreate_reason(service: &external_services::Model, what: &str) -> String {
+    let id = service.id;
+    if service.service_type == "postgres" {
+        format!(
+            "Service {id} runs on a worker node, where Temps does not replace its container, and \
+             only a new container applies {what}. {}",
+            WORKER_DATA_CHECK
+        )
+    } else {
+        format!("Service {id} runs on a remote node; recreate it on that node to apply {what}")
     }
 }
 
