@@ -46,11 +46,15 @@ export async function writeStream(
     // stdout belongs to the process: never end it. Every write is waited for,
     // the last one too, which `{ end: false }` would not do.
     const write = new Writable({ write: (chunk, _encoding, done) => void stdout.write(chunk, done) })
-    // A failed write is also emitted, later. It is reported from here.
+    // A failed write is also emitted, after it was reported from here: the
+    // listener is there until then, or until the end when no write failed.
     const reported = () => {}
-    stdout.on('error', reported)
-    await pipeline(source, count, write)
-    stdout.off('error', reported)
+    stdout.once('error', reported)
+    try {
+      await pipeline(source, count, write)
+    } finally {
+      if (!stdout.errored) stdout.off('error', reported)
+    }
   }
   return bytes
 }
