@@ -161,6 +161,59 @@ Without `encryption_key`, nothing encrypted with it can be read. If the file is 
 - `temps doctor` checks that both files exist, that the key has the expected format, and that it opens the secrets in the database.
 - If you put the wrong `encryption_key` file in place, Temps can start but cannot read the stored secrets, and the log says so. Put the original file back and restart.
 
+### Keep the key in Vault {{ anchor: true, id: 'vault-key-provider' }}
+
+A new installation can have its data keys wrapped by a key in HashiCorp Vault's transit engine, which never leaves Vault. OpenBao has the same API. Temps asks Vault when it starts, and never sends a stored secret to it.
+
+<Warning>
+This is the first part of the feature. Stored values are still encrypted with `encryption_key`, so keep that file and its backup. An installation that is already in use cannot be moved to Vault yet: with the file below in place, it refuses to start and changes nothing.
+</Warning>
+
+1. In Vault, create the key and a policy that allows nothing but using it:
+
+```bash
+vault secrets enable transit
+vault write -f transit/keys/temps type=aes256-gcm96
+vault policy write temps - <<'POLICY'
+path "transit/encrypt/temps" { capabilities = ["update"] }
+path "transit/decrypt/temps" { capabilities = ["update"] }
+POLICY
+```
+
+2. Create the credential Temps signs in with, and store the secret ID in the data directory as a file only the Temps user can read (mode `0600`). Temps refuses to use one that others can read:
+
+```bash
+vault auth enable approle
+vault write auth/approle/role/temps token_policies=temps token_ttl=10m
+vault read -field=role_id auth/approle/role/temps/role-id
+vault write -f -field=secret_id auth/approle/role/temps/secret-id
+```
+
+3. Before the first start, create `<data_dir>/key-provider.toml`, which other users must not be able to write:
+
+```toml
+version = 1
+provider = "vault"
+
+[settings]
+address = "https://vault.example.com:8200"
+key = "temps"
+# Only when Vault's certificate is from an authority of your own:
+ca_file = "vault-ca.pem"
+
+[settings.app_role]
+role_id = "the role ID"
+secret_id_file = "vault-secret-id"
+```
+
+File names are relative to the data directory. With a token instead of an AppRole, leave out `[settings.app_role]` and set `token_file`. Temps reads that file for every request, so whatever renews the token only has to replace the file. The optional settings are `mount` (`transit`), `namespace`, and `mount` in `[settings.app_role]` (`approle`).
+
+4. Start Temps. If Vault refuses something, Temps stops and says what. From then on, the **Key provider** section of `temps doctor` asks Vault too.
+
+- The address must start with `https://`, unless Vault runs on the same machine.
+- **Temps does not start while Vault is sealed or unreachable.** It asks again for two minutes and then exits. A server that is running is not affected. On a single server, a restart during an outage of Vault takes your sites down.
+- Include Vault in your backups. For now, losing its key does not lose the secrets as long as you have `encryption_key`: remove `key-provider.toml`, and Temps starts with that file again.
+
 ---
 
 ## Back up and test the restore {{ anchor: true, id: 'backups' }}
