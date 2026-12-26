@@ -10445,8 +10445,9 @@ export const addClusterMemberMutation = (options?: Partial<Options<AddClusterMem
  *
  * Refuses to remove the monitor (singleton), the current primary
  * (failover first), or any member if the cluster would drop below the
- * 2-data-member quorum required for HA. Stops + removes the container,
- * deletes the row, and drops the Tier-2 DNS record.
+ * 2-data-member quorum required for HA. Drops it from the failover monitor,
+ * then removes its container and data, deletes the row, and drops the
+ * Tier-2 DNS record. Until the monitor confirms the drop its data is kept.
  */
 export const removeClusterMemberMutation = (options?: Partial<Options<RemoveClusterMemberData>>): UseMutationOptions<RemoveClusterMemberResponse, DefaultError, Options<RemoveClusterMemberData>> => {
     const mutationOptions: UseMutationOptions<RemoveClusterMemberResponse, DefaultError, Options<RemoveClusterMemberData>> = {

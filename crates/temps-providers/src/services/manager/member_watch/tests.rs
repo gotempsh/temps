@@ -1027,12 +1027,19 @@ mod docker {
             .await
             .expect("a retried removal finishes, even once its node is back");
         assert!(retried.already_admitted, "decided from the locked row");
-        let failed_drop = Err(ExternalServiceError::InternalError {
-            reason: "pg_autoctl drop node failed".to_string(),
+        use crate::services::manager::cluster_members::{
+            removal_not_confirmed, DropFailure, MemberContainer,
+        };
+        let failed_drop = Err(DropFailure {
+            error: ExternalServiceError::InternalError {
+                reason: "pg_autoctl drop node failed".to_string(),
+            },
+            may_have_run: true,
         });
         assert!(
-            crate::services::manager::cluster_members::removal_left_registered(
+            removal_not_confirmed(
                 &failed_drop,
+                &MemberContainer::Orphaned,
                 false,
                 retried.already_admitted,
             )

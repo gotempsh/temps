@@ -73414,7 +73414,7 @@ export type AddClusterMemberErrors = {
      */
     400: unknown;
     /**
-     * Insufficient permissions or deployment-token caller
+     * Insufficient permissions, deployment-token caller, or the host policy of the worker node of one of the cluster's members denies preparing it for the new member, and no member was added
      */
     403: unknown;
     /**
@@ -73422,7 +73422,7 @@ export type AddClusterMemberErrors = {
      */
     404: unknown;
     /**
-     * The member cannot be placed as requested, or this process has no local Docker daemon
+     * The member cannot be placed as requested; this process has no local Docker daemon; or the agent of the worker node of one of the cluster's members is too old to prepare it for the new member (error_code NODE_AGENT_UPDATE_REQUIRED), and no member was added
      */
     409: unknown;
     /**
@@ -73470,7 +73470,7 @@ export type RemoveClusterMemberErrors = {
      */
     404: unknown;
     /**
-     * The member is still being provisioned; its removal began but could not be finished, so remove it again; or the agent of the failover monitor's worker node is too old to drop it from the cluster (error_code NODE_AGENT_UPDATE_REQUIRED), and this request removed nothing
+     * The member is still being provisioned; another request is already removing it; its removal began but could not be finished (its data is kept until the failover monitor confirms dropping it), so remove it again; or the agent of the failover monitor's worker node is too old to drop it from the cluster (error_code NODE_AGENT_UPDATE_REQUIRED), and this request removed nothing
      */
     409: unknown;
     /**

@@ -37,6 +37,8 @@ mod test_worker;
 pub(crate) use test_support::LocalClusterHealth;
 #[cfg(test)]
 pub(crate) use test_support::{environment_model, environment_preview_project};
+#[cfg(all(test, feature = "docker-tests"))]
+pub(crate) use test_worker::{DENIED, HANGS_UP};
 mod transactions;
 mod types;
 
@@ -197,6 +199,9 @@ pub struct ExternalServiceManager {
     /// Keep a link's database assignment stable from validation through
     /// scoped provisioning, without holding a database transaction open.
     project_database_assignment_locks: Arc<manager::ServiceLocks>,
+    /// One lock per cluster member, by its id, held by its removal from
+    /// admission to the end, so two removals never act on it at once.
+    member_removal_locks: Arc<manager::ServiceLocks>,
     /// The control plane's cluster resolver address (ADR-024), published by
     /// the deployer's probe only while cluster DNS is enabled and the
     /// resolver answers. Empty otherwise, and on processes that run no
@@ -263,6 +268,7 @@ impl ExternalServiceManager {
             reconciler_shutdowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             service_tls_locks: Arc::default(),
             project_database_assignment_locks: Arc::default(),
+            member_removal_locks: Arc::default(),
             cluster_dns_slot: Arc::new(std::sync::RwLock::new(None)),
             worker_credentials,
             cpu_limits_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -295,6 +301,7 @@ impl ExternalServiceManager {
             reconciler_shutdowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             service_tls_locks: Arc::default(),
             project_database_assignment_locks: Arc::default(),
+            member_removal_locks: Arc::default(),
             cluster_dns_slot: Arc::new(std::sync::RwLock::new(None)),
             worker_credentials,
             cpu_limits_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),

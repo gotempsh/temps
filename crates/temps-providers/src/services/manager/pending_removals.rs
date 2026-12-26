@@ -11,7 +11,8 @@
 //!
 //! [`ExternalServiceManager::finish_member_removals_on_recovered_nodes`]
 //! runs both down once the node heartbeats again: it removes the recorded
-//! containers (and their data volumes), and retries the kept removals, so a
+//! containers (and their data volumes), once the cluster's monitor is known
+//! not to list their member any more, and retries the kept removals, so a
 //! node that comes back does not keep running a member Temps no longer
 //! tracks. Deleting the node drops its records instead. The node health
 //! loop runs it as its own task, never inline with failover detection.
@@ -28,8 +29,12 @@ use sea_orm::{
     ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use temps_entities::{nodes, orphaned_service_containers, service_members};
+use temps_providers_postgres::cluster_membership::MonitorDrop;
 use tracing::{info, warn};
 
+use super::cluster_members::{
+    confirm_failed_drop, DropSteps, ForcedDrop, MemberDrop, MonitorListing,
+};
 use super::node_loss::{LOST_NODE_RECOVERY_HEARTBEAT_SECS, NODE_STATUS_OFFLINE};
 use crate::services::{ExternalServiceError, ExternalServiceManager, MEMBER_REMOVING_STATUS};
 
@@ -67,6 +72,30 @@ fn recovered_nodes(now: DateTime<Utc>) -> sea_orm::sea_query::SelectStatement {
                 .gte(now - chrono::Duration::seconds(LOST_NODE_RECOVERY_HEARTBEAT_SECS)),
         )
         .to_owned()
+}
+
+/// Drop a member whose row is already gone and whose node is back. The
+/// monitor is read before anything is asked of it: the member runs again, so
+/// one it still lists is dropped as any running standby is, and never while
+/// it is the primary.
+pub(super) async fn drop_orphan(steps: &impl DropSteps) -> Result<(), String> {
+    match steps.listing().await {
+        MonitorListing::Absent => return Ok(()),
+        MonitorListing::Unreadable(reason) => return Err(reason),
+        MonitorListing::Primary => {
+            return Err(
+                "the monitor reports it as the primary: trigger a failover first".to_string(),
+            )
+        }
+        MonitorListing::Standby => {}
+    }
+    match steps.drop_member(MonitorDrop::Graceful).await {
+        Ok(_) => Ok(()),
+        Err(failure) => confirm_failed_drop(steps, ForcedDrop::OnceStopped, failure)
+            .await
+            .map(|_| ())
+            .map_err(|failure| failure.to_string()),
+    }
 }
 
 impl ExternalServiceManager {
@@ -164,6 +193,12 @@ impl ExternalServiceManager {
     /// anyway proves nothing about who owns the container: the record is
     /// kept, with the reason, and nothing is removed. A name match never
     /// cancels the cleanup.
+    ///
+    /// The member may still be registered: with the monitor down, a removal
+    /// on a lost node finishes without its answer. A node that is back has
+    /// brought that member back too, perhaps as the primary by now. So the
+    /// container and its data go only once the monitor is known not to list
+    /// it (see [`Self::confirm_orphan_dropped`]).
     pub(crate) async fn remove_orphaned_container(
         &self,
         orphan: &orphaned_service_containers::Model,
@@ -181,6 +216,15 @@ impl ExternalServiceManager {
                 holder.id, holder.status, orphan.container_name, orphan.node_id
             ));
         }
+        self.confirm_orphan_dropped(orphan)
+            .await
+            .map_err(|reason| {
+                format!(
+                    "the failover monitor has not confirmed that it dropped '{}', so its container \
+                     and data are kept: {reason}",
+                    orphan.container_name
+                )
+            })?;
         super::cluster_members::within(
             super::cluster_members::MEMBER_CONTAINER_REMOVAL_TIMEOUT,
             "removing the orphaned container on its node",
@@ -199,6 +243,24 @@ impl ExternalServiceManager {
             .await
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// Whether the monitor no longer lists the member `orphan` belonged to,
+    /// dropping it if it still does. It is usually gone already, dropped when
+    /// it was removed. `Ok` too once the whole service was deleted, its
+    /// monitor with it.
+    async fn confirm_orphan_dropped(
+        &self,
+        orphan: &orphaned_service_containers::Model,
+    ) -> Result<(), String> {
+        let Some(service_id) = orphan.service_id else {
+            return Ok(());
+        };
+        let service = self
+            .get_service(service_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        drop_orphan(&MemberDrop::of_orphan(self, &service, orphan)).await
     }
 
     /// Finish what removals left behind on nodes that are back (see the

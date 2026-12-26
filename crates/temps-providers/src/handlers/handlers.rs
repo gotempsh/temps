@@ -2849,9 +2849,9 @@ async fn retry_cluster(
     responses(
         (status = 202, description = "Cluster member provisioning started", body = ServiceMemberInfo),
         (status = 400, description = "Validation failed (wrong topology, status, or role)"),
-        (status = 403, description = "Insufficient permissions or deployment-token caller"),
+        (status = 403, description = "Insufficient permissions, deployment-token caller, or the host policy of the worker node of one of the cluster's members denies preparing it for the new member, and no member was added"),
         (status = 404, description = "Service or requested node not found"),
-        (status = 409, description = "The member cannot be placed as requested, or this process has no local Docker daemon"),
+        (status = 409, description = "The member cannot be placed as requested; this process has no local Docker daemon; or the agent of the worker node of one of the cluster's members is too old to prepare it for the new member (error_code NODE_AGENT_UPDATE_REQUIRED), and no member was added"),
         (status = 500, description = "Internal server error")
     ),
     params(("id" = i32, Path, description = "External service ID")),
@@ -2959,8 +2959,9 @@ async fn get_cluster_member(
 ///
 /// Refuses to remove the monitor (singleton), the current primary
 /// (failover first), or any member if the cluster would drop below the
-/// 2-data-member quorum required for HA. Stops + removes the container,
-/// deletes the row, and drops the Tier-2 DNS record.
+/// 2-data-member quorum required for HA. Drops it from the failover monitor,
+/// then removes its container and data, deletes the row, and drops the
+/// Tier-2 DNS record. Until the monitor confirms the drop its data is kept.
 #[utoipa::path(
     delete,
     path = "/external-services/{id}/members/{member_id}",
@@ -2970,7 +2971,7 @@ async fn get_cluster_member(
         (status = 400, description = "Validation failed (monitor, primary, or quorum violation)"),
         (status = 403, description = "Insufficient permissions, deployment-token caller, or the host policy of the failover monitor's worker node denies dropping the member, and this request removed nothing"),
         (status = 404, description = "Service or member not found"),
-        (status = 409, description = "The member is still being provisioned; its removal began but could not be finished, so remove it again; or the agent of the failover monitor's worker node is too old to drop it from the cluster (error_code NODE_AGENT_UPDATE_REQUIRED), and this request removed nothing"),
+        (status = 409, description = "The member is still being provisioned; another request is already removing it; its removal began but could not be finished (its data is kept until the failover monitor confirms dropping it), so remove it again; or the agent of the failover monitor's worker node is too old to drop it from the cluster (error_code NODE_AGENT_UPDATE_REQUIRED), and this request removed nothing"),
         (status = 500, description = "Internal server error")
     ),
     params(

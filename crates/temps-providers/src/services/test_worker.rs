@@ -11,15 +11,23 @@ use temps_core::node_pki::{generate_cluster_ca, generate_node_keypair_csr, sign_
 use temps_entities::{nodes, settings};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-pub(super) const OPERATION: &str = "/agent/services/operation";
-pub(super) const EXEC: &str = "/agent/services/exec";
+pub(crate) const OPERATION: &str = "/agent/services/operation";
+pub(crate) const EXEC: &str = "/agent/services/exec";
 /// An agent that has no operation route.
-pub(super) const NO_ROUTE: (&str, &str) = ("405 Method Not Allowed", "");
+pub(crate) const NO_ROUTE: (&str, &str) = ("405 Method Not Allowed", "");
 /// An agent whose host policy denies the operation.
-pub(super) const DENIED: (&str, &str) = (
+pub(crate) const DENIED: (&str, &str) = (
     "403 Forbidden",
     r#"{"success":false,"data":null,"error":"refused","host_policy_denied":{"capability":"container_exec","node":"worker-3"}}"#,
 );
+
+/// An agent whose command ran and exited 0.
+pub(crate) const DONE: (&str, &str) = (
+    "200 OK",
+    r#"{"success":true,"data":{"exit_code":0,"stdout":"","stderr":""},"error":null}"#,
+);
+/// An agent that hangs up without answering what it was asked.
+pub(crate) const HANGS_UP: (&str, &str) = ("", "");
 
 /// The path of the one HTTP/1 request on `stream`, read to its end.
 async fn read_request(stream: &mut (impl AsyncReadExt + Unpin)) -> String {
@@ -45,7 +53,7 @@ async fn read_request(stream: &mut (impl AsyncReadExt + Unpin)) -> String {
 }
 
 /// Worker node 3, its agent running until this is dropped.
-pub(super) struct TestWorker {
+pub(crate) struct TestWorker {
     pub node: nodes::Model,
     /// The settings row holding the CA the worker's certificate is from.
     pub settings: settings::Model,
@@ -58,6 +66,24 @@ impl TestWorker {
     /// status line and a body), and runs what its free-form exec route is
     /// sent.
     pub async fn start(operation_answer: (&'static str, &'static str)) -> Self {
+        Self::answering(move |_| operation_answer).await
+    }
+
+    /// An agent that answers a request for a path with `answer` of it, and
+    /// runs what its free-form exec route is sent.
+    pub async fn answering(
+        answer: impl Fn(&str) -> (&'static str, &'static str) + Send + 'static,
+    ) -> Self {
+        let encryption =
+            temps_core::EncryptionService::new_from_password("service-parameter-reveal-test");
+        Self::known_to(&encryption, answer).await
+    }
+
+    /// [`Self::answering`], its secrets stored encrypted with `encryption`.
+    pub async fn known_to(
+        encryption: &temps_core::EncryptionService,
+        answer: impl Fn(&str) -> (&'static str, &'static str) + Send + 'static,
+    ) -> Self {
         temps_core::tls_provider::install_default();
         let ca = generate_cluster_ca().unwrap();
         let sans = ["127.0.0.1".to_string()];
@@ -85,9 +111,12 @@ impl TestWorker {
                         r#"{"success":true,"data":{"exit_code":0,"stdout":"temps-fence:2:0/3000060","stderr":""},"error":null}"#,
                     )
                 } else {
-                    operation_answer
+                    answer(&path)
                 };
                 paths.lock().unwrap().push(path);
+                if (status, body) == HANGS_UP {
+                    continue;
+                }
                 let answer = format!(
                     "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
                      connection: close\r\n\r\n{body}",
@@ -98,8 +127,6 @@ impl TestWorker {
             }
         });
 
-        let encryption =
-            temps_core::EncryptionService::new_from_password("service-parameter-reveal-test");
         let mut settings = temps_config::AppSettings::default();
         settings.multi_node.cluster_ca_cert_pem = Some(ca.cert_pem);
         settings.multi_node.cluster_ca_key_encrypted =

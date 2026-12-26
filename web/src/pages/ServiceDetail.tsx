@@ -2117,11 +2117,10 @@ export function ServiceDetail() {
         verb="Remove"
         consequences={
           <>
-            Stops and removes it from {service.service.name}. The container, its
-            data volume, and the member&apos;s DNS record will be deleted. The
-            pg_auto_failover monitor will mark the node as unreachable; run{' '}
-            <span className="font-mono">pg_autoctl drop node</span> manually if
-            you want a fully-clean monitor view.
+            Drops it from the failover monitor of {service.service.name}, then
+            deletes its container, its data volume, and its DNS record. If the
+            monitor does not confirm the drop, its data is kept and it stays
+            listed as being removed: remove it again to finish.
           </>
         }
         isPending={removeMember.isPending}
