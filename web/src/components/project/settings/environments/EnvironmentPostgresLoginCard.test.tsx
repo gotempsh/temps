@@ -81,7 +81,7 @@ test('checks this environment first and saves only on request', async () => {
   const screen = renderCard('admin')
   expect(
     await screen.findByText(
-      'The app can open the databases of every environment.'
+      'The next deployment can open the databases of every environment.'
     )
   ).toBeTruthy()
   fireEvent.click(screen.getByRole('switch', { name: LABEL }))
@@ -90,12 +90,19 @@ test('checks this environment first and saves only on request', async () => {
   )
   expect(await screen.findByText('3 objects change owner')).toBeTruthy()
   expect(api.called('PUT', PATH)).toBe(false)
+  // Turned off and on again, the answer is still there.
+  fireEvent.click(screen.getByRole('switch', { name: LABEL }))
+  await waitFor(() =>
+    expect(screen.queryByText('3 objects change owner')).toBeNull()
+  )
+  fireEvent.click(screen.getByRole('switch', { name: LABEL }))
+  expect(await screen.findByText('3 objects change owner')).toBeTruthy()
 
   fireEvent.click(screen.getByRole('button', { name: 'Save' }))
   await waitFor(() => expect(changes).toEqual([{ enabled: true }]))
   expect(
     await screen.findByText(
-      'The app can open only this environment’s databases.'
+      'The next deployment can open only this environment’s databases.'
     )
   ).toBeTruthy()
   expect(screen.getByText(/previous login keeps access/)).toBeTruthy()

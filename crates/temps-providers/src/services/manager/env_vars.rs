@@ -360,15 +360,25 @@ impl ExternalServiceManager {
             &crate::externalsvc::scoped_resource_name(&project_scope, &environment_scope),
         );
         let scoped_postgres = if service_type == ServiceType::Postgres {
-            self.scoped_postgres_login_on(&service, &parameters, project_id, environment_id)
-                .await?
+            Some(
+                self.scoped_postgres_login_on(&service, &parameters, project_id, environment_id)
+                    .await?,
+            )
         } else {
             None
         };
-        let _assignment_guard = assignment_guard.filter(|_| scoped_postgres.is_some());
+        // The administrator's login changes nothing on the server, unless the
+        // environment had its own before.
+        let _assignment_guard = assignment_guard.filter(|_| {
+            scoped_postgres.as_ref().is_some_and(|scoped| {
+                scoped.scope != PostgresLoginScope::Administrator || scoped.switched_at.is_some()
+            })
+        });
         let project_login = if let Some(scoped) = scoped_postgres {
-            self.check_project_database_assignment(service_id_val, project_id, &resource_name)
-                .await?;
+            if scoped.scope != PostgresLoginScope::Administrator {
+                self.check_project_database_assignment(service_id_val, project_id, &resource_name)
+                    .await?;
+            }
             let login = self
                 .allocate_scoped_postgres_login(
                     scoped.scope,
@@ -382,7 +392,7 @@ impl ExternalServiceManager {
                 &parameters,
                 &resource_name,
                 (project_id, environment_id),
-                login.id,
+                login.as_ref().map(|login| login.id),
                 scoped.switched_at,
             )
             .await?;
@@ -391,7 +401,7 @@ impl ExternalServiceManager {
                 service_id_val,
                 &resource_name,
             );
-            Some((login, adopt_existing))
+            login.map(|login| (login, adopt_existing))
         } else {
             None
         };

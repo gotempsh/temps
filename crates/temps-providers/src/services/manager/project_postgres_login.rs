@@ -137,21 +137,27 @@ impl ExternalServiceManager {
             return Ok(parameters);
         }
         let scope = match environment_id {
-            Some(environment_id) => self
-                .scoped_postgres_login(project_id, environment_id)
-                .await?
-                .map(|login| login.scope),
-            None => self
+            Some(environment_id) => {
+                self.scoped_postgres_login(project_id, environment_id)
+                    .await?
+                    .scope
+            }
+            None if self
                 .enabled_postgres_login_settings(project_id)
                 .await?
-                .map(|_| PostgresLoginScope::Project),
+                .is_some() =>
+            {
+                PostgresLoginScope::Project
+            }
+            None => PostgresLoginScope::Administrator,
         };
         let username = match (scope, environment_id) {
-            (Some(PostgresLoginScope::Environment), Some(environment_id)) => self
+            (PostgresLoginScope::Administrator, _) => return Ok(parameters),
+            (PostgresLoginScope::Environment, Some(environment_id)) => self
                 .environment_postgres_role(environment_id, service.id)
                 .await?
                 .unwrap_or_else(|| "environment_login_pending".into()),
-            (Some(PostgresLoginScope::Project | PostgresLoginScope::Environment), _) => {
+            (PostgresLoginScope::Project | PostgresLoginScope::Environment, _) => {
                 project_postgres_logins::Entity::find()
                     .select_only()
                     .column(project_postgres_logins::Column::Id)
@@ -163,7 +169,6 @@ impl ExternalServiceManager {
                     .map(ProjectLoginAccess::role_name)
                     .unwrap_or_else(|| "project_login_pending".into())
             }
-            (Some(PostgresLoginScope::Administrator) | None, _) => return Ok(parameters),
         };
         parameters.insert("username".into(), serde_json::Value::String(username));
         parameters.insert("password".into(), serde_json::Value::String("***".into()));

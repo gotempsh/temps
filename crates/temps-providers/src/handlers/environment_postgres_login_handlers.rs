@@ -463,7 +463,7 @@ mod tests {
                 environment_id: 20,
                 database_name: "shop_preview".into(),
                 previous_login: uuid::Uuid::from_u128(1),
-                current_login: uuid::Uuid::from_u128(2),
+                current_login: Some(uuid::Uuid::from_u128(2)),
                 switched_at: chrono::Utc::now(),
             }]
         };

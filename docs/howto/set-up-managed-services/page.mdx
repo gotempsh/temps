@@ -243,14 +243,14 @@ A project's login opens the databases of all its environments, so a preview depl
 bunx @temps-sdk/cli projects preview-environment-postgres-login 20 --project my-app
 
 # Switch, then redeploy the environment
-bunx @temps-sdk/cli projects set-environment-postgres-login 20 --project my-app --enabled true
+bunx @temps-sdk/cli projects set-environment-postgres-login 20 --project my-app --enabled
 ```
 
 The environment needs a database of its own on every linked PostgreSQL service. Temps refuses the switch when a database is shared with another environment or project, or when a service is older than PostgreSQL 16.
 
 The running version keeps its access while the new one starts, so the switch causes no downtime. Once the new version serves and the old containers are gone, Temps ends the access of the previous login, within about a minute. Until then the environment's settings say that the previous login still has access. A workspace, or anything else that asks Temps for the environment's credentials, gets the new login from the moment you switch; one that still has the previous login must ask again once its access ends. If you changed which database the project uses, Temps also waits until the project's other environments are redeployed, because their containers still use the database they started with.
 
-Turning the setting off works the same way in the other direction: the next deployment uses the project's setting again, and no data is dropped.
+Turning the setting off works the same way in the other direction: the next deployment uses the project's setting again, and no data is dropped. If that is the administrator login, the databases go back to the administrator once the old containers are gone.
 
 Before you downgrade Temps to a version without this setting, turn it off for every environment and redeploy. An older version does not know these logins, and its deployments fail with a message that the database belongs to a different owner.
 

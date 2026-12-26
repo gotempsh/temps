@@ -51,9 +51,9 @@ impl MigrationTrait for Migration {
                     environment_id integer NOT NULL,
                     database_name text NOT NULL,
                     previous_login uuid NOT NULL,
-                    current_login uuid NOT NULL,
+                    current_login uuid,
                     switched_at timestamptz NOT NULL,
-                    PRIMARY KEY (service_id, environment_id)
+                    PRIMARY KEY (service_id, environment_id, database_name)
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_postgres_login_handovers_environment_id

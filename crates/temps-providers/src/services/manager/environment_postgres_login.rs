@@ -28,7 +28,7 @@ use temps_entities::{
 };
 use temps_providers_postgres::postgres::project_login::ProjectLoginAccess;
 use temps_providers_postgres::postgres::project_login_handover::{
-    end_membership_sql, handover_sql, settle_sql,
+    end_membership_sql, handover_sql, release_sql, settle_sql,
 };
 use temps_providers_postgres::postgres::project_login_preview::{
     server_preview_sql, ServerPreview,
@@ -43,7 +43,8 @@ const SETTLE_BATCH: usize = 50;
 /// Switches no running container depends on any more: the environment serves
 /// a deployment created after the switch (or serves nothing), and every
 /// container of an earlier one is gone. A deployment reads its credentials
-/// after it is created, so a later one cannot hold the previous login.
+/// after it is created, so a later one cannot hold the previous login. A
+/// container being removed is marked as deleted before it stops.
 ///
 /// The project's other environments count too when the service was linked
 /// differently after they were deployed: their containers still use the
@@ -59,7 +60,7 @@ const SETTLED_HANDOVERS: &str = "
     ) AND NOT EXISTS (
         SELECT 1 FROM deployment_containers c
         JOIN deployments d ON d.id = c.deployment_id
-        WHERE d.environment_id = h.environment_id AND c.deleted_at IS NULL
+        WHERE d.environment_id = h.environment_id AND (c.deleted_at IS NULL OR c.status = 'removing')
           AND d.created_at <= h.switched_at
     ) AND NOT EXISTS (
         SELECT 1 FROM environment_postgres_logins l
@@ -67,11 +68,11 @@ const SETTLED_HANDOVERS: &str = "
         JOIN deployments d ON d.project_id = l.project_id
         JOIN deployment_containers c ON c.deployment_id = d.id
         WHERE l.id IN (h.previous_login, h.current_login)
-          AND d.environment_id <> h.environment_id AND c.deleted_at IS NULL
+          AND d.environment_id <> h.environment_id AND (c.deleted_at IS NULL OR c.status = 'removing')
           AND d.created_at <= s.updated_at
-    ) AND (h.service_id, h.environment_id) > ($1, $2)
-    ORDER BY h.service_id, h.environment_id
-    LIMIT $3";
+    ) AND (h.service_id, h.environment_id, h.database_name) > ($1, $2, $3)
+    ORDER BY h.service_id, h.environment_id, h.database_name
+    LIMIT $4";
 
 /// Whose login an environment's next deployment uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,14 +92,14 @@ pub struct EnvironmentPostgresLogin {
     pub handing_over: Vec<i32>,
 }
 
-/// A scoped login the next deployment provisions.
+/// The login the next deployment uses.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct ScopedPostgresLogin {
     pub scope: PostgresLoginScope,
     /// Databases this scope may take over from the administrator.
     pub adoptable: serde_json::Value,
-    /// When this environment last changed logins.
-    pub switched_at: DateTime<Utc>,
+    /// When this environment last chose; `None` if it never did.
+    pub switched_at: Option<DateTime<Utc>>,
 }
 
 /// A login Temps recorded for a project, and the environment it belongs to:
@@ -220,8 +221,8 @@ impl ExternalServiceManager {
         let scoped = self
             .scoped_postgres_login(project_id, environment_id)
             .await?;
-        let scope = scoped.map_or(PostgresLoginScope::Administrator, |login| login.scope);
-        let handing_over = handovers::Entity::find()
+        let scope = scoped.scope;
+        let handing_over: BTreeSet<i32> = handovers::Entity::find()
             .filter(handovers::Column::EnvironmentId.eq(environment_id))
             .all(self.db.as_ref())
             .await?
@@ -231,38 +232,41 @@ impl ExternalServiceManager {
         Ok(EnvironmentPostgresLogin {
             enabled: scope == PostgresLoginScope::Environment,
             scope,
-            handing_over,
+            handing_over: handing_over.into_iter().collect(),
         })
     }
 
-    /// The login the next deployment of `environment_id` provisions, or
-    /// `None` for the service administrator's.
+    /// The login the next deployment of `environment_id` uses.
     pub(super) async fn scoped_postgres_login(
         &self,
         project_id: i32,
         environment_id: i32,
-    ) -> Result<Option<ScopedPostgresLogin>, ExternalServiceError> {
+    ) -> Result<ScopedPostgresLogin, ExternalServiceError> {
         let own = login_settings::Entity::find_by_id(environment_id)
             .one(self.db.as_ref())
             .await?;
-        let switched_at = own
-            .as_ref()
-            .map_or(DateTime::UNIX_EPOCH, |own| own.changed_at);
+        let switched_at = own.as_ref().map(|own| own.changed_at);
         if let Some(own) = own.filter(|own| own.enabled) {
-            return Ok(Some(ScopedPostgresLogin {
+            return Ok(ScopedPostgresLogin {
                 scope: PostgresLoginScope::Environment,
                 adoptable: own.legacy_databases,
                 switched_at,
-            }));
+            });
         }
-        Ok(self
-            .enabled_postgres_login_settings(project_id)
-            .await?
-            .map(|project| ScopedPostgresLogin {
-                scope: PostgresLoginScope::Project,
-                adoptable: project.legacy_databases,
-                switched_at,
-            }))
+        Ok(
+            match self.enabled_postgres_login_settings(project_id).await? {
+                Some(project) => ScopedPostgresLogin {
+                    scope: PostgresLoginScope::Project,
+                    adoptable: project.legacy_databases,
+                    switched_at,
+                },
+                None => ScopedPostgresLogin {
+                    scope: PostgresLoginScope::Administrator,
+                    adoptable: serde_json::Value::Null,
+                    switched_at,
+                },
+            },
+        )
     }
 
     /// [`Self::scoped_postgres_login`] on one service. One that is too old for
@@ -274,23 +278,28 @@ impl ExternalServiceManager {
         parameters: &HashMap<String, serde_json::Value>,
         project_id: i32,
         environment_id: i32,
-    ) -> Result<Option<ScopedPostgresLogin>, ExternalServiceError> {
+    ) -> Result<ScopedPostgresLogin, ExternalServiceError> {
         let scoped = self
             .scoped_postgres_login(project_id, environment_id)
             .await?;
         if project_login_applies_to_service(service, parameters) {
             return Ok(scoped);
         }
-        match scoped.map(|login| login.scope) {
-            Some(PostgresLoginScope::Environment) => {
+        match scoped.scope {
+            PostgresLoginScope::Environment => {
                 Err(ExternalServiceError::InvalidDatabaseProvisioning {
                     service_id: service.id,
                     project_id,
                     reason: environment_login_unsupported(service),
                 })
             }
-            Some(PostgresLoginScope::Project | PostgresLoginScope::Administrator) | None => {
-                Ok(None)
+            // Nothing on it ever belonged to an environment's login.
+            PostgresLoginScope::Project | PostgresLoginScope::Administrator => {
+                Ok(ScopedPostgresLogin {
+                    scope: PostgresLoginScope::Administrator,
+                    adoptable: serde_json::Value::Null,
+                    switched_at: None,
+                })
             }
         }
     }
@@ -400,27 +409,28 @@ impl ExternalServiceManager {
     }
 
     /// The login a deployment uses on a service: the environment's own, once
-    /// the databases it opens are known to be only its own, or the project's.
+    /// the databases it opens are known to be only its own, the project's, or
+    /// `None` for the administrator's, which is the service's own.
     pub(super) async fn allocate_scoped_postgres_login(
         &self,
         scope: PostgresLoginScope,
         project_id: i32,
         environment_id: i32,
         service_id: i32,
-    ) -> Result<ProjectPostgresLogin, ExternalServiceError> {
+    ) -> Result<Option<ProjectPostgresLogin>, ExternalServiceError> {
         match scope {
             PostgresLoginScope::Environment => {
                 self.check_environment_database_assignment(service_id, project_id, environment_id)
                     .await?;
                 self.allocate_environment_postgres_login(project_id, environment_id, service_id)
                     .await
+                    .map(Some)
             }
-            // The administrator's login is the service's own and is never
-            // allocated; `scoped_postgres_login` yields nothing for it.
-            PostgresLoginScope::Administrator | PostgresLoginScope::Project => {
-                self.allocate_project_postgres_login(self.db.as_ref(), project_id, service_id)
-                    .await
-            }
+            PostgresLoginScope::Project => self
+                .allocate_project_postgres_login(self.db.as_ref(), project_id, service_id)
+                .await
+                .map(Some),
+            PostgresLoginScope::Administrator => Ok(None),
         }
     }
 
@@ -543,7 +553,9 @@ impl ExternalServiceManager {
     }
 
     /// Before a deployment provisions `login`, move the database to it when
-    /// another login of the same project owns it. The caller holds the
+    /// another login of the same project owns it. `None` is the administrator's,
+    /// which can use the database as it is: only what the environment's own
+    /// login owns is remembered, to take it back later. The caller holds the
     /// service's assignment lock.
     pub(super) async fn hand_over_postgres_database(
         &self,
@@ -551,37 +563,58 @@ impl ExternalServiceManager {
         parameters: &HashMap<String, serde_json::Value>,
         database: &str,
         (project_id, environment_id): (i32, i32),
-        login: Uuid,
-        switched_at: DateTime<Utc>,
+        login: Option<Uuid>,
+        switched_at: Option<DateTime<Utc>>,
     ) -> Result<(), ExternalServiceError> {
+        if login.is_none() && switched_at.is_none() {
+            return Ok(());
+        }
         let siblings: Vec<_> = self
             .postgres_logins_of_project(project_id, service.id)
             .await?
             .into_iter()
-            .filter(|sibling| sibling.id != login)
+            .filter(|sibling| match login {
+                Some(login) => sibling.id != login,
+                None => sibling.environment_id == Some(environment_id),
+            })
             .collect();
-        if siblings.is_empty() {
-            return Ok(());
-        }
-        let target = self.postgres_admin_target(service, parameters).await?;
-        let server: ServerPreview = self
-            .read_as_postgres_admin(
-                service.id,
-                &target,
-                "postgres",
-                &server_preview_sql(&[database]),
-            )
-            .await?;
-        let owner = server.owners.get(database).map(String::as_str);
-        let Some(previous) = previous_login(owner, &siblings) else {
+        let owner = if siblings.is_empty() {
+            None
+        } else {
+            let target = self.postgres_admin_target(service, parameters).await?;
+            let server: ServerPreview = self
+                .read_as_postgres_admin(
+                    service.id,
+                    &target,
+                    "postgres",
+                    &server_preview_sql(&[database]),
+                )
+                .await?;
+            previous_login(server.owners.get(database).map(String::as_str), &siblings)
+                .map(|previous| (previous, target))
+        };
+        let Some((previous, target)) = owner else {
+            // The login was given up and is used again before that settled.
+            if let Some(login) = login {
+                handovers::Entity::delete_many()
+                    .filter(handovers::Column::ServiceId.eq(service.id))
+                    .filter(handovers::Column::EnvironmentId.eq(environment_id))
+                    .filter(handovers::Column::DatabaseName.eq(database))
+                    .filter(handovers::Column::PreviousLogin.eq(login))
+                    .exec(self.db.as_ref())
+                    .await?;
+            }
             return Ok(());
         };
         self.check_previous_login(previous, service.id, database, (project_id, environment_id))
             .await?;
         let previous = previous.id;
-        let statements = handover_sql(database, previous, login).map_err(|error| {
-            ExternalServiceError::from_engine(service.id, error, handover_failed)
-        })?;
+        let statements = login
+            .map(|login| handover_sql(database, previous, login))
+            .transpose()
+            .map_err(|error| {
+                ExternalServiceError::from_engine(service.id, error, handover_failed)
+            })?;
         // Recorded first: a move nobody remembers would leave the previous
         // login its access for good.
         handovers::Entity::insert(handovers::ActiveModel {
@@ -590,15 +623,15 @@ impl ExternalServiceManager {
             database_name: Set(database.to_string()),
             previous_login: Set(previous),
             current_login: Set(login),
-            switched_at: Set(switched_at),
+            switched_at: Set(switched_at.unwrap_or(DateTime::UNIX_EPOCH)),
         })
         .on_conflict(
             OnConflict::columns([
                 handovers::Column::ServiceId,
                 handovers::Column::EnvironmentId,
+                handovers::Column::DatabaseName,
             ])
             .update_columns([
-                handovers::Column::DatabaseName,
                 handovers::Column::PreviousLogin,
                 handovers::Column::CurrentLogin,
                 handovers::Column::SwitchedAt,
@@ -607,8 +640,10 @@ impl ExternalServiceManager {
         )
         .exec(self.db.as_ref())
         .await?;
-        self.run_as_postgres_admin(service.id, &target, database, &statements)
-            .await?;
+        if let Some(statements) = statements {
+            self.run_as_postgres_admin(service.id, &target, database, &statements)
+                .await?;
+        }
         tracing::info!(
             service_id = service.id,
             project_id,
@@ -627,12 +662,12 @@ impl ExternalServiceManager {
     ) -> Result<(usize, Vec<PostgresLoginNotSettled>), ExternalServiceError> {
         let mut settled = 0;
         let mut failures = Vec::new();
-        let mut after = (i32::MIN, i32::MIN);
+        let mut after = (i32::MIN, i32::MIN, String::new());
         loop {
-            let ready = self.settled_handovers(after).await?;
+            let ready = self.settled_handovers(&after).await?;
             let last = ready.len() < SETTLE_BATCH;
             for handover in ready {
-                after = (handover.service_id, handover.environment_id);
+                after = handover_key(&handover);
                 match self.settle_postgres_login(&handover).await {
                     Ok(()) => settled += 1,
                     Err(error) => failures.push(PostgresLoginNotSettled { handover, error }),
@@ -644,18 +679,20 @@ impl ExternalServiceManager {
         }
     }
 
-    /// The next switches after `(service, environment)` nothing depends on.
+    /// The next switches after `(service, environment, database)` nothing
+    /// depends on.
     async fn settled_handovers(
         &self,
-        (service_id, environment_id): (i32, i32),
+        (service_id, environment_id, database): &(i32, i32, String),
     ) -> Result<Vec<handovers::Model>, ExternalServiceError> {
         Ok(
             handovers::Model::find_by_statement(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 SETTLED_HANDOVERS,
                 [
-                    service_id.into(),
-                    environment_id.into(),
+                    (*service_id).into(),
+                    (*environment_id).into(),
+                    database.clone().into(),
                     (SETTLE_BATCH as i64).into(),
                 ],
             ))
@@ -672,7 +709,7 @@ impl ExternalServiceManager {
         let lock = self.postgres_database_assignment_lock(service_id).await;
         let _assignment = lock.lock().await;
         // A deployment may have switched it again while this waited.
-        let current = handovers::Entity::find_by_id((service_id, handover.environment_id))
+        let current = handovers::Entity::find_by_id(handover_key(handover))
             .one(self.db.as_ref())
             .await?;
         if current.as_ref() != Some(handover) {
@@ -690,28 +727,39 @@ impl ExternalServiceManager {
                 &server_preview_sql(&[database]),
             )
             .await?;
-        let (previous, login) = (handover.previous_login, handover.current_login);
-        if server.owners.get(database) == Some(&ProjectLoginAccess::role_name(login)) {
-            let statements = settle_sql(database, previous, login).map_err(|error| {
-                ExternalServiceError::from_engine(service_id, error, handover_failed)
-            })?;
+        let previous = handover.previous_login;
+        let owned_by =
+            |login| server.owners.get(database) == Some(&ProjectLoginAccess::role_name(login));
+        // Otherwise it was dropped, restored or moved since, and only the
+        // membership is left.
+        let statements = match handover.current_login {
+            Some(login) if owned_by(login) => Some(settle_sql(database, previous, login)),
+            None if owned_by(previous) => Some(release_sql(database, previous)),
+            Some(_) | None => None,
+        }
+        .transpose()
+        .map_err(|error| ExternalServiceError::from_engine(service_id, error, handover_failed))?;
+        if let Some(statements) = statements {
             self.run_as_postgres_admin(service_id, &target, database, &statements)
                 .await?;
-        } else {
-            // Dropped, restored or moved since. Only the membership is left.
-            self.run_as_postgres_admin(
-                service_id,
-                &target,
-                "postgres",
-                &end_membership_sql(previous, login),
-            )
-            .await?;
+        }
+        if let Some(login) = handover.current_login {
+            if !self.logins_share_another_database(handover, login).await? {
+                self.run_as_postgres_admin(
+                    service_id,
+                    &target,
+                    "postgres",
+                    &end_membership_sql(previous, login),
+                )
+                .await?;
+            }
         }
         handovers::Entity::delete_many()
             .filter(handovers::Column::ServiceId.eq(service_id))
             .filter(handovers::Column::EnvironmentId.eq(handover.environment_id))
+            .filter(handovers::Column::DatabaseName.eq(database))
             .filter(handovers::Column::PreviousLogin.eq(previous))
-            .filter(handovers::Column::CurrentLogin.eq(login))
+            .filter(handovers::Column::SwitchedAt.eq(handover.switched_at))
             .exec(self.db.as_ref())
             .await?;
         tracing::info!(
@@ -723,6 +771,23 @@ impl ExternalServiceManager {
         Ok(())
     }
 
+    /// Whether containers may still use the previous login of `handover` on
+    /// another database it handed to `login`. The membership covers them all.
+    async fn logins_share_another_database(
+        &self,
+        handover: &handovers::Model,
+        login: Uuid,
+    ) -> Result<bool, ExternalServiceError> {
+        Ok(handovers::Entity::find()
+            .filter(handovers::Column::ServiceId.eq(handover.service_id))
+            .filter(handovers::Column::PreviousLogin.eq(handover.previous_login))
+            .filter(handovers::Column::CurrentLogin.eq(login))
+            .filter(handovers::Column::DatabaseName.ne(handover.database_name.as_str()))
+            .one(self.db.as_ref())
+            .await?
+            .is_some())
+    }
+
     /// Settle switches in the background. One small query a minute while
     /// none is pending.
     pub fn spawn_postgres_login_settlement(self: &Arc<Self>) {
@@ -731,7 +796,7 @@ impl ExternalServiceManager {
             let mut tick = tokio::time::interval(SETTLE_INTERVAL);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // A failure that repeats is reported once.
-            let mut reported: HashSet<(i32, i32)> = HashSet::new();
+            let mut reported: HashSet<(i32, i32, String)> = HashSet::new();
             loop {
                 tick.tick().await;
                 let Some(manager) = manager.upgrade() else {
@@ -741,14 +806,14 @@ impl ExternalServiceManager {
                     Ok((_, failures)) => {
                         let failing: HashSet<_> = failures
                             .iter()
-                            .map(|f| (f.handover.service_id, f.handover.environment_id))
+                            .map(|failure| handover_key(&failure.handover))
                             .collect();
                         for PostgresLoginNotSettled { handover, error } in failures {
-                            let key = (handover.service_id, handover.environment_id);
-                            if !reported.contains(&key) {
+                            if !reported.contains(&handover_key(&handover)) {
                                 tracing::warn!(
                                     service_id = handover.service_id,
                                     environment_id = handover.environment_id,
+                                    database = handover.database_name,
                                     %error,
                                     "The previous PostgreSQL login keeps access to the database for now; retrying every minute"
                                 );
@@ -771,6 +836,14 @@ impl ExternalServiceManager {
 pub struct PostgresLoginNotSettled {
     pub handover: handovers::Model,
     pub error: ExternalServiceError,
+}
+
+fn handover_key(handover: &handovers::Model) -> (i32, i32, String) {
+    (
+        handover.service_id,
+        handover.environment_id,
+        handover.database_name.clone(),
+    )
 }
 
 fn handover_failed(error: String) -> ExternalServiceError {

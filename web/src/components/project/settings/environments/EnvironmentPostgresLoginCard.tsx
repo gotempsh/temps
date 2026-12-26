@@ -27,9 +27,10 @@ import { PostgresLoginPreview } from '../PostgresLoginPreview'
 const loginSchema = z.object({ enabled: z.boolean() })
 
 const REACHES: Record<PostgresLoginKind, string> = {
-  administrator: 'The app can open every database on the service.',
-  project: 'The app can open the databases of every environment.',
-  environment: 'The app can open only this environment’s databases.',
+  administrator: 'The next deployment can open every database on the service.',
+  project: 'The next deployment can open the databases of every environment.',
+  environment:
+    'The next deployment can open only this environment’s databases.',
 }
 
 export function EnvironmentPostgresLoginCard({
@@ -45,7 +46,8 @@ export function EnvironmentPostgresLoginCard({
   const detailId = useId()
   const path = { project_id: projectId, environment_id: environmentId }
   const options = getEnvironmentPostgresLoginOptions({ path })
-  const login = useQuery(options)
+  // A deployment starts a handover and ends it some time later.
+  const login = useQuery({ ...options, refetchInterval: 30_000 })
   const form = useForm({
     resolver: zodResolver(loginSchema),
     values: { enabled: login.data?.enabled ?? false },
@@ -123,12 +125,11 @@ export function EnvironmentPostgresLoginCard({
               }}
             />
           </div>
-          {isAdmin && enabled && (
-            <PostgresLoginPreview
-              projectId={projectId}
-              environmentId={environmentId}
-            />
-          )}
+          <PostgresLoginPreview
+            open={isAdmin && enabled}
+            projectId={projectId}
+            environmentId={environmentId}
+          />
           <SaveRow
             dirty={dirty}
             saving={save.isPending}

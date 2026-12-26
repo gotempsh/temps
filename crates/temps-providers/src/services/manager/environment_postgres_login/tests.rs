@@ -161,7 +161,7 @@ impl Fixture {
 
     async fn settled(&self) -> usize {
         self.manager
-            .settled_handovers((i32::MIN, i32::MIN))
+            .settled_handovers(&(i32::MIN, i32::MIN, String::new()))
             .await
             .unwrap()
             .len()
@@ -188,18 +188,18 @@ async fn an_environment_follows_its_project_until_it_opts_in_and_after_it_opts_o
         .set_environment_postgres_login_enabled(10, 20, true)
         .await
         .unwrap());
-    let scoped = manager
-        .scoped_postgres_login(10, 20)
-        .await
-        .unwrap()
-        .unwrap();
+    let scoped = manager.scoped_postgres_login(10, 20).await.unwrap();
     assert_eq!(scoped.scope, PostgresLoginScope::Environment);
     assert_eq!(
         scoped.adoptable,
         serde_json::json!({"4": ["preview_project_production"]})
     );
     // The other environment is not affected.
-    assert_eq!(manager.scoped_postgres_login(10, 21).await.unwrap(), None);
+    let other = manager.scoped_postgres_login(10, 21).await.unwrap();
+    assert_eq!(
+        (other.scope, other.switched_at),
+        (PostgresLoginScope::Administrator, None)
+    );
 
     assert!(manager
         .set_environment_postgres_login_enabled(10, 20, false)
@@ -407,8 +407,15 @@ async fn a_switch_settles_only_when_no_older_container_is_left() {
         .sql("UPDATE environments SET current_deployment_id = 101 WHERE id = 20")
         .await;
     assert_eq!(fixture.settled().await, 0);
+    // It is hidden before it is stopped, which may fail.
     fixture
-        .sql("UPDATE deployment_containers SET deleted_at = now() WHERE id = 1")
+        .sql(
+            "UPDATE deployment_containers SET deleted_at = now(), status = 'removing' WHERE id = 1",
+        )
+        .await;
+    assert_eq!(fixture.settled().await, 0);
+    fixture
+        .sql("UPDATE deployment_containers SET status = 'removed' WHERE id = 1")
         .await;
     assert_eq!(fixture.settled().await, 1);
     // An older deployment is current without containers, as while paused.
@@ -544,4 +551,88 @@ async fn one_pass_goes_through_every_switch_whatever_fails() {
         .await;
     let (settled, failures) = fixture.manager.settle_postgres_logins().await.unwrap();
     assert_eq!((settled, failures.len()), (0, 120));
+}
+
+/// The link changed while a switch was pending, so the environment has handed
+/// over two databases. Both end, and the login they share is left only with
+/// the last one.
+#[tokio::test]
+async fn every_database_of_a_switch_is_settled_on_its_own() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    fixture
+        .sql(
+            "INSERT INTO postgres_login_handovers
+                (service_id, environment_id, database_name, previous_login, current_login, switched_at)
+             SELECT 4, 20, name, '00000000-0000-0000-0000-000000000001',
+                '00000000-0000-0000-0000-000000000002', now()
+             FROM unnest(ARRAY['shop', 'shop_two']) name",
+        )
+        .await;
+    assert_eq!(fixture.settled().await, 2);
+    let manager = &fixture.manager;
+    let login = manager.environment_postgres_login(10, 20).await.unwrap();
+    assert_eq!(login.handing_over, [4]);
+    let first = handovers::Entity::find_by_id((4, 20, "shop".to_string()))
+        .one(fixture.db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    let share = || manager.logins_share_another_database(&first, Uuid::from_u128(2));
+    assert!(share().await.unwrap());
+    fixture
+        .sql("DELETE FROM postgres_login_handovers WHERE database_name = 'shop_two'")
+        .await;
+    assert!(!share().await.unwrap());
+}
+
+/// Back to the administrator's login: only an environment that had a login of
+/// its own has something to give back, and one that uses it again keeps it.
+#[tokio::test]
+async fn a_login_given_up_for_the_administrators_is_taken_back() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let manager = &fixture.manager;
+    let service = manager.get_service(4).await.unwrap();
+    let parameters = manager.parameters_of(&service).unwrap();
+    let hand_over = |login, switched_at| {
+        manager.hand_over_postgres_database(
+            &service,
+            &parameters,
+            "shop",
+            (10, 20),
+            login,
+            switched_at,
+        )
+    };
+    let own = manager
+        .allocate_environment_postgres_login(10, 20, 4)
+        .await
+        .unwrap();
+    hand_over(None, None).await.unwrap();
+    // This control plane has no Docker, so asking who owns the database fails
+    // and the deployment stops instead of forgetting the login.
+    hand_over(None, Some(Utc::now())).await.unwrap_err();
+
+    fixture
+        .sql(&format!(
+            "INSERT INTO postgres_login_handovers
+                (service_id, environment_id, database_name, previous_login, current_login, switched_at)
+             VALUES (4, 20, 'shop', '{0}', NULL, now()), (4, 20, 'other', '{0}', NULL, now()),
+                (4, 21, 'shop', '{0}', NULL, now())",
+            own.id
+        ))
+        .await;
+    hand_over(Some(own.id), Some(Utc::now())).await.unwrap();
+    let left: Vec<_> = handovers::Entity::find()
+        .all(fixture.db.as_ref())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|handover| (handover.environment_id, handover.database_name))
+        .collect();
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert!(!left.contains(&(20, "shop".to_string())), "{left:?}");
 }

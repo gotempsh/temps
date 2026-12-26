@@ -935,7 +935,11 @@ impl ProjectLoginAccess {
                  FROM (
                     SELECT r.rolname, array_agg(d.datname::text ORDER BY d.datname) AS databases
                     FROM pg_catalog.pg_database d
-                    JOIN pg_catalog.pg_roles r ON r.oid = d.datdba
+                    -- A login keeps a database it is handing over until the
+                    -- containers using it are gone (`project_login_handover`).
+                    JOIN pg_catalog.pg_roles r ON r.oid = d.datdba OR EXISTS (
+                        SELECT 1 FROM pg_catalog.pg_auth_members handover
+                        WHERE handover.roleid = d.datdba AND handover.member = r.oid)
                     JOIN pg_catalog.pg_auth_members m ON m.member = r.oid
                     JOIN pg_catalog.pg_roles guard ON guard.oid = m.roleid
                     WHERE guard.rolname = 'temps_project_login_guard'

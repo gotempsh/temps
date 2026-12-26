@@ -18,9 +18,12 @@ import { useQuery } from '@tanstack/react-query'
 
 /** What the next deployment would do to each linked database. */
 export function PostgresLoginPreview({
+  open,
   projectId,
   environmentId,
 }: {
+  /** Hidden, it keeps its answer for when it is shown again. */
+  open: boolean
   projectId: number
   /** Preview a login of this environment's own instead of the project's. */
   environmentId?: number
@@ -43,6 +46,7 @@ export function PostgresLoginPreview({
     ...onRequest,
   })
   const preview = environmentId === undefined ? forProject : forEnvironment
+  if (!open) return null
 
   return (
     <div className="space-y-3">

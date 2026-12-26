@@ -70,7 +70,43 @@ pub struct PostgresLoginPreview {
     pub truncated: bool,
 }
 
-/// The roles Temps recorded for the project on one service.
+/// The logins Temps recorded for the project, and what its environments are
+/// called.
+#[derive(Debug, Default)]
+struct RecordedLogins {
+    /// For each service, the role and the environment it belongs to: `None`
+    /// for the project's own.
+    roles: BTreeMap<i32, Vec<(String, Option<i32>)>>,
+    /// The environments that still exist.
+    live: HashMap<i32, String>,
+}
+
+impl RecordedLogins {
+    /// What each login on a service is to a deployment of `environment` that
+    /// uses the login of `target`: an environment, or `None` for the
+    /// project's.
+    fn seen_by(
+        &self,
+        service_id: i32,
+        environment: Option<i32>,
+        target: Option<i32>,
+    ) -> ProjectRoles {
+        let mut roles = ProjectRoles::default();
+        for (role, owner) in self.roles.get(&service_id).into_iter().flatten() {
+            let other = owner.filter(|id| Some(*id) != environment);
+            if *owner == target {
+                roles.in_use.push(role.clone());
+            } else if let Some(name) = other.and_then(|id| self.live.get(&id)) {
+                roles.held.insert(role.clone(), name.clone());
+            } else {
+                roles.movable.push(role.clone());
+            }
+        }
+        roles
+    }
+}
+
+/// The logins of the project on one service, as one deployment sees them.
 #[derive(Debug, Default)]
 struct ProjectRoles {
     /// Owning a database with one of these needs no change.
@@ -100,6 +136,13 @@ struct RecordedLinks {
 }
 
 impl RecordedLinks {
+    /// Whether the linked environment uses a login of its own.
+    fn has_own_login(&self, link: &LinkedDatabase) -> bool {
+        link.environment
+            .as_ref()
+            .is_some_and(|environment| self.environments.contains_key(&environment.id))
+    }
+
     /// Whether the deployment may take the database over from the
     /// administrator. Turning a setting on records every database linked at
     /// that moment, so until then all of them qualify; one linked later does
@@ -287,7 +330,7 @@ impl ExternalServiceManager {
         let recorded = self
             .recorded_links(project_id, environment_id, &links, shared)
             .await?;
-        let roles = self.recorded_roles(project_id, environment_id).await?;
+        let logins = self.recorded_logins(project_id).await?;
 
         let mut own: Vec<_> = links.into_iter().filter(|(_, link)| is_own(link)).collect();
         let truncated = own.len() > MAX_PREVIEWED_DATABASES;
@@ -297,21 +340,14 @@ impl ExternalServiceManager {
             by_service.entry(service_id).or_default().push(link);
         }
 
-        let no_roles = ProjectRoles::default();
         let mut databases = Vec::new();
         for (service_id, links) in by_service {
             let Some(service) = services.get(&service_id) else {
                 continue;
             };
             databases.extend(
-                self.preview_service_databases(
-                    service,
-                    links,
-                    &recorded,
-                    roles.get(&service_id).unwrap_or(&no_roles),
-                    environment_id.is_some(),
-                )
-                .await?,
+                self.preview_service_databases(service, links, &recorded, &logins, environment_id)
+                    .await?,
             );
         }
         Ok(PostgresLoginPreview {
@@ -358,11 +394,10 @@ impl ExternalServiceManager {
         })
     }
 
-    async fn recorded_roles(
+    async fn recorded_logins(
         &self,
         project_id: i32,
-        environment_id: Option<i32>,
-    ) -> Result<BTreeMap<i32, ProjectRoles>, ExternalServiceError> {
+    ) -> Result<RecordedLogins, ExternalServiceError> {
         let project = project_postgres_logins::Entity::find()
             .filter(project_postgres_logins::Column::ProjectId.eq(project_id))
             .all(self.db.as_ref())
@@ -375,7 +410,7 @@ impl ExternalServiceManager {
             .await?
             .into_iter()
             .map(|login| (login.service_id, login.id, Some(login.environment_id)));
-        let live: HashMap<i32, String> = environments::Entity::find()
+        let live = environments::Entity::find()
             .select_only()
             .column(environments::Column::Id)
             .column(environments::Column::Name)
@@ -386,19 +421,14 @@ impl ExternalServiceManager {
             .await?
             .into_iter()
             .collect();
-        let mut roles: BTreeMap<i32, ProjectRoles> = BTreeMap::new();
-        for (service_id, login, login_environment) in project.chain(environments) {
-            let roles = roles.entry(service_id).or_default();
-            let role = ProjectLoginAccess::role_name(login);
-            if environment_id.is_none() || login_environment == environment_id {
-                roles.in_use.push(role);
-            } else if let Some(name) = login_environment.and_then(|id| live.get(&id)) {
-                roles.held.insert(role, name.clone());
-            } else {
-                roles.movable.push(role);
-            }
+        let mut roles: BTreeMap<i32, Vec<_>> = BTreeMap::new();
+        for (service_id, login, environment_id) in project.chain(environments) {
+            roles
+                .entry(service_id)
+                .or_default()
+                .push((ProjectLoginAccess::role_name(login), environment_id));
         }
-        Ok(roles)
+        Ok(RecordedLogins { roles, live })
     }
 
     async fn preview_service_databases(
@@ -406,8 +436,8 @@ impl ExternalServiceManager {
         service: &external_services::Model,
         links: Vec<LinkedDatabase>,
         recorded: &RecordedLinks,
-        roles: &ProjectRoles,
-        for_environment: bool,
+        logins: &RecordedLogins,
+        environment_id: Option<i32>,
     ) -> Result<Vec<DatabaseLoginPreview>, ExternalServiceError> {
         let all = |outcome: LoginPreviewOutcome, reason: String| {
             links
@@ -421,11 +451,21 @@ impl ExternalServiceManager {
         const TOO_OLD: &str =
             "Project logins require PostgreSQL 16 or newer. This service keeps using its administrator login";
         if !project_login_applies_to_service(service, &parameters) {
-            if for_environment {
-                let reason = environment_login_unsupported(service);
-                return Ok(all(LoginPreviewOutcome::Blocked, reason));
-            }
-            return Ok(all(LoginPreviewOutcome::Unsupported, TOO_OLD.into()));
+            return Ok(links
+                .iter()
+                .map(|link| {
+                    let (outcome, reason) =
+                        if environment_id.is_some() || recorded.has_own_login(link) {
+                            (
+                                LoginPreviewOutcome::Blocked,
+                                environment_login_unsupported(service),
+                            )
+                        } else {
+                            (LoginPreviewOutcome::Unsupported, TOO_OLD.into())
+                        };
+                    DatabaseLoginPreview::new(service, link).with(outcome, vec![reason])
+                })
+                .collect());
         }
         let names: Vec<_> = links.iter().map(|link| link.database.as_str()).collect();
         let read = async {
@@ -469,10 +509,14 @@ impl ExternalServiceManager {
                     return preview.with(LoginPreviewOutcome::Blocked, vec![SHARED.into()]);
                 }
                 let owner = server.owners.get(&link.database).map(String::as_str);
+                let linked = link.environment.as_ref().map(|environment| environment.id);
+                let deployed = environment_id.or(linked);
+                let own_login = environment_id.is_some() || recorded.has_own_login(&link);
+                let roles = logins.seen_by(service.id, deployed, deployed.filter(|_| own_login));
                 if let Some((outcome, reasons)) = outcome_from_owner(
                     owner,
                     &target.user,
-                    roles,
+                    &roles,
                     recorded.may_adopt(service.id, &link),
                 ) {
                     return preview.with(outcome, reasons);
@@ -528,6 +572,57 @@ mod tests {
             movable: owned(movable),
             held: BTreeMap::new(),
         }
+    }
+
+    /// Environment 20 has its own login, 21 went back to the project's and 22
+    /// was deleted.
+    #[test]
+    fn each_environment_sees_the_logins_as_its_deployment_does() {
+        let logins = RecordedLogins {
+            roles: BTreeMap::from([(
+                4,
+                vec![
+                    ("project".into(), None),
+                    ("own".into(), Some(20)),
+                    ("given-up".into(), Some(21)),
+                    ("deleted".into(), Some(22)),
+                ],
+            )]),
+            live: HashMap::from([(20, "production".into()), (21, "preview".into())]),
+        };
+        for (environment, target, in_use, movable, held) in [
+            (
+                Some(20),
+                Some(20),
+                vec!["own"],
+                vec!["project", "deleted"],
+                vec!["given-up"],
+            ),
+            (
+                Some(21),
+                None,
+                vec!["project"],
+                vec!["given-up", "deleted"],
+                vec!["own"],
+            ),
+            (
+                None,
+                None,
+                vec!["project"],
+                vec!["deleted"],
+                vec!["given-up", "own"],
+            ),
+        ] {
+            let roles = logins.seen_by(4, environment, target);
+            assert_eq!(roles.in_use, in_use, "{environment:?}");
+            assert_eq!(roles.movable, movable, "{environment:?}");
+            assert_eq!(
+                roles.held.keys().collect::<Vec<_>>(),
+                held,
+                "{environment:?}"
+            );
+        }
+        assert!(logins.seen_by(5, Some(20), Some(20)).in_use.is_empty());
     }
 
     #[test]

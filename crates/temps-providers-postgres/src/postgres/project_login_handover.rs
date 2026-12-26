@@ -10,10 +10,15 @@
 //! serves anything. So the move has two steps:
 //!
 //! 1. [`handover_sql`] makes the new login the owner and the previous login
-//!    a member of it, in one transaction. Both can use everything.
+//!    a member of it, in one transaction. Both can use everything, also what
+//!    the other one creates from then on.
 //! 2. [`settle_sql`] runs once no container uses the previous login. It
-//!    transfers what the previous login created meanwhile and ends the
-//!    membership.
+//!    transfers what the previous login created meanwhile, and
+//!    [`end_membership_sql`] ends the membership once that was the last
+//!    database the two share.
+//!
+//! The administrator needs no first step to take a database back:
+//! [`release_sql`] is all of it, once the containers are gone.
 
 use super::project_login::{
     project_role_literal, ProjectLoginAccess, ADOPT_DATABASE_CONNECT, ADOPT_DATABASE_OBJECTS,
@@ -46,6 +51,26 @@ fn transfer_loop(previous: &str, next: &str) -> String {
     )
 }
 
+/// What `owner` creates in the connected database from now on can be used by
+/// `user`, or no longer. A member can use what the role it is in owns, and not
+/// the other way round.
+fn future_objects(owner: &str, user: &str, allow: bool) -> String {
+    let (verb, preposition) = if allow {
+        ("GRANT", "TO")
+    } else {
+        ("REVOKE", "FROM")
+    };
+    format!(
+        "IF (SELECT count(*) FROM pg_catalog.pg_roles WHERE rolname IN ({owner}, {user})) = 2 THEN
+        FOREACH kind IN ARRAY ARRAY['TABLES', 'SEQUENCES', 'FUNCTIONS', 'TYPES', 'SCHEMAS'] LOOP
+            EXECUTE pg_catalog.format(
+                'ALTER DEFAULT PRIVILEGES FOR ROLE %I {verb} ALL ON %s {preposition} %I',
+                {owner}, kind, {user});
+        END LOOP;
+    END IF;"
+    )
+}
+
 /// Make `next` the owner of `database` in place of `previous`, which keeps
 /// its access. Run as the administrator, connected to `database`, as one
 /// simple query, so that it applies completely or not at all. Running it
@@ -62,12 +87,15 @@ pub fn handover_sql(database: &str, previous: Uuid, next: Uuid) -> Result<String
     let (previous, next) = (project_role_literal(previous), project_role_literal(next));
     let transfer = transfer_loop(&previous, &next);
     let grants = embed(COPY_DEFAULT_GRANTS, &previous, &next);
+    let undo = future_objects(&next, &previous, false);
+    let share = future_objects(&previous, &next, true);
     Ok(format!(
         r#"SET LOCAL search_path = pg_catalog;
 SET LOCAL lock_timeout = '2s';
 DO $handover$
 DECLARE
     item record;
+    kind text;
     owner_name text;
 BEGIN
     SELECT pg_catalog.pg_get_userbyid(datdba)::text INTO owner_name
@@ -89,6 +117,7 @@ BEGIN
         END LOOP;
         EXECUTE 'ALTER DATABASE "{database}" OWNER TO "{next_role}"';
     END IF;
+    {undo}
     -- A switch that is undone before it settled left the reverse membership,
     -- and PostgreSQL refuses a circular one.
     IF EXISTS (
@@ -102,32 +131,77 @@ BEGIN
     IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = {previous}) THEN
         EXECUTE 'GRANT "{next_role}" TO "{previous_role}" WITH INHERIT TRUE, SET FALSE';
     END IF;
+    {share}
 END
 $handover$;
 {ADOPT_DATABASE_CONNECT}"#
     ))
 }
 
-/// End what [`handover_sql`] left in place. Run like it, once no container
-/// connects as `previous`.
+/// Transfer what `previous` created in `database` since [`handover_sql`]. Run
+/// like it, once no container connects as `previous`. It keeps its access
+/// until [`end_membership_sql`].
 pub fn settle_sql(database: &str, previous: Uuid, next: Uuid) -> Result<String> {
     PostgresService::validate_database_name(database)?;
-    let transfer = transfer_loop(&project_role_literal(previous), &project_role_literal(next));
-    let revoke = end_membership_sql(previous, next);
+    let (previous, next) = (project_role_literal(previous), project_role_literal(next));
+    let transfer = transfer_loop(&previous, &next);
+    let unshare = future_objects(&previous, &next, false);
     Ok(format!(
         "SET LOCAL search_path = pg_catalog;
 SET LOCAL lock_timeout = '2s';
 DO $settle$
 DECLARE
     item record;
+    kind text;
 BEGIN
     IF pg_catalog.current_database() <> '{database}' THEN
         RAISE EXCEPTION 'Connected to database % instead of {database}', pg_catalog.current_database();
     END IF;
     {transfer}
+    {unshare}
 END
-$settle$;
-{revoke}"
+$settle$;"
+    ))
+}
+
+/// Give `database` and everything `previous` owns in it back to the
+/// administrator this runs as. Connected to `database`, once no container
+/// connects as `previous`, which cannot open it afterwards.
+pub fn release_sql(database: &str, previous: Uuid) -> Result<String> {
+    PostgresService::validate_database_name(database)?;
+    let previous = project_role_literal(previous);
+    let transfer = transfer_loop(&previous, "current_user::text");
+    Ok(format!(
+        "SET LOCAL search_path = pg_catalog;
+SET LOCAL lock_timeout = '2s';
+DO $release$
+DECLARE
+    item record;
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_database
+        WHERE datname = pg_catalog.current_database() AND datname = '{database}'
+          AND pg_catalog.pg_get_userbyid(datdba) = {previous}
+    ) THEN
+        RAISE EXCEPTION 'Database % does not belong to the login it is taken back from',
+            pg_catalog.current_database();
+    END IF;
+    {transfer}
+    EXECUTE pg_catalog.format('ALTER DATABASE %I OWNER TO %I',
+        pg_catalog.current_database(), current_user);
+    -- A login that handed it this database and never settled is still in it,
+    -- and would open whatever it owns next.
+    FOR item IN
+        SELECT child.rolname AS member, parent.rolname AS login
+        FROM pg_catalog.pg_auth_members m
+        JOIN pg_catalog.pg_roles parent ON parent.oid = m.roleid
+        JOIN pg_catalog.pg_roles child ON child.oid = m.member
+        WHERE parent.rolname = {previous} AND child.rolname ~ '^temps_project_[0-9a-f]{{32}}$'
+    LOOP
+        EXECUTE pg_catalog.format('REVOKE %I FROM %I', item.login, item.member);
+    END LOOP;
+END
+$release$;"
     ))
 }
 
@@ -349,13 +423,39 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows(&new_app, "orders").await, 4);
+        // Each can use what the other created meanwhile.
+        assert_eq!(rows(&new_app, "late").await, 1);
+        new_app
+            .batch_execute("INSERT INTO late VALUES (2); CREATE TABLE newer (id int);")
+            .await
+            .unwrap();
+        assert_eq!(rows(&old_again, "newer").await, 0);
+        // A restore that rebuilds the access rules meanwhile keeps both.
+        ProjectLoginAccess::restore_database_rules(
+            &server.docker,
+            server.container.id(),
+            "postgres",
+            ADMIN_PASSWORD,
+            "postgres",
+        )
+        .await
+        .unwrap();
+        assert!(server.app(project, "shop_production").await.is_ok());
+        assert!(server.app(project, "shop_preview").await.is_ok());
         // The new login never reaches the other environment.
         assert!(server.app(production, "shop_preview").await.is_err());
 
-        let settle = settle_sql("shop_production", project, production).unwrap();
+        let settle = format!(
+            "{}{}",
+            settle_sql("shop_production", project, production).unwrap(),
+            end_membership_sql(project, production)
+        );
         admin.batch_execute(&settle).await.unwrap();
         admin.batch_execute(&settle).await.unwrap();
-        assert_eq!(rows(&new_app, "late").await, 1);
+        assert_eq!(rows(&new_app, "late").await, 2);
+        let defaults = "SELECT count(*) FROM pg_default_acl";
+        let left: i64 = admin.query_one(defaults, &[]).await.unwrap().get(0);
+        assert_eq!(left, 0);
         assert!(server.app(project, "shop_production").await.is_err());
         assert!(old_app.query("SELECT * FROM orders", &[]).await.is_err());
         assert!(server.app(project, "shop_preview").await.is_ok());
@@ -373,6 +473,67 @@ mod tests {
         admin.batch_execute(&settle).await.unwrap();
         assert_eq!(rows(&new_app, "orders").await, 4);
         assert!(returned.query("SELECT * FROM orders", &[]).await.is_err());
+    }
+
+    /// Back to the administrator's login, which reaches everything anyway: only
+    /// the login that is no longer used changes.
+    #[tokio::test]
+    async fn a_database_given_back_to_the_administrator_is_closed_to_its_login() {
+        let Some(server) = Server::start().await else {
+            return;
+        };
+        let (production, preview) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        server.deploy(production, "shop_production").await;
+        server.deploy(preview, "shop_preview").await;
+        let app = server.app(production, "shop_production").await.unwrap();
+        app.batch_execute("CREATE TABLE orders (id int); INSERT INTO orders VALUES (1);")
+            .await
+            .unwrap();
+        let admin = server
+            .connect("postgres", ADMIN_PASSWORD, "shop_production")
+            .await
+            .unwrap();
+        // Only from the login it belongs to.
+        let other = release_sql("shop_production", preview).unwrap();
+        assert!(admin.batch_execute(&other).await.is_err());
+
+        // The project's login handed it over and that never settled.
+        let project = Uuid::from_u128(3);
+        server.deploy(project, "shop").await;
+        let (member, login) = (
+            ProjectLoginAccess::role_name(project),
+            ProjectLoginAccess::role_name(production),
+        );
+        admin
+            .batch_execute(&format!("GRANT \"{login}\" TO \"{member}\""))
+            .await
+            .unwrap();
+
+        let release = release_sql("shop_production", production).unwrap();
+        admin.batch_execute(&release).await.unwrap();
+        let members: i64 = admin
+            .query_one(
+                "SELECT count(*) FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.roleid
+                 WHERE r.rolname = $1",
+                &[&login],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(members, 0);
+        assert_eq!(rows(&admin, "orders").await, 1);
+        assert!(app.query("SELECT * FROM orders", &[]).await.is_err());
+        assert!(server.app(production, "shop_production").await.is_err());
+        assert!(server.app(preview, "shop_preview").await.is_ok());
+        let owned: i64 = admin
+            .query_one(
+                "SELECT count(*) FROM pg_class WHERE pg_get_userbyid(relowner) LIKE 'temps_project_%'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(owned, 0);
     }
 
     #[tokio::test]
@@ -420,6 +581,7 @@ mod tests {
         for name in ["", "app'; DROP ROLE x; --", "app\"", "app$handover$"] {
             assert!(handover_sql(name, Uuid::nil(), Uuid::from_u128(1)).is_err());
             assert!(settle_sql(name, Uuid::nil(), Uuid::from_u128(1)).is_err());
+            assert!(release_sql(name, Uuid::nil()).is_err());
         }
     }
 
@@ -428,6 +590,7 @@ mod tests {
         for sql in [
             handover_sql("app", Uuid::nil(), Uuid::from_u128(1)).unwrap(),
             settle_sql("app", Uuid::nil(), Uuid::from_u128(1)).unwrap(),
+            release_sql("app", Uuid::nil()).unwrap(),
         ] {
             assert!(!sql.contains("$1") && !sql.contains("$2"), "{sql}");
         }
