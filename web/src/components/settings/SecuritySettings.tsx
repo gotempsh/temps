@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import type { DeploymentApiAccess } from '@/api/client'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { SettingsSection } from '@/components/ui/settings-section'
@@ -119,6 +120,8 @@ export interface SecuritySettingsFormData {
   trusted_proxy_cidrs_text: string
   block_unrouted_hosts: boolean
   unrouted_allowed_hosts_text: string
+  /** Edited by SecurityPage itself. */
+  default_deployment_api_access: DeploymentApiAccess
   /** Edited by SecurityPage itself: how long a console sign-in lasts. */
   session_lifetime_hours: number
   /** Edited by SecondFactorSettings. */

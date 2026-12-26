@@ -832,7 +832,7 @@ Temps injects these environment variables into every deployment:
 | `HOST` | `0.0.0.0` | Bind address |
 | `SENTRY_DSN` | Auto-generated | Error tracking endpoint |
 | `TEMPS_API_URL` | Your Temps URL | Platform API endpoint |
-| `TEMPS_API_TOKEN` | Deployment token | Authentication for Temps SDKs |
+| `TEMPS_API_TOKEN` | Deployment token | Authentication for Temps SDKs, if the project [allows the features its apps use](/docs/production-hardening#deployment-api-access) |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | Your Temps OTLP URL | OpenTelemetry trace collection |
 | `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` | OTLP protocol |
 | `OTEL_SERVICE_NAME` | Project name | Service identifier for traces |

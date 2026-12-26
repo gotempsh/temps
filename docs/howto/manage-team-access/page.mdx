@@ -147,7 +147,7 @@ For administrative scripts (use sparingly):
 
 ## Deployment tokens {{ anchor: true, id: 'deployment-tokens' }}
 
-In addition to API keys, Temps automatically generates a **deployment token** for each project environment. This token is injected as the `TEMPS_API_TOKEN` environment variable in your application container.
+In addition to API keys, Temps generates a **deployment token** for each environment of a project whose apps use the Temps API. This token is injected as the `TEMPS_API_TOKEN` environment variable in your application container. You can [choose what it may do](/docs/production-hardening#deployment-api-access), or that there is none.
 
 Deployment tokens allow your running application to call back into the Temps API — for example, to report analytics events or upload source maps.
 

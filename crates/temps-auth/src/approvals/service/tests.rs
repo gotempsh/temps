@@ -124,6 +124,7 @@ fn deployment_token(
         created_by,
         sandbox_id: None,
         auto_injected: false,
+        managed_purpose: None,
     }
 }
 

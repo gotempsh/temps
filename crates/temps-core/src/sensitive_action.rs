@@ -170,6 +170,10 @@ pub enum SensitiveAction {
         project_id: i32,
         token_id: i32,
     },
+    /// Give a project's deployments access to the Temps API, or change which.
+    AllowDeploymentApiAccess {
+        project_id: i32,
+    },
     /// Make a deployment token usable again or for longer, or change what it
     /// may do.
     WidenDeploymentToken {
@@ -317,6 +321,7 @@ impl SensitiveAction {
             | Self::CreateDeploymentToken { .. }
             | Self::RotateDeploymentToken { .. }
             | Self::WidenDeploymentToken { .. }
+            | Self::AllowDeploymentApiAccess { .. }
             | Self::ChangeConsoleAccess
             // Who can reach what an address serves.
             | Self::ChangeAddressAudience { .. }
@@ -382,6 +387,7 @@ impl SensitiveAction {
                 | Self::RelaxSignInRules
                 | Self::CreateDeploymentToken { .. }
                 | Self::WidenDeploymentToken { .. }
+                | Self::AllowDeploymentApiAccess { .. }
                 | Self::ChangeConsoleAccess
                 | Self::CreateNodeToken
         )
@@ -436,6 +442,7 @@ impl SensitiveAction {
             Self::ReauthorizeGitConnection => "reauthorize_git_connection",
             Self::WidenDeploymentToken { .. } => "widen_deployment_token",
             Self::CreateNodeToken => "create_node_token",
+            Self::AllowDeploymentApiAccess { .. } => "allow_deployment_api_access",
             Self::DeleteGitConnection { .. } => "delete_git_connection",
             Self::RotateDeploymentToken { .. } => "rotate_deployment_token",
             Self::DeleteDeploymentToken { .. } => "delete_deployment_token",

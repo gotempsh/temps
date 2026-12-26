@@ -4,7 +4,8 @@
 //! How long a console session lasts, who needs a second factor to get one,
 //! and when a settings change makes signing in easier.
 
-use super::AppSettings;
+use super::{AppSettings, DeploymentApiAccess};
+use serde::Deserialize;
 
 /// Console session lifetime when none is configured: 7 days.
 pub const DEFAULT_SESSION_LIFETIME_HOURS: u32 = 168;
@@ -18,6 +19,12 @@ pub const SESSION_LIFETIME_HOURS_MAX: u32 = 90 * 24;
 pub const SESSION_IDLE_MINUTES_MIN: u32 = 5;
 /// Longest configurable idle limit: 7 days.
 pub const SESSION_IDLE_MINUTES_MAX: u32 = 7 * 24 * 60;
+
+/// Full access for the deployments of a new project, as every project had
+/// before there was a choice.
+pub(super) fn default_deployment_api_access() -> DeploymentApiAccess {
+    DeploymentApiAccess::Full
+}
 
 pub(super) fn default_session_lifetime_hours() -> u32 {
     DEFAULT_SESSION_LIFETIME_HOURS
@@ -44,7 +51,7 @@ fn readable_idle_limit(settings: &serde_json::Value) -> Option<u32> {
 /// 7-day default over an unrelated bad section would hand out sessions far
 /// longer than an administrator's limit, so a value that is itself unreadable
 /// reads as the shortest lifetime. Nor may such a section switch off the MFA
-/// rules.
+/// rules, or widen what new projects' deployments may do in the Temps API.
 pub(super) fn readable_sign_in_rules(settings: &serde_json::Value) -> AppSettings {
     let mfa_rule = |name: &str| {
         settings
@@ -53,6 +60,14 @@ pub(super) fn readable_sign_in_rules(settings: &serde_json::Value) -> AppSetting
             .unwrap_or_default()
     };
     AppSettings {
+        // A choice that is itself unreadable is the closed one, as the
+        // trigger on `projects` reads it.
+        default_deployment_api_access: match settings.get("default_deployment_api_access") {
+            None => default_deployment_api_access(),
+            Some(access) => {
+                DeploymentApiAccess::deserialize(access).unwrap_or(DeploymentApiAccess::NoToken)
+            }
+        },
         session_lifetime_hours: match settings.get("session_lifetime_hours") {
             None | Some(serde_json::Value::Null) => default_session_lifetime_hours(),
             Some(hours) => hours

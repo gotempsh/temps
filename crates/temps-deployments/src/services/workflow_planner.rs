@@ -940,7 +940,7 @@ impl WorkflowPlanner {
                     }
                     DeploymentTokenAccess::ExistingOnly => match self
                         .deployment_token_service
-                        .find_deployment_token(project.id, Some(environment.id))
+                        .find_token_to_inject(project.id, Some(environment.id))
                         .await
                         .transpose()
                     {
@@ -963,7 +963,14 @@ impl WorkflowPlanner {
                         }
                     },
                 };
-                otel_token = injected.otel_token;
+                otel_token = token_access
+                    .telemetry_credential(
+                        &self.deployment_token_service,
+                        &injected,
+                        project.id,
+                        environment.id,
+                    )
+                    .await;
                 token_uploads_source_maps = injected.uploads_source_maps;
             }
             Err(e) => {
@@ -980,7 +987,8 @@ impl WorkflowPlanner {
 
         // 5. OpenTelemetry environment variables for automatic instrumentation
         // Standard OTel SDK env vars so deployed apps can send traces/metrics/logs
-        // without any manual configuration. Uses the same deployment token for auth.
+        // without any manual configuration. Authenticates with the environment's
+        // telemetry token, which can do nothing else.
         // See: https://opentelemetry.io/docs/specs/otel/configuration/sdk-environment-variables/
         if let Some(api_url) = env_vars_map.get("TEMPS_API_URL").cloned() {
             env_vars_map.insert(
@@ -993,8 +1001,8 @@ impl WorkflowPlanner {
             );
 
             // Always include the project slug so authentication failures retain
-            // project context. Authorization is added when the deployment
-            // token was provided and may write telemetry.
+            // project context. Authorization is added when there is a
+            // credential that may write telemetry.
             super::env_resolver::apply_otel_exporter_headers(
                 &mut env_vars_map,
                 &mut secrets,
@@ -3585,6 +3593,10 @@ mod tests {
             ..Default::default()
         };
         let project = project.insert(db).await?;
+        // As a project from before the choice of API access: full access.
+        temps_entities::project_deployment_api_access::Entity::delete_by_id(project.id)
+            .exec(db)
+            .await?;
 
         // Create environment
         let environment = environments::ActiveModel {

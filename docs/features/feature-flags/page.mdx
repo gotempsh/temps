@@ -78,7 +78,7 @@ bunx @temps-sdk/cli flags create checkout.v2 \
 
 ## Reading flags in your app
 
-Install the SDK and initialise it once at startup. `TEMPS_API_URL` and `TEMPS_API_TOKEN` are injected into every Temps deployment, so there is nothing to configure.
+Install the SDK and initialise it once at startup. Temps injects `TEMPS_API_URL` and a `TEMPS_API_TOKEN` that can read flags into every deployment. If the project's API access is limited, allow feature flags first, under **Project settings → Deployment tokens** or with `temps projects deployment-access --features flags`. [More about what an app may do](/docs/production-hardening#deployment-api-access).
 
 ```bash
 bun add @temps-sdk/node-sdk

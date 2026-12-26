@@ -6979,6 +6979,11 @@
             },
             "description": "The control plane's (node 0's) scheduling settings, the counterpart\nof `nodes.resource_policy` / `nodes.system_reserved` on worker rows\n(ADR-055 §5). Stored here because node 0 is not a `nodes` row; changed\nthrough `PUT /nodes/0/resources`."
           },
+          "default_deployment_api_access": {
+            "$ref": "#/components/schemas/DeploymentApiAccess",
+            "default": "full",
+            "description": "What the deployments of a project created from now on may do in the\nTemps API, until the project chooses for itself. `full`, the default,\nis what every project had before the choice existed; `none` gives them\nno `TEMPS_API_TOKEN`. A trigger on `projects` reads it from the stored\nsettings row, by this name, and takes a missing one as `full` too.\nProjects that exist are not changed."
+          },
           "disk_space_alert": {
             "$ref": "#/components/schemas/DiskSpaceAlertSettings",
             "default": {
@@ -7483,6 +7488,10 @@
           "container_logs": {
             "$ref": "#/components/schemas/ContainerLogSettings"
           },
+          "default_deployment_api_access": {
+            "$ref": "#/components/schemas/DeploymentApiAccess",
+            "description": "What the deployments of a new project may do in the Temps API until\nthe project chooses for itself."
+          },
           "disk_space_alert": {
             "$ref": "#/components/schemas/DiskSpaceAlertSettings"
           },
@@ -7737,6 +7746,7 @@
           "setup_complete",
           "require_mfa_for_admins",
           "require_mfa_for_all_users",
+          "default_deployment_api_access",
           "session_lifetime_hours",
           "require_mfa_for_sensitive_actions",
           "second_factor_awaits_administrator",
@@ -27844,6 +27854,108 @@
         },
         "type": "object"
       },
+      "DeploymentApiAccess": {
+        "enum": [
+          "none",
+          "features",
+          "full"
+        ],
+        "type": "string"
+      },
+      "DeploymentApiAccessResponse": {
+        "description": "What a project's deployments may do in the Temps API.",
+        "properties": {
+          "available_features": {
+            "description": "Every feature that can be chosen.",
+            "items": {
+              "$ref": "#/components/schemas/DeploymentApiFeatureInfo"
+            },
+            "type": "array"
+          },
+          "chosen": {
+            "description": "`false` for a project without a stored choice, which has full access:\none from before the choice existed, or created while full access was\nthe default for new projects.",
+            "type": "boolean"
+          },
+          "features": {
+            "description": "The features chosen. Empty unless `mode` is `features`.",
+            "items": {
+              "$ref": "#/components/schemas/DeploymentApiFeature"
+            },
+            "type": "array"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/DeploymentApiAccess"
+          },
+          "permissions": {
+            "description": "What `TEMPS_API_TOKEN` carries. Empty when deployments get none.",
+            "example": [
+              "flags:read",
+              "events:write"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "used_features": {
+            "description": "Features Temps has a record of the project using. Only feature flags,\nemail and the AI gateway leave one, so another feature missing here\nmay still be in use.",
+            "items": {
+              "$ref": "#/components/schemas/DeploymentApiFeature"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "project_id",
+          "mode",
+          "chosen",
+          "features",
+          "permissions",
+          "used_features",
+          "available_features"
+        ],
+        "type": "object"
+      },
+      "DeploymentApiFeature": {
+        "description": "A part of the Temps API a deployed application can use.",
+        "enum": [
+          "visitors",
+          "analytics",
+          "errors",
+          "email",
+          "ai",
+          "flags",
+          "kv",
+          "blob"
+        ],
+        "type": "string"
+      },
+      "DeploymentApiFeatureInfo": {
+        "description": "One feature and what choosing it lets a deployment do.",
+        "properties": {
+          "feature": {
+            "$ref": "#/components/schemas/DeploymentApiFeature"
+          },
+          "permissions": {
+            "example": [
+              "flags:read"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "feature",
+          "permissions"
+        ],
+        "type": "object"
+      },
       "DeploymentConfig": {
         "description": "Deployment configuration shared between projects and environments\n\nThis configuration can be set at the project level (as defaults) and\noverridden at the environment level for specific deployments.\n\nNote: Environment variables are managed separately and are not part of this config.",
         "properties": {
@@ -29365,7 +29477,7 @@
       "DeploymentTokenResponse": {
         "properties": {
           "auto_injected": {
-            "description": "Whether this is the token Temps minted and injects into this\nproject's deployments as `TEMPS_API_TOKEN` (also the OTLP exporter's\ncredential). Its state is respected on every deploy:\nnarrowed permissions are kept, and while it is deactivated or expired\nTemps injects no token in its place (a `TEMPS_API_TOKEN` the project set\nitself is left as it is). An environment's own injected token is used\nbefore a project-wide one, so withholding or deleting the project-wide\none does not affect an environment that has its own. When a deploy finds\nneither (the environment's was deleted and there is no project-wide\none, or the project-wide one was deleted and the environment has none\nof its own), it mints a new full-access token for the environment. At\nmost one token per project and environment (or project-wide) carries\nit.",
+            "description": "Whether this is the token Temps minted and injects into this\nproject's deployments as `TEMPS_API_TOKEN`. Its state is respected on\nevery deploy:\nnarrowed permissions are kept, and while it is deactivated or expired\nTemps injects no token in its place (a `TEMPS_API_TOKEN` the project set\nitself is left as it is). An environment's own injected token is used\nbefore a project-wide one, so withholding or deleting the project-wide\none does not affect an environment that has its own. When a deploy finds\nneither (the environment's was deleted and there is no project-wide\none, or the project-wide one was deleted and the environment has none\nof its own), it mints a new token for the environment, with what the\nproject's deployments may do. At most one token per project and\nenvironment (or project-wide) carries it.",
             "type": "boolean"
           },
           "created_at": {
@@ -29412,6 +29524,13 @@
           "last_used_at": {
             "example": "2024-01-01T00:00:00Z",
             "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "managed_purpose": {
+            "description": "`telemetry` for the token Temps minted for the environment's OTLP\nexporter: it can only send telemetry. Deactivated or expired, the\nexporter gets no token; deleted, the next deploy mints a new one.\n`null` for every other token.",
             "type": [
               "string",
               "null"
@@ -90110,6 +90229,24 @@
           "mode": {
             "$ref": "#/components/schemas/EnvironmentCredentialDelivery",
             "description": "`env`: every variable is part of the container's configured\nenvironment. `file`: variables that hold a credential are delivered\nonly as files under `/run/secrets`."
+          }
+        },
+        "required": [
+          "mode"
+        ],
+        "type": "object"
+      },
+      "SetDeploymentApiAccessRequest": {
+        "properties": {
+          "features": {
+            "description": "The features the project's applications use. Required with\n`features`, refused with the other modes.",
+            "items": {
+              "$ref": "#/components/schemas/DeploymentApiFeature"
+            },
+            "type": "array"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/DeploymentApiAccess"
           }
         },
         "required": [
@@ -185560,6 +185697,121 @@
         ],
         "tags": [
           "Traffic Delivery"
+        ]
+      }
+    },
+    "/projects/{project_id}/deployment-access": {
+      "get": {
+        "operationId": "get_deployment_api_access",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeploymentApiAccessResponse"
+                }
+              }
+            },
+            "description": "The project's choice, the default it was created with, or full access when neither is stored"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "Project not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "What the project's deployments may do in the Temps API",
+        "tags": [
+          "Deployment Tokens"
+        ]
+      },
+      "put": {
+        "description": "Applies at once to the token running deployments hold, and to the next\ndeploys. With `none`, deploys stop injecting `TEMPS_API_TOKEN`, and the\ntoken already handed out can only send telemetry. A token that was\ndeactivated or has expired stays that way. The caller must hold every\npermission the choice gives.",
+        "operationId": "set_deployment_api_access",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetDeploymentApiAccessRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeploymentApiAccessResponse"
+                }
+              }
+            },
+            "description": "The choice was stored and applied"
+          },
+          "400": {
+            "description": "No feature chosen, or features listed with another mode"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions, or the choice gives more than the caller holds"
+          },
+          "404": {
+            "description": "Project not found"
+          },
+          "428": {
+            "description": "This installation asks for the second factor before deployments are given access; nothing was changed"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Choose what the project's deployments may do in the Temps API",
+        "tags": [
+          "Deployment Tokens"
         ]
       }
     },

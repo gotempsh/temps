@@ -93,7 +93,7 @@ Temps automatically injects several variables at deploy time. You do not need to
 | `HOST` | `0.0.0.0` | Bind address for the application |
 | `PORT` | Detected from Dockerfile/config or `3000` | The port your application should listen on |
 | `TEMPS_API_URL` | `https://your-temps-instance/api` | Temps API endpoint (for SDK callbacks) |
-| `TEMPS_API_TOKEN` | Auto-generated | A per-environment deployment token for API access |
+| `TEMPS_API_TOKEN` | Auto-generated | A per-environment deployment token for API access. [What it may do](/docs/production-hardening#deployment-api-access) is the project's choice |
 
 ### When managed services are linked
 

@@ -59,7 +59,16 @@ pub struct Model {
     /// token and respects its state: once revoked or expired it injects
     /// nothing rather than minting a replacement. Defaults to `false`.
     pub auto_injected: bool,
+    /// Set on a token Temps mints for one purpose and manages itself:
+    /// [`MANAGED_TELEMETRY`], the credential of a deployment's OTLP exporter.
+    /// `NULL` for every other token.
+    pub managed_purpose: Option<String>,
 }
+
+/// `managed_purpose` of the token a deployment's OTLP exporter authenticates
+/// with. It can only send telemetry, and is never injected as
+/// `TEMPS_API_TOKEN`.
+pub const MANAGED_TELEMETRY: &str = "telemetry";
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {

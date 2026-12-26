@@ -51,6 +51,7 @@ use temps_core::{
     problemdetails::Problem, AuditContext, AuditLogger, AuditOperation, ClickHouseCompression,
     ObservabilityRetentionSettings, PublicHostnameStrategy, RequestMetadata,
 };
+use temps_entities::project_deployment_api_access::DeploymentApiAccess;
 use tracing::{error, info, warn};
 use utoipa::{OpenApi, ToSchema};
 
@@ -893,6 +894,9 @@ pub struct AppSettingsResponse {
     /// one approved in the browser needs one too.
     pub require_mfa_for_all_users: bool,
 
+    /// What the deployments of a new project may do in the Temps API until
+    /// the project chooses for itself.
+    pub default_deployment_api_access: DeploymentApiAccess,
     /// How long a console session lasts after sign-in, in hours (1 to 2160,
     /// default 168). Applies to sessions issued after a change.
     pub session_lifetime_hours: u32,
@@ -1627,6 +1631,7 @@ impl From<AppSettings> for AppSettingsResponse {
             setup_complete: settings.setup_complete,
             require_mfa_for_admins: settings.require_mfa_for_admins,
             require_mfa_for_all_users: settings.require_mfa_for_all_users,
+            default_deployment_api_access: settings.default_deployment_api_access,
             session_lifetime_hours: settings.session_lifetime_hours,
             session_idle_minutes: settings.session_idle_minutes,
             require_mfa_for_sensitive_actions: settings.require_mfa_for_sensitive_actions,

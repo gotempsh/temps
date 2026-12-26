@@ -3288,6 +3288,15 @@ export type AppSettings = {
      * through `PUT /nodes/0/resources`.
      */
     control_plane_resources?: ControlPlaneResourceSettings;
+    /**
+     * What the deployments of a project created from now on may do in the
+     * Temps API, until the project chooses for itself. `full`, the default,
+     * is what every project had before the choice existed; `none` gives them
+     * no `TEMPS_API_TOKEN`. A trigger on `projects` reads it from the stored
+     * settings row, by this name, and takes a missing one as `full` too.
+     * Projects that exist are not changed.
+     */
+    default_deployment_api_access?: DeploymentApiAccess;
     disk_space_alert?: DiskSpaceAlertSettings;
     dns_provider?: DnsProviderSettings;
     docker_registry?: DockerRegistrySettings;
@@ -3638,6 +3647,11 @@ export type AppSettingsResponse = {
      */
     console_force_https?: boolean | null;
     container_logs: ContainerLogSettings;
+    /**
+     * What the deployments of a new project may do in the Temps API until
+     * the project chooses for itself.
+     */
+    default_deployment_api_access: DeploymentApiAccess;
     disk_space_alert: DiskSpaceAlertSettings;
     dns_provider: DnsProviderSettingsMasked;
     docker_registry: DockerRegistrySettingsMasked;
@@ -13762,6 +13776,53 @@ export type DeployFromUploadedSourceQuery = {
     upload_request_id?: string | null;
 };
 
+export type DeploymentApiAccess = 'none' | 'features' | 'full';
+
+/**
+ * What a project's deployments may do in the Temps API.
+ */
+export type DeploymentApiAccessResponse = {
+    /**
+     * Every feature that can be chosen.
+     */
+    available_features: Array<DeploymentApiFeatureInfo>;
+    /**
+     * `false` for a project without a stored choice, which has full access:
+     * one from before the choice existed, or created while full access was
+     * the default for new projects.
+     */
+    chosen: boolean;
+    /**
+     * The features chosen. Empty unless `mode` is `features`.
+     */
+    features: Array<DeploymentApiFeature>;
+    mode: DeploymentApiAccess;
+    /**
+     * What `TEMPS_API_TOKEN` carries. Empty when deployments get none.
+     */
+    permissions: Array<string>;
+    project_id: number;
+    /**
+     * Features Temps has a record of the project using. Only feature flags,
+     * email and the AI gateway leave one, so another feature missing here
+     * may still be in use.
+     */
+    used_features: Array<DeploymentApiFeature>;
+};
+
+/**
+ * A part of the Temps API a deployed application can use.
+ */
+export type DeploymentApiFeature = 'visitors' | 'analytics' | 'errors' | 'email' | 'ai' | 'flags' | 'kv' | 'blob';
+
+/**
+ * One feature and what choosing it lets a deployment do.
+ */
+export type DeploymentApiFeatureInfo = {
+    feature: DeploymentApiFeature;
+    permissions: Array<string>;
+};
+
 /**
  * Deployment configuration shared between projects and environments
  *
@@ -14509,8 +14570,8 @@ export type DeploymentTokenListResponse = {
 export type DeploymentTokenResponse = {
     /**
      * Whether this is the token Temps minted and injects into this
-     * project's deployments as `TEMPS_API_TOKEN` (also the OTLP exporter's
-     * credential). Its state is respected on every deploy:
+     * project's deployments as `TEMPS_API_TOKEN`. Its state is respected on
+     * every deploy:
      * narrowed permissions are kept, and while it is deactivated or expired
      * Temps injects no token in its place (a `TEMPS_API_TOKEN` the project set
      * itself is left as it is). An environment's own injected token is used
@@ -14518,9 +14579,9 @@ export type DeploymentTokenResponse = {
      * one does not affect an environment that has its own. When a deploy finds
      * neither (the environment's was deleted and there is no project-wide
      * one, or the project-wide one was deleted and the environment has none
-     * of its own), it mints a new full-access token for the environment. At
-     * most one token per project and environment (or project-wide) carries
-     * it.
+     * of its own), it mints a new token for the environment, with what the
+     * project's deployments may do. At most one token per project and
+     * environment (or project-wide) carries it.
      */
     auto_injected: boolean;
     created_at: string;
@@ -14531,6 +14592,13 @@ export type DeploymentTokenResponse = {
     id: number;
     is_active: boolean;
     last_used_at?: string | null;
+    /**
+     * `telemetry` for the token Temps minted for the environment's OTLP
+     * exporter: it can only send telemetry. Deactivated or expired, the
+     * exporter gets no token; deleted, the next deploy mints a new one.
+     * `null` for every other token.
+     */
+    managed_purpose?: string | null;
     name: string;
     permissions?: Array<string> | null;
     project_id: number;
@@ -42715,6 +42783,15 @@ export type SetCredentialDeliveryBody = {
     mode: EnvironmentCredentialDelivery;
 };
 
+export type SetDeploymentApiAccessRequest = {
+    /**
+     * The features the project's applications use. Required with
+     * `features`, refused with the other modes.
+     */
+    features?: Array<DeploymentApiFeature>;
+    mode: DeploymentApiAccess;
+};
+
 /**
  * Turn recording of the workload's outbound connections on or off.
  */
@@ -53036,6 +53113,15 @@ export type AppSettingsWritable = {
      * through `PUT /nodes/0/resources`.
      */
     control_plane_resources?: ControlPlaneResourceSettings;
+    /**
+     * What the deployments of a project created from now on may do in the
+     * Temps API, until the project chooses for itself. `full`, the default,
+     * is what every project had before the choice existed; `none` gives them
+     * no `TEMPS_API_TOKEN`. A trigger on `projects` reads it from the stored
+     * settings row, by this name, and takes a missing one as `full` too.
+     * Projects that exist are not changed.
+     */
+    default_deployment_api_access?: DeploymentApiAccess;
     disk_space_alert?: DiskSpaceAlertSettings;
     dns_provider?: DnsProviderSettings;
     docker_registry?: DockerRegistrySettings;
@@ -97442,6 +97528,94 @@ export type UpdateProjectDeliverySettingsResponses = {
 };
 
 export type UpdateProjectDeliverySettingsResponse = UpdateProjectDeliverySettingsResponses[keyof UpdateProjectDeliverySettingsResponses];
+
+export type GetDeploymentApiAccessData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/deployment-access';
+};
+
+export type GetDeploymentApiAccessErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetDeploymentApiAccessResponses = {
+    /**
+     * The project's choice, the default it was created with, or full access when neither is stored
+     */
+    200: DeploymentApiAccessResponse;
+};
+
+export type GetDeploymentApiAccessResponse = GetDeploymentApiAccessResponses[keyof GetDeploymentApiAccessResponses];
+
+export type SetDeploymentApiAccessData = {
+    body: SetDeploymentApiAccessRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/deployment-access';
+};
+
+export type SetDeploymentApiAccessErrors = {
+    /**
+     * No feature chosen, or features listed with another mode
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions, or the choice gives more than the caller holds
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * This installation asks for the second factor before deployments are given access; nothing was changed
+     */
+    428: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type SetDeploymentApiAccessResponses = {
+    /**
+     * The choice was stored and applied
+     */
+    200: DeploymentApiAccessResponse;
+};
+
+export type SetDeploymentApiAccessResponse = SetDeploymentApiAccessResponses[keyof SetDeploymentApiAccessResponses];
 
 export type UpdateProjectDeploymentConfigData = {
     body: UpdateDeploymentConfigRequest;

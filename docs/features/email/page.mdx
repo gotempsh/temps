@@ -56,7 +56,7 @@ Send through the HTTP API (`POST /api/emails`) or any SDK generated from the Ope
 
 ## Deployment Tokens {{ id: 'deployment-tokens' }}
 
-A deployed app can send email with its `TEMPS_API_TOKEN` deployment token instead of a Temps API key, but only from a domain that's been **explicitly authorized for that app's project**. Sending from an unauthorized domain fails with `403 Forbidden` — this is a deliberate isolation boundary so one project's deployment token can't send mail from another project's domain.
+A deployed app can send email with its `TEMPS_API_TOKEN` deployment token instead of a Temps API key, but only from a domain that's been **explicitly authorized for that app's project**. Sending from an unauthorized domain fails with `403 Forbidden` — this is a deliberate isolation boundary so one project's deployment token can't send mail from another project's domain. The project also has to [allow email](/docs/production-hardening#deployment-api-access) for its apps.
 
 Authorize a project under **Email → Domains → *(your domain)* → Authorized projects**, or with the CLI:
 
