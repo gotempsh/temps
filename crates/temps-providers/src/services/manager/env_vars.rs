@@ -374,36 +374,18 @@ impl ExternalServiceManager {
                 scoped.scope != PostgresLoginScope::Administrator || scoped.switched_at.is_some()
             })
         });
-        let project_login = if let Some(scoped) = scoped_postgres {
-            if scoped.scope != PostgresLoginScope::Administrator {
-                self.check_project_database_assignment(service_id_val, project_id, &resource_name)
-                    .await?;
-            }
-            let login = self
-                .allocate_scoped_postgres_login(
-                    scoped.scope,
-                    project_id,
-                    environment_id,
-                    service_id_val,
+        let project_login = match scoped_postgres {
+            Some(scoped) => {
+                self.scoped_login_for_deployment(
+                    &service,
+                    &parameters,
+                    &resource_name,
+                    (project_id, environment_id),
+                    scoped,
                 )
-                .await?;
-            self.hand_over_postgres_database(
-                &service,
-                &parameters,
-                &resource_name,
-                (project_id, environment_id),
-                login.as_ref().map(|login| login.id),
-                scoped.switched_at,
-            )
-            .await?;
-            let adopt_existing = super::project_postgres_login::can_adopt_database(
-                &scoped.adoptable,
-                service_id_val,
-                &resource_name,
-            );
-            login.map(|login| (login, adopt_existing))
-        } else {
-            None
+                .await?
+            }
+            None => None,
         };
 
         // Cluster services: build multi-host env vars from

@@ -13,7 +13,9 @@
 //! has replaced them, then [`ExternalServiceManager::settle_postgres_logins`]
 //! ends it.
 
-use super::project_postgres_login::{project_login_applies_to_service, ProjectPostgresLogin};
+use super::project_postgres_login::{
+    can_adopt_database, project_login_applies_to_service, ProjectPostgresLogin,
+};
 use crate::services::*;
 use chrono::{DateTime, Utc};
 use sea_orm::{
@@ -406,6 +408,38 @@ impl ExternalServiceManager {
     ) -> Result<(), ExternalServiceError> {
         let links = self.linked_databases_on_services(&[service_id]).await?;
         environment_databases(&links, project_id, environment_id).map(|_| ())
+    }
+
+    /// Reserve the login a deployment uses for `database` and move the database
+    /// to it, with whether it may take over what the administrator owns there.
+    /// `None` for the administrator's. The caller holds the service's
+    /// assignment lock.
+    pub(super) async fn scoped_login_for_deployment(
+        &self,
+        service: &external_services::Model,
+        parameters: &HashMap<String, serde_json::Value>,
+        database: &str,
+        (project_id, environment_id): (i32, i32),
+        scoped: ScopedPostgresLogin,
+    ) -> Result<Option<(ProjectPostgresLogin, bool)>, ExternalServiceError> {
+        if scoped.scope != PostgresLoginScope::Administrator {
+            self.check_project_database_assignment(service.id, project_id, database)
+                .await?;
+        }
+        let login = self
+            .allocate_scoped_postgres_login(scoped.scope, project_id, environment_id, service.id)
+            .await?;
+        self.hand_over_postgres_database(
+            service,
+            parameters,
+            database,
+            (project_id, environment_id),
+            login.as_ref().map(|login| login.id),
+            scoped.switched_at,
+        )
+        .await?;
+        let adopt = can_adopt_database(&scoped.adoptable, service.id, database);
+        Ok(login.map(|login| (login, adopt)))
     }
 
     /// The login a deployment uses on a service: the environment's own, once
