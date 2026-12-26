@@ -20,8 +20,10 @@ fn sealed(key: &EncryptionService, value: &str) -> String {
 }
 
 async fn database() -> Option<TestDatabase> {
-    if !temps_test_utils::docker_available().await {
-        eprintln!("Skipping MCP encryption test: Docker unavailable");
+    if !temps_test_utils::external_database_configured()
+        && !temps_test_utils::docker_available().await
+    {
+        eprintln!("Skipping MCP encryption test: no test database");
         return None;
     }
     Some(
@@ -156,9 +158,18 @@ async fn only_plain_text_is_encrypted() {
 /// back.
 #[tokio::test]
 async fn plain_text_is_not_encrypted_with_the_wrong_key() {
+    let right = key("right");
+    for sealed_before in [
+        json!({ "env": { "A": sealed(&right, "one") } }),
+        json!({ "url": sealed(&right, "https://mcp.example.test/rpc") }),
+    ] {
+        wrong_key_beside(sealed_before).await;
+    }
+}
+
+async fn wrong_key_beside(sealed_before: Value) {
     let Some(db) = database().await else { return };
     let right = key("right");
-    let sealed_before = json!({ "env": { "A": sealed(&right, "one") } });
     let plain = json!({ "env": { "A": "two" } });
     define(&db, "sealed", sealed_before).await;
     let id = define(&db, "plain", plain.clone()).await;
@@ -286,11 +297,14 @@ async fn an_unreadable_value_can_be_kept_replaced_or_deleted() {
         .await
         .unwrap();
     assert_eq!(stored(&db, id).await["env"]["A"], lost);
-    let refused = save(json!({ "env": { "A": "***", "B": lost } })).await;
-    assert!(
-        matches!(refused, Err(AgentError::Validation { .. })),
-        "{refused:?}"
-    );
+    let unmarked = key("right").encrypt_string("typed").unwrap();
+    for typed in [lost.clone(), unmarked, "tk1:k9:AAAA".to_string()] {
+        let refused = save(json!({ "env": { "A": "***", "B": typed } })).await;
+        assert!(
+            matches!(refused, Err(AgentError::Validation { .. })),
+            "{refused:?}"
+        );
+    }
 
     save(json!({ "env": { "A": "again", "B": "***" } }))
         .await
@@ -302,4 +316,103 @@ async fn an_unreadable_value_can_be_kept_replaced_or_deleted() {
 
     define(&db, "gone", json!({ "env": { "A": lost } })).await;
     service.delete_global_mcp("gone").await.unwrap();
+}
+
+/// A project's definition is meant where a global one has the same slug, and
+/// the global one does not stand in for it when it cannot be read.
+#[tokio::test]
+async fn a_global_server_never_replaces_the_projects_unreadable_one() {
+    let Some(db) = database().await else { return };
+    let (right, other) = (key("right"), key("other"));
+    db.execute_sql(
+        "INSERT INTO projects (id, name, slug, repo_name, repo_owner, directory, main_branch, \
+         preset, created_at, updated_at) \
+         VALUES (9001, 'p', 'p', 'p', 'owner', '.', 'main', 'nextjs', now(), now())",
+    )
+    .await
+    .unwrap();
+    let mine = define(
+        &db,
+        "docs",
+        json!({ "env": { "A": sealed(&right, "mine") } }),
+    )
+    .await;
+    project_mcp_definitions::Entity::update_many()
+        .col_expr(
+            project_mcp_definitions::Column::ProjectId,
+            Expr::value(9001),
+        )
+        .filter(project_mcp_definitions::Column::Id.eq(mine))
+        .exec(db.connection())
+        .await
+        .unwrap();
+    define(
+        &db,
+        "docs",
+        json!({ "env": { "A": sealed(&right, "shared") } }),
+    )
+    .await;
+    let slugs = ["docs".to_string()];
+    let service = DefinitionService::new(db.connection_arc(), right);
+    let mcps = service.get_all_available_mcps(9001, &slugs).await.unwrap();
+    assert_eq!(mcps.ready.len(), 1);
+    assert_eq!(mcps.ready[0].config["env"]["A"], "mine");
+
+    project_mcp_definitions::Entity::update_many()
+        .col_expr(
+            project_mcp_definitions::Column::Config,
+            Expr::value(json!({ "env": { "A": sealed(&other, "lost") } })),
+        )
+        .filter(project_mcp_definitions::Column::Id.eq(mine))
+        .exec(db.connection())
+        .await
+        .unwrap();
+    let mcps = service.get_all_available_mcps(9001, &slugs).await.unwrap();
+    assert!(mcps.ready.is_empty());
+    assert_eq!(mcps.unavailable.len(), 1);
+}
+
+/// A save that keeps a value waits for an edit under way and keeps what that
+/// edit stored, not the unreadable value it replaced.
+#[tokio::test]
+async fn a_save_keeps_the_value_stored_now() {
+    let Some(db) = database().await else { return };
+    let (right, other) = (key("right"), key("other"));
+    let id = define(
+        &db,
+        "docs",
+        json!({ "env": { "A": sealed(&other, "lost") } }),
+    )
+    .await;
+    let repaired = json!({ "env": { "A": sealed(&right, "repaired") } });
+    let service = DefinitionService::new(db.connection_arc(), right);
+    let edit = legacy_encryption::begin(db.connection_arc().as_ref())
+        .await
+        .unwrap();
+    project_mcp_definitions::Entity::update_many()
+        .col_expr(
+            project_mcp_definitions::Column::Config,
+            Expr::value(repaired),
+        )
+        .filter(project_mcp_definitions::Column::Id.eq(id))
+        .exec(&edit)
+        .await
+        .unwrap();
+    let save = service.update_global_mcp(
+        "docs",
+        UpdateMcpDefinitionRequest {
+            name: None,
+            description: None,
+            config: Some(json!({ "env": { "A": "***", "B": "new" } })),
+        },
+    );
+    let (saved, ()) = tokio::join!(save, async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        edit.commit().await.unwrap();
+    });
+    saved.unwrap();
+    for (path, value) in [("env.A", "repaired"), ("env.B", "new")] {
+        let shown = service.reveal_mcp_config_value(None, "docs", path).await;
+        assert_eq!(shown.unwrap(), value);
+    }
 }

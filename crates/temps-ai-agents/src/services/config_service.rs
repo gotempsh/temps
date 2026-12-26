@@ -287,6 +287,8 @@ impl AgentConfigService {
             self.db.as_ref(),
             &self.encryption_service,
             "Agent configuration",
+            // The installation's own check reads both columns.
+            false,
         )
         .await?;
         for id in plain {

@@ -12,6 +12,20 @@ fn key(name: &str) -> Arc<EncryptionService> {
     Arc::new(EncryptionService::new_from_password(name))
 }
 
+async fn database() -> Option<TestDatabase> {
+    if !temps_test_utils::external_database_configured()
+        && !temps_test_utils::docker_available().await
+    {
+        eprintln!("Skipping agent configuration encryption test: no test database");
+        return None;
+    }
+    Some(
+        TestDatabase::with_migrations()
+            .await
+            .expect("test database"),
+    )
+}
+
 /// Two agents of one project: `(id of the first, id of the second)`.
 async fn two_agents(
     db: &TestDatabase,
@@ -64,11 +78,7 @@ async fn stored(db: &TestDatabase, id: i32) -> (Option<Value>, Option<Value>) {
 /// plain text; with the right one it encrypts the plain text only.
 #[tokio::test]
 async fn only_plain_text_is_encrypted_and_only_with_the_right_key() {
-    if !temps_test_utils::docker_available().await {
-        eprintln!("Skipping agent configuration encryption test: Docker unavailable");
-        return;
-    }
-    let db = TestDatabase::with_migrations().await.unwrap();
+    let Some(db) = database().await else { return };
     let right = AgentConfigService::new(db.connection_arc(), key("right"));
     let seal = |service: &AgentConfigService, value: Value| {
         service
@@ -111,11 +121,7 @@ async fn only_plain_text_is_encrypted_and_only_with_the_right_key() {
 /// same.
 #[tokio::test]
 async fn a_value_that_does_not_open_is_no_error() {
-    if !temps_test_utils::docker_available().await {
-        eprintln!("Skipping agent configuration encryption test: Docker unavailable");
-        return;
-    }
-    let db = TestDatabase::with_migrations().await.unwrap();
+    let Some(db) = database().await else { return };
     let other = AgentConfigService::new(db.connection_arc(), key("other"));
     let sealed = other
         .encrypt_agent_config(Some(json!({ "docs": {} })), "mcp_servers_config")

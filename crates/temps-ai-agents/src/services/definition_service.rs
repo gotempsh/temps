@@ -3,8 +3,8 @@
 
 use sea_orm::sea_query::{Expr, LockType};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter,
-    QueryOrder, QuerySelect, Set,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use utoipa::ToSchema;
 use temps_entities::{project_mcp_definitions, project_skill_definitions};
 
 use super::legacy_encryption::{
-    self, check_key, count_row, has_data_key_form, is_sealed_without_marker, report_unreadable,
+    self, check_key, count_row, is_sealed_without_marker, report_unreadable,
     LegacyEncryptionSummary, Unreadable,
 };
 use crate::error::AgentError;
@@ -203,10 +203,9 @@ impl DefinitionService {
     ) -> Result<serde_json::Value, AgentError> {
         let mut protected = config.clone();
         Self::transform_sensitive_config_values(&mut protected, |path, value| {
-            let sealed = value.starts_with(ENCRYPTED_VALUE_PREFIX) || has_data_key_form(value);
-            if stored_value(stored, path) == Some(value)
-                && (sealed || is_sealed_without_marker(&self.encryption_service, value))
-            {
+            let sealed = value.starts_with(ENCRYPTED_VALUE_PREFIX)
+                || is_sealed_without_marker(&self.encryption_service, value);
+            if sealed && stored_value(stored, path) == Some(value) {
                 return Ok(value.to_string());
             }
             if sealed {
@@ -655,19 +654,24 @@ impl DefinitionService {
         project_id: i32,
         slug: &str,
     ) -> Result<project_mcp_definitions::Model, AgentError> {
-        Ok(self.shown_mcp_model(self.stored_mcp(project_id, slug).await?))
+        Ok(self.shown_mcp_model(Self::stored_mcp(self.db.as_ref(), project_id, slug, None).await?))
     }
 
     /// The definition as it is in the database, its values still encrypted.
     async fn stored_mcp(
-        &self,
+        db: &impl ConnectionTrait,
         project_id: i32,
         slug: &str,
+        lock: Option<LockType>,
     ) -> Result<project_mcp_definitions::Model, AgentError> {
-        project_mcp_definitions::Entity::find()
+        let mut query = project_mcp_definitions::Entity::find()
             .filter(project_mcp_definitions::Column::ProjectId.eq(project_id))
-            .filter(project_mcp_definitions::Column::Slug.eq(slug))
-            .one(self.db.as_ref())
+            .filter(project_mcp_definitions::Column::Slug.eq(slug));
+        if let Some(lock) = lock {
+            query = query.lock(lock);
+        }
+        query
+            .one(db)
             .await?
             .ok_or(AgentError::McpDefinitionNotFound {
                 project_id,
@@ -736,7 +740,11 @@ impl DefinitionService {
         slug: &str,
         request: UpdateMcpDefinitionRequest,
     ) -> Result<project_mcp_definitions::Model, AgentError> {
-        let existing = self.stored_mcp(project_id, slug).await?;
+        // Under its lock: a value kept as it is must be the one stored now, not
+        // one somebody replaced since.
+        let txn = self.db.begin().await?;
+        let existing =
+            Self::stored_mcp(&txn, project_id, slug, Some(LockType::NoKeyUpdate)).await?;
         let existing_config = existing.config.clone();
         let mut active: project_mcp_definitions::ActiveModel = existing.into();
 
@@ -751,12 +759,13 @@ impl DefinitionService {
             active.config = Set(self.encrypt_changed_config(&config, &existing_config)?);
         }
 
-        let model = active.update(self.db.as_ref()).await?;
+        let model = active.update(&txn).await?;
+        txn.commit().await?;
         Ok(self.shown_mcp_model(model))
     }
 
     pub async fn delete_mcp(&self, project_id: i32, slug: &str) -> Result<(), AgentError> {
-        let existing = self.stored_mcp(project_id, slug).await?;
+        let existing = Self::stored_mcp(self.db.as_ref(), project_id, slug, None).await?;
         let active: project_mcp_definitions::ActiveModel = existing.into();
         active.delete(self.db.as_ref()).await?;
         Ok(())
@@ -782,18 +791,23 @@ impl DefinitionService {
         &self,
         slug: &str,
     ) -> Result<project_mcp_definitions::Model, AgentError> {
-        Ok(self.shown_mcp_model(self.stored_global_mcp(slug).await?))
+        Ok(self.shown_mcp_model(Self::stored_global_mcp(self.db.as_ref(), slug, None).await?))
     }
 
     /// The definition as it is in the database, its values still encrypted.
     async fn stored_global_mcp(
-        &self,
+        db: &impl ConnectionTrait,
         slug: &str,
+        lock: Option<LockType>,
     ) -> Result<project_mcp_definitions::Model, AgentError> {
-        project_mcp_definitions::Entity::find()
+        let mut query = project_mcp_definitions::Entity::find()
             .filter(project_mcp_definitions::Column::ProjectId.is_null())
-            .filter(project_mcp_definitions::Column::Slug.eq(slug))
-            .one(self.db.as_ref())
+            .filter(project_mcp_definitions::Column::Slug.eq(slug));
+        if let Some(lock) = lock {
+            query = query.lock(lock);
+        }
+        query
+            .one(db)
             .await?
             .ok_or(AgentError::McpDefinitionNotFound {
                 project_id: 0,
@@ -841,7 +855,10 @@ impl DefinitionService {
         slug: &str,
         request: UpdateMcpDefinitionRequest,
     ) -> Result<project_mcp_definitions::Model, AgentError> {
-        let existing = self.stored_global_mcp(slug).await?;
+        // Under its lock: a value kept as it is must be the one stored now, not
+        // one somebody replaced since.
+        let txn = self.db.begin().await?;
+        let existing = Self::stored_global_mcp(&txn, slug, Some(LockType::NoKeyUpdate)).await?;
         let existing_config = existing.config.clone();
         let mut active: project_mcp_definitions::ActiveModel = existing.into();
 
@@ -856,12 +873,13 @@ impl DefinitionService {
             active.config = Set(self.encrypt_changed_config(&config, &existing_config)?);
         }
 
-        let model = active.update(self.db.as_ref()).await?;
+        let model = active.update(&txn).await?;
+        txn.commit().await?;
         Ok(self.shown_mcp_model(model))
     }
 
     pub async fn delete_global_mcp(&self, slug: &str) -> Result<(), AgentError> {
-        let existing = self.stored_global_mcp(slug).await?;
+        let existing = Self::stored_global_mcp(self.db.as_ref(), slug, None).await?;
         let active: project_mcp_definitions::ActiveModel = existing.into();
         active.delete(self.db.as_ref()).await?;
         Ok(())
@@ -870,6 +888,9 @@ impl DefinitionService {
     /// The MCP servers of a run: project-scoped and global definitions. One
     /// whose stored values cannot be read is left out and named, so that a run
     /// goes on with the others and never hands on an encrypted value.
+    ///
+    /// Where both have a definition of one slug, the project's is the one
+    /// meant. The global one does not stand in for it when it cannot be read.
     pub async fn get_all_available_mcps(
         &self,
         project_id: i32,
@@ -878,7 +899,7 @@ impl DefinitionService {
         if slugs.is_empty() {
             return Ok(AvailableMcps::default());
         }
-        let items = project_mcp_definitions::Entity::find()
+        let mut items = project_mcp_definitions::Entity::find()
             .filter(
                 Condition::any()
                     .add(project_mcp_definitions::Column::ProjectId.eq(project_id))
@@ -887,9 +908,14 @@ impl DefinitionService {
             .filter(project_mcp_definitions::Column::Slug.is_in(slugs.iter().map(|s| s.as_str())))
             .all(self.db.as_ref())
             .await?;
+        items.sort_by_key(|item| item.project_id.is_none());
         let mut available = AvailableMcps::default();
+        let mut seen = std::collections::HashSet::new();
         for item in items {
             let slug = item.slug.clone();
+            if !seen.insert(slug.clone()) {
+                continue;
+            }
             match self.decrypt_mcp_model(item) {
                 Ok(model) => available.ready.push(model),
                 Err(error) => available.unavailable.push(UnavailableMcp {
@@ -917,8 +943,8 @@ impl DefinitionService {
             });
         }
         let model = match project_id {
-            Some(project_id) => self.stored_mcp(project_id, slug).await?,
-            None => self.stored_global_mcp(slug).await?,
+            Some(project_id) => Self::stored_mcp(self.db.as_ref(), project_id, slug, None).await?,
+            None => Self::stored_global_mcp(self.db.as_ref(), slug, None).await?,
         };
         let stored = stored_value(&model.config, field_path).ok_or_else(|| {
             AgentError::McpConfigFieldNotFound {
@@ -946,6 +972,7 @@ impl DefinitionService {
             .await?;
         let mut summary = LegacyEncryptionSummary::default();
         let mut plain = Vec::new();
+        let mut opens_one = false;
         for model in models {
             match self.open_config(&model.config) {
                 Ok((_, unreadable)) => {
@@ -953,6 +980,7 @@ impl DefinitionService {
                     for (field, reason) in unreadable {
                         report_unreadable(TABLE, model.id, &format!("config.{field}"), reason);
                     }
+                    opens_one |= self.opens_a_sealed_value(&model.config);
                     if self.encrypt_plain_values(&model.config)? != model.config {
                         plain.push(model.id);
                     }
@@ -967,6 +995,7 @@ impl DefinitionService {
             self.db.as_ref(),
             &self.encryption_service,
             "MCP server configuration",
+            summary.unreadable > 0 && !opens_one,
         )
         .await?;
         for id in plain {
@@ -978,6 +1007,17 @@ impl DefinitionService {
             )?;
         }
         Ok(summary)
+    }
+
+    fn opens_a_sealed_value(&self, config: &serde_json::Value) -> bool {
+        let mut opens = false;
+        let read = Self::transform_sensitive_config_values(&mut config.clone(), |_, value| {
+            opens |= value
+                .strip_prefix(ENCRYPTED_VALUE_PREFIX)
+                .is_some_and(|sealed| self.encryption_service.decrypt_string(sealed).is_ok());
+            Ok(value.to_string())
+        });
+        read.is_ok() && opens
     }
 
     /// Encrypt what is plain text in one definition. `false` when nothing is

@@ -60,7 +60,7 @@ pub(crate) fn is_sealed_without_marker(encryption: &EncryptionService, value: &s
 
 /// Whether a value has the form of one sealed with a data key (`tk1:...`),
 /// whole or damaged.
-pub(crate) fn has_data_key_form(value: &str) -> bool {
+fn has_data_key_form(value: &str) -> bool {
     !matches!(EncryptionService::data_key_of(value), Ok(None))
 }
 
@@ -78,10 +78,14 @@ pub(crate) fn report_unreadable(table: &'static str, id: i32, field: &str, reaso
 /// Refuse to encrypt anything with a key that does not open what is already
 /// encrypted: the text is readable now and would no longer be once the right
 /// key is back.
+///
+/// `opens_none_here` says that the caller's own column holds encrypted values
+/// and the key opens none of them, for when nothing else tells.
 pub(crate) async fn check_key(
     db: &DatabaseConnection,
     encryption: &EncryptionService,
     what: &'static str,
+    opens_none_here: bool,
 ) -> Result<(), AgentError> {
     let refused = |reason: String| AgentError::EncryptionError {
         message: format!(
@@ -101,6 +105,10 @@ pub(crate) async fn check_key(
         )));
     }
     match temps_config::try_installation_key(db, encryption).await? {
+        KeyEvidence::NothingStored if opens_none_here => Err(refused(
+            "the server's encryption key opens none of the values already encrypted there"
+                .to_string(),
+        )),
         KeyEvidence::Opens | KeyEvidence::NothingStored => Ok(()),
         KeyEvidence::OpensNone { columns } => Err(refused(format!(
             "the server's encryption key opens none of the encrypted values stored, such as \
