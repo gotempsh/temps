@@ -17,11 +17,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use sea_orm::sea_query::Expr;
+use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection,
-    EntityTrait, Order, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, Statement,
-    TransactionTrait,
+    DatabaseTransaction, EntityTrait, Order, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
+    Set, Statement, TransactionTrait,
 };
 use temps_auth::context::AuthContext;
 use temps_auth::permissions::Permission;
@@ -325,94 +325,103 @@ impl AutofixService {
             }
         }
 
-        // Whether the owner may start incidents is settled first, on its own
-        // connections. Whether this write starts any is decided on the locked
-        // row, so a resume or a mode change that lands in between counts.
-        let may_start = self.may_start_incidents(&project, &owner).await;
-        let txn = self
-            .db
-            .begin()
-            .await
-            .map_err(AutofixError::db("starting the autofix settings change"))?;
-        let existing = project_autofix_settings::Entity::find_by_id(project_id)
-            .lock_exclusive()
-            .one(&txn)
-            .await
-            .map_err(AutofixError::db("reading the project's autofix settings"))?;
-        let starts_incidents = {
-            let mode = request
-                .mode
-                .as_deref()
-                .or(existing.as_ref().map(|row| row.mode.as_str()));
-            let paused = paused.unwrap_or_else(|| existing.as_ref().is_some_and(|row| row.paused));
-            mode.is_some_and(|mode| mode != "off") && !paused
+        // Whether this write starts incidents is decided on the locked row, so
+        // a resume or a mode change that lands in between counts. Only a write
+        // that does is checked, with the row released meanwhile: the check
+        // reads on connections of its own. The row is then decided on again.
+        let mut may_start = None;
+        let (txn, row) = loop {
+            let txn = self
+                .db
+                .begin()
+                .await
+                .map_err(AutofixError::db("starting the autofix settings change"))?;
+            let row = self.lock_settings_row(&txn, project_id).await?;
+            let mode = request.mode.as_deref().unwrap_or(&row.mode);
+            let starts_incidents = mode != "off" && !paused.unwrap_or(row.paused);
+            if !starts_incidents {
+                break (txn, row);
+            }
+            if let Some(checked) = may_start {
+                checked?;
+                break (txn, row);
+            }
+            txn.rollback()
+                .await
+                .map_err(AutofixError::db("releasing the project's autofix settings"))?;
+            may_start = Some(self.may_start_incidents(&project, &owner).await);
         };
-        if starts_incidents {
-            may_start?;
-        }
         let now = Utc::now();
         let clear = |value: Option<String>, current: Option<String>| match value {
             Some(value) if value.trim().is_empty() => None,
             Some(value) => Some(value.trim().to_string()),
             None => current,
         };
-        let row = match existing {
-            Some(row) => {
-                let mut active: project_autofix_settings::ActiveModel = row.clone().into();
-                // Only what the request names is written, so a concurrent
-                // change of the rest is kept.
-                if let Some(mode) = request.mode {
-                    active.mode = Set(mode);
-                }
-                if let Some(paused) = paused {
-                    active.paused = Set(paused);
-                }
-                if let Some(value) = request.min_confidence {
-                    active.min_confidence = Set(value);
-                }
-                if let Some(paths) = request.protected_paths {
-                    active.protected_paths = Set(normalized_paths(paths));
-                }
-                active.test_command = Set(clear(request.test_command, row.test_command));
-                active.ai_provider = Set(clear(request.ai_provider, row.ai_provider));
-                active.ai_model = Set(clear(request.ai_model, row.ai_model));
-                active.owner_user_id = Set(Some(owner.user_id));
-                active.owner_api_key_id = Set(owner.api_key_id());
-                active.owner_api_key_source = Set(owner.api_key_source());
-                active.owner_access_recorded = Set(true);
-                active.updated_at = Set(now);
-                active
-                    .update(&txn)
-                    .await
-                    .map_err(AutofixError::db("updating the project's autofix settings"))?
-            }
-            None => project_autofix_settings::ActiveModel {
-                project_id: Set(project_id),
-                mode: Set(request.mode.unwrap_or_else(|| "off".into())),
-                min_confidence: Set(request.min_confidence.unwrap_or(DEFAULT_MIN_CONFIDENCE)),
-                protected_paths: Set(normalized_paths(
-                    request.protected_paths.unwrap_or_default(),
-                )),
-                test_command: Set(clear(request.test_command, None)),
-                paused: Set(paused.unwrap_or(false)),
-                owner_user_id: Set(Some(owner.user_id)),
-                owner_api_key_id: Set(owner.api_key_id()),
-                owner_api_key_source: Set(owner.api_key_source()),
-                owner_access_recorded: Set(true),
-                application_id: Set(None),
-                ai_provider: Set(clear(request.ai_provider, None)),
-                ai_model: Set(clear(request.ai_model, None)),
-                created_at: Set(now),
-                updated_at: Set(now),
-            }
-            .insert(&txn)
+        let mut active: project_autofix_settings::ActiveModel = row.clone().into();
+        // Only what the request names is written.
+        if let Some(mode) = request.mode {
+            active.mode = Set(mode);
+        }
+        if let Some(paused) = paused {
+            active.paused = Set(paused);
+        }
+        if let Some(value) = request.min_confidence {
+            active.min_confidence = Set(value);
+        }
+        if let Some(paths) = request.protected_paths {
+            active.protected_paths = Set(normalized_paths(paths));
+        }
+        active.test_command = Set(clear(request.test_command, row.test_command));
+        active.ai_provider = Set(clear(request.ai_provider, row.ai_provider));
+        active.ai_model = Set(clear(request.ai_model, row.ai_model));
+        active.owner_user_id = Set(Some(owner.user_id));
+        active.owner_api_key_id = Set(owner.api_key_id());
+        active.owner_api_key_source = Set(owner.api_key_source());
+        active.owner_access_recorded = Set(true);
+        active.updated_at = Set(now);
+        let row = active
+            .update(&txn)
             .await
-            .map_err(AutofixError::db("creating the project's autofix settings"))?,
-        };
+            .map_err(AutofixError::db("updating the project's autofix settings"))?;
         txn.commit()
             .await
             .map_err(AutofixError::db("saving the project's autofix settings"))?;
         Ok(AutofixSettingsResponse::from_row(project_id, Some(row)))
+    }
+
+    /// The project's settings, locked until `txn` ends. Created first, off, for
+    /// a project without any, so that two first saves also take turns.
+    async fn lock_settings_row(
+        &self,
+        txn: &DatabaseTransaction,
+        project_id: i32,
+    ) -> Result<project_autofix_settings::Model, AutofixError> {
+        let now = Utc::now();
+        project_autofix_settings::Entity::insert(project_autofix_settings::ActiveModel {
+            project_id: Set(project_id),
+            mode: Set("off".into()),
+            min_confidence: Set(DEFAULT_MIN_CONFIDENCE),
+            protected_paths: Set(normalized_paths(Vec::new())),
+            paused: Set(false),
+            owner_access_recorded: Set(true),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        })
+        .on_conflict(
+            OnConflict::column(project_autofix_settings::Column::ProjectId)
+                .do_nothing()
+                .to_owned(),
+        )
+        .exec_without_returning(txn)
+        .await
+        .map_err(AutofixError::db("creating the project's autofix settings"))?;
+        project_autofix_settings::Entity::find_by_id(project_id)
+            .lock_exclusive()
+            .one(txn)
+            .await
+            .map_err(AutofixError::db("reading the project's autofix settings"))?
+            .ok_or(AutofixError::ProjectNotFound { project_id })
     }
 
     /// Whether settings that start automatic incidents may be saved by `owner`:
@@ -429,13 +438,9 @@ impl AutofixService {
         if auth.has_permission(&needed) || !self.incidents_copy_repository(project).await? {
             return Ok(());
         }
-        Err(AutofixError::OwnerCannotAct {
+        Err(AutofixError::NeedsRepositoryRead {
             project_id: project.id,
-            owner_user_id: owner.user_id,
-            reason: format!(
-                "{}, which incidents need to copy the project's repository into their sandbox",
-                lacks_permission(owner, &needed)
-            ),
+            reason: lacks_permission(owner, &needed),
         })
     }
 
@@ -463,6 +468,9 @@ impl AutofixService {
 
     /// Pause or resume all autofix work of a project. A paused project's
     /// queued incidents wait; running ones finish their current step.
+    ///
+    /// Resuming a policy that is on starts automatic incidents again, and they
+    /// act as whoever resumed it, so it takes what saving that policy does.
     pub async fn set_paused(
         &self,
         project_id: i32,

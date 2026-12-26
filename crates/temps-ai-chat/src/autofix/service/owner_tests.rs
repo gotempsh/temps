@@ -9,6 +9,7 @@ use std::sync::Mutex as StdMutex;
 
 use axum::extract::{Path, State};
 use axum::{Extension, Json};
+use sea_orm::sea_query::{LockBehavior, LockType};
 use temps_auth::permissions::Role;
 use temps_auth::RequireAuth;
 use temps_entities::{api_keys, roles, user_roles, users};
@@ -508,8 +509,11 @@ const RUNS_INCIDENTS: [Permission; 2] = [Permission::ProjectsWrite, Permission::
 fn refusal(result: Result<impl Sized, AutofixError>) -> String {
     match result {
         Ok(_) => panic!("expected a refusal"),
-        Err(error @ AutofixError::OwnerCannotAct { .. }) => error.to_string(),
-        Err(error) => panic!("expected OwnerCannotAct, got {error:?}"),
+        Err(
+            error
+            @ (AutofixError::OwnerCannotAct { .. } | AutofixError::NeedsRepositoryRead { .. }),
+        ) => error.to_string(),
+        Err(error) => panic!("expected a refusal, got {error:?}"),
     }
 }
 
@@ -682,15 +686,185 @@ async fn settings_need_repository_read_where_incidents_copy_the_repository() {
     };
     set_paused(without_read, true).await.expect("pause");
     save(without_read).await.expect("change while paused");
+    // Whoever resumes becomes the one automatic incidents act as, so queued
+    // incidents of an owner who can read the repository do not change that.
     let error = refusal(set_paused(without_read, false).await);
-    assert!(error.contains("git_repositories:read"), "{error}");
+    assert!(
+        error.contains("do that signed in, or with an API key that holds git_repositories:read"),
+        "{error}"
+    );
     assert!(fixture.settings_row().await.paused);
     set_paused(with_read, false).await.expect("resume");
+    assert_eq!(
+        settings_owner(&fixture.settings_row().await),
+        Some(with_read),
+        "automatic incidents act as whoever resumed"
+    );
     fixture
         .service
         .update_settings(fixture.project_id, without_read, settings(Some("off")))
         .await
         .expect("turn off");
+}
+
+/// Commit `change` once another connection waits for a row it wrote.
+async fn commit_once_waited_for(fixture: &Fixture, change: DatabaseTransaction) {
+    let backend: i32 = change
+        .query_one(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT pg_backend_pid() AS pid",
+        ))
+        .await
+        .expect("read the backend")
+        .expect("a backend")
+        .try_get("", "pid")
+        .expect("its pid");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let waiting = fixture
+            .db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT 1 AS waiting FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+                [backend.into()],
+            ))
+            .await
+            .expect("read what waits");
+        if waiting.is_some() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "nothing waited for the change");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    change.commit().await.expect("commit the change");
+}
+
+/// Two people saving a project's first settings take turns: the second save
+/// adds to the first.
+#[tokio::test]
+async fn two_first_saves_take_turns() {
+    let Some(fixture) = Fixture::new("two_first_saves_take_turns").await else {
+        return;
+    };
+    // The first save is written but not committed when the second begins.
+    let first = fixture.db.begin().await.expect("begin the first save");
+    project_autofix_settings::ActiveModel {
+        project_id: Set(fixture.project_id),
+        mode: Set("propose".into()),
+        min_confidence: Set(2),
+        protected_paths: Set(serde_json::json!(["billing/**"])),
+        paused: Set(false),
+        owner_user_id: Set(Some(fixture.user_id)),
+        owner_access_recorded: Set(true),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        ..Default::default()
+    }
+    .insert(&first)
+    .await
+    .expect("first save");
+    let key = fixture.key(&RUNS_INCIDENTS).await;
+    let second = tokio::spawn({
+        let service = fixture.service.clone();
+        let project_id = fixture.project_id;
+        let mut request = settings(None);
+        request.test_command = Some("npm test".into());
+        async move { service.update_settings(project_id, key, request).await }
+    });
+    commit_once_waited_for(&fixture, first).await;
+
+    let saved = second
+        .await
+        .expect("the second save ran")
+        .expect("the second save succeeds");
+    assert_eq!(saved.mode, "propose");
+    assert_eq!(saved.min_confidence, 2);
+    assert_eq!(saved.protected_paths, ["billing/**"]);
+    assert_eq!(saved.test_command.as_deref(), Some("npm test"));
+    assert_eq!(settings_owner(&fixture.settings_row().await), Some(key));
+}
+
+/// From the moment a save reads the settings until it ends, nobody else can
+/// change them: what it decided on is what it writes over.
+#[tokio::test]
+async fn a_save_holds_the_settings_it_decides_on() {
+    let Some(fixture) = Fixture::new("a_save_holds_the_settings_it_decides_on").await else {
+        return;
+    };
+    fixture.turn_on(fixture.signed_in()).await;
+    let take_now = || async {
+        project_autofix_settings::Entity::find_by_id(fixture.project_id)
+            .lock_with_behavior(LockType::Update, LockBehavior::Nowait)
+            .one(fixture.db.as_ref())
+            .await
+    };
+
+    let save = fixture.db.begin().await.expect("begin a save");
+    let row = fixture
+        .service
+        .lock_settings_row(&save, fixture.project_id)
+        .await
+        .expect("read the settings");
+    assert_eq!(row.mode, "propose", "existing settings are kept");
+    let error = take_now().await.expect_err("the row is held").to_string();
+    assert!(error.contains("could not obtain lock"), "{error}");
+    save.rollback().await.expect("end the save");
+    take_now().await.expect("the row is free again");
+}
+
+/// Counts how often someone's access to the project is looked up.
+#[derive(Default)]
+struct CountedAccess(std::sync::atomic::AtomicUsize);
+
+#[async_trait::async_trait]
+impl ProjectAccessChecker for CountedAccess {
+    async fn user_can_access_project(
+        &self,
+        _user_id: i32,
+        _project_id: i32,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(true)
+    }
+}
+
+/// Whether the owner may start incidents is looked up only for a save that
+/// starts them.
+#[tokio::test]
+async fn only_a_save_that_starts_incidents_looks_up_the_owner() {
+    let Some(fixture) = Fixture::new("only_a_save_that_starts_incidents_looks_up_the_owner").await
+    else {
+        return;
+    };
+    let access = Arc::new(CountedAccess::default());
+    fixture.service.bind_project_access_checker(access.clone());
+    let lookups = || access.0.swap(0, std::sync::atomic::Ordering::SeqCst);
+    let owner = fixture.signed_in();
+    let save = |mode| {
+        fixture
+            .service
+            .update_settings(fixture.project_id, owner, settings(mode))
+    };
+    let set_paused = |paused| {
+        fixture
+            .service
+            .set_paused(fixture.project_id, owner, paused)
+    };
+
+    save(None).await.expect("first save, off");
+    set_paused(false).await.expect("resume while off");
+    assert_eq!(lookups(), 0, "off");
+    save(Some("propose")).await.expect("turn on");
+    assert_eq!(lookups(), 1, "turned on");
+    save(None).await.expect("change while on");
+    assert_eq!(lookups(), 1, "changed while on");
+    set_paused(true).await.expect("pause");
+    save(Some("auto_merge")).await.expect("change while paused");
+    assert_eq!(lookups(), 0, "paused");
+    set_paused(false).await.expect("resume");
+    assert_eq!(lookups(), 1, "resumed");
+    save(Some("off")).await.expect("turn off");
+    assert_eq!(lookups(), 0, "turned off");
 }
 
 /// A resume that lands while other settings are being saved counts: the save
@@ -724,16 +898,6 @@ async fn a_save_during_a_resume_is_held_to_what_an_active_policy_needs() {
     .update(&resume)
     .await
     .expect("resume");
-    let resuming: i32 = resume
-        .query_one(Statement::from_string(
-            DatabaseBackend::Postgres,
-            "SELECT pg_backend_pid() AS pid",
-        ))
-        .await
-        .expect("read the backend")
-        .expect("a backend")
-        .try_get("", "pid")
-        .expect("its pid");
     let save = tokio::spawn({
         let service = fixture.service.clone();
         let project_id = fixture.project_id;
@@ -741,24 +905,7 @@ async fn a_save_during_a_resume_is_held_to_what_an_active_policy_needs() {
         request.test_command = Some("npm test".into());
         async move { service.update_settings(project_id, key, request).await }
     });
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        let waiting = fixture
-            .db
-            .query_one(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                "SELECT 1 AS waiting FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
-                [resuming.into()],
-            ))
-            .await
-            .expect("read what waits");
-        if waiting.is_some() {
-            break;
-        }
-        assert!(Instant::now() < deadline, "the save never waited");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    resume.commit().await.expect("commit the resume");
+    commit_once_waited_for(&fixture, resume).await;
 
     let error = refusal(save.await.expect("the save ran"));
     assert!(error.contains("git_repositories:read"), "{error}");

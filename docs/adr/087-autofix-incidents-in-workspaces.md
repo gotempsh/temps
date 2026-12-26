@@ -61,8 +61,8 @@ sees the accepted blueprint.
   `GoalWatcher` does with `authorization_for_goal`. An owner who used an API
   key is held to that key: its permissions, scope, networks, expiry and
   revocation, within their current role. Where incidents copy the project's
-  repository, settings that start them are refused to an owner without
-  `git_repositories:read`. If the owner loses access,
+  repository, saving settings that start them, or resuming them, is refused
+  to an owner without `git_repositories:read`. If the owner loses access,
   the incident pauses as "needs you".
 
 ### 2. Each incident gets its own sandbox, built from the crashing deployment
