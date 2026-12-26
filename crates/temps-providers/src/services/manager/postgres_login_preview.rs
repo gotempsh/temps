@@ -82,6 +82,22 @@ struct RecordedLogins {
 }
 
 impl RecordedLogins {
+    /// Why the deployments of some environments stop at a database that all of
+    /// them use.
+    fn shared_with_own_login(&self, recorded: &RecordedLinks) -> String {
+        let mut names: Vec<_> = recorded
+            .environments
+            .keys()
+            .filter_map(|id| self.live.get(id))
+            .map(|name| format!("'{name}'"))
+            .collect();
+        names.sort();
+        format!(
+            "Every environment uses this database, and these have a login of their own, which              needs a database of its own: {}. Turn their own login off, or link a database for              each environment",
+            names.join(", ")
+        )
+    }
+
     /// What each login on a service is to a deployment of `environment` that
     /// uses the login of `target`: an environment, or `None` for the
     /// project's.
@@ -131,16 +147,18 @@ struct RecordedLinks {
     /// The databases recorded when the project's setting was turned on, while
     /// it is on and the preview is about the project.
     project: Option<serde_json::Value>,
-    /// The same for each environment whose own setting is on.
+    /// The same for each environment of the project whose own setting is on.
     environments: BTreeMap<i32, serde_json::Value>,
 }
 
 impl RecordedLinks {
-    /// Whether the linked environment uses a login of its own.
+    /// Whether an environment that uses the linked database has a login of its
+    /// own. All of them use one without an environment.
     fn has_own_login(&self, link: &LinkedDatabase) -> bool {
-        link.environment
-            .as_ref()
-            .is_some_and(|environment| self.environments.contains_key(&environment.id))
+        match &link.environment {
+            Some(environment) => self.environments.contains_key(&environment.id),
+            None => !self.environments.is_empty(),
+        }
     }
 
     /// Whether the deployment may take the database over from the
@@ -236,6 +254,14 @@ fn outcome_from_objects(
     (LoginPreviewOutcome::Blocked, reasons)
 }
 
+/// What a deployment transfers from two owners, one after the other.
+fn both_sources(mut first: DatabasePreview, second: DatabasePreview) -> DatabasePreview {
+    first.transferable += second.transferable;
+    first.blocked += second.blocked;
+    first.blocked_objects.extend(second.blocked_objects);
+    first
+}
+
 impl DatabaseLoginPreview {
     fn new(service: &external_services::Model, link: &LinkedDatabase) -> Self {
         Self {
@@ -328,7 +354,7 @@ impl ExternalServiceManager {
             .map(|(service_id, link)| (*service_id, link.database.clone()))
             .collect();
         let recorded = self
-            .recorded_links(project_id, environment_id, &links, shared)
+            .recorded_links(project_id, environment_id, shared)
             .await?;
         let logins = self.recorded_logins(project_id).await?;
 
@@ -360,7 +386,6 @@ impl ExternalServiceManager {
         &self,
         project_id: i32,
         environment_id: Option<i32>,
-        links: &[(i32, LinkedDatabase)],
         shared: BTreeSet<(i32, String)>,
     ) -> Result<RecordedLinks, ExternalServiceError> {
         let project = match environment_id {
@@ -373,12 +398,15 @@ impl ExternalServiceManager {
         };
         let environments = environment_postgres_login_settings::Entity::find()
             .filter(
-                environment_postgres_login_settings::Column::EnvironmentId.is_in(
-                    links
-                        .iter()
-                        .filter(|(_, link)| link.project_id == project_id)
-                        .filter_map(|(_, link)| link.environment.as_ref())
-                        .map(|environment| environment.id),
+                environment_postgres_login_settings::Column::EnvironmentId.in_subquery(
+                    sea_orm::QuerySelect::query(
+                        &mut environments::Entity::find()
+                            .select_only()
+                            .column(environments::Column::Id)
+                            .filter(environments::Column::ProjectId.eq(project_id))
+                            .filter(environments::Column::DeletedAt.is_null()),
+                    )
+                    .to_owned(),
                 ),
             )
             .filter(environment_postgres_login_settings::Column::Enabled.eq(true))
@@ -508,6 +536,12 @@ impl ExternalServiceManager {
                 {
                     return preview.with(LoginPreviewOutcome::Blocked, vec![SHARED.into()]);
                 }
+                if link.environment.is_none() && recorded.has_own_login(&link) {
+                    return preview.with(
+                        LoginPreviewOutcome::Blocked,
+                        vec![logins.shared_with_own_login(recorded)],
+                    );
+                }
                 let owner = server.owners.get(&link.database).map(String::as_str);
                 let linked = link.environment.as_ref().map(|environment| environment.id);
                 let deployed = environment_id.or(linked);
@@ -522,23 +556,41 @@ impl ExternalServiceManager {
                     return preview.with(outcome, reasons);
                 }
                 let already_owned = owner.is_some_and(|owner| roles.uses(owner));
-                // Whose objects change hands: the administrator's, or those of
-                // the login the database moves from.
-                let from = owner.filter(|_| !already_owned).unwrap_or(&target.user);
+                // Whose objects change hands: those of the login the database
+                // moves from, and the administrator's where the deployment may
+                // take them over.
+                let mut sources: Vec<&str> = owner.filter(|_| !already_owned).into_iter().collect();
+                if sources.is_empty()
+                    || (sources != [target.user.as_str()] && recorded.may_adopt(service.id, &link))
+                {
+                    sources.push(&target.user);
+                }
                 if server.templates.contains(&link.database) {
                     return preview.with(
                         LoginPreviewOutcome::Blocked,
                         vec!["The database is marked as a template, which cannot change owner. Clear IS_TEMPLATE on it first".into()],
                     );
                 }
-                let objects: Result<DatabasePreview, _> = self
-                    .read_as_postgres_admin(
-                        service.id,
-                        target,
-                        &link.database,
-                        &database_preview_sql(from),
-                    )
-                    .await;
+                let mut objects = Ok(DatabasePreview::default());
+                for (index, source) in sources.into_iter().enumerate() {
+                    let read: Result<DatabasePreview, _> = self
+                        .read_as_postgres_admin(
+                            service.id,
+                            target,
+                            &link.database,
+                            &database_preview_sql(source),
+                        )
+                        .await;
+                    objects = match (objects, read) {
+                        // The extensions depend on who owns the database.
+                        (Ok(_), Ok(read)) if index == 0 => Ok(read),
+                        (Ok(first), Ok(read)) => Ok(both_sources(first, read)),
+                        (Err(error), _) | (_, Err(error)) => Err(error),
+                    };
+                    if objects.is_err() {
+                        break;
+                    }
+                }
                 match objects {
                     Ok(objects) => {
                         let (outcome, reasons) = outcome_from_objects(&objects, already_owned);
@@ -625,6 +677,67 @@ mod tests {
         assert!(logins.seen_by(5, Some(20), Some(20)).in_use.is_empty());
     }
 
+    fn link(environment: Option<i32>, database: &str) -> LinkedDatabase {
+        LinkedDatabase {
+            project_id: 7,
+            project_name: "Shop".into(),
+            project_slug: "shop".into(),
+            environment: environment.map(|id| LinkedEnvironment {
+                id,
+                name: "production".into(),
+                slug: "production".into(),
+            }),
+            mode: Default::default(),
+            database: database.into(),
+            scope: database.into(),
+        }
+    }
+
+    /// An environment turned its own login on before the project's link became
+    /// one database for all of them.
+    #[test]
+    fn a_database_of_all_environments_names_those_with_their_own_login() {
+        let recorded = |environments: &[i32]| RecordedLinks {
+            shared: BTreeSet::new(),
+            project: None,
+            environments: environments
+                .iter()
+                .map(|id| (*id, serde_json::json!({})))
+                .collect(),
+        };
+        let link = |environment| link(environment, "shop");
+        assert!(!recorded(&[]).has_own_login(&link(None)));
+        assert!(recorded(&[20]).has_own_login(&link(None)));
+        assert!(recorded(&[20]).has_own_login(&link(Some(20))));
+        assert!(!recorded(&[20]).has_own_login(&link(Some(21))));
+        let logins = RecordedLogins {
+            roles: BTreeMap::new(),
+            live: HashMap::from([(20, "production".into()), (21, "preview".into())]),
+        };
+        let reason = logins.shared_with_own_login(&recorded(&[20]));
+        assert!(
+            reason.contains("'production'") && !reason.contains("'preview'"),
+            "{reason}"
+        );
+    }
+
+    /// The deployment takes over what the previous login owns and then what
+    /// the administrator owns: one object it cannot transfer stops it.
+    #[test]
+    fn objects_of_both_owners_decide() {
+        let objects = |transferable, blocked: &[&str]| DatabasePreview {
+            transferable,
+            blocked: blocked.len() as i64,
+            blocked_objects: blocked.iter().map(|name| name.to_string()).collect(),
+            administrator_extensions: Vec::new(),
+        };
+        let both = both_sources(objects(2, &[]), objects(3, &["operator public.+"]));
+        assert_eq!(both, objects(5, &["operator public.+"]));
+        let (outcome, reasons) = outcome_from_objects(&both, false);
+        assert_eq!(outcome, LoginPreviewOutcome::Blocked);
+        assert!(reasons[0].contains("operator"), "{reasons:?}");
+    }
+
     #[test]
     fn a_database_of_another_live_environment_blocks_the_switch() {
         let mut roles = roles(&[], &[]);
@@ -695,19 +808,6 @@ mod tests {
 
     #[test]
     fn a_database_linked_after_the_switch_stays_with_the_administrator() {
-        let link = |environment: Option<i32>, database: &str| LinkedDatabase {
-            project_id: 7,
-            project_name: "Shop".into(),
-            project_slug: "shop".into(),
-            environment: environment.map(|id| LinkedEnvironment {
-                id,
-                name: "production".into(),
-                slug: "production".into(),
-            }),
-            mode: Default::default(),
-            database: database.into(),
-            scope: database.into(),
-        };
         let recorded = |project: Option<serde_json::Value>| RecordedLinks {
             shared: BTreeSet::new(),
             project,

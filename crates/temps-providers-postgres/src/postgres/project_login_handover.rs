@@ -71,6 +71,25 @@ fn future_objects(owner: &str, user: &str, allow: bool) -> String {
     )
 }
 
+/// Take from `user` what it was granted on single objects of the connected
+/// database, which the changed defaults of [`future_objects`] leave behind.
+fn revoke_grants(user: &str) -> String {
+    format!(
+        "IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = {user}) THEN
+        FOR item IN
+            SELECT nspname FROM pg_catalog.pg_namespace
+            WHERE nspname !~ '^(pg_|information_schema$)'
+        LOOP
+            FOREACH kind IN ARRAY ARRAY['TABLES', 'SEQUENCES', 'ROUTINES'] LOOP
+                EXECUTE pg_catalog.format('REVOKE ALL ON ALL %s IN SCHEMA %I FROM %I',
+                    kind, item.nspname, {user});
+            END LOOP;
+            EXECUTE pg_catalog.format('REVOKE ALL ON SCHEMA %I FROM %I', item.nspname, {user});
+        END LOOP;
+    END IF;"
+    )
+}
+
 /// Make `next` the owner of `database` in place of `previous`, which keeps
 /// its access. Run as the administrator, connected to `database`, as one
 /// simple query, so that it applies completely or not at all. Running it
@@ -146,6 +165,7 @@ pub fn settle_sql(database: &str, previous: Uuid, next: Uuid) -> Result<String> 
     let (previous, next) = (project_role_literal(previous), project_role_literal(next));
     let transfer = transfer_loop(&previous, &next);
     let unshare = future_objects(&previous, &next, false);
+    let revoke = revoke_grants(&previous);
     Ok(format!(
         "SET LOCAL search_path = pg_catalog;
 SET LOCAL lock_timeout = '2s';
@@ -159,24 +179,29 @@ BEGIN
     END IF;
     {transfer}
     {unshare}
+    {revoke}
 END
 $settle$;"
     ))
 }
 
 /// Give `database` and everything `previous` owns in it back to the
-/// administrator this runs as. Connected to `database`, once no container
+/// administrator this runs as, also what a login that handed the database to
+/// `previous` created before that settled. Connected to `database`, once no container
 /// connects as `previous`, which cannot open it afterwards.
 pub fn release_sql(database: &str, previous: Uuid) -> Result<String> {
     PostgresService::validate_database_name(database)?;
     let previous = project_role_literal(previous);
-    let transfer = transfer_loop(&previous, "current_user::text");
+    let transfer = transfer_loop("login.name", "current_user::text");
+    let revoke = revoke_grants("login.name");
     Ok(format!(
         "SET LOCAL search_path = pg_catalog;
 SET LOCAL lock_timeout = '2s';
 DO $release$
 DECLARE
+    login record;
     item record;
+    kind text;
 BEGIN
     IF NOT EXISTS (
         SELECT 1 FROM pg_catalog.pg_database
@@ -186,19 +211,24 @@ BEGIN
         RAISE EXCEPTION 'Database % does not belong to the login it is taken back from',
             pg_catalog.current_database();
     END IF;
-    {transfer}
     EXECUTE pg_catalog.format('ALTER DATABASE %I OWNER TO %I',
         pg_catalog.current_database(), current_user);
     -- A login that handed it this database and never settled is still in it,
     -- and would open whatever it owns next.
-    FOR item IN
-        SELECT child.rolname AS member, parent.rolname AS login
+    FOR login IN
+        SELECT {previous}::text AS name, false AS member
+        UNION ALL
+        SELECT child.rolname::text, true
         FROM pg_catalog.pg_auth_members m
         JOIN pg_catalog.pg_roles parent ON parent.oid = m.roleid
         JOIN pg_catalog.pg_roles child ON child.oid = m.member
         WHERE parent.rolname = {previous} AND child.rolname ~ '^temps_project_[0-9a-f]{{32}}$'
     LOOP
-        EXECUTE pg_catalog.format('REVOKE %I FROM %I', item.login, item.member);
+        {transfer}
+        {revoke}
+        IF login.member THEN
+            EXECUTE pg_catalog.format('REVOKE %I FROM %I', {previous}, login.name);
+        END IF;
     END LOOP;
 END
 $release$;"
@@ -468,11 +498,20 @@ mod tests {
         let returned = server.app(project, "shop_production").await.unwrap();
         assert_eq!(rows(&returned, "orders").await, 4);
         assert_eq!(rows(&new_app, "orders").await, 4);
+        new_app
+            .batch_execute("CREATE TABLE undone (id int)")
+            .await
+            .unwrap();
+        assert_eq!(rows(&returned, "undone").await, 0);
         admin.batch_execute(&handover).await.unwrap();
         server.deploy(production, "shop_production").await;
         admin.batch_execute(&settle).await.unwrap();
         assert_eq!(rows(&new_app, "orders").await, 4);
-        assert!(returned.query("SELECT * FROM orders", &[]).await.is_err());
+        // Also over the connection it still has, whoever created the table.
+        for table in ["orders", "undone"] {
+            let read = returned.query(&format!("SELECT * FROM {table}"), &[]);
+            assert!(read.await.is_err(), "{table}");
+        }
     }
 
     /// Back to the administrator's login, which reaches everything anyway: only
@@ -505,7 +544,10 @@ mod tests {
             ProjectLoginAccess::role_name(production),
         );
         admin
-            .batch_execute(&format!("GRANT \"{login}\" TO \"{member}\""))
+            .batch_execute(&format!(
+                "GRANT \"{login}\" TO \"{member}\";
+                 CREATE TABLE late (id int); ALTER TABLE late OWNER TO \"{member}\";"
+            ))
             .await
             .unwrap();
 

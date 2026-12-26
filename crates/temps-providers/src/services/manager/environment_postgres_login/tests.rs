@@ -636,3 +636,36 @@ async fn a_login_given_up_for_the_administrators_is_taken_back() {
     assert_eq!(left.len(), 2, "{left:?}");
     assert!(!left.contains(&(20, "shop".to_string())), "{left:?}");
 }
+
+/// PostgreSQL has one login in the other, for the whole server. Undoing the
+/// switch of one database is fine; two databases going opposite ways are not.
+#[tokio::test]
+async fn a_switch_waits_for_one_going_the_opposite_way() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let (project, own) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    fixture
+        .sql(&format!(
+            "INSERT INTO postgres_login_handovers
+                (service_id, environment_id, database_name, previous_login, current_login, switched_at)
+             VALUES (4, 20, 'shop', '{own}', '{project}', now())"
+        ))
+        .await;
+    let check = |database, previous, login| {
+        fixture
+            .manager
+            .check_opposite_switch(4, 10, database, previous, login)
+    };
+    check("shop", project, own).await.unwrap();
+    check("shop_two", own, project).await.unwrap();
+    let error = check("shop_two", project, own).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ExternalServiceError::InvalidDatabaseProvisioning { service_id: 4, .. }
+        ),
+        "{error}"
+    );
+    assert!(error.to_string().contains("'shop'"), "{error}");
+}

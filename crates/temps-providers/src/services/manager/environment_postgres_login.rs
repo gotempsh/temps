@@ -586,6 +586,39 @@ impl ExternalServiceManager {
         }
     }
 
+    /// Refuse a switch from `previous` to `login` while another database is
+    /// still going the opposite way: PostgreSQL has one of the logins in the
+    /// other and never both, so the containers of the first switch would lose
+    /// their database early.
+    async fn check_opposite_switch(
+        &self,
+        service_id: i32,
+        project_id: i32,
+        database: &str,
+        previous: Uuid,
+        login: Uuid,
+    ) -> Result<(), ExternalServiceError> {
+        let opposite = handovers::Entity::find()
+            .filter(handovers::Column::ServiceId.eq(service_id))
+            .filter(handovers::Column::PreviousLogin.eq(login))
+            .filter(handovers::Column::CurrentLogin.eq(previous))
+            .filter(handovers::Column::DatabaseName.ne(database))
+            .one(self.db.as_ref())
+            .await?;
+        match opposite {
+            None => Ok(()),
+            Some(opposite) => Err(ExternalServiceError::InvalidDatabaseProvisioning {
+                service_id,
+                project_id,
+                reason: format!(
+                    "Containers may still use the previous PostgreSQL login on database '{}'. \
+                     Deploy again once they are gone",
+                    opposite.database_name
+                ),
+            }),
+        }
+    }
+
     /// Before a deployment provisions `login`, move the database to it when
     /// another login of the same project owns it. `None` is the administrator's,
     /// which can use the database as it is: only what the environment's own
@@ -643,6 +676,10 @@ impl ExternalServiceManager {
         self.check_previous_login(previous, service.id, database, (project_id, environment_id))
             .await?;
         let previous = previous.id;
+        if let Some(login) = login {
+            self.check_opposite_switch(service.id, project_id, database, previous, login)
+                .await?;
+        }
         let statements = login
             .map(|login| handover_sql(database, previous, login))
             .transpose()
