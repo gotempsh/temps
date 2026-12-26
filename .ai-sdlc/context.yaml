@@ -1,0 +1,16 @@
+# AI-SDLC knowledge store configuration (RFC-0053).
+# Every value below is the built-in default; deleting this file changes nothing.
+# See docs/operations/knowledge-store.md.
+knowledge:
+  # backend: files # store backend; another name needs a registering backendModule package
+  trackedRoot: .ai-sdlc/knowledge # reviewed, versioned entries
+  protectedRoot: .ai-sdlc/knowledge-protected # gitignored client material
+  # dataRoomRoot: client-data-room/ # optional raw data room, indexed read-only
+  classification:
+    dataRoomRoots: [] # source paths that mark protected material
+    clientIdentifiers: [] # names that mark protected material
+  promotion:
+    commands: {} # proof command id -> argv list
+retrieval:
+  adapter: sqlite
+  indexPath: .ai-sdlc/context-index.db # gitignored

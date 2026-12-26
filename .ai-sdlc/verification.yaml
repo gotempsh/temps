@@ -1,0 +1,12 @@
+# Verification commands the AI-SDLC pipeline runs before review and push
+# (AISDLC-1263). Omit a key to skip that step. Commands follow AGENTS.md
+# "Build, lint and CI".
+#
+# `test` is omitted on purpose: the whole workspace's tests need Docker and
+# take far too long for every step. The developer agent runs the touched
+# crates' tests (`cargo test --lib -p <crate>`), as AGENTS.md requires, and
+# CI runs the required unit test groups.
+verification:
+  build: cargo check --workspace --lib
+  lint: cargo clippy --workspace --all-targets -- -D warnings
+  format: cargo fmt --all -- --check
