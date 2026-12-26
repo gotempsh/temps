@@ -110,7 +110,7 @@ impl WorkerToolProbe for ExternalServiceManager {
 
 /// A run that stops because its worker gave no answer to the tool check: a
 /// lesser backup is not taken in its place. The executor tries again unless
-/// the worker refused, which no retry changes.
+/// the worker refused or rejected the check, which no retry changes.
 pub(super) fn tool_check_failed(
     service: &temps_entities::external_services::Model,
     error: &ExternalServiceError,
@@ -123,11 +123,18 @@ pub(super) fn tool_check_failed(
         service.name,
         recorded_reason(service.id, error)
     );
-    if error.refused_service_operation() {
+    if retry_changes_nothing(error) {
         crate::execution::BackupError::PermanentFailure { reason }
     } else {
         crate::execution::BackupError::Failed { reason }
     }
+}
+
+/// Whether asking a worker again gets the same answer: it refused the check,
+/// or rejected the request (a bad token, a container it does not have).
+fn retry_changes_nothing(error: &ExternalServiceError) -> bool {
+    error.refused_service_operation()
+        || matches!(error, ExternalServiceError::ServiceOperationRejected { .. })
 }
 
 /// What a failed backup records of a tool check without an answer: a refusal
@@ -174,12 +181,8 @@ where
             // Neither a refusal, a request the agent rejects nor a node that
             // stopped sending heartbeats changes within seconds.
             |error| {
-                !error.refused_service_operation()
-                    && !matches!(
-                        error,
-                        ExternalServiceError::ServiceNodeLost { .. }
-                            | ExternalServiceError::ServiceOperationRejected { .. }
-                    )
+                !retry_changes_nothing(error)
+                    && !matches!(error, ExternalServiceError::ServiceNodeLost { .. })
             },
         )
         .await
@@ -712,12 +715,6 @@ mod tests {
     /// each is asked for once.
     #[tokio::test]
     async fn a_refused_worker_check_is_not_asked_again() {
-        let rejected = || ExternalServiceError::ServiceOperationRejected {
-            node: "worker-3".to_string(),
-            operation: "check_backup_tools",
-            status: 404,
-            detail: "no such container".to_string(),
-        };
         for refusal in [host_policy_denied, rejected] {
             let calls = AtomicU32::new(0);
             let refused = worker_probe_answer(3, &quick_retry(), || async {
@@ -728,6 +725,15 @@ mod tests {
             .expect_err("no answer");
             assert_eq!(refused.to_string(), refusal().to_string());
             assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    fn rejected() -> ExternalServiceError {
+        ExternalServiceError::ServiceOperationRejected {
+            node: "worker-3".to_string(),
+            operation: "check_backup_tools",
+            status: 404,
+            detail: "http://10.0.0.9:3100: no such container".to_string(),
         }
     }
 
@@ -745,12 +751,16 @@ mod tests {
     #[test]
     fn a_run_without_a_tool_check_answer_fails_and_retries_only_what_can_pass() {
         let service = make_service("redis", "standalone");
-        for (error, permanent) in [(unreachable(), false), (host_policy_denied(), true)] {
+        for (error, permanent, named) in [
+            (unreachable(), false, false),
+            (host_policy_denied(), true, true),
+            (rejected(), true, false),
+        ] {
             let failed = tool_check_failed(&service, &error);
             assert_eq!(failed.is_permanent(), permanent, "{failed}");
             let failed = failed.to_string();
             assert!(failed.contains("no backup was taken"), "{failed}");
-            assert_eq!(failed.contains("worker-3"), permanent, "{failed}");
+            assert_eq!(failed.contains("worker-3"), named, "{failed}");
             assert!(!failed.contains("10.0.0.9"), "{failed}");
         }
     }
