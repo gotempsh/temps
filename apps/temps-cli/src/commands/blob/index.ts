@@ -24,6 +24,7 @@ import {
   blobUpdateSettings,
 } from '../../api/sdk.gen.js'
 import type { BlobResponse, EnableBlobRequest, ListBlobsResponse } from '../../api/types.gen.js'
+import { writeStream } from '../../lib/stream-output.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { shellQuote } from '../../ui/terminal.js'
 import { promptConfirm } from '../../ui/prompts.js'
@@ -324,12 +325,12 @@ async function getAction(rawPathname: string, options: GetOptions): Promise<void
   // api-coverage: GET /blob/{project_id}/{path}
   const { data, error, response } = await client.get({ url: blobObjectUrl(projectId, pathname), parseAs: 'stream' })
   if (error || !response?.ok) fail(`Could not download ${pathname}`, error)
-  const body = new Response(data as ReadableStream | null)
+  const body = data as ReadableStream<Uint8Array> | null
   if (output === '-') {
-    await Bun.write(Bun.stdout, body)
+    await writeStream(body)
     return
   }
-  const written = await Bun.write(output, body)
+  const written = await writeStream(body, output)
   success(`Saved ${pathname} to ${output} (${written} bytes)`)
 }
 
