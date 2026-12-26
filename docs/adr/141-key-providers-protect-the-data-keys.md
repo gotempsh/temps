@@ -135,7 +135,8 @@ same API.
   the console.
 - A request takes at most 10 seconds and an answer at most 64 KiB. Errors have
   the status and the path, never what Vault answered.
-- Sealed, standby and overloaded are `Unavailable`; 4xx is `Refused`.
+- Sealed, standby and overloaded are `Unavailable`, and so is a redirect, which a
+  standby sends while it cannot forward a request; 4xx is `Refused`.
 
 ### A server that cannot open its keys does not start
 
