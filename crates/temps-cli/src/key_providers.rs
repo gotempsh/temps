@@ -326,14 +326,24 @@ mod tests {
         }
     }
 
-    fn name_the_provider(data_dir: &Path) {
+    fn name_the_provider(data_dir: &Path, name: &str) {
         let path = data_dir.join(temps_config::key_provider_file::KEY_PROVIDER_FILE);
-        std::fs::write(&path, "version = 1\nprovider = \"from-outside\"\n").unwrap();
+        std::fs::write(&path, format!("version = 1\nprovider = \"{name}\"\n")).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
+    }
+
+    #[test]
+    fn a_key_provider_file_can_name_vault() {
+        let data_dir = tempfile::tempdir().unwrap();
+        name_the_provider(data_dir.path(), "vault");
+        assert_eq!(chosen(data_dir.path()).unwrap().name(), "vault");
+        name_the_provider(data_dir.path(), "vualt");
+        let error = chosen(data_dir.path()).err().unwrap().to_string();
+        assert!(error.contains("local, vault"), "{error}");
     }
 
     /// One test, because what is registered lasts as long as the process.
@@ -342,7 +352,7 @@ mod tests {
         let data_dir = tempfile::tempdir().unwrap();
         assert_eq!(chosen(data_dir.path()).unwrap().name(), "local");
 
-        name_the_provider(data_dir.path());
+        name_the_provider(data_dir.path(), "from-outside");
         assert!(matches!(
             chosen(data_dir.path()),
             Err(KeyProviderFileError::UnknownProvider { .. })
