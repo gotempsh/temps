@@ -2969,11 +2969,11 @@ async fn get_cluster_member(
 ///
 /// If the member's node is offline, its container and data are left there. They
 /// are removed once the node is back and the monitor no longer lists the member;
-/// if the node is deleted before that, they stay on the host: delete them by hand
-/// only once the monitor answers and no longer lists the member, which may hold
-/// the newest data. If the monitor cannot be read either, a first request still
-/// removes the member (204) without its confirmation, and a repeat of an
-/// unfinished one answers 409.
+/// if the node is deleted before that, they stay on the host and may be the newest
+/// data: delete them by hand only once the monitor answers and no longer lists the
+/// member, or once the whole service is deleted. If the monitor cannot be read
+/// either, a first request still removes the member (204) without its confirmation,
+/// and a repeat of an unfinished one answers 409.
 #[utoipa::path(
     delete,
     path = "/external-services/{id}/members/{member_id}",
