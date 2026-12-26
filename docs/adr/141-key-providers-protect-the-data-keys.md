@@ -54,6 +54,8 @@ register others.
 | `encryption_data_key_wraps` | each data key as wrapped by a provider's key, one row per provider key |
 | `encryption_installation` | one row: the random id of this installation, when data keys started and when the stored values were done |
 | `encryption_progress` | how far the background job is with each column, and the ids of the rows it could not read |
+| `encryption_start_backups` | each backup made before data keys: where the file is, what was found in it, or why there is none |
+| `encryption_accepted_values` | values that open with no key and that somebody accepted as lost, by row and a digest of the stored text |
 
 - A wrapped key is bound, as associated data, to the installation id, the
   purpose and the key id. A wrapped key copied from another installation, row or
@@ -139,13 +141,43 @@ whatever the instance asks for elsewhere. API keys, and so the CLI, which signs 
 with one, are refused. The audit entry is written in the same transaction as the
 keys: when it cannot be written, nothing has started.
 
-It cannot be undone, so it is refused until each of these holds or is waived by
-name. What was waived is in the audit entry.
+**Temps makes the backup.** The start cannot be undone, so the way back has to exist
+first, and it is not left to the administrator to think of it. Asking for data keys
+dumps the database, reads the dump back and compares it, and only then stores the
+keys:
+
+- The dump is the one the pre-migration backup makes, with the telemetry tables as
+  schema only. No table with sealed values is among those; a test compares the two
+  lists.
+- It is made from a snapshot. In the same snapshot, the rows of every table are
+  counted and every stored value in a registered column is digested. `pg_restore`
+  then reads the finished file, and the counts and digests must be the same.
+- The room it takes is estimated before. Too little room, a dump that fails and one
+  that differs all end the same way: no file, no keys, and the reason in the
+  console.
+- The file is in `<data dir>/backups/data-keys/`, readable by the user Temps runs as.
+  It holds the values as they were stored, sealed with the installation key, and not
+  that key.
+- It is deleted seven days after every value was sealed again and opened. While a
+  value is left over, it stays. Whoever has it and the installation key can open
+  every value in it, so it must not stay for ever.
+- The dump leaves out the rows that name it, so a database restored from it never
+  deletes the file.
+- What is written between the dump and the switch ten minutes later is in the
+  original format and in the database, but not in the dump, as with any backup.
+
+Where Temps cannot make one, an administrator confirms their own (`backup_taken`):
+a server that keeps nothing on its disk, one with neither a fitting `pg_dump` nor
+Docker, and a database on another machine that refuses the dump. Elsewhere that
+confirmation is refused.
+
+The start is also refused until each of these holds or is waived by name. What was
+waived is in the audit entry.
 
 | Refused while | Waived with |
 |---|---|
 | the installation key of this process does not open the stored derivation key. With `--start-with-unopened-data-keys` a server can run with another server's file, and would wrap the new keys with it. Checked again inside the transaction that stores the keys | never |
-| nobody confirmed a backup of the database and the key file | never |
+| there is no backup | never |
 | a stored value does not open | `accept_unreadable` |
 | a column Temps does not know about holds sealed values | `accept_unregistered` |
 | a connection to the database is open that neither this release nor one of PostgreSQL's own tools opened. Releases from before leave theirs unnamed | `accept_other_connections` |
@@ -157,7 +189,9 @@ table, column and id.
 That the installation has started is stored apart from the keys
 (`encryption_installation.sealing_from`). When an active key is missing after that,
 storing a secret fails and the start of a server is refused like for any key it
-cannot open. The migration refuses to be reverted from then on. Otherwise a deleted
+cannot open. The first process that seals with data keys also notes that sealing has
+begun. From then on the time of the start decides nothing, so a database clock that
+is set back does not bring the installation key back. The migration refuses to be reverted from then on. Otherwise a deleted
 row would lead back to the installation key without anyone noticing.
 
 ### Stored values are sealed again in the background
@@ -171,7 +205,15 @@ lose it for good, so:
   is read back and compared before the change is committed.
 - A value that no key opens stays as it is. The console and the CLI name its
   table, column and id. The work then ends as *incomplete* and not as done, and
-  goes on when the value is entered again.
+  goes on when the value is entered again or given up.
+- **Giving a value up is a decision of a person**, with a second factor and an audit
+  entry in the same transaction. *Accept* leaves it as it is and stops reporting it;
+  another text in the same place counts again. *Delete* removes the row, and exists
+  only where nothing uses it: expired CLI sign-ins, analytics salts of past days, and
+  the variables, secrets, tokens and webhooks of deleted projects. Old deployments are
+  not among them, because their values are needed to leave them out of what is shown
+  of their logs. Neither works on a server that lacks one of the installation's keys:
+  everything would look lost there.
 - A value that opens to another sealed value counts as one that does not open. A
   release from before data keys takes `tk1:` for plain text in some places and
   encrypts it once more.
@@ -181,7 +223,10 @@ lose it for good, so:
 - Both kinds of values stay readable, so the job can stop anywhere and goes on
   after its last batch. Several processes can work on it, each on a column of its
   own.
-- Passes repeat until one finds nothing to seal, because a process that has not
+- Every time in the progress is the database's, so servers with different clocks agree
+  on it, and a pause that began in the future is over.
+- Passes repeat until one finds nothing to seal, with three minutes between them,
+  because a process that has not
   noticed the keys yet can still store a value the old way. Then **every value is
   opened once more**, and only when all open and no unknown column holds one is
   the work done.

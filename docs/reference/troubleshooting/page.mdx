@@ -194,8 +194,16 @@ A restored administrator can approve changes once their second factor and their 
 `bunx @temps-sdk/cli settings stored-secrets --check` opens every stored secret, changes nothing, and names the table, column and row of each one that does not open.
 
 - **Most of them do not open.** The `encryption_key` file is not the one they were encrypted with. Put the right one back and restart.
-- **A few do not open.** They were encrypted with a key this server no longer has. Or an older release encrypted them a second time. Enter them again where they are used.
+- **A few do not open.** They were encrypted with a key this server no longer has. Or an older release encrypted them a second time. Enter them again where they are used, or [accept or delete them](/docs/production-hardening#lost-secrets) if nobody needs them.
 - **They stopped opening after going back to an older release.** That release does not know [data keys](/docs/production-hardening#data-keys). Go back to the newer release, or restore the backup from before.
+
+### Data keys did not start
+
+**Settings** → **Security** → **Stored secrets** shows the reason. Nothing was changed.
+
+- **The backup needs more space than is free.** Make room on the disk of the data directory and start again.
+- **The backup could not be made.** The message has what `pg_dump` said. Fix that and start again.
+- **Temps was stopped while it made the backup.** Start again.
 
 ### The GeoLite2 database is missing
 

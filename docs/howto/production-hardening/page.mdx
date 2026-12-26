@@ -177,8 +177,21 @@ You cannot switch back. Releases from before data keys cannot read the stored se
 bunx @temps-sdk/cli settings stored-secrets --check
 ```
 
-3. [Back up](#backups) the database and the `encryption_key` file.
-4. In the console, choose **Settings** → **Security** → **Stored secrets** → **Use data keys**. You need a second factor on your account and confirm it here. An API key cannot do this, so the CLI cannot either.
+3. In the console, choose **Settings** → **Security** → **Stored secrets** → **Use data keys**. You need a second factor on your account and confirm it here. An API key cannot do this, so the CLI cannot either.
+
+Temps first backs up the database, reads the backup back and compares it with the database. The page shows where the file is. Data keys start only when the backup holds everything. If there is too little disk space or the backup fails, nothing changes and the page says why.
+
+| The backup | |
+|---|---|
+| Where | `backups/data-keys/` in the data directory |
+| Space | The dialog shows it before you start. The file is compressed, usually to a fraction of the database without its telemetry history. While it is made, Temps wants that much free, twice that if it runs `pg_dump` in Docker, and room to write the secrets once more |
+| Time and load | Seconds for most databases. Allow up to a minute per gigabyte on a small server. It uses one processor and hardly any memory, and Temps and your apps keep running |
+| What is in it | Everything but the history of telemetry such as request logs. Secrets are in it as they were stored. It opens only with `encryption_key`, which is not in it |
+| Deleted | By Temps, a week after every secret was encrypted again and checked |
+
+Keep your own copy of `encryption_key` outside the server, as always. If Temps cannot make the backup, for example because a managed database does not allow it, the dialog says why and asks you to confirm that you made one.
+
+To go back, follow [Roll back an upgrade](/docs/upgrade#roll-back-an-upgrade) from step 3 with this file as the backup and the same `encryption_key`. Everything stored after the backup is lost, and if Temps is connected to Temps Cloud, you connect it again.
 
 New secrets use the data keys ten minutes later. The stored ones are then encrypted again in the background, slowly on purpose, while everything keeps working. A restart does not lose the progress. At the end every secret is opened once more, and only then does the page say **Encrypted with data keys**.
 
@@ -186,11 +199,20 @@ If something could go wrong, the dialog lists it. Fix it, or tick its box:
 
 | Temps found | What to do |
 |---|---|
-| A secret that does not open | Enter it again, or delete it |
+| A secret that does not open | Enter it again, or see [below](#lost-secrets) if nobody needs it |
 | A column it does not know, with secrets | Update the program that owns it. Its secrets need `encryption_key` until it registers the column |
 | Another connection to the database | Stop it if it is an older Temps. A database client or a monitoring tool is fine |
 
 What you accepted stays as it is and is in the audit log. The page then says **Encrypted with data keys, with exceptions** and lists them until they are dealt with.
+
+#### Secrets nobody can read any more {{ anchor: true, id: 'lost-secrets' }}
+
+A server that once ran with another `encryption_key` can have old rows that no key opens. Next to each column, the page offers:
+
+- **Leave as is**: the values stay and are not reported any more. If something else is stored in their place, Temps checks that again.
+- **Delete unused**: deletes the rows that nothing uses, such as expired CLI sign-ins or the variables of deleted projects. Temps offers it only where it can tell.
+
+Both need your second factor and are in the audit log.
 
 Temps opens every secret again at each start and once a day. If one encrypted the old way turns up, for example from a restored table, the page says when and where, and Temps encrypts it again.
 
