@@ -143,6 +143,34 @@ fn cluster_member_node(
         })
 }
 
+/// How often the WAL-G settings are written on a cluster's primary when its
+/// node gives no answer.
+const PRIMARY_SETTINGS_RETRY: temps_core::retry::RetryConfig = temps_core::retry::RetryConfig {
+    max_attempts: 3,
+    base_delay: std::time::Duration::from_millis(200),
+    max_delay: std::time::Duration::from_secs(2),
+    backoff_factor: 2,
+};
+
+/// Whether the script that writes `walg.env` on `member` ended well.
+fn walg_env_written(
+    member: &ServiceMemberInfo,
+    exit_code: i64,
+    stderr: &str,
+) -> Result<(), ExternalServiceError> {
+    if exit_code == 0 {
+        return Ok(());
+    }
+    Err(ExternalServiceError::InternalError {
+        reason: format!(
+            "Failed to write walg.env on '{}' (exit {}): {}",
+            member.container_name,
+            exit_code,
+            stderr.trim()
+        ),
+    })
+}
+
 impl ExternalServiceManager {
     /// Write the WAL-G settings on `primary`, then on every other running
     /// data member of `members`, then push the base backup from `primary`.
@@ -167,7 +195,16 @@ impl ExternalServiceManager {
     ) -> Result<external_service_backups::Model, ExternalServiceError> {
         let service_id = record.service_id;
         let push = async {
-            self.write_walg_env_file(primary, walg_settings).await?;
+            // A lost answer leaves it open which settings the primary has.
+            // Writing them again is harmless and settles it; a refusal is an
+            // answer already.
+            let (exit_code, _stdout, stderr) = PRIMARY_SETTINGS_RETRY
+                .retry_if(
+                    || self.run_operation_in_member(primary, walg_settings),
+                    |error| !error.refused_service_operation(),
+                )
+                .await?;
+            walg_env_written(primary, exit_code, &stderr)?;
             for m in members.iter().filter(|m| {
                 !is_role_monitor(&m.role) && m.status == "running" && m.id != primary.id
             }) {
@@ -428,17 +465,7 @@ impl ExternalServiceManager {
         settings: &ServiceOperation,
     ) -> Result<(), ExternalServiceError> {
         let (exit_code, _stdout, stderr) = self.run_operation_in_member(member, settings).await?;
-        if exit_code != 0 {
-            return Err(ExternalServiceError::InternalError {
-                reason: format!(
-                    "Failed to write walg.env on '{}' (exit {}): {}",
-                    member.container_name,
-                    exit_code,
-                    stderr.trim()
-                ),
-            });
-        }
-        Ok(())
+        walg_env_written(member, exit_code, &stderr)
     }
 
     /// Run `ALTER SYSTEM SET archive_command` on the cluster's primary.
@@ -676,31 +703,32 @@ mod tests {
             "200 OK",
             r#"{"success":true,"data":{"exit_code":1,"stdout":"","stderr":"disk full"},"error":null}"#,
         );
-        // What the node answers to the write on the primary, to the one on the
-        // standby and to the push, how often it is asked, and whether the
-        // backup succeeds: only the standby's answer does not matter.
-        for (write, standby, push, asked_for, pushed) in [
-            (DONE, DONE, DONE, 3, true),
-            (DONE, DENIED, DONE, 3, true),
-            (DONE, HANGS_UP, DONE, 3, true),
-            (DONE, DONE, EXITS_1, 3, false),
-            (DONE, DONE, HANGS_UP, 3, false),
-            (EXITS_1, DONE, DONE, 1, false),
-            (HANGS_UP, DONE, DONE, 1, false),
-            (DENIED, DONE, DONE, 1, false),
-            (NO_ROUTE, DONE, DONE, 1, false),
-        ] {
+        // Everything the node is asked for and answers, in order, and whether
+        // the backup succeeds: the write on the primary, again while its
+        // answer is lost, then the one on the standby, then the push.
+        let cases: [(&'static [(&str, &str)], bool); 11] = [
+            (&[DONE, DONE, DONE], true),
+            (&[HANGS_UP, DONE, DONE, DONE], true),
+            (&[HANGS_UP, HANGS_UP, DONE, DONE, DONE], true),
+            (&[DONE, DENIED, DONE], true),
+            (&[DONE, HANGS_UP, DONE], true),
+            (&[DONE, DONE, EXITS_1], false),
+            (&[DONE, DONE, HANGS_UP], false),
+            (&[EXITS_1], false),
+            (&[HANGS_UP, HANGS_UP, HANGS_UP], false),
+            (&[DENIED], false),
+            (&[NO_ROUTE], false),
+        ];
+        for (answers, pushed) in cases {
             let asked = std::sync::atomic::AtomicUsize::new(0);
             let worker = TestWorker::answering(move |_| {
-                match asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
-                    0 => write,
-                    1 => standby,
-                    _ => push,
-                }
+                let nth = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // Not asked for more than this: the count below checks it.
+                answers.get(nth).copied().unwrap_or(DONE)
             })
             .await;
             let mut mock = MockDatabase::new(DatabaseBackend::Postgres);
-            for _ in 0..asked_for {
+            for _ in answers {
                 mock = mock
                     .append_query_results([vec![worker.node.clone()]])
                     .append_query_results([vec![worker.settings.clone()]]);
@@ -727,7 +755,7 @@ mod tests {
                 .push_cluster_base_backup(&members, &primary, &walg_settings(), running_backup())
                 .await;
             assert_eq!(result.is_ok(), pushed, "{result:?}");
-            assert_eq!(worker.asked(), vec![OPERATION; asked_for]);
+            assert_eq!(worker.asked(), vec![OPERATION; answers.len()]);
             drop(manager);
             let marked_failed = std::sync::Arc::try_unwrap(db)
                 .expect("the manager released the database")
@@ -762,11 +790,14 @@ mod tests {
                 worker.node.address = "https://127.0.0.1:1".to_string();
             }
             let address = worker.node.address.trim_start_matches("https://");
-            let db = std::sync::Arc::new(
-                MockDatabase::new(DatabaseBackend::Postgres)
+            let mut mock = MockDatabase::new(DatabaseBackend::Postgres);
+            for _ in 0..PRIMARY_SETTINGS_RETRY.max_attempts {
+                mock = mock
                     .append_query_results([vec![worker.node.clone()]])
-                    .append_query_results([vec![worker.settings.clone()]])
-                    .append_query_results([vec![running_backup()]])
+                    .append_query_results([vec![worker.settings.clone()]]);
+            }
+            let db = std::sync::Arc::new(
+                mock.append_query_results([vec![running_backup()]])
                     .into_connection(),
             );
             let manager = control_plane_manager_with_db(db.clone());
