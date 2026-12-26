@@ -3291,8 +3291,9 @@ export type AppSettings = {
     /**
      * What the deployments of a project created from now on may do in the
      * Temps API, until the project chooses for itself. `full`, the default,
-     * is what every project had before the choice existed. A trigger on
-     * `projects` reads it from the stored settings row, by this name.
+     * is what every project had before the choice existed; `none` gives them
+     * no `TEMPS_API_TOKEN`. A trigger on `projects` reads it from the stored
+     * settings row, by this name, and takes a missing one as `full` too.
      * Projects that exist are not changed.
      */
     default_deployment_api_access?: DeploymentApiAccess;
@@ -53115,8 +53116,9 @@ export type AppSettingsWritable = {
     /**
      * What the deployments of a project created from now on may do in the
      * Temps API, until the project chooses for itself. `full`, the default,
-     * is what every project had before the choice existed. A trigger on
-     * `projects` reads it from the stored settings row, by this name.
+     * is what every project had before the choice existed; `none` gives them
+     * no `TEMPS_API_TOKEN`. A trigger on `projects` reads it from the stored
+     * settings row, by this name, and takes a missing one as `full` too.
      * Projects that exist are not changed.
      */
     default_deployment_api_access?: DeploymentApiAccess;

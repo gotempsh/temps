@@ -6982,7 +6982,7 @@
           "default_deployment_api_access": {
             "$ref": "#/components/schemas/DeploymentApiAccess",
             "default": "full",
-            "description": "What the deployments of a project created from now on may do in the\nTemps API, until the project chooses for itself. `full`, the default,\nis what every project had before the choice existed. A trigger on\n`projects` reads it from the stored settings row, by this name.\nProjects that exist are not changed."
+            "description": "What the deployments of a project created from now on may do in the\nTemps API, until the project chooses for itself. `full`, the default,\nis what every project had before the choice existed; `none` gives them\nno `TEMPS_API_TOKEN`. A trigger on `projects` reads it from the stored\nsettings row, by this name, and takes a missing one as `full` too.\nProjects that exist are not changed."
           },
           "disk_space_alert": {
             "$ref": "#/components/schemas/DiskSpaceAlertSettings",
@@ -7746,6 +7746,7 @@
           "setup_complete",
           "require_mfa_for_admins",
           "require_mfa_for_all_users",
+          "default_deployment_api_access",
           "session_lifetime_hours",
           "require_mfa_for_sensitive_actions",
           "second_factor_awaits_administrator",
@@ -7760,8 +7761,7 @@
           "self_update",
           "image_retention",
           "mcp_server",
-          "revision",
-          "default_deployment_api_access"
+          "revision"
         ],
         "type": "object"
       },
