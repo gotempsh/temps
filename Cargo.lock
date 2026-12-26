@@ -13521,10 +13521,12 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "async-trait",
+ "base64 0.23.1",
  "chrono",
  "dirs",
  "futures",
  "hex",
+ "libc",
  "rand 0.10.5",
  "reqwest 0.12.28",
  "rustls",
@@ -13540,7 +13542,9 @@ dependencies = [
  "temps-core",
  "temps-database",
  "temps-entities",
+ "temps-test-containers",
  "temps-test-utils",
+ "testcontainers",
  "thiserror 2.0.21",
  "tokio",
  "toml 1.1.6+spec-1.1.0",
@@ -13548,8 +13552,10 @@ dependencies = [
  "url",
  "utoipa",
  "uuid",
+ "wiremock",
  "x509-parser",
  "yaml_serde",
+ "zeroize",
 ]
 
 [[package]]
