@@ -233,6 +233,96 @@ async fn an_environment_of_another_project_cannot_be_switched() {
     assert!(rows.is_empty());
 }
 
+/// The administrator's login would open every database, so a server that is
+/// too old is an error and not a reason to fall back to it.
+#[tokio::test]
+async fn an_older_server_never_gets_the_administrators_login_instead() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let manager = &fixture.manager;
+    let refused = |error: ExternalServiceError| {
+        assert!(
+            matches!(
+                error,
+                ExternalServiceError::InvalidDatabaseProvisioning { service_id: 4, .. }
+            ),
+            "{error}"
+        );
+        assert!(error.to_string().contains("PostgreSQL 16"), "{error}");
+    };
+    fixture
+        .sql("UPDATE external_services SET version = '15'")
+        .await;
+    let switch = manager.set_environment_postgres_login_enabled(10, 20, true);
+    refused(switch.await.unwrap_err());
+    let login = manager.environment_postgres_login(10, 20).await.unwrap();
+    assert!(!login.enabled);
+    let preview = manager
+        .preview_environment_postgres_login(10, 20)
+        .await
+        .unwrap();
+    assert_eq!(preview.databases.len(), 1);
+    assert_eq!(preview.databases[0].outcome, LoginPreviewOutcome::Blocked);
+
+    // Linked, or its version corrected, after the switch.
+    fixture
+        .sql("UPDATE external_services SET version = '18'")
+        .await;
+    manager
+        .set_environment_postgres_login_enabled(10, 20, true)
+        .await
+        .unwrap();
+    fixture
+        .sql("UPDATE external_services SET version = '15'")
+        .await;
+    refused(manager.get_runtime_env_vars(4, 10, 20).await.unwrap_err());
+}
+
+#[tokio::test]
+async fn a_variable_preview_names_the_login_the_deployment_gets() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let manager = &fixture.manager;
+    manager
+        .set_environment_postgres_login_enabled(10, 20, true)
+        .await
+        .unwrap();
+    let options = EnvironmentVariableOptions {
+        include_docker: false,
+        include_runtime: false,
+        mask_sensitive: false,
+        names_only: false,
+    };
+    let user = |environment_id| {
+        let options = options.clone();
+        async move {
+            let variables = manager
+                .get_environment_variables(4, Some(10), Some(environment_id), options)
+                .await
+                .unwrap()
+                .variables;
+            assert!(
+                environment_id != 20 || variables["POSTGRES_PASSWORD"] == "***",
+                "{variables:?}"
+            );
+            variables["POSTGRES_USER"].clone()
+        }
+    };
+    assert_eq!(user(20).await, "environment_login_pending");
+    let login = manager
+        .allocate_environment_postgres_login(10, 20, 4)
+        .await
+        .unwrap();
+    assert_eq!(user(20).await, ProjectLoginAccess::role_name(login.id));
+    let other = user(21).await;
+    assert!(
+        !other.starts_with("environment_login") && other != ProjectLoginAccess::role_name(login.id),
+        "{other}"
+    );
+}
+
 #[tokio::test]
 async fn each_environment_gets_one_stable_login_of_its_own() {
     let Some(fixture) = Fixture::new().await else {

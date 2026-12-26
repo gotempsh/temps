@@ -13,7 +13,7 @@
 //! has replaced them, then [`ExternalServiceManager::settle_postgres_logins`]
 //! ends it.
 
-use super::project_postgres_login::ProjectPostgresLogin;
+use super::project_postgres_login::{project_login_applies_to_service, ProjectPostgresLogin};
 use crate::services::*;
 use chrono::{DateTime, Utc};
 use sea_orm::{
@@ -119,6 +119,17 @@ fn previous_login(
         .iter()
         .copied()
         .find(|login| ProjectLoginAccess::role_name(login.id) == owner)
+}
+
+/// Why no environment can have its own login on `service`, which is older than
+/// PostgreSQL 16. Falling back to the administrator's, as a project does, would
+/// open every database to an environment that asked for less.
+pub(super) fn environment_login_unsupported(service: &external_services::Model) -> String {
+    format!(
+        "Service '{}' is older than PostgreSQL 16 and cannot give an environment a login of its \
+         own. Upgrade it, or leave the environment's own login off",
+        service.name
+    )
 }
 
 /// The databases environment `environment_id` alone reads, by service, or
@@ -254,6 +265,54 @@ impl ExternalServiceManager {
             }))
     }
 
+    /// [`Self::scoped_postgres_login`] on one service. One that is too old for
+    /// scoped logins keeps the administrator's for a project and refuses an
+    /// environment that has its own: it was linked after that was turned on.
+    pub(super) async fn scoped_postgres_login_on(
+        &self,
+        service: &external_services::Model,
+        parameters: &HashMap<String, serde_json::Value>,
+        project_id: i32,
+        environment_id: i32,
+    ) -> Result<Option<ScopedPostgresLogin>, ExternalServiceError> {
+        let scoped = self
+            .scoped_postgres_login(project_id, environment_id)
+            .await?;
+        if project_login_applies_to_service(service, parameters) {
+            return Ok(scoped);
+        }
+        match scoped.map(|login| login.scope) {
+            Some(PostgresLoginScope::Environment) => {
+                Err(ExternalServiceError::InvalidDatabaseProvisioning {
+                    service_id: service.id,
+                    project_id,
+                    reason: environment_login_unsupported(service),
+                })
+            }
+            Some(PostgresLoginScope::Project | PostgresLoginScope::Administrator) | None => {
+                Ok(None)
+            }
+        }
+    }
+
+    /// The role of the environment's own login on a service once a deployment
+    /// has made one, for showing it.
+    pub(super) async fn environment_postgres_role(
+        &self,
+        environment_id: i32,
+        service_id: i32,
+    ) -> Result<Option<String>, ExternalServiceError> {
+        Ok(logins::Entity::find()
+            .select_only()
+            .column(logins::Column::Id)
+            .filter(logins::Column::EnvironmentId.eq(environment_id))
+            .filter(logins::Column::ServiceId.eq(service_id))
+            .into_tuple::<Uuid>()
+            .one(self.db.as_ref())
+            .await?
+            .map(ProjectLoginAccess::role_name))
+    }
+
     /// Record the choice for the environment's next deployment and return
     /// the previous value. Running containers keep the login they have.
     pub async fn set_environment_postgres_login_enabled(
@@ -274,7 +333,7 @@ impl ExternalServiceManager {
             return Ok(previous);
         }
         let databases = if enabled {
-            let service_ids: Vec<_> = project_services::Entity::find()
+            let services: Vec<_> = project_services::Entity::find()
                 .filter(project_services::Column::ProjectId.eq(project_id))
                 .find_also_related(external_services::Entity)
                 .all(&txn)
@@ -282,8 +341,17 @@ impl ExternalServiceManager {
                 .into_iter()
                 .filter_map(|(_, service)| service)
                 .filter(|service| service.service_type == "postgres")
-                .map(|service| service.id)
                 .collect();
+            for service in &services {
+                if !project_login_applies_to_service(service, &self.parameters_of(service)?) {
+                    return Err(ExternalServiceError::InvalidDatabaseProvisioning {
+                        service_id: service.id,
+                        project_id,
+                        reason: environment_login_unsupported(service),
+                    });
+                }
+            }
+            let service_ids: Vec<_> = services.iter().map(|service| service.id).collect();
             let links = self
                 .linked_databases_on_services_with_connection(&txn, &service_ids)
                 .await?;

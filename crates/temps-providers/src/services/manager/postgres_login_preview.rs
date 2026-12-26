@@ -4,6 +4,7 @@
 //! What switching a project's PostgreSQL databases to a scoped login would
 //! do, before anything is switched.
 
+use super::environment_postgres_login::environment_login_unsupported;
 use super::project_postgres_login::{can_adopt_database, project_login_applies_to_service};
 use super::restored_databases::LinkedDatabase;
 use crate::services::*;
@@ -308,6 +309,7 @@ impl ExternalServiceManager {
                     links,
                     &recorded,
                     roles.get(&service_id).unwrap_or(&no_roles),
+                    environment_id.is_some(),
                 )
                 .await?,
             );
@@ -405,6 +407,7 @@ impl ExternalServiceManager {
         links: Vec<LinkedDatabase>,
         recorded: &RecordedLinks,
         roles: &ProjectRoles,
+        for_environment: bool,
     ) -> Result<Vec<DatabaseLoginPreview>, ExternalServiceError> {
         let all = |outcome: LoginPreviewOutcome, reason: String| {
             links
@@ -418,6 +421,10 @@ impl ExternalServiceManager {
         const TOO_OLD: &str =
             "Project logins require PostgreSQL 16 or newer. This service keeps using its administrator login";
         if !project_login_applies_to_service(service, &parameters) {
+            if for_environment {
+                let reason = environment_login_unsupported(service);
+                return Ok(all(LoginPreviewOutcome::Blocked, reason));
+            }
             return Ok(all(LoginPreviewOutcome::Unsupported, TOO_OLD.into()));
         }
         let names: Vec<_> = links.iter().map(|link| link.database.as_str()).collect();

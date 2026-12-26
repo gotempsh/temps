@@ -228,7 +228,7 @@ impl ExternalServiceManager {
         })?;
         let parameters = self.get_service_parameters(service_id_val).await?;
         let parameters = if service_type == ServiceType::Postgres {
-            self.project_postgres_environment_parameters(parameters, &service, project_id_val)
+            self.project_postgres_environment_parameters(parameters, &service, project_id_val, None)
                 .await?
         } else {
             parameters
@@ -359,12 +359,8 @@ impl ExternalServiceManager {
         let resource_name = crate::externalsvc::postgres::PostgresService::normalize_database_name(
             &crate::externalsvc::scoped_resource_name(&project_scope, &environment_scope),
         );
-        let scoped_postgres = if service_type == ServiceType::Postgres
-            && super::project_postgres_login::project_login_applies_to_service(
-                &service,
-                &parameters,
-            ) {
-            self.scoped_postgres_login(project_id, environment_id)
+        let scoped_postgres = if service_type == ServiceType::Postgres {
+            self.scoped_postgres_login_on(&service, &parameters, project_id, environment_id)
                 .await?
         } else {
             None
@@ -748,7 +744,7 @@ impl ExternalServiceManager {
             });
         }
         let parameters = if service_type == ServiceType::Postgres {
-            self.project_postgres_environment_parameters(parameters, &service, project_id_val)
+            self.project_postgres_environment_parameters(parameters, &service, project_id_val, None)
                 .await?
         } else {
             parameters
@@ -869,7 +865,7 @@ impl ExternalServiceManager {
                     linked.service_id,
                     &linked,
                     &project.slug,
-                    &environment.slug,
+                    &environment,
                 )
                 .await
             {
@@ -900,7 +896,7 @@ impl ExternalServiceManager {
         service_id_val: i32,
         link: &project_services::Model,
         project_slug: &str,
-        environment_slug: &str,
+        environment: &temps_entities::environments::Model,
     ) -> Result<HashMap<String, String>, ExternalServiceError> {
         let service = self.get_service(service_id_val).await?;
         let service_type = ServiceType::from_str(&service.service_type).map_err(|_| {
@@ -911,15 +907,20 @@ impl ExternalServiceManager {
         })?;
         let parameters = self.get_service_parameters(service_id_val).await?;
         let parameters = if service_type == ServiceType::Postgres {
-            self.project_postgres_environment_parameters(parameters, &service, link.project_id)
-                .await?
+            self.project_postgres_environment_parameters(
+                parameters,
+                &service,
+                link.project_id,
+                Some(environment.id),
+            )
+            .await?
         } else {
             parameters
         };
         let provisioning = DatabaseProvisioningConfig::from_link(link)?;
         let (project_scope, environment_scope) = provisioning.runtime_scope(
             project_slug,
-            environment_slug,
+            &environment.slug,
             service_id_val,
             link.project_id,
         )?;
@@ -1042,8 +1043,13 @@ impl ExternalServiceManager {
         let parameters = self.get_service_parameters(service_id).await?;
         let parameters =
             if let (ServiceType::Postgres, Some(project_id)) = (service_type, project_id) {
-                self.project_postgres_environment_parameters(parameters, &service, project_id)
-                    .await?
+                self.project_postgres_environment_parameters(
+                    parameters,
+                    &service,
+                    project_id,
+                    environment_id,
+                )
+                .await?
             } else {
                 parameters
             };

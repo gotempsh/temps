@@ -162,7 +162,7 @@ async fn get_environment_postgres_login(
         (status = 401, description = "Authentication required"),
         (status = 403, description = "Instance administrator required"),
         (status = 404, description = "Environment not found in this project"),
-        (status = 409, description = "A linked database is shared with another environment or project"),
+        (status = 409, description = "A linked database is shared with another environment or project, or its service is older than PostgreSQL 16"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -438,6 +438,92 @@ mod tests {
         .into_response();
         assert_eq!(problem_status(response).await, StatusCode::NOT_FOUND);
         assert!(audit.operations.lock().unwrap().is_empty());
+    }
+
+    /// Switching it on answers with what is stored now, reading it answers the
+    /// same, and the change is recorded with both sides.
+    #[tokio::test]
+    async fn a_switch_answers_with_the_new_login_and_is_audited() {
+        use temps_entities::{
+            environment_postgres_login_settings as settings, external_services,
+            postgres_login_handovers as handovers, project_services,
+        };
+        let environment = || [crate::services::environment_model(20, 10, "preview")];
+        let on = || {
+            [settings::Model {
+                environment_id: 20,
+                enabled: true,
+                legacy_databases: serde_json::json!({}),
+                changed_at: chrono::Utc::now(),
+            }]
+        };
+        let pending = || {
+            [handovers::Model {
+                service_id: 4,
+                environment_id: 20,
+                database_name: "shop_preview".into(),
+                previous_login: uuid::Uuid::from_u128(1),
+                current_login: uuid::Uuid::from_u128(2),
+                switched_at: chrono::Utc::now(),
+            }]
+        };
+        let database = MockDatabase::new(DatabaseBackend::Postgres)
+            // The switch: nothing stored yet, and no PostgreSQL service linked.
+            .append_query_results([environment()])
+            .append_query_results([Vec::<settings::Model>::new()])
+            .append_query_results([Vec::<(
+                project_services::Model,
+                Option<external_services::Model>,
+            )>::new()])
+            .append_query_results([on()])
+            // Its answer, and the read after it.
+            .append_query_results([environment()])
+            .append_query_results([on()])
+            .append_query_results([pending()])
+            .append_query_results([environment()])
+            .append_query_results([on()])
+            .append_query_results([pending()]);
+        let audit = RecordingAuditLogger::default();
+        let router = configure_routes()
+            .layer(Extension(auth(Role::Admin)))
+            .layer(Extension(metadata()))
+            .with_state(state(database, audit.clone()));
+        for (method, body) in [("PUT", r#"{"enabled":true}"#), ("GET", "")] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri("/projects/10/environments/20/postgres-login")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let answer = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+            assert_eq!(status, StatusCode::OK, "{method}: {answer}");
+            assert_eq!(
+                answer,
+                serde_json::json!({
+                    "enabled": true,
+                    "login": "environment",
+                    "handing_over_service_ids": [4],
+                }),
+                "{method}"
+            );
+        }
+        let recorded = audit.operations.lock().unwrap();
+        assert_eq!(recorded.len(), 1, "{recorded:?}");
+        assert_eq!(recorded[0].0, "ENVIRONMENT_POSTGRES_LOGIN_CHANGED");
+        let change: serde_json::Value = serde_json::from_str(&recorded[0].1).unwrap();
+        assert_eq!(change["previously_enabled"], false);
+        assert_eq!(change["enabled"], true);
+        assert_eq!(change["environment_id"], 20);
     }
 
     /// An audit log that waits, so the request can be dropped meanwhile.
