@@ -176,7 +176,7 @@ A bucket on an object store Temps runs for you (a RustFS or S3 managed service) 
 temps backups sources create --name local-store --bucket backups --backing-service-id 7 --yes
 ```
 
-On a cluster, a PostgreSQL database on one worker reaches a Temps-managed store on another node over the cluster's overlay network (cluster DNS must be on), never through the WireGuard mesh, which drops containers' connections to other nodes. PostgreSQL backups (WAL-G) upload from inside the database's container, so a store the control plane reaches can still be out of the database's reach. A PostgreSQL container on the control plane is given the cluster resolver as well; one created before that gets it the next time the service is stopped and started, which recreates the container with its data kept. Check from where the backup runs:
+On a cluster, a PostgreSQL database on one worker reaches a Temps-managed store on another node over the cluster's overlay network (cluster DNS must be on), never through the WireGuard mesh, which drops containers' connections to other nodes. PostgreSQL backups (WAL-G) upload from inside the database's container, so a store the control plane reaches can still be out of the database's reach. A PostgreSQL container on the control plane is given the cluster resolver as well; one created before that gets it the next time the service is stopped and started, which recreates the container if the new one would see the same data (otherwise Start leaves it as it is). Check from where the backup runs:
 
 ```bash
 temps backups test-s3-source-connection 1 --service-id 12
@@ -186,13 +186,50 @@ The check opens a TCP connection to the endpoint from inside service 12's contai
 
 A container gets the cluster resolver only when it is created, and a restart keeps the resolver it was created with. A PostgreSQL container created before it was given the resolver (on a worker, before cluster DNS was enabled on that node; on the control plane, before cluster DNS was enabled or before Temps gave control-plane PostgreSQL containers the resolver) cannot resolve the store's overlay name, so its backup fails at once, without retries, with an error naming the service and the node and saying what to do; `test-s3-source-connection --service-id` answers `409` with the same message. The service page, the backup dialog and `temps services show --id 12` show the same warning and the fix:
 
-- **On the control plane**, stop and start the service (`temps services stop --id 12`, then `temps services start --id 12`). Start recreates a container that lacks the resolver, with the same data volume, so the data is kept.
-- **An imported service** runs in your own container, which Temps never recreates, so stopping and starting it only restarts it. Recreate the container yourself with the control plane's cluster resolver as its DNS server and `temps.local` as its search domain, mounting its existing data volume.
-- **On a worker**, recreate the container; restarting it does not help. Temps cannot recreate it for you there yet: a new container that mounts the service's existing data volume keeps its data, while deleting the service deletes it.
+- **On the control plane**, stop and start the service (`temps services stop --id 12`, then `temps services start --id 12`). Start recreates a container that lacks the resolver, with the same data volume. It first checks that the new container would see the same data, and starts the existing one unchanged when it would not.
+- **An imported service** runs in your own container, which Temps never recreates, so stopping and starting it only restarts it. When its data is on a named volume or a host directory, recreate the container yourself with the control plane's cluster resolver as its DNS server and `temps.local` as its search domain, mounting that storage at the same path with the same `PGDATA`.
+- **On a worker**, restarting the container does not help, and Temps cannot recreate it for you there yet. When its data is on the service's own volume, recreate it with that volume at the same path and the same `PGDATA`. Deleting the service deletes the data.
+
+**Do not remove or recreate a container whose data is somewhere else.** Many PostgreSQL containers created on a worker by an earlier release, and those of images that are not built in, keep the database in the container's own filesystem or on an anonymous volume, and lose it with the container. A restart does not lose it. Temps reads where the data is from the container's settings, and when it is not on the volume, or that could not be checked, the warning says so instead of asking you to recreate the container: [move the data to a new service](#move-postgresql-data-to-a-new-service).
 
 A container whose DNS servers Temps did not set (no `temps.local` search domain, as in a container you created yourself) is reported as unknown rather than stale: Temps cannot tell from its settings whether those servers resolve overlay names, so its backups are not refused for it, and the connection check shows whether the store is reachable.
 
-`GET /external-services/{id}/cluster-dns` reports this for one service (`cluster_dns_ready`, `state`, `reason`, `action`: `stop_and_start_service` or `recreate_container`).
+`GET /external-services/{id}/cluster-dns` reports this for one service (`cluster_dns_ready`, `state`, `reason`, `action`: `stop_and_start_service` or `recreate_container`). `action` is only set when Temps checked that the data survives it. When `action` is empty, do what `reason` says.
+
+### Move PostgreSQL data to a new service
+
+Use this when a warning says that the data of a PostgreSQL service is not on the service's volume, or that it could not be checked. It only reads from the old service. Temps cannot restore the backup of a service on a worker into a new service, so this uses PostgreSQL's own tools.
+
+To check a container yourself, run on its node (`postgres-orders-db` is the container of the service `orders-db`):
+
+```bash
+docker exec postgres-orders-db printenv PGDATA
+docker inspect --format '{{range .Mounts}}{{.Type}} {{.Name}} {{.Destination}}{{println}}{{end}}' postgres-orders-db
+```
+
+Of the mounts whose path contains the `PGDATA` directory, take the one with the longest path. If it is the volume `postgres-orders-db_data`, the data is on the service's volume. If it is a volume with a 64-character name, or no mount contains the directory, the data is lost when the container is removed.
+
+1. Stop the apps that write to the database, then dump it on its node. What is written after the dump is not in it.
+
+   ```bash
+   docker exec postgres-orders-db sh -c 'pg_dumpall --no-role-passwords -U "${POSTGRES_USER:-postgres}"' > dump.sql
+   tail -n 5 dump.sql
+   ```
+
+   The end of the file must say `PostgreSQL database cluster dump complete`. If it does not, the dump is not complete. The file holds all your data: keep it private.
+
+2. Create a new service on the same node, with a built-in image that has the extensions you use. An image that is not built in can keep its data outside the volume again.
+
+   ```bash
+   temps services create -t postgres -n orders-db-new --node 3 --set docker_image=gotempsh/postgres-walg:18-bookworm
+   docker exec -i postgres-orders-db-new sh -c 'psql -U "${POSTGRES_USER:-postgres}" -d postgres' < dump.sql
+   ```
+
+   Errors that a role or a database already exists are expected, because the new service comes with its own. Look into any other error before you go on. The new service keeps its own password; set the passwords of other roles again.
+
+3. Check the data in the new service.
+4. Move each app: `temps services unlink --id 12 --project my-app`, then `temps services link --id 34 --project my-app` with the same `--database-mode` as before, and deploy it again. Unlinking deletes no data. A project or an environment with [a PostgreSQL login of its own](/docs/set-up-managed-services#limit-database-access) does not take over a loaded database: its deployment fails with `already exists under a different owner` and changes nothing. Ask an instance administrator to turn off **Project → Settings → PostgreSQL login**, and **Environment → Settings → PostgreSQL login** where it is on, then deploy again. The app then uses the service's administrator login.
+5. Only when everything works, remove the old service with `temps services remove --id 12`. This deletes its data.
 
 ## Restore from Backup
 

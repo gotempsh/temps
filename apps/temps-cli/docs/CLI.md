@@ -5233,7 +5233,7 @@ Update a service
 | `--id <id>` | Service ID | - | Yes |
 | `-n, --name <name>` | Docker image name (e.g., postgres:18-alpine) | - | No |
 | `-s, --set <key=value>` | Set a parameter (repeatable) | `` | No |
-| `-e, --env <KEY=VALUE>` | Set a container environment override (repeatable, e.g. TZ=Europe/Madrid). Recreates the container; data is kept | `` | No |
+| `-e, --env <KEY=VALUE>` | Set a container environment override (repeatable, e.g. TZ=Europe/Madrid). Temps recreates a container on the control plane to apply it, and refuses when the new one would not see its data. It does not recreate one on a worker node | `` | No |
 | `--unset-env <KEY>` | Remove a container environment override (repeatable) | `` | No |
 | `--clear-env` | Remove every container environment override | - | No |
 

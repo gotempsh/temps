@@ -529,8 +529,10 @@ export function EditServiceForm({
                 </FormControl>
                 <FormDescription>
                   One KEY=VALUE per line; quote a value as a JSON string to
-                  include line breaks. {envSchema.description} Saving recreates
-                  the container; data is kept.
+                  include line breaks. {envSchema.description} On the control
+                  plane, saving recreates the container, and is refused when the
+                  new one would not see its data. A container on a worker node
+                  is not recreated.
                   <span className="mt-1 block text-xs">
                     Secret values show as *** — leave them as *** to keep the
                     stored value, or remove the line to delete it.

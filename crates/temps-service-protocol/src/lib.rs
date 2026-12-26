@@ -21,6 +21,8 @@ use bollard::Docker;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+pub mod container_storage;
+pub use container_storage::{ContainerMount, ContainerStorage};
 mod mariadb;
 pub use mariadb::*;
 pub mod overlay_address;
@@ -255,9 +257,9 @@ pub struct ContainerSnapshot {
 /// A managed service container's lifecycle state, read from `docker inspect`
 /// on the node that runs it.
 ///
-/// Only status fields, never the container's environment or command: those
-/// hold the service's credentials, and this is read on every poll of the
-/// service page.
+/// Only status fields, and of the container's environment and command only
+/// PostgreSQL's data directory ([`ContainerStorage`]): the rest holds the
+/// service's credentials, and this is read on every poll of the service page.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct ServiceContainerRuntime {
     /// `false` when no container has this name on the node.
@@ -307,6 +309,11 @@ pub struct ServiceContainerRuntime {
     /// this field, which is not the same as a container with none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns: Option<ContainerDnsConfig>,
+    /// Where the container keeps its data, for telling whether a new
+    /// container would see it. Absent from an agent from before this field:
+    /// it is then not known, never assumed to be safe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<ContainerStorage>,
 }
 
 /// A container's resolver settings, as `docker inspect` reports them.
@@ -394,6 +401,7 @@ impl ServiceContainerRuntime {
                     .and_then(|config| config.dns_search.clone())
                     .unwrap_or_default(),
             }),
+            storage: Some(ContainerStorage::from_inspect(info)),
         }
     }
 }
