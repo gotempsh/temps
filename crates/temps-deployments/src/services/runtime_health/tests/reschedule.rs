@@ -1,0 +1,645 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Monitoring that is wanted again while the reconciler still works on a copy
+//! of the row read before. Each test forces the order of the two.
+
+use super::*;
+use sea_orm::{DbErr, MockDatabase};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Mutex,
+};
+use temps_runtime_health::{InspectFailure, ProbePermit, RuntimeInspector, RuntimeSnapshot};
+use tokio::sync::oneshot;
+
+/// One failed check is enough for an alarm.
+async fn save_first_failure_alarms(
+    service: &RuntimeHealthService,
+) -> Result<(), RuntimeHealthError> {
+    let configuration = EffectiveProbeRevision {
+        failure_threshold: 1,
+        ..config(1)
+    };
+    save_revision(service.db.as_ref(), 1, 2, 3, configuration).await
+}
+
+/// The service on a real database with one saved container, or `None` where no
+/// container runtime can provide the database. Any other error fails the test.
+async fn saved() -> Result<
+    Option<(temps_test_utils::TestDatabase, RuntimeHealthService)>,
+    Box<dyn std::error::Error>,
+> {
+    let (database, service) = match setup().await {
+        Ok(ready) => ready,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            eprintln!("Docker unavailable; skipping runtime health reschedule test: {error}");
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    save_first_failure_alarms(&service).await?;
+    Ok(Some((database, service)))
+}
+
+/// `infinity` cannot be decoded as a date, so the database compares it.
+/// `leased` is a lease whose observations count.
+#[derive(Debug, PartialEq, FromQueryResult)]
+struct Schedule {
+    due: bool,
+    parked: bool,
+    leased: bool,
+}
+
+async fn schedule(service: &RuntimeHealthService) -> Schedule {
+    Schedule::find_by_statement(sql("SELECT next_reconcile_at<=clock_timestamp() AS due,next_reconcile_at='infinity' AS parked,COALESCE(session IS NOT NULL AND lease_until>clock_timestamp(),FALSE) AS leased FROM runtime_health_assignments",vec![]))
+        .one(service.db.as_ref())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+const DUE_AGAIN: Schedule = Schedule {
+    due: true,
+    parked: false,
+    leased: false,
+};
+
+async fn set_paused(service: &RuntimeHealthService, paused: bool) {
+    let policy = RuntimeHealthPolicy {
+        enabled: true,
+        paused,
+        required_healthy: None,
+    };
+    service.update_policy(1, 2, policy).await.unwrap();
+}
+
+async fn set_sleeping(service: &RuntimeHealthService, sleeping: bool) {
+    service
+        .db
+        .execute(sql(
+            "UPDATE environments SET sleeping=$1 WHERE id=2",
+            vec![sleeping.into()],
+        ))
+        .await
+        .unwrap();
+}
+
+async fn due(service: &RuntimeHealthService) -> (i64, Vec<Placement>) {
+    let (term, rows) = service.take_due(Vec::new(), BATCH).await.unwrap().unwrap();
+    assert_eq!(rows.len(), 1);
+    (term, rows)
+}
+
+/// Held by the host for as long as it monitors the container. Giving it up
+/// reports so and waits to be let go on, which stops a revocation between the
+/// node's answer and the write that records it.
+struct Held {
+    given_up: Option<oneshot::Sender<()>>,
+    go_on: mpsc::Receiver<()>,
+}
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some(given_up) = self.given_up.take() {
+            let _ = given_up.send(());
+        }
+        let _ = self.go_on.recv_timeout(Duration::from_secs(30));
+    }
+}
+
+/// Holds only the first claim, so that monitoring can start again.
+struct Node {
+    held: Mutex<Option<Held>>,
+    running: Arc<AtomicBool>,
+    checks: Arc<Checks>,
+}
+
+/// A check reports that it started and ends once `may_end` is free.
+#[derive(Default)]
+struct Checks {
+    started: tokio::sync::Notify,
+    may_end: tokio::sync::Mutex<()>,
+}
+#[async_trait::async_trait]
+impl RuntimeInspector for Node {
+    fn claim(&self, _assignment: &Assignment) -> Result<Box<dyn ProbePermit>, InspectFailure> {
+        Ok(match self.held.lock().unwrap().take() {
+            Some(held) => Box::new(Mutex::new(held)),
+            None => Box::new(()),
+        })
+    }
+    async fn inspect(&self, assignment: &Assignment) -> Result<RuntimeSnapshot, InspectFailure> {
+        self.checks.started.notify_one();
+        let _may_end = self.checks.may_end.lock().await;
+        Ok(RuntimeSnapshot {
+            container_id: assignment.container_id.clone(),
+            running: self.running.load(Ordering::Acquire),
+            restart_count: 0,
+            started_at: "started".into(),
+            endpoint: None,
+        })
+    }
+}
+
+/// A container the node monitors under a current lease.
+struct Monitored {
+    // Dropped first: the host gives the container up when it is dropped, and
+    // then has nothing to wait for.
+    go_on: mpsc::Sender<()>,
+    given_up: oneshot::Receiver<()>,
+    host: Arc<ProbeHost>,
+    running: Arc<AtomicBool>,
+    checks: Arc<Checks>,
+    service: RuntimeHealthService,
+    _journal: tempfile::TempDir,
+    _database: temps_test_utils::TestDatabase,
+}
+
+async fn monitored() -> Result<Option<Monitored>, Box<dyn std::error::Error>> {
+    let Some((database, service)) = saved().await? else {
+        return Ok(None);
+    };
+    let (gave_up, given_up) = oneshot::channel();
+    let (go_on, wait) = mpsc::channel();
+    let journal = tempfile::tempdir()?;
+    let running = Arc::new(AtomicBool::new(true));
+    let checks = Arc::new(Checks::default());
+    let host = Arc::new(ProbeHost::open(
+        ExecutionOwner::Embedded(Uuid::new_v4()),
+        journal.path().join("journal"),
+        Arc::new(Node {
+            held: Mutex::new(Some(Held {
+                given_up: Some(gave_up),
+                go_on: wait,
+            })),
+            running: running.clone(),
+            checks: checks.clone(),
+        }),
+    )?);
+    assert!(service.embedded.set(host.clone()).is_ok());
+    service.reconcile().await?;
+    assert!(schedule(&service).await.leased);
+    Ok(Some(Monitored {
+        go_on,
+        given_up,
+        host,
+        running,
+        checks,
+        service,
+        _journal: journal,
+        _database: database,
+    }))
+}
+
+/// The next round takes the row and the node monitors the container again.
+async fn assert_monitored_again(service: &RuntimeHealthService) {
+    assert_eq!(schedule(service).await, DUE_AGAIN);
+    service.reconcile().await.unwrap();
+    let schedule = schedule(service).await;
+    assert!(schedule.leased && !schedule.parked, "{schedule:?}");
+}
+
+#[tokio::test]
+async fn a_pause_that_lasts_stops_the_schedule() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(monitored) = monitored().await? else {
+        return Ok(());
+    };
+    let service = &monitored.service;
+    monitored.go_on.send(())?;
+    set_paused(service, true).await;
+    service.reconcile().await?;
+    let parked = Schedule {
+        due: false,
+        parked: true,
+        leased: false,
+    };
+    assert_eq!(schedule(service).await, parked);
+    set_paused(service, false).await;
+    assert_monitored_again(service).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_resume_after_the_row_was_read_keeps_the_container_monitored(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(monitored) = monitored().await? else {
+        return Ok(());
+    };
+    let service = &monitored.service;
+    monitored.go_on.send(())?;
+    set_paused(service, true).await;
+    let (term, rows) = due(service).await;
+    assert!(!rows[0].monitoring);
+    set_paused(service, false).await;
+    service
+        .reconcile_node(None, rows, term, &mut Default::default())
+        .await?;
+    assert_monitored_again(service).await;
+    Ok(())
+}
+
+async fn make_due(service: &RuntimeHealthService) {
+    service
+        .db
+        .execute_unprepared(
+            "UPDATE runtime_health_assignments SET next_reconcile_at=clock_timestamp()",
+        )
+        .await
+        .unwrap();
+}
+
+/// The node checked the container while it was stopped for the sleep. That
+/// result must not count once the environment is awake again.
+#[tokio::test]
+async fn a_wake_up_after_the_row_was_read_drops_what_was_observed_asleep(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(monitored) = monitored().await? else {
+        return Ok(());
+    };
+    let (service, host) = (&monitored.service, &monitored.host);
+    monitored.go_on.send(())?;
+    set_sleeping(service, true).await;
+    monitored.running.store(false, Ordering::Release);
+    host.run_due().await;
+    let (term, rows) = due(service).await;
+    assert!(!rows[0].monitoring);
+
+    monitored.running.store(true, Ordering::Release);
+    set_sleeping(service, false).await;
+    service
+        .reconcile_node(None, rows, term, &mut Default::default())
+        .await?;
+    assert!(schedule(service).await.due);
+    service.reconcile().await?;
+    assert_eq!(count(service, "runtime_health_alarm_outbox").await, 0);
+    assert_eq!(count(service, "runtime_health_samples").await, 0);
+    assert_eq!(placement_state(service).await, "unknown");
+    assert!(schedule(service).await.leased);
+
+    // A check made after the wake-up counts.
+    host.run_due().await;
+    make_due(service).await;
+    service.reconcile().await?;
+    assert_eq!(count(service, "runtime_health_samples").await, 1);
+    assert_ne!(placement_state(service).await, "unhealthy");
+    assert_eq!(count(service, "runtime_health_alarm_outbox").await, 0);
+    Ok(())
+}
+
+/// After the wake-up the node is busy with a check from before and refuses the
+/// new grant. It still holds the old one, so a pause must reach it.
+#[tokio::test]
+async fn a_pause_after_a_refused_grant_still_stops_the_node(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(mut monitored) = monitored().await? else {
+        return Ok(());
+    };
+    let (service, checks) = (&monitored.service, &monitored.checks);
+    monitored.go_on.send(())?;
+    set_sleeping(service, true).await;
+    let (term, rows) = due(service).await;
+    set_sleeping(service, false).await;
+    service
+        .reconcile_node(None, rows, term, &mut Default::default())
+        .await?;
+
+    let busy = checks.may_end.lock().await;
+    let host = monitored.host.clone();
+    let check = tokio::spawn(async move { host.run_due().await });
+    tokio::time::timeout(Duration::from_secs(30), checks.started.notified()).await?;
+    service.reconcile().await?;
+    let refused = service
+        .db
+        .query_one(sql("SELECT reason FROM runtime_health_assignments", vec![]))
+        .await?
+        .unwrap();
+    assert_eq!(
+        refused.try_get::<String>("", "reason")?,
+        "authorization_failed"
+    );
+    assert!(!schedule(service).await.leased);
+    drop(busy);
+    check.await?;
+
+    set_paused(service, true).await;
+    service.reconcile().await?;
+    monitored
+        .given_up
+        .try_recv()
+        .expect("the node gives the container up");
+    assert!(schedule(service).await.parked);
+    Ok(())
+}
+
+async fn placement_state(service: &RuntimeHealthService) -> String {
+    service
+        .db
+        .query_one(sql("SELECT state FROM runtime_health_assignments", vec![]))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "state")
+        .unwrap()
+}
+
+/// The first pause was read but not carried out, because the resume came before
+/// the claim. The second one must still reach the node.
+#[tokio::test]
+async fn a_second_pause_right_after_a_resume_still_stops_the_node(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(mut monitored) = monitored().await? else {
+        return Ok(());
+    };
+    let service = &monitored.service;
+    monitored.go_on.send(())?;
+    set_paused(service, true).await;
+    let (term, rows) = due(service).await;
+    set_paused(service, false).await;
+    service
+        .reconcile_node(None, rows, term, &mut Default::default())
+        .await?;
+    assert_eq!(schedule(service).await, DUE_AGAIN);
+    set_paused(service, true).await;
+    service.reconcile().await?;
+    monitored
+        .given_up
+        .try_recv()
+        .expect("the node gives the container up");
+    let parked = Schedule {
+        due: false,
+        parked: true,
+        leased: false,
+    };
+    assert_eq!(schedule(service).await, parked);
+    Ok(())
+}
+
+/// Runs `wanted_again` after the node gave the container up and before that is
+/// written down.
+async fn while_revoking(
+    monitored: Monitored,
+    wanted_again: impl AsyncFnOnce(&RuntimeHealthService),
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Monitored {
+        _database,
+        _journal,
+        service,
+        given_up,
+        go_on,
+        ..
+    } = monitored;
+    let service = &service;
+    let (term, rows) = due(service).await;
+    assert!(!rows[0].monitoring);
+    let mut changed = Default::default();
+    let (reconciled, ()) = tokio::join!(
+        service.reconcile_node(None, rows, term, &mut changed),
+        async {
+            tokio::time::timeout(Duration::from_secs(30), given_up)
+                .await
+                .expect("the node gives the container up")
+                .unwrap();
+            wanted_again(service).await;
+            go_on.send(()).unwrap();
+        }
+    );
+    reconciled?;
+    assert_monitored_again(service).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_resume_while_the_node_stops_monitoring_keeps_the_container_monitored(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(monitored) = monitored().await? else {
+        return Ok(());
+    };
+    set_paused(&monitored.service, true).await;
+    while_revoking(monitored, async |service| set_paused(service, false).await).await
+}
+
+#[tokio::test]
+async fn a_wake_up_while_the_node_stops_monitoring_keeps_the_container_monitored(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(monitored) = monitored().await? else {
+        return Ok(());
+    };
+    set_sleeping(&monitored.service, true).await;
+    while_revoking(monitored, async |service| {
+        set_sleeping(service, false).await
+    })
+    .await
+}
+
+/// The write that parks a row without a lease waits for a resume that is not
+/// committed yet, and still sees the old policy afterwards.
+#[tokio::test]
+async fn a_resume_the_parking_write_waits_for_keeps_the_container_monitored(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some((_database, service)) = saved().await? else {
+        return Ok(());
+    };
+    set_paused(&service, true).await;
+    let (term, rows) = due(&service).await;
+    let rows = service.claim_batch(rows, term).await?;
+    assert_eq!(rows.len(), 1);
+
+    let resume = service.db.begin().await?;
+    resume
+        .execute_unprepared("UPDATE runtime_health_environments SET paused=FALSE; UPDATE runtime_health_assignments SET next_reconcile_at=clock_timestamp()")
+        .await?;
+    let resumer: i32 = resume
+        .query_one(sql("SELECT pg_backend_pid() AS pid", vec![]))
+        .await?
+        .unwrap()
+        .try_get("", "pid")?;
+    let (parked, committed) = tokio::join!(service.park_unleased(rows, term), async {
+        let waiting = async {
+            loop {
+                let row = service.db.query_one(sql("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))) AS waiting",vec![resumer.into()])).await.unwrap().unwrap();
+                if row.try_get::<bool>("", "waiting").unwrap() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), waiting)
+            .await
+            .expect("the parking write waits for the resume");
+        resume.commit().await
+    });
+    parked?;
+    committed?;
+    assert_eq!(schedule(&service).await, DUE_AGAIN);
+    Ok(())
+}
+
+/// Two containers of one deployment, as one batch.
+async fn two_due(
+    service: &RuntimeHealthService,
+) -> Result<(i64, Vec<Placement>), Box<dyn std::error::Error>> {
+    service.db.execute(sql("INSERT INTO deployment_containers(id,deployment_id,container_id,container_port) VALUES(8,3,$1,NULL)",vec!["b".repeat(64).into()])).await?;
+    save_first_failure_alarms(service).await?;
+    let (term, rows) = service.take_due(Vec::new(), BATCH).await?.unwrap();
+    assert_eq!(rows.len(), 2);
+    Ok((term, rows))
+}
+
+/// Reschedules one container and returns its whole row.
+async fn reschedule(service: &RuntimeHealthService, id: Uuid) -> serde_json::Value {
+    service
+        .db
+        .execute(sql(
+            "UPDATE runtime_health_assignments SET next_reconcile_at=clock_timestamp() WHERE id=$1",
+            vec![id.into()],
+        ))
+        .await
+        .unwrap();
+    stored(service, id).await
+}
+
+async fn stored(service: &RuntimeHealthService, id: Uuid) -> serde_json::Value {
+    service
+        .db
+        .query_one(sql(
+            "SELECT to_jsonb(a) AS stored FROM runtime_health_assignments a WHERE id=$1",
+            vec![id.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "stored")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_claim_leaves_the_rescheduled_container_of_a_batch_untouched(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some((_database, service)) = saved().await? else {
+        return Ok(());
+    };
+    let (term, rows) = two_due(&service).await?;
+    let (unchanged, rescheduled) = (rows[0].id, rows[1].id);
+    let neighbour = reschedule(&service, rescheduled).await;
+
+    let claimed = service.claim_batch(rows, term).await?;
+    assert_eq!(
+        claimed.iter().map(|row| row.id).collect::<Vec<_>>(),
+        [unchanged]
+    );
+    assert_eq!(stored(&service, rescheduled).await, neighbour);
+    let (_, still_due) = service.take_due(Vec::new(), BATCH).await?.unwrap();
+    assert_eq!(
+        still_due.iter().map(|row| row.id).collect::<Vec<_>>(),
+        [rescheduled]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn parking_leaves_the_rescheduled_container_of_a_batch_untouched(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some((_database, service)) = saved().await? else {
+        return Ok(());
+    };
+    set_paused(&service, true).await;
+    let (term, rows) = two_due(&service).await?;
+    let (unchanged, rescheduled) = (rows[0].id, rows[1].id);
+    let rows = service.claim_batch(rows, term).await?;
+    assert_eq!(rows.len(), 2);
+    let neighbour = reschedule(&service, rescheduled).await;
+
+    assert!(service.park_unleased(rows, term).await?.is_empty());
+    assert_eq!(
+        stored(&service, unchanged).await["next_reconcile_at"],
+        "infinity"
+    );
+    assert_eq!(stored(&service, rescheduled).await, neighbour);
+    let (_, still_due) = service.take_due(Vec::new(), BATCH).await?.unwrap();
+    assert_eq!(
+        still_due.iter().map(|row| row.id).collect::<Vec<_>>(),
+        [rescheduled]
+    );
+    Ok(())
+}
+
+/// A service whose next statement fails, and an inactive container without a
+/// lease that every batch write of the reconciler is about.
+fn failing(database: MockDatabase) -> (RuntimeHealthService, Vec<Placement>) {
+    let service = RuntimeHealthService::new(
+        Arc::new(database.into_connection()),
+        Arc::new(NoWorkers),
+        Arc::new(DockerHandle::disabled(
+            "control-plane",
+            "test has no Docker",
+        )),
+    );
+    let now = Utc::now();
+    let row = Placement {
+        id: Uuid::new_v4(),
+        revision_id: Uuid::new_v4(),
+        container_record_id: 4,
+        node_id: None,
+        project_id: 1,
+        environment_id: 2,
+        deployment_id: 3,
+        container_id: "a".repeat(64),
+        loaded_at: now,
+        container_port: None,
+        configuration: serde_json::Value::Null,
+        session: Some(Uuid::new_v4()),
+        lease_until: None,
+        current: true,
+        monitoring: false,
+        epoch: 1,
+        terminal: false,
+        accounting_due: false,
+        next_reconcile_at: now,
+    };
+    (service, vec![row])
+}
+
+fn lost_connection() -> [DbErr; 1] {
+    [DbErr::Custom("connection lost".into())]
+}
+
+fn assert_failed<T: std::fmt::Debug>(result: Result<T, RuntimeHealthError>, expected: &str) {
+    match result {
+        Err(RuntimeHealthError::Database { operation, source }) => {
+            assert_eq!(operation, expected);
+            assert!(source.to_string().contains("connection lost"), "{source}");
+        }
+        other => panic!("expected a database error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_failed_claim_reports_its_operation() {
+    let (service, rows) = failing(
+        MockDatabase::new(DatabaseBackend::Postgres).append_query_errors(lost_connection()),
+    );
+    assert_failed(
+        service.claim_batch(rows, 1).await,
+        "claim assignment reconciliation batch",
+    );
+}
+
+#[tokio::test]
+async fn a_failed_parking_reports_its_operation() {
+    let (service, rows) =
+        failing(MockDatabase::new(DatabaseBackend::Postgres).append_exec_errors(lost_connection()));
+    assert_failed(
+        service.park_unleased(rows, 1).await,
+        "park revoked runtime assignments",
+    );
+}
+
+#[tokio::test]
+async fn a_failed_session_end_reports_its_operation() {
+    let (service, rows) =
+        failing(MockDatabase::new(DatabaseBackend::Postgres).append_exec_errors(lost_connection()));
+    assert_failed(
+        service.end_sessions(&rows, 1).await,
+        "end inactive monitoring sessions",
+    );
+}
