@@ -192,6 +192,108 @@ impl Check {
     }
 }
 
+/// The service administrator an operation runs psql as, checked.
+struct Admin<'a> {
+    check: &'a Check,
+    user: &'a str,
+    password: &'a str,
+    port: u16,
+}
+
+impl Check {
+    fn admin<'a>(
+        &'a self,
+        user: &'a str,
+        password: &'a str,
+        port: u16,
+    ) -> Result<Admin<'a>, ServiceOperationRefusal> {
+        self.text("admin_user", user)?;
+        self.text("admin_password", password)?;
+        self.port("port", port)?;
+        Ok(Admin {
+            check: self,
+            user,
+            password,
+            port,
+        })
+    }
+
+    /// The logins a release leaves as members of the previous one.
+    fn still_members(&self, logins: &[String]) -> Result<Vec<uuid::Uuid>, ServiceOperationRefusal> {
+        self.rule(
+            logins.len() <= MAX_STILL_MEMBERS,
+            "still_members",
+            format!("must not hold more than {MAX_STILL_MEMBERS} logins"),
+        )?;
+        logins
+            .iter()
+            .map(|login| self.login("still_members", login))
+            .collect()
+    }
+}
+
+impl Admin<'_> {
+    fn read(&self, database: &str, sql: &str) -> ServiceOperationCommand {
+        let (argv, environment) =
+            project_login_read_command(self.user, self.password, self.port, database, sql);
+        command(argv, environment, Some("postgres"))
+    }
+
+    /// `sql` in `database`, which it was built for: building it fails only
+    /// for a name Temps gives no project database.
+    fn write(
+        &self,
+        database: &str,
+        sql: temps_providers_core::externalsvc::error::Result<String>,
+    ) -> Result<ServiceOperationCommand, ServiceOperationRefusal> {
+        let sql = sql.map_err(|_| self.check.invalid("database", PROJECT_DATABASE_RULE))?;
+        let (argv, environment) =
+            project_login_write_command(self.user, self.password, self.port, database, &sql);
+        Ok(command(argv, environment, Some("postgres")))
+    }
+
+    fn preview_server(
+        &self,
+        databases: &[String],
+    ) -> Result<ServiceOperationCommand, ServiceOperationRefusal> {
+        // Any name a server can hold, so not the stricter rule of a database
+        // Temps creates. `server_preview_sql` writes each as one string
+        // literal, three times, and all of them into one argument.
+        for name in databases {
+            self.check.text("databases", name)?;
+        }
+        self.check.rule(
+            databases.iter().map(String::len).sum::<usize>() <= MAX_TEXT_BYTES,
+            "databases",
+            format!("must not exceed {MAX_TEXT_BYTES} bytes in total"),
+        )?;
+        let names: Vec<&str> = databases.iter().map(String::as_str).collect();
+        Ok(self.read("postgres", &server_preview_sql(&names)))
+    }
+
+    fn install_access(
+        &self,
+        login_id: &str,
+        databases: &[String],
+        server_identity: &str,
+    ) -> Result<ServiceOperationCommand, ServiceOperationRefusal> {
+        self.check
+            .server_identity("server_identity", server_identity)?;
+        let login_id = self.check.login("login_id", login_id)?;
+        // The role and the pg_hba.conf rules are made here from the login and
+        // its databases; the sender never supplies a rule.
+        let access = ProjectLoginAccess::new(login_id, databases.iter().map(String::as_str))
+            .map_err(|_| self.check.invalid("databases", PROJECT_DATABASE_RULE))?;
+        let (argv, mut environment) = access.install_command(self.user, self.password, self.port);
+        environment.insert("TEMPS_KEEP_PROJECT_HBA".into(), "1".into());
+        environment.insert(
+            "TEMPS_PROJECT_POSTGRES_IDENTITY".into(),
+            server_identity.to_string(),
+        );
+        Ok(command(argv, environment, Some("postgres")))
+    }
+}
+
 fn command(
     command: Vec<String>,
     environment: impl IntoIterator<Item = (String, String)>,
@@ -451,54 +553,17 @@ pub fn service_operation_command(
             admin_password,
             port,
             server_identity,
-        } => {
-            check.text("admin_user", admin_user)?;
-            check.text("admin_password", admin_password)?;
-            check.port("port", *port)?;
-            check.server_identity("server_identity", server_identity)?;
-            let login_id = check.login("login_id", login_id)?;
-            // The role and the pg_hba.conf rules are made here from the login
-            // and its databases; the sender never supplies a rule.
-            let access = ProjectLoginAccess::new(login_id, databases.iter().map(String::as_str))
-                .map_err(|_| check.invalid("databases", PROJECT_DATABASE_RULE))?;
-            let (argv, mut environment) = access.install_command(admin_user, admin_password, *port);
-            environment.insert("TEMPS_KEEP_PROJECT_HBA".into(), "1".into());
-            environment.insert(
-                "TEMPS_PROJECT_POSTGRES_IDENTITY".into(),
-                server_identity.clone(),
-            );
-            command(argv, environment, Some("postgres"))
-        }
+        } => check
+            .admin(admin_user, admin_password, *port)?
+            .install_access(login_id, databases, server_identity)?,
         ServiceOperation::PreviewProjectLoginServer {
             databases,
             admin_user,
             admin_password,
             port,
-        } => {
-            check.text("admin_user", admin_user)?;
-            check.text("admin_password", admin_password)?;
-            check.port("port", *port)?;
-            // Any name a server can hold, so not the stricter rule of a
-            // database Temps creates. `server_preview_sql` writes each as one
-            // string literal, twice, and all of them into one argument.
-            for name in databases {
-                check.text("databases", name)?;
-            }
-            check.rule(
-                databases.iter().map(String::len).sum::<usize>() <= MAX_TEXT_BYTES,
-                "databases",
-                format!("must not exceed {MAX_TEXT_BYTES} bytes in total"),
-            )?;
-            let names: Vec<&str> = databases.iter().map(String::as_str).collect();
-            let (argv, environment) = project_login_read_command(
-                admin_user,
-                admin_password,
-                *port,
-                "postgres",
-                &server_preview_sql(&names),
-            );
-            command(argv, environment, Some("postgres"))
-        }
+        } => check
+            .admin(admin_user, admin_password, *port)?
+            .preview_server(databases)?,
         ServiceOperation::PreviewProjectLoginDatabase {
             database,
             owner,
@@ -508,17 +573,9 @@ pub fn service_operation_command(
         } => {
             check.psql_database("database", database)?;
             check.text("owner", owner)?;
-            check.text("admin_user", admin_user)?;
-            check.text("admin_password", admin_password)?;
-            check.port("port", *port)?;
-            let (argv, environment) = project_login_read_command(
-                admin_user,
-                admin_password,
-                *port,
-                database,
-                &database_preview_sql(owner),
-            );
-            command(argv, environment, Some("postgres"))
+            check
+                .admin(admin_user, admin_password, *port)?
+                .read(database, &database_preview_sql(owner))
         }
         ServiceOperation::HandOverLoginDatabase {
             database,
@@ -528,16 +585,11 @@ pub fn service_operation_command(
             admin_password,
             port,
         } => {
-            check.text("admin_user", admin_user)?;
-            check.text("admin_password", admin_password)?;
-            check.port("port", *port)?;
             let previous = check.login("previous_login", previous_login)?;
             let next = check.login("next_login", next_login)?;
-            let sql = handover_sql(database, previous, next)
-                .map_err(|_| check.invalid("database", PROJECT_DATABASE_RULE))?;
-            let (argv, environment) =
-                project_login_write_command(admin_user, admin_password, *port, database, &sql);
-            command(argv, environment, Some("postgres"))
+            check
+                .admin(admin_user, admin_password, *port)?
+                .write(database, handover_sql(database, previous, next))?
         }
         ServiceOperation::SettleLoginHandover {
             database,
@@ -547,16 +599,11 @@ pub fn service_operation_command(
             admin_password,
             port,
         } => {
-            check.text("admin_user", admin_user)?;
-            check.text("admin_password", admin_password)?;
-            check.port("port", *port)?;
             let previous = check.login("previous_login", previous_login)?;
             let next = check.login("next_login", next_login)?;
-            let sql = settle_sql(database, previous, next)
-                .map_err(|_| check.invalid("database", PROJECT_DATABASE_RULE))?;
-            let (argv, environment) =
-                project_login_write_command(admin_user, admin_password, *port, database, &sql);
-            command(argv, environment, Some("postgres"))
+            check
+                .admin(admin_user, admin_password, *port)?
+                .write(database, settle_sql(database, previous, next))?
         }
         ServiceOperation::ReleaseLoginDatabase {
             database,
@@ -566,24 +613,11 @@ pub fn service_operation_command(
             admin_password,
             port,
         } => {
-            check.text("admin_user", admin_user)?;
-            check.text("admin_password", admin_password)?;
-            check.port("port", *port)?;
             let previous = check.login("previous_login", previous_login)?;
-            check.rule(
-                still_members.len() <= MAX_STILL_MEMBERS,
-                "still_members",
-                format!("must not hold more than {MAX_STILL_MEMBERS} logins"),
-            )?;
-            let still_members = still_members
-                .iter()
-                .map(|login| check.login("still_members", login))
-                .collect::<Result<Vec<_>, _>>()?;
-            let sql = release_sql(database, previous, &still_members)
-                .map_err(|_| check.invalid("database", PROJECT_DATABASE_RULE))?;
-            let (argv, environment) =
-                project_login_write_command(admin_user, admin_password, *port, database, &sql);
-            command(argv, environment, Some("postgres"))
+            let members = check.still_members(still_members)?;
+            check
+                .admin(admin_user, admin_password, *port)?
+                .write(database, release_sql(database, previous, &members))?
         }
         ServiceOperation::EndLoginMembership {
             previous_login,
@@ -592,19 +626,11 @@ pub fn service_operation_command(
             admin_password,
             port,
         } => {
-            check.text("admin_user", admin_user)?;
-            check.text("admin_password", admin_password)?;
-            check.port("port", *port)?;
             let previous = check.login("previous_login", previous_login)?;
             let next = check.login("next_login", next_login)?;
-            let (argv, environment) = project_login_write_command(
-                admin_user,
-                admin_password,
-                *port,
-                "postgres",
-                &end_membership_sql(previous, next),
-            );
-            command(argv, environment, Some("postgres"))
+            check
+                .admin(admin_user, admin_password, *port)?
+                .write("postgres", Ok(end_membership_sql(previous, next)))?
         }
         ServiceOperation::FencePrimary { token } => {
             shell(fence_script((*token).into()), Some("postgres"))
