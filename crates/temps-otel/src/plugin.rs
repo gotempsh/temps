@@ -627,7 +627,7 @@ fn encrypt_env_secret(
         );
         return None;
     };
-    match encryption.encrypt_string(secret.expose()) {
+    match encryption.encrypt_string_in("settings.data/otel_ingest", secret.expose()) {
         Ok(ciphertext) => Some(ciphertext),
         Err(e) => {
             error!(

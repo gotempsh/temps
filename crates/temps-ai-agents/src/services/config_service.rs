@@ -109,6 +109,32 @@ fn is_webhook_enabled(trigger_config: &serde_json::Value) -> bool {
         .unwrap_or(false)
 }
 
+/// A part of an agent's configuration that is stored sealed.
+#[derive(Debug, Clone, Copy)]
+enum AgentConfigField {
+    McpServers,
+    Tools,
+}
+
+impl AgentConfigField {
+    /// Where its values are stored, which they are sealed for.
+    fn place(self) -> &'static str {
+        match self {
+            Self::McpServers => "project_agents.mcp_servers_config",
+            Self::Tools => "project_agents.tools_config",
+        }
+    }
+}
+
+impl std::fmt::Display for AgentConfigField {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::McpServers => "MCP configuration",
+            Self::Tools => "tools configuration",
+        })
+    }
+}
+
 pub struct AgentConfigService {
     db: Arc<DatabaseConnection>,
     encryption_service: Arc<temps_core::EncryptionService>,
@@ -128,8 +154,9 @@ impl AgentConfigService {
     fn encrypt_agent_config(
         &self,
         value: Option<serde_json::Value>,
-        field: &'static str,
+        field: AgentConfigField,
     ) -> Result<Option<serde_json::Value>, AgentError> {
+        let place = field.place();
         value
             .map(|value| {
                 let serialized =
@@ -137,7 +164,7 @@ impl AgentConfigService {
                         message: format!("Failed to serialize agent {field}: {error}"),
                     })?;
                 self.encryption_service
-                    .encrypt_string(&serialized)
+                    .encrypt_string_in(place, &serialized)
                     .map(|encrypted| {
                         serde_json::Value::String(format!(
                             "{ENCRYPTED_AGENT_CONFIG_PREFIX}{encrypted}"
@@ -153,14 +180,15 @@ impl AgentConfigService {
     fn encrypt_legacy_agent_config(
         &self,
         value: Option<serde_json::Value>,
-        field: &'static str,
+        field: AgentConfigField,
     ) -> Result<Option<serde_json::Value>, AgentError> {
         if value.as_ref().is_some_and(|value| {
             value
                 .as_str()
                 .is_some_and(|raw| raw.starts_with(ENCRYPTED_AGENT_CONFIG_PREFIX))
         }) {
-            self.decrypt_agent_config(value.clone(), field)?;
+            // Sealed already. Whether it opens is for whoever reads it: this runs
+            // at every start, also at one without the keys.
             return Ok(value);
         }
         self.encrypt_agent_config(value, field)
@@ -168,7 +196,7 @@ impl AgentConfigService {
 
     fn reject_masked_agent_config(
         value: &serde_json::Value,
-        field: &'static str,
+        field: AgentConfigField,
     ) -> Result<(), AgentError> {
         fn contains_masked_sentinel(value: &serde_json::Value) -> bool {
             match value {
@@ -192,7 +220,7 @@ impl AgentConfigService {
     fn decrypt_agent_config(
         &self,
         value: Option<serde_json::Value>,
-        field: &'static str,
+        field: AgentConfigField,
     ) -> Result<Option<serde_json::Value>, AgentError> {
         value
             .map(|value| {
@@ -220,9 +248,9 @@ impl AgentConfigService {
         mut model: project_agents::Model,
     ) -> Result<project_agents::Model, AgentError> {
         model.mcp_servers_config =
-            self.decrypt_agent_config(model.mcp_servers_config, "MCP configuration")?;
+            self.decrypt_agent_config(model.mcp_servers_config, AgentConfigField::McpServers)?;
         model.tools_config =
-            self.decrypt_agent_config(model.tools_config, "tools configuration")?;
+            self.decrypt_agent_config(model.tools_config, AgentConfigField::Tools)?;
         Ok(model)
     }
 
@@ -245,10 +273,10 @@ impl AgentConfigService {
         for agent in agents {
             let protected_mcp = self.encrypt_legacy_agent_config(
                 agent.mcp_servers_config.clone(),
-                "MCP configuration",
+                AgentConfigField::McpServers,
             )?;
             let protected_tools = self
-                .encrypt_legacy_agent_config(agent.tools_config.clone(), "tools configuration")?;
+                .encrypt_legacy_agent_config(agent.tools_config.clone(), AgentConfigField::Tools)?;
             if protected_mcp == agent.mcp_servers_config && protected_tools == agent.tools_config {
                 continue;
             }
@@ -504,7 +532,7 @@ impl AgentConfigService {
             }
             let encrypted = self
                 .encryption_service
-                .encrypt_string(raw_key)
+                .encrypt_string_in("project_agents.api_key_encrypted", raw_key)
                 .map_err(|e| AgentError::EncryptionError {
                     message: format!(
                         "Failed to encrypt API key for project {}: {}",
@@ -772,7 +800,7 @@ impl AgentConfigService {
             }
             let encrypted = self
                 .encryption_service
-                .encrypt_string(raw_key)
+                .encrypt_string_in("project_agents.api_key_encrypted", raw_key)
                 .map_err(|e| AgentError::EncryptionError {
                     message: format!(
                         "Failed to encrypt API key for project {}: {}",
@@ -800,15 +828,15 @@ impl AgentConfigService {
         };
         let webhook_token = minted_webhook_token.as_deref().map(stored_webhook_token);
         if let Some(value) = request.mcp_servers_config.as_ref() {
-            Self::reject_masked_agent_config(value, "MCP configuration")?;
+            Self::reject_masked_agent_config(value, AgentConfigField::McpServers)?;
         }
         if let Some(value) = request.tools_config.as_ref() {
-            Self::reject_masked_agent_config(value, "tools configuration")?;
+            Self::reject_masked_agent_config(value, AgentConfigField::Tools)?;
         }
         let mcp_servers_config =
-            self.encrypt_agent_config(request.mcp_servers_config, "MCP configuration")?;
+            self.encrypt_agent_config(request.mcp_servers_config, AgentConfigField::McpServers)?;
         let tools_config =
-            self.encrypt_agent_config(request.tools_config, "tools configuration")?;
+            self.encrypt_agent_config(request.tools_config, AgentConfigField::Tools)?;
 
         let default_provider = self.platform_default_provider().await;
         let active = project_agents::ActiveModel {
@@ -908,7 +936,7 @@ impl AgentConfigService {
             }
             let encrypted = self
                 .encryption_service
-                .encrypt_string(raw_key)
+                .encrypt_string_in("project_agents.api_key_encrypted", raw_key)
                 .map_err(|e| AgentError::EncryptionError {
                     message: format!(
                         "Failed to encrypt API key for project {}: {}",
@@ -1018,17 +1046,17 @@ impl AgentConfigService {
             active.config_repo_branch = Set(Some(config_repo_branch.clone()));
         }
         if let Some(mcp) = request.mcp_servers_config {
-            Self::reject_masked_agent_config(&mcp, "MCP configuration")?;
+            Self::reject_masked_agent_config(&mcp, AgentConfigField::McpServers)?;
             active.mcp_servers_config =
-                Set(self.encrypt_agent_config(Some(mcp), "MCP configuration")?);
+                Set(self.encrypt_agent_config(Some(mcp), AgentConfigField::McpServers)?);
         }
         if let Some(skills) = request.skills_config {
             active.skills_config = Set(Some(skills));
         }
         if let Some(tools) = request.tools_config {
-            Self::reject_masked_agent_config(&tools, "tools configuration")?;
+            Self::reject_masked_agent_config(&tools, AgentConfigField::Tools)?;
             active.tools_config =
-                Set(self.encrypt_agent_config(Some(tools), "tools configuration")?);
+                Set(self.encrypt_agent_config(Some(tools), AgentConfigField::Tools)?);
         }
 
         let model = active
@@ -1165,12 +1193,15 @@ impl AgentConfigService {
                 active.branch_prefix = Set(yaml_agent.branch_prefix.clone());
                 active.deliverable = Set(yaml_agent.deliverable.clone());
                 active.sandbox_enabled = Set(yaml_agent.sandbox);
-                active.mcp_servers_config = Set(
-                    self.encrypt_agent_config(yaml_agent.mcp_servers_json(), "MCP configuration")?
-                );
+                active.mcp_servers_config = Set(self.encrypt_agent_config(
+                    yaml_agent.mcp_servers_json(),
+                    AgentConfigField::McpServers,
+                )?);
                 active.skills_config = Set(yaml_agent.skills_config_json());
-                active.tools_config = Set(self
-                    .encrypt_agent_config(yaml_agent.tools_config_json(), "tools configuration")?);
+                active.tools_config = Set(self.encrypt_agent_config(
+                    yaml_agent.tools_config_json(),
+                    AgentConfigField::Tools,
+                )?);
                 active.config_repo_url = Set(yaml_agent.config_repo.clone());
                 active.config_repo_branch = Set(yaml_agent.config_repo_branch.clone());
                 active.enabled = Set(yaml_agent.enabled);
@@ -1223,12 +1254,12 @@ impl AgentConfigService {
                     sandbox_enabled: Set(yaml_agent.sandbox),
                     mcp_servers_config: Set(self.encrypt_agent_config(
                         yaml_agent.mcp_servers_json(),
-                        "MCP configuration",
+                        AgentConfigField::McpServers,
                     )?),
                     skills_config: Set(yaml_agent.skills_config_json()),
                     tools_config: Set(self.encrypt_agent_config(
                         yaml_agent.tools_config_json(),
-                        "tools configuration",
+                        AgentConfigField::Tools,
                     )?),
                     config_repo_url: Set(yaml_agent.config_repo.clone()),
                     config_repo_branch: Set(yaml_agent.config_repo_branch.clone()),
@@ -1441,7 +1472,7 @@ mod tests {
         }]);
 
         let protected = svc
-            .encrypt_agent_config(Some(plaintext.clone()), "tools configuration")
+            .encrypt_agent_config(Some(plaintext.clone()), AgentConfigField::Tools)
             .expect("agent tools should encrypt")
             .expect("agent tools should be present");
 
@@ -1452,7 +1483,7 @@ mod tests {
         assert!(!stored.contains("hooks.example.test"));
         assert!(!stored.contains("Bearer secret"));
         assert_eq!(
-            svc.decrypt_agent_config(Some(protected), "tools configuration")
+            svc.decrypt_agent_config(Some(protected), AgentConfigField::Tools)
                 .expect("agent tools should decrypt"),
             Some(plaintext)
         );
@@ -1467,13 +1498,13 @@ mod tests {
         ));
 
         let protected = svc
-            .encrypt_agent_config(Some(plaintext.clone()), "MCP configuration")
+            .encrypt_agent_config(Some(plaintext.clone()), AgentConfigField::McpServers)
             .expect("prefix-looking input should be encrypted")
             .expect("encrypted input should be present");
 
         assert_ne!(protected, plaintext);
         assert_eq!(
-            svc.decrypt_agent_config(Some(protected), "MCP configuration")
+            svc.decrypt_agent_config(Some(protected), AgentConfigField::McpServers)
                 .expect("encrypted input should decrypt"),
             Some(plaintext)
         );
@@ -1738,11 +1769,40 @@ mod tests {
         }
     }
 
+    /// At a start without the server's own keys, the values it cannot open stay
+    /// as they are, and the start goes on.
+    #[test]
+    fn a_start_with_another_key_leaves_a_sealed_inline_config_as_it_is() {
+        let service = |key: &str| {
+            AgentConfigService::new(
+                Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection()),
+                Arc::new(temps_core::EncryptionService::new(key).expect("valid test key")),
+            )
+        };
+        let sealed = service(&"11".repeat(32))
+            .encrypt_agent_config(
+                Some(serde_json::json!({ "remote": { "headers": { "Authorization": "x" } } })),
+                AgentConfigField::McpServers,
+            )
+            .expect("sealed");
+        let other = service(&"22".repeat(32));
+
+        assert!(other
+            .decrypt_agent_config(sealed.clone(), AgentConfigField::McpServers)
+            .is_err());
+        assert_eq!(
+            other
+                .encrypt_legacy_agent_config(sealed.clone(), AgentConfigField::McpServers)
+                .expect("a start does not need to open it"),
+            sealed
+        );
+    }
+
     #[test]
     fn masked_legacy_inline_credentials_are_rejected_at_any_depth() {
         for (field, value) in [
             (
-                "MCP configuration",
+                AgentConfigField::McpServers,
                 serde_json::json!({
                     "remote": {
                         "url": "***",
@@ -1751,7 +1811,7 @@ mod tests {
                 }),
             ),
             (
-                "tools configuration",
+                AgentConfigField::Tools,
                 serde_json::json!([{
                     "type": "custom",
                     "webhook_url": "***",

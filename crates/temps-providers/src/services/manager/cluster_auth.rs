@@ -192,7 +192,7 @@ impl ExternalServiceManager {
         })?;
         let encrypted_config = self
             .encryption_service
-            .encrypt_string(&config_json)
+            .encrypt_string_in("external_services.config", &config_json)
             .map_err(|e| ExternalServiceError::InternalError {
                 reason: format!(
                     "Failed to encrypt parameters of cluster service {}: {}",
@@ -321,11 +321,12 @@ impl ExternalServiceManager {
                 reason: format!("Failed to serialize cluster config for service {service_id}: {e}"),
             }
         })?;
-        let encrypted = self.encryption_service.encrypt_string(&json).map_err(|e| {
-            ExternalServiceError::InternalError {
+        let encrypted = self
+            .encryption_service
+            .encrypt_string_in("external_services.config", &json)
+            .map_err(|e| ExternalServiceError::InternalError {
                 reason: format!("Failed to encrypt cluster config for service {service_id}: {e}"),
-            }
-        })?;
+            })?;
         external_services::ActiveModel {
             id: Set(service_id),
             config: Set(Some(encrypted)),

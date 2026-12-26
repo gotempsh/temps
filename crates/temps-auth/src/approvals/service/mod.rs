@@ -415,7 +415,10 @@ impl ApprovalService {
             .map_err(|error| storage(&error))?;
         let body_encrypted = self
             .encryption
-            .encrypt(&request.request.body)
+            .encrypt_in(
+                "approval_requests.request_body_encrypted",
+                &request.request.body,
+            )
             .map_err(|error| storage(&error))?;
         let (details, sealed) = stored_details(&request.details);
         let sealed_details_encrypted = if sealed.is_empty() {
@@ -424,7 +427,7 @@ impl ApprovalService {
             let json = serde_json::to_vec(&sealed).map_err(|error| storage(&error))?;
             Some(
                 self.encryption
-                    .encrypt(&json)
+                    .encrypt_in("approval_requests.sealed_details_encrypted", &json)
                     .map_err(|error| storage(&error))?,
             )
         };

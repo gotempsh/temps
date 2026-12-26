@@ -507,7 +507,7 @@ async fn create_dns_provider(
     let credentials_json = serde_json::to_string(&credentials)
         .map_err(|e| anyhow::anyhow!("Failed to serialize credentials: {}", e))?;
     let encrypted_credentials = encryption_service
-        .encrypt_string(&credentials_json)
+        .encrypt_string_in("dns_providers.credentials", &credentials_json)
         .map_err(|e| anyhow::anyhow!("Failed to encrypt credentials: {}", e))?;
 
     // Create provider
@@ -556,7 +556,7 @@ async fn create_git_provider(
     } else {
         // Encrypt the token in auth_config
         let auth_config = serde_json::json!({
-            "token": encryption_service.encrypt_string(token)
+            "token": encryption_service.encrypt_string_in("git_providers.auth_config/token", token)
                 .map_err(|e| anyhow::anyhow!("Failed to encrypt token: {}", e))?
         });
 
@@ -573,7 +573,11 @@ async fn create_git_provider(
             api_url: Set(Some("https://api.github.com".to_string())),
             auth_method: Set("pat".to_string()),
             auth_config: Set(auth_config),
-            webhook_secret: Set(Some(webhook_secret)),
+            webhook_secret: Set(Some(
+                encryption_service
+                    .encrypt_string_in("git_providers.webhook_secret", &webhook_secret)
+                    .map_err(|e| anyhow::anyhow!("Failed to encrypt the webhook secret: {}", e))?,
+            )),
             is_active: Set(true),
             is_default: Set(true),
             ..Default::default()
@@ -608,7 +612,7 @@ async fn create_git_provider(
     } else {
         // Encrypt the PAT token for the connection
         let encrypted_token = encryption_service
-            .encrypt_string(token)
+            .encrypt_string_in("git_provider_connections.access_token", token)
             .map_err(|e| anyhow::anyhow!("Failed to encrypt token for connection: {}", e))?;
 
         // Create connection
@@ -1343,7 +1347,7 @@ async fn import_external_certificate(
 
     // Encrypt the private key
     let encrypted_private_key = encryption_service
-        .encrypt_string(private_key_pem)
+        .encrypt_string_in("domains.private_key", private_key_pem)
         .map_err(|e| anyhow::anyhow!("Failed to encrypt private key: {}", e))?;
 
     // Check if domain already exists

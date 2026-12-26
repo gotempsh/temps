@@ -69,7 +69,10 @@ impl GitProviderManager {
 
         // Encrypt webhook_secret if provided
         let encrypted_webhook_secret = if let Some(secret) = webhook_secret {
-            Some(self.encrypt_string(&secret).await?)
+            Some(
+                self.encrypt_string_in("git_providers.webhook_secret", &secret)
+                    .await?,
+            )
         } else {
             None
         };
@@ -687,9 +690,10 @@ impl GitProviderManager {
         // is written to them too.
         let rotated_connection_token = match (&updated_method, new_token, new_password) {
             (AuthMethod::PersonalAccessToken { .. }, Some(new_token), _)
-            | (AuthMethod::BasicAuth { .. }, _, Some(new_token)) => {
-                Some(self.encrypt_string(&new_token).await?)
-            }
+            | (AuthMethod::BasicAuth { .. }, _, Some(new_token)) => Some(
+                self.encrypt_string_in("git_provider_connections.access_token", &new_token)
+                    .await?,
+            ),
             _ => None,
         };
 
@@ -1192,7 +1196,10 @@ mod tests {
             account_name: Set("git.example.com".to_string()),
             account_type: Set("User".to_string()),
             access_token: Set(Some(
-                manager.encrypt_string("old-app-password").await.unwrap(),
+                manager
+                    .encrypt_string_in("git_provider_connections.access_token", "old-app-password")
+                    .await
+                    .unwrap(),
             )),
             refresh_token: Set(None),
             token_expires_at: Set(None),
@@ -1331,7 +1338,12 @@ mod tests {
                 user_id: Set(None),
                 account_name: Set(format!("{name}-account")),
                 account_type: Set("User".to_string()),
-                access_token: Set(Some(manager.encrypt_string("old-token").await.unwrap())),
+                access_token: Set(Some(
+                    manager
+                        .encrypt_string_in("git_provider_connections.access_token", "old-token")
+                        .await
+                        .unwrap(),
+                )),
                 refresh_token: Set(None),
                 token_expires_at: Set(None),
                 refresh_token_expires_at: Set(None),

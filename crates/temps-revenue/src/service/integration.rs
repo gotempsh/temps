@@ -185,12 +185,16 @@ impl RevenueIntegrationService {
         }
 
         let encrypted = match signing_secret {
-            Some(secret) => self.encryption.encrypt_string(secret).map_err(|e| {
-                RevenueError::EncryptionFailed {
+            Some(secret) => self
+                .encryption
+                .encrypt_string_in(
+                    "revenue_integrations.webhook_signing_secret_encrypted",
+                    secret,
+                )
+                .map_err(|e| RevenueError::EncryptionFailed {
                     project_id: input.project_id,
                     reason: e.to_string(),
-                }
-            })?,
+                })?,
             // No ciphertext at all: there is nothing to decrypt, so no code
             // path can obtain a key to verify with.
             None => String::new(),
@@ -351,12 +355,16 @@ impl RevenueIntegrationService {
     ) -> Result<SigningSecretUpdate, RevenueError> {
         let new_secret = normalize_signing_secret(new_secret)?;
 
-        let encrypted = self.encryption.encrypt_string(new_secret).map_err(|e| {
-            RevenueError::EncryptionFailed {
+        let encrypted = self
+            .encryption
+            .encrypt_string_in(
+                "revenue_integrations.webhook_signing_secret_encrypted",
+                new_secret,
+            )
+            .map_err(|e| RevenueError::EncryptionFailed {
                 project_id,
                 reason: e.to_string(),
-            }
-        })?;
+            })?;
 
         // Locked, so that of two concurrent updates only the first to write
         // is reported (and audited) as the integration's first secret.

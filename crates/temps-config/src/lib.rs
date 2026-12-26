@@ -21,9 +21,13 @@ pub mod plugin_rules;
 pub mod private_ingress;
 pub mod private_server;
 pub mod public_ingress;
+pub mod reencryption;
 mod retention;
 mod service;
 pub mod settings_guard;
+pub mod stored_values_check;
+pub mod unreadable_values;
+pub mod unregistered_values;
 pub mod vault_key_provider;
 
 pub use app_settings::{

@@ -17390,6 +17390,24 @@ export type EnableWireguardMeshRequest = {
     node_api_port?: number | null;
 };
 
+export type EncryptionStatusResponse = {
+    backup?: StartBackupResponse | null;
+    /**
+     * What protects the data keys: `local` is this server's encryption key.
+     */
+    key_provider: string;
+    /**
+     * The provider's key, as `<provider>:<key>`.
+     */
+    key_ref: string;
+    reencryption?: ReencryptionResponse | null;
+    /**
+     * From when on new values are sealed with data keys.
+     */
+    sealing_from?: string | null;
+    state: StoredSecretsState;
+};
+
 /**
  * One DNS record on the wire. Mirrors `service_endpoints::Model` but
  * keeps the API stable across entity evolution. `target_ip` is a string
@@ -21706,6 +21724,23 @@ export type GithubRepositoryAccess = {
     owner: string;
     protocol: GithubAccessProtocol;
     repository: string;
+};
+
+export type GiveUpUnreadableSecretsRequest = {
+    action: UnreadableSecretsAction;
+    column: string;
+    table: string;
+};
+
+export type GiveUpUnreadableSecretsResponse = {
+    /**
+     * Values in the column that still cannot be read and are still reported.
+     */
+    left: number;
+    /**
+     * The values that were accepted or deleted.
+     */
+    values: UnreadableValuesResponse;
 };
 
 export type GlobalAnalyticsResponse = {
@@ -30256,6 +30291,15 @@ export type OidcTestConnectionResponse = {
 };
 
 /**
+ * An older release wrote these values, or somebody put them back from a backup.
+ * They are encrypted again.
+ */
+export type OldFormatFoundResponse = {
+    found_at: string;
+    values: Array<UnreadableValuesResponse>;
+};
+
+/**
  * A single on-demand HTTP-01 issuance attempt from the append-only
  * `on_demand_cert_attempts` audit log. Carries the full forensic detail for one
  * attempt; the current cert state lives on the enclosing row's domain fields.
@@ -30996,6 +31040,19 @@ export type OtelS3ArchiveSettingsMasked = {
      * True when a secret key is stored. The key is never returned.
      */
     secret_key_saved: boolean;
+};
+
+export type OtherConnectionResponse = {
+    /**
+     * Empty when the client gave none, as older releases of Temps do.
+     */
+    application_name: string;
+    client_address?: string | null;
+    /**
+     * PostgreSQL's process, as in `pg_stat_activity`.
+     */
+    pid: number;
+    user_name?: string | null;
 };
 
 /**
@@ -37182,6 +37239,39 @@ export type RecreateFromWorkloadSpecResponse = {
  * What a recreate request did.
  */
 export type RecreateStatus = 'confirmation_required' | 'recreated';
+
+export type ReencryptionResponse = {
+    /**
+     * Values like these that somebody accepted as lost.
+     */
+    accepted: number;
+    columns: number;
+    columns_done: number;
+    finished_at?: string | null;
+    old_format_found?: OldFormatFoundResponse | null;
+    /**
+     * Which look over all values this is. One that finds nothing ends it.
+     */
+    pass: number;
+    /**
+     * Rows this pass sealed again.
+     */
+    reencrypted: number;
+    /**
+     * Rows this pass has to look at, in the columns it has reached.
+     */
+    rows: number;
+    rows_done: number;
+    /**
+     * Values that open with no key this server has. They stay as they are.
+     */
+    unreadable: Array<UnreadableValuesResponse>;
+    /**
+     * Columns, as `table.column`, with stored secrets Temps does not know
+     * about, so it does not seal them again.
+     */
+    unregistered: Array<string>;
+};
 
 export type ReferrerCount = {
     count: number;
@@ -44566,6 +44656,61 @@ export type StartAttachmentUploadRequest = {
 };
 
 /**
+ * What the backup needs, before anybody asks for it.
+ */
+export type StartBackupPlanResponse = {
+    /**
+     * Temps makes the backup itself. When it cannot, `problem` says why, and an
+     * administrator confirms their own with `backup_taken`.
+     */
+    automatic: boolean;
+    directory?: string | null;
+    /**
+     * `false` when there is too little room: nothing starts then.
+     */
+    fits: boolean;
+    free_bytes?: number | null;
+    /**
+     * Bytes on the disk of `directory`, at most.
+     */
+    needed_bytes?: number | null;
+    problem?: string | null;
+};
+
+/**
+ * The backup of the database from before data keys. It holds the secrets as they
+ * were stored, encrypted with this server's key, and not that key: both are needed
+ * to go back.
+ */
+export type StartBackupResponse = {
+    /**
+     * When it is deleted; `null` while secrets are still being encrypted again.
+     */
+    deleted_after?: string | null;
+    encrypted_values?: number | null;
+    /**
+     * The server the file is on.
+     */
+    host: string;
+    path: string;
+    /**
+     * Why data keys did not start.
+     */
+    problem?: string | null;
+    rows?: number | null;
+    size_bytes?: number | null;
+    started_at: string;
+    state: StartBackupState;
+    /**
+     * Tables, rows and encrypted values that were read back from the file and are
+     * the ones the database had.
+     */
+    tables?: number | null;
+};
+
+export type StartBackupState = 'running' | 'failed' | 'kept' | 'deleted';
+
+/**
  * Start importing an external database into a database of this service.
  */
 export type StartDataImportRequest = {
@@ -44593,6 +44738,32 @@ export type StartDataImportRequest = {
      * Transfer time limit in minutes (default 60, maximum 1440).
      */
     timeout_minutes?: number | null;
+};
+
+/**
+ * What the administrator confirms. A field left out is not confirmed.
+ */
+export type StartDataKeysRequest = {
+    /**
+     * Start although other connections to the database are open: none of them
+     * is an older release of Temps.
+     */
+    accept_other_connections?: boolean;
+    /**
+     * Start although some stored values open with no key. They stay as they
+     * are.
+     */
+    accept_unreadable?: boolean;
+    /**
+     * Start although columns Temps does not know about hold stored secrets.
+     * They stay as they are.
+     */
+    accept_unregistered?: boolean;
+    /**
+     * The administrator has a backup of the database and of the encryption key.
+     * Temps makes one itself, so this is accepted only where it cannot.
+     */
+    backup_taken?: boolean;
 };
 
 export type StartPgUpgradeRequest = {
@@ -45211,6 +45382,62 @@ export type StorageSummary = {
      */
     total_bytes: number;
 };
+
+/**
+ * Whether every stored secret opens, and what else keeps data keys from being
+ * started.
+ */
+export type StoredSecretsCheckResponse = {
+    /**
+     * Values like these that somebody accepted as lost.
+     */
+    accepted: number;
+    /**
+     * What the backup before the start takes.
+     */
+    backup: StartBackupPlanResponse;
+    columns: number;
+    /**
+     * Every stored secret opened.
+     */
+    every_value_opens: boolean;
+    /**
+     * Values that open and are still encrypted with the server's key, although
+     * this installation uses data keys. They are encrypted again in the
+     * background.
+     */
+    old_format: Array<UnreadableValuesResponse>;
+    /**
+     * Connections to the database this release did not open. One of them may
+     * be an older release, which could not read the secrets any more.
+     */
+    other_connections: Array<OtherConnectionResponse>;
+    /**
+     * Rows with a stored secret, all of which were opened.
+     */
+    rows: number;
+    /**
+     * Values that do not open, in columns where an early release stored them
+     * unencrypted: they may be such ones.
+     */
+    undecided: Array<UnreadableValuesResponse>;
+    /**
+     * Values that open with no key this server has, that were sealed for
+     * another column than they are in, or that an older release sealed twice.
+     */
+    unreadable: Array<UnreadableValuesResponse>;
+    /**
+     * Columns, as `table.column`, with stored secrets Temps does not know
+     * about: a program with tables of its own did not register them. Starting
+     * data keys leaves them as they are.
+     */
+    unregistered: Array<string>;
+};
+
+/**
+ * How far this installation is with sealing its stored secrets with data keys.
+ */
+export type StoredSecretsState = 'encryption_key' | 'backing_up' | 'starting' | 'reencrypting' | 'incomplete' | 'data_keys';
 
 export type StreamStructuredOutputRequest = {
     /**
@@ -47838,6 +48065,23 @@ export type UnpricedModelReport = {
      * How many there are in total.
      */
     total: number;
+};
+
+export type UnreadableSecretsAction = 'accept' | 'delete';
+
+export type UnreadableValuesResponse = {
+    column: string;
+    /**
+     * Which of them can be deleted, because nothing uses them, as in "of sign-ins
+     * that have expired". `null` when none can.
+     */
+    deletable?: string | null;
+    /**
+     * The primary keys of the first hundred.
+     */
+    row_ids: Array<string>;
+    rows: number;
+    table: string;
 };
 
 /**
@@ -120308,6 +120552,170 @@ export type GetDiskStatusResponses = {
 };
 
 export type GetDiskStatusResponse = GetDiskStatusResponses[keyof GetDiskStatusResponses];
+
+export type GetEncryptionStatusData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/settings/encryption';
+};
+
+export type GetEncryptionStatusErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * The state could not be read
+     */
+    500: unknown;
+};
+
+export type GetEncryptionStatusResponses = {
+    /**
+     * What protects the stored secrets
+     */
+    200: EncryptionStatusResponse;
+};
+
+export type GetEncryptionStatusResponse = GetEncryptionStatusResponses[keyof GetEncryptionStatusResponses];
+
+export type CheckStoredSecretsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/settings/encryption/check';
+};
+
+export type CheckStoredSecretsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * A check is running already
+     */
+    409: unknown;
+    /**
+     * The stored secrets could not be read
+     */
+    500: unknown;
+};
+
+export type CheckStoredSecretsResponses = {
+    /**
+     * Whether every stored secret opens
+     */
+    200: StoredSecretsCheckResponse;
+};
+
+export type CheckStoredSecretsResponse = CheckStoredSecretsResponses[keyof CheckStoredSecretsResponses];
+
+export type StartDataKeysData = {
+    body: StartDataKeysRequest;
+    path?: never;
+    query?: never;
+    url: '/settings/encryption/data-keys';
+};
+
+export type StartDataKeysErrors = {
+    /**
+     * A backup of one's own was confirmed, and Temps makes one itself; nothing was stored
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions, or an API key or token instead of a person
+     */
+    403: unknown;
+    /**
+     * A stored secret does not open or is in an unknown column, an older release may use the database, a backup is being made already, or Temps cannot make one and none was confirmed; nothing was stored
+     */
+    409: unknown;
+    /**
+     * A recent second factor is needed
+     */
+    428: unknown;
+    /**
+     * The data keys could not be stored
+     */
+    500: unknown;
+    /**
+     * The key provider did not protect the data keys, or the database could not be measured for the backup; nothing was stored
+     */
+    502: unknown;
+    /**
+     * There is too little room for the backup; nothing was stored
+     */
+    507: unknown;
+};
+
+export type StartDataKeysResponses = {
+    /**
+     * The backup is being made, or the data keys are stored, now or before
+     */
+    200: EncryptionStatusResponse;
+};
+
+export type StartDataKeysResponse = StartDataKeysResponses[keyof StartDataKeysResponses];
+
+export type GiveUpUnreadableSecretsData = {
+    body: GiveUpUnreadableSecretsRequest;
+    path?: never;
+    query?: never;
+    url: '/settings/encryption/unreadable';
+};
+
+export type GiveUpUnreadableSecretsErrors = {
+    /**
+     * The column holds no encrypted values, or none that can be deleted
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions, or an API key or token instead of a person
+     */
+    403: unknown;
+    /**
+     * No such value in the column
+     */
+    404: unknown;
+    /**
+     * This server does not have the keys of this installation
+     */
+    409: unknown;
+    /**
+     * A recent second factor is needed
+     */
+    428: unknown;
+    /**
+     * Nothing was changed
+     */
+    500: unknown;
+};
+
+export type GiveUpUnreadableSecretsResponses = {
+    /**
+     * What was accepted or deleted
+     */
+    200: GiveUpUnreadableSecretsResponse;
+};
+
+export type GiveUpUnreadableSecretsResponse2 = GiveUpUnreadableSecretsResponses[keyof GiveUpUnreadableSecretsResponses];
 
 export type ListEnrollmentTokensData = {
     body?: never;

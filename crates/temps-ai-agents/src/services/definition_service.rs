@@ -122,7 +122,7 @@ impl DefinitionService {
         mut transform: F,
     ) -> Result<(), AgentError>
     where
-        F: FnMut(&str, &str) -> Result<String, AgentError>,
+        F: FnMut(&str, &str, &str) -> Result<String, AgentError>,
     {
         let config = config
             .as_object_mut()
@@ -134,7 +134,7 @@ impl DefinitionService {
             let url = url_value.as_str().ok_or_else(|| AgentError::Validation {
                 message: "MCP config 'url' must be a string".to_string(),
             })?;
-            *url_value = serde_json::Value::String(transform("url", url)?);
+            *url_value = serde_json::Value::String(transform("url", "url", url)?);
         }
 
         for section_name in ["env", "headers"] {
@@ -153,7 +153,7 @@ impl DefinitionService {
                 let raw = value.as_str().ok_or_else(|| AgentError::Validation {
                     message: format!("MCP config '{}.{}' must be a string", section_name, name),
                 })?;
-                *value = serde_json::Value::String(transform(name, raw)?);
+                *value = serde_json::Value::String(transform(section_name, name, raw)?);
             }
         }
         Ok(())
@@ -164,14 +164,19 @@ impl DefinitionService {
         config: &serde_json::Value,
     ) -> Result<serde_json::Value, AgentError> {
         let mut protected = config.clone();
-        Self::transform_sensitive_config_values(&mut protected, |name, value| {
+        Self::transform_sensitive_config_values(&mut protected, |section, name, value| {
+            let place = format!("project_mcp_definitions.config/{section}");
             if let Some(encrypted) = value.strip_prefix(ENCRYPTED_VALUE_PREFIX) {
-                if self.encryption_service.decrypt_string(encrypted).is_ok() {
+                if self
+                    .encryption_service
+                    .decrypt_in(&place, encrypted)
+                    .is_ok()
+                {
                     return Ok(value.to_string());
                 }
             }
             self.encryption_service
-                .encrypt_string(value)
+                .encrypt_string_in(&place, value)
                 .map(|encrypted| format!("{ENCRYPTED_VALUE_PREFIX}{encrypted}"))
                 .map_err(|error| AgentError::EncryptionError {
                     message: format!("Failed to encrypt MCP config value '{}': {}", name, error),
@@ -185,7 +190,7 @@ impl DefinitionService {
         config: &serde_json::Value,
     ) -> Result<serde_json::Value, AgentError> {
         let mut decrypted = config.clone();
-        Self::transform_sensitive_config_values(&mut decrypted, |name, value| {
+        Self::transform_sensitive_config_values(&mut decrypted, |_, name, value| {
             let Some(encrypted) = value.strip_prefix(ENCRYPTED_VALUE_PREFIX) else {
                 // Backwards compatibility for rows created before MCP config
                 // encryption was introduced. Startup backfill protects them.

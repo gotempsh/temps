@@ -263,7 +263,7 @@ impl SecretSlotService {
 
         let ciphertext = self
             .encryption
-            .encrypt_string(value.expose())
+            .encrypt_string_in("ai_secret_slots.ciphertext", value.expose())
             .map_err(|e| SecretSlotError::Encryption {
                 operation: "encrypt",
                 public_id: public_id.to_string(),

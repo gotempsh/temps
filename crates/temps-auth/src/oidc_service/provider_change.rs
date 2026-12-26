@@ -566,7 +566,10 @@ impl OidcService {
         if let Some(client_secret) = request.client_secret {
             after.client_secret_encrypted = self
                 .encryption_service
-                .encrypt_string(client_secret.expose())
+                .encrypt_string_in(
+                    "oidc_providers.client_secret_encrypted",
+                    client_secret.expose(),
+                )
                 .map_err(|e| OidcError::DiscoveryFailed {
                     issuer: "local".into(),
                     reason: format!("failed to encrypt client secret: {e}"),

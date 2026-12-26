@@ -11,6 +11,7 @@ description = "Optional client that links a self-hosted Temps instance to a mana
 [dependencies]
 temps-cloud-protocol = { path = "../temps-cloud-protocol" }
 temps-core = { path = "../temps-core" }
+temps-database = { path = "../temps-database" }
 # ADR-041 §3a: the Cloud-primary write path's durable outbox is a Postgres
 # table, deliberately reusing the proven `events_ch_outbox` pattern rather than
 # inventing a file queue. Postgres is unconditionally present on every

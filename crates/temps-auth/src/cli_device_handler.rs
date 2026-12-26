@@ -580,11 +580,11 @@ pub async fn cli_device_approve(
                 // future SQLi, nosy DBA) no longer yields a usable token.
                 let encrypted_api_key = state
                     .encryption_service
-                    .encrypt_string(&created.api_key)
+                    .encrypt_string_in("cli_login_sessions.api_key_plaintext", &created.api_key)
                     .map_err(|e| CliDeviceFlowError::EncryptionFailed {
-                    user_id,
-                    reason: e.to_string(),
-                })?;
+                        user_id,
+                        reason: e.to_string(),
+                    })?;
 
                 // Flip the row to approved and stash the (encrypted) key for the next poll.
                 let approval = DeviceApproval {

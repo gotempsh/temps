@@ -735,7 +735,7 @@ impl ProjectService {
             }
             let encrypted_value = self
                 .encryption_service
-                .encrypt_string(&variable.value)
+                .encrypt_string_in("env_vars.value", &variable.value)
                 .map_err(|error| {
                     ProjectError::Other(format!(
                         "Failed to encrypt environment variable '{}' while upgrading project {project_id}: {error}",

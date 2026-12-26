@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 pub mod keys;
-mod project_keys;
+pub mod project_keys;
 pub mod provider;
 pub mod stored;
 
@@ -71,10 +71,34 @@ pub enum EncryptionError {
 
     #[error(
         "This value was encrypted with data key {key_id}, which this process has not opened. \
-         Restart it if the key is new; if that does not help, the installation key it runs \
-         with is not the one that protects the data keys"
+         It looks for new keys now, so try again in a few seconds; if that does not help, the \
+         installation key it runs with is not the one that protects the data keys"
     )]
     UnknownDataKey { key_id: keys::KeyId },
+
+    #[error(
+        "This value was encrypted for {sealed_for} and is stored in {read_from}, where it does not \
+         belong"
+    )]
+    WrongPlace {
+        sealed_for: String,
+        read_from: String,
+    },
+
+    #[error(
+        "The value in {place} was encrypted with data key {key_id}, which is for something else, \
+         so it does not belong there"
+    )]
+    WrongPurpose { place: String, key_id: keys::KeyId },
+
+    #[error(
+        "This installation encrypts with data keys, and none is there for {purpose}, so nothing \
+         was encrypted. The table encryption_data_keys was changed; restore its rows"
+    )]
+    NoActiveDataKey { purpose: &'static str },
+
+    #[error("{place} is not a registered place for an encrypted value")]
+    UnknownPlace { place: String },
 
     #[error("The id of the key that encrypted this value cannot be read")]
     MalformedKeyId,
@@ -195,6 +219,8 @@ pub struct EncryptionService {
     master_key: Arc<[u8; 32]>,
     /// The data keys opened so far; empty until they are loaded.
     ring: arc_swap::ArcSwap<keys::KeyRing>,
+    /// Told when a value names a data key that is not open here.
+    key_missing: tokio::sync::Notify,
 }
 
 impl std::fmt::Debug for EncryptionService {
@@ -235,6 +261,7 @@ impl EncryptionService {
         Ok(Self {
             master_key: Arc::new(key),
             ring: arc_swap::ArcSwap::default(),
+            key_missing: tokio::sync::Notify::new(),
         })
     }
 
@@ -258,6 +285,7 @@ impl EncryptionService {
         Self {
             master_key: Arc::new(key),
             ring: arc_swap::ArcSwap::default(),
+            key_missing: tokio::sync::Notify::new(),
         }
     }
 
@@ -355,8 +383,10 @@ impl EncryptionService {
         })
     }
 
-    /// Encrypts data using AES-256-GCM
-    /// Returns base64 encoded string containing nonce + ciphertext
+    /// Encrypts a stored value with AES-256-GCM, as a credential of a service
+    /// Temps talks to or of a user ([`keys::KeyPurpose::ProviderCredentials`]).
+    /// Certificates, node credentials and workload secrets have their own keys:
+    /// use [`EncryptionService::encrypt_for`]. The result is text.
     pub fn encrypt(&self, data: &[u8]) -> Result<String, EncryptionError> {
         self.encrypt_with_aad(data, &[])
     }
@@ -367,9 +397,8 @@ impl EncryptionService {
         self.decrypt_with_aad(encoded_data, &[])
     }
 
-    /// AES-256-GCM encrypt `data` with `associated_data` authenticated but not
-    /// encrypted; returns base64 of `nonce || ciphertext+tag`, the same layout
-    /// as [`EncryptionService::encrypt`].
+    /// [`EncryptionService::encrypt`] with `associated_data` authenticated but
+    /// not encrypted.
     ///
     /// The associated data binds the ciphertext to where it is stored (for
     /// example a run, a step and a field). Decrypting it under any other
@@ -381,7 +410,7 @@ impl EncryptionService {
         data: &[u8],
         associated_data: &[u8],
     ) -> Result<String, EncryptionError> {
-        keys::seal_with(&self.master_key, data, associated_data)
+        self.encrypt_for_with_aad(keys::KeyPurpose::ProviderCredentials, data, associated_data)
     }
 
     /// Inverse of [`EncryptionService::encrypt_with_aad`]. Fails with
@@ -392,14 +421,10 @@ impl EncryptionService {
         encoded_data: &str,
         associated_data: &[u8],
     ) -> Result<Vec<u8>, EncryptionError> {
-        let Some((id, body)) = keys::split_named(encoded_data)? else {
-            return keys::open_with(&self.master_key, encoded_data, associated_data);
-        };
-        let ring = self.ring.load();
-        let key = ring
-            .sealing(&id)
-            .ok_or(EncryptionError::UnknownDataKey { key_id: id })?;
-        keys::open_with(key.expose(), body, associated_data)
+        match keys::split_named(encoded_data)? {
+            Some(named) => self.open_named(&named, associated_data),
+            None => keys::open_with(&self.master_key, encoded_data, associated_data),
+        }
     }
 
     /// Encrypts a string and returns base64 encoded encrypted data
@@ -528,7 +553,7 @@ mod tests {
 
         assert_eq!(
             debug,
-            r#"EncryptionService { master_key: "***", data_keys: KeyRing { sealing: {}, derivation: None } }"#
+            r#"EncryptionService { master_key: "***", data_keys: KeyRing { sealing: {}, derivation: None, active: {}, only_data_keys: false } }"#
         );
         assert!(!debug.contains(TEST_KEY));
         assert!(!debug.contains(&debug_key_bytes(TEST_KEY)));

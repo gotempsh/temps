@@ -268,7 +268,7 @@ impl DsnForwardingService {
                     .map_err(|reason| DsnForwardingError::UnreachableTarget { dsn_id, reason })?;
                 Some((
                     self.encryption
-                        .encrypt_string(&target.dsn)
+                        .encrypt_string_in("project_dsns.forward_dsn_encrypted", &target.dsn)
                         .map_err(|error| DsnForwardingError::Encryption {
                             dsn_id,
                             detail: error.to_string(),

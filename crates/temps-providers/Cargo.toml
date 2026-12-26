@@ -17,6 +17,7 @@ temps-image-pins = { path = "../temps-image-pins" }
 temps-auth = { path = "../temps-auth" }
 temps-config = { path = "../temps-config" }
 temps-core = { path = "../temps-core" }
+temps-database = { path = "../temps-database" }
 temps-service-protocol = { path = "../temps-service-protocol" }
 temps-entities = { path = "../temps-entities" }
 temps-deployment-logs = { path = "../temps-deployment-logs" }

@@ -296,12 +296,11 @@ async fn persist_import(
         vec![owner.into(), username.clone().into(), provider.name().into(), base.clone().into()])).await.map_err(|e| database("find existing connection", e))?;
     let mut connection_id = None;
     if existing.is_none() {
-        let encrypted =
-            encryption
-                .encrypt_string(token)
-                .map_err(|_| HostImportError::Encryption {
-                    provider: provider.name(),
-                })?;
+        let encrypted = encryption
+            .encrypt_string_in("git_provider_connections.access_token", token)
+            .map_err(|_| HostImportError::Encryption {
+                provider: provider.name(),
+            })?;
         // Provider configuration contains no credential. All authenticated operations
         // use the encrypted per-owner connection token, as OAuth connections do.
         let provider_row = git_providers::ActiveModel {

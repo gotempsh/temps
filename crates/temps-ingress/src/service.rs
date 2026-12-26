@@ -651,7 +651,7 @@ impl IngressConnectorService {
             .map_err(|e| IngressError::Encryption(e.to_string()))?;
         let sealed = self
             .encryption
-            .encrypt_string(&json)
+            .encrypt_string_in("ingress_connectors.settings/setup_secrets", &json)
             .map_err(|e| IngressError::Encryption(e.to_string()))?;
         settings.insert(SETUP_SECRETS_KEY.into(), serde_json::Value::String(sealed));
         mark_created_by(&mut settings, run_id);
@@ -1131,7 +1131,7 @@ impl IngressConnectorService {
                 .map_err(|e| IngressError::Encryption(e.to_string()))?;
             let sealed = self
                 .encryption
-                .encrypt_string(&json)
+                .encrypt_string_in("ingress_connectors.settings/setup_secrets", &json)
                 .map_err(|e| IngressError::Encryption(e.to_string()))?;
             settings.insert(SETUP_SECRETS_KEY.into(), serde_json::Value::String(sealed));
         }
@@ -1892,7 +1892,7 @@ impl IngressConnectorService {
                 Ok(Some(secret)) => {
                     let sealed = self
                         .encryption
-                        .encrypt_string(&secret)
+                        .encrypt_string_in("ingress_connectors.secret_encrypted", &secret)
                         .map_err(|e| IngressError::Encryption(e.to_string()))?;
                     info!(
                         connector_id = connector.id,

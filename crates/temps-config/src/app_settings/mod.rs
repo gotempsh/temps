@@ -2602,11 +2602,13 @@ impl GeoSettings {
         self.maxmind_license_key_encrypted = match (submitted, clear) {
             // An explicit new key always wins over a stale clear flag from a
             // form that submitted both.
-            (Some(key), _) => Some(encryption.encrypt_string(&key).map_err(|e| {
-                GeoSettingsError::EncryptLicenseKey {
-                    reason: e.to_string(),
-                }
-            })?),
+            (Some(key), _) => Some(
+                encryption
+                    .encrypt_string_in("settings.data/geo", &key)
+                    .map_err(|e| GeoSettingsError::EncryptLicenseKey {
+                        reason: e.to_string(),
+                    })?,
+            ),
             (None, true) => None,
             (None, false) => current.maxmind_license_key_encrypted.clone(),
         };

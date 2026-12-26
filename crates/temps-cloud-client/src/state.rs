@@ -149,7 +149,7 @@ impl EnrollmentState {
             reason: error.to_string(),
         })?;
         encryption
-            .encrypt_string(&plaintext)
+            .encrypt_string_in("stateless_cloud_link_state.ciphertext", &plaintext)
             .map_err(|error| StateError::Encryption {
                 path: location.to_string(),
                 operation: "encrypt",
@@ -261,7 +261,9 @@ impl EnrollmentState {
                 encryption,
                 &path.display().to_string(),
             )?;
-            if state.migrate_legacy_loopback_policy() {
+            // No re-encryption of the database reaches this file.
+            let resealed = needs_sealing_again(&envelope.ciphertext, encryption);
+            if state.migrate_legacy_loopback_policy() || resealed {
                 state.save_encrypted(path, encryption)?;
             }
             return Ok(Some(state));
@@ -298,11 +300,15 @@ impl EnrollmentState {
                     reason: format!("unsupported encrypted state version {}", envelope.version),
                 });
             }
-            // Only a failed authentication check means another key. A
+            // Only a failed authentication check, or a data key this
+            // installation does not have, means another key. A
             // ciphertext that is not base64, or too short to hold a nonce,
             // is a damaged file, whatever key reads it.
             return match encryption.decrypt(&envelope.ciphertext) {
-                Err(temps_core::EncryptionError::Decrypt) => Ok(Some(false)),
+                Err(
+                    temps_core::EncryptionError::Decrypt
+                    | temps_core::EncryptionError::UnknownDataKey { .. },
+                ) => Ok(Some(false)),
                 Err(error) => Err(StateError::Corrupt {
                     path: path.display().to_string(),
                     reason: format!("encrypted state is malformed: {error}"),
@@ -450,6 +456,14 @@ fn write_state_file(path: &Path, json: &str) -> Result<(), StateError> {
     Ok(())
 }
 
+/// Whether another key than the one in use sealed `ciphertext`.
+fn needs_sealing_again(ciphertext: &str, encryption: &temps_core::EncryptionService) -> bool {
+    let sealed_with = temps_core::EncryptionService::data_key_of(ciphertext).unwrap_or(None);
+    let keys = encryption.data_keys();
+    keys.active(temps_core::data_keys::KeyPurpose::ProviderCredentials)
+        .is_some_and(|active| Some(active) != sealed_with.as_ref())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -494,6 +508,38 @@ mod tests {
             EnrollmentState::load_encrypted(&path, &encryption).unwrap(),
             Some(state)
         );
+    }
+
+    #[test]
+    fn a_state_from_before_data_keys_is_sealed_again_with_the_one_in_use() {
+        use temps_core::data_keys::{DataKey, KeyId, KeyPurpose, KeyRing};
+
+        let (_directory, path) = temp();
+        let encryption = temps_core::EncryptionService::new_from_password("state-test-key");
+        let mut state = EnrollmentState::new("https://cloud.test");
+        state.token = Some("inst_secret_token".into());
+        state.save_encrypted(&path, &encryption).unwrap();
+        let load = || {
+            let loaded = EnrollmentState::load_encrypted(&path, &encryption).unwrap();
+            assert_eq!(loaded.as_ref(), Some(&state));
+            std::fs::read_to_string(&path).unwrap()
+        };
+        let before = load();
+        assert!(!before.contains("tk1:"));
+        assert_eq!(load(), before, "nothing to do is nothing written");
+
+        let id = KeyId::parse("p1").unwrap();
+        let mut ring = KeyRing::default();
+        ring.insert(
+            id.clone(),
+            KeyPurpose::ProviderCredentials,
+            DataKey::generate().unwrap(),
+        );
+        ring.activate(KeyPurpose::ProviderCredentials, id);
+        encryption.install_data_keys(ring);
+        let after = load();
+        assert!(after.contains("tk1:p1:"), "{after}");
+        assert_eq!(load(), after);
     }
 
     #[test]

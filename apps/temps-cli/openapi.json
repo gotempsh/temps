@@ -35933,6 +35933,56 @@
         },
         "type": "object"
       },
+      "EncryptionStatusResponse": {
+        "properties": {
+          "backup": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/StartBackupResponse",
+                "description": "The backup Temps made, or is making, before it started data keys. `null`\nwhen nobody asked, or an administrator had their own."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "key_provider": {
+            "description": "What protects the data keys: `local` is this server's encryption key.",
+            "type": "string"
+          },
+          "key_ref": {
+            "description": "The provider's key, as `<provider>:<key>`.",
+            "type": "string"
+          },
+          "reencryption": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReencryptionResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sealing_from": {
+            "description": "From when on new values are sealed with data keys.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/StoredSecretsState"
+          }
+        },
+        "required": [
+          "key_provider",
+          "key_ref",
+          "state"
+        ],
+        "type": "object"
+      },
       "EndpointDto": {
         "description": "One DNS record on the wire. Mirrors `service_endpoints::Model` but\nkeeps the API stable across entity evolution. `target_ip` is a string\n(v4 or v6 literal, or CNAME target hostname) parsed by the resolver.",
         "properties": {
@@ -45186,6 +45236,44 @@
           "owner",
           "repository",
           "protocol"
+        ],
+        "type": "object"
+      },
+      "GiveUpUnreadableSecretsRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/UnreadableSecretsAction"
+          },
+          "column": {
+            "type": "string"
+          },
+          "table": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "table",
+          "column",
+          "action"
+        ],
+        "type": "object"
+      },
+      "GiveUpUnreadableSecretsResponse": {
+        "properties": {
+          "left": {
+            "description": "Values in the column that still cannot be read and are still reported.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "values": {
+            "$ref": "#/components/schemas/UnreadableValuesResponse",
+            "description": "The values that were accepted or deleted."
+          }
+        },
+        "required": [
+          "values",
+          "left"
         ],
         "type": "object"
       },
@@ -63867,6 +63955,26 @@
         ],
         "type": "object"
       },
+      "OldFormatFoundResponse": {
+        "description": "An older release wrote these values, or somebody put them back from a backup.\nThey are encrypted again.",
+        "properties": {
+          "found_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "values": {
+            "items": {
+              "$ref": "#/components/schemas/UnreadableValuesResponse"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "found_at",
+          "values"
+        ],
+        "type": "object"
+      },
       "OnDemandCertAttemptResponse": {
         "description": "A single on-demand HTTP-01 issuance attempt from the append-only\n`on_demand_cert_attempts` audit log. Carries the full forensic detail for one\nattempt; the current cert state lives on the enclosing row's domain fields.\n\nContains no private-key or certificate material — only audit metadata — so it\nis safe to return without masking.",
         "properties": {
@@ -65360,6 +65468,36 @@
           "access_key_saved",
           "secret_key_saved",
           "configured"
+        ],
+        "type": "object"
+      },
+      "OtherConnectionResponse": {
+        "properties": {
+          "application_name": {
+            "description": "Empty when the client gave none, as older releases of Temps do.",
+            "type": "string"
+          },
+          "client_address": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pid": {
+            "description": "PostgreSQL's process, as in `pg_stat_activity`.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "user_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "pid",
+          "application_name"
         ],
         "type": "object"
       },
@@ -77925,6 +78063,86 @@
           "recreated"
         ],
         "type": "string"
+      },
+      "ReencryptionResponse": {
+        "properties": {
+          "accepted": {
+            "description": "Values like these that somebody accepted as lost.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "columns": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "columns_done": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "finished_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "old_format_found": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OldFormatFoundResponse",
+                "description": "Values encrypted with the server's key that turned up after everything was\nencrypted with data keys, the last time that happened."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "pass": {
+            "description": "Which look over all values this is. One that finds nothing ends it.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "reencrypted": {
+            "description": "Rows this pass sealed again.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "rows": {
+            "description": "Rows this pass has to look at, in the columns it has reached.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "rows_done": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "unreadable": {
+            "description": "Values that open with no key this server has. They stay as they are.",
+            "items": {
+              "$ref": "#/components/schemas/UnreadableValuesResponse"
+            },
+            "type": "array"
+          },
+          "unregistered": {
+            "description": "Columns, as `table.column`, with stored secrets Temps does not know\nabout, so it does not seal them again.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "pass",
+          "columns",
+          "columns_done",
+          "rows",
+          "rows_done",
+          "reencrypted",
+          "unreadable",
+          "accepted",
+          "unregistered"
+        ],
+        "type": "object"
       },
       "ReferrerCount": {
         "properties": {
@@ -93801,6 +94019,132 @@
         ],
         "type": "object"
       },
+      "StartBackupPlanResponse": {
+        "description": "What the backup needs, before anybody asks for it.",
+        "properties": {
+          "automatic": {
+            "description": "Temps makes the backup itself. When it cannot, `problem` says why, and an\nadministrator confirms their own with `backup_taken`.",
+            "type": "boolean"
+          },
+          "directory": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fits": {
+            "description": "`false` when there is too little room: nothing starts then.",
+            "type": "boolean"
+          },
+          "free_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "needed_bytes": {
+            "description": "Bytes on the disk of `directory`, at most.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "problem": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "automatic",
+          "fits"
+        ],
+        "type": "object"
+      },
+      "StartBackupResponse": {
+        "description": "The backup of the database from before data keys. It holds the secrets as they\nwere stored, encrypted with this server's key, and not that key: both are needed\nto go back.",
+        "properties": {
+          "deleted_after": {
+            "description": "When it is deleted; `null` while secrets are still being encrypted again.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "encrypted_values": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "host": {
+            "description": "The server the file is on.",
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "problem": {
+            "description": "Why data keys did not start.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rows": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "size_bytes": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/StartBackupState"
+          },
+          "tables": {
+            "description": "Tables, rows and encrypted values that were read back from the file and are\nthe ones the database had.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "state",
+          "started_at",
+          "host",
+          "path"
+        ],
+        "type": "object"
+      },
+      "StartBackupState": {
+        "enum": [
+          "running",
+          "failed",
+          "kept",
+          "deleted"
+        ],
+        "type": "string"
+      },
       "StartDataImportRequest": {
         "description": "Start importing an external database into a database of this service.",
         "properties": {
@@ -93837,6 +94181,33 @@
           "source_url",
           "target_database"
         ],
+        "type": "object"
+      },
+      "StartDataKeysRequest": {
+        "additionalProperties": false,
+        "description": "What the administrator confirms. A field left out is not confirmed.",
+        "properties": {
+          "accept_other_connections": {
+            "default": false,
+            "description": "Start although other connections to the database are open: none of them\nis an older release of Temps.",
+            "type": "boolean"
+          },
+          "accept_unreadable": {
+            "default": false,
+            "description": "Start although some stored values open with no key. They stay as they\nare.",
+            "type": "boolean"
+          },
+          "accept_unregistered": {
+            "default": false,
+            "description": "Start although columns Temps does not know about hold stored secrets.\nThey stay as they are.",
+            "type": "boolean"
+          },
+          "backup_taken": {
+            "default": false,
+            "description": "The administrator has a backup of the database and of the encryption key.\nTemps makes one itself, so this is accepted only where it cannot.",
+            "type": "boolean"
+          }
+        },
         "type": "object"
       },
       "StartPgUpgradeRequest": {
@@ -95254,6 +95625,93 @@
           "quota_bytes"
         ],
         "type": "object"
+      },
+      "StoredSecretsCheckResponse": {
+        "description": "Whether every stored secret opens, and what else keeps data keys from being\nstarted.",
+        "properties": {
+          "accepted": {
+            "description": "Values like these that somebody accepted as lost.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "backup": {
+            "$ref": "#/components/schemas/StartBackupPlanResponse",
+            "description": "What the backup before the start takes."
+          },
+          "columns": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "every_value_opens": {
+            "description": "Every stored secret opened.",
+            "type": "boolean"
+          },
+          "old_format": {
+            "description": "Values that open and are still encrypted with the server's key, although\nthis installation uses data keys. They are encrypted again in the\nbackground.",
+            "items": {
+              "$ref": "#/components/schemas/UnreadableValuesResponse"
+            },
+            "type": "array"
+          },
+          "other_connections": {
+            "description": "Connections to the database this release did not open. One of them may\nbe an older release, which could not read the secrets any more.",
+            "items": {
+              "$ref": "#/components/schemas/OtherConnectionResponse"
+            },
+            "type": "array"
+          },
+          "rows": {
+            "description": "Rows with a stored secret, all of which were opened.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "undecided": {
+            "description": "Values that do not open, in columns where an early release stored them\nunencrypted: they may be such ones.",
+            "items": {
+              "$ref": "#/components/schemas/UnreadableValuesResponse"
+            },
+            "type": "array"
+          },
+          "unreadable": {
+            "description": "Values that open with no key this server has, that were sealed for\nanother column than they are in, or that an older release sealed twice.",
+            "items": {
+              "$ref": "#/components/schemas/UnreadableValuesResponse"
+            },
+            "type": "array"
+          },
+          "unregistered": {
+            "description": "Columns, as `table.column`, with stored secrets Temps does not know\nabout: a program with tables of its own did not register them. Starting\ndata keys leaves them as they are.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "every_value_opens",
+          "columns",
+          "rows",
+          "unreadable",
+          "accepted",
+          "old_format",
+          "undecided",
+          "unregistered",
+          "other_connections",
+          "backup"
+        ],
+        "type": "object"
+      },
+      "StoredSecretsState": {
+        "description": "How far this installation is with sealing its stored secrets with data keys.",
+        "enum": [
+          "encryption_key",
+          "backing_up",
+          "starting",
+          "reencrypting",
+          "incomplete",
+          "data_keys"
+        ],
+        "type": "string"
       },
       "StreamStructuredOutputRequest": {
         "properties": {
@@ -100855,6 +101313,48 @@
         "required": [
           "models",
           "total"
+        ],
+        "type": "object"
+      },
+      "UnreadableSecretsAction": {
+        "enum": [
+          "accept",
+          "delete"
+        ],
+        "type": "string"
+      },
+      "UnreadableValuesResponse": {
+        "properties": {
+          "column": {
+            "type": "string"
+          },
+          "deletable": {
+            "description": "Which of them can be deleted, because nothing uses them, as in \"of sign-ins\nthat have expired\". `null` when none can.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "row_ids": {
+            "description": "The primary keys of the first hundred.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "rows": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "table": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "table",
+          "column",
+          "rows",
+          "row_ids"
         ],
         "type": "object"
       },
@@ -222347,6 +222847,199 @@
           }
         ],
         "summary": "Get current disk usage for the control-plane server",
+        "tags": [
+          "Settings"
+        ]
+      }
+    },
+    "/settings/encryption": {
+      "get": {
+        "operationId": "get_encryption_status",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EncryptionStatusResponse"
+                }
+              }
+            },
+            "description": "What protects the stored secrets"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "description": "The state could not be read"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "What protects the stored secrets, and how far sealing them with data keys\nhas got.",
+        "tags": [
+          "Settings"
+        ]
+      }
+    },
+    "/settings/encryption/check": {
+      "get": {
+        "description": "Run it before starting data keys, and after they are done. It reads the whole\nof every column with secrets, so it can take a while on a large\ninstallation; one runs at a time.",
+        "operationId": "check_stored_secrets",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StoredSecretsCheckResponse"
+                }
+              }
+            },
+            "description": "Whether every stored secret opens"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "A check is running already"
+          },
+          "500": {
+            "description": "The stored secrets could not be read"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Open every stored secret, and change nothing.",
+        "tags": [
+          "Settings"
+        ]
+      }
+    },
+    "/settings/encryption/data-keys": {
+      "post": {
+        "description": "Refused while a stored secret does not open or is in a column Temps does not\nknow about, while an older release may still use the database, and when there is\ntoo little room for the backup.\n\nTemps makes the backup itself, in the background (`backing_up`): a dump of the\ndatabase from before, read back and compared with it. Only when it holds\neverything are data keys started; `backup.problem` says why they were not. Where\nTemps cannot make one, an administrator confirms their own with `backup_taken`.\n\nNew values are sealed with data keys ten minutes later, when every running\nprocess has them, and the stored ones are then sealed again in the\nbackground. Releases from before data keys cannot read them any more.\nAsking again changes nothing. Only a person signed in to the console can do it,\nwith a recent second factor; an API key cannot.",
+        "operationId": "start_data_keys",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartDataKeysRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EncryptionStatusResponse"
+                }
+              }
+            },
+            "description": "The backup is being made, or the data keys are stored, now or before"
+          },
+          "400": {
+            "description": "A backup of one's own was confirmed, and Temps makes one itself; nothing was stored"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions, or an API key or token instead of a person"
+          },
+          "409": {
+            "description": "A stored secret does not open or is in an unknown column, an older release may use the database, a backup is being made already, or Temps cannot make one and none was confirmed; nothing was stored"
+          },
+          "428": {
+            "description": "A recent second factor is needed"
+          },
+          "500": {
+            "description": "The data keys could not be stored"
+          },
+          "502": {
+            "description": "The key provider did not protect the data keys, or the database could not be measured for the backup; nothing was stored"
+          },
+          "507": {
+            "description": "There is too little room for the backup; nothing was stored"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Back up the database, and then seal the stored secrets with data keys.",
+        "tags": [
+          "Settings"
+        ]
+      }
+    },
+    "/settings/encryption/unreadable": {
+      "post": {
+        "description": "Accepts the ones in a column as lost, or deletes the rows of them that nothing\nuses any more. Every value is tried once more first, with the keys this\ninstallation is known to have. Only a person signed in to the console can do it,\nwith a recent second factor; an API key cannot.",
+        "operationId": "give_up_unreadable_secrets",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GiveUpUnreadableSecretsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GiveUpUnreadableSecretsResponse"
+                }
+              }
+            },
+            "description": "What was accepted or deleted"
+          },
+          "400": {
+            "description": "The column holds no encrypted values, or none that can be deleted"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions, or an API key or token instead of a person"
+          },
+          "404": {
+            "description": "No such value in the column"
+          },
+          "409": {
+            "description": "This server does not have the keys of this installation"
+          },
+          "428": {
+            "description": "A recent second factor is needed"
+          },
+          "500": {
+            "description": "Nothing was changed"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Give up stored secrets that open with no key.",
         "tags": [
           "Settings"
         ]

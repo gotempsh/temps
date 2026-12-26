@@ -138,7 +138,7 @@ impl ProjectService {
         // Encrypt the signing token before storing.
         let encrypted_token = self
             .encryption_service
-            .encrypt_string(&signing_token)
+            .encrypt_string_in("projects.gitea_webhook_signing_token", &signing_token)
             .map_err(|e| format!("Failed to encrypt Gitea webhook signing token: {e}"))?;
 
         info!(

@@ -123,7 +123,7 @@ impl IngressConnectorService {
             Ok(handle) => {
                 let secret = self
                     .encryption
-                    .encrypt_string(&handle.secret)
+                    .encrypt_string_in("ingress_connectors.secret_encrypted", &handle.secret)
                     .map_err(|e| IngressError::Encryption(e.to_string()))?;
                 let replaced = tunnel_replaced(current.external_id.as_deref(), &handle.external_id);
                 row.external_id = Set(Some(handle.external_id));

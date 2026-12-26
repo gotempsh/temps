@@ -259,7 +259,7 @@ impl SecretService {
 
     fn encrypt_value(&self, key: &str, value: &str) -> Result<String, SecretError> {
         self.encryption_service
-            .encrypt_string(value)
+            .encrypt_string_in("secrets.value", value)
             .map_err(|e| SecretError::EncryptionFailed {
                 key: key.to_string(),
                 reason: e.to_string(),
@@ -674,12 +674,14 @@ impl SecretService {
                 // Encrypt eagerly so the transaction body is pure DB work.
                 // We use a placeholder key for the error context; the real
                 // key is fetched inside the txn before use.
-                Some(self.encryption_service.encrypt_string(v).map_err(|e| {
-                    SecretError::EncryptionFailed {
-                        key: format!("secret_id={}", secret_id),
-                        reason: e.to_string(),
-                    }
-                })?)
+                Some(
+                    self.encryption_service
+                        .encrypt_string_in("secrets.value", v)
+                        .map_err(|e| SecretError::EncryptionFailed {
+                            key: format!("secret_id={}", secret_id),
+                            reason: e.to_string(),
+                        })?,
+                )
             }
             None => None,
         };

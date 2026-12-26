@@ -205,7 +205,7 @@ impl ProviderService {
         // Encrypt credentials
         let encrypted_credentials = self
             .encryption_service
-            .encrypt_string(&credentials_json)
+            .encrypt_string_in("email_providers.credentials", &credentials_json)
             .map_err(|e| EmailError::Encryption(e.to_string()))?;
 
         let provider = email_providers::ActiveModel {
@@ -436,7 +436,7 @@ impl ProviderService {
             };
             let encrypted = self
                 .encryption_service
-                .encrypt_string(&credentials_json)
+                .encrypt_string_in("email_providers.credentials", &credentials_json)
                 .map_err(|e| EmailError::Encryption(e.to_string()))?;
             active.credentials = Set(encrypted);
             changed_fields.push("credentials".to_string());

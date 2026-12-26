@@ -481,7 +481,11 @@ impl CloudLink {
                         return;
                     }
                 };
-                let mut connection = match runtime.block_on(PgConnection::connect(&database_url)) {
+                let connected = runtime.block_on(async {
+                    PgConnection::connect_with(&temps_database::postgres_options(&database_url)?)
+                        .await
+                });
+                let mut connection = match connected {
                     Ok(connection) => connection,
                     Err(error) => {
                         while let Ok(write) = receiver.recv() {

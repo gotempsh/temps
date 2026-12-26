@@ -266,14 +266,14 @@ fn encrypt_credentials(
     credentials: &S3SourceCredentials,
 ) -> Result<EncryptedCredentialColumns, S3SourceCredentialError> {
     let access_key_id = encryption
-        .encrypt_string(&credentials.access_key_id)
+        .encrypt_string_in("s3_sources.access_key_id", &credentials.access_key_id)
         .map_err(|error| S3SourceCredentialError::Encryption {
             name: credentials.name.clone(),
             field: "access_key_id",
             reason: error.to_string(),
         })?;
     let secret_key = encryption
-        .encrypt_string(&credentials.secret_key)
+        .encrypt_string_in("s3_sources.secret_key", &credentials.secret_key)
         .map_err(|error| S3SourceCredentialError::Encryption {
             name: credentials.name.clone(),
             field: "secret_key",
@@ -296,7 +296,7 @@ fn encrypt_credentials(
         .filter(|token| !token.is_empty())
         .map(|token| {
             encryption
-                .encrypt_string(token)
+                .encrypt_string_in("s3_sources.session_token", token)
                 .map_err(|error| S3SourceCredentialError::Encryption {
                     name: credentials.name.clone(),
                     field: "session_token",

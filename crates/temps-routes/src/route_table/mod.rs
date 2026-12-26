@@ -2968,7 +2968,8 @@ impl RouteTableListener {
     /// `PgListener` and drained by the recv loop, so no change is missed.
     pub async fn start_listening(self: Arc<Self>) -> anyhow::Result<()> {
         // Create PostgreSQL listener using sqlx and subscribe BEFORE the load.
-        let pool = PgPool::connect(&self.database_url).await?;
+        let pool =
+            PgPool::connect_with(temps_database::postgres_options(&self.database_url)?).await?;
         let mut listener = PgListener::connect_with(&pool).await?;
 
         listener.listen("route_table_changes").await?;

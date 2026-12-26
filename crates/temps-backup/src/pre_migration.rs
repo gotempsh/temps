@@ -68,7 +68,7 @@ pub const PRE_MIGRATION_BACKUPS_KEPT: usize = 3;
 const DUMP_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// Bound on probing the Docker daemon before choosing the container path.
-const DOCKER_PING_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const DOCKER_PING_TIMEOUT: Duration = Duration::from_secs(5);
 
 const FILE_PREFIX: &str = "temps-pre-migration-";
 const DUMP_EXTENSION: &str = "dump";
@@ -77,14 +77,14 @@ const PARTIAL_SUFFIX: &str = ".partial";
 const ENGINE_LABEL: &str = "pre_migration";
 const MAX_STDERR_BYTES: usize = 4096;
 /// Where `pg_dump` writes inside the one-shot container.
-const CONTAINER_DUMP_PATH: &str = "/tmp/temps-pre-migration.dump";
+pub(crate) const CONTAINER_DUMP_PATH: &str = "/tmp/temps-pre-migration.dump";
 /// Label marking the one-shot `pg_dump` containers.
-const CONTAINER_KIND_LABEL: &str = "sh.temps.kind";
-const CONTAINER_KIND: &str = "pre-migration-backup";
+pub(crate) const CONTAINER_KIND_LABEL: &str = "sh.temps.kind";
+pub(crate) const CONTAINER_KIND: &str = "pre-migration-backup";
 /// Label recording which backup directory a container writes for, so the
 /// orphan cleanup never touches another installation's dump on a shared
 /// Docker daemon.
-const CONTAINER_DIR_LABEL: &str = "sh.temps.pre-migration-backup-dir";
+pub(crate) const CONTAINER_DIR_LABEL: &str = "sh.temps.pre-migration-backup-dir";
 /// Bound on finding and removing orphaned dump containers.
 const ORPHAN_CLEANUP_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -409,14 +409,14 @@ pub async fn create_pre_migration_backup(
 /// Connection details for `pg_dump`, with the password split out so it is
 /// passed through the environment instead of the command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct DumpConnection {
+pub(crate) struct DumpConnection {
     /// `postgresql://user@host:port/db?<libpq params>`, no password.
-    uri: String,
-    password: Option<String>,
+    pub(crate) uri: String,
+    pub(crate) password: Option<String>,
 }
 
 impl DumpConnection {
-    fn from_database_url(database_url: &str) -> Result<Self, PreMigrationBackupError> {
+    pub(crate) fn from_database_url(database_url: &str) -> Result<Self, PreMigrationBackupError> {
         let mut url = url::Url::parse(database_url).map_err(|error| {
             PreMigrationBackupError::InvalidDatabaseUrl {
                 reason: format!("not a valid URL: {error}"),
@@ -459,6 +459,10 @@ impl DumpConnection {
             url.set_query(None);
         } else {
             url.query_pairs_mut().clear().extend_pairs(kept);
+            // libpq reads a `+` as one, not as a space. One that was meant is
+            // `%2B` here.
+            let query = url.query().map(|query| query.replace('+', "%20"));
+            url.set_query(query.as_deref());
         }
         Ok(Self {
             uri: url.to_string(),
@@ -467,7 +471,7 @@ impl DumpConnection {
     }
 }
 
-fn prepare_directory(dir: &Path) -> Result<(), PreMigrationBackupError> {
+pub(crate) fn prepare_directory(dir: &Path) -> Result<(), PreMigrationBackupError> {
     std::fs::create_dir_all(dir).map_err(|source| PreMigrationBackupError::Directory {
         path: dir.to_path_buf(),
         source,
@@ -486,7 +490,7 @@ fn prepare_directory(dir: &Path) -> Result<(), PreMigrationBackupError> {
     Ok(())
 }
 
-fn acquire_backup_lock(dir: &Path) -> Result<std::fs::File, PreMigrationBackupError> {
+pub(crate) fn acquire_backup_lock(dir: &Path) -> Result<std::fs::File, PreMigrationBackupError> {
     let path = dir.join(".backup.lock");
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -648,7 +652,7 @@ struct OrphanCleanupReport {
 /// The value of [`CONTAINER_DIR_LABEL`] for a backup directory: its
 /// canonical path, so a relative path or a symlink to the same directory
 /// matches the label an earlier start wrote.
-fn backup_dir_identity(dir: &Path) -> String {
+pub(crate) fn backup_dir_identity(dir: &Path) -> String {
     std::fs::canonicalize(dir)
         .unwrap_or_else(|_| dir.to_path_buf())
         .display()
@@ -705,7 +709,7 @@ async fn cleanup_unless_locked(runtime: &dyn DumpContainerRuntime, dir: &Path) {
 
 /// [`remove_orphaned_containers`] against the local Docker daemon, for a
 /// caller that already holds the backup lock.
-async fn remove_orphaned_containers_locked(dir: &Path) {
+pub(crate) async fn remove_orphaned_containers_locked(dir: &Path) {
     match bollard::Docker::connect_with_local_defaults() {
         Ok(docker) => log_cleanup(dir, remove_orphaned_containers(&docker, dir).await),
         Err(source) => debug!(
@@ -805,7 +809,7 @@ fn log_cleanup(dir: &Path, outcome: Result<OrphanCleanupReport, OrphanCleanupErr
     }
 }
 
-fn restrict_file_permissions(path: &Path) {
+pub(crate) fn restrict_file_permissions(path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -819,7 +823,7 @@ fn restrict_file_permissions(path: &Path) {
     let _ = path;
 }
 
-async fn remove_quietly(path: &Path) {
+pub(crate) async fn remove_quietly(path: &Path) {
     if let Err(error) = tokio::fs::remove_file(path).await {
         if error.kind() != std::io::ErrorKind::NotFound {
             debug!(path = %path.display(), "Could not remove {}: {error}", path.display());
@@ -827,7 +831,9 @@ async fn remove_quietly(path: &Path) {
     }
 }
 
-async fn read_server_version_num(db: &DatabaseConnection) -> Result<i32, PreMigrationBackupError> {
+pub(crate) async fn read_server_version_num(
+    db: &DatabaseConnection,
+) -> Result<i32, PreMigrationBackupError> {
     let row = db
         .query_one(Statement::from_string(
             sea_orm::DatabaseBackend::Postgres,
@@ -843,7 +849,7 @@ async fn read_server_version_num(db: &DatabaseConnection) -> Result<i32, PreMigr
 }
 
 /// `180006` -> `18`.
-fn server_major(version_num: i32) -> u32 {
+pub(crate) fn server_major(version_num: i32) -> u32 {
     (version_num.max(0) / 10_000) as u32
 }
 
@@ -873,7 +879,7 @@ fn backup_file_stem(created_at: DateTime<Utc>, binary_version: &str) -> String {
 
 /// `pg_dump` arguments: custom format, no password prompt, telemetry tables
 /// schema-only.
-fn pg_dump_args(
+pub(crate) fn pg_dump_args(
     connection_uri: &str,
     output_path: &str,
     exclude_patterns: &[String],
@@ -894,7 +900,9 @@ fn pg_dump_args(
 
 /// A host `pg_dump` if one with a new-enough major is on `PATH`, otherwise
 /// Docker, otherwise an error explaining both.
-async fn choose_dump_method(server_major: u32) -> Result<DumpMethod, PreMigrationBackupError> {
+pub(crate) async fn choose_dump_method(
+    server_major: u32,
+) -> Result<DumpMethod, PreMigrationBackupError> {
     let host = match probe_host_tool("pg_dump").await {
         HostToolProbe::Found(HostTool { binary, major }) if major >= server_major => {
             return Ok(DumpMethod::HostPgDump { binary, major });
@@ -920,7 +928,7 @@ async fn choose_dump_method(server_major: u32) -> Result<DumpMethod, PreMigratio
     }
 }
 
-fn tail(bytes: &[u8]) -> String {
+pub(crate) fn tail(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let trimmed = text.trim();
     if trimmed.len() <= MAX_STDERR_BYTES {
@@ -933,7 +941,7 @@ fn tail(bytes: &[u8]) -> String {
     format!("...{}", &trimmed[start..])
 }
 
-async fn run_host_pg_dump(
+pub(crate) async fn run_host_pg_dump(
     binary: &Path,
     args: Vec<String>,
     password: Option<&str>,
@@ -980,7 +988,7 @@ async fn run_host_pg_dump(
 /// the Docker host, which is not this filesystem when Temps itself runs in a
 /// container (Compose) or behind a VM-backed daemon. The container is always
 /// removed, whatever happens.
-async fn run_docker_pg_dump(
+pub(crate) async fn run_docker_pg_dump(
     image: &str,
     args: Vec<String>,
     password: Option<&str>,
@@ -1278,6 +1286,15 @@ mod tests {
         assert_eq!(
             connection.uri,
             "postgres://temps@localhost/temps?sslmode=require"
+        );
+
+        let with_spaces = DumpConnection::from_database_url(
+            "postgres://temps@localhost/temps?options=-c%20search_path%3Da%2Bb",
+        )
+        .expect("valid url");
+        assert_eq!(
+            with_spaces.uri,
+            "postgres://temps@localhost/temps?options=-c%20search_path%3Da%2Bb"
         );
 
         let without_params =

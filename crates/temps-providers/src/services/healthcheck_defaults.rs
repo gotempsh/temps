@@ -8,8 +8,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use sqlx::postgres::PgListener;
-
 use serde::Serialize;
 use temps_config::{ConfigService, ConfigServiceError, ManagedServiceHealthcheckSettings};
 use temps_providers_core::externalsvc::recreate_guard::ManagedEngine;
@@ -332,7 +330,7 @@ impl HealthcheckDefaultsService {
     /// each service named until the connection is lost.
     async fn listen_for_registry_changes(&self, database_url: &str) {
         let retry_secs = LISTENER_RETRY.as_secs();
-        let mut listener = match PgListener::connect(database_url).await {
+        let mut listener = match temps_database::connect_listener(database_url).await {
             Ok(listener) => listener,
             Err(error) => {
                 warn!(

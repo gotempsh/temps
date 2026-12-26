@@ -229,7 +229,8 @@ impl DevTunnel {
             ));
         }
         self.encryption
-            .encrypt_with_aad(
+            .encrypt_for_with_aad(
+                temps_core::data_keys::KeyPurpose::EnvironmentSecrets,
                 &body,
                 format!("workflow-dev/{environment}/{id}/{part}").as_bytes(),
             )
@@ -394,6 +395,34 @@ impl ExecutorEndpoints for DevEndpoints {
 mod tests {
     use super::*;
     use crate::test_support::test_environment;
+
+    /// `workflow_dev_requests` refuses a longer text, and a value that names its
+    /// data key is longer than one that does not.
+    #[test]
+    fn the_largest_message_fits_its_column_with_a_data_key() {
+        const COLUMN_LIMIT: usize = 12_000_000;
+        use temps_core::data_keys::{DataKey, KeyId, KeyPurpose, KeyRing};
+        let encryption = EncryptionService::new("12345678901234567890123456789012").unwrap();
+        let mut ring = KeyRing::default();
+        let id = KeyId::generate().unwrap();
+        ring.insert(
+            id.clone(),
+            KeyPurpose::EnvironmentSecrets,
+            DataKey::generate().unwrap(),
+        );
+        ring.activate(KeyPurpose::EnvironmentSecrets, id);
+        encryption.install_data_keys(ring);
+        let sealed = encryption
+            .encrypt_for_with_aad(
+                KeyPurpose::EnvironmentSecrets,
+                &vec![b'a'; DEV_BODY_LIMIT],
+                b"workflow-dev",
+            )
+            .unwrap();
+        assert!(sealed.starts_with("tk1:"));
+        assert!(sealed.len() < COLUMN_LIMIT, "{}", sealed.len());
+    }
+
     #[tokio::test]
     async fn tunnel_is_scoped_encrypted_bounded_and_recovers_after_disconnect() {
         let Some(env) = test_environment("workflow development tunnel").await else {

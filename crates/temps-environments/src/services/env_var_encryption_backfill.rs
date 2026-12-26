@@ -337,7 +337,7 @@ impl EnvVarEncryptionBackfill {
 
         let encrypted = self
             .encryption_service
-            .encrypt_string(&value)
+            .encrypt_string_in("env_vars.value", &value)
             .map_err(RowError::Encrypt)?;
         let read_back = self
             .encryption_service

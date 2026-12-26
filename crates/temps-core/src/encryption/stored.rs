@@ -16,12 +16,18 @@
 //!   both fail;
 //! - the same file checks that every column can be addressed by primary key.
 //!
-//! When you add a column: seal it with `EncryptionService`, add it to
-//! [`ENCRYPTED_COLUMNS`], and the tests tell you what else is missing.
+//! When you add a column: add it to [`ENCRYPTED_COLUMNS`], seal it with
+//! [`EncryptionService::encrypt_in`](super::EncryptionService::encrypt_in), and
+//! the tests tell you what else is missing.
+//!
+//! A program outside core that has tables of its own adds their columns with
+//! [`register`]; whoever visits stored values goes through [`columns`].
 //!
 //! [`EncryptionService`]: super::EncryptionService
 
 use serde_json::Value;
+
+use super::keys::KeyPurpose;
 
 /// A column that holds sealed values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +36,103 @@ pub struct EncryptedColumn {
     pub column: &'static str,
     pub placement: Placement,
     pub binding: Binding,
+    /// Which data key seals it. A [`JsonField`] can differ.
+    pub purpose: KeyPurpose,
+}
+
+impl EncryptedColumn {
+    /// A column that is a sealed value, with the key for provider credentials.
+    pub const fn new(table: &'static str, column: &'static str) -> Self {
+        whole(table, column)
+    }
+
+    /// The same column, with the sealed value somewhere else in it.
+    pub const fn placed_at(self, placement: Placement) -> Self {
+        Self { placement, ..self }
+    }
+
+    /// The same column, sealed with the key for `purpose`.
+    pub const fn sealed_for(self, purpose: KeyPurpose) -> Self {
+        Self { purpose, ..self }
+    }
+
+    /// The same column, bound to a text of its owner ([`Binding::Row`]).
+    pub const fn bound_to(self, associated_data: &'static str) -> Self {
+        Self {
+            binding: Binding::Row(associated_data),
+            ..self
+        }
+    }
+
+    /// What a value in this column is sealed for: `<table>.<column>`, and in a
+    /// JSON document `/<path>` of its `field`. `None` for a value its owner binds
+    /// to more than that.
+    pub fn place(&self, field: Option<&JsonField>) -> Option<String> {
+        match self.binding {
+            Binding::KeyOnly => {}
+            Binding::ProjectKey | Binding::Row(_) => return None,
+        }
+        let section = field.and_then(|field| field.path.first());
+        Some(match section {
+            Some(section) => format!("{}.{}/{section}", self.table, self.column),
+            None => format!("{}.{}", self.table, self.column),
+        })
+    }
+
+    /// The places in this column, with the key each is sealed with.
+    fn places(&self) -> Vec<(String, KeyPurpose)> {
+        let fields = match self.placement {
+            Placement::Whole(_) | Placement::WhenTrue(_) => {
+                return self
+                    .place(None)
+                    .into_iter()
+                    .map(|place| (place, self.purpose))
+                    .collect()
+            }
+            Placement::Json(fields) => fields,
+        };
+        fields
+            .iter()
+            .filter_map(|field| {
+                let purpose = field.purpose.unwrap_or(self.purpose);
+                Some((self.place(Some(field))?, purpose))
+            })
+            .collect()
+    }
+
+    /// What keeps this entry from fitting the schema, where `type_of` gives the
+    /// type of a column of the same table.
+    pub fn misfit<'a>(&self, type_of: impl Fn(&str) -> Option<&'a str>) -> Option<String> {
+        let name = format!("{}.{}", self.table, self.column);
+        let holds_text = |data_type| matches!(data_type, "text" | "character varying");
+        let Some(data_type) = type_of(self.column) else {
+            return Some(format!("{name} is registered and does not exist"));
+        };
+        let fits = match self.placement {
+            Placement::Whole(_) => holds_text(data_type),
+            Placement::Json(_) => matches!(data_type, "json" | "jsonb"),
+            Placement::WhenTrue(flag) => holds_text(data_type) && type_of(flag) == Some("boolean"),
+        };
+        if !fits {
+            return Some(format!(
+                "{name} is {data_type}, which does not fit {:?}",
+                self.placement
+            ));
+        }
+        matches!(self.binding, Binding::Row(data) if data.is_empty())
+            .then(|| format!("{name} does not say what it is bound to"))
+    }
+
+    /// The purposes of the values in this column.
+    pub fn purposes(&self) -> Vec<KeyPurpose> {
+        match self.placement {
+            Placement::Whole(_) | Placement::WhenTrue(_) => vec![self.purpose],
+            Placement::Json(fields) => fields
+                .iter()
+                .map(|field| field.purpose.unwrap_or(self.purpose))
+                .collect(),
+        }
+    }
 }
 
 /// Where in the column the sealed value is.
@@ -65,6 +168,8 @@ pub struct JsonField {
     /// empty path for the document itself.
     pub path: &'static [&'static str],
     pub form: Form,
+    /// Which data key seals it, when that is not the column's.
+    pub purpose: Option<KeyPurpose>,
 }
 
 /// Matches every key of an object in [`JsonField::path`].
@@ -75,8 +180,16 @@ pub const ANY_KEY: &str = "*";
 pub enum Binding {
     /// Only the key is needed to open it.
     KeyOnly,
+    /// A project's data key, bound to the row's `project_id` and `id`
+    /// ([`super::project_keys::project_key_binding`]).
+    ProjectKey,
     /// Sealed with associated data its owner computes from the row
-    /// (`encrypt_with_aad`): only the owning crate can open or replace it.
+    /// (`encrypt_with_aad`): only the owning crate replaces it. This is an SQL
+    /// expression over the row that gives the same text, to try whether a value
+    /// opens. A test in the owning crate compares the two.
+    ///
+    /// A value starting with `pk1:` is sealed with its project's key
+    /// (`workflow_project_keys`) instead, with the same associated data.
     Row(&'static str),
 }
 
@@ -86,6 +199,7 @@ const fn whole(table: &'static str, column: &'static str) -> EncryptedColumn {
         column,
         placement: Placement::Whole(Form::Sealed),
         binding: Binding::KeyOnly,
+        purpose: KeyPurpose::ProviderCredentials,
     }
 }
 
@@ -99,6 +213,7 @@ const fn placed(
         column,
         placement,
         binding: Binding::KeyOnly,
+        purpose: KeyPurpose::ProviderCredentials,
     }
 }
 
@@ -112,6 +227,7 @@ const fn bound(
         column,
         placement: Placement::Whole(Form::Sealed),
         binding: Binding::Row(associated_data),
+        purpose: KeyPurpose::EnvironmentSecrets,
     }
 }
 
@@ -119,23 +235,65 @@ const fn field(path: &'static [&'static str]) -> JsonField {
     JsonField {
         path,
         form: Form::Sealed,
+        purpose: None,
     }
 }
 
 const AGENT_CONFIG: Placement = Placement::Json(&[JsonField {
     path: &[],
     form: Form::Marked("temps-encrypted-agent-config-v1:"),
+    purpose: None,
 }]);
 
-const WORKFLOW_PAYLOAD: &str = "run, step and field of the payload; a value starting with `pk1:` \
-                                is sealed with its project's key (`workflow_project_keys`) instead";
+/// What a run's own payload is bound to (`temps_workflows::payload`).
+macro_rules! of_run {
+    ($field:literal) => {
+        concat!(
+            "'temps-workflows/v1|project:' || workflow_runs.project_id || '|environment:' || \
+             workflow_runs.environment_id || '|run:' || workflow_runs.id || '|",
+            $field,
+            "'"
+        )
+    };
+}
 
-const WORKFLOW_DEV_MESSAGE: &str = "environment, request and direction of the message";
+/// What a step's payload is bound to.
+macro_rules! of_step {
+    ($field:literal) => {
+        concat!(
+            "(SELECT 'temps-workflows/v1|project:' || r.project_id || '|environment:' || \
+             r.environment_id || '|run:' || r.id FROM workflow_runs r \
+             WHERE r.id = workflow_steps.run_id) || '|step-' || workflow_steps.sequence || '-",
+            $field,
+            "'"
+        )
+    };
+}
+
+/// An event has no run, and its name and key are bound with their lengths.
+const OF_EVENT: &str = "'temps-workflows/v1|project:' || workflow_events.project_id || \
+     '|environment:' || workflow_events.environment_id || \
+     '|run:00000000-0000-0000-0000-000000000000|event|' || octet_length(workflow_events.name) || \
+     ':' || workflow_events.name || '|' || octet_length(workflow_events.event_key) || ':' || \
+     workflow_events.event_key";
+
+/// What a message of a development session is bound to
+/// (`temps_workflows::dev`).
+macro_rules! of_dev_message {
+    ($part:literal) => {
+        concat!(
+            "(SELECT 'workflow-dev/' || s.environment_id FROM workflow_dev_sessions s \
+             WHERE s.id = workflow_dev_requests.session_id) || '/' || workflow_dev_requests.id || '/",
+            $part,
+            "'"
+        )
+    };
+}
 
 /// Every encrypted column, by table.
 pub const ENCRYPTED_COLUMNS: &[EncryptedColumn] = &[
     whole("access_services", "credential_encrypted"),
-    whole("agent_secrets", "encrypted_value"),
+    whole("agent_secrets", "encrypted_value").sealed_for(KeyPurpose::EnvironmentSecrets),
     whole("ai_gateway_objects", "byok_key_encrypted"),
     placed(
         "ai_pending_actions",
@@ -164,16 +322,18 @@ pub const ENCRYPTED_COLUMNS: &[EncryptedColumn] = &[
             field(&["remote_environment_variables_encrypted"]),
             field(&["secrets_encrypted"]),
         ]),
-    ),
+    )
+    .sealed_for(KeyPurpose::EnvironmentSecrets),
     whole("deployment_tokens", "encrypted_token"),
     whole("dns_providers", "credentials"),
-    whole("domains", "private_key"),
+    whole("domains", "private_key").sealed_for(KeyPurpose::Certificates),
     whole("email_providers", "credentials"),
-    placed("env_vars", "value", Placement::WhenTrue("is_encrypted")),
+    placed("env_vars", "value", Placement::WhenTrue("is_encrypted"))
+        .sealed_for(KeyPurpose::EnvironmentSecrets),
     whole("environment_postgres_logins", "password_encrypted"),
-    whole("external_service_tls", "private_key_encrypted"),
+    whole("external_service_tls", "private_key_encrypted").sealed_for(KeyPurpose::Certificates),
     whole("external_services", "config"),
-    whole("gate_keys", "private_key_encrypted"),
+    whole("gate_keys", "private_key_encrypted").sealed_for(KeyPurpose::NodeCredentials),
     whole("git_provider_connections", "access_token"),
     whole("git_provider_connections", "refresh_token"),
     // A sealed and a plain token are both read.
@@ -183,6 +343,7 @@ pub const ENCRYPTED_COLUMNS: &[EncryptedColumn] = &[
         Placement::Json(&[JsonField {
             path: &["token"],
             form: Form::SealedOrPlain,
+            purpose: None,
         }]),
     ),
     placed(
@@ -201,16 +362,17 @@ pub const ENCRYPTED_COLUMNS: &[EncryptedColumn] = &[
     whole(
         "managed_service_certificate_authorities",
         "private_key_encrypted",
-    ),
-    whole("node_pairings", "secret_encrypted"),
-    whole("nodes", "token_encrypted"),
+    )
+    .sealed_for(KeyPurpose::Certificates),
+    whole("node_pairings", "secret_encrypted").sealed_for(KeyPurpose::NodeCredentials),
+    whole("nodes", "token_encrypted").sealed_for(KeyPurpose::NodeCredentials),
     whole("notification_providers", "config"),
     whole("oidc_providers", "client_secret_encrypted"),
     whole("project_agents", "api_key_encrypted"),
     placed("project_agents", "mcp_servers_config", AGENT_CONFIG),
     placed("project_agents", "tools_config", AGENT_CONFIG),
     whole("project_dsns", "forward_dsn_encrypted"),
-    whole("project_group_env_vars", "value"),
+    whole("project_group_env_vars", "value").sealed_for(KeyPurpose::EnvironmentSecrets),
     placed(
         "project_mcp_definitions",
         "config",
@@ -218,10 +380,18 @@ pub const ENCRYPTED_COLUMNS: &[EncryptedColumn] = &[
             JsonField {
                 path: &["env", ANY_KEY],
                 form: Form::Marked("temps-encrypted-v1:"),
+                purpose: None,
             },
             JsonField {
                 path: &["headers", ANY_KEY],
                 form: Form::Marked("temps-encrypted-v1:"),
+                purpose: None,
+            },
+            // It can carry a token in its query.
+            JsonField {
+                path: &["url"],
+                form: Form::Marked("temps-encrypted-v1:"),
+                purpose: None,
             },
         ]),
     ),
@@ -237,10 +407,12 @@ pub const ENCRYPTED_COLUMNS: &[EncryptedColumn] = &[
     whole("s3_sources", "access_key_id"),
     whole("s3_sources", "secret_key"),
     whole("s3_sources", "session_token"),
-    whole("sandbox_access_authorities", "ca_key_encrypted"),
-    whole("sandbox_access_authorities", "session_key_encrypted"),
-    whole("sandbox_access_authorities", "snapshot_key_encrypted"),
-    whole("secrets", "value"),
+    whole("sandbox_access_authorities", "ca_key_encrypted").sealed_for(KeyPurpose::Certificates),
+    whole("sandbox_access_authorities", "session_key_encrypted")
+        .sealed_for(KeyPurpose::Certificates),
+    whole("sandbox_access_authorities", "snapshot_key_encrypted")
+        .sealed_for(KeyPurpose::Certificates),
+    whole("secrets", "value").sealed_for(KeyPurpose::EnvironmentSecrets),
     placed(
         "settings",
         "data",
@@ -253,7 +425,11 @@ pub const ENCRYPTED_COLUMNS: &[EncryptedColumn] = &[
                 "credentials_encrypted",
             ]),
             field(&["geo", "maxmind_license_key_encrypted"]),
-            field(&["multi_node", "cluster_ca_key_encrypted"]),
+            JsonField {
+                path: &["multi_node", "cluster_ca_key_encrypted"],
+                form: Form::Sealed,
+                purpose: Some(KeyPurpose::Certificates),
+            },
             field(&["otel_ingest", "s3_archive", "access_key_encrypted"]),
             field(&["otel_ingest", "s3_archive", "secret_key_encrypted"]),
         ]),
@@ -262,8 +438,8 @@ pub const ENCRYPTED_COLUMNS: &[EncryptedColumn] = &[
     whole("stateless_control_plane", "secret_verifier"),
     whole("status_monitors", "request_encrypted"),
     whole("status_page_webhooks", "secret_encrypted"),
-    whole("template_instantiations", "secrets"),
-    whole("tls_acme_certificates", "private_key"),
+    whole("template_instantiations", "secrets").sealed_for(KeyPurpose::EnvironmentSecrets),
+    whole("tls_acme_certificates", "private_key").sealed_for(KeyPurpose::Certificates),
     placed(
         "users",
         "mfa_secret",
@@ -273,27 +449,133 @@ pub const ENCRYPTED_COLUMNS: &[EncryptedColumn] = &[
     bound(
         "workflow_dev_requests",
         "request_encrypted",
-        WORKFLOW_DEV_MESSAGE,
+        of_dev_message!("request"),
     ),
     bound(
         "workflow_dev_requests",
         "response_encrypted",
-        WORKFLOW_DEV_MESSAGE,
+        of_dev_message!("response"),
     ),
-    bound("workflow_events", "payload_encrypted", WORKFLOW_PAYLOAD),
-    bound(
-        "workflow_project_keys",
-        "wrapped_key",
-        "project and id of the key",
-    ),
-    bound("workflow_runs", "error_encrypted", WORKFLOW_PAYLOAD),
-    bound("workflow_runs", "input_encrypted", WORKFLOW_PAYLOAD),
-    bound("workflow_runs", "output_encrypted", WORKFLOW_PAYLOAD),
-    bound("workflow_steps", "error_encrypted", WORKFLOW_PAYLOAD),
-    bound("workflow_steps", "result_encrypted", WORKFLOW_PAYLOAD),
+    bound("workflow_events", "payload_encrypted", OF_EVENT),
+    EncryptedColumn {
+        table: "workflow_project_keys",
+        column: "wrapped_key",
+        placement: Placement::Whole(Form::Sealed),
+        binding: Binding::ProjectKey,
+        purpose: KeyPurpose::EnvironmentSecrets,
+    },
+    bound("workflow_runs", "error_encrypted", of_run!("error")),
+    bound("workflow_runs", "input_encrypted", of_run!("input")),
+    bound("workflow_runs", "output_encrypted", of_run!("output")),
+    bound("workflow_steps", "error_encrypted", of_step!("error")),
+    bound("workflow_steps", "result_encrypted", of_step!("result")),
     // Written by releases before previews had their own access page.
     whole("workspace_sessions", "preview_password_encrypted"),
 ];
+
+/// Columns programs outside core have added.
+static ADDED: std::sync::RwLock<Vec<&'static EncryptedColumn>> = std::sync::RwLock::new(Vec::new());
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RegisterColumnError {
+    #[error("{table}.{column} is already registered as an encrypted column")]
+    Duplicate {
+        table: &'static str,
+        column: &'static str,
+    },
+    #[error(
+        "{table}.{column} cannot be registered as an encrypted column: names have lowercase \
+         letters, digits and underscores"
+    )]
+    InvalidName {
+        table: &'static str,
+        column: &'static str,
+    },
+    #[error(
+        "{table}.{column} cannot be registered as an encrypted column: only a value that is a \
+         whole column can be bound to a text of its own, and the data keys of projects belong to \
+         core"
+    )]
+    UnsupportedBinding {
+        table: &'static str,
+        column: &'static str,
+    },
+}
+
+/// Add the encrypted columns of tables core does not know. A program does this
+/// before it runs a command, as for a key provider: the columns are visited
+/// before plugins exist. All of `columns` are added, or none.
+///
+/// A column that is not registered is not sealed again. Temps looks for such
+/// columns, and does not report its work as finished when it finds one.
+pub fn register(columns: &'static [EncryptedColumn]) -> Result<(), RegisterColumnError> {
+    let is_name = |name: &str| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    };
+    let mut added = ADDED
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut known: std::collections::BTreeSet<(&str, &str)> = ENCRYPTED_COLUMNS
+        .iter()
+        .chain(added.iter().copied())
+        .map(|entry| (entry.table, entry.column))
+        .collect();
+    for entry in columns {
+        let EncryptedColumn { table, column, .. } = *entry;
+        if !is_name(table) || !is_name(column) {
+            return Err(RegisterColumnError::InvalidName { table, column });
+        }
+        let supported = match entry.binding {
+            Binding::KeyOnly => true,
+            Binding::Row(_) => matches!(entry.placement, Placement::Whole(_)),
+            Binding::ProjectKey => false,
+        };
+        if !supported {
+            return Err(RegisterColumnError::UnsupportedBinding { table, column });
+        }
+        if !known.insert((table, column)) {
+            return Err(RegisterColumnError::Duplicate { table, column });
+        }
+    }
+    added.extend(columns);
+    Ok(())
+}
+
+/// Every column with values [`EncryptionService`](super::EncryptionService)
+/// sealed: core's, and those programs outside it added.
+pub fn columns() -> Vec<&'static EncryptedColumn> {
+    let added = ADDED
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ENCRYPTED_COLUMNS
+        .iter()
+        .chain(added.iter().copied())
+        .collect()
+}
+
+/// The key a value for `place` is sealed with.
+pub(super) fn purpose_of(place: &str) -> Option<KeyPurpose> {
+    static CORE: std::sync::LazyLock<std::collections::HashMap<String, KeyPurpose>> =
+        std::sync::LazyLock::new(|| {
+            ENCRYPTED_COLUMNS
+                .iter()
+                .flat_map(EncryptedColumn::places)
+                .collect()
+        });
+    if let Some(purpose) = CORE.get(place) {
+        return Some(*purpose);
+    }
+    ADDED
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .flat_map(|column| column.places())
+        .find(|(known, _)| known == place)
+        .map(|(_, purpose)| purpose)
+}
 
 /// Sealed values kept outside the database, which a list of columns cannot
 /// cover.
@@ -482,6 +764,78 @@ mod tests {
     }
 
     #[test]
+    fn every_place_has_one_key_and_a_name_that_can_stand_in_a_value() {
+        let mut seen = BTreeSet::new();
+        for column in ENCRYPTED_COLUMNS {
+            for (place, purpose) in column.places() {
+                assert!(
+                    place.bytes().all(|byte| byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || b"_./".contains(&byte)),
+                    "{place}"
+                );
+                assert_eq!(purpose_of(&place), Some(purpose), "{place}");
+                // Two fields of one section share its place.
+                seen.insert(place);
+            }
+        }
+        assert!(seen.contains("s3_sources.secret_key"));
+        assert!(seen.contains("settings.data/agent_sandbox"));
+        assert_eq!(
+            purpose_of("settings.data/multi_node"),
+            Some(KeyPurpose::Certificates)
+        );
+        // A value bound to its row needs no place.
+        assert_eq!(purpose_of("workflow_runs.input_encrypted"), None);
+    }
+
+    #[test]
+    fn a_program_adds_its_own_columns_once() {
+        const OWN: &[EncryptedColumn] = &[
+            EncryptedColumn::new("outside_vaults", "token_encrypted"),
+            EncryptedColumn::new("outside_vaults", "options")
+                .placed_at(Placement::Json(&[field(&["login", "password"])]))
+                .sealed_for(KeyPurpose::EnvironmentSecrets),
+            EncryptedColumn::new("outside_vaults", "note").bound_to("'note:' || id"),
+        ];
+        assert_eq!(register(OWN), Ok(()));
+        assert_eq!(columns().len(), ENCRYPTED_COLUMNS.len() + OWN.len());
+        assert_eq!(
+            purpose_of("outside_vaults.options/login"),
+            Some(KeyPurpose::EnvironmentSecrets)
+        );
+        assert_eq!(
+            purpose_of("outside_vaults.token_encrypted"),
+            Some(KeyPurpose::ProviderCredentials)
+        );
+
+        const TWICE: &[EncryptedColumn] = &[
+            EncryptedColumn::new("outside_vaults", "new"),
+            EncryptedColumn::new("s3_sources", "secret_key"),
+        ];
+        assert!(matches!(
+            register(TWICE),
+            Err(RegisterColumnError::Duplicate {
+                table: "s3_sources",
+                ..
+            })
+        ));
+        const NAMES: &[EncryptedColumn] = &[EncryptedColumn::new("outside_vaults", "a:b")];
+        assert!(matches!(
+            register(NAMES),
+            Err(RegisterColumnError::InvalidName { .. })
+        ));
+        const BOUND: &[EncryptedColumn] = &[EncryptedColumn::new("outside_vaults", "document")
+            .placed_at(Placement::Json(&[field(&["x"])]))
+            .bound_to("'x'")];
+        assert!(matches!(
+            register(BOUND),
+            Err(RegisterColumnError::UnsupportedBinding { .. })
+        ));
+        assert_eq!(columns().len(), ENCRYPTED_COLUMNS.len() + OWN.len());
+    }
+
+    #[test]
     fn a_json_field_finds_every_value_it_names() {
         let settings = serde_json::json!({
             "agent_sandbox": { "providers": {
@@ -511,12 +865,14 @@ mod tests {
         let env = JsonField {
             path: &["env", ANY_KEY],
             form: Form::Marked("temps-encrypted-v1:"),
+            purpose: None,
         };
         assert_eq!(env.sealed(&config), ["sealed"]);
 
         let whole_document = JsonField {
             path: &[],
             form: Form::Marked("temps-encrypted-agent-config-v1:"),
+            purpose: None,
         };
         let sealed = serde_json::json!("temps-encrypted-agent-config-v1:sealed");
         assert_eq!(whole_document.sealed(&sealed), ["sealed"]);

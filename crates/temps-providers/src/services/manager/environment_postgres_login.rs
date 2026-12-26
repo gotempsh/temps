@@ -518,7 +518,7 @@ impl ExternalServiceManager {
         let password = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let password_encrypted = self
             .encryption_service
-            .encrypt_string(&password)
+            .encrypt_string_in("environment_postgres_logins.password_encrypted", &password)
             .map_err(|error| failed(error.to_string()))?;
         logins::Entity::insert(logins::ActiveModel {
             id: Set(Uuid::new_v4()),

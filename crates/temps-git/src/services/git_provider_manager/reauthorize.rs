@@ -156,9 +156,17 @@ impl GitProviderManager {
         credentials: OAuthCredentials,
     ) -> Result<git_provider_connections::Model, GitProviderManagerError> {
         verify_account(&connection, &credentials)?;
-        let access = self.encrypt_string(&credentials.access_token).await?;
+        let access = self
+            .encrypt_string_in(
+                "git_provider_connections.access_token",
+                &credentials.access_token,
+            )
+            .await?;
         let refresh = match credentials.refresh_token {
-            Some(token) => Some(self.encrypt_string(&token).await?),
+            Some(token) => Some(
+                self.encrypt_string_in("git_provider_connections.refresh_token", &token)
+                    .await?,
+            ),
             None => None,
         };
         let now = chrono::Utc::now();

@@ -231,7 +231,11 @@ impl PayloadCodec {
                 format!("pk1:{}:{encrypted}", key.id)
             } else {
                 self.encryption
-                    .encrypt_with_aad(&plaintext, &scope.associated_data(field))
+                    .encrypt_for_with_aad(
+                        temps_core::data_keys::KeyPurpose::EnvironmentSecrets,
+                        &plaintext,
+                        &scope.associated_data(field),
+                    )
                     .map_err(|source| WorkflowError::Encryption {
                         run_id: scope.run_id,
                         field: field.label(),

@@ -1133,11 +1133,13 @@ async fn store_agent_token(
     metadata: &RequestMetadata,
     token: &str,
 ) -> Result<(), Problem> {
-    let encrypted = encryption_service.encrypt_string(token).map_err(|e| {
-        Problem::from(AgentError::EncryptionError {
-            message: format!("Failed to encrypt token: {}", e),
-        })
-    })?;
+    let encrypted = encryption_service
+        .encrypt_string_in("settings.data/agent_sandbox", token)
+        .map_err(|e| {
+            Problem::from(AgentError::EncryptionError {
+                message: format!("Failed to encrypt token: {}", e),
+            })
+        })?;
     platform_config_service
         .set_legacy_agent_token(encrypted)
         .await

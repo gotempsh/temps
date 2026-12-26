@@ -373,14 +373,14 @@ impl CookielessIdentity {
     /// both then read that one back.
     async fn load_or_create(&self, day: NaiveDate) -> Result<DailySalt, CookielessIdentityError> {
         let fresh: [u8; SALT_BYTES] = rand::random();
-        let sealed =
-            self.encryption
-                .encrypt(&fresh)
-                .map_err(|e| CookielessIdentityError::Crypto {
-                    day,
-                    operation: "encrypted",
-                    reason: e.to_string(),
-                })?;
+        let sealed = self
+            .encryption
+            .encrypt_in("analytics_identity_salts.salt", &fresh)
+            .map_err(|e| CookielessIdentityError::Crypto {
+                day,
+                operation: "encrypted",
+                reason: e.to_string(),
+            })?;
         let db_error = |operation| {
             move |source| CookielessIdentityError::Database {
                 day,

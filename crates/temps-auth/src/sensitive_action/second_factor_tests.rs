@@ -6,8 +6,8 @@
 //! approvals.
 
 use super::tests::{
-    authorizer_with_both, authorizer_with_rule, browser_principal, every_principal,
-    second_person_actions,
+    authorizer_with_both, authorizer_with_rule, authorizer_with_sessions, browser_principal,
+    every_principal, second_person_actions,
 };
 use super::*;
 use sea_orm::{DatabaseBackend, MockDatabase};
@@ -25,6 +25,61 @@ async fn ask(
         authorizer_with_rule(rule, 1)
     };
     authorizer.authorize(action, principal).await.unwrap()
+}
+
+/// Neither sealing with data keys nor giving up stored secrets can be undone.
+/// Without any rule turned on, both are for a person who shows a second factor, and
+/// never for a key or a token.
+#[tokio::test]
+async fn stored_secrets_are_changed_by_a_person_with_a_second_factor_only() {
+    for action in [
+        SensitiveAction::UseDataKeys,
+        SensitiveAction::GiveUpUnreadableSecrets,
+    ] {
+        a_person_with_a_second_factor_only(action).await;
+    }
+}
+
+async fn a_person_with_a_second_factor_only(action: SensitiveAction) {
+    for principal in every_principal() {
+        let decision = authorizer_with_sessions(vec![])
+            .authorize(&action, &principal)
+            .await
+            .unwrap();
+        match &principal {
+            SensitiveActionPrincipal::UserSession { mfa_enabled, .. } => {
+                assert!(
+                    !matches!(decision, SensitiveActionDecision::Allow),
+                    "{principal:?}"
+                );
+                if !mfa_enabled {
+                    assert_eq!(
+                        decision,
+                        SensitiveActionDecision::RequireVerification {
+                            mfa_setup_required: true
+                        }
+                    );
+                }
+            }
+            SensitiveActionPrincipal::ApiKey { .. }
+            | SensitiveActionPrincipal::CliToken { .. }
+            | SensitiveActionPrincipal::DeploymentToken { .. }
+            | SensitiveActionPrincipal::Unattended { .. } => assert!(
+                matches!(decision, SensitiveActionDecision::Deny { .. }),
+                "{principal:?}: {decision:?}"
+            ),
+        }
+    }
+    let unenrolled = authorizer_with_sessions(vec![])
+        .authorize(&action, &browser_principal(false))
+        .await
+        .unwrap();
+    assert_eq!(
+        unenrolled,
+        SensitiveActionDecision::RequireVerification {
+            mfa_setup_required: true
+        }
+    );
 }
 
 /// With the rule on, a user without a second factor sets one up first.

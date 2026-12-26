@@ -21,6 +21,7 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 - [`settings refresh-routes`](#settings-refresh-routes)
 - [`settings weekly-digest`](#settings-weekly-digest)
 - [`settings outbound`](#settings-outbound)
+- [`settings stored-secrets`](#settings-stored-secrets)
 - [`settings unenforced-rules`](#settings-unenforced-rules)
 - [`settings onboarding`](#settings-onboarding)
 - [`settings oidc`](#settings-oidc)
@@ -46,6 +47,7 @@ Manage platform settings
 - `refresh-routes` - Rebuild the proxy route table now instead of waiting for the next change
 - `weekly-digest` - Generate and send the weekly digest now
 - `outbound` - List every address this server contacts and what stops it, or make the server private
+- `stored-secrets` - Show what protects the stored secrets, or check that every one opens
 - `unenforced-rules` - List rules that are set on this server while the plugin that enforces them is not running
 - `onboarding` - Onboarding commands
 - `oidc` - Oidc commands
@@ -270,6 +272,17 @@ List every address this server contacts and what stops it, or make the server pr
 | `--public` | Allow them again | - | No |
 | `--public-address <ip>` | Address DNS records should point at, instead of asking a third party | - | No |
 | `--clear-public-address` | Forget the address | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `settings stored-secrets`
+
+Show what protects the stored secrets, or check that every one opens
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--check` | Open every stored secret and change nothing | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `settings unenforced-rules`
