@@ -59,6 +59,7 @@ pub async fn store_new_installation_rules(
         Err(StoreSettingsError::Refused(refusal)) => {
             attempt.rollback().await?;
             tracing::warn!(
+                user_id = first_account,
                 %refusal,
                 "The new installation starts without an idle limit and second factor rule"
             );

@@ -258,12 +258,44 @@ async fn restore_administrator(
         )
         .await;
     }
+    start_second_factor_rule(db, audit, user.id).await;
     Ok(RestoredAdministrator {
         user_id: user.id,
         email,
         undeleted,
         admin_role_granted,
     })
+}
+
+/// The second factor rule of a new installation waits for an administrator who
+/// has one, which may be who just came back. They are back either way, and the
+/// next sign-in with a second factor tries again.
+async fn start_second_factor_rule(db: &DatabaseConnection, audit: &dyn AuditLogger, user_id: i32) {
+    match temps_config::turn_on_awaited_second_factor_rule(db).await {
+        Ok(false) => {}
+        Ok(true) => {
+            info!(
+                user_id,
+                "An administrator has a second factor: it is now required before sensitive actions"
+            );
+            record(
+                audit,
+                HostRecoveryAudit {
+                    operation: "SECOND_FACTOR_RULE_TURNED_ON",
+                    source: "temps restore-admin",
+                    target_user_id: Some(user_id),
+                    undeleted: None,
+                    admin_role_granted: None,
+                },
+            )
+            .await;
+        }
+        Err(error) => error!(
+            user_id,
+            %error,
+            "Failed to turn on the second factor rule that waits for an administrator"
+        ),
+    }
 }
 
 fn connect(
@@ -491,6 +523,63 @@ mod tests {
             .unwrap();
         assert!(!again.undeleted && !again.admin_role_granted);
         assert_eq!(audit.operations(), ["ADMIN_RESTORED_FROM_HOST"]);
+    }
+
+    /// The rule of a new installation starts with the first administrator who
+    /// has a second factor, also when they are brought back on the host.
+    #[tokio::test]
+    async fn an_administrator_with_a_second_factor_starts_the_rule_that_waits() {
+        let Some(test_db) = test_db().await else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        admin_role(db).await;
+        let now = Utc::now();
+        temps_entities::settings::ActiveModel {
+            id: Set(1),
+            data: Set(serde_json::json!({ "second_factor_awaits_administrator": true })),
+            created_at: Set(now),
+            updated_at: Set(now),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        let rule = || async {
+            let row = temps_entities::settings::Entity::find_by_id(1)
+                .one(db)
+                .await
+                .unwrap()
+                .unwrap();
+            row.data["require_mfa_for_sensitive_actions"] == true
+        };
+        let audit = Recorded::default();
+        let without = account(db, "without@example.com".to_string(), None).await;
+        restore_administrator(db, &audit, Account::Id(without))
+            .await
+            .unwrap();
+        assert!(!rule().await);
+
+        let with = account(db, "with@example.com".to_string(), None).await;
+        users::ActiveModel {
+            id: Set(with),
+            mfa_enabled: Set(true),
+            ..Default::default()
+        }
+        .update(db)
+        .await
+        .unwrap();
+        restore_administrator(db, &audit, Account::Id(with))
+            .await
+            .unwrap();
+        assert!(rule().await);
+        assert_eq!(
+            audit.operations(),
+            [
+                "ADMIN_RESTORED_FROM_HOST",
+                "ADMIN_RESTORED_FROM_HOST",
+                "SECOND_FACTOR_RULE_TURNED_ON"
+            ]
+        );
     }
 
     #[tokio::test]
