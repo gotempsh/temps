@@ -693,6 +693,81 @@ async fn settings_need_repository_read_where_incidents_copy_the_repository() {
         .expect("turn off");
 }
 
+/// A resume that lands while other settings are being saved counts: the save
+/// is held to what an active policy needs.
+#[tokio::test]
+async fn a_save_during_a_resume_is_held_to_what_an_active_policy_needs() {
+    let Some(fixture) =
+        Fixture::new("a_save_during_a_resume_is_held_to_what_an_active_policy_needs").await
+    else {
+        return;
+    };
+    let connection_id = fixture.git_connection().await;
+    fixture
+        .change_project(|project| project.git_provider_connection_id = Set(Some(connection_id)))
+        .await;
+    fixture.turn_on(fixture.signed_in()).await;
+    fixture
+        .service
+        .set_paused(fixture.project_id, fixture.signed_in(), true)
+        .await
+        .expect("pause");
+    let key = fixture.key(&RUNS_INCIDENTS).await;
+
+    // The resume is written but not committed when the save begins.
+    let resume = fixture.db.begin().await.expect("begin the resume");
+    project_autofix_settings::ActiveModel {
+        project_id: Set(fixture.project_id),
+        paused: Set(false),
+        ..Default::default()
+    }
+    .update(&resume)
+    .await
+    .expect("resume");
+    let resuming: i32 = resume
+        .query_one(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT pg_backend_pid() AS pid",
+        ))
+        .await
+        .expect("read the backend")
+        .expect("a backend")
+        .try_get("", "pid")
+        .expect("its pid");
+    let save = tokio::spawn({
+        let service = fixture.service.clone();
+        let project_id = fixture.project_id;
+        let mut request = settings(None);
+        request.test_command = Some("npm test".into());
+        async move { service.update_settings(project_id, key, request).await }
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let waiting = fixture
+            .db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT 1 AS waiting FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+                [resuming.into()],
+            ))
+            .await
+            .expect("read what waits");
+        if waiting.is_some() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the save never waited");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    resume.commit().await.expect("commit the resume");
+
+    let error = refusal(save.await.expect("the save ran"));
+    assert!(error.contains("git_repositories:read"), "{error}");
+    let row = fixture.settings_row().await;
+    assert!(!row.paused, "the resume stands");
+    assert_eq!(settings_owner(&row), Some(fixture.signed_in()));
+    assert_eq!(row.test_command, None);
+}
+
 /// A project that takes any kind of deployment is held to what its latest
 /// production deployment came from.
 #[tokio::test]

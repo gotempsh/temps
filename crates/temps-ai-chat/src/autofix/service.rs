@@ -21,6 +21,7 @@ use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection,
     EntityTrait, Order, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, Statement,
+    TransactionTrait,
 };
 use temps_auth::context::AuthContext;
 use temps_auth::permissions::Permission;
@@ -324,7 +325,20 @@ impl AutofixService {
             }
         }
 
-        let existing = self.settings_row(project_id).await?;
+        // Whether the owner may start incidents is settled first, on its own
+        // connections. Whether this write starts any is decided on the locked
+        // row, so a resume or a mode change that lands in between counts.
+        let may_start = self.may_start_incidents(&project, &owner).await;
+        let txn = self
+            .db
+            .begin()
+            .await
+            .map_err(AutofixError::db("starting the autofix settings change"))?;
+        let existing = project_autofix_settings::Entity::find_by_id(project_id)
+            .lock_exclusive()
+            .one(&txn)
+            .await
+            .map_err(AutofixError::db("reading the project's autofix settings"))?;
         let starts_incidents = {
             let mode = request
                 .mode
@@ -334,9 +348,7 @@ impl AutofixService {
             mode.is_some_and(|mode| mode != "off") && !paused
         };
         if starts_incidents {
-            let auth = self.owner_authorization(project_id, &owner).await?;
-            self.require_repository_read(&project, &owner, &auth)
-                .await?;
+            may_start?;
         }
         let now = Utc::now();
         let clear = |value: Option<String>, current: Option<String>| match value {
@@ -370,7 +382,7 @@ impl AutofixService {
                 active.owner_access_recorded = Set(true);
                 active.updated_at = Set(now);
                 active
-                    .update(self.db.as_ref())
+                    .update(&txn)
                     .await
                     .map_err(AutofixError::db("updating the project's autofix settings"))?
             }
@@ -393,22 +405,26 @@ impl AutofixService {
                 created_at: Set(now),
                 updated_at: Set(now),
             }
-            .insert(self.db.as_ref())
+            .insert(&txn)
             .await
             .map_err(AutofixError::db("creating the project's autofix settings"))?,
         };
+        txn.commit()
+            .await
+            .map_err(AutofixError::db("saving the project's autofix settings"))?;
         Ok(AutofixSettingsResponse::from_row(project_id, Some(row)))
     }
 
-    /// Refuse automatic incidents to an owner who may not read the repository
-    /// they would copy into their sandbox. A project whose incidents copy none
-    /// needs no such permission.
-    async fn require_repository_read(
+    /// Whether settings that start automatic incidents may be saved by `owner`:
+    /// one who can run an incident, and read the repository it would copy into
+    /// its sandbox. A project whose incidents copy none needs no such
+    /// permission.
+    async fn may_start_incidents(
         &self,
         project: &projects::Model,
         owner: &UnattendedPrincipal,
-        auth: &AuthContext,
     ) -> Result<(), AutofixError> {
+        let auth = self.owner_authorization(project.id, owner).await?;
         let needed = Permission::GitRepositoriesRead;
         if auth.has_permission(&needed) || !self.incidents_copy_repository(project).await? {
             return Ok(());
