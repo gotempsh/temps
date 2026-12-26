@@ -286,6 +286,20 @@ async fn an_older_server_never_gets_the_administrators_login_instead() {
         .sql("UPDATE external_services SET version = '15'")
         .await;
     refused(manager.get_runtime_env_vars(4, 10, 20).await.unwrap_err());
+    // What the deployment would get is not described as the administrator's
+    // either. Environments without a login of their own keep that one.
+    let variables = |environment_id| {
+        let options = EnvironmentVariableOptions {
+            include_docker: false,
+            include_runtime: false,
+            mask_sensitive: false,
+            names_only: false,
+        };
+        manager.get_environment_variables(4, Some(10), Some(environment_id), options)
+    };
+    refused(variables(20).await.unwrap_err());
+    let other = variables(21).await.unwrap().variables;
+    assert_eq!(other["POSTGRES_USER"], "postgres");
 }
 
 #[tokio::test]
@@ -519,6 +533,23 @@ async fn a_switch_waits_for_containers_deployed_before_the_link_changed() {
         )
         .await;
     assert_eq!(fixture.settled().await, 0);
+    // Removing the link stops no container.
+    fixture.sql("DELETE FROM project_services").await;
+    assert_eq!(fixture.settled().await, 0);
+    // One deployed after the database moved never used it.
+    fixture
+        .sql("UPDATE postgres_login_handovers SET recorded_at = now() - interval '2 hours'")
+        .await;
+    assert_eq!(fixture.settled().await, 1);
+    fixture
+        .sql(
+            "UPDATE postgres_login_handovers SET recorded_at = now();
+             INSERT INTO project_services
+                (project_id, service_id, database_provisioning_mode, created_at, updated_at)
+             VALUES (10, 4, 'project_environment', now(), now() - interval '1 minute');",
+        )
+        .await;
+    assert_eq!(fixture.settled().await, 0);
     // Deployed after the link changed, it has a database of its own.
     fixture
         .sql("UPDATE deployments SET created_at = now() WHERE id = 100")
@@ -635,6 +666,55 @@ async fn a_login_given_up_for_the_administrators_is_taken_back() {
         .collect();
     assert_eq!(left.len(), 2, "{left:?}");
     assert!(!left.contains(&(20, "shop".to_string())), "{left:?}");
+}
+
+/// The database first went from the project's login to the environment's own.
+/// Leaving that again failed, or was undone, before anything settled: the
+/// project's login may still be in the environment's.
+#[tokio::test]
+async fn a_login_that_is_kept_after_all_ends_the_access_of_the_one_before() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let (project, own) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    let siblings = [RecordedPostgresLogin {
+        id: project,
+        environment_id: None,
+    }];
+    let switched_at = Utc::now();
+    // Back to the project's login, and back to the administrator's.
+    for given_up_for in [format!("'{project}'"), "NULL".into()] {
+        fixture
+            .sql(&format!(
+                "INSERT INTO postgres_login_handovers
+                    (service_id, environment_id, database_name, previous_login, current_login, switched_at)
+                 VALUES (4, 20, 'shop', '{own}', {given_up_for}, now() - interval '1 hour'),
+                    (4, 21, 'shop', '{own}', {given_up_for}, now() - interval '1 hour')"
+            ))
+            .await;
+        // The second deployment finds nothing more to change.
+        for _ in 0..2 {
+            fixture
+                .manager
+                .keep_postgres_login((4, 20, "shop".into()), own, &siblings, Some(switched_at))
+                .await
+                .unwrap();
+        }
+        let rows = handovers::Entity::find()
+            .all(fixture.db.as_ref())
+            .await
+            .unwrap();
+        let logins = |environment_id| {
+            let row = rows
+                .iter()
+                .find(|row| row.environment_id == environment_id)
+                .unwrap();
+            (row.previous_login, row.current_login)
+        };
+        assert_eq!(logins(20), (project, Some(own)));
+        assert_eq!(logins(21).0, own);
+        fixture.sql("DELETE FROM postgres_login_handovers").await;
+    }
 }
 
 /// PostgreSQL has one login in the other, for the whole server. Undoing the

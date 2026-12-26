@@ -15,10 +15,10 @@ afterEach(cleanup)
 const PATH = '/projects/9/environments/20/postgres-login'
 const LABEL = 'Use its own login'
 
-function renderCard(role: string) {
-  const client = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
-  })
+function renderCard(
+  role: string,
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+) {
   return render(
     <QueryClientProvider client={client}>
       <AuthContext.Provider
@@ -106,6 +106,47 @@ test('checks this environment first and saves only on request', async () => {
     )
   ).toBeTruthy()
   expect(screen.getByText(/previous login keeps access/)).toBeTruthy()
+  await waitFor(() =>
+    expect(screen.queryByText('You have unsaved changes')).toBeNull()
+  )
+})
+
+test('a poll that read the setting before the save does not undo it', async () => {
+  let reads = 0
+  let answerPoll = () => {}
+  const poll = new Promise<void>((resolve) => {
+    answerPoll = resolve
+  })
+  mockApi({
+    [`GET ${PATH}`]: async () => {
+      reads += 1
+      if (reads > 1) await poll
+      return jsonResponse(follows)
+    },
+    [`PUT ${PATH}`]: () =>
+      jsonResponse({
+        enabled: true,
+        login: 'environment',
+        handing_over_service_ids: [],
+      }),
+  })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  const screen = renderCard('admin', client)
+  fireEvent.click(await screen.findByRole('switch', { name: LABEL }))
+  void client.refetchQueries()
+  await waitFor(() => expect(reads).toBe(2))
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+  const saved =
+    'The next deployment can open only this environment’s databases.'
+  expect(await screen.findByText(saved)).toBeTruthy()
+  answerPoll()
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  expect(screen.queryByText(saved)).toBeTruthy()
+  expect(
+    screen.getByRole('switch', { name: LABEL }).getAttribute('aria-checked')
+  ).toBe('true')
 })
 
 test('shows why a shared database refuses the switch', async () => {

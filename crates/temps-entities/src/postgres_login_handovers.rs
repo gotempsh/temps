@@ -22,6 +22,8 @@ pub struct Model {
     pub current_login: Option<Uuid>,
     /// Deployments created before this may hold the previous credential.
     pub switched_at: DBDateTime,
+    /// When a deployment moved the database.
+    pub recorded_at: DBDateTime,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

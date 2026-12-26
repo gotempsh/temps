@@ -4,7 +4,7 @@
 //! What switching a project's PostgreSQL databases to a scoped login would
 //! do, before anything is switched.
 
-use super::environment_postgres_login::environment_login_unsupported;
+use super::environment_postgres_login::{environment_login_unsupported, opposite_switch_pending};
 use super::project_postgres_login::{can_adopt_database, project_login_applies_to_service};
 use super::restored_databases::LinkedDatabase;
 use crate::services::*;
@@ -13,7 +13,7 @@ use sea_orm::QuerySelect;
 use std::collections::{BTreeMap, BTreeSet};
 use temps_entities::{
     environment_postgres_login_settings, environment_postgres_logins, environments,
-    project_postgres_logins, project_services, projects,
+    postgres_login_handovers, project_postgres_logins, project_services, projects,
 };
 use temps_providers_postgres::postgres::project_login::{
     reserved_database_reason, ProjectLoginAccess,
@@ -79,6 +79,16 @@ struct RecordedLogins {
     roles: BTreeMap<i32, Vec<(String, Option<i32>)>>,
     /// The environments that still exist.
     live: HashMap<i32, String>,
+    /// Databases whose move from one of them to another did not settle yet.
+    pending: Vec<PendingMove>,
+}
+
+#[derive(Debug)]
+struct PendingMove {
+    service_id: i32,
+    database: String,
+    from: String,
+    to: String,
 }
 
 impl RecordedLogins {
@@ -93,9 +103,31 @@ impl RecordedLogins {
             .collect();
         names.sort();
         format!(
-            "Every environment uses this database, and these have a login of their own, which              needs a database of its own: {}. Turn their own login off, or link a database for              each environment",
+            "Every environment uses this database, and these have a login of their own, which \
+             needs a database of its own: {}. Turn their own login off, or link a database for \
+             each environment",
             names.join(", ")
         )
+    }
+
+    /// Another database still going from a login in `roles` to `owner`, which
+    /// stops a deployment from moving `database` the other way.
+    fn opposite_move(
+        &self,
+        service_id: i32,
+        database: &str,
+        owner: &str,
+        roles: &ProjectRoles,
+    ) -> Option<&str> {
+        self.pending
+            .iter()
+            .find(|pending| {
+                pending.service_id == service_id
+                    && pending.database != database
+                    && pending.to == owner
+                    && roles.uses(&pending.from)
+            })
+            .map(|pending| pending.database.as_str())
     }
 
     /// What each login on a service is to a deployment of `environment` that
@@ -144,6 +176,9 @@ impl ProjectRoles {
 struct RecordedLinks {
     /// Databases with readers outside the previewed scope.
     shared: BTreeSet<(i32, String)>,
+    /// Databases that several environments of the project use by name, which
+    /// the project's login allows and one of their own does not.
+    between_environments: BTreeSet<(i32, String)>,
     /// The databases recorded when the project's setting was turned on, while
     /// it is on and the preview is about the project.
     project: Option<serde_json::Value>,
@@ -152,6 +187,12 @@ struct RecordedLinks {
 }
 
 impl RecordedLinks {
+    fn is_shared(&self, service_id: i32, link: &LinkedDatabase) -> bool {
+        let database = (service_id, link.database.clone());
+        self.shared.contains(&database)
+            || (self.has_own_login(link) && self.between_environments.contains(&database))
+    }
+
     /// Whether an environment that uses the linked database has a login of its
     /// own. All of them use one without an environment.
     fn has_own_login(&self, link: &LinkedDatabase) -> bool {
@@ -172,6 +213,30 @@ impl RecordedLinks {
             .or(self.project.as_ref())
             .is_none_or(|recorded| can_adopt_database(recorded, service_id, &link.database))
     }
+}
+
+/// The databases that more than one environment of `project_id` uses because
+/// their names shorten to the same one.
+fn between_environments(
+    links: &[(i32, LinkedDatabase)],
+    project_id: i32,
+) -> BTreeSet<(i32, String)> {
+    let mut readers: BTreeMap<(i32, String), i32> = BTreeMap::new();
+    let mut shared = BTreeSet::new();
+    for (service_id, link) in links {
+        let Some(environment) = &link.environment else {
+            continue;
+        };
+        if link.project_id != project_id {
+            continue;
+        }
+        let database = (*service_id, link.database.clone());
+        let first = readers.entry(database.clone()).or_insert(environment.id);
+        if *first != environment.id {
+            shared.insert(database);
+        }
+    }
+    shared
 }
 
 /// The outcome for a database whose owner is known, without reading it.
@@ -353,8 +418,9 @@ impl ExternalServiceManager {
             })
             .map(|(service_id, link)| (*service_id, link.database.clone()))
             .collect();
+        let between_environments = between_environments(&links, project_id);
         let recorded = self
-            .recorded_links(project_id, environment_id, shared)
+            .recorded_links(project_id, environment_id, shared, between_environments)
             .await?;
         let logins = self.recorded_logins(project_id).await?;
 
@@ -387,6 +453,7 @@ impl ExternalServiceManager {
         project_id: i32,
         environment_id: Option<i32>,
         shared: BTreeSet<(i32, String)>,
+        between_environments: BTreeSet<(i32, String)>,
     ) -> Result<RecordedLinks, ExternalServiceError> {
         let project = match environment_id {
             // Turning an environment's own setting on makes a new record.
@@ -417,6 +484,7 @@ impl ExternalServiceManager {
             .collect();
         Ok(RecordedLinks {
             shared,
+            between_environments,
             project,
             environments,
         })
@@ -450,13 +518,33 @@ impl ExternalServiceManager {
             .into_iter()
             .collect();
         let mut roles: BTreeMap<i32, Vec<_>> = BTreeMap::new();
+        let mut ids = Vec::new();
         for (service_id, login, environment_id) in project.chain(environments) {
+            ids.push(login);
             roles
                 .entry(service_id)
                 .or_default()
                 .push((ProjectLoginAccess::role_name(login), environment_id));
         }
-        Ok(RecordedLogins { roles, live })
+        let pending = postgres_login_handovers::Entity::find()
+            .filter(postgres_login_handovers::Column::PreviousLogin.is_in(ids))
+            .all(self.db.as_ref())
+            .await?
+            .into_iter()
+            .filter_map(|handover| {
+                Some(PendingMove {
+                    service_id: handover.service_id,
+                    database: handover.database_name,
+                    from: ProjectLoginAccess::role_name(handover.previous_login),
+                    to: ProjectLoginAccess::role_name(handover.current_login?),
+                })
+            })
+            .collect();
+        Ok(RecordedLogins {
+            roles,
+            live,
+            pending,
+        })
     }
 
     async fn preview_service_databases(
@@ -530,10 +618,7 @@ impl ExternalServiceManager {
                 if let Some(reason) = reserved_database_reason(&link.database, &target.database) {
                     return preview.with(LoginPreviewOutcome::Blocked, vec![reason]);
                 }
-                if recorded
-                    .shared
-                    .contains(&(service.id, link.database.clone()))
-                {
+                if recorded.is_shared(service.id, &link) {
                     return preview.with(LoginPreviewOutcome::Blocked, vec![SHARED.into()]);
                 }
                 if link.environment.is_none() && recorded.has_own_login(&link) {
@@ -554,6 +639,14 @@ impl ExternalServiceManager {
                     recorded.may_adopt(service.id, &link),
                 ) {
                     return preview.with(outcome, reasons);
+                }
+                if let Some(other) = owner.and_then(|owner| {
+                    logins.opposite_move(service.id, &link.database, owner, &roles)
+                }) {
+                    return preview.with(
+                        LoginPreviewOutcome::Blocked,
+                        vec![opposite_switch_pending(other)],
+                    );
                 }
                 let already_owned = owner.is_some_and(|owner| roles.uses(owner));
                 // Whose objects change hands: those of the login the database
@@ -641,6 +734,7 @@ mod tests {
                 ],
             )]),
             live: HashMap::from([(20, "production".into()), (21, "preview".into())]),
+            pending: Vec::new(),
         };
         for (environment, target, in_use, movable, held) in [
             (
@@ -699,6 +793,7 @@ mod tests {
     fn a_database_of_all_environments_names_those_with_their_own_login() {
         let recorded = |environments: &[i32]| RecordedLinks {
             shared: BTreeSet::new(),
+            between_environments: BTreeSet::new(),
             project: None,
             environments: environments
                 .iter()
@@ -713,12 +808,68 @@ mod tests {
         let logins = RecordedLogins {
             roles: BTreeMap::new(),
             live: HashMap::from([(20, "production".into()), (21, "preview".into())]),
+            pending: Vec::new(),
         };
         let reason = logins.shared_with_own_login(&recorded(&[20]));
         assert!(
-            reason.contains("'production'") && !reason.contains("'preview'"),
+            reason.contains("'production'")
+                && !reason.contains("'preview'")
+                && !reason.contains("  "),
             "{reason}"
         );
+    }
+
+    /// Two long environment names shorten to one database: the project's login
+    /// opens it for both, and the deployment refuses one of their own.
+    #[test]
+    fn environments_share_a_database_only_through_the_projects_login() {
+        let mut elsewhere = link(Some(30), "shop");
+        elsewhere.project_id = 8;
+        let links = [
+            (4, link(Some(20), "shop")),
+            (4, link(Some(21), "shop")),
+            (5, link(Some(20), "shop")),
+            (4, link(Some(20), "own")),
+            (5, elsewhere),
+        ];
+        let recorded = |own_login: &[i32]| RecordedLinks {
+            shared: BTreeSet::new(),
+            between_environments: between_environments(&links, 7),
+            project: None,
+            environments: own_login
+                .iter()
+                .map(|id| (*id, serde_json::json!({})))
+                .collect(),
+        };
+        assert!(recorded(&[20]).is_shared(4, &links[0].1));
+        assert!(!recorded(&[20]).is_shared(4, &links[1].1));
+        assert!(!recorded(&[20]).is_shared(5, &links[2].1));
+        assert!(!recorded(&[20]).is_shared(4, &links[3].1));
+        assert!(!recorded(&[]).is_shared(4, &links[0].1));
+    }
+
+    /// `shop` still goes from the environment's login to the project's, so the
+    /// deployment refuses to move `shop_two` the other way.
+    #[test]
+    fn a_database_going_the_other_way_blocks_the_switch() {
+        let logins = RecordedLogins {
+            pending: vec![PendingMove {
+                service_id: 4,
+                database: "shop".into(),
+                from: "own".into(),
+                to: "project".into(),
+            }],
+            ..Default::default()
+        };
+        let own = roles(&["own"], &["project"]);
+        let opposite =
+            |service, database, owner, roles| logins.opposite_move(service, database, owner, roles);
+        assert_eq!(opposite(4, "shop_two", "project", &own), Some("shop"));
+        assert_eq!(opposite(4, "shop", "project", &own), None);
+        assert_eq!(opposite(5, "shop_two", "project", &own), None);
+        assert_eq!(opposite(4, "shop_two", "postgres", &own), None);
+        let project = roles(&["project"], &["own"]);
+        assert_eq!(opposite(4, "shop_two", "own", &project), None);
     }
 
     /// The deployment takes over what the previous login owns and then what
@@ -810,6 +961,7 @@ mod tests {
     fn a_database_linked_after_the_switch_stays_with_the_administrator() {
         let recorded = |project: Option<serde_json::Value>| RecordedLinks {
             shared: BTreeSet::new(),
+            between_environments: BTreeSet::new(),
             project,
             environments: BTreeMap::from([(3, serde_json::json!({"10": ["shop_production"]}))]),
         };

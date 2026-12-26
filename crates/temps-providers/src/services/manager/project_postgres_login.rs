@@ -126,6 +126,7 @@ impl ExternalServiceManager {
     /// Previews of a project, or of one environment that may have a login of
     /// its own, describe the login without exposing a stored
     /// password. Runtime provisioning supplies the credential to deployments.
+    /// A service the deployment refuses is refused here too.
     pub(super) async fn project_postgres_environment_parameters(
         &self,
         mut parameters: HashMap<String, serde_json::Value>,
@@ -133,19 +134,17 @@ impl ExternalServiceManager {
         project_id: i32,
         environment_id: Option<i32>,
     ) -> Result<HashMap<String, serde_json::Value>, ExternalServiceError> {
-        if !project_login_applies_to_service(service, &parameters) {
-            return Ok(parameters);
-        }
         let scope = match environment_id {
             Some(environment_id) => {
-                self.scoped_postgres_login(project_id, environment_id)
+                self.scoped_postgres_login_on(service, &parameters, project_id, environment_id)
                     .await?
                     .scope
             }
-            None if self
-                .enabled_postgres_login_settings(project_id)
-                .await?
-                .is_some() =>
+            None if project_login_applies_to_service(service, &parameters)
+                && self
+                    .enabled_postgres_login_settings(project_id)
+                    .await?
+                    .is_some() =>
             {
                 PostgresLoginScope::Project
             }

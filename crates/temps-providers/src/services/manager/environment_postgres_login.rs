@@ -20,7 +20,8 @@ use crate::services::*;
 use chrono::{DateTime, Utc};
 use sea_orm::{
     sea_query::{LockType, OnConflict},
-    DatabaseBackend, EntityTrait, FromQueryResult, QuerySelect, Set, Statement, TransactionTrait,
+    ActiveModelTrait, DatabaseBackend, EntityTrait, FromQueryResult, IntoActiveModel, ModelTrait,
+    QuerySelect, Set, Statement, TransactionTrait,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Duration;
@@ -50,7 +51,8 @@ const SETTLE_BATCH: usize = 50;
 ///
 /// The project's other environments count too when the service was linked
 /// differently after they were deployed: their containers still use the
-/// database they were given then, which may be this one.
+/// database they were given then, which may be this one. Without a link to
+/// tell, any of them deployed before the database moved may use it.
 const SETTLED_HANDOVERS: &str = "
     SELECT h.* FROM postgres_login_handovers h
     LEFT JOIN environments e ON e.id = h.environment_id
@@ -66,12 +68,12 @@ const SETTLED_HANDOVERS: &str = "
           AND d.created_at <= h.switched_at
     ) AND NOT EXISTS (
         SELECT 1 FROM environment_postgres_logins l
-        JOIN project_services s ON s.project_id = l.project_id AND s.service_id = h.service_id
+        LEFT JOIN project_services s ON s.project_id = l.project_id AND s.service_id = h.service_id
         JOIN deployments d ON d.project_id = l.project_id
         JOIN deployment_containers c ON c.deployment_id = d.id
         WHERE l.id IN (h.previous_login, h.current_login)
           AND d.environment_id <> h.environment_id AND (c.deleted_at IS NULL OR c.status = 'removing')
-          AND d.created_at <= s.updated_at
+          AND d.created_at <= COALESCE(s.updated_at, h.recorded_at)
     ) AND (h.service_id, h.environment_id, h.database_name) > ($1, $2, $3)
     ORDER BY h.service_id, h.environment_id, h.database_name
     LIMIT $4";
@@ -132,6 +134,15 @@ pub(super) fn environment_login_unsupported(service: &external_services::Model) 
         "Service '{}' is older than PostgreSQL 16 and cannot give an environment a login of its \
          own. Upgrade it, or leave the environment's own login off",
         service.name
+    )
+}
+
+/// Why a database cannot change hands while `database` is still going the
+/// opposite way.
+pub(super) fn opposite_switch_pending(database: &str) -> String {
+    format!(
+        "Containers may still use the previous PostgreSQL login on database '{database}'. \
+         Deploy again once they are gone"
     )
 }
 
@@ -610,11 +621,7 @@ impl ExternalServiceManager {
             Some(opposite) => Err(ExternalServiceError::InvalidDatabaseProvisioning {
                 service_id,
                 project_id,
-                reason: format!(
-                    "Containers may still use the previous PostgreSQL login on database '{}'. \
-                     Deploy again once they are gone",
-                    opposite.database_name
-                ),
+                reason: opposite_switch_pending(&opposite.database_name),
             }),
         }
     }
@@ -661,15 +668,14 @@ impl ExternalServiceManager {
                 .map(|previous| (previous, target))
         };
         let Some((previous, target)) = owner else {
-            // The login was given up and is used again before that settled.
             if let Some(login) = login {
-                handovers::Entity::delete_many()
-                    .filter(handovers::Column::ServiceId.eq(service.id))
-                    .filter(handovers::Column::EnvironmentId.eq(environment_id))
-                    .filter(handovers::Column::DatabaseName.eq(database))
-                    .filter(handovers::Column::PreviousLogin.eq(login))
-                    .exec(self.db.as_ref())
-                    .await?;
+                self.keep_postgres_login(
+                    (service.id, environment_id, database.to_string()),
+                    login,
+                    &siblings,
+                    switched_at,
+                )
+                .await?;
             }
             return Ok(());
         };
@@ -695,6 +701,7 @@ impl ExternalServiceManager {
             previous_login: Set(previous),
             current_login: Set(login),
             switched_at: Set(switched_at.unwrap_or(DateTime::UNIX_EPOCH)),
+            recorded_at: Set(Utc::now()),
         })
         .on_conflict(
             OnConflict::columns([
@@ -706,14 +713,19 @@ impl ExternalServiceManager {
                 handovers::Column::PreviousLogin,
                 handovers::Column::CurrentLogin,
                 handovers::Column::SwitchedAt,
+                handovers::Column::RecordedAt,
             ])
             .to_owned(),
         )
         .exec(self.db.as_ref())
         .await?;
         if let Some(statements) = statements {
-            self.run_as_postgres_admin(service.id, &target, database, &statements)
-                .await?;
+            // The second time takes along what the running version created
+            // while the first was at work.
+            for _ in 0..2 {
+                self.run_as_postgres_admin(service.id, &target, database, &statements)
+                    .await?;
+            }
         }
         tracing::info!(
             service_id = service.id,
@@ -722,6 +734,45 @@ impl ExternalServiceManager {
             database,
             "Handed the PostgreSQL database over to the login of the next deployment"
         );
+        Ok(())
+    }
+
+    /// `login` was given up and is used again, before that settled or because
+    /// the move to the other login failed. The login it had the database from
+    /// may still be in it, so that access is ended in place of its own.
+    async fn keep_postgres_login(
+        &self,
+        key: (i32, i32, String),
+        login: Uuid,
+        siblings: &[RecordedPostgresLogin],
+        switched_at: Option<DateTime<Utc>>,
+    ) -> Result<(), ExternalServiceError> {
+        let Some(given_up) = handovers::Entity::find_by_id(key)
+            .one(self.db.as_ref())
+            .await?
+            .filter(|handover| handover.previous_login == login)
+        else {
+            return Ok(());
+        };
+        let former = given_up.current_login.or_else(|| {
+            siblings
+                .iter()
+                .find(|sibling| sibling.environment_id.is_none())
+                .map(|project| project.id)
+        });
+        match former {
+            Some(former) => {
+                let mut handover = given_up.into_active_model();
+                handover.previous_login = Set(former);
+                handover.current_login = Set(Some(login));
+                handover.switched_at = Set(switched_at.unwrap_or(DateTime::UNIX_EPOCH));
+                handover.recorded_at = Set(Utc::now());
+                handover.update(self.db.as_ref()).await?;
+            }
+            None => {
+                given_up.delete(self.db.as_ref()).await?;
+            }
+        }
         Ok(())
     }
 

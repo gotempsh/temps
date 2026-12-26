@@ -53,6 +53,7 @@ impl MigrationTrait for Migration {
                     previous_login uuid NOT NULL,
                     current_login uuid,
                     switched_at timestamptz NOT NULL,
+                    recorded_at timestamptz NOT NULL DEFAULT now(),
                     PRIMARY KEY (service_id, environment_id, database_name)
                 );
 
@@ -66,19 +67,20 @@ impl MigrationTrait for Migration {
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         let db = manager.get_connection();
-        let has_credentials = db
+        let in_use = db
             .query_one(sea_orm_migration::sea_orm::Statement::from_string(
                 db.get_database_backend(),
-                "SELECT EXISTS (SELECT 1 FROM environment_postgres_logins) AS has_credentials",
+                "SELECT EXISTS (SELECT 1 FROM environment_postgres_logins)
+                    OR EXISTS (SELECT 1 FROM postgres_login_handovers) AS in_use",
             ))
             .await?
             .ok_or_else(|| {
                 DbErr::Custom("Could not check for environment PostgreSQL logins".into())
             })?
-            .try_get::<bool>("", "has_credentials")?;
-        if has_credentials {
+            .try_get::<bool>("", "in_use")?;
+        if in_use {
             return Err(DbErr::Custom(
-                "Environment PostgreSQL logins have been allocated and may own databases. Retain the credential tables when rolling back the application.".into(),
+                "Environment PostgreSQL logins have been allocated and may own databases, or still have access to end. Retain their tables when rolling back the application.".into(),
             ));
         }
         db.execute_unprepared(
@@ -139,7 +141,18 @@ mod tests {
         // The login outlives its environment, and blocks a rollback that
         // would lose the password of a role that may own a database.
         assert!(Migration.down(&manager).await.is_err());
-        db.execute_unprepared("DELETE FROM environment_postgres_logins")
+        // So does access that was not ended yet, whose login goes with its
+        // project.
+        db.execute_unprepared(
+            "DELETE FROM environment_postgres_logins;
+             INSERT INTO postgres_login_handovers
+                (service_id, environment_id, database_name, previous_login, switched_at)
+             VALUES (30, 20, 'shop', '00000000-0000-0000-0000-000000000001', now());",
+        )
+        .await
+        .unwrap();
+        assert!(Migration.down(&manager).await.is_err());
+        db.execute_unprepared("DELETE FROM postgres_login_handovers")
             .await
             .unwrap();
         Migration.down(&manager).await.unwrap();

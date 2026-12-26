@@ -465,6 +465,7 @@ mod tests {
                 previous_login: uuid::Uuid::from_u128(1),
                 current_login: Some(uuid::Uuid::from_u128(2)),
                 switched_at: chrono::Utc::now(),
+                recorded_at: chrono::Utc::now(),
             }]
         };
         let database = MockDatabase::new(DatabaseBackend::Postgres)

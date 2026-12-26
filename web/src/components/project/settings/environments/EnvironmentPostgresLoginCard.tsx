@@ -57,9 +57,11 @@ export function EnvironmentPostgresLoginCard({
   const dirty = Boolean(form.formState.dirtyFields.enabled)
   const save = useMutation({
     ...setEnvironmentPostgresLoginMutation(),
-    onSuccess: (updated) => {
+    onSuccess: async (updated) => {
+      // A poll still on its way may have read the setting before the save.
+      await queryClient.cancelQueries({ queryKey: options.queryKey })
       queryClient.setQueryData(options.queryKey, updated)
-      form.reset({ enabled: updated.enabled })
+      form.reset({ enabled: updated.enabled }, { keepDirtyValues: false })
       toast.success('Login setting saved. Redeploy to apply it.')
     },
   })

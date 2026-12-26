@@ -423,10 +423,19 @@ mod tests {
             .unwrap();
 
         let handover = handover_sql("shop_production", project, production).unwrap();
+        // The running app is adding a table at that very moment.
+        let migrating = server.app(project, "shop_production").await.unwrap();
+        migrating
+            .batch_execute("BEGIN; CREATE TABLE meanwhile (id int);")
+            .await
+            .unwrap();
         admin.batch_execute(&handover).await.unwrap();
-        // A retried deployment runs it again.
+        migrating.batch_execute("COMMIT").await.unwrap();
+        // Running it again takes that along.
         admin.batch_execute(&handover).await.unwrap();
         server.deploy(production, "shop_production").await;
+        let new_app = server.app(production, "shop_production").await.unwrap();
+        assert_eq!(rows(&new_app, "meanwhile").await, 0);
         // Another environment deploys with the shared login meanwhile.
         server.deploy(project, "shop_preview").await;
 
@@ -444,7 +453,6 @@ mod tests {
             )
             .await
             .unwrap();
-        let new_app = server.app(production, "shop_production").await.unwrap();
         new_app
             .batch_execute(
                 "ALTER TABLE orders ADD COLUMN note text;
