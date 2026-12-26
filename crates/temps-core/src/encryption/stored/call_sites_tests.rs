@@ -157,6 +157,10 @@ const WRITERS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "temps-environments/src/services/env_var_encryption_backfill.rs",
+        &["env_vars.value"],
+    ),
+    (
         "temps-environments/src/services/env_var_service.rs",
         &["env_vars.value"],
     ),
@@ -382,6 +386,7 @@ const WRITERS: &[(&str, &[&str])] = &[
 const COOKIE: &str = "sealed with the cookie key, which protects no stored value";
 const RECIPIENT: &str = "sealed for one node or request with that recipient's key";
 const SERVICE: &str = "the encryption service itself";
+const KEY_PROVIDER: &str = "data keys sealed by the key service, kept as wraps and not as values";
 
 /// Files that call an `encrypt` which stores nothing under the installation
 /// key.
@@ -389,6 +394,7 @@ const OTHERS: &[(&str, &str)] = &[
     ("temps-auth/src/handlers.rs", COOKIE),
     ("temps-auth/src/oidc_handler.rs", COOKIE),
     ("temps-auth/src/plugin_page.rs", COOKIE),
+    ("temps-config/src/vault_key_provider.rs", KEY_PROVIDER),
     ("temps-core/src/cookie_crypto.rs", COOKIE),
     ("temps-core/src/ecies.rs", RECIPIENT),
     ("temps-core/src/encryption.rs", SERVICE),

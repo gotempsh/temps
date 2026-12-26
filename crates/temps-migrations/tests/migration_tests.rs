@@ -16492,3 +16492,155 @@ async fn credential_rotated_at_round_trip(
     }
     Ok(())
 }
+
+/// Storing a variable's value in another encrypted form, marked as such by its
+/// transaction, is not a change of the value: no history entry, detection
+/// marker and check results kept. Anything else keeps the triggers as they
+/// were, also inside a marked transaction, and `down` restores the functions.
+#[tokio::test]
+async fn test_env_var_reencryption_is_not_a_value_change_and_reverses() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261225_000032_env_var_reencryption_triggers";
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            println!("Docker is not available, skipping test: {error}");
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    env_var_reencryption_round_trip(&db, MIGRATION).await
+}
+
+async fn env_var_reencryption_round_trip(
+    db: &DatabaseConnection,
+    migration: &str,
+) -> anyhow::Result<()> {
+    const MARK: &str = "SELECT set_config('temps.env_var_reencryption', 'on', true);";
+    // Their code, whatever its indentation.
+    let functions = || async move {
+        anyhow::Ok(
+            db.query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT string_agg(regexp_replace(prosrc, '\\s+', ' ', 'g'), '|' ORDER BY proname) \
+                        AS sources FROM pg_proc \
+                 WHERE proname IN ('record_env_var_history', \
+                                   'reschedule_http_checks_after_env_change')",
+            ))
+            .await?
+            .expect("both functions")
+            .try_get::<String>("", "sources")?,
+        )
+    };
+    // Runs `update` in its own transaction against a variable with a finished
+    // check, and reports whether it entered the history, whether the check
+    // became due, and whether detection forgot the variable.
+    let effect = |update: String| async move {
+        db.execute_unprepared(
+            "DELETE FROM env_var_history; \
+             UPDATE http_checks SET next_check_at = NOW() + INTERVAL '1 day', last_result = '{}'; \
+             DELETE FROM env_var_history; \
+             INSERT INTO env_check_detection(env_var_id, observed_updated_at) \
+             SELECT id, NOW() FROM env_vars ON CONFLICT DO NOTHING",
+        )
+        .await?;
+        db.execute_unprepared(&format!("BEGIN; {update}; COMMIT"))
+            .await?;
+        let row = db
+            .query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT EXISTS(SELECT 1 FROM env_var_history) AS recorded, \
+                        EXISTS(SELECT 1 FROM http_checks WHERE next_check_at <= NOW()) AS due, \
+                        NOT EXISTS(SELECT 1 FROM env_check_detection) AS forgotten",
+            ))
+            .await?
+            .expect("one row");
+        anyhow::Ok((
+            row.try_get::<bool>("", "recorded")?,
+            row.try_get::<bool>("", "due")?,
+            row.try_get::<bool>("", "forgotten")?,
+        ))
+    };
+    let edited = (true, true, true);
+    let untouched = (false, false, false);
+
+    let before = Migrator::migrations()
+        .iter()
+        .position(|candidate| candidate.name() == migration)
+        .unwrap_or_else(|| panic!("migration {migration} not found in Migrator"));
+    Migrator::up(db, Some(before as u32)).await?;
+    let original = functions().await?;
+    db.execute_unprepared(
+        "INSERT INTO projects (name, repo_name, repo_owner, directory, main_branch, preset, \
+                 created_at, updated_at, slug) \
+         VALUES ('shop', 'repo', 'owner', '.', 'main', 'nodejs', now(), now(), 'shop'); \
+         INSERT INTO env_vars (project_id, key, value, created_at, updated_at) \
+         SELECT id, 'TOKEN', 'plain', now(), now() FROM projects; \
+         INSERT INTO http_checks (project_id, env_var_id, name, encrypted_spec) \
+         SELECT project_id, id, 'check', 'spec' FROM env_vars",
+    )
+    .await?;
+    assert_eq!(
+        effect(format!(
+            "{MARK} UPDATE env_vars SET value = 'sealed-1', is_encrypted = TRUE"
+        ))
+        .await?,
+        edited,
+        "the mark means nothing before the migration"
+    );
+
+    Migrator::up(db, Some(1)).await?;
+    db.execute_unprepared("UPDATE env_vars SET value = 'plain', is_encrypted = FALSE")
+        .await?;
+    assert_eq!(
+        effect(format!(
+            "{MARK} UPDATE env_vars SET value = 'sealed-2', is_encrypted = TRUE"
+        ))
+        .await?,
+        untouched
+    );
+    assert_eq!(
+        effect("UPDATE env_vars SET value = 'sealed-3'".to_string()).await?,
+        edited,
+        "the mark ended with its transaction"
+    );
+    assert_eq!(
+        effect(format!(
+            "{MARK} UPDATE env_vars SET value = 'sealed-4', updated_at = now()"
+        ))
+        .await?,
+        edited,
+        "an edit sets updated_at and counts even when marked"
+    );
+
+    roll_back_through(db, migration).await?;
+    assert_eq!(functions().await?, original, "down restores both functions");
+    assert_eq!(
+        effect(format!("{MARK} UPDATE env_vars SET value = 'sealed-5'")).await?,
+        edited
+    );
+    Migrator::up(db, None).await?;
+    assert_ne!(functions().await?, original);
+    Ok(())
+}
