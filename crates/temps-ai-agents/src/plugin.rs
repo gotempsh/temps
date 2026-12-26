@@ -1090,19 +1090,10 @@ impl TempsPlugin for AgentsPlugin {
                 db.clone(),
                 encryption_service.clone(),
             ));
-            match config_service.encrypt_legacy_inline_configs().await {
-                Ok(0) => {}
-                Ok(updated) => tracing::info!(
-                    updated,
-                    "Encrypted legacy inline agent MCP and custom-tool configurations"
-                ),
-                Err(error) => {
-                    return Err(PluginError::InitializationFailed(format!(
-                        "agents: failed to encrypt legacy inline agent credentials: {}",
-                        error
-                    )));
-                }
-            }
+            crate::services::legacy_encryption::report_run(
+                "agent MCP and custom-tool configuration",
+                config_service.encrypt_legacy_inline_configs().await,
+            );
             context.register_service(config_service.clone());
 
             let secret_service =
@@ -1128,19 +1119,10 @@ impl TempsPlugin for AgentsPlugin {
                     context.require_service::<sea_orm::DatabaseConnection>(),
                     encryption_service.clone(),
                 ));
-            match definition_service.encrypt_legacy_mcp_configs().await {
-                Ok(0) => {}
-                Ok(updated) => tracing::info!(
-                    updated,
-                    "Encrypted legacy MCP environment and header credentials"
-                ),
-                Err(error) => {
-                    return Err(PluginError::InitializationFailed(format!(
-                        "agents: failed to encrypt legacy MCP credentials: {}",
-                        error
-                    )));
-                }
-            }
+            crate::services::legacy_encryption::report_run(
+                "MCP server configuration",
+                definition_service.encrypt_legacy_mcp_configs().await,
+            );
             context.register_service(definition_service.clone());
             let executor = Arc::new(AgentExecutor::new(
                 db.clone(),

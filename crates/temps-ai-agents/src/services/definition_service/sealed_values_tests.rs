@@ -99,3 +99,207 @@ async fn a_damaged_value_stays_beside_good_ones() {
         .await;
     assert_eq!(stored(&db, id).await, config);
 }
+
+/// Plain text beside sealed values is encrypted and reads back the same. What
+/// is sealed stays byte for byte, also what this key does not open and what
+/// has the newer form.
+#[tokio::test]
+async fn only_plain_text_is_encrypted() {
+    let Some(db) = database().await else { return };
+    let (right, other) = (key("right"), key("other"));
+    let config = json!({
+        "url": "https://mcp.example.test/rpc",
+        "command": "docs-mcp",
+        "env": {
+            "PLAIN": "one",
+            "GOOD": sealed(&right, "two"),
+            "OTHER_KEY": sealed(&other, "three"),
+            "NEWER": format!("{ENCRYPTED_VALUE_PREFIX}tk1:k9:AAAA"),
+            "UNMARKED_NEWER": "tk1:k9:AAAA",
+            "UNMARKED": right.encrypt_string("four").unwrap(),
+        },
+    });
+    let id = define(&db, "docs", config.clone()).await;
+    let service = DefinitionService::new(db.connection_arc(), right);
+    let summary = service.encrypt_legacy_mcp_configs().await.unwrap();
+    let expected = LegacyEncryptionSummary {
+        encrypted: 1,
+        unreadable: 4,
+        failed: 0,
+    };
+    assert_eq!(summary, expected);
+
+    let now = stored(&db, id).await;
+    assert_eq!(now["command"], "docs-mcp");
+    for name in ["GOOD", "OTHER_KEY", "NEWER", "UNMARKED_NEWER", "UNMARKED"] {
+        assert_eq!(now["env"][name], config["env"][name], "{name}");
+    }
+    for (path, value) in [
+        ("url", "https://mcp.example.test/rpc"),
+        ("env.PLAIN", "one"),
+        ("env.GOOD", "two"),
+    ] {
+        assert!(stored_value(&now, path)
+            .unwrap()
+            .starts_with(ENCRYPTED_VALUE_PREFIX));
+        let shown = service.reveal_mcp_config_value(None, "docs", path).await;
+        assert_eq!(shown.unwrap(), value);
+    }
+
+    // The next start has nothing left to encrypt, and reports the same again.
+    let again = service.encrypt_legacy_mcp_configs().await.unwrap();
+    assert_eq!((again.encrypted, again.unreadable), (0, 4));
+    assert_eq!(stored(&db, id).await, now);
+}
+
+/// Plain text is readable now, and would not be any more once the right key is
+/// back.
+#[tokio::test]
+async fn plain_text_is_not_encrypted_with_the_wrong_key() {
+    let Some(db) = database().await else { return };
+    let right = key("right");
+    let sealed_before = json!({ "env": { "A": sealed(&right, "one") } });
+    let plain = json!({ "env": { "A": "two" } });
+    define(&db, "sealed", sealed_before).await;
+    let id = define(&db, "plain", plain.clone()).await;
+
+    let refused = DefinitionService::new(db.connection_arc(), key("wrong"))
+        .encrypt_legacy_mcp_configs()
+        .await;
+    assert!(
+        matches!(refused, Err(AgentError::EncryptionError { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(stored(&db, id).await, plain);
+
+    let summary = DefinitionService::new(db.connection_arc(), right)
+        .encrypt_legacy_mcp_configs()
+        .await
+        .unwrap();
+    assert_eq!((summary.encrypted, summary.unreadable), (1, 0));
+}
+
+/// The run waits for an edit under way and encrypts what that edit stored.
+#[tokio::test]
+async fn an_edit_made_meanwhile_wins() {
+    let Some(db) = database().await else { return };
+    let id = define(&db, "docs", json!({ "env": { "A": "old" } })).await;
+    let service = DefinitionService::new(db.connection_arc(), key("right"));
+
+    let edit = legacy_encryption::begin(db.connection_arc().as_ref())
+        .await
+        .unwrap();
+    project_mcp_definitions::Entity::update_many()
+        .col_expr(
+            project_mcp_definitions::Column::Config,
+            Expr::value(json!({ "env": { "A": "new" } })),
+        )
+        .filter(project_mcp_definitions::Column::Id.eq(id))
+        .exec(&edit)
+        .await
+        .unwrap();
+    let (summary, ()) = tokio::join!(service.encrypt_legacy_mcp_configs(), async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        edit.commit().await.unwrap();
+    });
+    assert_eq!(summary.unwrap().encrypted, 1);
+    let value = service
+        .reveal_mcp_config_value(None, "docs", "env.A")
+        .await
+        .unwrap();
+    assert_eq!(value, "new");
+}
+
+/// One definition that cannot be read does not take the others with it, and
+/// its encrypted value is never handed to a run.
+#[tokio::test]
+async fn a_run_goes_on_without_an_unreadable_server() {
+    let Some(db) = database().await else { return };
+    let (right, other) = (key("right"), key("other"));
+    define(
+        &db,
+        "good",
+        json!({ "env": { "A": sealed(&right, "one") } }),
+    )
+    .await;
+    define(&db, "bad", json!({ "env": { "A": sealed(&other, "two") } })).await;
+    // What an earlier release made of a value when it started with another key.
+    let twice = sealed(&right, &sealed(&other, "three"));
+    define(&db, "twice", json!({ "headers": { "A": twice } })).await;
+    define(&db, "unmarked", json!({ "url": "tk1:k9:AAAA" })).await;
+    define(&db, "malformed", json!({ "env": ["A"] })).await;
+
+    let service = DefinitionService::new(db.connection_arc(), right);
+    let slugs = ["good", "bad", "twice", "unmarked", "malformed"].map(String::from);
+    let mcps = service.get_all_available_mcps(1, &slugs).await.unwrap();
+    assert_eq!(mcps.ready.len(), 1);
+    assert_eq!(mcps.ready[0].config["env"]["A"], "one");
+    let reason = |slug: &str| {
+        let found = mcps.unavailable.iter().find(|mcp| mcp.slug == slug);
+        found.expect(slug).reason.clone()
+    };
+    assert!(reason("bad").contains("'env.A' does not open"));
+    assert!(reason("twice").contains("'headers.A' was encrypted a second time"));
+    assert!(reason("unmarked").contains("'url' is encrypted"));
+    reason("malformed");
+    for unavailable in &mcps.unavailable {
+        assert!(!unavailable.reason.contains(ENCRYPTED_VALUE_PREFIX));
+        assert!(!unavailable.reason.contains("tk1:"));
+    }
+
+    // All are still listed, and none shows an encrypted value.
+    let listed = service.list_global_mcps().await.unwrap();
+    assert_eq!(listed.len(), 5);
+    for definition in listed {
+        let shown = definition.config.to_string();
+        assert!(!shown.contains(ENCRYPTED_VALUE_PREFIX), "{shown}");
+        assert!(!shown.contains("tk1:"), "{shown}");
+    }
+    let revealed = service.reveal_mcp_config_value(None, "bad", "env.A").await;
+    assert!(
+        matches!(revealed, Err(AgentError::EncryptionError { .. })),
+        "{revealed:?}"
+    );
+}
+
+/// The way out of a lost key: enter the value again, or delete the definition.
+/// Until then a save that does not touch the value keeps it as it is.
+#[tokio::test]
+async fn an_unreadable_value_can_be_kept_replaced_or_deleted() {
+    let Some(db) = database().await else { return };
+    let (right, other) = (key("right"), key("other"));
+    let lost = sealed(&other, "lost");
+    let id = define(&db, "docs", json!({ "env": { "A": lost, "B": "old" } })).await;
+    let service = DefinitionService::new(db.connection_arc(), right);
+    let save = |config: Value| {
+        service.update_global_mcp(
+            "docs",
+            UpdateMcpDefinitionRequest {
+                name: Some("Docs".to_string()),
+                description: None,
+                config: Some(config),
+            },
+        )
+    };
+
+    save(json!({ "env": { "A": "***", "B": "new" } }))
+        .await
+        .unwrap();
+    assert_eq!(stored(&db, id).await["env"]["A"], lost);
+    let refused = save(json!({ "env": { "A": "***", "B": lost } })).await;
+    assert!(
+        matches!(refused, Err(AgentError::Validation { .. })),
+        "{refused:?}"
+    );
+
+    save(json!({ "env": { "A": "again", "B": "***" } }))
+        .await
+        .unwrap();
+    for (path, value) in [("env.A", "again"), ("env.B", "new")] {
+        let shown = service.reveal_mcp_config_value(None, "docs", path).await;
+        assert_eq!(shown.unwrap(), value);
+    }
+
+    define(&db, "gone", json!({ "env": { "A": lost } })).await;
+    service.delete_global_mcp("gone").await.unwrap();
+}

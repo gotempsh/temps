@@ -1,0 +1,130 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The start-up run that encrypts agent configuration saved as plain text.
+
+use super::*;
+use serde_json::{json, Value};
+use temps_core::EncryptionService;
+use temps_test_utils::TestDatabase;
+
+fn key(name: &str) -> Arc<EncryptionService> {
+    Arc::new(EncryptionService::new_from_password(name))
+}
+
+/// Two agents of one project: `(id of the first, id of the second)`.
+async fn two_agents(
+    db: &TestDatabase,
+    first: (Option<Value>, Option<Value>),
+    second: (Option<Value>, Option<Value>),
+) -> (i32, i32) {
+    let project = projects::ActiveModel {
+        name: Set("agents".to_string()),
+        slug: Set("agents".to_string()),
+        repo_name: Set("agents".to_string()),
+        repo_owner: Set("owner".to_string()),
+        directory: Set(".".to_string()),
+        main_branch: Set("main".to_string()),
+        preset: Set(temps_entities::preset::Preset::NextJs),
+        created_at: Set(chrono::Utc::now()),
+        updated_at: Set(chrono::Utc::now()),
+        ..Default::default()
+    }
+    .insert(db.connection())
+    .await
+    .unwrap()
+    .id;
+    let service = AgentConfigService::new(db.connection_arc(), key("unused"));
+    let mut ids = Vec::new();
+    for (slug, (mcp, tools)) in [("first", first), ("second", second)] {
+        let request = serde_json::from_value(json!({ "slug": slug, "name": slug })).unwrap();
+        let agent = service.create_agent(project, request).await.unwrap().agent;
+        project_agents::Entity::update_many()
+            .col_expr(project_agents::Column::McpServersConfig, Expr::value(mcp))
+            .col_expr(project_agents::Column::ToolsConfig, Expr::value(tools))
+            .filter(project_agents::Column::Id.eq(agent.id))
+            .exec(db.connection())
+            .await
+            .unwrap();
+        ids.push(agent.id);
+    }
+    (ids[0], ids[1])
+}
+
+async fn stored(db: &TestDatabase, id: i32) -> (Option<Value>, Option<Value>) {
+    let agent = project_agents::Entity::find_by_id(id)
+        .one(db.connection())
+        .await
+        .unwrap()
+        .unwrap();
+    (agent.mcp_servers_config, agent.tools_config)
+}
+
+/// With the wrong key the run changes neither what is encrypted nor what is
+/// plain text; with the right one it encrypts the plain text only.
+#[tokio::test]
+async fn only_plain_text_is_encrypted_and_only_with_the_right_key() {
+    if !temps_test_utils::docker_available().await {
+        eprintln!("Skipping agent configuration encryption test: Docker unavailable");
+        return;
+    }
+    let db = TestDatabase::with_migrations().await.unwrap();
+    let right = AgentConfigService::new(db.connection_arc(), key("right"));
+    let seal = |service: &AgentConfigService, value: Value| {
+        service
+            .encrypt_agent_config(Some(value), "tools_config")
+            .unwrap()
+    };
+    let wrong = AgentConfigService::new(db.connection_arc(), key("wrong"));
+    let tools = json!([{ "type": "custom", "headers": { "Authorization": "one" } }]);
+    let sealed = (seal(&right, json!({ "docs": {} })), None);
+    let mixed = (seal(&wrong, json!({ "lost": {} })), Some(tools.clone()));
+    let (first, second) = two_agents(&db, sealed.clone(), mixed.clone()).await;
+
+    // The second agent has a value this key opens, so ask with a third key.
+    let refused = AgentConfigService::new(db.connection_arc(), key("neither"))
+        .encrypt_legacy_inline_configs()
+        .await;
+    assert!(
+        matches!(refused, Err(AgentError::EncryptionError { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(stored(&db, first).await, sealed);
+    assert_eq!(stored(&db, second).await, mixed);
+
+    let summary = right.encrypt_legacy_inline_configs().await.unwrap();
+    let expected = LegacyEncryptionSummary {
+        encrypted: 1,
+        unreadable: 1,
+        failed: 0,
+    };
+    assert_eq!(summary, expected);
+    assert_eq!(stored(&db, first).await, sealed);
+    let (lost, now) = stored(&db, second).await;
+    assert_eq!(lost, mixed.0);
+    assert_ne!(now, mixed.1);
+    let opened = right.decrypt_agent_config(now, "tools_config").unwrap();
+    assert_eq!(opened, Some(tools));
+}
+
+/// Nothing to encrypt, and nothing that opens: the console must start all the
+/// same.
+#[tokio::test]
+async fn a_value_that_does_not_open_is_no_error() {
+    if !temps_test_utils::docker_available().await {
+        eprintln!("Skipping agent configuration encryption test: Docker unavailable");
+        return;
+    }
+    let db = TestDatabase::with_migrations().await.unwrap();
+    let other = AgentConfigService::new(db.connection_arc(), key("other"));
+    let sealed = other
+        .encrypt_agent_config(Some(json!({ "docs": {} })), "mcp_servers_config")
+        .unwrap();
+    let (first, _) = two_agents(&db, (sealed.clone(), None), (None, None)).await;
+    let summary = AgentConfigService::new(db.connection_arc(), key("right"))
+        .encrypt_legacy_inline_configs()
+        .await
+        .unwrap();
+    assert_eq!((summary.encrypted, summary.unreadable), (0, 1));
+    assert_eq!(stored(&db, first).await, (sealed, None));
+}

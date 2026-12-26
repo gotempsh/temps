@@ -440,6 +440,8 @@ pub struct InjectSummary {
     pub env_secret_count: usize,
     pub file_secret_count: usize,
     pub unresolved_mcp_slugs: Vec<String>,
+    /// Left out because what is stored for them cannot be read.
+    pub unavailable_mcps: Vec<super::definition_service::UnavailableMcp>,
     pub unresolved_skill_slugs: Vec<String>,
 }
 
@@ -540,18 +542,24 @@ pub async fn inject(
         let mcp_defs = definition_service
             .get_all_available_mcps(project_id, mcp_slugs)
             .await?;
-        for def in &mcp_defs {
+        for def in &mcp_defs.ready {
             merged.insert(def.slug.clone(), def.config.clone());
         }
-        summary.mcp_count = mcp_defs.len();
+        summary.mcp_count = mcp_defs.ready.len();
 
-        let resolved: std::collections::HashSet<&str> =
-            mcp_defs.iter().map(|d| d.slug.as_str()).collect();
+        let resolved: std::collections::HashSet<&str> = mcp_defs
+            .ready
+            .iter()
+            .map(|d| d.slug.as_str())
+            .chain(mcp_defs.unavailable.iter().map(|d| d.slug.as_str()))
+            .collect();
         for slug in mcp_slugs {
             if !resolved.contains(slug.as_str()) {
                 summary.unresolved_mcp_slugs.push(slug.clone());
             }
         }
+
+        summary.unavailable_mcps = mcp_defs.unavailable;
 
         write_mcp_configs(fs, &merged, &secret_map, provider).await?;
     }

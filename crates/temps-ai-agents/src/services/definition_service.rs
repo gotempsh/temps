@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use sea_orm::sea_query::{Expr, LockType};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter,
-    QueryOrder, Set, TransactionTrait,
+    QueryOrder, QuerySelect, Set,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -11,9 +12,15 @@ use utoipa::ToSchema;
 
 use temps_entities::{project_mcp_definitions, project_skill_definitions};
 
+use super::legacy_encryption::{
+    self, check_key, count_row, has_data_key_form, is_sealed_without_marker, report_unreadable,
+    LegacyEncryptionSummary, Unreadable,
+};
 use crate::error::AgentError;
 
 const ENCRYPTED_VALUE_PREFIX: &str = "temps-encrypted-v1:";
+/// Named in the log when a stored value does not open.
+const TABLE: &str = "project_mcp_definitions";
 const MASKED_VALUE: &str = "***";
 
 /// Validate a slug used as a URL segment AND as a filesystem path component
@@ -101,6 +108,21 @@ pub(crate) fn normalize_description(description: Option<String>) -> Option<Strin
     description.filter(|d| !d.trim().is_empty())
 }
 
+/// The MCP servers a run asked for.
+#[derive(Debug, Default)]
+pub struct AvailableMcps {
+    pub ready: Vec<project_mcp_definitions::Model>,
+    pub unavailable: Vec<UnavailableMcp>,
+}
+
+/// An MCP server a run has to do without: what is stored for it cannot be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnavailableMcp {
+    pub slug: String,
+    /// Which stored value it is and why, without the value.
+    pub reason: String,
+}
+
 pub struct DefinitionService {
     db: Arc<DatabaseConnection>,
     encryption_service: Arc<temps_core::EncryptionService>,
@@ -117,6 +139,8 @@ impl DefinitionService {
         }
     }
 
+    /// `transform` gets the path of each sensitive value (`url`, `env.NAME`,
+    /// `headers.NAME`) and the value.
     fn transform_sensitive_config_values<F>(
         config: &mut serde_json::Value,
         mut transform: F,
@@ -153,51 +177,115 @@ impl DefinitionService {
                 let raw = value.as_str().ok_or_else(|| AgentError::Validation {
                     message: format!("MCP config '{}.{}' must be a string", section_name, name),
                 })?;
-                *value = serde_json::Value::String(transform(name, raw)?);
+                *value =
+                    serde_json::Value::String(transform(&format!("{section_name}.{name}"), raw)?);
             }
         }
         Ok(())
     }
 
+    /// Encrypt every sensitive value of a configuration somebody entered.
     fn encrypt_sensitive_config(
         &self,
         config: &serde_json::Value,
     ) -> Result<serde_json::Value, AgentError> {
+        self.encrypt_changed_config(config, &serde_json::Value::Null)
+    }
+
+    /// The same for a change of the configuration `stored`: a value it already
+    /// holds encrypted stays exactly as it is, whether or not it opens. Any
+    /// other encrypted value is refused, because encrypting it again would
+    /// hide what is wrong until something uses it.
+    fn encrypt_changed_config(
+        &self,
+        config: &serde_json::Value,
+        stored: &serde_json::Value,
+    ) -> Result<serde_json::Value, AgentError> {
         let mut protected = config.clone();
-        Self::transform_sensitive_config_values(&mut protected, |name, value| {
-            if let Some(encrypted) = value.strip_prefix(ENCRYPTED_VALUE_PREFIX) {
-                if self.encryption_service.decrypt_string(encrypted).is_ok() {
-                    return Ok(value.to_string());
-                }
+        Self::transform_sensitive_config_values(&mut protected, |path, value| {
+            let sealed = value.starts_with(ENCRYPTED_VALUE_PREFIX) || has_data_key_form(value);
+            if stored_value(stored, path) == Some(value)
+                && (sealed || is_sealed_without_marker(&self.encryption_service, value))
+            {
+                return Ok(value.to_string());
             }
-            self.encryption_service
-                .encrypt_string(value)
-                .map(|encrypted| format!("{ENCRYPTED_VALUE_PREFIX}{encrypted}"))
-                .map_err(|error| AgentError::EncryptionError {
-                    message: format!("Failed to encrypt MCP config value '{}': {}", name, error),
-                })
+            if sealed {
+                return Err(AgentError::Validation {
+                    message: format!(
+                        "MCP config value '{path}' is an encrypted one. Enter the value itself, \
+                         or '{MASKED_VALUE}' to keep the stored one"
+                    ),
+                });
+            }
+            self.seal(path, value)
         })?;
         Ok(protected)
+    }
+
+    fn seal(&self, path: &str, value: &str) -> Result<String, AgentError> {
+        self.encryption_service
+            .encrypt_string(value)
+            .map(|encrypted| format!("{ENCRYPTED_VALUE_PREFIX}{encrypted}"))
+            .map_err(|error| AgentError::EncryptionError {
+                message: format!("Failed to encrypt MCP config value '{path}': {error}"),
+            })
+    }
+
+    /// What a stored value stands for. Plain text, which a definition from
+    /// before the encryption may hold until the next start, is returned as it
+    /// is. An encrypted value never is.
+    fn open(&self, value: &str) -> Result<String, Unreadable> {
+        let Some(encrypted) = value.strip_prefix(ENCRYPTED_VALUE_PREFIX) else {
+            return if is_sealed_without_marker(&self.encryption_service, value) {
+                Err(Unreadable::NoMarker)
+            } else {
+                Ok(value.to_string())
+            };
+        };
+        match self.encryption_service.decrypt_string(encrypted) {
+            Ok(opened) if opened.starts_with(ENCRYPTED_VALUE_PREFIX) => {
+                Err(Unreadable::EncryptedTwice)
+            }
+            Ok(opened) => Ok(opened),
+            Err(_) => Err(Unreadable::DoesNotOpen),
+        }
+    }
+
+    /// The configuration with every value opened, and the path of each value
+    /// that cannot be. Those are masked, so nothing takes them for the value.
+    fn open_config(
+        &self,
+        config: &serde_json::Value,
+    ) -> Result<(serde_json::Value, Vec<(String, Unreadable)>), AgentError> {
+        let mut opened = config.clone();
+        let mut unreadable = Vec::new();
+        Self::transform_sensitive_config_values(&mut opened, |path, value| {
+            Ok(self.open(value).unwrap_or_else(|reason| {
+                unreadable.push((path.to_string(), reason));
+                MASKED_VALUE.to_string()
+            }))
+        })?;
+        Ok((opened, unreadable))
     }
 
     fn decrypt_sensitive_config(
         &self,
         config: &serde_json::Value,
     ) -> Result<serde_json::Value, AgentError> {
-        let mut decrypted = config.clone();
-        Self::transform_sensitive_config_values(&mut decrypted, |name, value| {
-            let Some(encrypted) = value.strip_prefix(ENCRYPTED_VALUE_PREFIX) else {
-                // Backwards compatibility for rows created before MCP config
-                // encryption was introduced. Startup backfill protects them.
-                return Ok(value.to_string());
-            };
-            self.encryption_service
-                .decrypt_string(encrypted)
-                .map_err(|error| AgentError::EncryptionError {
-                    message: format!("Failed to decrypt MCP config value '{}': {}", name, error),
-                })
-        })?;
-        Ok(decrypted)
+        let (opened, unreadable) = self.open_config(config)?;
+        if unreadable.is_empty() {
+            return Ok(opened);
+        }
+        let problems = unreadable
+            .iter()
+            .map(|(path, reason)| format!("the stored value '{path}' {reason}"))
+            .collect::<Vec<_>>();
+        Err(AgentError::EncryptionError {
+            message: format!(
+                "{}. Enter it again, or start the server with the key it was encrypted with",
+                problems.join("; ")
+            ),
+        })
     }
 
     pub fn mask_sensitive_config(config: &mut serde_json::Value) {
@@ -285,6 +373,20 @@ impl DefinitionService {
     ) -> Result<project_mcp_definitions::Model, AgentError> {
         model.config = self.decrypt_sensitive_config(&model.config)?;
         Ok(model)
+    }
+
+    /// The definition for showing and editing, where one value that cannot be
+    /// read must not hide the rest: it is masked. A configuration of another
+    /// shape than expected is masked as a whole.
+    fn shown_mcp_model(
+        &self,
+        mut model: project_mcp_definitions::Model,
+    ) -> project_mcp_definitions::Model {
+        match self.open_config(&model.config) {
+            Ok((opened, _)) => model.config = opened,
+            Err(_) => Self::mask_sensitive_config(&mut model.config),
+        }
+        model
     }
 
     // ── Skills (project-scoped) ──
@@ -542,10 +644,10 @@ impl DefinitionService {
             .order_by_asc(project_mcp_definitions::Column::Name)
             .all(self.db.as_ref())
             .await?;
-        items
+        Ok(items
             .into_iter()
-            .map(|item| self.decrypt_mcp_model(item))
-            .collect()
+            .map(|item| self.shown_mcp_model(item))
+            .collect())
     }
 
     pub async fn get_mcp(
@@ -553,7 +655,16 @@ impl DefinitionService {
         project_id: i32,
         slug: &str,
     ) -> Result<project_mcp_definitions::Model, AgentError> {
-        let model = project_mcp_definitions::Entity::find()
+        Ok(self.shown_mcp_model(self.stored_mcp(project_id, slug).await?))
+    }
+
+    /// The definition as it is in the database, its values still encrypted.
+    async fn stored_mcp(
+        &self,
+        project_id: i32,
+        slug: &str,
+    ) -> Result<project_mcp_definitions::Model, AgentError> {
+        project_mcp_definitions::Entity::find()
             .filter(project_mcp_definitions::Column::ProjectId.eq(project_id))
             .filter(project_mcp_definitions::Column::Slug.eq(slug))
             .one(self.db.as_ref())
@@ -561,8 +672,7 @@ impl DefinitionService {
             .ok_or(AgentError::McpDefinitionNotFound {
                 project_id,
                 slug: slug.to_string(),
-            })?;
-        self.decrypt_mcp_model(model)
+            })
     }
 
     pub async fn get_mcps_by_slugs(
@@ -617,7 +727,7 @@ impl DefinitionService {
             .insert(self.db.as_ref())
             .await
             .map_err(|e| fold_mcp_dup(e, Some(project_id), &request.slug))?;
-        self.decrypt_mcp_model(model)
+        Ok(self.shown_mcp_model(model))
     }
 
     pub async fn update_mcp(
@@ -626,7 +736,7 @@ impl DefinitionService {
         slug: &str,
         request: UpdateMcpDefinitionRequest,
     ) -> Result<project_mcp_definitions::Model, AgentError> {
-        let existing = self.get_mcp(project_id, slug).await?;
+        let existing = self.stored_mcp(project_id, slug).await?;
         let existing_config = existing.config.clone();
         let mut active: project_mcp_definitions::ActiveModel = existing.into();
 
@@ -638,15 +748,15 @@ impl DefinitionService {
         }
         if let Some(mut config) = request.config {
             Self::merge_masked_config(&existing_config, &mut config, "")?;
-            active.config = Set(self.encrypt_sensitive_config(&config)?);
+            active.config = Set(self.encrypt_changed_config(&config, &existing_config)?);
         }
 
         let model = active.update(self.db.as_ref()).await?;
-        self.decrypt_mcp_model(model)
+        Ok(self.shown_mcp_model(model))
     }
 
     pub async fn delete_mcp(&self, project_id: i32, slug: &str) -> Result<(), AgentError> {
-        let existing = self.get_mcp(project_id, slug).await?;
+        let existing = self.stored_mcp(project_id, slug).await?;
         let active: project_mcp_definitions::ActiveModel = existing.into();
         active.delete(self.db.as_ref()).await?;
         Ok(())
@@ -662,17 +772,25 @@ impl DefinitionService {
             .order_by_asc(project_mcp_definitions::Column::Name)
             .all(self.db.as_ref())
             .await?;
-        items
+        Ok(items
             .into_iter()
-            .map(|item| self.decrypt_mcp_model(item))
-            .collect()
+            .map(|item| self.shown_mcp_model(item))
+            .collect())
     }
 
     pub async fn get_global_mcp(
         &self,
         slug: &str,
     ) -> Result<project_mcp_definitions::Model, AgentError> {
-        let model = project_mcp_definitions::Entity::find()
+        Ok(self.shown_mcp_model(self.stored_global_mcp(slug).await?))
+    }
+
+    /// The definition as it is in the database, its values still encrypted.
+    async fn stored_global_mcp(
+        &self,
+        slug: &str,
+    ) -> Result<project_mcp_definitions::Model, AgentError> {
+        project_mcp_definitions::Entity::find()
             .filter(project_mcp_definitions::Column::ProjectId.is_null())
             .filter(project_mcp_definitions::Column::Slug.eq(slug))
             .one(self.db.as_ref())
@@ -680,8 +798,7 @@ impl DefinitionService {
             .ok_or(AgentError::McpDefinitionNotFound {
                 project_id: 0,
                 slug: slug.to_string(),
-            })?;
-        self.decrypt_mcp_model(model)
+            })
     }
 
     pub async fn create_global_mcp(
@@ -716,7 +833,7 @@ impl DefinitionService {
             .insert(self.db.as_ref())
             .await
             .map_err(|e| fold_mcp_dup(e, None, &request.slug))?;
-        self.decrypt_mcp_model(model)
+        Ok(self.shown_mcp_model(model))
     }
 
     pub async fn update_global_mcp(
@@ -724,7 +841,7 @@ impl DefinitionService {
         slug: &str,
         request: UpdateMcpDefinitionRequest,
     ) -> Result<project_mcp_definitions::Model, AgentError> {
-        let existing = self.get_global_mcp(slug).await?;
+        let existing = self.stored_global_mcp(slug).await?;
         let existing_config = existing.config.clone();
         let mut active: project_mcp_definitions::ActiveModel = existing.into();
 
@@ -736,28 +853,30 @@ impl DefinitionService {
         }
         if let Some(mut config) = request.config {
             Self::merge_masked_config(&existing_config, &mut config, "")?;
-            active.config = Set(self.encrypt_sensitive_config(&config)?);
+            active.config = Set(self.encrypt_changed_config(&config, &existing_config)?);
         }
 
         let model = active.update(self.db.as_ref()).await?;
-        self.decrypt_mcp_model(model)
+        Ok(self.shown_mcp_model(model))
     }
 
     pub async fn delete_global_mcp(&self, slug: &str) -> Result<(), AgentError> {
-        let existing = self.get_global_mcp(slug).await?;
+        let existing = self.stored_global_mcp(slug).await?;
         let active: project_mcp_definitions::ActiveModel = existing.into();
         active.delete(self.db.as_ref()).await?;
         Ok(())
     }
 
-    /// Get all MCP servers available to a project: project-scoped + global definitions.
+    /// The MCP servers of a run: project-scoped and global definitions. One
+    /// whose stored values cannot be read is left out and named, so that a run
+    /// goes on with the others and never hands on an encrypted value.
     pub async fn get_all_available_mcps(
         &self,
         project_id: i32,
         slugs: &[String],
-    ) -> Result<Vec<project_mcp_definitions::Model>, AgentError> {
+    ) -> Result<AvailableMcps, AgentError> {
         if slugs.is_empty() {
-            return Ok(vec![]);
+            return Ok(AvailableMcps::default());
         }
         let items = project_mcp_definitions::Entity::find()
             .filter(
@@ -768,10 +887,18 @@ impl DefinitionService {
             .filter(project_mcp_definitions::Column::Slug.is_in(slugs.iter().map(|s| s.as_str())))
             .all(self.db.as_ref())
             .await?;
-        items
-            .into_iter()
-            .map(|item| self.decrypt_mcp_model(item))
-            .collect()
+        let mut available = AvailableMcps::default();
+        for item in items {
+            let slug = item.slug.clone();
+            match self.decrypt_mcp_model(item) {
+                Ok(model) => available.ready.push(model),
+                Err(error) => available.unavailable.push(UnavailableMcp {
+                    slug,
+                    reason: error.to_string(),
+                }),
+            }
+        }
+        Ok(available)
     }
 
     pub async fn reveal_mcp_config_value(
@@ -780,76 +907,142 @@ impl DefinitionService {
         slug: &str,
         field_path: &str,
     ) -> Result<String, AgentError> {
+        if field_path != "url"
+            && !matches!(field_path.split_once('.'), Some(("env" | "headers", name)) if !name.is_empty())
+        {
+            return Err(AgentError::Validation {
+                message: format!(
+                    "MCP config field '{field_path}' must identify url or one env or headers value"
+                ),
+            });
+        }
         let model = match project_id {
-            Some(project_id) => self.get_mcp(project_id, slug).await?,
-            None => self.get_global_mcp(slug).await?,
+            Some(project_id) => self.stored_mcp(project_id, slug).await?,
+            None => self.stored_global_mcp(slug).await?,
         };
-        if field_path == "url" {
-            return model
-                .config
-                .get("url")
-                .and_then(serde_json::Value::as_str)
-                .map(ToString::to_string)
-                .ok_or_else(|| AgentError::McpConfigFieldNotFound {
-                    slug: slug.to_string(),
-                    field: field_path.to_string(),
-                });
-        }
-        let Some((section, name)) = field_path.split_once('.') else {
-            return Err(AgentError::Validation {
-                message: format!(
-                    "MCP config field '{}' must identify url or one env or headers value",
-                    field_path
-                ),
-            });
-        };
-        if !matches!(section, "env" | "headers") || name.is_empty() {
-            return Err(AgentError::Validation {
-                message: format!(
-                    "MCP config field '{}' must identify url or one env or headers value",
-                    field_path
-                ),
-            });
-        }
-        let value = model
-            .config
-            .get(section)
-            .and_then(|section| section.get(name))
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| AgentError::McpConfigFieldNotFound {
+        let stored = stored_value(&model.config, field_path).ok_or_else(|| {
+            AgentError::McpConfigFieldNotFound {
                 slug: slug.to_string(),
                 field: field_path.to_string(),
-            })?;
-        Ok(value.to_string())
+            }
+        })?;
+        self.open(stored)
+            .map_err(|reason| AgentError::EncryptionError {
+                message: format!(
+                    "The stored value '{field_path}' of MCP server '{slug}' {reason}. Enter it \
+                     again, or start the server with the key it was encrypted with"
+                ),
+            })
     }
 
-    /// One-time startup protection for MCP definitions created by older
-    /// versions that stored env/header values as plaintext.
-    pub async fn encrypt_legacy_mcp_configs(&self) -> Result<u64, AgentError> {
+    /// Encrypt the values an earlier release saved as plain text, one
+    /// definition at a time. What is already encrypted is never replaced: a
+    /// value that does not open is reported and stays as it is, because the
+    /// key that opens it may come back.
+    pub async fn encrypt_legacy_mcp_configs(&self) -> Result<LegacyEncryptionSummary, AgentError> {
         let models = project_mcp_definitions::Entity::find()
+            .order_by_asc(project_mcp_definitions::Column::Id)
             .all(self.db.as_ref())
             .await?;
-        let mut pending = Vec::new();
+        let mut summary = LegacyEncryptionSummary::default();
+        let mut plain = Vec::new();
         for model in models {
-            let protected = self.encrypt_sensitive_config(&model.config)?;
-            if protected != model.config {
-                pending.push((model, protected));
+            match self.open_config(&model.config) {
+                Ok((_, unreadable)) => {
+                    summary.unreadable += unreadable.len() as u64;
+                    for (field, reason) in unreadable {
+                        report_unreadable(TABLE, model.id, &format!("config.{field}"), reason);
+                    }
+                    if self.encrypt_plain_values(&model.config)? != model.config {
+                        plain.push(model.id);
+                    }
+                }
+                Err(error) => count_row(&mut summary, TABLE, model.id, Err(error))?,
             }
         }
-        if pending.is_empty() {
-            return Ok(0);
+        if plain.is_empty() {
+            return Ok(summary);
         }
-
-        let transaction = self.db.begin().await?;
-        let updated = pending.len() as u64;
-        for (model, protected) in pending {
-            let mut active: project_mcp_definitions::ActiveModel = model.into();
-            active.config = Set(protected);
-            active.update(&transaction).await?;
+        check_key(
+            self.db.as_ref(),
+            &self.encryption_service,
+            "MCP server configuration",
+        )
+        .await?;
+        for id in plain {
+            count_row(
+                &mut summary,
+                TABLE,
+                id,
+                self.encrypt_plain_definition(id).await,
+            )?;
         }
-        transaction.commit().await?;
-        Ok(updated)
+        Ok(summary)
     }
+
+    /// Encrypt what is plain text in one definition. `false` when nothing is
+    /// any more. The row is read under its lock, so an edit made meanwhile
+    /// wins.
+    async fn encrypt_plain_definition(&self, id: i32) -> Result<bool, AgentError> {
+        let txn = legacy_encryption::begin(self.db.as_ref()).await?;
+        let Some(model) = project_mcp_definitions::Entity::find_by_id(id)
+            .lock(LockType::NoKeyUpdate)
+            .one(&txn)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let protected = self.encrypt_plain_values(&model.config)?;
+        if protected == model.config {
+            return Ok(false);
+        }
+        // Not through the active model: the definition itself does not change.
+        project_mcp_definitions::Entity::update_many()
+            .col_expr(
+                project_mcp_definitions::Column::Config,
+                Expr::value(protected),
+            )
+            .filter(project_mcp_definitions::Column::Id.eq(id))
+            .exec(&txn)
+            .await?;
+        txn.commit().await?;
+        Ok(true)
+    }
+
+    /// `config` with its plain text encrypted, each new value opened again and
+    /// compared, and everything else as it is.
+    fn encrypt_plain_values(
+        &self,
+        config: &serde_json::Value,
+    ) -> Result<serde_json::Value, AgentError> {
+        let mut protected = config.clone();
+        Self::transform_sensitive_config_values(&mut protected, |path, value| {
+            if value.starts_with(ENCRYPTED_VALUE_PREFIX)
+                || is_sealed_without_marker(&self.encryption_service, value)
+            {
+                return Ok(value.to_string());
+            }
+            let encrypted = self.seal(path, value)?;
+            if self.open(&encrypted).as_deref() != Ok(value) {
+                return Err(AgentError::EncryptionError {
+                    message: format!(
+                        "The encrypted MCP config value '{path}' does not read back as the original"
+                    ),
+                });
+            }
+            Ok(encrypted)
+        })?;
+        Ok(protected)
+    }
+}
+
+/// The sensitive value at `path` (`url`, `env.NAME` or `headers.NAME`).
+fn stored_value<'a>(config: &'a serde_json::Value, path: &str) -> Option<&'a str> {
+    match path.split_once('.') {
+        None => config.get(path),
+        Some((section, name)) => config.get(section)?.get(name),
+    }?
+    .as_str()
 }
 
 /// Map a Sea-ORM insert error to a typed `AlreadyExists` variant when the

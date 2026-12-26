@@ -24,6 +24,7 @@ pub mod public_ingress;
 mod retention;
 mod service;
 pub mod settings_guard;
+mod stored_value_sample;
 pub mod vault_key_provider;
 
 pub use app_settings::{
@@ -92,3 +93,4 @@ pub use service::{
     rebase_on_cloud_external_url, store_new_installation_rules, turn_on_awaited_second_factor_rule,
     NEW_INSTALLATION_SESSION_IDLE_MINUTES,
 };
+pub use stored_value_sample::{try_key_on_stored_values, SampledValues};
