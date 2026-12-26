@@ -311,6 +311,9 @@ pub trait KeyProviderFactory: Send + Sync {
     /// Build it from the file's settings. Runs on the runtime that later calls
     /// it, before the database is opened. The [`KeyRef`] of the result starts
     /// with [`Self::name`].
+    ///
+    /// Leave talking to the service to [`KeyProvider`]: without a provider there
+    /// is nothing an administrator could start the server with.
     async fn build(
         &self,
         settings: &KeyProviderSettings,

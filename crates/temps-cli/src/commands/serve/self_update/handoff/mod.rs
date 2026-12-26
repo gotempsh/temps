@@ -624,6 +624,10 @@ fn read_log_tail(path: &Path) -> Option<String> {
 /// its own, finished, handoff directory to the next one: the new process
 /// would wait on a socket in a directory that has been removed and the
 /// handoff would time out, every time, after the first update on a host.
+///
+/// `--start-with-unopened-data-keys` is what an operator said about one start,
+/// so it is removed as well. When the keys still do not open, the successor
+/// refuses to start and this process goes on serving.
 pub(crate) fn successor_args<I>(args: I, dir: &Path) -> Vec<std::ffi::OsString>
 where
     I: IntoIterator<Item = std::ffi::OsString>,
@@ -642,7 +646,7 @@ where
             skip_value = true;
             continue;
         }
-        if as_str.starts_with("--successor=") {
+        if as_str.starts_with("--successor=") || as_str == "--start-with-unopened-data-keys" {
             continue;
         }
         out.push(arg);

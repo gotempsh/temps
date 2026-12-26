@@ -1854,6 +1854,8 @@ impl BackupCommand {
             db.as_ref(),
             &encryption_service,
             &encryption_service.local_key_provider(),
+            // A value whose key is not here fails on its own.
+            temps_config::data_keys::Unopened::Report,
         )
         .await?;
 
@@ -2354,6 +2356,8 @@ impl BackupCommand {
             &db,
             &encryption_service,
             &encryption_service.local_key_provider(),
+            // A value whose key is not here fails on its own.
+            temps_config::data_keys::Unopened::Report,
         ))?;
 
         let decrypted_config = if let Some(config) = &service.config {

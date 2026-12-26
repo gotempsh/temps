@@ -21,7 +21,7 @@ use temps_entities::types::RoleType;
 use temps_entities::{roles, user_roles, users};
 use tracing::{error, info};
 
-const HOST_USER_AGENT: &str = "temps-cli (host)";
+pub(crate) const HOST_USER_AGENT: &str = "temps-cli (host)";
 
 #[derive(Args)]
 pub struct DatabaseArgs {
@@ -103,7 +103,7 @@ async fn record(audit: &dyn AuditLogger, event: HostRecoveryAudit) {
 
 /// The audit sink of a one-shot command. No event here has a client address,
 /// so the geolocation service is never consulted.
-fn audit_logger(db: Arc<DatabaseConnection>) -> temps_audit::AuditService {
+pub(crate) fn audit_logger(db: Arc<DatabaseConnection>) -> temps_audit::AuditService {
     let geoip = Arc::new(temps_geo::GeoIpService::Mock(
         temps_geo::MockGeoIpService::new(),
     ));
