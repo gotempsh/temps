@@ -358,22 +358,24 @@ async fn a_change_that_needs_a_new_container_leaves_a_worker_database_running() 
         let free = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
         free.local_addr().expect("its number").port()
     };
+    let node_id = node.id;
+    let create_request = || CreateExternalServiceRequest {
+        name: name.clone(),
+        service_type: ServiceType::Postgres,
+        version: None,
+        parameters: HashMap::from([
+            ("docker_image".to_string(), json!(IMAGE)),
+            ("username".to_string(), json!("postgres")),
+            ("database".to_string(), json!("postgres")),
+            ("password".to_string(), json!("worker-update-test")),
+            ("port".to_string(), json!(port.to_string())),
+        ]),
+        node_id: Some(node_id),
+        topology: "standalone".to_string(),
+        members: Vec::new(),
+    };
     let service = manager
-        .create_service(CreateExternalServiceRequest {
-            name: name.clone(),
-            service_type: ServiceType::Postgres,
-            version: None,
-            parameters: HashMap::from([
-                ("docker_image".to_string(), json!(IMAGE)),
-                ("username".to_string(), json!("postgres")),
-                ("database".to_string(), json!("postgres")),
-                ("password".to_string(), json!("worker-update-test")),
-                ("port".to_string(), json!(port.to_string())),
-            ]),
-            node_id: Some(node.id),
-            topology: "standalone".to_string(),
-            members: Vec::new(),
-        })
+        .create_service(create_request())
         .await
         .expect("create the service on the worker");
     psql_when_ready(&docker, &container, "SELECT 1").await;
@@ -601,4 +603,20 @@ async fn a_change_that_needs_a_new_container_leaves_a_worker_database_running() 
         psql_when_ready(&docker, &container, "SELECT word FROM kept").await,
         "still here"
     );
+
+    // A service whose record is gone while its container still runs, as after
+    // restoring an older backup of Temps. Creating one with the same name
+    // fails, and must not stop the database that is there.
+    psql_when_ready(&docker, &container, "SELECT 1").await;
+    let running = identity(&docker, &container).await;
+    temps_entities::external_services::Entity::delete_by_id(service.id)
+        .exec(database.connection())
+        .await
+        .expect("forget the service");
+    let refused = manager
+        .create_service(create_request())
+        .await
+        .expect_err("its container is there already");
+    assert_eq!(identity(&docker, &container).await, running, "{refused:?}");
+    assert!(refused.to_string().contains(&container), "{refused}");
 }
