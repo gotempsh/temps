@@ -985,7 +985,7 @@ async fn a_refused_catch_up_check_lifts_the_fence_without_asking_again() {
                 primary_after: PrimaryAfterFailure::WritableAgain,
                 reason,
                 ..
-            } if reason.contains("worker-1")
+            } if reason.contains("worker-1") && reason.contains("update the node's agent")
         ),
         "{error:?}"
     );

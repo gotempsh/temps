@@ -39,6 +39,19 @@ pub enum OperationRefusal {
     },
 }
 
+impl OperationRefusal {
+    /// Why the node does not run it and what to do about it, without a final
+    /// full stop, for a longer message to carry.
+    pub fn with_remedy(&self) -> String {
+        match self {
+            Self::HostPolicy(denied) => denied.to_string().trim_end_matches('.').to_string(),
+            Self::AgentOutdated { .. } => {
+                format!("{self}; update the node's agent to this version and try again")
+            }
+        }
+    }
+}
+
 impl From<OperationRefusal> for ExternalServiceError {
     fn from(refusal: OperationRefusal) -> Self {
         match refusal {

@@ -732,21 +732,11 @@ fn start_failure(service_id: i32, member: String, error: SwitchoverError) -> Ext
             refusal,
             lifted_from: Some(target),
             ..
-        }) => {
-            let reason = match &refusal {
-                OperationRefusal::HostPolicy(denied) => {
-                    denied.to_string().trim_end_matches('.').to_string()
-                }
-                OperationRefusal::AgentOutdated { .. } => {
-                    format!("{refusal}; update the node's agent to this version and try again")
-                }
-            };
-            ExternalServiceError::SwitchoverRefusedAfterLift {
-                target,
-                refusal: reason,
-                source: Box::new(refusal.into()),
-            }
-        }
+        }) => ExternalServiceError::SwitchoverRefusedAfterLift {
+            target,
+            refusal: refusal.with_remedy(),
+            source: Box::new(refusal.into()),
+        },
         SwitchoverError::Refused(refusal) => ExternalServiceError::SwitchoverRefused {
             service_id,
             member,

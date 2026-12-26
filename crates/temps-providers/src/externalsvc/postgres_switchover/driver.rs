@@ -596,13 +596,22 @@ pub async fn start_switchover(
             Ok(CatchUp::Reached { flushed }) => break flushed,
             Ok(CatchUp::Behind { flushed }) => format!("flushed up to {}", format_lsn(flushed)),
             Ok(CatchUp::NotStreaming) => "not streaming from the primary".to_string(),
-            // Asking again gets the same answer, and the primary is read-only
-            // meanwhile.
-            Err(error) if error.refusal().is_some() => {
-                let after = release_fence(host, timings, &primary).await;
-                return Err(failed(SwitchoverStage::CatchUp, error.to_string(), after));
-            }
-            Err(error) => error.to_string(),
+            // Asking again after a refusal gets the same answer, and the
+            // primary is read-only meanwhile.
+            Err(error) => match error.refusal() {
+                Some(refusal) => {
+                    let after = release_fence(host, timings, &primary).await;
+                    return Err(failed(
+                        SwitchoverStage::CatchUp,
+                        format!(
+                            "'{primary}' could not be asked whether '{target}' caught up: {}",
+                            refusal.with_remedy()
+                        ),
+                        after,
+                    ));
+                }
+                None => error.to_string(),
+            },
         };
         if Instant::now() >= deadline {
             let after = release_fence(host, timings, &primary).await;
