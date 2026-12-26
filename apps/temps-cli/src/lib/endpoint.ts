@@ -33,6 +33,7 @@ import { client } from './api-client.js'
 import { call, confirmRisk, connect, output, printList } from './command-kit.js'
 import { applyAssignments, collect, parseAssignment, readJsonObject, type JsonObject } from './json-edit.js'
 import { parseIntegerFlag, resolveProjectFlag } from './project-id.js'
+import { writeStream } from './stream-output.js'
 import { trimOneTrailingNewline } from './value-source.js'
 import { ValidationError } from '../utils/errors.js'
 import WebSocket from 'ws'
@@ -643,13 +644,13 @@ export function endpoint<F extends (options: never) => unknown>(
       if (error !== undefined || !response?.ok) {
         await call(what, async () => ({ error: error ?? `HTTP ${response?.status}`, response }))
       }
-      const reply = new Response((data ?? null) as ReadableStream | null)
+      const reply = (data ?? null) as ReadableStream<Uint8Array> | null
       const target = String(options.output ?? '-')
       if (target === '-') {
-        await Bun.write(Bun.stdout, reply)
+        await writeStream(reply)
         return
       }
-      const written = await Bun.write(target, reply)
+      const written = await writeStream(reply, target)
       if (!options.json) success(`Saved ${written} bytes to ${target}`)
       else output({ path: target, bytes: written }, { json: true })
       return
