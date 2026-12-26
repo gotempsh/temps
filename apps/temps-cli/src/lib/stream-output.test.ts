@@ -38,6 +38,12 @@ describe('writeStream', () => {
     }
   })
 
+  test('refuses a file without a name instead of printing the body', async () => {
+    const out = new PassThrough()
+    await expect(writeStream(body(), '', out)).rejects.toThrow('no name')
+    expect(out.readableLength).toBe(0)
+  })
+
   test('writes to stdout without ending it', async () => {
     const out = new PassThrough()
     const chunks: Buffer[] = []

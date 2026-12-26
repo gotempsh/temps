@@ -98,6 +98,22 @@ for (const [name, runtime] of [
       )
     }, 30_000)
 
+    test('is not printed for an empty -o', async () => {
+      await Promise.all(
+        commands.map(async (command) => {
+          const argv = command('large').filter((arg) => arg !== '-o' && arg !== '-')
+          const child = start(run, [...argv, '-o', ''], 'pipe')
+          const [stdout, stderr, code] = await Promise.all([
+            new Response(child.stdout as ReadableStream).text(),
+            new Response(child.stderr).text(),
+            child.exited,
+          ])
+          expect({ code, stdout }).toEqual({ code: 1, stdout: '' })
+          expect(stderr).toContain('no name')
+        }),
+      )
+    }, 30_000)
+
     test('is saved with -o', async () => {
       const file = join(mkdtempSync(join(dir, 'save-')), 'new', 'large.bin')
       const child = start(run, ['blob', 'get', 'large', '-p', '7', '-o', file], 'pipe')

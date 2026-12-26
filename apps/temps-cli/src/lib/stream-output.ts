@@ -18,13 +18,15 @@ import type { ReadableStream as WebReadableStream } from 'node:stream/web'
 
 /**
  * Pipe `body` to `output`, creating missing parent directories, or to `stdout`
- * when no path is given. Returns the bytes written.
+ * when no path is given. Returns the bytes written. An empty path is an error:
+ * `-o "$FILE"` with an unset variable must not print the download.
  */
 export async function writeStream(
   body: ReadableStream<Uint8Array> | null,
   output?: string,
   stdout: Writable = process.stdout,
 ): Promise<number> {
+  if (output === '') throw new Error('The output file has no name')
   let bytes = 0
   const count = new Transform({
     transform(chunk: Buffer, _encoding, done) {
@@ -35,7 +37,7 @@ export async function writeStream(
   const source = body
     ? Readable.fromWeb(body as unknown as WebReadableStream<Uint8Array>)
     : Readable.from([])
-  if (output) {
+  if (output !== undefined) {
     await mkdir(dirname(output), { recursive: true })
     await pipeline(source, count, createWriteStream(output))
   } else {
