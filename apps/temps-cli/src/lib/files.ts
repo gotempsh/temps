@@ -50,20 +50,44 @@ export async function openFile(path: string): Promise<Blob | undefined> {
   }
 }
 
-/** The types the server tells apart by name when a client declares none. */
+/** Node has no table of its own. The server knows the images and the texts by name, but not the rest. */
 const CONTENT_TYPES: Record<string, string> = {
+  '.7z': 'application/x-7z-compressed',
+  '.avif': 'image/avif',
+  '.css': 'text/css;charset=utf-8',
   '.csv': 'text/csv',
+  '.doc': 'application/msword',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   '.gif': 'image/gif',
+  '.gz': 'application/gzip',
+  '.heic': 'image/heic',
+  '.html': 'text/html;charset=utf-8',
   '.jpeg': 'image/jpeg',
   '.jpg': 'image/jpeg',
+  '.js': 'text/javascript;charset=utf-8',
   '.json': 'application/json;charset=utf-8',
   '.log': 'text/plain;charset=utf-8',
   '.md': 'text/markdown',
+  '.mov': 'video/quicktime',
+  '.mp3': 'audio/mpeg',
+  '.mp4': 'video/mp4',
   '.pdf': 'application/pdf',
   '.png': 'image/png',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
   '.svg': 'image/svg+xml',
+  '.tar': 'application/x-tar',
+  '.tif': 'image/tiff',
+  '.tiff': 'image/tiff',
   '.txt': 'text/plain;charset=utf-8',
+  '.wav': 'audio/x-wav',
+  '.webm': 'video/webm',
   '.webp': 'image/webp',
+  '.xls': 'application/vnd.ms-excel',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.xml': 'application/xml',
+  '.yaml': 'text/yaml',
+  '.yml': 'text/yaml',
+  '.zip': 'application/zip',
 }
 
 /** The content type of a file by its name; '' when it is not a common one. */

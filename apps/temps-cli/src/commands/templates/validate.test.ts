@@ -450,6 +450,30 @@ describe("validateNativeTemplateConfig", () => {
 });
 
 describe("readAndValidateTemplatePath", () => {
+  test("applies a merge key", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "temps-template-merge-"));
+    tempDirectories.push(directory);
+    const path = join(directory, "merged.yaml");
+    await writeFile(
+      path,
+      `x-source: &source
+  url: https://example.test/merged.git
+slug: merged
+name: Merged
+kind: starter
+git:
+  <<: *source
+preset: nextjs
+`,
+    );
+
+    expect(await readAndValidateTemplatePath(path)).toEqual({
+      valid: true,
+      errors: [],
+      templateCount: 1,
+    });
+  });
+
   test("validates a recursively split starter and service catalog", async () => {
     const directory = await mkdtemp(join(tmpdir(), "temps-template-catalog-"));
     tempDirectories.push(directory);

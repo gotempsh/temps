@@ -130,6 +130,12 @@ describe.skipIf(!node)('the published CLI on Node', () => {
       body: '"mime_type":"text/plain;charset=utf-8"',
     },
     {
+      argv: () => ['ai', 'chat', 'upload', 'c1', file('chat.zip', text)],
+      reply: () => ({ upload_id: 'u1', chunk_bytes: 1024, received_bytes: Buffer.byteLength(text) }),
+      request: 'POST /api/ai/conversations/c1/attachment-uploads',
+      body: '"mime_type":"application/zip"',
+    },
+    {
       argv: () => ['ai', 'chat', 'upload', 'c1', file('chunk.txt', text)],
       reply: () => ({ upload_id: 'u1', chunk_bytes: 1024, received_bytes: Buffer.byteLength(text) }),
       request: 'PUT /api/ai/conversations/c1/attachment-uploads/u1/chunk',
