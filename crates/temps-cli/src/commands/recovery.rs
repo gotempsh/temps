@@ -172,6 +172,33 @@ struct RestoredAdministrator {
     email: String,
     undeleted: bool,
     admin_role_granted: bool,
+    /// A second factor is required before sensitive actions from now on.
+    second_factor_rule_started: bool,
+}
+
+impl RestoredAdministrator {
+    /// What the operator is told.
+    fn summary(&self) -> String {
+        let account = if self.undeleted || self.admin_role_granted {
+            format!(
+                "{} (ID {}) is an administrator again.",
+                self.email, self.user_id
+            )
+        } else {
+            format!("{} is already an administrator.", self.email)
+        };
+        if self.second_factor_rule_started {
+            format!(
+                "{account} They have a second factor, so it is now required before sensitive \
+                 actions, as set up for this installation: an API key can no longer create keys, \
+                 users or nodes. Change it under Settings > Security."
+            )
+        } else if self.undeleted || self.admin_role_granted {
+            account
+        } else {
+            format!("{account} Nothing changed.")
+        }
+    }
 }
 
 /// Which account the operator means.
@@ -258,21 +285,26 @@ async fn restore_administrator(
         )
         .await;
     }
-    start_second_factor_rule(db, audit, user.id).await;
+    let second_factor_rule_started = start_second_factor_rule(db, audit, user.id).await;
     Ok(RestoredAdministrator {
         user_id: user.id,
         email,
         undeleted,
         admin_role_granted,
+        second_factor_rule_started,
     })
 }
 
 /// The second factor rule of a new installation waits for an administrator who
 /// has one, which may be who just came back. They are back either way, and the
-/// next sign-in with a second factor tries again.
-async fn start_second_factor_rule(db: &DatabaseConnection, audit: &dyn AuditLogger, user_id: i32) {
+/// next sign-in with a second factor tries again. Returns whether it started.
+async fn start_second_factor_rule(
+    db: &DatabaseConnection,
+    audit: &dyn AuditLogger,
+    user_id: i32,
+) -> bool {
     match temps_config::turn_on_awaited_second_factor_rule(db).await {
-        Ok(false) => {}
+        Ok(false) => false,
         Ok(true) => {
             info!(
                 user_id,
@@ -289,12 +321,16 @@ async fn start_second_factor_rule(db: &DatabaseConnection, audit: &dyn AuditLogg
                 },
             )
             .await;
+            true
         }
-        Err(error) => error!(
-            user_id,
-            %error,
-            "Failed to turn on the second factor rule that waits for an administrator"
-        ),
+        Err(error) => {
+            error!(
+                user_id,
+                %error,
+                "Failed to turn on the second factor rule that waits for an administrator"
+            );
+            false
+        }
     }
 }
 
@@ -351,21 +387,7 @@ impl RestoreAdminCommand {
             admin_role_granted = restored.admin_role_granted,
             "Administrator restored from the host"
         );
-        if !restored.undeleted && !restored.admin_role_granted {
-            println!(
-                "{} is already an administrator; nothing changed.",
-                restored.email
-            );
-        } else {
-            println!(
-                "{}",
-                format!(
-                    "✅ {} (ID {}) is an administrator again.",
-                    restored.email, restored.user_id
-                )
-                .bright_green()
-            );
-        }
+        println!("{}", format!("✅ {}", restored.summary()).bright_green());
         println!(
             "To set a new password: temps reset-admin-password --email {}",
             restored.email
@@ -508,6 +530,7 @@ mod tests {
                 email: "ops@example.com".to_string(),
                 undeleted: true,
                 admin_role_granted: true,
+                second_factor_rule_started: false,
             }
         );
         let untouched = users::Entity::find_by_id(neighbour)
@@ -522,6 +545,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!again.undeleted && !again.admin_role_granted);
+        assert!(again.summary().ends_with("Nothing changed."));
         assert_eq!(audit.operations(), ["ADMIN_RESTORED_FROM_HOST"]);
     }
 
@@ -568,17 +592,20 @@ mod tests {
         .update(db)
         .await
         .unwrap();
-        restore_administrator(db, &audit, Account::Id(with))
+        // The account itself needs no change, and the operator still learns
+        // what did.
+        grant_admin(db, with).await.unwrap();
+        let restored = restore_administrator(db, &audit, Account::Id(with))
             .await
             .unwrap();
         assert!(rule().await);
+        assert!(!restored.undeleted && !restored.admin_role_granted);
+        let summary = restored.summary();
+        assert!(summary.contains("required before sensitive"), "{summary}");
+        assert!(!summary.contains("Nothing changed"), "{summary}");
         assert_eq!(
             audit.operations(),
-            [
-                "ADMIN_RESTORED_FROM_HOST",
-                "ADMIN_RESTORED_FROM_HOST",
-                "SECOND_FACTOR_RULE_TURNED_ON"
-            ]
+            ["ADMIN_RESTORED_FROM_HOST", "SECOND_FACTOR_RULE_TURNED_ON"]
         );
     }
 
