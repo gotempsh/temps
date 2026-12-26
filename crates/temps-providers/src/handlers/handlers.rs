@@ -221,6 +221,7 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
         | E::HostPolicyDenied { .. }
         | E::ServiceOperationUnsupported { .. }
         | E::InvalidServiceOperation { .. }
+        | E::SwitchoverRefusedAfterLift { .. }
         | E::ServiceNodeLost { .. }
         | E::DockerUnavailable(_)
         | E::LocalWorkloadsDisabled { .. }
@@ -303,6 +304,7 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
         | E::HostPolicyDenied { .. }
         | E::ServiceOperationUnsupported { .. }
         | E::InvalidServiceOperation { .. }
+        | E::SwitchoverRefusedAfterLift { .. }
         | E::ServiceNodeLost { .. }
         | E::DockerUnavailable(_)
         | E::LocalWorkloadsDisabled { .. }
@@ -432,6 +434,7 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         | E::HostPolicyDenied { .. }
         | E::ServiceOperationUnsupported { .. }
         | E::InvalidServiceOperation { .. }
+        | E::SwitchoverRefusedAfterLift { .. }
         | E::DockerUnavailable(_)
         | E::LocalWorkloadsDisabled { .. }
         | E::InvalidHealthcheck { .. }

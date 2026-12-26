@@ -500,6 +500,21 @@ pub enum ExternalServiceError {
         operation: &'static str,
     },
 
+    /// A member's node does not run a step a switchover needs, and an earlier
+    /// step had already lifted an older fence from the target: unlike
+    /// [`Self::HostPolicyDenied`] and [`Self::ServiceOperationUnsupported`]
+    /// (one of which is the `source`), something ran.
+    #[error(
+        "The switchover to '{target}' did not start: {refusal}. The primary was not changed, but \
+         the read-only fence '{target}' kept from an earlier switchover was lifted"
+    )]
+    SwitchoverRefusedAfterLift {
+        target: String,
+        refusal: String,
+        #[source]
+        source: Box<ExternalServiceError>,
+    },
+
     /// A stored value cannot be used in the command an operation runs in the
     /// service's container. Nothing ran.
     #[error("Container '{container}' was not touched: {source}")]
@@ -776,6 +791,14 @@ pub fn service_operation_refused(error: &ExternalServiceError) -> Option<Problem
                 .build(),
         );
     }
+    // The refusal's own answer, except that it cannot say nothing ran.
+    if let E::SwitchoverRefusedAfterLift { target, source, .. } = error {
+        return service_operation_refused(source).map(|problem| {
+            problem
+                .with_detail(error.to_string())
+                .with_value("fence_lifted_from", target.as_str())
+        });
+    }
     if let E::InvalidServiceOperation { container, .. } = error {
         return Some(
             bad_request()
@@ -859,6 +882,7 @@ pub fn worker_node_required(error: &ExternalServiceError) -> Option<Problem> {
         | E::HostPolicyDenied { .. }
         | E::ServiceOperationUnsupported { .. }
         | E::InvalidServiceOperation { .. }
+        | E::SwitchoverRefusedAfterLift { .. }
         | E::ServiceNodeLost { .. }
         | E::ControlPlaneAddressRequired { .. }
         | E::ControlPlaneMemberUnreachable { .. }

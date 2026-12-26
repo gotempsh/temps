@@ -724,6 +724,7 @@ pub fn enable_failure_problem(kind: ManagedServiceKind, error: &ExternalServiceE
         | ExternalServiceError::HostPolicyDenied { .. }
         | ExternalServiceError::ServiceOperationUnsupported { .. }
         | ExternalServiceError::InvalidServiceOperation { .. }
+        | ExternalServiceError::SwitchoverRefusedAfterLift { .. }
         | ExternalServiceError::ServiceNodeLost { .. }
         | ExternalServiceError::DockerUnavailable { .. }
         | ExternalServiceError::LocalWorkloadsDisabled { .. }

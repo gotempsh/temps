@@ -723,8 +723,29 @@ fn failure_status(error: &SwitchoverError, target: &str) -> (SwitchoverPhase, St
 /// does not run a step keeps its own answer, the one every endpoint gives.
 fn start_failure(service_id: i32, member: String, error: SwitchoverError) -> ExternalServiceError {
     match error {
-        SwitchoverError::Refused(SwitchoverRefusal::OperationRefused { refusal, .. }) => {
-            refusal.into()
+        SwitchoverError::Refused(SwitchoverRefusal::OperationRefused {
+            refusal,
+            lifted_from: None,
+            ..
+        }) => refusal.into(),
+        SwitchoverError::Refused(SwitchoverRefusal::OperationRefused {
+            refusal,
+            lifted_from: Some(target),
+            ..
+        }) => {
+            let reason = match &refusal {
+                OperationRefusal::HostPolicy(denied) => {
+                    denied.to_string().trim_end_matches('.').to_string()
+                }
+                OperationRefusal::AgentOutdated { .. } => {
+                    format!("{refusal}; update the node's agent to this version and try again")
+                }
+            };
+            ExternalServiceError::SwitchoverRefusedAfterLift {
+                target,
+                refusal: reason,
+                source: Box::new(refusal.into()),
+            }
         }
         SwitchoverError::Refused(refusal) => ExternalServiceError::SwitchoverRefused {
             service_id,
@@ -2518,21 +2539,50 @@ mod tests {
             let CommandError::TurnedDown { refusal, .. } = error else {
                 panic!("{error:?}");
             };
-            let stopped = SwitchoverError::Refused(SwitchoverRefusal::OperationRefused {
-                member: "pg-1".into(),
-                refusal,
-                lifted_from: Some("pg-2".into()),
-            });
+            let refused = |lifted_from| {
+                SwitchoverError::Refused(SwitchoverRefusal::OperationRefused {
+                    member: "pg-1".into(),
+                    refusal: refusal.clone(),
+                    lifted_from,
+                })
+            };
+            let stopped = refused(Some("pg-2".to_string()));
             let (phase, detail) = failure_status(&stopped, "pg-2");
             assert_eq!(phase, SwitchoverPhase::Refused);
             assert!(detail.contains("worker-1"), "{detail}");
             assert!(!detail.contains("nothing changed"), "{detail}");
             assert!(detail.contains("'pg-2' kept"), "{detail}");
-            // What the promote endpoint answers.
-            let answer = start_failure(7, "pg-2".into(), stopped);
-            let problem = temps_providers_core::service_errors::service_operation_refused(&answer)
-                .expect("a typed refusal");
-            assert_eq!(problem.status_code.as_u16(), status);
+            // What the promote endpoint answers: the same refusal either way,
+            // which says "nothing was run" only when that is so.
+            let answer = |error| {
+                temps_providers_core::service_errors::service_operation_refused(&start_failure(
+                    7,
+                    "pg-2".into(),
+                    error,
+                ))
+                .expect("a typed refusal")
+            };
+            let (untouched, lifted) = (answer(refused(None)), answer(stopped));
+            for problem in [&untouched, &lifted] {
+                assert_eq!(problem.status_code.as_u16(), status);
+            }
+            for key in ["error_code", "code", "node", "operation"] {
+                assert_eq!(untouched.body.get(key), lifted.body.get(key), "{key}");
+            }
+            let detail = |problem: &temps_core::problemdetails::Problem| {
+                problem.body["detail"].as_str().unwrap().to_string()
+            };
+            assert!(!detail(&untouched).contains("lifted"));
+            assert!(!untouched.body.contains_key("fence_lifted_from"));
+            let detail = detail(&lifted);
+            assert!(!detail.contains("Nothing was run"), "{detail}");
+            assert!(
+                detail.contains("primary was not changed")
+                    && detail.contains("fence 'pg-2' kept from an earlier switchover was lifted")
+                    && detail.contains("worker-1"),
+                "{detail}"
+            );
+            assert_eq!(lifted.body["fence_lifted_from"], "pg-2");
         }
         assert!(matches!(
             member_command_error(ExternalServiceError::InternalError {

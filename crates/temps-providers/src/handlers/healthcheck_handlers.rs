@@ -162,6 +162,7 @@ fn healthcheck_specific_problem(error: &ExternalServiceError) -> Option<Problem>
         | E::HostPolicyDenied { .. }
         | E::ServiceOperationUnsupported { .. }
         | E::InvalidServiceOperation { .. }
+        | E::SwitchoverRefusedAfterLift { .. }
         | E::ServiceNodeLost { .. }
         | E::AgentUnanswered { .. }
         | E::DockerUnavailable(_)
