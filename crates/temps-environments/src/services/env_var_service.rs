@@ -299,6 +299,46 @@ impl EnvVarService {
         Ok(ids)
     }
 
+    /// Moves the environment an older row carries in `env_vars.environment_id`
+    /// to a link, so an update replaces or preserves it like any other. Left in
+    /// the column, the variable would keep reaching that environment after
+    /// being moved to another.
+    async fn link_direct_environment(
+        txn: &DatabaseTransaction,
+        var: &env_vars::Model,
+    ) -> Result<(), EnvVarError> {
+        let Some(environment_id) = var.environment_id else {
+            return Ok(());
+        };
+        let exists = environments::Entity::find_by_id(environment_id)
+            .filter(environments::Column::ProjectId.eq(var.project_id))
+            .one(txn)
+            .await?
+            .is_some();
+        let linked = Self::linked_environment_ids(txn, var.id)
+            .await?
+            .contains(&environment_id);
+        if exists && !linked {
+            env_var_environments::ActiveModel {
+                env_var_id: Set(var.id),
+                environment_id: Set(environment_id),
+                created_at: Set(chrono::Utc::now()),
+                ..Default::default()
+            }
+            .insert(txn)
+            .await?;
+        }
+        env_vars::Entity::update_many()
+            .col_expr(
+                env_vars::Column::EnvironmentId,
+                Expr::value(Option::<i32>::None),
+            )
+            .filter(env_vars::Column::Id.eq(var.id))
+            .exec(txn)
+            .await?;
+        Ok(())
+    }
+
     /// Soft-deleted environments of `project_id` that `var_id` is still
     /// linked to, ordered by id.
     ///
@@ -327,6 +367,45 @@ impl EnvVarService {
             .into_iter()
             .filter_map(|(_, environment)| environment)
             .collect())
+    }
+
+    /// Adds the environment that older rows carry in `env_vars.environment_id`
+    /// instead of a link. Deployments honor it, so without it such a variable
+    /// reads as project-wide.
+    async fn add_direct_environments(
+        &self,
+        vars: &[env_vars::Model],
+        env_map: &mut std::collections::HashMap<i32, Vec<EnvVarEnvironment>>,
+    ) -> Result<(), EnvVarError> {
+        let direct_ids = vars
+            .iter()
+            .filter_map(|var| var.environment_id)
+            .collect::<std::collections::BTreeSet<_>>();
+        if direct_ids.is_empty() {
+            return Ok(());
+        }
+        let direct_environments = environments::Entity::find()
+            .filter(environments::Column::Id.is_in(direct_ids))
+            .all(self.db.as_ref())
+            .await?;
+        for var in vars {
+            let Some(env) = direct_environments
+                .iter()
+                .find(|env| Some(env.id) == var.environment_id)
+            else {
+                continue;
+            };
+            let environments = env_map.entry(var.id).or_default();
+            if !environments.iter().any(|existing| existing.id == env.id) {
+                environments.push(EnvVarEnvironment {
+                    id: env.id,
+                    name: env.name.clone(),
+                    main_url: env.subdomain.clone(),
+                    current_deployment_id: env.current_deployment_id,
+                });
+            }
+        }
+        Ok(())
     }
 
     pub async fn get_environment_variables(
@@ -376,9 +455,14 @@ impl EnvVarService {
             }
         }
 
+        self.add_direct_environments(&vars, &mut env_map).await?;
+
         let mut result = Vec::new();
         for var in vars {
-            let environments = env_map.get(&var.id).cloned().unwrap_or_default();
+            let mut environments = env_map.remove(&var.id).unwrap_or_default();
+            if let Some(env_id) = environment_id {
+                environments.retain(|environment| environment.id == env_id);
+            }
 
             if environment_id.is_some() && environments.is_empty() {
                 continue;
@@ -437,6 +521,10 @@ impl EnvVarService {
                 current_deployment_id: env.current_deployment_id,
             })
             .collect();
+        let mut env_map = std::collections::HashMap::from([(var.id, environments)]);
+        self.add_direct_environments(std::slice::from_ref(&var), &mut env_map)
+            .await?;
+        let environments = env_map.remove(&var.id).unwrap_or_default();
         self.with_environments(var, environments)
     }
 
@@ -676,6 +764,7 @@ impl EnvVarService {
                     // unrecoverable state both guards exist to prevent.
                     let (env_var, key) =
                         Self::lock_to_save_as(txn, project_id, var_id, &key).await?;
+                    Self::link_direct_environment(txn, &env_var).await?;
                     // Links to deleted environments survive the update (see
                     // `linked_deleted_environments`). A client that read the
                     // variable's environments and sends them back includes
@@ -1112,7 +1201,9 @@ impl EnvVarService {
                 .into_iter()
                 .map(|link| link.env_var_id)
                 .collect::<std::collections::HashSet<_>>();
-            vars.retain(|var| linked_ids.contains(&var.id));
+            vars.retain(|var| {
+                linked_ids.contains(&var.id) || var.environment_id == Some(environment_id)
+            });
         }
 
         if vars.len() > 1 {
@@ -2668,6 +2759,152 @@ mod integration_tests {
             .into_iter()
             .map(|link| link.environment_id)
             .collect()
+    }
+
+    async fn insert_unlinked(
+        test_db: &TestDatabase,
+        project_id: i32,
+        key: &str,
+        environment_id: Option<i32>,
+    ) -> env_vars::Model {
+        env_vars::ActiveModel {
+            project_id: Set(project_id),
+            environment_id: Set(environment_id),
+            key: Set(key.to_string()),
+            value: Set("value".to_string()),
+            is_encrypted: Set(false),
+            include_in_preview: Set(false),
+            is_secret: Set(false),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(test_db.connection())
+        .await
+        .expect("row without links should insert")
+    }
+
+    #[tokio::test]
+    async fn saving_an_older_row_replaces_its_direct_environment() {
+        let Some(test_db) = test_database().await else {
+            return;
+        };
+        let project = create_project(&test_db, "direct-move").await;
+        let production = create_environment(&test_db, project.id, "move-production").await;
+        let staging = create_environment(&test_db, project.id, "move-staging").await;
+        let removed = create_environment(&test_db, project.id, "move-removed").await;
+        let service = env_var_service(&test_db);
+        let moved = insert_unlinked(&test_db, project.id, "MOVED", Some(production.id)).await;
+        let unchanged =
+            insert_unlinked(&test_db, project.id, "UNCHANGED", Some(production.id)).await;
+        let cleared = insert_unlinked(&test_db, project.id, "CLEARED", Some(production.id)).await;
+        let of_deleted = insert_unlinked(&test_db, project.id, "KEPT", Some(removed.id)).await;
+        soft_delete_environment(&test_db, removed.id).await;
+
+        let save = async |var: &env_vars::Model, environment_ids: Vec<i32>| {
+            let outcome = service
+                .update_environment_variable(
+                    project.id,
+                    var.id,
+                    var.key.clone(),
+                    None,
+                    environment_ids,
+                    false,
+                    None,
+                )
+                .await
+                .expect("save should succeed");
+            let read = service
+                .get_environment_variable(project.id, var.id)
+                .await
+                .expect("read should succeed");
+            let stored = env_vars::Entity::find_by_id(var.id)
+                .one(test_db.connection())
+                .await
+                .expect("row should load")
+                .expect("row should exist");
+            assert_eq!(stored.environment_id, None);
+            let ids = read.environments.iter().map(|env| env.id).collect();
+            (outcome.changed_fields, ids)
+        };
+
+        // Moved from production to staging: production no longer gets it.
+        assert_eq!(
+            save(&moved, vec![staging.id]).await,
+            (vec!["environments"], vec![staging.id])
+        );
+        assert_eq!(
+            save(&unchanged, vec![production.id]).await,
+            (vec![], vec![production.id])
+        );
+        assert_eq!(save(&cleared, vec![]).await, (vec!["environments"], vec![]));
+        // Sent back unchanged, a deleted environment does not block the save
+        // and is kept, so the variable does not become project-wide.
+        assert_eq!(
+            save(&of_deleted, vec![removed.id]).await,
+            (vec![], vec![removed.id])
+        );
+    }
+
+    /// Older rows carry their environment in `env_vars.environment_id`, with
+    /// no link. Deployments scope them to it, so reads must report it.
+    #[tokio::test]
+    async fn older_row_without_links_reports_its_direct_environment() {
+        let Some(test_db) = test_database().await else {
+            return;
+        };
+        let project = create_project(&test_db, "direct-scope").await;
+        let production = create_environment(&test_db, project.id, "direct-production").await;
+        let staging = create_environment(&test_db, project.id, "direct-staging").await;
+        let service = env_var_service(&test_db);
+        let direct = insert_unlinked(&test_db, project.id, "STAGING_ONLY", Some(staging.id)).await;
+        insert_unlinked(&test_db, project.id, "PROJECT_WIDE", None).await;
+
+        let list = async |environment_id: Option<i32>| {
+            service
+                .get_environment_variables(project.id, environment_id)
+                .await
+                .expect("list should succeed")
+                .into_iter()
+                .map(|var| {
+                    let ids = var.environments.iter().map(|env| env.id).collect();
+                    (var.key, ids)
+                })
+                .collect::<Vec<(String, Vec<i32>)>>()
+        };
+        let staging_only = ("STAGING_ONLY".to_string(), vec![staging.id]);
+        assert_eq!(
+            list(None).await,
+            vec![("PROJECT_WIDE".to_string(), vec![]), staging_only.clone()]
+        );
+        assert_eq!(list(Some(staging.id)).await, vec![staging_only]);
+        assert_eq!(list(Some(production.id)).await, vec![]);
+
+        let read = service
+            .get_environment_variable(project.id, direct.id)
+            .await
+            .expect("single read should succeed");
+        assert_eq!(read.environments.len(), 1);
+        assert_eq!(read.environments[0].id, staging.id);
+
+        service
+            .get_environment_variable_value_for_audited_reveal(
+                project.id,
+                "STAGING_ONLY",
+                Some(staging.id),
+                None,
+            )
+            .await
+            .expect("reveal should find the row through its environment");
+        service
+            .get_environment_variable_value_for_audited_reveal(
+                project.id,
+                "STAGING_ONLY",
+                Some(production.id),
+                None,
+            )
+            .await
+            .expect_err("reveal must not match another environment");
     }
 
     #[tokio::test]

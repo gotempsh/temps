@@ -180,6 +180,8 @@ describe('resolveProjectLocation', () => {
     expect(scopeOf('build-deploy')).toBe('single')
     expect(scopeOf('errors/alert-rules')).toBe('all')
     expect(scopeOf('metrics/alerts')).toBe('single')
+    expect(scopeOf('environment-variables')).toBe('single')
+    expect(scopeOf('settings/variables')).toBe('project')
     expect(scopeOf('domains')).toBe('project')
   })
 
