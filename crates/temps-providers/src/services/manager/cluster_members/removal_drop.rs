@@ -218,6 +218,22 @@ pub(crate) async fn confirm_failed_drop(
     steps.drop_member(MonitorDrop::Force).await
 }
 
+/// Settle a drop the monitor's worker refused, when an earlier attempt may
+/// have run: a member the monitor no longer lists was dropped by it, and only
+/// its container and data are left to delete. In every other case the refusal
+/// stands, and nothing more is asked of the worker.
+async fn settle_refused_drop(
+    steps: &impl DropSteps,
+    refusal: DropFailure,
+) -> Result<DroppedFromMonitor, DropFailure> {
+    match steps.listing().await {
+        MonitorListing::Absent => Ok(DroppedFromMonitor(())),
+        MonitorListing::Primary | MonitorListing::Standby | MonitorListing::Unreadable(_) => {
+            Err(refusal)
+        }
+    }
+}
+
 /// What became of a member's container and data volume during its removal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MemberContainer {
@@ -435,10 +451,12 @@ impl ExternalServiceManager {
     /// when the refusal is all that happened. It stays `removing` when an
     /// earlier request already began removing it, or when an attempt before
     /// the refusal ended without an answer: the monitor may have dropped the
-    /// member then, and it must not read as a healthy one. The inner result is
-    /// the drop's own, which the removal carries on with.
+    /// member then, and it must not read as a healthy one. If the monitor
+    /// answers that it did, the removal goes on (see [`settle_refused_drop`]).
+    /// The inner result is the drop's own, which the removal carries on with.
     pub(crate) async fn drop_admitted_member(
         &self,
+        service: &external_services::Model,
         member: &service_members::Model,
         mode: MonitorDrop,
         held: &HeldRemoval,
@@ -454,6 +472,15 @@ impl ExternalServiceManager {
         match dropped {
             Err(failure) if failure.error.refused_service_operation() => {
                 let taken_back = !held.already_admitted && !failure.may_have_run;
+                let failure = if taken_back {
+                    failure
+                } else {
+                    let steps = MemberDrop::of_member(self, service, member);
+                    match settle_refused_drop(&steps, failure).await {
+                        Ok(dropped) => return Ok(Ok(dropped)),
+                        Err(refusal) => refusal,
+                    }
+                };
                 warn!(
                     service_id = member.service_id,
                     member_id = member.id,
@@ -763,6 +790,31 @@ mod tests {
                 .is_ok()
         );
         assert_eq!(steps.asked(), ["read the monitor", "force the drop"]);
+    }
+
+    /// A repeat the monitor's worker refuses still finishes a removal whose
+    /// drop went through before; a member the monitor lists, or may list,
+    /// stays, and nothing is stopped or forced.
+    #[tokio::test]
+    async fn a_refused_repeat_finishes_only_what_the_monitor_already_dropped() {
+        let refusal = || DropFailure {
+            error: refused(),
+            may_have_run: false,
+        };
+        for (listing, dropped) in [
+            (MonitorListing::Absent, true),
+            (MonitorListing::Standby, false),
+            (MonitorListing::Primary, false),
+            (MonitorListing::Unreadable("timed out".to_string()), false),
+        ] {
+            let steps = Scripted::listed_as(listing.clone());
+            let settled = settle_refused_drop(&steps, refusal()).await;
+            assert_eq!(settled.is_ok(), dropped, "{listing:?}");
+            if let Err(failure) = settled {
+                assert!(failure.error.refused_service_operation(), "{listing:?}");
+            }
+            assert_eq!(steps.asked(), ["read the monitor"]);
+        }
     }
 
     /// Everything that leaves the monitor's answer open is a failure, and none of

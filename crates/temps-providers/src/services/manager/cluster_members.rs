@@ -1978,7 +1978,9 @@ impl ExternalServiceManager {
         } else {
             MonitorDrop::Graceful
         };
-        let first_drop = self.drop_admitted_member(member, first_mode, held).await?;
+        let first_drop = self
+            .drop_admitted_member(service, member, first_mode, held)
+            .await?;
 
         // 2. The member's data goes only once the monitor is known to have
         //    dropped it. Its node is read again, whatever the earlier read

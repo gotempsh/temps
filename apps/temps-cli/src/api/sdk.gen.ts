@@ -5164,9 +5164,11 @@ export const addClusterMember = <ThrowOnError extends boolean = false>(options: 
  *
  * If the member's node is offline, its container and data are left there. They
  * are removed once the node is back and the monitor no longer lists the member;
- * if the node is deleted before that, remove them on the host by hand. If the
- * monitor cannot be read either, a first request still removes the member (204)
- * without its confirmation, and a repeat of an unfinished one answers 409.
+ * if the node is deleted before that, they stay on the host: delete them by hand
+ * only once the monitor answers and no longer lists the member, which may hold
+ * the newest data. If the monitor cannot be read either, a first request still
+ * removes the member (204) without its confirmation, and a repeat of an
+ * unfinished one answers 409.
  */
 export const removeClusterMember = <ThrowOnError extends boolean = false>(options: Options<RemoveClusterMemberData, ThrowOnError>): RequestResult<RemoveClusterMemberResponses, RemoveClusterMemberErrors, ThrowOnError> => (options.client ?? client).delete<RemoveClusterMemberResponses, RemoveClusterMemberErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],

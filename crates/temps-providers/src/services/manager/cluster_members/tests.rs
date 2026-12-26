@@ -2530,7 +2530,12 @@ async fn a_removal_the_monitors_worker_refuses_leaves_the_member_as_it_was() {
         };
 
         let refusal = manager
-            .drop_admitted_member(&member, MonitorDrop::Graceful, &held)
+            .drop_admitted_member(
+                &encrypted_service_model(7, serde_json::json!({})),
+                &member,
+                MonitorDrop::Graceful,
+                &held,
+            )
             .await
             .expect_err("the removal must not go on");
         assert!(refusal.refused_service_operation(), "{refusal:?}");
