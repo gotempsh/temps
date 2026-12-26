@@ -144991,13 +144991,13 @@
             "description": "Validation failed (monitor, primary, or quorum violation)"
           },
           "403": {
-            "description": "Insufficient permissions or deployment-token caller"
+            "description": "Insufficient permissions, deployment-token caller, or the host policy of the failover monitor's worker node denies dropping the member, and this request removed nothing"
           },
           "404": {
             "description": "Service or member not found"
           },
           "409": {
-            "description": "The member is still being provisioned, its removal could not be finished, or the agent of the failover monitor's worker node is too old to drop it from the cluster (error_code NODE_AGENT_UPDATE_REQUIRED): then nothing was removed"
+            "description": "The member is still being provisioned; its removal began but could not be finished, so remove it again; or the agent of the failover monitor's worker node is too old to drop it from the cluster (error_code NODE_AGENT_UPDATE_REQUIRED), and this request removed nothing"
           },
           "500": {
             "description": "Internal server error"

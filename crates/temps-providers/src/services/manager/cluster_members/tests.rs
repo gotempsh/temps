@@ -2506,6 +2506,7 @@ async fn a_removal_the_monitors_worker_refuses_leaves_the_member_as_it_was() {
             monitor_readable: Some(true),
             already_admitted,
             status_before: "exited".to_string(),
+            marked_at: "2026-01-02T03:04:05.678901Z".parse().unwrap(),
         };
 
         let refusal = manager
@@ -2532,8 +2533,11 @@ async fn a_removal_the_monitors_worker_refuses_leaves_the_member_as_it_was() {
             "{released:?}"
         );
         for update in released {
+            // Only while the row is still as this removal marked it.
             assert!(
-                update.contains("exited") && update.contains(MEMBER_REMOVING_STATUS),
+                update.contains("exited")
+                    && update.contains(MEMBER_REMOVING_STATUS)
+                    && update.contains("2026-01-02T03:04:05.678901Z"),
                 "{update}"
             );
         }

@@ -14,7 +14,7 @@ use crate::externalsvc::{
 };
 use crate::remote_service_client::{RemotePortMapping, RemoteServiceCreateParams};
 use crate::services::*;
-use chrono::Utc;
+use chrono::{SubsecRound, Utc};
 use sea_orm::{
     sea_query::Expr, ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder,
     QuerySelect, Set, TransactionTrait,
@@ -1702,6 +1702,9 @@ impl ExternalServiceManager {
                     .exec(&txn)
                     .await?;
             }
+            // Whole microseconds, as the column stores it: it is compared with
+            // the row again if this removal has to be taken back.
+            let marked_at = Utc::now().trunc_subsecs(6);
             service_members::Entity::update_many()
                 .col_expr(
                     service_members::Column::Status,
@@ -1709,7 +1712,7 @@ impl ExternalServiceManager {
                 )
                 .col_expr(
                     service_members::Column::UpdatedAt,
-                    sea_orm::sea_query::Expr::value(Utc::now()),
+                    sea_orm::sea_query::Expr::value(marked_at),
                 )
                 .filter(service_members::Column::Id.eq(member.id))
                 .exec(&txn)
@@ -1719,6 +1722,7 @@ impl ExternalServiceManager {
                 monitor_readable,
                 already_admitted,
                 status_before,
+                marked_at,
             })
         }
         .await;
@@ -2091,8 +2095,7 @@ impl ExternalServiceManager {
                     "The failover monitor's worker refused to drop the member; it is not removed"
                 );
                 if !held.already_admitted {
-                    self.release_refused_removal(member, &held.status_before)
-                        .await;
+                    self.release_refused_removal(member, held).await;
                 }
                 Err(refusal)
             }
@@ -2101,24 +2104,37 @@ impl ExternalServiceManager {
     }
 
     /// Give a member held for a removal that was refused before anything
-    /// changed its earlier status back. Best effort: a member left `removing`
-    /// is finished by removing it again.
-    async fn release_refused_removal(&self, member: &service_members::Model, status: &str) {
+    /// changed its earlier status back, unless another request has marked it
+    /// for removal since: that one may have begun, so the member stays
+    /// `removing`. Best effort: a member left `removing` is finished by
+    /// removing it again.
+    async fn release_refused_removal(&self, member: &service_members::Model, held: &HeldRemoval) {
         let released = service_members::Entity::update_many()
-            .col_expr(service_members::Column::Status, Expr::value(status))
+            .col_expr(
+                service_members::Column::Status,
+                Expr::value(held.status_before.as_str()),
+            )
             .col_expr(service_members::Column::UpdatedAt, Expr::value(Utc::now()))
             .filter(service_members::Column::Id.eq(member.id))
             .filter(service_members::Column::Status.eq(MEMBER_REMOVING_STATUS))
+            .filter(service_members::Column::UpdatedAt.eq(held.marked_at))
             .exec(self.db.as_ref())
             .await;
-        if let Err(error) = released {
-            error!(
+        match released {
+            Ok(released) if released.rows_affected == 0 => warn!(
                 service_id = member.service_id,
                 member_id = member.id,
-                status,
+                "Left a cluster member as being removed: its row changed since this removal \
+                 marked it"
+            ),
+            Ok(_) => {}
+            Err(error) => error!(
+                service_id = member.service_id,
+                member_id = member.id,
+                status = %held.status_before,
                 %error,
                 "Could not take back the removal of a cluster member; remove it again"
-            );
+            ),
         }
     }
 
