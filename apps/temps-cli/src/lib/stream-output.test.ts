@@ -27,6 +27,17 @@ describe('writeStream', () => {
     }
   })
 
+  test('creates the missing directories of the file', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'temps-cli-stream-'))
+    try {
+      const path = join(dir, 'new', 'deeper', 'out.csv')
+      await writeStream(body(), path)
+      expect(readFileSync(path, 'utf8')).toBe(csv)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   test('writes to stdout without ending it', async () => {
     const out = new PassThrough()
     const chunks: Buffer[] = []
