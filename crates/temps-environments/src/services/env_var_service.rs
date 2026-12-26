@@ -299,6 +299,46 @@ impl EnvVarService {
         Ok(ids)
     }
 
+    /// Moves the environment an older row carries in `env_vars.environment_id`
+    /// to a link, so an update replaces or preserves it like any other. Left in
+    /// the column, the variable would keep reaching that environment after
+    /// being moved to another.
+    async fn link_direct_environment(
+        txn: &DatabaseTransaction,
+        var: &env_vars::Model,
+    ) -> Result<(), EnvVarError> {
+        let Some(environment_id) = var.environment_id else {
+            return Ok(());
+        };
+        let exists = environments::Entity::find_by_id(environment_id)
+            .filter(environments::Column::ProjectId.eq(var.project_id))
+            .one(txn)
+            .await?
+            .is_some();
+        let linked = Self::linked_environment_ids(txn, var.id)
+            .await?
+            .contains(&environment_id);
+        if exists && !linked {
+            env_var_environments::ActiveModel {
+                env_var_id: Set(var.id),
+                environment_id: Set(environment_id),
+                created_at: Set(chrono::Utc::now()),
+                ..Default::default()
+            }
+            .insert(txn)
+            .await?;
+        }
+        env_vars::Entity::update_many()
+            .col_expr(
+                env_vars::Column::EnvironmentId,
+                Expr::value(Option::<i32>::None),
+            )
+            .filter(env_vars::Column::Id.eq(var.id))
+            .exec(txn)
+            .await?;
+        Ok(())
+    }
+
     /// Soft-deleted environments of `project_id` that `var_id` is still
     /// linked to, ordered by id.
     ///
@@ -724,6 +764,7 @@ impl EnvVarService {
                     // unrecoverable state both guards exist to prevent.
                     let (env_var, key) =
                         Self::lock_to_save_as(txn, project_id, var_id, &key).await?;
+                    Self::link_direct_environment(txn, &env_var).await?;
                     // Links to deleted environments survive the update (see
                     // `linked_deleted_environments`). A client that read the
                     // variable's environments and sends them back includes
@@ -2720,6 +2761,91 @@ mod integration_tests {
             .collect()
     }
 
+    async fn insert_unlinked(
+        test_db: &TestDatabase,
+        project_id: i32,
+        key: &str,
+        environment_id: Option<i32>,
+    ) -> env_vars::Model {
+        env_vars::ActiveModel {
+            project_id: Set(project_id),
+            environment_id: Set(environment_id),
+            key: Set(key.to_string()),
+            value: Set("value".to_string()),
+            is_encrypted: Set(false),
+            include_in_preview: Set(false),
+            is_secret: Set(false),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(test_db.connection())
+        .await
+        .expect("row without links should insert")
+    }
+
+    #[tokio::test]
+    async fn saving_an_older_row_replaces_its_direct_environment() {
+        let Some(test_db) = test_database().await else {
+            return;
+        };
+        let project = create_project(&test_db, "direct-move").await;
+        let production = create_environment(&test_db, project.id, "move-production").await;
+        let staging = create_environment(&test_db, project.id, "move-staging").await;
+        let removed = create_environment(&test_db, project.id, "move-removed").await;
+        let service = env_var_service(&test_db);
+        let moved = insert_unlinked(&test_db, project.id, "MOVED", Some(production.id)).await;
+        let unchanged =
+            insert_unlinked(&test_db, project.id, "UNCHANGED", Some(production.id)).await;
+        let cleared = insert_unlinked(&test_db, project.id, "CLEARED", Some(production.id)).await;
+        let of_deleted = insert_unlinked(&test_db, project.id, "KEPT", Some(removed.id)).await;
+        soft_delete_environment(&test_db, removed.id).await;
+
+        let save = async |var: &env_vars::Model, environment_ids: Vec<i32>| {
+            let outcome = service
+                .update_environment_variable(
+                    project.id,
+                    var.id,
+                    var.key.clone(),
+                    None,
+                    environment_ids,
+                    false,
+                    None,
+                )
+                .await
+                .expect("save should succeed");
+            let read = service
+                .get_environment_variable(project.id, var.id)
+                .await
+                .expect("read should succeed");
+            let stored = env_vars::Entity::find_by_id(var.id)
+                .one(test_db.connection())
+                .await
+                .expect("row should load")
+                .expect("row should exist");
+            assert_eq!(stored.environment_id, None);
+            let ids = read.environments.iter().map(|env| env.id).collect();
+            (outcome.changed_fields, ids)
+        };
+
+        // Moved from production to staging: production no longer gets it.
+        assert_eq!(
+            save(&moved, vec![staging.id]).await,
+            (vec!["environments"], vec![staging.id])
+        );
+        assert_eq!(
+            save(&unchanged, vec![production.id]).await,
+            (vec![], vec![production.id])
+        );
+        assert_eq!(save(&cleared, vec![]).await, (vec!["environments"], vec![]));
+        // Sent back unchanged, a deleted environment does not block the save
+        // and is kept, so the variable does not become project-wide.
+        assert_eq!(
+            save(&of_deleted, vec![removed.id]).await,
+            (vec![], vec![removed.id])
+        );
+    }
+
     /// Older rows carry their environment in `env_vars.environment_id`, with
     /// no link. Deployments scope them to it, so reads must report it.
     #[tokio::test]
@@ -2731,27 +2857,8 @@ mod integration_tests {
         let production = create_environment(&test_db, project.id, "direct-production").await;
         let staging = create_environment(&test_db, project.id, "direct-staging").await;
         let service = env_var_service(&test_db);
-        let insert = |key: &str, environment_id: Option<i32>| {
-            env_vars::ActiveModel {
-                project_id: Set(project.id),
-                environment_id: Set(environment_id),
-                key: Set(key.to_string()),
-                value: Set("value".to_string()),
-                is_encrypted: Set(false),
-                include_in_preview: Set(false),
-                is_secret: Set(false),
-                created_at: Set(Utc::now()),
-                updated_at: Set(Utc::now()),
-                ..Default::default()
-            }
-            .insert(test_db.connection())
-        };
-        let direct = insert("STAGING_ONLY", Some(staging.id))
-            .await
-            .expect("older row should insert");
-        insert("PROJECT_WIDE", None)
-            .await
-            .expect("project-wide row should insert");
+        let direct = insert_unlinked(&test_db, project.id, "STAGING_ONLY", Some(staging.id)).await;
+        insert_unlinked(&test_db, project.id, "PROJECT_WIDE", None).await;
 
         let list = async |environment_id: Option<i32>| {
             service
