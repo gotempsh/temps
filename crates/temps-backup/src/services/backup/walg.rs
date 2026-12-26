@@ -170,55 +170,21 @@ impl BackupService {
         let repository_key = build_s3_key(&s3_source.bucket_path, "internal_db/walg");
         let mut walg_s3_prefix = format!("s3://{}/{repository_key}", s3_source.bucket_name);
 
-        // Decrypt S3 credentials for WAL-G environment variables
-        let decrypted_access_key = self
-            .encryption_service
-            .decrypt_string(&s3_source.access_key_id)
-            .map_err(|e| BackupError::Internal {
-                message: format!("Failed to decrypt S3 access key: {}", e),
-            })?;
-
-        let decrypted_secret_key = self
-            .encryption_service
-            .decrypt_string(&s3_source.secret_key)
-            .map_err(|e| BackupError::Internal {
-                message: format!("Failed to decrypt S3 secret key: {}", e),
-            })?;
-
-        // `None` unless this source holds a temporary (STS-style) credential.
-        let decrypted_session_token = temps_entities::s3_sources::decrypt_session_token(
-            self.encryption_service.as_ref(),
-            s3_source,
-        )
-        .map_err(|e| BackupError::Internal {
-            message: format!("Failed to decrypt S3 session token: {}", e),
-        })?;
+        let s3_creds = self.walg_credentials(s3_source)?;
 
         // Build environment variables for WAL-G
         let mut env_vars: Vec<String> = vec![
             format!("WALG_S3_PREFIX={}", walg_s3_prefix),
-            format!("AWS_ACCESS_KEY_ID={}", decrypted_access_key),
-            format!("AWS_SECRET_ACCESS_KEY={}", decrypted_secret_key),
+            format!("AWS_ACCESS_KEY_ID={}", s3_creds.access_key_id),
+            format!("AWS_SECRET_ACCESS_KEY={}", s3_creds.secret_key),
             format!("AWS_REGION={}", s3_source.region),
             format!("PGDATA={}", pgdata),
         ];
         // Absent for a long-lived credential, so its environment is unchanged.
-        env_vars.extend(temps_providers::externalsvc::aws_session_token_env(
-            decrypted_session_token.as_deref(),
-        ));
+        env_vars.extend(s3_creds.session_token_env());
 
         // Resolve S3 endpoint for use inside the Docker container.
         // localhost/127.0.0.1 endpoints are translated to Docker-resolvable addresses.
-        let s3_creds = temps_providers::S3Credentials {
-            access_key_id: decrypted_access_key.clone(),
-            secret_key: decrypted_secret_key.clone(),
-            session_token: decrypted_session_token.clone(),
-            region: s3_source.region.clone(),
-            endpoint: s3_source.endpoint.clone(),
-            bucket_name: s3_source.bucket_name.clone(),
-            bucket_path: s3_source.bucket_path.clone(),
-            force_path_style: s3_source.effective_path_style(true).force_path_style,
-        };
         let resolved_endpoint = s3_creds
             .resolve_endpoint_for_container(&docker, &container_id)
             .await;
@@ -420,6 +386,98 @@ impl BackupService {
         );
 
         Ok((walg_s3_prefix, total_size))
+    }
+
+    /// `s3_source` with its key decrypted, as WAL-G takes it.
+    fn walg_credentials(
+        &self,
+        s3_source: &S3Source,
+    ) -> Result<temps_providers::S3Credentials, BackupError> {
+        let decrypt = |field: &str, value: &str| {
+            self.encryption_service
+                .decrypt_string(value)
+                .map_err(|e| BackupError::Internal {
+                    message: format!(
+                        "Failed to decrypt the {field} of S3 source {}: {e}",
+                        s3_source.id
+                    ),
+                })
+        };
+        Ok(temps_providers::S3Credentials {
+            access_key_id: decrypt("access key", &s3_source.access_key_id)?,
+            secret_key: decrypt("secret key", &s3_source.secret_key)?,
+            // `None` unless this source holds a temporary (STS-style) credential.
+            session_token: temps_entities::s3_sources::decrypt_session_token(
+                self.encryption_service.as_ref(),
+                s3_source,
+            )
+            .map_err(|e| BackupError::Internal {
+                message: format!("Failed to decrypt S3 session token: {}", e),
+            })?,
+            region: s3_source.region.clone(),
+            endpoint: s3_source.endpoint.clone(),
+            bucket_name: s3_source.bucket_name.clone(),
+            bucket_path: s3_source.bucket_path.clone(),
+            force_path_style: s3_source.effective_path_style(true).force_path_style,
+        })
+    }
+
+    /// The key of S3 source `s3_source_id` was renewed: swap it in the
+    /// `walg.env` of every database on this server that archives there, the
+    /// control-plane one included, so archiving never outlives its key.
+    /// Returns how many changed; what fails is logged and tried again at the
+    /// next renewal.
+    pub async fn renew_archive_keys(&self, s3_source_id: i32) -> Result<usize, BackupError> {
+        let s3 = self.walg_credentials(&self.get_s3_source(s3_source_id).await?)?;
+        let internal = match self.renew_internal_archive_key(&s3).await {
+            Ok(renewed) => usize::from(renewed),
+            Err(error) => {
+                warn!(
+                    s3_source_id,
+                    %error,
+                    "could not renew the WAL archiving key of the control-plane database; it is \
+                     tried again at the next renewal, and a backup writes it too"
+                );
+                0
+            }
+        };
+        let services = self
+            .external_service_manager
+            .renew_local_archive_keys(&s3)
+            .await
+            .map_err(|error| BackupError::Internal {
+                message: format!(
+                    "Failed to list the PostgreSQL services that archive to S3 source \
+                     {s3_source_id}: {error}"
+                ),
+            })?;
+        Ok(internal + services)
+    }
+
+    /// `false` when the control-plane database does not archive with WAL-G to
+    /// the bucket of `s3`.
+    async fn renew_internal_archive_key(
+        &self,
+        s3: &temps_providers::S3Credentials,
+    ) -> Result<bool, BackupError> {
+        use temps_providers::externalsvc::walg_env_key::{replace_walg_env_key, WalgEnvKey};
+        // Only a base backup of ours points archive_command at walg.env.
+        // Otherwise there is no container to look for.
+        let command = self.read_archive_settings().await?.archive_command;
+        if !command.contains("/walg.env && wal-g wal-push") {
+            return Ok(false);
+        }
+        let (container_id, pgdata) = self.find_internal_db_container().await?;
+        let docker =
+            bollard::Docker::connect_with_local_defaults().map_err(|e| BackupError::Internal {
+                message: format!("Failed to connect to Docker: {}", e),
+            })?;
+        replace_walg_env_key(&docker, &container_id, &internal_walg_env_path(&pgdata), s3)
+            .await
+            .map(|outcome| outcome == WalgEnvKey::Replaced)
+            .map_err(|e| BackupError::Internal {
+                message: e.to_string(),
+            })
     }
 
     /// Write WAL-G credentials to an env file on the shared volume, which the

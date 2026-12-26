@@ -165,6 +165,7 @@ pub mod s3_multipart;
 pub mod s3_util;
 pub mod server_tls;
 pub mod tcp_probe;
+pub mod walg_env_key;
 pub mod walg_fetch;
 
 // Test utilities for backup and restore testing

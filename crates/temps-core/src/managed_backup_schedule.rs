@@ -121,6 +121,11 @@ pub enum ManagedBackupScheduleError {
     Lookup { s3_source_id: i32, reason: String },
     #[error("Could not create the default backup schedule for S3 source {s3_source_id}: {reason}")]
     Create { s3_source_id: i32, reason: String },
+    #[error(
+        "Could not renew the WAL archiving key of the databases that archive to S3 source \
+         {s3_source_id}: {reason}"
+    )]
+    RenewArchiveKeys { s3_source_id: i32, reason: String },
     #[error("Could not release the backup schedules targeting S3 source {s3_source_id}: {reason}")]
     Release { s3_source_id: i32, reason: String },
 }
@@ -162,6 +167,15 @@ pub trait ManagedBackupScheduleProvisioner: Send + Sync {
         &self,
         s3_source_id: i32,
     ) -> Result<Vec<ManagedBackupArchiveConflict>, ManagedBackupScheduleError>;
+
+    /// The key of `s3_source_id` was just renewed: put it where continuous
+    /// WAL archiving keeps its copy, for every database on this server that
+    /// archives there. Best effort: a database that cannot be reached is
+    /// logged and tried again at the next renewal. Returns how many changed.
+    async fn renew_archive_keys_for_source(
+        &self,
+        s3_source_id: i32,
+    ) -> Result<usize, ManagedBackupScheduleError>;
 
     /// Stop every schedule targeting `s3_source_id`, for the moment the
     /// destination's credential is about to be revoked. The schedule
