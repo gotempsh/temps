@@ -509,8 +509,8 @@ mod tests {
         assert_eq!(rows(&new_app, "orders").await, 4);
         // Also over the connection it still has, whoever created the table.
         for table in ["orders", "undone"] {
-            let read = returned.query(&format!("SELECT * FROM {table}"), &[]);
-            assert!(read.await.is_err(), "{table}");
+            let read = format!("SELECT * FROM {table}");
+            assert!(returned.query(&read, &[]).await.is_err(), "{table}");
         }
     }
 
