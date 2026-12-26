@@ -197,6 +197,9 @@ pub enum AutofixError {
         reason: String,
     },
 
+    #[error("Autofix settings of project {project_id} were not saved: {reason}")]
+    NeedsRepositoryRead { project_id: i32, reason: String },
+
     #[error("Database error while {operation} for autofix: {source}")]
     Database {
         operation: &'static str,

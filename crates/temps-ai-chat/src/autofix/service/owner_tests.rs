@@ -9,6 +9,7 @@ use std::sync::Mutex as StdMutex;
 
 use axum::extract::{Path, State};
 use axum::{Extension, Json};
+use sea_orm::sea_query::{LockBehavior, LockType};
 use temps_auth::permissions::Role;
 use temps_auth::RequireAuth;
 use temps_entities::{api_keys, roles, user_roles, users};
@@ -219,6 +220,85 @@ impl Fixture {
         };
         change(&mut key);
         key.update(self.db.as_ref()).await.expect("change API key");
+    }
+
+    async fn change_project(&self, change: impl FnOnce(&mut projects::ActiveModel)) {
+        let mut project = projects::ActiveModel {
+            id: Set(self.project_id),
+            ..Default::default()
+        };
+        change(&mut project);
+        project
+            .update(self.db.as_ref())
+            .await
+            .expect("change project");
+    }
+
+    /// Put a new deployment in production, built from `commit`, from an
+    /// uploaded source bundle, or from neither.
+    async fn production_deployment(&self, commit: Option<&str>, bundle_id: Option<i32>) {
+        self.deploy_to_production(
+            commit,
+            deployments::DeploymentMetadata {
+                source_bundle_id: bundle_id,
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+
+    async fn deploy_to_production(
+        &self,
+        commit: Option<&str>,
+        metadata: deployments::DeploymentMetadata,
+    ) {
+        let existing = environments::Entity::find()
+            .filter(environments::Column::ProjectId.eq(self.project_id))
+            .one(self.db.as_ref())
+            .await
+            .expect("read environments");
+        let environment_id = match existing {
+            Some(environment) => environment.id,
+            None => {
+                environments::ActiveModel {
+                    project_id: Set(self.project_id),
+                    name: Set("Production".into()),
+                    slug: Set("production".into()),
+                    subdomain: Set("storefront-production".into()),
+                    host: Set("storefront.example.test".into()),
+                    upstreams: Set(Default::default()),
+                    created_at: Set(Utc::now()),
+                    updated_at: Set(Utc::now()),
+                    ..Default::default()
+                }
+                .insert(self.db.as_ref())
+                .await
+                .expect("insert environment")
+                .id
+            }
+        };
+        let deployment = deployments::ActiveModel {
+            project_id: Set(self.project_id),
+            environment_id: Set(environment_id),
+            slug: Set(uuid::Uuid::new_v4().to_string()),
+            state: Set("completed".into()),
+            commit_sha: Set(commit.map(str::to_string)),
+            metadata: Set(Some(metadata)),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(self.db.as_ref())
+        .await
+        .expect("insert deployment");
+        environments::ActiveModel {
+            id: Set(environment_id),
+            current_deployment_id: Set(Some(deployment.id)),
+            ..Default::default()
+        }
+        .update(self.db.as_ref())
+        .await
+        .expect("deploy to production");
     }
 
     async fn error_group(&self) -> i32 {
@@ -441,8 +521,11 @@ const RUNS_INCIDENTS: [Permission; 2] = [Permission::ProjectsWrite, Permission::
 fn refusal(result: Result<impl Sized, AutofixError>) -> String {
     match result {
         Ok(_) => panic!("expected a refusal"),
-        Err(error @ AutofixError::OwnerCannotAct { .. }) => error.to_string(),
-        Err(error) => panic!("expected OwnerCannotAct, got {error:?}"),
+        Err(
+            error
+            @ (AutofixError::OwnerCannotAct { .. } | AutofixError::NeedsRepositoryRead { .. }),
+        ) => error.to_string(),
+        Err(error) => panic!("expected a refusal, got {error:?}"),
     }
 }
 
@@ -541,6 +624,477 @@ async fn a_key_that_cannot_run_an_incident_starts_none() {
         .update_settings(fixture.project_id, key, settings(Some("off")))
         .await
         .expect("turn off");
+}
+
+/// A policy that starts incidents needs `git_repositories:read` where the
+/// incidents copy the project's repository, and only there.
+#[tokio::test]
+async fn settings_need_repository_read_where_incidents_copy_the_repository() {
+    let Some(fixture) =
+        Fixture::new("settings_need_repository_read_where_incidents_copy_the_repository").await
+    else {
+        return;
+    };
+    let without_read = fixture.key(&RUNS_INCIDENTS).await;
+    let with_read = fixture
+        .key(&[
+            Permission::ProjectsWrite,
+            Permission::SandboxesExec,
+            Permission::GitRepositoriesRead,
+        ])
+        .await;
+    let save = |owner| {
+        fixture
+            .service
+            .update_settings(fixture.project_id, owner, settings(Some("propose")))
+    };
+
+    // No Git connection: incidents have no repository to copy.
+    save(without_read).await.expect("nothing to copy");
+    assert_eq!(fixture.owner_problem().await, None);
+
+    let connection_id = fixture.git_connection().await;
+    fixture
+        .change_project(|project| project.git_provider_connection_id = Set(Some(connection_id)))
+        .await;
+    // Settings that were fine when they were saved say what they need now.
+    let problem = fixture.owner_problem().await.expect("a problem");
+    assert!(
+        problem.starts_with("API key") && problem.contains("git_repositories:read permission"),
+        "{problem}"
+    );
+    for owner in [with_read, fixture.signed_in()] {
+        save(owner).await.expect("may read the repository");
+        assert_eq!(fixture.owner_problem().await, None);
+        assert_eq!(settings_owner(&fixture.settings_row().await), Some(owner));
+    }
+    let error = refusal(save(without_read).await);
+    assert!(
+        error.contains(&format!(
+            "API key {} does not hold the git_repositories:read permission",
+            without_read.api_key_id().expect("a key")
+        )),
+        "{error}"
+    );
+    assert_eq!(
+        settings_owner(&fixture.settings_row().await),
+        Some(fixture.signed_in()),
+        "a refused change keeps the previous owner"
+    );
+
+    // The route answers with the reason, as a 403.
+    let Err(problem) = autofix_handlers::update_settings(
+        fixture.request(&without_read).await,
+        fixture.state(),
+        metadata(),
+        Path(fixture.project_id),
+        Json(settings(Some("auto_merge"))),
+    )
+    .await
+    else {
+        panic!("the route must refuse the key");
+    };
+    assert_eq!(problem.status_code, axum::http::StatusCode::FORBIDDEN);
+    assert_eq!(fixture.settings_row().await.mode, "propose");
+
+    // Pausing, changing a paused policy and turning it off start nothing.
+    // Resuming does.
+    let set_paused = |owner, paused| {
+        fixture
+            .service
+            .set_paused(fixture.project_id, owner, paused)
+    };
+    set_paused(without_read, true).await.expect("pause");
+    save(without_read).await.expect("change while paused");
+    // Whoever resumes becomes the one automatic incidents act as, so queued
+    // incidents of an owner who can read the repository do not change that.
+    let error = refusal(set_paused(without_read, false).await);
+    assert!(
+        error.contains("do that signed in, or with an API key that holds git_repositories:read"),
+        "{error}"
+    );
+    assert!(fixture.settings_row().await.paused);
+    set_paused(with_read, false).await.expect("resume");
+    assert_eq!(
+        settings_owner(&fixture.settings_row().await),
+        Some(with_read),
+        "automatic incidents act as whoever resumed"
+    );
+    fixture
+        .service
+        .update_settings(fixture.project_id, without_read, settings(Some("off")))
+        .await
+        .expect("turn off");
+}
+
+/// Commit `change` once another connection waits for a row it wrote.
+async fn commit_once_waited_for(fixture: &Fixture, change: DatabaseTransaction) {
+    let backend: i32 = change
+        .query_one(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT pg_backend_pid() AS pid",
+        ))
+        .await
+        .expect("read the backend")
+        .expect("a backend")
+        .try_get("", "pid")
+        .expect("its pid");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let waiting = fixture
+            .db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT 1 AS waiting FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+                [backend.into()],
+            ))
+            .await
+            .expect("read what waits");
+        if waiting.is_some() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "nothing waited for the change");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    change.commit().await.expect("commit the change");
+}
+
+/// Two people saving a project's first settings take turns: the second save
+/// adds to the first.
+#[tokio::test]
+async fn two_first_saves_take_turns() {
+    let Some(fixture) = Fixture::new("two_first_saves_take_turns").await else {
+        return;
+    };
+    // The first save is written but not committed when the second begins.
+    let first = fixture.db.begin().await.expect("begin the first save");
+    project_autofix_settings::ActiveModel {
+        project_id: Set(fixture.project_id),
+        mode: Set("propose".into()),
+        min_confidence: Set(2),
+        protected_paths: Set(serde_json::json!(["billing/**"])),
+        paused: Set(false),
+        owner_user_id: Set(Some(fixture.user_id)),
+        owner_access_recorded: Set(true),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        ..Default::default()
+    }
+    .insert(&first)
+    .await
+    .expect("first save");
+    let key = fixture.key(&RUNS_INCIDENTS).await;
+    let second = tokio::spawn({
+        let service = fixture.service.clone();
+        let project_id = fixture.project_id;
+        let mut request = settings(None);
+        request.test_command = Some("npm test".into());
+        async move { service.update_settings(project_id, key, request).await }
+    });
+    commit_once_waited_for(&fixture, first).await;
+
+    let saved = second
+        .await
+        .expect("the second save ran")
+        .expect("the second save succeeds");
+    assert_eq!(saved.mode, "propose");
+    assert_eq!(saved.min_confidence, 2);
+    assert_eq!(saved.protected_paths, ["billing/**"]);
+    assert_eq!(saved.test_command.as_deref(), Some("npm test"));
+    assert_eq!(settings_owner(&fixture.settings_row().await), Some(key));
+}
+
+/// From the moment a save reads the settings until it ends, nobody else can
+/// change them: what it decided on is what it writes over.
+#[tokio::test]
+async fn a_save_holds_the_settings_it_decides_on() {
+    let Some(fixture) = Fixture::new("a_save_holds_the_settings_it_decides_on").await else {
+        return;
+    };
+    fixture.turn_on(fixture.signed_in()).await;
+    let take_now = || async {
+        project_autofix_settings::Entity::find_by_id(fixture.project_id)
+            .lock_with_behavior(LockType::Update, LockBehavior::Nowait)
+            .one(fixture.db.as_ref())
+            .await
+    };
+
+    let save = fixture.db.begin().await.expect("begin a save");
+    let row = fixture
+        .service
+        .lock_settings_row(&save, fixture.project_id)
+        .await
+        .expect("read the settings");
+    assert_eq!(row.mode, "propose", "existing settings are kept");
+    let error = take_now().await.expect_err("the row is held").to_string();
+    assert!(error.contains("could not obtain lock"), "{error}");
+    save.rollback().await.expect("end the save");
+    take_now().await.expect("the row is free again");
+}
+
+/// Counts how often someone's access to the project is looked up.
+#[derive(Default)]
+struct CountedAccess(std::sync::atomic::AtomicUsize);
+
+#[async_trait::async_trait]
+impl ProjectAccessChecker for CountedAccess {
+    async fn user_can_access_project(
+        &self,
+        _user_id: i32,
+        _project_id: i32,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(true)
+    }
+}
+
+/// Whether the owner may start incidents is looked up only for a save that
+/// starts them.
+#[tokio::test]
+async fn only_a_save_that_starts_incidents_looks_up_the_owner() {
+    let Some(fixture) = Fixture::new("only_a_save_that_starts_incidents_looks_up_the_owner").await
+    else {
+        return;
+    };
+    let access = Arc::new(CountedAccess::default());
+    fixture.service.bind_project_access_checker(access.clone());
+    let lookups = || access.0.swap(0, std::sync::atomic::Ordering::SeqCst);
+    let owner = fixture.signed_in();
+    let save = |mode| {
+        fixture
+            .service
+            .update_settings(fixture.project_id, owner, settings(mode))
+    };
+    let set_paused = |paused| {
+        fixture
+            .service
+            .set_paused(fixture.project_id, owner, paused)
+    };
+
+    save(None).await.expect("first save, off");
+    set_paused(false).await.expect("resume while off");
+    assert_eq!(lookups(), 0, "off");
+    save(Some("propose")).await.expect("turn on");
+    assert_eq!(lookups(), 1, "turned on");
+    save(None).await.expect("change while on");
+    assert_eq!(lookups(), 1, "changed while on");
+    set_paused(true).await.expect("pause");
+    save(Some("auto_merge")).await.expect("change while paused");
+    assert_eq!(lookups(), 0, "paused");
+    set_paused(false).await.expect("resume");
+    assert_eq!(lookups(), 1, "resumed");
+    save(Some("off")).await.expect("turn off");
+    assert_eq!(lookups(), 0, "turned off");
+}
+
+/// A resume that lands while other settings are being saved counts: the save
+/// is held to what an active policy needs.
+#[tokio::test]
+async fn a_save_during_a_resume_is_held_to_what_an_active_policy_needs() {
+    let Some(fixture) =
+        Fixture::new("a_save_during_a_resume_is_held_to_what_an_active_policy_needs").await
+    else {
+        return;
+    };
+    let connection_id = fixture.git_connection().await;
+    fixture
+        .change_project(|project| project.git_provider_connection_id = Set(Some(connection_id)))
+        .await;
+    fixture.turn_on(fixture.signed_in()).await;
+    fixture
+        .service
+        .set_paused(fixture.project_id, fixture.signed_in(), true)
+        .await
+        .expect("pause");
+    let key = fixture.key(&RUNS_INCIDENTS).await;
+
+    // The resume is written but not committed when the save begins.
+    let resume = fixture.db.begin().await.expect("begin the resume");
+    project_autofix_settings::ActiveModel {
+        project_id: Set(fixture.project_id),
+        paused: Set(false),
+        ..Default::default()
+    }
+    .update(&resume)
+    .await
+    .expect("resume");
+    let save = tokio::spawn({
+        let service = fixture.service.clone();
+        let project_id = fixture.project_id;
+        let mut request = settings(None);
+        request.test_command = Some("npm test".into());
+        async move { service.update_settings(project_id, key, request).await }
+    });
+    commit_once_waited_for(&fixture, resume).await;
+
+    let error = refusal(save.await.expect("the save ran"));
+    assert!(error.contains("git_repositories:read"), "{error}");
+    let row = fixture.settings_row().await;
+    assert!(!row.paused, "the resume stands");
+    assert_eq!(settings_owner(&row), Some(fixture.signed_in()));
+    assert_eq!(row.test_command, None);
+}
+
+/// A project that takes any kind of deployment is held to what its latest
+/// production deployment came from.
+#[tokio::test]
+async fn a_flexible_project_needs_repository_read_for_a_repository_deployment() {
+    let Some(fixture) =
+        Fixture::new("a_flexible_project_needs_repository_read_for_a_repository_deployment").await
+    else {
+        return;
+    };
+    let connection_id = fixture.git_connection().await;
+    fixture
+        .change_project(|project| {
+            project.git_provider_connection_id = Set(Some(connection_id));
+            project.source_type = Set(SourceType::Manual);
+        })
+        .await;
+    let key = fixture.key(&RUNS_INCIDENTS).await;
+    let save = || {
+        fixture
+            .service
+            .update_settings(fixture.project_id, key, settings(Some("propose")))
+    };
+
+    save().await.expect("nothing deployed yet");
+    fixture.production_deployment(None, None).await;
+    save().await.expect("an image has no source to copy");
+    fixture.production_deployment(COMMIT, None).await;
+    let error = refusal(save().await);
+    assert!(error.contains("git_repositories:read"), "{error}");
+    fixture.production_deployment(COMMIT, Some(41)).await;
+    save().await.expect("an upload is not copied through Git");
+}
+
+const COMMIT: Option<&str> = Some("0123456789abcdef0123456789abcdef01234567");
+
+/// A Git project that also takes other sources is held to what its latest
+/// production deployment came from, and to Git when that is not known.
+#[tokio::test]
+async fn a_git_project_open_to_other_sources_is_judged_by_its_deployment() {
+    let Some(fixture) =
+        Fixture::new("a_git_project_open_to_other_sources_is_judged_by_its_deployment").await
+    else {
+        return;
+    };
+    let connection_id = fixture.git_connection().await;
+    let accept_other_sources = |accept| {
+        fixture.change_project(move |project| {
+            project.git_provider_connection_id = Set(Some(connection_id));
+            project.source_type = Set(SourceType::Git);
+            project.allow_alternate_sources = Set(Some(accept));
+        })
+    };
+    let made_from = |source_type| deployments::DeploymentMetadata {
+        deployment_source_type: Some(source_type),
+        ..Default::default()
+    };
+    let key = fixture.key(&RUNS_INCIDENTS).await;
+    let save = || {
+        fixture
+            .service
+            .update_settings(fixture.project_id, key, settings(Some("propose")))
+    };
+    accept_other_sources(true).await;
+
+    let error = refusal(save().await);
+    assert!(
+        error.contains("git_repositories:read"),
+        "nothing deployed yet: {error}"
+    );
+    fixture.production_deployment(None, None).await;
+    let error = refusal(save().await);
+    assert!(
+        error.contains("git_repositories:read"),
+        "deployed from an unknown source: {error}"
+    );
+
+    // An image or an upload leaves no repository to copy.
+    fixture
+        .deploy_to_production(None, made_from(SourceType::DockerImage))
+        .await;
+    save().await.expect("an image is running");
+    fixture
+        .deploy_to_production(
+            COMMIT,
+            deployments::DeploymentMetadata {
+                source_bundle_id: Some(41),
+                ..made_from(SourceType::UploadedSource)
+            },
+        )
+        .await;
+    save().await.expect("an upload is running");
+    assert_eq!(fixture.owner_problem().await, None, "an upload is running");
+    let set_paused = |paused| fixture.service.set_paused(fixture.project_id, key, paused);
+    set_paused(true).await.expect("pause");
+    set_paused(false).await.expect("resume");
+
+    // Without the opt-in the project deploys from Git, whatever is running.
+    accept_other_sources(false).await;
+    refusal(save().await);
+    assert!(fixture.owner_problem().await.is_some());
+    accept_other_sources(true).await;
+    assert_eq!(fixture.owner_problem().await, None);
+
+    // A later deployment from Git: the settings stand and the page warns.
+    fixture.production_deployment(COMMIT, None).await;
+    assert_eq!(fixture.settings_row().await.mode, "propose");
+    let problem = fixture.owner_problem().await.expect("a problem");
+    assert!(problem.contains("git_repositories:read"), "{problem}");
+    let error = refusal(save().await);
+    assert!(error.contains("git_repositories:read"), "{error}");
+    fixture.turn_on(fixture.signed_in()).await;
+    assert_eq!(fixture.owner_problem().await, None);
+}
+
+/// Whatever the settings were saved with, copying the repository asks for
+/// `git_repositories:read` each time.
+#[tokio::test]
+async fn copying_the_repository_always_needs_repository_read() {
+    let Some(fixture) = Fixture::new("copying_the_repository_always_needs_repository_read").await
+    else {
+        return;
+    };
+    let connection_id = fixture.git_connection().await;
+    fixture
+        .change_project(|project| {
+            project.git_provider_connection_id = Set(Some(connection_id));
+            project.allow_alternate_sources = Set(Some(true));
+        })
+        .await;
+    fixture.production_deployment(None, Some(41)).await;
+    let without_read = fixture.key(&RUNS_INCIDENTS).await;
+    fixture.turn_on(without_read).await;
+
+    fixture.production_deployment(COMMIT, None).await;
+    let incidents = fixture.incidents_after_a_crash().await;
+    assert_eq!(incidents.len(), 1, "the settings still start incidents");
+    let error = fixture
+        .service
+        .authorize_repository_copy(&incidents[0], connection_id)
+        .await
+        .expect_err("the key may not read the repository");
+    assert!(
+        matches!(error, AutofixError::Step { .. })
+            && error.to_string().contains("git_repositories:read"),
+        "{error}"
+    );
+
+    let with_read = fixture
+        .key(&[
+            Permission::ProjectsWrite,
+            Permission::SandboxesExec,
+            Permission::GitRepositoriesRead,
+        ])
+        .await;
+    let incident = fixture.incident(with_read).await;
+    fixture
+        .service
+        .authorize_repository_copy(&incident, connection_id)
+        .await
+        .expect("the key may read the repository");
 }
 
 /// Everything that ends a key, or narrows it past what an incident needs,
