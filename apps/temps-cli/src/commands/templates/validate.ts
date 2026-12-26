@@ -3,6 +3,7 @@
 
 import { lstat, readdir, readFile } from "node:fs/promises";
 import { basename, extname, join, relative, sep } from "node:path";
+import { parse } from "yaml";
 
 export interface NativeTemplateValidationResult {
   valid: boolean;
@@ -758,7 +759,7 @@ export async function readAndValidateTemplatePath(
   if (files.length === 1 && files[0] === path) {
     try {
       return validateNativeTemplateConfig(
-        Bun.YAML.parse(await readFile(path, "utf8")),
+        parse(await readFile(path, "utf8")),
       );
     } catch (error) {
       return {
@@ -776,7 +777,7 @@ export async function readAndValidateTemplatePath(
   for (const file of files) {
     const filePath = relative(path, file).split(sep).join("/");
     try {
-      const document = Bun.YAML.parse(await readFile(file, "utf8"));
+      const document = parse(await readFile(file, "utf8"));
       if (!isRecord(document) || Array.isArray(document.templates)) {
         errors.push(`${filePath} must contain one template object directly`);
         continue;

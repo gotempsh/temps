@@ -8,14 +8,13 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { closeSync, copyFileSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { closeSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { buildPublishedCli, node, sourceCli, startCli } from './published-cli.js'
 
 const dir = mkdtempSync(join(tmpdir(), 'temps-download-'))
-const entry = join(import.meta.dir, '..', 'index.ts')
-const bundle = join(dir, 'dist', 'index.js')
-const node = Bun.which('node')
+let published: string[]
 // More than a pipe holds, so a writer that does not wait loses the end of it.
 const large = new Uint8Array(3 * 1024 * 1024).map((_, i) => i % 251)
 const server = Bun.serve({
@@ -28,10 +27,7 @@ const server = Bun.serve({
 })
 
 beforeAll(async () => {
-  const built = await Bun.build({ entrypoints: [entry], outdir: join(dir, 'dist'), target: 'node' })
-  expect(built.success).toBe(true)
-  // The bundle reads its version from the package it is in.
-  copyFileSync(join(import.meta.dir, '../../package.json'), join(dir, 'package.json'))
+  published = await buildPublishedCli(dir)
 })
 afterAll(async () => {
   await server.stop(true)
@@ -45,28 +41,15 @@ const commands: ((name: string) => string[])[] = [
   (name) => ['domains', 'get-challenge-token', name],
 ]
 
-function start(runtime: string[], argv: string[], stdout: 'pipe' | number) {
-  const home = mkdtempSync(join(dir, 'home-'))
-  return Bun.spawn([...runtime, ...argv], {
-    env: {
-      ...process.env,
-      HOME: home,
-      XDG_CONFIG_HOME: home,
-      TEMPS_API_URL: `http://127.0.0.1:${server.port}`,
-      TEMPS_TOKEN: 'test-token',
-    },
-    stdin: 'ignore',
-    stdout,
-    stderr: 'pipe',
-  })
-}
+const start = (cli: string[], argv: string[], stdout: 'pipe' | number) =>
+  startCli(cli, argv, { dir, url: `http://127.0.0.1:${server.port}`, stdout })
 
-for (const [name, runtime] of [
-  ['Bun', [process.execPath, entry]],
-  ['Node', node ? [node, bundle] : null],
-] as const) {
-  describe.skipIf(!runtime)(`a download on ${name}`, () => {
-    const run = runtime as unknown as string[]
+for (const name of ['Bun', 'Node']) {
+  describe.skipIf(name === 'Node' && !node)(`a download on ${name}`, () => {
+    let run: string[]
+    beforeAll(() => {
+      run = name === 'Node' ? published : sourceCli
+    })
 
     test.each(['empty', 'no-content'])('of nothing (%s) leaves the file it is appended to as it was', async (path) => {
       await Promise.all(

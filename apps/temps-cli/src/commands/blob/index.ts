@@ -24,6 +24,7 @@ import {
   blobUpdateSettings,
 } from '../../api/sdk.gen.js'
 import type { BlobResponse, EnableBlobRequest, ListBlobsResponse } from '../../api/types.gen.js'
+import { openFile } from '../../lib/files.js'
 import { writeStream } from '../../lib/stream-output.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { shellQuote } from '../../ui/terminal.js'
@@ -290,8 +291,8 @@ export function continuationCommand(projectId: number, prefix: string | undefine
 }
 
 async function putAction(file: string, options: PutOptions): Promise<void> {
-  const source = Bun.file(file)
-  if (!(await source.exists())) throw new ValidationError(`File not found: ${file}`)
+  const source = await openFile(file)
+  if (!source) throw new ValidationError(`File not found: ${file}`)
   const pathname = normalizePathname(options.pathname ?? basename(file))
   const projectId = await prepare(options.project)
   const result = await withSpinner(`Uploading ${pathname}...`, async () => {
