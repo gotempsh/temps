@@ -443,14 +443,56 @@ impl RemoteServiceClient {
         Ok(())
     }
 
-    /// Remove a service container (and its volumes) on the remote node.
+    /// Remove a service container (and its volumes) on the remote node. A
+    /// data volume the node could not remove is logged: a caller that can ask
+    /// again uses [`Self::remove_service_and_data`].
     pub async fn remove_service(&self, container_name: &str) -> Result<(), ExternalServiceError> {
+        if let Some(volumes) = self.remove_container_of(container_name).await? {
+            warn!(
+                container = container_name,
+                node = %self.node_name,
+                "Removed the service, but its data volume is left on the node: {volumes}"
+            );
+        }
+        Ok(())
+    }
+
+    /// [`Self::remove_service`], failing while a data volume is left. The
+    /// next try finds no container and clears the volume named after it. An
+    /// agent from before it said so reports a removal without looking back.
+    pub async fn remove_service_and_data(
+        &self,
+        container_name: &str,
+    ) -> Result<(), ExternalServiceError> {
+        match self.remove_container_of(container_name).await? {
+            None => Ok(()),
+            Some(volumes) => Err(ExternalServiceError::InternalError {
+                reason: format!(
+                    "the container '{container_name}' on node {} is gone, but its data volume \
+                     could not be removed: {volumes}",
+                    self.node_name
+                ),
+            }),
+        }
+    }
+
+    /// Remove a service container; the data volumes its node could not remove.
+    async fn remove_container_of(
+        &self,
+        container_name: &str,
+    ) -> Result<Option<String>, ExternalServiceError> {
         info!(
             "Removing service '{}' on remote node '{}'",
             container_name, self.node_name
         );
-        self.agent_delete(&format!("/agent/services/{}", container_name))
-            .await
+        let answer = self
+            .agent_delete(&format!("/agent/services/{}", container_name))
+            .await?;
+        Ok(answer
+            .as_ref()
+            .and_then(serde_json::Value::as_str)
+            .and_then(temps_service_protocol::removal::volumes_kept)
+            .map(str::to_string))
     }
 
     /// Get the status of a service on the remote node.
@@ -1555,7 +1597,10 @@ impl RemoteServiceClient {
             })
     }
 
-    async fn agent_delete(&self, path: &str) -> Result<(), ExternalServiceError> {
+    async fn agent_delete(
+        &self,
+        path: &str,
+    ) -> Result<Option<serde_json::Value>, ExternalServiceError> {
         let url = format!("{}{}", self.agent_url, path);
         let response = self
             .client
@@ -1583,7 +1628,7 @@ impl RemoteServiceClient {
             });
         }
 
-        Ok(())
+        Ok(body.data)
     }
 
     async fn decode_agent_response<T: for<'de> Deserialize<'de>>(

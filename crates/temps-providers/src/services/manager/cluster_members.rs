@@ -2150,18 +2150,38 @@ impl ExternalServiceManager {
         node_name: &str,
         mode: MonitorDrop,
     ) -> Result<(), ExternalServiceError> {
-        self.drop_node_from_monitor_reporting(service_id, node_name, mode)
+        self.drop_node_from_monitor_reporting(service_id, node_name, mode, None)
             .await
             .map(|_| ())
     }
 
+    /// The id of container `name` on this server.
+    async fn local_container_id(&self, name: &str) -> Result<String, ExternalServiceError> {
+        let failed = |reason: String| ExternalServiceError::InternalError { reason };
+        self.require_docker()?
+            .inspect_container(
+                name,
+                None::<bollard::query_parameters::InspectContainerOptions>,
+            )
+            .await
+            .map_err(|e| failed(format!("Could not look up container '{name}': {e}")))?
+            .id
+            .ok_or_else(|| failed(format!("Docker gave no id for container '{name}'")))
+    }
+
     /// [`Self::drop_node_from_monitor`], saying whether the monitor listed
-    /// `node_name` at all.
+    /// `node_name` at all. For the member of an `orphan`, refused once another
+    /// member holds its name: the monitor's container is looked up before that,
+    /// and the drop goes to that very container, so one a restore creates
+    /// meanwhile under the same name is never asked. A restored cluster runs on
+    /// this server, as the one it replaces did; a monitor on a worker is not
+    /// replaced under its name.
     pub(super) async fn drop_node_from_monitor_reporting(
         &self,
         service_id: i32,
         node_name: &str,
         mode: MonitorDrop,
+        orphan: Option<&orphaned_service_containers::Model>,
     ) -> Result<MonitorDropOutcome, ExternalServiceError> {
         let monitor = service_members::Entity::find()
             .filter(service_members::Column::ServiceId.eq(service_id))
@@ -2187,12 +2207,17 @@ impl ExternalServiceManager {
                 });
             }
         }
+        let container = match (orphan, monitor.node_id) {
+            (Some(_), None) => self.local_container_id(&monitor.container_name).await?,
+            _ => monitor.container_name.clone(),
+        };
+        self.orphans_name_is_free(orphan).await?;
         let operation = ServiceOperation::DropClusterNode {
             node_name: node_name.to_string(),
             force: mode == MonitorDrop::Force,
         };
         let (exit_code, stdout, stderr) = self
-            .run_service_operation(monitor.node_id, &monitor.container_name, &operation)
+            .run_service_operation(monitor.node_id, &container, &operation)
             .await
             .map_err(|error| match monitor.node_id {
                 Some(node_id) if !error.answered_without_running() => {

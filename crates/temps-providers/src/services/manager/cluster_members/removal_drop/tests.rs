@@ -998,8 +998,9 @@ async fn a_name_taken_during_the_clean_up_ends_it() {
 
     // Free: the drop is sent.
     let mock = MockDatabase::new(DatabaseBackend::Postgres)
-        .append_query_results([free(), monitor()])
-        .append_query_results([node()]);
+        .append_query_results([monitor()])
+        .append_query_results([node()])
+        .append_query_results([free()]);
     let manager =
         mock_service_manager_with_db(Arc::new(cluster.client_reads(mock).into_connection()));
     let steps = MemberDrop::of_orphan(&manager, &cluster.service, &orphan);
@@ -1008,13 +1009,14 @@ async fn a_name_taken_during_the_clean_up_ends_it() {
 
     // Taken: neither name is dropped, forced or not, and nothing is stopped.
     let taken = || vec![restored.clone()];
-    let mock = MockDatabase::new(DatabaseBackend::Postgres).append_query_results([
-        taken(),
-        taken(),
-        taken(),
-        taken(),
-        taken(),
-    ]);
+    let mut mock = MockDatabase::new(DatabaseBackend::Postgres);
+    for _ in 0..4 {
+        mock = mock
+            .append_query_results([monitor()])
+            .append_query_results([node()])
+            .append_query_results([taken()]);
+    }
+    let mock = mock.append_query_results([taken()]);
     let manager = mock_service_manager_with_db(Arc::new(mock.into_connection()));
     let steps = MemberDrop::of_orphan(&manager, &cluster.service, &orphan);
     for mode in [MonitorDrop::Graceful, MonitorDrop::Force] {
@@ -1028,4 +1030,104 @@ async fn a_name_taken_during_the_clean_up_ends_it() {
         [OPERATION],
         "nothing more was asked"
     );
+}
+
+/// The monitor on this server is looked up before the name is, and the drop
+/// goes to that container by its id: one a restore creates meanwhile under the
+/// same container name has another id, and is never asked.
+#[tokio::test]
+async fn a_clean_up_drops_from_the_monitor_it_looked_up() {
+    use axum::http::{StatusCode, Uri};
+    use axum::response::IntoResponse;
+
+    let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = asked.clone();
+    let docker = axum::Router::new().fallback(move |uri: Uri| async move {
+        let path = uri.path();
+        seen.lock()
+            .unwrap()
+            .push(path[path.find("/containers").unwrap_or(0)..].to_string());
+        if path.ends_with("/json") {
+            axum::Json(serde_json::json!({ "Id": "0ld" })).into_response()
+        } else {
+            // Replaced meanwhile.
+            (
+                StatusCode::NOT_FOUND,
+                axum::Json(serde_json::json!({ "message": "No such container: 0ld" })),
+            )
+                .into_response()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, docker).await });
+
+    let mut service = encrypted_service_model(7, serde_json::json!({}));
+    service.topology = "cluster".to_string();
+    let monitor = service_member_model(1, 0, "monitor");
+    let orphan = orphaned_service_containers::Model {
+        id: 5,
+        node_id: 3,
+        container_name: "cluster-member-3".to_string(),
+        service_id: Some(7),
+        attempts: 0,
+        last_error: None,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let mut mock = MockDatabase::new(DatabaseBackend::Postgres);
+    for _ in ["cluster-member-3", "node-3"] {
+        mock = mock.append_query_results([vec![monitor.clone()], vec![]]);
+    }
+    let db = Arc::new(mock.into_connection());
+    let manager = ExternalServiceManager::new(
+        db.clone(),
+        Arc::new(temps_core::EncryptionService::new_from_password("test")),
+        Arc::new(
+            bollard::Docker::connect_with_http(
+                &format!("http://{address}"),
+                5,
+                bollard::API_DEFAULT_VERSION,
+            )
+            .unwrap(),
+        ),
+        Arc::new(temps_dns::DnsRegistry::new(db)),
+    );
+    let steps = MemberDrop::of_orphan(&manager, &service, &orphan);
+    assert!(steps.drop_member(MonitorDrop::Graceful).await.is_err());
+    let looked_up = format!("/containers/{}/json", monitor.container_name);
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [
+            looked_up.as_str(),
+            "/containers/0ld/exec",
+            looked_up.as_str(),
+            "/containers/0ld/exec"
+        ]
+    );
+    server.abort();
+}
+
+/// A worker that removed the container and not its data volume says so: the
+/// member is kept, and its next removal clears the volume.
+#[tokio::test]
+async fn a_member_whose_data_volume_is_left_is_kept() {
+    const VOLUME_LEFT: (&str, &str) = (
+        "200 OK",
+        r#"{"success":true,"data":"removed, but data volumes are left: 'cluster-member-3_data' (volume is in use)","error":null}"#,
+    );
+    let cluster =
+        Cluster::on_a_worker_answering(|path| if path == OPERATION { DONE } else { VOLUME_LEFT })
+            .await;
+    let ran = cluster.remove(1, false, true).await;
+    assert!(
+        matches!(
+            &ran.result,
+            Err(ExternalServiceError::ClusterMemberRemovalIncomplete { reason, .. })
+                if reason.contains("cluster-member-3_data")
+        ),
+        "{ran:?}"
+    );
+    assert_eq!(ran.asked, [OPERATION, MEMBER]);
+    assert!(!ran.row_deleted, "{ran:?}");
 }

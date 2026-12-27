@@ -58,18 +58,6 @@ pub(super) async fn clear_volumes(
     }
 }
 
-/// The answer to a removal that left `volumes` of service `name` behind.
-pub(super) fn volumes_left(name: &str, volumes: &str) -> axum::response::Response {
-    error_response(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        format!(
-            "Service '{name}' has no container any more, but its data volume could not be \
-             removed: {volumes}; retry the removal so a re-added service does not inherit it"
-        ),
-    )
-    .into_response()
-}
-
 /// The removal of service `name` whose container Docker no longer has.
 ///
 /// Its data volume is cleared too, so a member re-added under the same
@@ -124,7 +112,14 @@ pub(super) async fn remove_absent_service_volumes(
         }
     }
     if let Err(left) = clear_volumes(docker, name, volume_names).await {
-        return volumes_left(name, &left);
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!(
+                "Service '{name}' has no container, but its data volume could not be removed: \
+                 {left}; retry the removal so a re-added service does not inherit it"
+            ),
+        )
+        .into_response();
     }
     tracing::info!(service = %name, "Service container was already absent; its data volumes are cleared");
     ok_response("already absent".to_string()).into_response()
@@ -188,12 +183,12 @@ mod tests {
         }
     }
 
-    /// A volume that outlives its container is not a finished removal: the
-    /// control plane would forget the member, and one added under its name
-    /// would take over its identity. The retry, which finds no container, says
-    /// the same until the volume is gone.
+    /// A volume that outlives its container is named in the answer, or the
+    /// control plane would forget a cluster member whose identity one added
+    /// under its name takes over. The retry, which finds no container, fails
+    /// until the volume is gone.
     #[tokio::test]
-    async fn a_removal_that_leaves_the_data_volume_fails_until_it_is_gone() {
+    async fn a_removal_that_leaves_the_data_volume_says_so_until_it_is_gone() {
         let daemon = Arc::new(StubDaemon {
             container: AtomicBool::new(true),
             volume: AtomicBool::new(true),
@@ -231,11 +226,21 @@ mod tests {
             (status, String::from_utf8_lossy(&body).into_owned())
         };
 
-        for _ in ["with its container", "the retry, without it"] {
+        for expected in [
+            StatusCode::OK,
+            // The retry, without the container.
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ] {
             let (status, body) = remove().await;
-            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            assert_eq!(status, expected, "{body}");
             assert!(body.contains("orders_data"), "{body}");
             assert!(body.contains("volume is in use"), "{body}");
+            if expected == StatusCode::OK {
+                let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
+                let left =
+                    temps_service_protocol::removal::volumes_kept(answer["data"].as_str().unwrap());
+                assert!(left.is_some(), "{body}");
+            }
             assert!(!daemon.container.load(Ordering::SeqCst));
             assert!(daemon.volume.load(Ordering::SeqCst));
         }
@@ -244,6 +249,7 @@ mod tests {
         for _ in ["cleared", "nothing left to clear"] {
             let (status, body) = remove().await;
             assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(!body.contains("orders_data"), "{body}");
             assert!(!daemon.volume.load(Ordering::SeqCst));
         }
         server.abort();

@@ -32,6 +32,7 @@ pub use operation::{
     ServiceOperation, ServiceOperationCommand, ServiceOperationRefusal, ServiceOperationRequest,
     SERVICE_OPERATION_PATH,
 };
+pub mod removal;
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ServiceConfig {

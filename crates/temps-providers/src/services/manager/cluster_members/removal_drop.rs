@@ -474,10 +474,8 @@ impl ExternalServiceManager {
         };
         tokio::time::timeout(
             limit,
-            drop_under_either_name(container_name, legacy_name, |name| async move {
-                self.orphans_name_is_free(orphan).await?;
-                self.drop_node_from_monitor_reporting(service_id, name, mode)
-                    .await
+            drop_under_either_name(container_name, legacy_name, |name| {
+                self.drop_node_from_monitor_reporting(service_id, name, mode, orphan)
             }),
         )
         .await
@@ -688,7 +686,7 @@ impl ExternalServiceManager {
                     self.get_remote_client(node_id)
                         .await
                         .map_err(|e| e.to_string())?
-                        .remove_service(&member.container_name)
+                        .remove_service_and_data(&member.container_name)
                         .await
                         .map_err(|e| e.to_string())
                 },

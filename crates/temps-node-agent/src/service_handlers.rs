@@ -35,9 +35,9 @@ use crate::{
     ServiceExecRequest, ServiceExecResponse, ServiceRestoreRequest, ServiceStatus,
 };
 use temps_service_protocol::{
-    NodeAttachment, NodeServiceError, ProvisionRuntimeEnvRequest, RemoteHealthProbeRequest,
-    RemoteHealthProbeResponse, RemoteRuntimeEnvRequest, RemoteRuntimeEnvResponse,
-    WorkloadCreateBody,
+    removal, NodeAttachment, NodeServiceError, ProvisionRuntimeEnvRequest,
+    RemoteHealthProbeRequest, RemoteHealthProbeResponse, RemoteRuntimeEnvRequest,
+    RemoteRuntimeEnvResponse, WorkloadCreateBody,
 };
 
 const SERVICE_EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
@@ -223,9 +223,7 @@ async fn ensure_service_network<'a>(
 }
 
 mod absent_removal;
-use absent_removal::{
-    clear_volumes, container_already_absent, remove_absent_service_volumes, volumes_left,
-};
+use absent_removal::{clear_volumes, container_already_absent, remove_absent_service_volumes};
 mod attachments;
 pub(crate) use attachments::managed_networks;
 pub mod operation;
@@ -1382,10 +1380,10 @@ pub async fn start_service(
     path = "/agent/services/{name}",
     params(("name" = String, Path, description = "Service container name")),
     responses(
-        (status = 200, description = "Service removed, or it was already absent; its data volume is cleared", body = AgentResponse<String>),
+        (status = 200, description = "Service removed, or it was already absent (its data volume cleared). A removal that could not clear a data volume names it", body = AgentResponse<String>),
         (status = 409, description = "The container is absent and a create for this name is running; retry"),
         (status = 401, description = "Unauthorized"),
-        (status = 500, description = "Remove failed, or the container is gone and a data volume could not be removed; retry")
+        (status = 500, description = "Remove failed")
     ),
     security(("bearer_auth" = []))
 )]
@@ -1479,13 +1477,15 @@ pub async fn remove_service(
     // the previous member's `pg_autoctl.cfg` and masquerades as the old
     // identity, which deadlocks the monitor's view of the cluster.
     //
-    // A volume that is still there fails the removal: the control plane then
-    // keeps the member, and the retry takes the absent path above.
-    if let Err(left) = clear_volumes(docker, &name, volume_names).await {
-        return volumes_left(&name, &left);
-    }
-
-    ok_response("removed".to_string()).into_response()
+    // The container is gone, so this is a success either way, and the answer
+    // names a volume that is still there. The control plane then keeps a
+    // cluster member it was removing, and its retry takes the absent path
+    // above. Nothing is left to retry the removal of a deleted service with.
+    let answer = match clear_volumes(docker, &name, volume_names).await {
+        Ok(()) => removal::REMOVED.to_string(),
+        Err(left) => removal::removed_keeping_volumes(&left),
+    };
+    ok_response(answer).into_response()
 }
 
 /// Get service container status.

@@ -226,9 +226,10 @@ impl ExternalServiceManager {
     /// monitor lists under the name is then that member, and dropping it would
     /// take a healthy one out of its cluster. The restore may publish those rows
     /// at any time, so they are looked up again before each drop, stop and
-    /// removal: it does so only after the old monitor's container is gone, and
-    /// before the new one's exists, so a drop sent right after the name was
-    /// found free does not reach the cluster that takes it.
+    /// removal. A drop also goes to the monitor's container as it was found
+    /// before that look-up, by its id: the restore publishes its rows before it
+    /// creates its own monitor, so a drop sent while the name was free cannot
+    /// reach that one, which takes the old one's container name.
     ///
     /// The member may still be registered: with the monitor down, a removal
     /// on a lost node finishes without its answer. A node that is back has
@@ -262,7 +263,7 @@ impl ExternalServiceManager {
                 self.get_remote_client(orphan.node_id)
                     .await
                     .map_err(|e| e.to_string())?
-                    .remove_service(&orphan.container_name)
+                    .remove_service_and_data(&orphan.container_name)
                     .await
                     .map_err(|e| e.to_string())
             },
