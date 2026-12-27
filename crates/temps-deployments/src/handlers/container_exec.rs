@@ -6,23 +6,30 @@
 //! Provides one-shot exec (POST) and persistent terminal (WebSocket) access
 //! to running containers. Both require the `ContainersExec` permission and
 //! the project must have `container_exec_enabled` set to true. A host policy
-//! file that denies `container_exec` refuses both (ADR-135).
+//! file that denies `container_exec` refuses both (ADR-135). Both are recorded
+//! in the audit log, refused requests included, without the command.
 
 use axum::{
     extract::{ws::WebSocketUpgrade, Path, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
-    Json,
+    Extension, Json,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use temps_auth::{permission_guard, project_access_guard, project_scope_guard, RequireAuth};
+use temps_core::detached_write::run_to_completion;
 use temps_core::problemdetails::{self, Problem};
 use temps_core::websocket_origin::validate_websocket_origin;
+use temps_core::RequestMetadata;
 use tracing::info;
 use utoipa::ToSchema;
 
+use super::audit::{ContainerAccessAudit, ContainerAccessKind};
 use super::types::AppState;
+use crate::services::{ContainerExecResult, TerminalSession};
+
+mod access_record;
 
 /// Container exec and terminal, and whether this server refuses them.
 pub(super) fn routes() -> axum::Router<Arc<AppState>> {
@@ -42,13 +49,15 @@ pub(super) fn routes() -> axum::Router<Arc<AppState>> {
         )
 }
 
+/// Check that this caller may use the container `record` is about, and name
+/// the container found in `record`.
 async fn verify_container_exec_access(
     state: &AppState,
     auth: &temps_auth::AuthContext,
-    project_id: i32,
-    environment_id: i32,
     container_id: String,
+    record: &mut ContainerAccessAudit,
 ) -> Result<temps_entities::deployment_containers::Model, Problem> {
+    let (project_id, environment_id) = (record.project_id, record.environment_id);
     project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
 
@@ -77,6 +86,7 @@ async fn verify_container_exec_access(
                     container_id, project_id, environment_id
                 ))
         })?;
+    record.found(&container_record);
 
     // ADR 045, before the caller-supplied container id touches any Docker
     // daemon: a running container of a project this control plane declares
@@ -96,7 +106,7 @@ async fn verify_container_exec_access(
     // root-equivalent as before.
     //
     // This helper — not the two handlers that call it — is the enforcement
-    // point: `exec_command` and `container_terminal` both funnel through it,
+    // point: `run_command` and `open_terminal` both funnel through it,
     // and unlike the deploy path there is no builder or planner downstream to
     // catch an omission.
     super::docker_socket::guard_exec(
@@ -234,6 +244,57 @@ pub async fn get_container_exec_availability(
     }))
 }
 
+/// Run `command` in the container `record` is about, noting in `record` what
+/// was found and how far the request got.
+async fn run_command(
+    state: &AppState,
+    auth: &temps_auth::AuthContext,
+    container_id: String,
+    command: Vec<String>,
+    timeout_seconds: u64,
+    record: &mut ContainerAccessAudit,
+) -> Result<ContainerExecResult, Problem> {
+    if command.is_empty() {
+        return Err(problemdetails::new(StatusCode::BAD_REQUEST)
+            .with_title("Invalid Command")
+            .with_detail("Command cannot be empty"));
+    }
+    let container = verify_container_exec_access(state, auth, container_id, record).await?;
+    let operations = state
+        .deployment_service
+        .container_exec_operations(container.node_id)
+        .await
+        .map_err(Problem::from)?;
+    record.reached_container = true;
+    let result = operations
+        .exec(&container.container_id, command, timeout_seconds)
+        .await
+        .map_err(Problem::from)?;
+    record.exit_code = result.exit_code;
+    Ok(result)
+}
+
+/// Open a terminal in the container `record` is about, noting in `record`
+/// what was found and how far the request got.
+async fn open_terminal(
+    state: &AppState,
+    auth: &temps_auth::AuthContext,
+    container_id: String,
+    record: &mut ContainerAccessAudit,
+) -> Result<TerminalSession, Problem> {
+    let container = verify_container_exec_access(state, auth, container_id, record).await?;
+    let operations = state
+        .deployment_service
+        .container_exec_operations(container.node_id)
+        .await
+        .map_err(Problem::from)?;
+    record.reached_container = true;
+    operations
+        .open_terminal(container.container_id)
+        .await
+        .map_err(Problem::from)
+}
+
 /// One-shot command execution in a container
 #[utoipa::path(
     tag = "Containers",
@@ -259,43 +320,50 @@ pub async fn exec_command(
     State(state): State<Arc<AppState>>,
     Path((project_id, environment_id, container_id)): Path<(i32, i32, String)>,
     RequireAuth(auth): RequireAuth,
+    Extension(metadata): Extension<RequestMetadata>,
     Json(request): Json<ContainerExecRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ContainersExec);
 
-    if request.command.is_empty() {
-        return Err(problemdetails::new(StatusCode::BAD_REQUEST)
-            .with_title("Invalid Command")
-            .with_detail("Command cannot be empty"));
-    }
-
-    let container_record = verify_container_exec_access(
-        &state,
+    let timeout = std::cmp::min(request.timeout_seconds.unwrap_or(30), 300);
+    let mut record = ContainerAccessAudit::requested(
+        ContainerAccessKind::Command,
         &auth,
+        &metadata,
         project_id,
         environment_id,
-        container_id.clone(),
+        &container_id,
+    );
+    // The command and its record run on a task of their own, so a client that
+    // disconnects cannot leave a command that ran without its record.
+    let result = run_to_completion(
+        format!("run a command in container {}", record.container_id),
+        async move {
+            let result = run_command(
+                &state,
+                &auth,
+                container_id,
+                request.command,
+                timeout,
+                &mut record,
+            )
+            .await;
+            if let Ok(result) = &result {
+                info!(
+                    container_id = %record.container_id,
+                    user = %auth.user_id(),
+                    node_id = ?record.node_id,
+                    exit_code = ?result.exit_code,
+                    "Container exec completed"
+                );
+            }
+            record
+                .write(state.audit_service.as_ref(), result.as_ref().err())
+                .await;
+            result
+        },
     )
     .await?;
-
-    let verified_container_id = container_record.container_id;
-    let timeout = std::cmp::min(request.timeout_seconds.unwrap_or(30), 300);
-    let operations = state
-        .deployment_service
-        .container_exec_operations(container_record.node_id)
-        .await
-        .map_err(Problem::from)?;
-    let result = operations
-        .exec(&verified_container_id, request.command, timeout)
-        .await
-        .map_err(Problem::from)?;
-
-    info!(
-        container_id = %container_id,
-        node_id = ?container_record.node_id,
-        exit_code = ?result.exit_code,
-        "Container exec completed"
-    );
 
     Ok(Json(ContainerExecResponse {
         exit_code: result.exit_code,
@@ -336,48 +404,54 @@ pub async fn container_terminal(
     State(state): State<Arc<AppState>>,
     Path((project_id, environment_id, container_id)): Path<(i32, i32, String)>,
     RequireAuth(auth): RequireAuth,
+    Extension(metadata): Extension<RequestMetadata>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<impl IntoResponse, Problem> {
-    validate_websocket_origin(&headers)?;
+    // Checked before any work; a refusal is recorded below like any other.
+    let origin = validate_websocket_origin(&headers);
     permission_guard!(auth, ContainersExec);
 
-    let container_record = verify_container_exec_access(
-        &state,
+    let mut record = ContainerAccessAudit::requested(
+        ContainerAccessKind::Terminal,
         &auth,
+        &metadata,
         project_id,
         environment_id,
-        container_id.clone(),
+        &container_id,
+    );
+    // Before the upgrade: a worker whose own host policy denies
+    // `container_exec` (ADR-135), or one that cannot be reached, is answered
+    // with a typed error instead of a WebSocket that opens and closes. On a
+    // task of its own, so an opened terminal always has its record.
+    let terminal = run_to_completion(
+        format!("open a terminal in container {}", record.container_id),
+        async move {
+            let result = match origin {
+                Ok(()) => open_terminal(&state, &auth, container_id, &mut record).await,
+                Err(problem) => Err(problem),
+            };
+            if result.is_ok() {
+                info!(
+                    container_id = %record.container_id,
+                    user = %auth.user_id(),
+                    node_id = ?record.node_id,
+                    "Terminal session opened"
+                );
+            }
+            record
+                .write(state.audit_service.as_ref(), result.as_ref().err())
+                .await;
+            result
+        },
     )
     .await?;
 
-    // Use the verified container ID from the database record
-    let verified_container_id = container_record.container_id;
-    let node_id = container_record.node_id;
-
-    info!(
-        container_id = %verified_container_id,
-        user = %auth.user_id(),
-        node_id = ?node_id,
-        "Terminal session requested"
-    );
-
-    let operations = state
-        .deployment_service
-        .container_exec_operations(node_id)
-        .await
-        .map_err(Problem::from)?;
-
-    // Before the upgrade: a worker whose own host policy denies
-    // `container_exec` (ADR-135), or one that cannot be reached, is answered
-    // with a typed error instead of a WebSocket that opens and closes.
-    let terminal = operations
-        .open_terminal(verified_container_id)
-        .await
-        .map_err(Problem::from)?;
-
     Ok(ws.on_upgrade(move |socket| terminal.serve(socket)))
 }
+
+#[cfg(test)]
+mod audit_tests;
 
 #[cfg(test)]
 mod availability_tests;
@@ -401,7 +475,7 @@ mod tests {
         let body_start = start + source[start..].find(") -> ").unwrap_or(0);
         let body = &source[body_start..];
         let check = body
-            .find("validate_websocket_origin(&headers)?")
+            .find("validate_websocket_origin(&headers)")
             .unwrap_or_else(|| panic!("{name} must call validate_websocket_origin"));
         let first_await = body.find(".await").unwrap_or(usize::MAX);
         assert!(
@@ -482,6 +556,9 @@ mod tests {
         request
             .extensions_mut()
             .insert(crate::handlers::deployments::tests::create_test_auth_context());
+        request
+            .extensions_mut()
+            .insert(super::audit_tests::metadata());
         let response = app.oneshot(request).await.unwrap();
         let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)

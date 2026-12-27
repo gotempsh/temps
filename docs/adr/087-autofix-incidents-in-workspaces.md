@@ -58,7 +58,9 @@ sees the accepted blueprint.
   index. A regression reopens the existing incident instead of opening another.
 - The incident chat runs as the **owner**: the user who turned autofix on for
   the project. Their permissions are re-checked on every turn, as
-  `GoalWatcher` does with `authorization_for_goal`. If the owner loses access,
+  `GoalWatcher` does with `authorization_for_goal`. An owner who used an API
+  key is held to that key: its permissions, scope, networks, expiry and
+  revocation, within their current role. If the owner loses access,
   the incident pauses as "needs you".
 
 ### 2. Each incident gets its own sandbox, built from the crashing deployment
@@ -182,6 +184,8 @@ many constructors stay as they are; a missing row reads as `off`.
 | `test_command` | Command the server runs after the fix, besides the agent's reproduction | None |
 | `paused` | Pause switch for all autofix work of the project | `false` |
 | `owner_user_id` | User automatic incidents act as: whoever last changed the settings | None |
+| `owner_api_key_id`, `owner_api_key_source` | The API key they changed them with, and the address it was used from | None (signed in) |
+| `owner_access_recorded` | Whether the two above were recorded; the settings page asks for settings where they were not to be saved again | `false` until saved |
 | `application_id` | Workspace the incident chats go to; remembered after the first incident | None |
 | `ai_provider`, `ai_model` | Model the incident chats run on | The assistant's default |
 
@@ -306,6 +310,7 @@ keeps only the record of it.
 | `application_id`, `conversation_id` | bigint, FK | Workspace and incident chat |
 | `sandbox_id` | int, FK, nullable | Cleared only after the sandbox is confirmed deleted. Partial index on closed incidents where it is still set, for the reconcile loop |
 | `owner_user_id` | int, FK | |
+| `owner_api_key_id`, `owner_api_key_source` | int, text, nullable | The API key the owner acted through. No FK: a deleted key stops the incident |
 | `status` | text | Open: `open`, `working`, `awaiting_review`. Closed: `merged`, `applied`, `rejected`, `failed`, `stopped`. `recurred` reopens |
 | `phase` | text | `reproduce`, `fix`, `verify`, `deliver`, `watch` |
 | `base_revision`, `head_revision` | text | SHA, or bundle checksum for uploaded source |

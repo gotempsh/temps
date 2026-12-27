@@ -196,6 +196,8 @@ const data = Buffer.from(await response.arrayBuffer());
 await writeFile('./downloaded.png', data);
 ```
 
+`head()` and `download()` refuse a pathname with a `.` or `..` segment, so a file name from a user cannot lead out of the folder you put in front of it.
+
 ### `copy(fromUrl, toPathname): Promise<BlobInfo>`
 
 Copy a file to a new location server-side (no re-upload needed).

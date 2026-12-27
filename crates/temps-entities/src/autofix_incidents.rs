@@ -37,6 +37,11 @@ pub struct Model {
     /// `pull_request`, `patch` or `report`.
     pub delivery: Option<String>,
     pub owner_user_id: i32,
+    /// The API key the owner acted through, and the address it was used from.
+    /// `None` for a signed-in user. Not a foreign key: a deleted key must
+    /// leave work that can no longer act, not work without the key's limits.
+    pub owner_api_key_id: Option<i32>,
+    pub owner_api_key_source: Option<String>,
     pub application_id: Option<i64>,
     pub conversation_id: Option<i64>,
     /// Public id of the incident's sandbox while it exists.

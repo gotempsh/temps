@@ -198,6 +198,7 @@ impl TempsPlugin for ProvidersPlugin {
             // every profile: a control plane without local workloads is
             // exactly the one whose databases are on workers.
             external_service_manager.spawn_worker_archive_credential_refresh();
+            external_service_manager.spawn_postgres_login_settlement();
 
             // Managed-service containers live on THIS host's Docker daemon.
             // A process that runs no local workloads has none to reconcile, so
@@ -520,6 +521,9 @@ impl TempsPlugin for ProvidersPlugin {
         let project_postgres_login_routes =
             crate::handlers::project_postgres_login_handlers::configure_routes()
                 .with_state(app_state.clone());
+        let environment_postgres_login_routes =
+            crate::handlers::environment_postgres_login_handlers::configure_routes()
+                .with_state(app_state.clone());
         let healthcheck_defaults =
             context.require_service::<crate::services::HealthcheckDefaultsService>();
         let healthcheck_routes = crate::handlers::healthcheck_handlers::configure_routes()
@@ -539,6 +543,7 @@ impl TempsPlugin for ProvidersPlugin {
             .merge(archive_target_routes)
             .merge(link_database_routes)
             .merge(project_postgres_login_routes)
+            .merge(environment_postgres_login_routes)
             .merge(healthcheck_routes);
         Some(PluginRoutes::new(router))
     }
@@ -564,6 +569,9 @@ impl TempsPlugin for ProvidersPlugin {
         let link_database = <LinkDatabaseApiDoc as OpenApiTrait>::openapi();
         use crate::handlers::project_postgres_login_handlers::ProjectPostgresLoginApiDoc;
         let project_postgres_login = <ProjectPostgresLoginApiDoc as OpenApiTrait>::openapi();
+        use crate::handlers::environment_postgres_login_handlers::EnvironmentPostgresLoginApiDoc;
+        let environment_postgres_login =
+            <EnvironmentPostgresLoginApiDoc as OpenApiTrait>::openapi();
         Some(merge_openapi_schemas(
             base,
             vec![
@@ -576,6 +584,7 @@ impl TempsPlugin for ProvidersPlugin {
                 healthcheck,
                 link_database,
                 project_postgres_login,
+                environment_postgres_login,
             ],
         ))
     }

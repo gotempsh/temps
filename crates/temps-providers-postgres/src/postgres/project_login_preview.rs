@@ -25,6 +25,9 @@ pub struct ServerPreview {
     pub managed_hba: bool,
     /// The owner of each requested database that exists.
     pub owners: HashMap<String, String>,
+    /// The Temps logins that use a requested database through its owner, by
+    /// database. Only a handover that did not settle leaves one.
+    pub members: HashMap<String, Vec<String>>,
     /// The requested databases marked as templates, which no transfer takes.
     pub templates: Vec<String>,
 }
@@ -72,6 +75,18 @@ pub fn server_preview_sql(databases: &[&str]) -> String {
                 SELECT pg_catalog.jsonb_object_agg(datname, pg_catalog.pg_get_userbyid(datdba))
                 FROM pg_catalog.pg_database
                 WHERE datname = ANY (ARRAY[{names}]::text[])
+            ), '{{}}'::jsonb),
+            'members', coalesce((
+                SELECT pg_catalog.jsonb_object_agg(datname, logins)
+                FROM (
+                    SELECT d.datname, pg_catalog.jsonb_agg(child.rolname ORDER BY child.rolname) AS logins
+                    FROM pg_catalog.pg_database d
+                    JOIN pg_catalog.pg_auth_members m ON m.roleid = d.datdba
+                    JOIN pg_catalog.pg_roles child ON child.oid = m.member
+                    WHERE d.datname = ANY (ARRAY[{names}]::text[])
+                      AND child.rolname ~ '^temps_project_[0-9a-f]{{32}}$'
+                    GROUP BY d.datname
+                ) shared
             ), '{{}}'::jsonb),
             'templates', coalesce((
                 SELECT pg_catalog.jsonb_agg(datname ORDER BY datname)
@@ -143,6 +158,7 @@ mod tests {
             version: 150_010,
             managed_hba: true,
             owners: HashMap::new(),
+            members: HashMap::new(),
             templates: Vec::new(),
         };
         assert!(!server.supports_project_logins());

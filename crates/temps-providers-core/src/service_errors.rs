@@ -236,6 +236,23 @@ pub enum ExternalServiceError {
         reason: String,
     },
 
+    /// A change of settings was refused because it needs a new container and
+    /// the service runs on a worker node, whose container Temps does not
+    /// replace. Nothing was stored, and the service was not stopped.
+    #[error(
+        "Service {service_id} ('{name}') runs on worker node {node_id}, where Temps does not \
+         replace a service's container, and changing {settings} needs a new one. Nothing was \
+         changed and the service was not stopped. To use other values, take a backup, create a \
+         service with them on the node and restore into it"
+    )]
+    WorkerContainerFixed {
+        service_id: i32,
+        name: String,
+        node_id: i32,
+        /// The changed settings by name, never their values.
+        settings: String,
+    },
+
     /// The service's container has no cluster resolver, so it cannot
     /// resolve the overlay address (`*.temps.local`) its backup would use.
     /// Docker fixes a container's resolver at creation; `reason` names the
@@ -758,6 +775,7 @@ pub fn worker_node_required(error: &ExternalServiceError) -> Option<Problem> {
         | E::ArchiveSourceDesynced { .. }
         | E::ParameterValidationFailed { .. }
         | E::DataSafetyRefusal { .. }
+        | E::WorkerContainerFixed { .. }
         | E::ClusterDnsUnavailable { .. }
         | E::StartFailed { .. }
         | E::ClusterRestoreFailed { .. }

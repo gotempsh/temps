@@ -104,7 +104,15 @@ const ENCRYPTED: &[(&str, &str, Sealed)] = &[
     ("dns_providers", "credentials", Sealed::Whole),
     ("domains", "private_key", Sealed::Whole),
     ("email_providers", "credentials", Sealed::Whole),
+    // Every installation has one after its first start: the key that names and
+    // signatures are derived from.
+    ("encryption_data_key_wraps", "wrapped_key", Sealed::Whole),
     ("env_vars", "value", Sealed::When("is_encrypted")),
+    (
+        "environment_postgres_logins",
+        "password_encrypted",
+        Sealed::Whole,
+    ),
     (
         "external_service_tls",
         "private_key_encrypted",
@@ -427,6 +435,28 @@ mod tests {
         // With the key back, or a new one put there on purpose, it starts.
         std::fs::write(directory.path().join(ENCRYPTION_KEY_FILE), "a".repeat(64)).unwrap();
         guard(&directory, &database.database_url).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_new_key_is_refused_after_the_first_start() {
+        let Some(database) = migrated().await else {
+            return;
+        };
+        let encryption =
+            std::sync::Arc::new(temps_core::EncryptionService::new(&"a".repeat(64)).unwrap());
+        let provider = std::sync::Arc::new(encryption.local_key_provider());
+        crate::data_keys::DataKeys::new(database.connection_arc(), encryption, provider)
+            .ensure_derivation_key()
+            .await
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let error = guard(&directory, &database.database_url).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("encryption_data_key_wraps.wrapped_key"),
+            "{error}"
+        );
     }
 
     /// Each way a column marks its encrypted values, on a table of its own.

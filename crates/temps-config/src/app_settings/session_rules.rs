@@ -63,6 +63,7 @@ pub(super) fn readable_sign_in_rules(settings: &serde_json::Value) -> AppSetting
         require_mfa_for_admins: mfa_rule("require_mfa_for_admins"),
         require_mfa_for_all_users: mfa_rule("require_mfa_for_all_users"),
         require_mfa_for_sensitive_actions: mfa_rule("require_mfa_for_sensitive_actions"),
+        second_factor_awaits_administrator: mfa_rule("second_factor_awaits_administrator"),
         session_idle_minutes: readable_idle_limit(settings),
         ..AppSettings::default()
     }
@@ -122,8 +123,30 @@ impl AppSettings {
                 self.require_mfa_for_sensitive_actions,
                 next.require_mfa_for_sensitive_actions,
             )
+            || turned_off(
+                self.second_factor_awaits_administrator,
+                next.second_factor_awaits_administrator || next.require_mfa_for_sensitive_actions,
+            )
             || next.effective_session_lifetime_hours() > self.effective_session_lifetime_hours()
             || idle(next) > idle(self)
+    }
+
+    /// Make `second_factor_awaits_administrator` what a save over `stored`
+    /// leaves of it. A save ends the wait, by turning the rule on or by saying
+    /// that it stays off, and never starts it: an older read says it waits.
+    pub fn settle_awaited_second_factor_rule(&mut self, stored: &Self) {
+        self.second_factor_awaits_administrator &=
+            stored.second_factor_awaits_administrator && !self.require_mfa_for_sensitive_actions;
+    }
+
+    /// Leave the rule on where these settings were read while it still waited
+    /// and it is on in `stored` by now. Such a save is about something else and
+    /// would turn the rule off without anybody asking. The settings API never
+    /// gets here with one: it compares what it read with the stored settings.
+    pub fn keep_started_second_factor_rule(&mut self, stored: &Self) {
+        self.require_mfa_for_sensitive_actions |= self.second_factor_awaits_administrator
+            && !stored.second_factor_awaits_administrator
+            && stored.require_mfa_for_sensitive_actions;
     }
 
     /// Whether somebody needs a second factor to sign in.

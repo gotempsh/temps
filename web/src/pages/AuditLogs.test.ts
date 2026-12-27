@@ -31,6 +31,16 @@ describe('audit operation filters', () => {
       keywords: 'VISITOR_ENRICHED',
     })
   })
+  test('offers container commands and terminals', () => {
+    const containers = buildOperationOptions().filter(
+      (option) => option.group === 'Containers'
+    )
+    expect(containers.map((option) => option.value)).toEqual([
+      'CONTAINER_ACTION',
+      'CONTAINER_COMMAND',
+      'CONTAINER_TERMINAL',
+    ])
+  })
   test('offers every project group operation under Projects', () => {
     const projectOptions = buildOperationOptions().filter(
       (option) => option.group === 'Projects'

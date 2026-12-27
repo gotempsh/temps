@@ -119,6 +119,20 @@ impl From<EgressRecordingError> for Problem {
                     .with_value("workload", noun.to_string())
                     .with_value("workload_id", id.clone())
             }
+            EgressRecordingError::NoAddressRules { noun, .. } => {
+                problemdetails::new(StatusCode::UNPROCESSABLE_ENTITY)
+                    .with_title(format!("No Allow-List For A {}", capitalized(noun)))
+                    .with_detail(detail)
+            }
+            EgressRecordingError::InvalidDestination { .. } => {
+                problemdetails::new(StatusCode::BAD_REQUEST)
+                    .with_title("Invalid Destination")
+                    .with_detail(detail)
+            }
+            // The policy service's own answer, said about this workload.
+            EgressRecordingError::Policy { source, .. } => {
+                Problem::from(source).with_detail(detail)
+            }
             EgressRecordingError::Database { .. } => {
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                     .with_title("Database Error")

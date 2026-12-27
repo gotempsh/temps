@@ -1401,6 +1401,15 @@ impl OtelService {
         self.storage.count_logs(query).await
     }
 
+    /// The destinations a workload's allowed outbound connections went to,
+    /// most used first. The caller authorized the workload.
+    pub async fn log_destinations(
+        &self,
+        query: LogDestinationQuery,
+    ) -> Result<Vec<LogDestination>, OtelError> {
+        self.storage.log_destinations(query).await
+    }
+
     pub async fn query_genai_trace_summaries(
         &self,
         query: TraceQuery,

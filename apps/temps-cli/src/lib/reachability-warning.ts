@@ -94,7 +94,7 @@ export function extentLabel(
       return 'Reachable on your network, not from the internet'
     case 'this_computer':
       return onServer
-        ? 'Reachable on this computer only'
+        ? 'Reachable on this computer'
         : 'Reachable on the server only'
     default:
       return null
@@ -147,10 +147,12 @@ export function environmentReachUrl(
   if (!best) return mainUrl
   if (best.internal?.url) return best.internal.url
   if (best === own) return mainUrl
-  // A tunnel serves its hosts itself, over HTTPS. Everything else is served by
-  // the same listener as the environment's own link, at its scheme and port.
-  const tunnel = best.source === 'tunnel_host' || best.way_in?.startsWith('tunnel')
-  return tunnel ? `https://${best.address}` : onListenerOf(mainUrl, best.address)
+  // A tunnel, a CDN or another proxy in front answers over HTTPS, which is how
+  // the server asked it. Everything else is served by the same listener as the
+  // environment's own link, at its scheme and port.
+  const inFront =
+    best.source === 'tunnel_host' || /^(tunnel|cdn|forwarded)(:|$)/.test(best.way_in ?? '')
+  return inFront ? `https://${best.address}` : onListenerOf(mainUrl, best.address)
 }
 
 /** `host` at the scheme and port of `url`; over HTTPS when that is no URL. */

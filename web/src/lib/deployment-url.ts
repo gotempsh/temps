@@ -101,7 +101,7 @@ export function resolveStableLink(deployment: DeploymentResponse): StableLink {
   if (candidate && opensOnServerOnly(deployment)) {
     return {
       url: null,
-      unavailableReason: `${displayUrl(candidate)} opens only on the computer Temps runs on, not on yours.`,
+      unavailableReason: `${displayUrl(candidate)} is not known to open outside the computer Temps runs on.`,
     }
   }
   return {

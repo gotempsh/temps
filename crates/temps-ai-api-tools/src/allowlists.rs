@@ -1194,6 +1194,9 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // setting, never a variable's name or value. Changing it is withheld
     // (see `EXCLUDED`).
     "get_environment_credential_delivery",
+    // The same records grouped by destination, instance administrators only.
+    // Applying a proposal is withheld (see `EXCLUDED`).
+    "get_egress_proposal",
     "get_ingress_settings",
     "get_rule",
     "get_workload_mode",

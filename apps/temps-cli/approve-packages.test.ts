@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
 import {
   chmodSync,
+  copyFileSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -130,9 +131,9 @@ describe('approve-packages.sh entry point', () => {
 })
 
 describe('approve-packages.sh package list', () => {
-  test('pins the versions the workspace manifests would pack', () => {
+  test('names the versions the workspace manifests would pack', () => {
     // `npm pack` names each tarball after its manifest version, and the script
-    // looks for exactly that file: a stale pin refuses the whole package.
+    // looks for exactly that file: a stale version refuses the whole package.
     const repo = join(import.meta.dir, '..', '..')
     const manifests = [
       join(import.meta.dir, 'package.json'),
@@ -151,10 +152,31 @@ describe('approve-packages.sh package list', () => {
       if (parsed.name && parsed.version) versions.set(parsed.name, parsed.version)
     }
 
-    const pins = [...readFileSync(SCRIPT, 'utf8').matchAll(/^\s+"(@temps-sdk\/[^@"]+)@([^"]+)"$/gm)]
-    expect(pins.length).toBeGreaterThan(0)
-    for (const [, name = '', pinned] of pins) {
-      expect({ name, version: pinned }).toEqual({ name, version: versions.get(name) })
-    }
+    const { code, stdout } = run(binDir('no-tools', []), 'printf "%s\\n" "${PACKAGES[@]}"')
+    expect(code).toBe(0)
+    const names = [
+      '@temps-sdk/analytics-core',
+      '@temps-sdk/react-analytics',
+      '@temps-sdk/analytics-browser',
+      '@temps-sdk/svelte-analytics',
+      '@temps-sdk/vue-analytics',
+      '@temps-sdk/plugin',
+      '@temps-sdk/cli',
+    ]
+    expect(stdout.trimEnd().split('\n')).toEqual(names.map((name) => `${name}@${versions.get(name)}`))
+  })
+
+  test('stops when a manifest has no version, instead of approving the others', () => {
+    const copy = join(root, 'checkout', 'apps', 'temps-cli', 'approve-packages.sh')
+    const manifest = join(root, 'checkout', 'sdks/node/packages/analytics-core')
+    mkdirSync(join(copy, '..'), { recursive: true })
+    mkdirSync(manifest, { recursive: true })
+    copyFileSync(SCRIPT, copy)
+    writeFileSync(join(manifest, 'package.json'), '{\n  "name": "@temps-sdk/analytics-core"\n}\n')
+    const bash = Bun.which('bash')
+    if (!bash) throw new Error('bash is required to run these tests')
+    const result = Bun.spawnSync([bash, copy, root])
+    expect(result.exitCode).toBe(1)
+    expect(result.stderr.toString()).toContain('no package name and version in sdks/node/packages/analytics-core')
   })
 })

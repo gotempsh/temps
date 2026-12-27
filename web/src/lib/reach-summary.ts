@@ -34,7 +34,7 @@ export function isOnServerComputer(
 
 /**
  * The one way the console says how far an address reaches. A `localhost` or
- * `localho.st` address opens on the computer Temps runs on and nowhere else:
+ * `localho.st` address opens on the computer Temps runs on:
  * "this computer" only when that is where the reader sits.
  */
 export function extentLabel(
@@ -83,8 +83,8 @@ export function extentDetail(
       return 'Temps opened it from its own server, so people on that network can. Other subnets and VPN clients were not checked. The internet cannot open it.'
     case 'this_computer':
       return onServer
-        ? 'It opens on this computer, where Temps runs, and nowhere else.'
-        : 'It opens only on the computer Temps runs on, not on yours. Add an address for your network to open it from here.'
+        ? 'Temps opened it on this computer, where it runs. Other computers were not checked.'
+        : 'Temps opened it on the computer it runs on. Yours was not checked. To open it from here, add an address for your network.'
     default:
       return undefined
   }
@@ -172,7 +172,7 @@ export function reachStatus(
       tone: 'bad',
       label: 'Not reachable',
       detail: withReason(
-        'It opens on the computer Temps runs on only.',
+        'It is not known to open outside the computer Temps runs on.',
         reach.reason
       ),
     }

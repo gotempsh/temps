@@ -77,9 +77,9 @@ use crate::storage::{
 };
 use crate::types::{
     GenAiEvent, GenAiSpanDetail, GenAiTraceSummary, HealthSummary, HistogramSummary,
-    IngestErrorSummary, Insight, InsightStatus, LogQuery, LogRecord, MetricAggregation,
-    MetricBucket, MetricPoint, MetricQuery, SpanEvent, SpanKind, SpanRecord, SpanStats,
-    SpanStatsQuery, SpanStatusCode, StorageQuota, TraceQuery, TraceSummary,
+    IngestErrorSummary, Insight, InsightStatus, LogDestination, LogDestinationQuery, LogQuery,
+    LogRecord, MetricAggregation, MetricBucket, MetricPoint, MetricQuery, SpanEvent, SpanKind,
+    SpanRecord, SpanStats, SpanStatsQuery, SpanStatusCode, StorageQuota, TraceQuery, TraceSummary,
 };
 
 // ── Client configuration ────────────────────────────────────────────────────
@@ -3949,6 +3949,13 @@ impl OtelStorage for ClickHouseOtelStorage {
 
     async fn count_logs(&self, query: LogQuery) -> StorageResult<u64> {
         self.inner.count_logs(query).await
+    }
+
+    async fn log_destinations(
+        &self,
+        query: LogDestinationQuery,
+    ) -> StorageResult<Vec<LogDestination>> {
+        self.inner.log_destinations(query).await
     }
 
     // ── Cross-project trace refs — native ClickHouse (ADR-027) ──────────────

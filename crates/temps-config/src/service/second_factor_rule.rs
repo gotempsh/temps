@@ -37,7 +37,7 @@ pub async fn another_administrator_has_mfa<C: ConnectionTrait>(
     administrator_has_mfa(conn, Some(user_id)).await
 }
 
-async fn administrator_has_mfa<C: ConnectionTrait>(
+pub(super) async fn administrator_has_mfa<C: ConnectionTrait>(
     conn: &C,
     except: Option<i32>,
 ) -> Result<bool, DbErr> {
@@ -54,7 +54,7 @@ async fn administrator_has_mfa<C: ConnectionTrait>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use sea_orm::{ActiveModelTrait, Set};
     use temps_test_utils::TestDatabase;
@@ -66,7 +66,28 @@ mod tests {
         }
     }
 
-    async fn person(db: &TestDatabase, name: &str, role: RoleType, mfa: bool, deleted: bool) {
+    /// A migrated database, or `None` (with the reason printed) without Docker.
+    pub(in crate::service) async fn database() -> Option<TestDatabase> {
+        match TestDatabase::with_migrations().await {
+            Ok(db) => Some(db),
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                println!("Docker not available, skipping test: {error}");
+                None
+            }
+            Err(error) => panic!("test database: {error}"),
+        }
+    }
+
+    /// Creates an account with one role and returns its id.
+    pub(in crate::service) async fn person(
+        db: &TestDatabase,
+        name: &str,
+        role: RoleType,
+        mfa: bool,
+        deleted: bool,
+    ) -> i32 {
         let user = users::ActiveModel {
             email: Set(format!("{name}@example.test")),
             name: Set(name.to_string()),
@@ -104,20 +125,12 @@ mod tests {
         .insert(db.db.as_ref())
         .await
         .unwrap();
+        user.id
     }
 
     #[tokio::test]
     async fn only_an_active_administrator_with_a_second_factor_counts() {
-        let db = match TestDatabase::with_migrations().await {
-            Ok(db) => db,
-            Err(error)
-                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
-            {
-                println!("Docker not available, skipping test: {error}");
-                return;
-            }
-            Err(error) => panic!("test database: {error}"),
-        };
+        let Some(db) = database().await else { return };
         let locked_out = |stored: bool, saved: bool| {
             let conn = db.db.clone();
             async move {

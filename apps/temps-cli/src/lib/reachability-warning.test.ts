@@ -80,7 +80,7 @@ describe('how far an address reaches', () => {
 
   test("the server's own computer is this one only when the API is local", () => {
     const local = { primary_extent: 'this_computer' as const }
-    expect(primaryExtentNote(local, 'http://localhost:3000')).toBe('Reachable on this computer only')
+    expect(primaryExtentNote(local, 'http://localhost:3000')).toBe('Reachable on this computer')
     expect(primaryExtentNote(local, 'http://192.168.1.20:3000')).toBe(
       'Reachable on the server only',
     )

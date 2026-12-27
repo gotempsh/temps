@@ -68,6 +68,12 @@ impl SettingsWriteGuard for TestGuard {
                 assert_eq!(write.proposed["expected_timeout"], timeout);
                 Ok(SettingsWriteDecision::Allow)
             }
+            Some("broken query") => {
+                transaction
+                    .execute_unprepared("SELECT * FROM a_table_that_is_missing")
+                    .await?;
+                Ok(SettingsWriteDecision::Allow)
+            }
             Some("query") => {
                 transaction
                     .execute_unprepared("SELECT pg_sleep(60)")
@@ -565,6 +571,42 @@ async fn the_limit_for_the_guard_ends_with_its_check() {
             .await
             .expect("an allowed change");
         assert_eq!(statement_timeout(&transaction).await, own);
+    }
+}
+
+/// The rules of a new installation are stored with its first account. Where the
+/// guard refuses them or breaks its transaction, the account still commits.
+#[tokio::test]
+async fn a_refused_rule_does_not_take_the_first_account_with_it() {
+    let Some(database) = test_database("new installation test").await else {
+        return;
+    };
+    let db = database.db.clone();
+    for answer in ["refuse", "fail", "broken query"] {
+        let before = json!({ ANSWER: answer });
+        store_directly(&db, before.clone()).await;
+        let transaction = db.begin().await.expect("begin");
+        let account = temps_entities::users::ActiveModel {
+            email: Set("first@example.test".to_string()),
+            name: Set("first".to_string()),
+            email_verified: Set(true),
+            mfa_enabled: Set(false),
+            ..Default::default()
+        }
+        .insert(&transaction)
+        .await
+        .expect("the first account");
+        let stored_rules = temps_config::store_new_installation_rules(&transaction, account.id)
+            .await
+            .expect("a refusal is no error");
+        assert!(!stored_rules, "{answer}");
+        transaction.commit().await.expect("commit");
+        assert_eq!(stored(&db).await, Some(before), "{answer}");
+        let removed = temps_entities::users::Entity::delete_by_id(account.id)
+            .exec(db.as_ref())
+            .await
+            .expect("remove the account");
+        assert_eq!(removed.rows_affected, 1, "{answer}: the account is stored");
     }
 }
 

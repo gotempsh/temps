@@ -159,7 +159,10 @@ function ProjectPostgresLoginForm({ projectId }: { projectId: number }) {
               }}
             />
           </div>
-          {isAdmin && enabled && <PostgresLoginPreview projectId={projectId} />}
+          <PostgresLoginPreview
+            open={isAdmin && enabled}
+            projectId={projectId}
+          />
           <SaveRow
             dirty={dirty}
             saving={save.isPending}

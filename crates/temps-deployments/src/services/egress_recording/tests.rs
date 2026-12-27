@@ -190,6 +190,13 @@ impl EgressLogStore for CollectStore {
     async fn count(&self, query: LogQuery) -> Result<u64, OtelError> {
         Ok(self.query(query).await?.len() as u64)
     }
+
+    async fn destinations(
+        &self,
+        _: temps_otel::types::LogDestinationQuery,
+    ) -> Result<Vec<temps_otel::types::LogDestination>, OtelError> {
+        Ok(Vec::new())
+    }
 }
 
 /// The shared recording service with the environment adapter registered,

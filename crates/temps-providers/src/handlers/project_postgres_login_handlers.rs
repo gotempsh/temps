@@ -269,7 +269,7 @@ async fn preview_project_postgres_login(
     Ok(Json(preview.into()))
 }
 
-fn project_login_change_problem(error: ExternalServiceError) -> Problem {
+pub(super) fn project_login_change_problem(error: ExternalServiceError) -> Problem {
     if matches!(
         error,
         ExternalServiceError::InvalidDatabaseProvisioning { .. }

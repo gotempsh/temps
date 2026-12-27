@@ -111,6 +111,13 @@ pub struct NetworkPolicyApiDoc;
 
 impl From<NetworkPolicyError> for Problem {
     fn from(error: NetworkPolicyError) -> Self {
+        Self::from(&error)
+    }
+}
+
+/// By reference, for an error that wraps this one and keeps its status.
+impl From<&NetworkPolicyError> for Problem {
+    fn from(error: &NetworkPolicyError) -> Self {
         match error {
             NetworkPolicyError::RuleNotFound { .. } => problemdetails::new(StatusCode::NOT_FOUND)
                 .with_title("Network Policy Rule Not Found")

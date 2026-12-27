@@ -1,8 +1,14 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { test, expect, describe } from 'bun:test'
+import { afterEach, test, expect, describe } from 'bun:test'
 import { parseStepsJson, stepsToWrite } from './index.js'
+
+// A rejected --steps marks the command failed; left set, it would fail the
+// whole test run.
+afterEach(() => {
+  process.exitCode = 0
+})
 
 describe('parseStepsJson', () => {
   test('parses a valid array of steps', () => {

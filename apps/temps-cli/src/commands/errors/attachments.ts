@@ -9,6 +9,7 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { basename, dirname } from 'node:path'
 import { requireAuth } from '../../config/store.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
+import { saveFile } from '../../lib/files.js'
 import {
   deleteErrorAttachment,
   getErrorAttachmentContent,
@@ -67,13 +68,13 @@ export function parseOwner(options: { groupId?: string; eventId?: string; feedba
  */
 export async function saveDownload(path: string, bytes: Uint8Array, force: boolean): Promise<boolean> {
   if (force) {
-    await Bun.write(path, bytes)
+    await saveFile(path, bytes)
     return true
   }
   try {
-    // Like Bun.write in the --force branch, create a missing parent directory.
+    // Like saveFile in the --force branch, create a missing parent directory.
     await mkdir(dirname(path), { recursive: true })
-    // Bun.write has no create-only mode; the `wx` flag is O_CREAT | O_EXCL.
+    // The `wx` flag is O_CREAT | O_EXCL.
     await writeFile(path, bytes, { flag: 'wx' })
     return true
   } catch (error) {
