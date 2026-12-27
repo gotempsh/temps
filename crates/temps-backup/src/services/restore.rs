@@ -206,6 +206,19 @@ pub enum RestoreError {
         service_id: i32,
     },
 
+    /// A stored credential of an S3 source that the server's key cannot open.
+    #[error(
+        "the stored {field} of S3 source {s3_source_id} ('{source_name}') does not open with \
+         this server's encryption key: {source}"
+    )]
+    UnopenedS3Login {
+        field: &'static str,
+        s3_source_id: i32,
+        source_name: String,
+        #[source]
+        source: temps_core::EncryptionError,
+    },
+
     #[error("Could not read the WAL-G snapshot identity for backup {backup_id} on S3 source {s3_source_id}. Check the source credentials and read access to the repository.")]
     SnapshotLookupFailed {
         backup_id: String,
@@ -862,22 +875,24 @@ impl RestoreService {
                         Ok(creds) => {
                             let client = build_s3_client(&creds);
                             match resolve_backup_location_from_s3(
-                            &client,
-                            &s3_source,
-                            &target.service_type,
-                            &origin,
-                            &backup_uuid,
-                        )
-                        .await
-                        {
-                            Ok(Some(loc)) => {
-                                resolved_location = loc;
-                                location_was_resolved = true;
+                                &client,
+                                &s3_source,
+                                &target.service_type,
+                                &origin,
+                                &backup_uuid,
+                            )
+                            .await
+                            {
+                                Ok(Some(loc)) => {
+                                    resolved_location = loc;
+                                    location_was_resolved = true;
+                                }
+                                Ok(None) => {}
+                                Err(error) => errors.push(format!(
+                                    "Could not locate backup {backup_uuid} on S3 source \
+                                 {s3_source_id}: {error}"
+                                )),
                             }
-                            Ok(None) => {}
-                            Err(error) => errors.push(format!("Could not locate backup {backup_uuid} on S3 source {s3_source_id}: {error}")),
-
-                        }
                         }
                     }
                 }
@@ -2882,23 +2897,25 @@ async fn record_restored_login(
 fn open_s3_credentials(
     enc: &temps_core::EncryptionService,
     source: &temps_entities::s3_sources::Model,
-) -> Result<S3Credentials, String> {
-    let unopened = |field: &str, error: String| {
-        format!(
-            "the stored {field} of S3 source {} ('{}') does not open with this server's \
-             encryption key: {error}",
-            source.id, source.name
-        )
-    };
-    let open = |field: &str, value: &str| {
+) -> Result<S3Credentials, RestoreError> {
+    let open = |field: &'static str, value: &str| {
         enc.decrypt_string(value)
-            .map_err(|e| unopened(field, e.to_string()))
+            .map_err(|error| RestoreError::UnopenedS3Login {
+                field,
+                s3_source_id: source.id,
+                source_name: source.name.clone(),
+                source: error,
+            })
     };
     Ok(S3Credentials {
         access_key_id: open("access key", &source.access_key_id)?,
         secret_key: open("secret key", &source.secret_key)?,
-        session_token: temps_entities::s3_sources::decrypt_session_token(enc, source)
-            .map_err(|e| unopened("session token", e.to_string()))?,
+        session_token: source
+            .session_token
+            .as_deref()
+            .filter(|token| !token.is_empty())
+            .map(|token| open("session token", token))
+            .transpose()?,
         region: source.region.clone(),
         endpoint: source.endpoint.clone(),
         bucket_name: source.bucket_name.clone(),

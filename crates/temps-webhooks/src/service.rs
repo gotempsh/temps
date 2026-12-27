@@ -87,10 +87,14 @@ pub enum WebhookError {
     "Not sent: the signing secret stored for webhook {webhook_id} does not open with this server's \
      encryption key ({reason}), and an unsigned request would not show that it comes from Temps. \
      Save a new secret for this webhook, or restore the encryption key, then run \
-     `temps webhooks deliveries retry`"
+     `bunx @temps-sdk/cli webhooks deliveries retry --project-id {project_id} \
+     --webhook-id {webhook_id} --delivery-id {delivery_id}`"
 )]
 struct UnreadableSecret {
+    project_id: i32,
     webhook_id: i32,
+    /// The history row of this attempt, which a retry is asked for by.
+    delivery_id: i32,
     reason: String,
 }
 
@@ -576,7 +580,7 @@ impl WebhookService {
         // signature. Then build a delivery client pinned to the validated IP
         // (SSRF/rebinding guard). If either fails, nothing is sent and the
         // attempt is recorded as failed with the reason.
-        let prepared = match self.signature_for(webhook, &timestamp, &payload) {
+        let prepared = match self.signature_for(webhook, delivery_record.id, &timestamp, &payload) {
             Ok(signature) => self
                 .delivery_client_for(&webhook.url)
                 .await
@@ -679,6 +683,7 @@ impl WebhookService {
     fn signature_for(
         &self,
         webhook: &temps_entities::webhooks::Model,
+        delivery_id: i32,
         timestamp: &str,
         payload: &str,
     ) -> Result<Option<String>, UnreadableSecret> {
@@ -689,7 +694,9 @@ impl WebhookService {
             .encryption_service
             .decrypt_string(stored)
             .map_err(|e| UnreadableSecret {
+                project_id: webhook.project_id,
                 webhook_id: webhook.id,
+                delivery_id,
                 reason: e.to_string(),
             })?;
         Ok(Some(self.generate_signature(&secret, timestamp, payload)))
@@ -1582,10 +1589,12 @@ mod tests {
             "{reason}"
         );
         // The console shows this but has no retry of its own.
-        assert!(
-            reason.contains("`temps webhooks deliveries retry`"),
-            "{reason}"
+        let command = format!(
+            "`bunx @temps-sdk/cli webhooks deliveries retry --project-id {} --webhook-id 10 \
+             --delivery-id 5`",
+            webhook.project_id
         );
+        assert!(reason.contains(&command), "{reason}");
         assert!(!received.is_finished(), "nothing was sent");
         received.abort();
 
