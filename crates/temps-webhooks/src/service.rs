@@ -122,6 +122,10 @@ pub struct WebhookDeliveryResult {
     /// Id of the history row recording this specific attempt. `0` when the
     /// attempt could not be recorded.
     pub attempt_id: i32,
+    /// A request to the webhook's URL was made. `false` when the attempt ended
+    /// before that: it could not be recorded, the signing secret does not open,
+    /// or the URL is refused.
+    pub sent: bool,
     pub success: bool,
     pub status_code: Option<u16>,
     // SECURITY: response_body field removed to prevent data exfiltration via SSRF
@@ -131,9 +135,9 @@ pub struct WebhookDeliveryResult {
     /// The history row for this attempt as persisted (`None` when recording failed).
     pub record: Option<temps_entities::webhook_deliveries::Model>,
     /// Why the attempt is not (fully) recorded. `Some` with `attempt_id == 0`
-    /// means the history row could not be inserted and nothing was sent;
-    /// `Some` with a non-zero `attempt_id` means the request *was* sent but
-    /// its outcome could not be saved, so history still shows it as pending.
+    /// means the history row could not be inserted; `Some` with a non-zero
+    /// `attempt_id` means its outcome could not be saved, so history still
+    /// shows it as pending.
     pub recording_error: Option<String>,
 }
 
@@ -554,6 +558,7 @@ impl WebhookService {
                     webhook_id: webhook.id,
                     delivery_id: slot.delivery_id.unwrap_or(0),
                     attempt_id: 0,
+                    sent: false,
                     success: false,
                     status_code: None,
                     error_message: Some(format!("Failed to create delivery record: {}", e)),
@@ -578,6 +583,7 @@ impl WebhookService {
                 .map_err(|e| e.to_string()),
             Err(e) => Err(e.to_string()),
         };
+        let sent = prepared.is_ok();
         let (success, status_code, error_message) = match prepared {
             Err(reason) => (false, None, Some(reason)),
             Ok((http_client, signature)) => {
@@ -627,8 +633,7 @@ impl WebhookService {
         delivery_update.success = Set(success);
         delivery_update.delivered_at = Set(Some(delivered_at));
 
-        // The request has been sent either way. If its outcome cannot be
-        // saved, say so rather than presenting an in-memory copy as history
+        // If the outcome of the attempt cannot be saved, say so rather than presenting an in-memory copy as history
         // that a reload would not show.
         let (record, recording_error) = match delivery_update.update(self.db.as_ref()).await {
             Ok(updated) => (Some(updated), None),
@@ -657,6 +662,7 @@ impl WebhookService {
             webhook_id: webhook.id,
             delivery_id: stable_delivery_id,
             attempt_id: delivery_record.id,
+            sent,
             success,
             status_code,
             error_message,
@@ -1566,6 +1572,7 @@ mod tests {
             )
             .await;
 
+        assert!(!result.sent);
         assert!(!result.success);
         assert_eq!(result.status_code, None);
         let reason = result.error_message.expect("a reason");
@@ -1712,10 +1719,8 @@ mod tests {
             result.record.is_none(),
             "an unsaved copy must not be returned"
         );
-        assert_ne!(
-            result.attempt_id, 0,
-            "the attempt row exists, so it was sent"
-        );
+        assert_ne!(result.attempt_id, 0, "the attempt row exists");
+        assert!(result.sent);
         let reason = result.recording_error.expect("recording failure reported");
         assert!(reason.contains("database went away"), "{reason}");
     }
