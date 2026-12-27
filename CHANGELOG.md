@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.0-beta.69] - 2026-12-26
+## [0.1.0-beta.70] - 2026-12-27
 
 ### Added
 
@@ -209,6 +209,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **web:** Keep repository URL errors on the form, and show console UI test failures ([#2700](https://github.com/gotempsh/temps/issues/2700))
 - **environments:** Encrypt environment variables still stored as plain text ([#2716](https://github.com/gotempsh/temps/issues/2716))
 - **serve:** Do not record a wrong encryption key as the installation's own ([#2724](https://github.com/gotempsh/temps/issues/2724))
+- **ci:** Build a release commit without filling the runner's disk ([#2731](https://github.com/gotempsh/temps/issues/2731))
+- **cli:** Make downloads work when the CLI runs on Node ([#2726](https://github.com/gotempsh/temps/issues/2726))
+- **cli:** Make every command that reads or writes a file work on Node ([#2729](https://github.com/gotempsh/temps/issues/2729))
+- **builds:** List every image a Dockerfile pulls ([#2727](https://github.com/gotempsh/temps/issues/2727))
+- **providers:** Keep a worker's service running when a change needs a new container ([#2728](https://github.com/gotempsh/temps/issues/2728))
+- **backup:** Stop backups and webhooks whose stored secrets do not open ([#2735](https://github.com/gotempsh/temps/issues/2735))
+- **deployments:** Answer a rollback or promotion whose image is refused with 422 ([#2737](https://github.com/gotempsh/temps/issues/2737))
+- **config:** Encrypt nothing with a key file that does not fit the stored secrets ([#2730](https://github.com/gotempsh/temps/issues/2730))
+- **proxy:** Keep the tunnel port from the moment it is chosen ([#2740](https://github.com/gotempsh/temps/issues/2740))
+- **backup:** Renew the WAL archiving key with the managed backup key ([#2736](https://github.com/gotempsh/temps/issues/2736))
+- **autofix:** Ask for repository read access when settings are saved ([#2721](https://github.com/gotempsh/temps/issues/2721))
+- **release:** Stop the Linux ARM64 binary crashing with SIGILL on Neoverse N1 ([#2742](https://github.com/gotempsh/temps/issues/2742))
+- **ci:** Remove build output that a changed dependency has replaced ([#2743](https://github.com/gotempsh/temps/issues/2743))
+- **deployments:** Keep monitoring a container that is resumed right after a pause ([#2723](https://github.com/gotempsh/temps/issues/2723))
 
 ### Miscellaneous
 
@@ -228,6 +242,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **web:** Fill the Claude extension's in-flight limit before releasing calls ([#2629](https://github.com/gotempsh/temps/issues/2629))
 - **web:** Stop the branch re-check test counting lookups the dialog makes on its own ([#2630](https://github.com/gotempsh/temps/issues/2630))
 - **scenarios:** Give both workers the same image in the runtime health scenario ([#2692](https://github.com/gotempsh/temps/issues/2692))
+- **cli:** Run the whole CLI test suite on every pull request ([#2713](https://github.com/gotempsh/temps/issues/2713))
+- **e2e:** Make the failover scenario cut the primary off instead of stopping it ([#2738](https://github.com/gotempsh/temps/issues/2738))
 
 ### Security
 
