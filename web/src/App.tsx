@@ -81,6 +81,7 @@ import {
   PageSkeleton,
 } from './components/layout/AppLoadingScreen'
 import { AcmeContactEmailBanner } from './components/alerts/AcmeContactEmailBanner'
+import { AccountEmailSetupBanner } from './components/alerts/AccountEmailSetupBanner'
 import { ConsoleOpenBanner } from './components/alerts/ConsoleOpenBanner'
 import { UnenforcedRulesBanner } from './components/alerts/UnenforcedRulesBanner'
 import { ControlPlaneReachBanner } from './components/alerts/ControlPlaneReachBanner'
@@ -748,6 +749,11 @@ const FullAppRoutes = () => {
               for it inline while on-demand TLS is on and nothing else blocks. */}
               <BannerBoundary name="AcmeContactEmailBanner">
                 <AcmeContactEmailBanner />
+              </BannerBoundary>
+              {/* Password reset and verification mail need an email provider
+              an administrator marked; shown to administrators until then. */}
+              <BannerBoundary name="AccountEmailSetupBanner">
+                <AccountEmailSetupBanner />
               </BannerBoundary>
               {/* A plugin's rule is set and the plugin is not running. */}
               <BannerBoundary name="UnenforcedRulesBanner">

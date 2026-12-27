@@ -198,6 +198,7 @@ fn departed_email(id: i32, port: u16, to: &[&str]) -> DepartedDestination {
             provider_type: "email".to_string(),
             config: String::new(),
             enabled: true,
+            use_for_account_email: false,
             created_at: now,
             updated_at: now,
         },
