@@ -17457,6 +17457,36 @@ export type EnableWireguardMeshRequest = {
 };
 
 /**
+ * The encryption key this server runs with. Never the key itself.
+ */
+export type EncryptionKeyResponse = {
+    /**
+     * How many of the secrets it was tried on it opened.
+     */
+    secrets_opened: number;
+    /**
+     * How many it was tried on, once it did not fit. None when another key is
+     * on record.
+     */
+    secrets_tried: number;
+    /**
+     * Since when it does not fit (ISO 8601).
+     */
+    since?: string | null;
+    /**
+     * Where the key is read from: a file, or an environment variable.
+     */
+    source?: string | null;
+    state: EncryptionKeyState;
+    /**
+     * Some of the columns with secrets it does not open.
+     */
+    unopened: Array<string>;
+};
+
+export type EncryptionKeyState = 'confirmed' | 'not_confirmed' | 'does_not_fit';
+
+/**
  * One DNS record on the wire. Mirrors `service_endpoints::Model` but
  * keeps the API stable across entity evolution. `target_ip` is a string
  * (v4 or v6 literal, or CNAME target hostname) parsed by the resolver.
@@ -71394,7 +71424,7 @@ export type CreateServiceErrors = {
      */
     400: unknown;
     /**
-     * Service name, container, or volumes are already owned by another service or an active restore
+     * Service name, container, or volumes are already owned by another service or an active restore, or this server's encryption key does not open the stored secrets, so the service can get no TLS certificate; nothing was created
      */
     409: unknown;
     /**
@@ -74191,7 +74221,7 @@ export type UpdateServiceTlsErrors = {
      */
     404: ProblemDetails;
     /**
-     * A major upgrade is in progress, the service is still being created or starting, or the recreate guard kept its existing container so the mode was not applied
+     * A major upgrade is in progress, the service is still being created or starting, the recreate guard kept its existing container so the mode was not applied, or this server's encryption key does not open the stored secrets, so it makes no CA
      */
     409: ProblemDetails;
     /**
@@ -79615,6 +79645,10 @@ export type RegisterNodeErrors = {
      * Validation error
      */
     400: unknown;
+    /**
+     * The server's encryption key does not fit the stored secrets, or the name or an address belongs to another node or to the control plane; the node was not registered
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -89324,7 +89358,11 @@ export type RevealGroupEnvVarErrors = {
      */
     404: unknown;
     /**
-     * The value could not be decrypted, or the reveal could not be audit-logged
+     * The stored value does not open with the server's encryption key
+     */
+    409: unknown;
+    /**
+     * The reveal could not be audit-logged
      */
     500: unknown;
 };
@@ -99640,6 +99678,10 @@ export type GetEnvironmentVariablesErrors = {
      */
     404: unknown;
     /**
+     * A stored value does not open with the server's encryption key
+     */
+    409: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -99713,6 +99755,10 @@ export type GetResolvedEnvironmentVariablesErrors = {
      */
     404: unknown;
     /**
+     * A stored value does not open with the server's encryption key
+     */
+    409: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -99766,7 +99812,7 @@ export type GetResolvedEnvironmentVariableValueErrors = {
      */
     404: unknown;
     /**
-     * Environment variable key is ambiguous
+     * Environment variable key is ambiguous, or its stored value does not open with the server's encryption key
      */
     409: unknown;
     /**
@@ -99814,6 +99860,10 @@ export type GetEnvironmentVariableValuesErrors = {
      * Project not found
      */
     404: unknown;
+    /**
+     * A stored value does not open with the server's encryption key
+     */
+    409: unknown;
     /**
      * Internal server error, or the reveal could not be audited
      */
@@ -99953,7 +100003,7 @@ export type GetEnvironmentVariableValueErrors = {
      */
     404: unknown;
     /**
-     * Environment variable key is ambiguous
+     * Environment variable key is ambiguous, or its stored value does not open with the server's encryption key
      */
     409: unknown;
     /**
@@ -100037,6 +100087,10 @@ export type GetEnvironmentVariableErrors = {
      */
     404: unknown;
     /**
+     * A stored value does not open with the server's encryption key
+     */
+    409: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -100076,6 +100130,10 @@ export type UpdateEnvironmentVariableErrors = {
      * Project or variable not found
      */
     404: unknown;
+    /**
+     * The key is already used in the same scope, or the stored plain value cannot become a secret while the server's encryption key is not confirmed
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -112625,6 +112683,10 @@ export type RevealMcpConfigErrors = {
      */
     404: unknown;
     /**
+     * The stored value does not open with the server's encryption key
+     */
+    409: unknown;
+    /**
      * Configuration read or audit failed
      */
     500: unknown;
@@ -120449,6 +120511,37 @@ export type GetDiskStatusResponses = {
 
 export type GetDiskStatusResponse = GetDiskStatusResponses[keyof GetDiskStatusResponses];
 
+export type GetEncryptionKeyData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/settings/encryption-key';
+};
+
+export type GetEncryptionKeyErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * It could not be read
+     */
+    500: unknown;
+};
+
+export type GetEncryptionKeyResponses = {
+    /**
+     * What is known about the encryption key
+     */
+    200: EncryptionKeyResponse;
+};
+
+export type GetEncryptionKeyResponse = GetEncryptionKeyResponses[keyof GetEncryptionKeyResponses];
+
 export type ListEnrollmentTokensData = {
     body?: never;
     path?: never;
@@ -120496,6 +120589,10 @@ export type MintEnrollmentTokenErrors = {
      * Insufficient permissions
      */
     403: unknown;
+    /**
+     * The server's encryption key does not fit the stored secrets, or the settings change it needs was refused; no token was created
+     */
+    409: unknown;
     /**
      * This installation asks for the second factor before a machine can be let in; nothing was created
      */
@@ -120602,6 +120699,10 @@ export type GenerateJoinTokenErrors = {
      * Insufficient permissions
      */
     403: unknown;
+    /**
+     * The server's encryption key does not fit the stored secrets, or the settings change it needs was refused; no token was created
+     */
+    409: unknown;
     /**
      * This installation asks for the second factor before a machine can be let in; nothing was created
      */
@@ -120862,6 +120963,10 @@ export type RevealGlobalMcpConfigErrors = {
      * MCP server or field not found
      */
     404: unknown;
+    /**
+     * The stored value does not open with the server's encryption key
+     */
+    409: unknown;
     /**
      * Configuration read or audit failed
      */
