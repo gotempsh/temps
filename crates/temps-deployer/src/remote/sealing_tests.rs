@@ -288,6 +288,7 @@ fn build_request(source: &std::path::Path, value: Option<&str>) -> crate::BuildR
     .unwrap();
     std::fs::write(source.join("app"), "hello").unwrap();
     crate::BuildRequest {
+        pull_base_images: false,
         labels: Default::default(),
         registry_credentials: Default::default(),
         build_secrets: Default::default(),

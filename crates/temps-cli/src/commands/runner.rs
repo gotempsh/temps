@@ -252,6 +252,7 @@ async fn build_and_push(
     };
     let build = builder.build_image_with_callback(BuildRequestWithCallback {
         request: BuildRequest {
+            pull_base_images: work.spec.pull_base_images,
             labels: Default::default(),
             registry_credentials: Default::default(),
             build_secrets: Default::default(),

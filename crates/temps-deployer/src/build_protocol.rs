@@ -31,6 +31,10 @@ pub const BUILD_PROTOCOL_VERSION: u16 = 1;
 /// agent that predates it refuses the build (unknown version) instead of
 /// silently building without them.
 pub const BUILD_PROTOCOL_VERSION_BUILD_ARGS: u16 = 2;
+/// Adds [`BuildSpec::pull_base_images`]. Sent only when that is set, so an
+/// agent that predates it refuses the build instead of using the images it
+/// has.
+pub const BUILD_PROTOCOL_VERSION_PULL: u16 = 3;
 pub const MAX_BUILD_SPEC_BYTES: usize = 256 * 1024;
 /// The route a worker build is sent to, and what a sealed spec is bound to.
 pub const BUILD_PATH: &str = "/agent/images/build";
@@ -120,6 +124,9 @@ pub struct BuildSpec {
     /// field and builds an unlabelled image, as before.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<String, String>,
+    /// [`crate::BuildRequest::pull_base_images`] (protocol v3).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pull_base_images: bool,
 }
 
 /// Prefix every image label a worker build accepts must start with. Its own
@@ -186,9 +193,11 @@ pub fn dockerfile_reads_build_arg(declared: &BTreeSet<String>, name: &str) -> bo
 }
 
 impl BuildSpec {
-    /// The protocol version a spec carrying `build_args` must declare.
-    pub fn version_for(build_args: &BTreeMap<String, String>) -> u16 {
-        if build_args.is_empty() {
+    /// The protocol version a spec with these values must declare.
+    pub fn version_for(build_args: &BTreeMap<String, String>, pull_base_images: bool) -> u16 {
+        if pull_base_images {
+            BUILD_PROTOCOL_VERSION_PULL
+        } else if build_args.is_empty() {
             BUILD_PROTOCOL_VERSION
         } else {
             BUILD_PROTOCOL_VERSION_BUILD_ARGS
@@ -196,12 +205,18 @@ impl BuildSpec {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.version != BUILD_PROTOCOL_VERSION
-            && self.version != BUILD_PROTOCOL_VERSION_BUILD_ARGS
-        {
+        if !(BUILD_PROTOCOL_VERSION..=BUILD_PROTOCOL_VERSION_PULL).contains(&self.version) {
             return Err(format!(
-                "Unsupported worker build protocol version {}; this worker supports {} and {}",
-                self.version, BUILD_PROTOCOL_VERSION, BUILD_PROTOCOL_VERSION_BUILD_ARGS
+                "Unsupported worker build protocol version {}; this worker supports \
+                 {BUILD_PROTOCOL_VERSION} to {BUILD_PROTOCOL_VERSION_PULL}",
+                self.version
+            ));
+        }
+        if self.pull_base_images && self.version < BUILD_PROTOCOL_VERSION_PULL {
+            return Err(format!(
+                "Worker build protocol version {} cannot ask for fresh base images; version \
+                 {BUILD_PROTOCOL_VERSION_PULL} is required",
+                self.version
             ));
         }
         self.validate_build_args()?;
@@ -963,6 +978,7 @@ mod tests {
     #[test]
     fn build_spec_rejects_unsafe_paths_and_unknown_version() {
         let mut spec = BuildSpec {
+            pull_base_images: false,
             version: BUILD_PROTOCOL_VERSION,
             image_name: "app:latest".to_string(),
             dockerfile: "src/Dockerfile".to_string(),
@@ -979,6 +995,10 @@ mod tests {
         spec.dockerfile = "Dockerfile".to_string();
         spec.version = BUILD_PROTOCOL_VERSION_BUILD_ARGS;
         assert!(spec.validate().is_ok());
+        spec.pull_base_images = true;
+        assert!(spec.validate().is_err(), "only version 3 carries the wish");
+        spec.version = BuildSpec::version_for(&spec.build_args, true);
+        assert!(spec.validate().is_ok());
         spec.version += 1;
         assert!(spec.validate().is_err());
         spec.version = 0;
@@ -988,6 +1008,7 @@ mod tests {
     #[test]
     fn build_spec_labels_are_temps_scoped_and_bounded() {
         let mut spec = BuildSpec {
+            pull_base_images: false,
             version: BUILD_PROTOCOL_VERSION,
             image_name: "app:latest".to_string(),
             dockerfile: "Dockerfile".to_string(),
@@ -1029,6 +1050,7 @@ mod tests {
     #[test]
     fn build_spec_build_args_need_v2_and_are_bounded() {
         let mut spec = BuildSpec {
+            pull_base_images: false,
             version: BUILD_PROTOCOL_VERSION,
             image_name: "app:latest".to_string(),
             dockerfile: "Dockerfile".to_string(),
@@ -1042,11 +1064,11 @@ mod tests {
         };
         // v1 has no field for values: a v1 spec carrying them is malformed.
         assert!(spec.validate().is_err());
-        spec.version = BuildSpec::version_for(&spec.build_args);
+        spec.version = BuildSpec::version_for(&spec.build_args, false);
         assert_eq!(spec.version, BUILD_PROTOCOL_VERSION_BUILD_ARGS);
         assert!(spec.validate().is_ok());
         assert_eq!(
-            BuildSpec::version_for(&BTreeMap::new()),
+            BuildSpec::version_for(&BTreeMap::new(), false),
             BUILD_PROTOCOL_VERSION
         );
 

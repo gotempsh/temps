@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! What an imported image is called, on a real Docker daemon with both of
-//! its builders.
+//! What an imported image is called, and which images a build uses, on a real
+//! Docker daemon with both of its builders.
 
 use super::*;
 use serde_json::json;
@@ -176,6 +176,7 @@ impl Made {
         buildkit: bool,
         dockerfile: &str,
         result: &str,
+        pull_base_images: bool,
     ) -> Result<String, BuilderError> {
         let runtime = DockerRuntime::new(
             Arc::new(self.docker.clone()),
@@ -188,6 +189,7 @@ impl Made {
         let built = runtime
             .build_image_with_callback(crate::BuildRequestWithCallback {
                 request: BuildRequest {
+                    pull_base_images,
                     labels: Default::default(),
                     registry_credentials: Default::default(),
                     build_secrets: Default::default(),
@@ -240,12 +242,12 @@ async fn an_imported_image_has_only_the_name_it_was_given() {
     let mut wrong = Vec::new();
     for buildkit in [true, false] {
         for dockerfile in uses(&carried) {
-            if let Ok(who) = made.build(buildkit, &dockerfile, &result).await {
+            if let Ok(who) = made.build(buildkit, &dockerfile, &result, false).await {
                 wrong.push(format!("buildkit={buildkit} {dockerfile:?} used {who}"));
             }
         }
         for dockerfile in uses(&given) {
-            let who = made.build(buildkit, &dockerfile, &result).await;
+            let who = made.build(buildkit, &dockerfile, &result, false).await;
             if !who.as_ref().is_ok_and(|who| *who == carried) {
                 wrong.push(format!("buildkit={buildkit} {dockerfile:?} gave {who:?}"));
             }
@@ -287,4 +289,39 @@ async fn a_refused_archive_leaves_no_image() {
         other => panic!("expected a refused archive, got {other:?}"),
     }
     assert_eq!(names, Vec::<String>::new());
+}
+
+/// A build that must ask the registry does not settle for what Docker has.
+#[tokio::test]
+#[serial]
+async fn a_build_can_insist_on_the_registrys_base_images() {
+    let Some((docker, architecture)) = daemon().await else {
+        return;
+    };
+    let made = Made::new(&docker);
+    let base = format!("127.0.0.1:1/temps-test-{}/base:1", made.marker);
+    let result = format!("temps-test-{}/result:1", made.marker);
+    import_stream_into_docker(
+        &docker,
+        stream_of(archive_called(&base, &architecture)),
+        &base,
+    )
+    .await
+    .unwrap();
+
+    let mut wrong = Vec::new();
+    for buildkit in [true, false] {
+        for dockerfile in uses(&base) {
+            for pull in [true, false] {
+                let built = made.build(buildkit, &dockerfile, &result, pull).await;
+                if built.is_ok() == pull {
+                    wrong.push(format!(
+                        "buildkit={buildkit} pull={pull} {dockerfile:?} gave {built:?}"
+                    ));
+                }
+            }
+        }
+    }
+    made.remove().await;
+    assert_eq!(wrong, Vec::<String>::new());
 }

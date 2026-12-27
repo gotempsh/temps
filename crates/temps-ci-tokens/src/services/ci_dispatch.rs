@@ -1819,6 +1819,7 @@ mod tests {
     ) -> Uuid {
         let id = Uuid::new_v4();
         let spec = BuildSpec {
+            pull_base_images: false,
             version: 1,
             image_name: "app:build".into(),
             dockerfile: "Dockerfile".into(),
@@ -2016,6 +2017,7 @@ mod tests {
         let build_service = service.clone();
         let build_target = target.clone();
         let request = BuildRequest {
+            pull_base_images: false,
             labels: Default::default(),
             registry_credentials: Default::default(),
             build_secrets: Default::default(),

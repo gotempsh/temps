@@ -598,6 +598,7 @@ impl ImageBuilder for DockerRuntime {
             t: Some(request.image_name.clone()),
             buildargs: Some(build_args),
             cachefrom: Some(request.cache_from.clone()),
+            pull: request.pull_base_images.then(|| "true".to_string()),
             labels: Some(labels),
             extrahosts,
             networkmode: if self.use_buildkit {
@@ -845,6 +846,7 @@ impl ImageBuilder for DockerRuntime {
             t: Some(request.image_name.clone()),
             buildargs: Some(build_args),
             cachefrom: Some(request.cache_from.clone()),
+            pull: request.pull_base_images.then(|| "true".to_string()),
             labels: Some(labels),
             extrahosts,
             networkmode: if self.use_buildkit {
