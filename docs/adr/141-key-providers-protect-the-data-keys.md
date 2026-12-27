@@ -115,6 +115,53 @@ and only the first is tried again:
 | `InvalidAnswer` | the answer is no key |
 | `InvalidSettings` | the settings in the file cannot be used |
 
+### The `vault` provider
+
+It wraps with a key of Vault's transit engine, so the wrapping key never leaves
+Vault. Core has it because Vault can be run by whoever runs Temps; OpenBao has the
+same API.
+
+- **Every wrap is bound to its installation, purpose and key id** through
+  transit's associated data. A release or a type of key that ignores associated
+  data would do so without a word, so each new wrap is also opened with other
+  associated data. When that works, the wrap is refused.
+- **The credential is a token or an AppRole secret id in a file** that must belong
+  to the server's user (or root) and that nobody else can read. It is never in the
+  settings, the database, an environment variable, a log or an error.
+- **TLS is required**, except to the same machine. With a `ca_file`, only those
+  authorities count. Redirects are not followed and no proxy is used, because the
+  credential goes to the configured address and nowhere else. Private addresses
+  are allowed: the address comes from the server's own file and not from a user of
+  the console.
+- A request takes at most 10 seconds and an answer at most 64 KiB. Errors have
+  the status and the path, never what Vault answered.
+- Sealed, standby and overloaded are `Unavailable`, and so is a redirect, which a
+  standby sends while it cannot forward a request; 4xx is `Refused`.
+
+### A server that cannot open its keys does not start
+
+| At start | What happens |
+|---|---|
+| The provider is unavailable | The server tries again for up to two minutes, with growing pauses, and logs each attempt. An answer after that is not used; after one that came just in time, each further step has at least five seconds. Otherwise it exits with code 69, which no other failed start has |
+| The provider refuses, or answers with something else | It stops at once |
+| A stored key does not open with the installation key (another server's `encryption_key` file) | It stops at once |
+| A provider opens the data keys, but the `encryption_key` file is another server's | It stops at once, until nothing is wrapped by a key file any more |
+
+It never uses another key instead. The message names the provider or the file and
+the next step, and `temps doctor` makes the same checks without starting
+anything.
+
+`--start-with-unopened-data-keys` on `temps serve` and `temps proxy` starts the
+server anyway. What the closed keys protect stays unreadable, and derived names
+and signatures come from the installation key the server has. The start is logged
+as an error and written to the audit log. It is a flag and not a stored setting:
+it is needed exactly when the stored settings may be unreadable. It is for one
+start: a self-update does not pass it on to the process that takes over.
+
+A running server is not stopped by any of this. It looks for new keys every
+minute, keeps the ones it has open when that fails, and opens the missing ones
+once it can.
+
 ## Consequences
 
 ### What this does not protect against

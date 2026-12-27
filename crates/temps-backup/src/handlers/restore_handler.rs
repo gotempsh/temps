@@ -137,7 +137,8 @@ impl From<RestoreError> for Problem {
             RestoreError::WalgRepositoryUnavailable { .. } => problemdetails::new(StatusCode::BAD_REQUEST)
                 .with_title("WAL-G repository unavailable")
                 .with_detail(error.to_string()),
-            RestoreError::RestoreSourceCredentials { .. } => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+            RestoreError::RestoreSourceCredentials { .. }
+            | RestoreError::UnopenedS3Login { .. } => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .with_title("S3 credentials unavailable")
                 .with_detail(error.to_string()),
             RestoreError::WorkerCrashed { restore_run_id, ref phase, .. } => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
@@ -1651,6 +1652,15 @@ mod tests {
     fn internal_variants_map_to_500() {
         assert_eq!(
             status_for(RestoreError::Database(sea_orm::DbErr::Custom("x".into()))),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            status_for(RestoreError::UnopenedS3Login {
+                field: "access key",
+                s3_source_id: 3,
+                source_name: "offsite".into(),
+                source: temps_core::EncryptionError::Encrypt,
+            }),
             StatusCode::INTERNAL_SERVER_ERROR
         );
         assert_eq!(

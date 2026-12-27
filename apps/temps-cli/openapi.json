@@ -723,6 +723,79 @@
         ],
         "type": "object"
       },
+      "AccountEmailCapability": {
+        "description": "Whether account emails (password reset, email verification) can be sent,\nand if not, what is missing and where an administrator fixes it.",
+        "properties": {
+          "configured": {
+            "description": "`true` only when `status` is `configured`.",
+            "type": "boolean"
+          },
+          "reason": {
+            "description": "Why account emails are not sent; absent when they are.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "setup_path": {
+            "description": "Console path where an administrator chooses the provider; present\nonly when `status` is `not_configured`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/AccountEmailStatus"
+          }
+        },
+        "required": [
+          "configured",
+          "status"
+        ],
+        "type": "object"
+      },
+      "AccountEmailSetupResponse": {
+        "description": "Whether password reset and email verification mail is sent, and what is\nmissing if not, read from every provider (not one page of the list).",
+        "properties": {
+          "configured": {
+            "description": "A marked provider is enabled, so account emails are sent.",
+            "type": "boolean"
+          },
+          "email_providers": {
+            "description": "Email providers of any state. Zero means one must be added first.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "marked_providers": {
+            "description": "Providers marked for account emails, enabled ones first. A marked\nprovider that is disabled only needs enabling.",
+            "items": {
+              "$ref": "#/components/schemas/MarkedAccountEmailProviderResponse"
+            },
+            "type": "array"
+          },
+          "setup_path": {
+            "description": "Console path where an administrator chooses the provider.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "configured",
+          "email_providers",
+          "marked_providers",
+          "setup_path"
+        ],
+        "type": "object"
+      },
+      "AccountEmailStatus": {
+        "description": "Whether account emails can be sent, as far as the server could tell.",
+        "enum": [
+          "configured",
+          "not_configured",
+          "check_failed"
+        ],
+        "type": "string"
+      },
       "AcmeOrderResponse": {
         "properties": {
           "authorizations": {},
@@ -7298,6 +7371,11 @@
               "url": ""
             }
           },
+          "second_factor_awaits_administrator": {
+            "default": false,
+            "description": "While `true`, `require_mfa_for_sensitive_actions` turns on by itself as\nsoon as an administrator has a second factor. Only a new installation\nstarts with this, and it ends when the rule is on. Send `false` before\nthat to keep the rule off. `true` does not start it again, and neither\nchanges a rule that is on.",
+            "type": "boolean"
+          },
           "security_headers": {
             "$ref": "#/components/schemas/SecurityHeadersSettings",
             "default": {
@@ -7635,6 +7713,10 @@
           "screenshots": {
             "$ref": "#/components/schemas/ScreenshotSettings"
           },
+          "second_factor_awaits_administrator": {
+            "description": "While true, `require_mfa_for_sensitive_actions` turns on by itself once\nan administrator has a second factor. A new installation starts with\nthis. Save false before that to keep the rule off; true does not start\nit again.",
+            "type": "boolean"
+          },
           "security_headers": {
             "$ref": "#/components/schemas/SecurityHeadersSettings"
           },
@@ -7730,6 +7812,7 @@
           "require_mfa_for_all_users",
           "session_lifetime_hours",
           "require_mfa_for_sensitive_actions",
+          "second_factor_awaits_administrator",
           "on_demand_tls",
           "cluster_dns",
           "build_limits",
@@ -10095,6 +10178,13 @@
               "null"
             ]
           },
+          "owner_problem": {
+            "description": "Why automatic incidents cannot run as whoever last saved the settings,\ne.g. the API key they used has expired. `null` when they can, or when\nautofix is off or paused.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "reason": {
             "description": "Why autofix cannot run, when `configured` is false.",
             "type": [
@@ -10482,8 +10572,12 @@
             "description": "`off`, `propose` or `auto_merge`.",
             "type": "string"
           },
+          "owner_access_recorded": {
+            "description": "`false` when the settings were last saved by an earlier version, which\ndid not record whether an API key was used. Saving them again records\nit.",
+            "type": "boolean"
+          },
           "owner_user_id": {
-            "description": "User automatic incidents act as.",
+            "description": "User automatic incidents act as. When they saved the settings through\nan API key, with no more than that key allows.",
             "format": "int32",
             "type": [
               "integer",
@@ -10523,7 +10617,8 @@
           "mode",
           "min_confidence",
           "protected_paths",
-          "paused"
+          "paused",
+          "owner_access_recorded"
         ],
         "type": "object"
       },
@@ -23057,6 +23152,13 @@
           },
           "name": {
             "type": "string"
+          },
+          "use_for_account_email": {
+            "description": "Use this provider for account emails (password reset, email\nverification). Email providers only; instance administrators only.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         },
         "required": [
@@ -35503,7 +35605,12 @@
       },
       "EmailStatusResponse": {
         "properties": {
+          "account_email": {
+            "$ref": "#/components/schemas/AccountEmailCapability",
+            "description": "Whether password reset and email verification mail has a provider."
+          },
           "email_configured": {
+            "description": "Whether any enabled email provider exists.",
             "type": "boolean"
           },
           "oidc_providers": {
@@ -35513,12 +35620,14 @@
             "type": "array"
           },
           "password_reset_available": {
+            "description": "Whether password reset can send its email: the same as\n`account_email.configured`.",
             "type": "boolean"
           }
         },
         "required": [
           "email_configured",
           "password_reset_available",
+          "account_email",
           "oidc_providers"
         ],
         "type": "object"
@@ -36857,6 +36966,31 @@
           "production",
           "online",
           "sleeping"
+        ],
+        "type": "object"
+      },
+      "EnvironmentPostgresLoginResponse": {
+        "description": "Which PostgreSQL login the environment's next deployment uses.",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "handing_over_service_ids": {
+            "description": "Services where the previous login still has access, until a new\ndeployment has replaced the containers using it.",
+            "items": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "login": {
+            "$ref": "#/components/schemas/PostgresLoginKind"
+          }
+        },
+        "required": [
+          "enabled",
+          "login",
+          "handing_over_service_ids"
         ],
         "type": "object"
       },
@@ -57685,6 +57819,28 @@
         ],
         "type": "object"
       },
+      "MarkedAccountEmailProviderResponse": {
+        "description": "An email provider marked for account emails.",
+        "properties": {
+          "enabled": {
+            "description": "Account emails go only through a marked provider that is enabled.",
+            "type": "boolean"
+          },
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "enabled"
+        ],
+        "type": "object"
+      },
       "Maturity": {
         "enum": [
           "stable",
@@ -63113,6 +63269,10 @@
           "updated_at": {
             "format": "date-time",
             "type": "string"
+          },
+          "use_for_account_email": {
+            "description": "Whether password reset and email verification mail goes through this\nprovider. Only email providers can be marked, by an administrator.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -63121,6 +63281,7 @@
           "provider_type",
           "config",
           "enabled",
+          "use_for_account_email",
           "created_at",
           "updated_at"
         ],
@@ -70137,6 +70298,14 @@
           "administrator_extensions"
         ],
         "type": "object"
+      },
+      "PostgresLoginKind": {
+        "enum": [
+          "administrator",
+          "project",
+          "environment"
+        ],
+        "type": "string"
       },
       "PostgresLoginPreviewOutcome": {
         "enum": [
@@ -102449,6 +102618,18 @@
         },
         "type": "object"
       },
+      "UpdateEnvironmentPostgresLoginRequest": {
+        "properties": {
+          "enabled": {
+            "description": "Give the environment a login that opens its own databases only. Off\nfollows the project's setting.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "type": "object"
+      },
       "UpdateEnvironmentSettingsRequest": {
         "properties": {
           "anti_affinity": {
@@ -103741,6 +103922,13 @@
               "string",
               "null"
             ]
+          },
+          "use_for_account_email": {
+            "description": "Use this provider for account emails (password reset, email\nverification). Email providers only; instance administrators only.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -104576,6 +104764,13 @@
           "name": {
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "use_for_account_email": {
+            "description": "Use this provider for account emails (password reset, email\nverification). Email providers only; instance administrators only.",
+            "type": [
+              "boolean",
               "null"
             ]
           }
@@ -131075,7 +131270,7 @@
                 }
               }
             },
-            "description": "Email configuration status"
+            "description": "Email configuration status. A check that could not run is reported as `account_email.status = check_failed`, so sign-in options stay available."
           },
           "500": {
             "description": "Internal server error"
@@ -131361,8 +131556,11 @@
             },
             "description": "Reset email sent if account exists"
           },
+          "500": {
+            "description": "Whether a provider is set for account emails could not be checked; try again"
+          },
           "503": {
-            "description": "Email service not configured"
+            "description": "No email provider is set for account emails"
           }
         },
         "tags": [
@@ -135027,6 +135225,16 @@
           },
           "404": {
             "description": "Blob service not enabled"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The service runs on a worker node and the change needs a new container; nothing was changed"
           },
           "500": {
             "description": "Internal server error"
@@ -143620,7 +143828,7 @@
             "description": "Service not found"
           },
           "409": {
-            "description": "A major upgrade is in progress, or duplicate service names prevent safe resource control"
+            "description": "A major upgrade is in progress, duplicate service names prevent safe resource control, or the service runs on a worker node and the change needs a new container (then nothing was changed)"
           },
           "422": {
             "content": {
@@ -158132,6 +158340,16 @@
           "404": {
             "description": "KV service not enabled"
           },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The service runs on a worker node and the change needs a new container; nothing was changed"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -162947,6 +163165,42 @@
           }
         ],
         "summary": "Create a new notification provider",
+        "tags": [
+          "Notification Providers"
+        ],
+        "x-maturity": "beta"
+      }
+    },
+    "/notification-providers/account-email": {
+      "get": {
+        "operationId": "get_account_email_setup",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountEmailSetupResponse"
+                }
+              }
+            },
+            "description": "Account email setup"
+          },
+          "401": {
+            "description": "Not signed in"
+          },
+          "403": {
+            "description": "Missing notification_providers:read"
+          },
+          "500": {
+            "description": "The providers could not be read; try again"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Account email setup: which providers send password reset and email\nverification mail, and what is missing when none does",
         "tags": [
           "Notification Providers"
         ],
@@ -182036,7 +182290,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Ask autofix to reproduce and fix an error group. Returns the open\nincident of the group when there already is one.",
+        "summary": "Ask autofix to reproduce and fix an error group. Returns the open\nincident of the group when there already is one. Started through an API\nkey, the work can do no more than that key allows, and stops when the key\nexpires or is revoked.",
         "tags": [
           "Autofix"
         ]
@@ -182689,7 +182943,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Change the project's autofix policy. The caller becomes the user that\nautomatic incidents act as.",
+        "summary": "Change the project's autofix policy. The caller becomes the user that\nautomatic incidents act as; through an API key, they can do no more than\nthat key allows, and stop when it expires or is revoked.",
         "tags": [
           "Autofix"
         ]
@@ -187020,7 +187274,7 @@
                 }
               }
             },
-            "description": "A plugin does not allow this image or this way to deploy"
+            "description": "The image is not allowed, by a plugin or by the project's rule about images that run as root, or a plugin does not allow this way to deploy"
           },
           "500": {
             "description": "Internal server error"
@@ -187143,7 +187397,7 @@
                 }
               }
             },
-            "description": "A plugin does not allow this image or this way to deploy"
+            "description": "The image is not allowed, by a plugin or by the project's rule about images that run as root, or a plugin does not allow this way to deploy"
           },
           "500": {
             "description": "Internal server error"
@@ -193988,6 +194242,197 @@
         "summary": "An environment's network policy, for the people who work on its project",
         "tags": [
           "Network Policy"
+        ]
+      }
+    },
+    "/projects/{project_id}/environments/{environment_id}/postgres-login": {
+      "get": {
+        "operationId": "get_environment_postgres_login",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Environment ID",
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentPostgresLoginResponse"
+                }
+              }
+            },
+            "description": "The login of the next deployment"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Insufficient permission"
+          },
+          "404": {
+            "description": "Environment not found in this project"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Show which PostgreSQL login an environment uses",
+        "tags": [
+          "External Services"
+        ]
+      },
+      "put": {
+        "operationId": "set_environment_postgres_login",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Environment ID",
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateEnvironmentPostgresLoginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentPostgresLoginResponse"
+                }
+              }
+            },
+            "description": "Setting saved for the next deployment"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Instance administrator required"
+          },
+          "404": {
+            "description": "Environment not found in this project"
+          },
+          "409": {
+            "description": "A linked database is shared with another environment or project, or its service is older than PostgreSQL 16"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Give an environment its own PostgreSQL login, or follow the project again",
+        "tags": [
+          "External Services"
+        ]
+      }
+    },
+    "/projects/{project_id}/environments/{environment_id}/postgres-login/preview": {
+      "get": {
+        "operationId": "preview_environment_postgres_login",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Environment ID",
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectPostgresLoginPreview"
+                }
+              }
+            },
+            "description": "What the next deployment would do to each linked database"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Instance administrator required"
+          },
+          "404": {
+            "description": "Environment not found in this project"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Report what an environment login would change, without changing it",
+        "tags": [
+          "External Services"
         ]
       }
     },

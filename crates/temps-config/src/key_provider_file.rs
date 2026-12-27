@@ -95,6 +95,22 @@ pub enum KeyProviderFileError {
     },
 }
 
+impl KeyProviderFileError {
+    /// What the provider answered, when that is what went wrong.
+    pub fn provider_error(&self) -> Option<&KeyProviderError> {
+        match self {
+            Self::Build { source, .. } => Some(source),
+            Self::Read { .. }
+            | Self::NotAFile { .. }
+            | Self::WritableByOthers { .. }
+            | Self::TooLarge { .. }
+            | Self::Invalid { .. }
+            | Self::UnknownProvider { .. }
+            | Self::ForeignKeyRef { .. } => None,
+        }
+    }
+}
+
 /// The provider an installation uses, found before its database is opened.
 pub struct ChosenKeyProvider {
     named: Option<Named>,

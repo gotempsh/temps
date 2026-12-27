@@ -142,6 +142,8 @@ export function UsersManagement({
         prev ? { ...prev, roles: updated.roles } : null
       )
       queryClient.invalidateQueries({ queryKey: ['listUsers'] })
+      // The first administrator with a second factor turns on a rule.
+      queryClient.invalidateQueries({ queryKey: ['platform-settings'] })
       reloadUsers()
     },
     onError: (error, variables) => {

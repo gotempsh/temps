@@ -854,6 +854,32 @@ impl DeploymentService {
         Ok(true)
     }
 
+    /// [`Self::fail_reuse_deployment`] for an error of the reuse itself. An
+    /// image that is not allowed stays that error, so the caller learns that
+    /// trying again does not help. Unless the deployment did not end as failed,
+    /// because it was cancelled meanwhile or the failure could not be recorded:
+    /// then that is what has to be known.
+    pub(super) async fn end_failed_reuse(
+        &self,
+        deployment_id: i32,
+        operation: &str,
+        error: DeploymentError,
+    ) -> DeploymentError {
+        let ended = self
+            .fail_reuse_deployment(deployment_id, operation, &error)
+            .await;
+        if !matches!(error, DeploymentError::ImageRefused { .. }) {
+            return ended;
+        }
+        match deployments::Entity::find_by_id(deployment_id)
+            .one(self.db.as_ref())
+            .await
+        {
+            Ok(Some(deployment)) if deployment.state == "failed" => error,
+            _ => ended,
+        }
+    }
+
     /// End a rollback or promotion that cannot go on: the deployment becomes
     /// `failed` unless it already ended another way, and the job rows it
     /// leaves unfinished are closed, because nothing else runs or closes them.

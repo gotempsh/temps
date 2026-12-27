@@ -45,6 +45,15 @@ pub struct ContainerPresentationContext {
     pub resource_limits: ResolvedContainerResourceLimits,
 }
 
+/// The start of a container id, as long as the short form of one. Cut between
+/// characters: an id a caller sends need not be ASCII.
+fn container_id_start(container_id: &str) -> &str {
+    container_id
+        .char_indices()
+        .nth(12)
+        .map_or(container_id, |(end, _)| &container_id[..end])
+}
+
 impl DeploymentService {
     pub async fn container_presentation_context(
         &self,
@@ -499,7 +508,7 @@ impl DeploymentService {
             None => {
                 // Full ID passed but DB has short ID: query starts with DB value
                 // Short ID passed but DB has full ID: DB value starts with query
-                let short_id = &container_id[..container_id.len().min(12)];
+                let short_id = container_id_start(&container_id);
                 deployment_containers::Entity::find()
                     .filter(deployment_containers::Column::ContainerId.starts_with(short_id))
                     .filter(deployment_containers::Column::DeletedAt.is_null())
@@ -654,7 +663,7 @@ impl DeploymentService {
             None => {
                 // Full ID passed but DB has short ID: query starts with DB value
                 // Short ID passed but DB has full ID: DB value starts with query
-                let short_id = &container_id[..container_id.len().min(12)];
+                let short_id = container_id_start(&container_id);
                 deployment_containers::Entity::find()
                     .filter(deployment_containers::Column::ContainerId.starts_with(short_id))
                     .one(self.db.as_ref())

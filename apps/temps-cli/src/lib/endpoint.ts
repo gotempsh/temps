@@ -32,7 +32,9 @@ import type { Command, Option } from 'commander'
 import { client } from './api-client.js'
 import { call, confirmRisk, connect, output, printList } from './command-kit.js'
 import { applyAssignments, collect, parseAssignment, readJsonObject, type JsonObject } from './json-edit.js'
+import { openFile, openFormFile, readStdin, readTextFile } from './files.js'
 import { parseIntegerFlag, resolveProjectFlag } from './project-id.js'
+import { writeStream } from './stream-output.js'
 import { trimOneTrailingNewline } from './value-source.js'
 import { ValidationError } from '../utils/errors.js'
 import WebSocket from 'ws'
@@ -136,6 +138,15 @@ interface BaseSpec {
    * JSON and invites the reader to treat one page as the total.
    */
   render?: (reply: unknown) => void
+  /**
+   * Check the reply against the body that was sent, before it is printed,
+   * also under `--json`. Return `false` after reporting the problem with
+   * `failure()`: nothing is printed and the command exits non-zero.
+   *
+   * For a field an older server ignores without an error: the reply is the
+   * only sign that the request did not do what it said.
+   */
+  verify?: (reply: unknown, body: unknown) => boolean
 }
 
 /** What a command that changes something can check in the reply. */
@@ -326,9 +337,9 @@ async function fieldValue(field: NormalizedField, options: Record<string, unknow
     if (fromStdin && file) throw new ValidationError(`Pass ${field.stdinOption?.long} or ${field.fileOption?.long}, not both`)
     if (fromStdin) return readStdinText(field.name)
     if (file !== undefined) {
-      const source = Bun.file(file)
-      if (!(await source.exists())) throw new ValidationError(`${field.fileOption?.long}: file not found: ${file}`)
-      return trimOneTrailingNewline(await source.text())
+      const text = await readTextFile(file)
+      if (text === undefined) throw new ValidationError(`${field.fileOption?.long}: file not found: ${file}`)
+      return trimOneTrailingNewline(text)
     }
     return undefined
   }
@@ -359,9 +370,8 @@ async function fieldValue(field: NormalizedField, options: Record<string, unknow
       break
     case 'file': {
       const path = String(raw)
-      const source = path === '-' ? Bun.stdin : Bun.file(path)
-      if (path !== '-' && !(await source.exists())) throw new ValidationError(`${flag}: file not found: ${path}`)
-      value = source
+      value = await openFormFile(path)
+      if (!value) throw new ValidationError(`${flag}: file not found: ${path}`)
       break
     }
     default:
@@ -578,9 +588,8 @@ export function endpoint<F extends (options: never) => unknown>(
       else throw new ValidationError('Pass the request body with --body <json> or --from-file <path>')
     } else if (bodyMode === '@raw') {
       const input = String(options.input)
-      const source = input === '-' ? Bun.stdin : Bun.file(input)
-      if (input !== '-' && !(await source.exists())) throw new ValidationError(`--input: file not found: ${input}`)
-      requestBody = source
+      requestBody = input === '-' ? await readStdin() : await openFile(input)
+      if (!requestBody) throw new ValidationError(`--input: file not found: ${input}`)
     }
     if (spec.confirm && !(await confirmRisk([spec.confirm], 'Continue?', Boolean(options.yes)))) return
 
@@ -591,6 +600,8 @@ export function endpoint<F extends (options: never) => unknown>(
     if (Object.keys(path).length) request.path = path
     if (Object.keys(queryValues).length) request.query = queryValues
     if (requestBody !== undefined) request.body = requestBody
+    // The client would send the JSON of a file, which is `{}`, instead of its bytes.
+    if (bodyMode === '@raw') request.bodySerializer = null
     const what = `Could not ${spec.description.charAt(0).toLowerCase()}${spec.description.slice(1)}`
     const invoke = fn as unknown as (options: Record<string, unknown>) => Promise<unknown>
 
@@ -643,19 +654,20 @@ export function endpoint<F extends (options: never) => unknown>(
       if (error !== undefined || !response?.ok) {
         await call(what, async () => ({ error: error ?? `HTTP ${response?.status}`, response }))
       }
-      const reply = new Response((data ?? null) as ReadableStream | null)
+      const reply = (data ?? null) as ReadableStream<Uint8Array> | null
       const target = String(options.output ?? '-')
       if (target === '-') {
-        await Bun.write(Bun.stdout, reply)
+        await writeStream(reply)
         return
       }
-      const written = await Bun.write(target, reply)
+      const written = await writeStream(reply, target)
       if (!options.json) success(`Saved ${written} bytes to ${target}`)
       else output({ path: target, bytes: written }, { json: true })
       return
     }
 
     const data = await call(what, () => invoke(request) as Promise<{ data?: unknown; error?: unknown; response?: Response }>)
+    if (spec.verify && !spec.verify(data, request.body)) return
     const items = listItems(data)
     if (!options.json && spec.render) spec.render(data)
     else if (!options.json && items) printList(items, spec.description, 'Nothing to show')

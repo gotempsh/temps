@@ -36,9 +36,10 @@ on:
       #          did rather than on UI copy. Also deploys the example apps.
       #   full   every spec, most of them route-mocked tests of single screens
       #          written against literal UI text. Run as a report: a failure
-      #          is a warning on the run, never a red check, because a
+      #          fails this job, so the check is red, but the job is not
+      #          required and does not fail the run that called it. A
       #          redesigned screen should get its spec updated, not block
-      #          unrelated merges.
+      #          unrelated merges or a release.
       suite:
         description: "Playwright suite: smoke (blocking) or full (non-blocking report)"
         required: false
@@ -57,6 +58,10 @@ jobs:
     # The smoke job keeps its historical name: it is the required check.
     name: ${{ inputs.suite == 'full' && 'Console UI Suite (non-blocking)' || 'E2E Deployment Tests' }}
     runs-on: ubuntu-latest
+    # On the job, not on the Playwright step: a failed step then fails this job
+    # and its check, while the run that called it keeps its own result. On the
+    # step, the check was green however many specs failed.
+    continue-on-error: ${{ inputs.suite == 'full' }}
     timeout-minutes: 60
 
     services:
@@ -419,8 +424,6 @@ jobs:
 
       - name: Console UI end-to-end tests
         id: playwright
-        # The full suite reports instead of gating; see the `suite` input.
-        continue-on-error: ${{ inputs.suite == 'full' }}
         env:
           E2E_SUITE: ${{ inputs.suite }}
           E2E_BASE_URL: http://localhost:8081
@@ -432,13 +435,13 @@ jobs:
         run: cd web && bun run e2e
 
       - name: Report non-blocking console UI failures
-        if: inputs.suite == 'full' && steps.playwright.outcome == 'failure'
+        if: ${{ !cancelled() && inputs.suite == 'full' && steps.playwright.outcome == 'failure' }}
         run: |
           echo "::warning title=Console UI suite failed (non-blocking)::Some route-mocked console specs failed. They assert on UI text, so a redesigned screen usually means its spec needs updating. Download the playwright-report-full artifact for traces."
           {
             echo "### Console UI suite failed (non-blocking)"
             echo ""
-            echo "This does not block the merge. Most specs in the full suite assert on literal UI text,"
+            echo "This check is not required, so it does not block the merge. Most specs in the full suite assert on literal UI text,"
             echo "so a failure after a UI change usually means the spec needs updating."
             echo "Traces and screenshots are in the \`playwright-report-full\` artifact."
           } >> "$GITHUB_STEP_SUMMARY"

@@ -2,7 +2,7 @@
 
 > Auto-generated documentation for the Temps CLI.
 >
-> Generated on: 2026-12-25
+> Generated on: 2026-12-27
 
 ## Installation
 
@@ -204,6 +204,9 @@ Manage services: each one deployable app (the console calls these Services). To 
 - `get-postgres-login` - Show which PostgreSQL login the project will use on its next deployment
 - `preview-postgres-login` - Show what using the project PostgreSQL login would change, without changing it
 - `set-postgres-login` - Change which PostgreSQL login the project will use on its next deployment
+- `get-environment-postgres-login` - Show which PostgreSQL login an environment will use on its next deployment
+- `preview-environment-postgres-login` - Show what an environment's own PostgreSQL login would change, without changing it
+- `set-environment-postgres-login` - Give an environment its own PostgreSQL login, or make it follow the project again
 - `get-resolved-environment-variables` - Resolved env vars for a project (manual + integration-sourced, merged)
 - `get-resolved-environment-variable-value` - Reveal the plaintext value of a resolved environment variable
 - `get-environment-variable` - Get one environment variable of a project by its ID
@@ -715,6 +718,43 @@ Change which PostgreSQL login the project will use on its next deployment
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--enabled` | Use a login scoped to this project [required] | - | Value needed |
+| `--no-enabled` | Set enabled to false | - | Value needed |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `projects get-environment-postgres-login <environment-id>`
+
+Show which PostgreSQL login an environment will use on its next deployment
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `projects preview-environment-postgres-login <environment-id>`
+
+Show what an environment's own PostgreSQL login would change, without changing it
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `projects set-environment-postgres-login <environment-id>`
+
+Give an environment its own PostgreSQL login, or make it follow the project again
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--enabled` | Use a login that opens only this environment's databases [required] | - | Value needed |
 | `--no-enabled` | Set enabled to false | - | Value needed |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
@@ -4463,6 +4503,7 @@ Manage notification providers (Slack, Email, Webhook, Telegram, etc.)
 - `create-webhook-provider` - Create a new Webhook notification provider
 - `update-webhook-provider` - Update a Webhook notification provider
 - `reveal-provider-config` - Reveal notification provider config
+- `account-email` - Show which email provider sends password reset and verification emails, and what is missing
 
 ### `notifications list` (alias: `ls`)
 
@@ -4536,6 +4577,8 @@ Update a notification provider
 | `--bot-token <token>` | Bot token from @BotFather (for telegram) | - | No |
 | `--chat-id <id>` | Chat ID, e.g. -1001234567890 or @channelname (for telegram) | - | No |
 | `--topic-id <id>` | Forum topic ID (for telegram; empty string clears it) | - | No |
+| `--use-for-account-email` | Send password reset and email verification through this email provider (administrators only) | - | No |
+| `--no-use-for-account-email` | Stop sending account emails through this email provider (administrators only) | - | No |
 | `--json` | Output in JSON format | - | No |
 | `-y, --yes` | Skip confirmation prompts | - | No |
 | `--webhook-url-file <path>` | Read the Slack webhook URL from a file (- reads stdin) instead of --webhook-url | - | No |
@@ -4757,6 +4800,8 @@ Create a new Email notification provider
 | `--enabled` | Body field enabled | - | No |
 | `--no-enabled` | Set enabled to false | - | No |
 | `--name <value>` | Body field name [required] | - | Value needed |
+| `--use-for-account-email` | Send password reset and email verification through this provider (administrators only) | - | No |
+| `--no-use-for-account-email` | Set use_for_account_email to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -4796,6 +4841,16 @@ Update a Webhook notification provider
 ### `notifications reveal-provider-config <id> <field>`
 
 Reveal notification provider config
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `notifications account-email`
+
+Show which email provider sends password reset and verification emails, and what is missing
 
 **Options:**
 
@@ -15678,7 +15733,7 @@ Search collected logs across every project and database you can access
 - `global-capabilities` - Global log capabilities
 - `global-facets-attrs` - Global log facets attrs
 - `global-histogram` - Global log histogram
-- `ingest` - Ingest newline-delimited JSON log lines with a log ingest key
+- `ingest` - Ingest newline-delimited JSON log lines with a log ingest key. If the server fails while storing them, the lines before the failure are kept, and sending the input again stores those twice. Keep a copy of what you pipe in
 - `ingest-budget` - The ingestion budget and the containers dropping lines over it, for the warnings on the log views
 - `tail` - Live tail logs via Server-Sent Events
 - `purge` - Purge all logs for a project before a given timestamp
@@ -16076,7 +16131,7 @@ Global log histogram
 
 ### `logs ingest`
 
-Ingest newline-delimited JSON log lines with a log ingest key
+Ingest newline-delimited JSON log lines with a log ingest key. If the server fails while storing them, the lines before the failure are kept, and sending the input again stores those twice. Keep a copy of what you pipe in
 
 **Options:**
 

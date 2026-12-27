@@ -8,8 +8,10 @@ pub mod deployment_config;
 pub mod disk_status;
 pub mod domain_ownership;
 pub mod enrollment_tokens;
+mod installation_key_check;
 mod installation_secrets;
 pub mod key_provider_file;
+pub mod key_provider_wait;
 pub mod loopback_reservation;
 mod missing_key;
 pub mod node_client;
@@ -22,6 +24,7 @@ pub mod public_ingress;
 mod retention;
 mod service;
 pub mod settings_guard;
+pub mod vault_key_provider;
 
 pub use app_settings::{
     decide_env_setting_migration, decide_secret_env_migration, normalize_loopback_ja4_header,
@@ -62,6 +65,7 @@ pub use disk_status::{
     DiskSpaceCheckResult, DiskStatusError,
 };
 pub use enrollment_tokens::{EnrollmentError, EnrollmentTokenService, MintParams};
+pub use installation_key_check::{try_installation_key, KeyEvidence};
 pub use installation_secrets::{
     bootstrap_stateless_requested, inspect_installation_secrets_with, installation_key_source,
     resolve_installation_secrets, InspectedSecret, InstallationSecrets,
@@ -84,5 +88,7 @@ pub use service::{
 };
 // Used by the settings handlers in `temps-config-handlers`.
 pub use service::{
-    another_administrator_has_mfa, preserve_provider_credential_proof, rebase_on_cloud_external_url,
+    another_administrator_has_mfa, preserve_provider_credential_proof,
+    rebase_on_cloud_external_url, store_new_installation_rules, turn_on_awaited_second_factor_rule,
+    NEW_INSTALLATION_SESSION_IDLE_MINUTES,
 };

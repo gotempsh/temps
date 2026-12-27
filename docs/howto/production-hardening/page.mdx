@@ -158,7 +158,61 @@ Without `encryption_key`, nothing encrypted with it can be read. If the file is 
 - Store a copy in your password manager or secrets store. Treat it like a database root password.
 - Keep the data directory owned by the Temps user and not readable by others.
 - To manage the secrets outside the data directory, provide them with `TEMPS_ENCRYPTION_KEY_FILE` and `TEMPS_AUTH_SECRET_FILE` (or `TEMPS_ENCRYPTION_KEY` and `TEMPS_AUTH_SECRET`). With `TEMPS_STATELESS=true`, Temps refuses to start without them instead of generating new ones.
-- `temps doctor` checks that both files exist and that the key has the expected format.
+- `temps doctor` checks that both files exist, that the key has the expected format, and that it opens the secrets in the database.
+- If you put the wrong `encryption_key` file in place, Temps can start but cannot read the stored secrets, and the log says so. Put the original file back and restart.
+
+### Keep the key in Vault {{ anchor: true, id: 'vault-key-provider' }}
+
+A new installation can have its data keys wrapped by a key in HashiCorp Vault's transit engine, which never leaves Vault. OpenBao has the same API. Temps asks Vault when it starts, and never sends a stored secret to it.
+
+<Warning>
+This is the first part of the feature. Stored values are still encrypted with `encryption_key`, so keep that file and its backup. An installation that is already in use cannot be moved to Vault yet: with the file below in place, it refuses to start and changes nothing.
+</Warning>
+
+1. In Vault, create the key and a policy that allows nothing but using it:
+
+```bash
+vault secrets enable transit
+vault write -f transit/keys/temps type=aes256-gcm96
+vault policy write temps - <<'POLICY'
+path "transit/encrypt/temps" { capabilities = ["update"] }
+path "transit/decrypt/temps" { capabilities = ["update"] }
+POLICY
+```
+
+2. Create the credential Temps signs in with, and store the secret ID in the data directory as a file only the Temps user can read (mode `0600`). Temps refuses to use one that others can read:
+
+```bash
+vault auth enable approle
+vault write auth/approle/role/temps token_policies=temps token_ttl=10m
+vault read -field=role_id auth/approle/role/temps/role-id
+vault write -f -field=secret_id auth/approle/role/temps/secret-id
+```
+
+3. Before the first start, create `<data_dir>/key-provider.toml`, which other users must not be able to write:
+
+```toml
+version = 1
+provider = "vault"
+
+[settings]
+address = "https://vault.example.com:8200"
+key = "temps"
+# Only when Vault's certificate is from an authority of your own:
+ca_file = "vault-ca.pem"
+
+[settings.app_role]
+role_id = "the role ID"
+secret_id_file = "vault-secret-id"
+```
+
+File names are relative to the data directory. With a token instead of an AppRole, leave out `[settings.app_role]` and set `token_file`. Temps reads that file for every request, so whatever renews the token only has to replace the file. The optional settings are `mount` (`transit`), `namespace`, and `mount` in `[settings.app_role]` (`approle`).
+
+4. Start Temps. If Vault refuses something, Temps stops and says what. From then on, the **Key provider** section of `temps doctor` asks Vault too.
+
+- The address must start with `https://`, unless Vault runs on the same machine.
+- **Temps does not start while Vault is sealed or unreachable.** It asks again for two minutes and then exits. A server that is running is not affected. On a single server, a restart during an outage of Vault takes your sites down.
+- Include Vault in your backups. For now, losing its key does not lose the secrets as long as you have `encryption_key`: remove `key-provider.toml`, and Temps starts with that file again.
 
 ---
 
@@ -189,8 +243,8 @@ A backup you have never restored is a hope, not a backup. Before you rely on it:
   - An app that people reach through a Temps sign-in keeps the visits it already accepted, for up to 12 hours.
 - **Require MFA from admins before they sign in.** **Administrators, before they sign in** (`require_mfa_for_admins`) is stricter: a password sign-in by an admin without MFA is refused, not turned into a setup. Turn it on once every admin has enrolled. Admins who use single sign-on set up the second factor at the next sign-in. With both on, admins follow this rule and everybody else the one above. While it is on, an admin whose MFA was reset cannot sign in with a password until they enroll again: they sign in through SSO, or you turn the setting off until they have enrolled.
 - **Nobody can sign in.** `temps reset-admin-password --clear-mfa` on the server removes the admin's second factor and turns off `require_mfa_for_admins`. If everybody needs MFA, the admin sets up a new one at the next password sign-in.
-- **Ask again before sensitive actions.** People with MFA are always asked again (see above); people without it are let through. Turn on **Again before sensitive actions** under **Settings → Security → Second factor** (`require_mfa_for_sensitive_actions`) to ask everybody: whoever has no second factor sets one up first. It also stops credentials that cannot be asked, API keys and CLI logins, from handing out access. They can no longer create or rotate other keys, create or restore users, change somebody's email address, create or rotate deployment tokens or let one do more, give roles, reset passwords or MFA, change sign-in providers, turn on sign-in from the Cloud console, change the account mail server or the external URL, change who may reach the console, install plugins, add worker nodes or create the tokens they join with, change who an address is for, publish every environment under a tunnel, give a project more access to its host, change what its Compose file may ask for, or loosen these rules. Where a second person has to approve one of these changes, that approval is asked for instead, from keys too. An API key can still rotate itself, and everything else it may do is unchanged. Automation that creates keys or adds nodes with one has to stop doing so before you turn this on. Together with **Everybody**, no session without a second factor can reach a sensitive action.
-- **Session limits.** Under **Settings → Security → Console sessions**, set how long a sign-in lasts (`session_lifetime_hours`, 7 days by default) and, optionally, sign out a session that nobody used for a while (`session_idle_minutes`, 5 minutes to 7 days, no limit by default). The idle limit applies to every open session at once, and can end one up to two minutes late. A console page left open keeps refreshing itself, and that does not count as use; typing and clicking does, including in a terminal. A page provided by a plugin that refreshes itself does count, and typing in one counts when the plugin sends a request or reports it. A stream that is already open, such as a terminal or a log, is not cut off, but the next request is refused. An address for signed-in people goes with the session: when it ends for lack of use, so does access to the app, even for somebody who is using the app and not the console. They sign in again to go on. If people only sign in to reach such apps, choose a limit as long as their working day. Visits to a protected environment are separate and last up to 12 hours. The **Account** page shows when each of your sessions was last used.
+- **Ask again before sensitive actions.** People with MFA are always asked again (see above); people without it are let through. Turn on **Again before sensitive actions** under **Settings → Security → Second factor** (`require_mfa_for_sensitive_actions`) to ask everybody: whoever has no second factor sets one up first. It also stops credentials that cannot be asked, API keys and CLI logins, from handing out access. They can no longer create or rotate other keys, create or restore users, change somebody's email address, create or rotate deployment tokens or let one do more, give roles, reset passwords or MFA, change sign-in providers, turn on sign-in from the Cloud console, change the account mail server or the external URL, change who may reach the console, install plugins, add worker nodes or create the tokens they join with, change who an address is for, publish every environment under a tunnel, give a project more access to its host, change what its Compose file may ask for, or loosen these rules. Where a second person has to approve one of these changes, that approval is asked for instead, from keys too. An API key can still rotate itself, and everything else it may do is unchanged. Automation that creates keys or adds nodes with one has to stop doing so before you turn this on. Together with **Everybody**, no session without a second factor can reach a sensitive action. A new installation turns it on by itself as soon as an administrator has a second factor, and records that in the audit log; if that record cannot be written, the server log says so. The same page shows whether it is on or still waiting: look there after the first administrator has set up a second factor. If it still waits, the server log says why, and the next sign-in with a second factor tries again. If your automation needs API keys that create keys or add nodes, switch it off there. Before it starts, `temps settings apply second_factor_awaits_administrator=false` does the same; once it is on, only a console session with a second factor can switch it off. An installation that was already running is not changed.
+- **Session limits.** Under **Settings → Security → Console sessions**, set how long a sign-in lasts (`session_lifetime_hours`, 7 days by default) and, optionally, sign out a session that nobody used for a while (`session_idle_minutes`, 5 minutes to 7 days). A new installation starts with 8 hours unless a limit was already stored; one that was already running keeps its own limit, or none. If a plugin that decides about settings refuses this limit or the second-factor rule when the first account is created, the installation starts without both and the server log says "The new installation starts without an idle limit and second factor rule". Look at both under **Settings → Security** then, and set them there. The idle limit applies to every open session at once, and can end one up to two minutes late. A console page left open keeps refreshing itself, and that does not count as use; typing and clicking does, including in a terminal. A page provided by a plugin that refreshes itself does count, and typing in one counts when the plugin sends a request or reports it. A stream that is already open, such as a terminal or a log, is not cut off, but the next request is refused. An address for signed-in people goes with the session: when it ends for lack of use, so does access to the app, even for somebody who is using the app and not the console. They sign in again to go on. If people only sign in to reach such apps, choose a limit as long as their working day. Visits to a protected environment are separate and last up to 12 hours. The **Account** page shows when each of your sessions was last used.
 - **Second-person approvals.** With two or more administrators, turn on **Settings → Approvals** so that creating a project, changing where its code comes from, deploying by hand to a protected environment, and changes to accounts and sign-in wait for a second administrator. Look through the administrators, their API keys and your identity providers first: an account that exists before approvals are turned on counts as a second person. If only one administrator is left, see [Troubleshooting](/docs/troubleshooting).
 - **Single sign-on.** To manage access from an identity provider, add an OIDC provider under **Settings → Authentication**.
 - **Least privilege.** Accounts are either `admin` or `user`. Give admin only to the people who run the instance, use [Teams](/docs/teams) to limit which projects `user` accounts can change, and remove accounts when people leave. See [Manage team access](/docs/manage-team-access).

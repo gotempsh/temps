@@ -36,8 +36,11 @@ use temps_core::{AuditContext, AuditLogger, AuditOperation, RequestMetadata};
 use tracing::{error, info, warn};
 use utoipa::OpenApi;
 
+mod account_email;
 mod notification_routes;
 mod route_access;
+use account_email::*;
+pub use account_email::{AccountEmailSetupResponse, MarkedAccountEmailProviderResponse};
 use notification_routes::{
     create_notification_route, delete_notification_route, get_notification_delivery_coverage,
     get_notification_route, list_notification_routes, notification_route_problem,
@@ -123,6 +126,9 @@ struct NotificationProviderAudit {
     provider_id: i32,
     provider_type: String,
     action: String,
+    /// The account-email setting the write asked for, when it set one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    use_for_account_email: Option<bool>,
     /// Whether the provider was approved to receive security notifications:
     /// the audit field that makes this change a security event
     /// (`SECURITY_DESTINATION_FIELD`).
@@ -336,6 +342,7 @@ async fn run_to_completion<T: Send + 'static>(
 #[openapi(
     paths(
         list_notification_providers,
+        get_account_email_setup,
         get_notification_provider,
         reveal_notification_provider_config,
         create_notification_provider,
@@ -367,6 +374,8 @@ async fn run_to_completion<T: Send + 'static>(
     components(
         schemas(
             NotificationProviderResponse,
+            AccountEmailSetupResponse,
+            MarkedAccountEmailProviderResponse,
             CreateProviderRequest,
             UpdateProviderRequest,
             TestProviderResponse,
@@ -423,6 +432,9 @@ pub struct NotificationProviderResponse {
     pub provider_type: String,
     pub config: serde_json::Value,
     pub enabled: bool,
+    /// Whether password reset and email verification mail goes through this
+    /// provider. Only email providers can be marked, by an administrator.
+    pub use_for_account_email: bool,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
     /// Set only when creating a provider did not give it a route for every
@@ -450,6 +462,10 @@ pub struct UpdateProviderRequest {
     pub name: Option<String>,
     pub config: Option<serde_json::Value>,
     pub enabled: Option<bool>,
+    /// Use this provider for account emails (password reset, email
+    /// verification). Email providers only; instance administrators only.
+    #[serde(default)]
+    pub use_for_account_email: Option<bool>,
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -538,6 +554,10 @@ pub struct CreateNotificationEmailProviderRequest {
     pub name: String,
     pub config: EmailConfig,
     pub enabled: Option<bool>,
+    /// Use this provider for account emails (password reset, email
+    /// verification). Email providers only; instance administrators only.
+    #[serde(default)]
+    pub use_for_account_email: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -560,6 +580,10 @@ pub struct UpdateNotificationEmailProviderRequest {
     /// keep its stored value.
     pub config: Option<EmailConfig>,
     pub enabled: Option<bool>,
+    /// Use this provider for account emails (password reset, email
+    /// verification). Email providers only; instance administrators only.
+    #[serde(default)]
+    pub use_for_account_email: Option<bool>,
 }
 
 /// Configuration for a generic webhook notification provider
@@ -812,6 +836,7 @@ async fn list_notification_providers(
                     provider_type: p.provider_type,
                     config,
                     enabled: p.enabled,
+                    use_for_account_email: p.use_for_account_email,
                     created_at: p.created_at,
                     updated_at: p.updated_at,
                     route_notice: None,
@@ -871,6 +896,7 @@ async fn get_notification_provider(
                 provider_type: provider.provider_type,
                 config,
                 enabled: provider.enabled,
+                use_for_account_email: provider.use_for_account_email,
                 created_at: provider.created_at,
                 updated_at: provider.updated_at,
                 route_notice: None,
@@ -996,6 +1022,9 @@ async fn create_notification_provider(
     Json(request): Json<CreateProviderRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersCreate);
+    // The account-email flag is set through the typed email endpoints or an
+    // update, never here: this schema's name is shared with another API.
+    require_email_provider_admin(&auth, &request.provider_type, false, "create")?;
     let scope = route_access::catch_all_scope(
         &auth,
         &app_state.project_access_checker,
@@ -1024,6 +1053,7 @@ async fn create_notification_provider(
                 provider_type: provider.provider_type.clone(),
                 action: "NOTIFICATION_PROVIDER_CREATED".to_string(),
                 receives_security_events: false,
+                use_for_account_email: None,
             };
             if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                 error!("Failed to create audit log: {}", e);
@@ -1045,6 +1075,7 @@ async fn create_notification_provider(
                 provider_type: provider.provider_type,
                 config,
                 enabled: provider.enabled,
+                use_for_account_email: provider.use_for_account_email,
                 created_at: provider.created_at,
                 updated_at: provider.updated_at,
                 route_notice: catch_all_notice(&scope, route_created),
@@ -1063,6 +1094,7 @@ impl From<UpdateProviderRequest> for crate::services::UpdateProviderRequest {
             name: request.name,
             config: request.config,
             enabled: request.enabled,
+            use_for_account_email: request.use_for_account_email,
         }
     }
 }
@@ -1224,6 +1256,14 @@ async fn update_notification_provider(
     Json(request): Json<UpdateProviderRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersWrite);
+    require_stored_email_provider_admin(
+        &app_state,
+        &auth,
+        id,
+        request.use_for_account_email.is_some(),
+        "change",
+    )
+    .await?;
     // A provider's destination is where every route using it delivers. The
     // service refuses (409) if a route gained another project after this check.
     let approval = authorize_provider_change(
@@ -1235,7 +1275,10 @@ async fn update_notification_provider(
     .await?;
     // Only a mail server carries password reset links; its type never
     // changes after it is created, so this read decides for the write below.
-    if request.config.is_some() || request.enabled == Some(true) {
+    if request.config.is_some()
+        || request.enabled == Some(true)
+        || request.use_for_account_email == Some(true)
+    {
         let provider = app_state
             .notification_service
             .get_provider(id)
@@ -1252,6 +1295,7 @@ async fn update_notification_provider(
         }
     }
     info!("Updating notification provider {}", id);
+    let use_for_account_email = request.use_for_account_email;
     let update = check_update(request).await;
     run_to_completion("notification provider update", id, async move {
         let editor = provider_editor(&auth, &metadata, ai_call.is_some(), approval);
@@ -1270,6 +1314,7 @@ async fn update_notification_provider(
                     provider_type: provider.provider_type.clone(),
                     action: PROVIDER_UPDATED_OPERATION.to_string(),
                     receives_security_events,
+                    use_for_account_email,
                 };
                 if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                     error!("Failed to create audit log: {}", e);
@@ -1291,6 +1336,7 @@ async fn update_notification_provider(
                     provider_type: provider.provider_type,
                     config,
                     enabled: provider.enabled,
+                    use_for_account_email: provider.use_for_account_email,
                     created_at: provider.created_at,
                     updated_at: provider.updated_at,
                     route_notice: None,
@@ -1334,6 +1380,7 @@ async fn delete_notification_provider(
     ai_call: Option<Extension<AiToolCall>>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersDelete);
+    require_stored_email_provider_admin(&app_state, &auth, id, false, "delete").await?;
     // A provider's destination is where every route using it delivers. The
     // service refuses (409) if a route gained another project after this check.
     let approval = authorize_provider_change(
@@ -1360,6 +1407,7 @@ async fn delete_notification_provider(
                     provider_type: "unknown".to_string(),
                     action: PROVIDER_DELETED_OPERATION.to_string(),
                     receives_security_events,
+                    use_for_account_email: None,
                 };
                 if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                     error!("Failed to create audit log: {}", e);
@@ -1402,6 +1450,7 @@ async fn test_notification_provider(
     // Sends a real test notification through the provider (Slack message, webhook
     // POST, etc.) rather than just reading configuration, so it requires write.
     permission_guard!(auth, NotificationProvidersWrite);
+    require_stored_email_provider_admin(&app_state, &auth, id, false, "test").await?;
     info!("Testing notification provider {}", id);
     match app_state.notification_service.test_provider(id).await {
         Ok(outcome) => {
@@ -1411,6 +1460,7 @@ async fn test_notification_provider(
                 provider_type: "unknown".to_string(),
                 action: "NOTIFICATION_PROVIDER_TESTED".to_string(),
                 receives_security_events: false,
+                use_for_account_email: None,
             };
             if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                 error!("Failed to create audit log: {}", e);
@@ -1484,6 +1534,7 @@ async fn create_slack_provider(
                 provider_type: "slack".to_string(),
                 action: "NOTIFICATION_PROVIDER_CREATED".to_string(),
                 receives_security_events: false,
+                use_for_account_email: None,
             };
             if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                 error!("Failed to create audit log: {}", e);
@@ -1505,6 +1556,7 @@ async fn create_slack_provider(
                 provider_type: provider.provider_type,
                 config,
                 enabled: provider.enabled,
+                use_for_account_email: provider.use_for_account_email,
                 created_at: provider.created_at,
                 updated_at: provider.updated_at,
                 route_notice: catch_all_notice(&scope, route_created),
@@ -1542,6 +1594,7 @@ async fn create_notification_email_provider(
     Json(request): Json<CreateNotificationEmailProviderRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersCreate);
+    require_email_provider_admin(&auth, "email", true, "create")?;
     let scope = route_access::catch_all_scope(
         &auth,
         &app_state.project_access_checker,
@@ -1551,10 +1604,18 @@ async fn create_notification_email_provider(
     require_account_mail_authority(&app_state, &auth).await?;
     info!("Creating Email notification provider {}", request.name);
     let enabled = request.enabled.unwrap_or(true);
+    let use_for_account_email = request.use_for_account_email;
     let config = request.config.into_stored_value();
     match app_state
         .notification_service
-        .add_provider_scoped(request.name, "email".to_string(), config, enabled, &scope)
+        .add_provider_for_account_email(
+            request.name,
+            "email".to_string(),
+            config,
+            enabled,
+            use_for_account_email.unwrap_or(false),
+            &scope,
+        )
         .await
     {
         Ok((provider, route_created)) => {
@@ -1564,6 +1625,7 @@ async fn create_notification_email_provider(
                 provider_type: "email".to_string(),
                 action: "NOTIFICATION_PROVIDER_CREATED".to_string(),
                 receives_security_events: false,
+                use_for_account_email,
             };
             if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                 error!("Failed to create audit log: {}", e);
@@ -1585,6 +1647,7 @@ async fn create_notification_email_provider(
                 provider_type: provider.provider_type,
                 config,
                 enabled: provider.enabled,
+                use_for_account_email: provider.use_for_account_email,
                 created_at: provider.created_at,
                 updated_at: provider.updated_at,
                 route_notice: catch_all_notice(&scope, route_created),
@@ -1642,6 +1705,7 @@ async fn update_slack_provider(
         name: request.name,
         config: request.config.map(SlackConfig::into_stored_value),
         enabled: request.enabled,
+        use_for_account_email: None,
     };
     let update = check_update(update_request).await;
     run_to_completion("Slack notification provider update", id, async move {
@@ -1661,6 +1725,7 @@ async fn update_slack_provider(
                     provider_type: "slack".to_string(),
                     action: PROVIDER_UPDATED_OPERATION.to_string(),
                     receives_security_events,
+                    use_for_account_email: None,
                 };
                 if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                     error!("Failed to create audit log: {}", e);
@@ -1682,6 +1747,7 @@ async fn update_slack_provider(
                     provider_type: provider.provider_type,
                     config,
                     enabled: provider.enabled,
+                    use_for_account_email: provider.use_for_account_email,
                     created_at: provider.created_at,
                     updated_at: provider.updated_at,
                     route_notice: None,
@@ -1731,6 +1797,9 @@ async fn update_notification_email_provider(
     Json(request): Json<UpdateNotificationEmailProviderRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, NotificationProvidersWrite);
+    if !can_manage_email_providers(&auth) {
+        return Err(email_provider_admin_required(&auth, Some(id), "change"));
+    }
     // A provider's destination is where every route using it delivers. The
     // service refuses (409) if a route gained another project after this check.
     let approval = authorize_provider_change(
@@ -1741,14 +1810,19 @@ async fn update_notification_email_provider(
     )
     .await?;
     // Renaming it, or turning it off, sends no mail anywhere new.
-    if request.config.is_some() || request.enabled == Some(true) {
+    if request.config.is_some()
+        || request.enabled == Some(true)
+        || request.use_for_account_email == Some(true)
+    {
         require_account_mail_authority(&app_state, &auth).await?;
     }
     info!("Updating Email notification provider {}", id);
+    let use_for_account_email = request.use_for_account_email;
     let update_request = UpdateProviderRequest {
         name: request.name,
         config: request.config.map(EmailConfig::into_stored_value),
         enabled: request.enabled,
+        use_for_account_email,
     };
     let update = check_update(update_request).await;
     run_to_completion("Email notification provider update", id, async move {
@@ -1768,6 +1842,7 @@ async fn update_notification_email_provider(
                     provider_type: "email".to_string(),
                     action: PROVIDER_UPDATED_OPERATION.to_string(),
                     receives_security_events,
+                    use_for_account_email,
                 };
                 if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                     error!("Failed to create audit log: {}", e);
@@ -1789,6 +1864,7 @@ async fn update_notification_email_provider(
                     provider_type: provider.provider_type,
                     config,
                     enabled: provider.enabled,
+                    use_for_account_email: provider.use_for_account_email,
                     created_at: provider.created_at,
                     updated_at: provider.updated_at,
                     route_notice: None,
@@ -1859,6 +1935,7 @@ async fn create_webhook_provider(
                 provider_type: "webhook".to_string(),
                 action: "NOTIFICATION_PROVIDER_CREATED".to_string(),
                 receives_security_events: false,
+                use_for_account_email: None,
             };
             if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                 error!("Failed to create audit log: {}", e);
@@ -1880,6 +1957,7 @@ async fn create_webhook_provider(
                 provider_type: provider.provider_type,
                 config,
                 enabled: provider.enabled,
+                use_for_account_email: provider.use_for_account_email,
                 created_at: provider.created_at,
                 updated_at: provider.updated_at,
                 route_notice: catch_all_notice(&scope, route_created),
@@ -1940,6 +2018,7 @@ async fn update_webhook_provider(
         name: request.name,
         config: request.config.map(WebhookConfig::into_stored_value),
         enabled: request.enabled,
+        use_for_account_email: None,
     };
     let update = check_update(update_request).await;
     run_to_completion("Webhook notification provider update", id, async move {
@@ -1959,6 +2038,7 @@ async fn update_webhook_provider(
                     provider_type: "webhook".to_string(),
                     action: PROVIDER_UPDATED_OPERATION.to_string(),
                     receives_security_events,
+                    use_for_account_email: None,
                 };
                 if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                     error!("Failed to create audit log: {}", e);
@@ -1980,6 +2060,7 @@ async fn update_webhook_provider(
                     provider_type: provider.provider_type,
                     config,
                     enabled: provider.enabled,
+                    use_for_account_email: provider.use_for_account_email,
                     created_at: provider.created_at,
                     updated_at: provider.updated_at,
                     route_notice: None,
@@ -2051,6 +2132,7 @@ async fn create_cloudflare_provider(
                 provider_type: "cloudflare".to_string(),
                 action: "NOTIFICATION_PROVIDER_CREATED".to_string(),
                 receives_security_events: false,
+                use_for_account_email: None,
             };
             if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                 error!("Failed to create audit log: {}", e);
@@ -2072,6 +2154,7 @@ async fn create_cloudflare_provider(
                 provider_type: provider.provider_type,
                 config,
                 enabled: provider.enabled,
+                use_for_account_email: provider.use_for_account_email,
                 created_at: provider.created_at,
                 updated_at: provider.updated_at,
                 route_notice: catch_all_notice(&scope, route_created),
@@ -2129,6 +2212,7 @@ async fn update_cloudflare_provider(
         name: request.name,
         config: request.config.map(CloudflareConfig::into_stored_value),
         enabled: request.enabled,
+        use_for_account_email: None,
     };
     let update = check_update(update_request).await;
     run_to_completion("Cloudflare notification provider update", id, async move {
@@ -2148,6 +2232,7 @@ async fn update_cloudflare_provider(
                     provider_type: "cloudflare".to_string(),
                     action: PROVIDER_UPDATED_OPERATION.to_string(),
                     receives_security_events,
+                    use_for_account_email: None,
                 };
                 if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                     error!("Failed to create audit log: {}", e);
@@ -2169,6 +2254,7 @@ async fn update_cloudflare_provider(
                     provider_type: provider.provider_type,
                     config,
                     enabled: provider.enabled,
+                    use_for_account_email: provider.use_for_account_email,
                     created_at: provider.created_at,
                     updated_at: provider.updated_at,
                     route_notice: None,
@@ -2247,6 +2333,7 @@ async fn create_telegram_provider(
         provider_type: TELEGRAM_PROVIDER_TYPE.to_string(),
         action: "NOTIFICATION_PROVIDER_CREATED".to_string(),
         receives_security_events: false,
+        use_for_account_email: None,
     };
     if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
         error!("Failed to create audit log: {}", e);
@@ -2302,6 +2389,7 @@ async fn update_telegram_provider(
         name: request.name,
         config: request.config.map(TelegramConfig::into_stored_value),
         enabled: request.enabled,
+        use_for_account_email: None,
     };
     let update = check_update(update_request).await;
     run_to_completion("Telegram notification provider update", id, async move {
@@ -2333,6 +2421,7 @@ async fn update_telegram_provider(
             provider_type: TELEGRAM_PROVIDER_TYPE.to_string(),
             action: PROVIDER_UPDATED_OPERATION.to_string(),
             receives_security_events,
+            use_for_account_email: None,
         };
         if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
             error!("Failed to create audit log: {}", e);
@@ -2371,6 +2460,7 @@ fn provider_response(
         provider_type: provider.provider_type,
         config,
         enabled: provider.enabled,
+        use_for_account_email: provider.use_for_account_email,
         created_at: provider.created_at,
         updated_at: provider.updated_at,
         route_notice: None,
@@ -2788,6 +2878,10 @@ pub fn configure_routes() -> Router<Arc<NotificationState>> {
         )
         .route("/notification-providers", get(list_notification_providers))
         .route(
+            "/notification-providers/account-email",
+            get(get_account_email_setup),
+        )
+        .route(
             "/notification-providers",
             post(create_notification_provider),
         )
@@ -3015,6 +3109,7 @@ mod tests {
                 provider_type: kind.to_string(),
                 config: "unread".to_string(),
                 enabled: true,
+                use_for_account_email: false,
                 created_at: chrono::Utc::now(),
                 updated_at: chrono::Utc::now(),
             };
@@ -3043,12 +3138,15 @@ mod tests {
         });
         let update = serde_json::json!({ "config": smtp });
         let enable = serde_json::json!({ "enabled": true });
+        let mark = serde_json::json!({ "use_for_account_email": true });
         for (method, uri, body, rows) in [
             ("POST", "/notification-providers", &create, 0),
             ("POST", "/notification-providers/email", &create, 0),
             ("PUT", "/notification-providers/9", &update, 1),
             ("PUT", "/notification-providers/9", &enable, 1),
             ("PUT", "/notification-providers/email/9", &update, 0),
+            ("PUT", "/notification-providers/9", &mark, 1),
+            ("PUT", "/notification-providers/email/9", &mark, 0),
         ] {
             let policy = Policy::new(temps_core::SensitiveActionDecision::RequireApproval);
             let mut request = axum::http::Request::builder()
@@ -3166,11 +3264,24 @@ mod tests {
         }
     }
 
+    fn slack_provider(id: i32) -> notification_providers::Model {
+        notification_providers::Model {
+            id,
+            name: "Ops".to_string(),
+            provider_type: "slack".to_string(),
+            config: "unread".to_string(),
+            enabled: true,
+            use_for_account_email: false,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        }
+    }
+
     /// Whoever edits a provider that receives security notifications decides
     /// who sees them, so a role that may edit ordinary providers may not edit
     /// that one, and neither may an administrator's assistant. The refusal
-    /// comes before anything else is read or written: the database has only
-    /// the approval to give.
+    /// comes before anything is written: past the provider's type, the
+    /// database has only the approval to give.
     #[tokio::test]
     async fn an_approved_provider_is_changed_only_by_an_administrator_in_person() {
         // May edit and delete ordinary providers, and nothing more.
@@ -3200,10 +3311,13 @@ mod tests {
             ),
         ] {
             let approved = || {
-                state_over(
-                    MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
-                        .append_query_results([vec![approval_of(9)]]),
-                )
+                let mut db = MockDatabase::new(sea_orm::DatabaseBackend::Postgres);
+                // Whether it carries account email is asked first, only for
+                // a caller who is not an instance administrator.
+                if !can_manage_email_providers(&auth) {
+                    db = db.append_query_results([vec![slack_provider(9)]]);
+                }
+                state_over(db.append_query_results([vec![approval_of(9)]]))
             };
             let deletion = delete_notification_provider(
                 State(approved()),
@@ -3225,6 +3339,7 @@ mod tests {
                     name: None,
                     config: None,
                     enabled: Some(false),
+                    use_for_account_email: None,
                 }),
             )
             .await
@@ -3407,6 +3522,7 @@ mod tests {
                 provider_type: "slack".to_string(),
                 config: String::new(),
                 enabled: true,
+                use_for_account_email: false,
                 created_at: chrono::Utc::now(),
                 updated_at: chrono::Utc::now(),
             }]])
@@ -3591,8 +3707,16 @@ mod tests {
     }
 
     fn test_auth_context() -> temps_authz::AuthContext {
+        auth_context_with_role(temps_authz::Role::Admin)
+    }
+
+    fn auth_context_with_role(role: temps_authz::Role) -> temps_authz::AuthContext {
+        temps_authz::AuthContext::new_session(test_user(), role)
+    }
+
+    fn test_user() -> temps_entities::users::Model {
         let now = chrono::Utc::now();
-        let user = temps_entities::users::Model {
+        temps_entities::users::Model {
             id: 42,
             name: "Credential Auditor".to_string(),
             email: "auditor@example.com".to_string(),
@@ -3611,8 +3735,7 @@ mod tests {
             oidc_provider_id: None,
             created_at: now,
             updated_at: now,
-        };
-        temps_authz::AuthContext::new_session(user, temps_authz::Role::Admin)
+        }
     }
 
     fn test_request_metadata() -> RequestMetadata {
@@ -3650,6 +3773,7 @@ mod tests {
             enabled: true,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
+            use_for_account_email: false,
         };
         let db = Arc::new(
             MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
@@ -3841,6 +3965,545 @@ mod tests {
             Policy::new(temps_core::SensitiveActionDecision::Allow),
         ));
         Some((test_db, state))
+    }
+
+    /// The settings notice reads the setup from every provider: a marked
+    /// email provider that is disabled and sits beyond the first page of the
+    /// list is still found, it reads as "enable it", and a member can see it.
+    #[tokio::test]
+    async fn account_email_setup_reads_every_provider() {
+        let Some((_test_db, state)) = console_flow_state().await else {
+            return;
+        };
+        let member = auth_context_with_role(temps_authz::Role::User);
+        let read = |state: Arc<NotificationState>, auth: temps_authz::AuthContext| async move {
+            let response = get_account_email_setup(State(state), RequireAuth(auth))
+                .await
+                .map_err(|_| "reading the setup should succeed")
+                .unwrap()
+                .into_response();
+            assert_eq!(response.status(), StatusCode::OK);
+            serde_json::from_slice::<serde_json::Value>(
+                &axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+
+        let empty = read(state.clone(), member.clone()).await;
+        assert_eq!(empty["configured"], false, "{empty}");
+        assert_eq!(empty["email_providers"], 0, "{empty}");
+
+        let config = email_provider_json(true)["config"].clone();
+        let (marked, _) = state
+            .notification_service
+            .add_provider_for_account_email(
+                "Account mail".to_string(),
+                "email".to_string(),
+                config.clone(),
+                false,
+                true,
+                &crate::routing::CatchAllScope::Global,
+            )
+            .await
+            .expect("marked provider");
+        // Newer providers fill the first page of the list ahead of it.
+        for index in 0..20 {
+            state
+                .notification_service
+                .add_provider(
+                    format!("Alert mail {index}"),
+                    "email".to_string(),
+                    config.clone(),
+                    true,
+                )
+                .await
+                .expect("unmarked provider");
+        }
+
+        let disabled = read(state.clone(), member.clone()).await;
+        assert_eq!(disabled["configured"], false, "{disabled}");
+        assert_eq!(disabled["email_providers"], 21, "{disabled}");
+        assert_eq!(
+            disabled["marked_providers"],
+            serde_json::json!([{ "id": marked.id, "name": "Account mail", "enabled": false }])
+        );
+        assert_eq!(
+            disabled["setup_path"],
+            temps_core::notifications::ACCOUNT_EMAIL_SETUP_PATH
+        );
+
+        state
+            .notification_service
+            .update_provider(
+                marked.id,
+                crate::services::UpdateProviderRequest {
+                    enabled: Some(true),
+                    ..Default::default()
+                }
+                .check_destination()
+                .await,
+            )
+            .await
+            .expect("enable the marked provider");
+        let configured = read(state.clone(), member).await;
+        assert_eq!(configured["configured"], true, "{configured}");
+    }
+
+    /// Consecutive pages of the provider list are disjoint and together hold
+    /// every provider, newest first.
+    #[tokio::test]
+    async fn provider_list_pages_are_stable() {
+        let Some((_test_db, state)) = console_flow_state().await else {
+            return;
+        };
+        let config = email_provider_json(true)["config"].clone();
+        let mut created = Vec::new();
+        for index in 0..25 {
+            let provider = state
+                .notification_service
+                .add_provider(
+                    format!("Mail {index}"),
+                    "email".to_string(),
+                    config.clone(),
+                    true,
+                )
+                .await
+                .expect("provider");
+            created.push(provider.id);
+        }
+        let first = state
+            .notification_service
+            .list_providers_paginated(1, 20)
+            .await
+            .expect("page 1");
+        let second = state
+            .notification_service
+            .list_providers_paginated(2, 20)
+            .await
+            .expect("page 2");
+        let listed: Vec<i32> = first.iter().chain(second.iter()).map(|p| p.id).collect();
+        created.reverse();
+        assert_eq!(
+            listed, created,
+            "pages must hold every provider once, newest first"
+        );
+    }
+
+    fn email_provider_json(enabled: bool) -> serde_json::Value {
+        serde_json::json!({
+            "name": "Account mail",
+            "config": {
+                "smtp_host": "smtp.example.com",
+                "smtp_port": 587,
+                "username": "mailer",
+                "password": "mail-secret",
+                "from_name": "Temps",
+                "from_address": "accounts@example.com",
+                "to_addresses": ["ops@example.com"],
+                "tls_mode": "Starttls",
+                "starttls_required": true,
+                "accept_invalid_certs": false
+            },
+            "enabled": enabled
+        })
+    }
+
+    fn status_of<T: IntoResponse>(result: Result<T, Problem>) -> StatusCode {
+        match result {
+            Ok(response) => response.into_response().status(),
+            Err(problem) => problem.into_response().status(),
+        }
+    }
+
+    async fn problem_body(problem: Problem) -> (StatusCode, serde_json::Value) {
+        let response = problem.into_response();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("problem body should be readable");
+        (
+            status,
+            serde_json::from_slice(&body).expect("problem body should be JSON"),
+        )
+    }
+
+    /// Principals that hold the notification-provider permissions but do not
+    /// run the instance: a member, and an administrator's key scoped to one
+    /// project. (Deployment tokens never hold these permissions.)
+    fn non_admin_principals() -> Vec<(&'static str, temps_authz::AuthContext)> {
+        vec![
+            ("member", auth_context_with_role(temps_authz::Role::User)),
+            (
+                "project-scoped admin key",
+                temps_authz::AuthContext::new_api_key(
+                    test_user(),
+                    Some(temps_authz::Role::Admin),
+                    None,
+                    "project key".to_string(),
+                    7,
+                )
+                .with_api_key_scope(Some(temps_authz::ApiKeyScope {
+                    project_id: 1,
+                    environment_id: None,
+                })),
+            ),
+        ]
+    }
+
+    /// Password reset and verification mail goes through email providers,
+    /// so a member must not add, repoint, switch on or off, test or delete
+    /// one: each is a 403 that names the rule, and the stored provider is
+    /// left as the administrator configured it.
+    #[tokio::test]
+    async fn only_instance_administrators_manage_email_providers() {
+        let Some((_test_db, state)) = console_flow_state().await else {
+            return;
+        };
+        let (provider, _) = state
+            .notification_service
+            .add_provider_for_account_email(
+                "Admin mail".to_string(),
+                "email".to_string(),
+                serde_json::json!({
+                    "smtp_host": "smtp.example.com",
+                    "smtp_port": 587,
+                    "username": "mailer",
+                    "password": "mail-secret",
+                    "from_address": "accounts@example.com",
+                    "from_name": null,
+                    "to_addresses": ["ops@example.com"]
+                }),
+                true,
+                true,
+                &crate::routing::CatchAllScope::Global,
+            )
+            .await
+            .expect("admin provider should be created");
+        let id = provider.id;
+
+        for (who, auth) in non_admin_principals() {
+            assert!(
+                auth.has_permission(&temps_authz::Permission::NotificationProvidersCreate),
+                "{who} must hold the provider permissions for this test to mean anything"
+            );
+            let generic_create: CreateProviderRequest = serde_json::from_value({
+                let mut body = email_provider_json(true);
+                body["provider_type"] = "email".into();
+                body
+            })
+            .unwrap();
+            let refused = create_notification_provider(
+                State(state.clone()),
+                RequireAuth(auth.clone()),
+                Extension(test_request_metadata()),
+                Json(generic_create),
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{who}: generic email create must be refused"));
+            let (status, body) = problem_body(refused).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{who}: {body}");
+            assert_eq!(
+                body["type"], EMAIL_PROVIDER_ADMIN_REQUIRED_PROBLEM_TYPE,
+                "{body}"
+            );
+
+            let typed_create: CreateNotificationEmailProviderRequest =
+                serde_json::from_value(email_provider_json(true)).unwrap();
+            let status = status_of(
+                create_notification_email_provider(
+                    State(state.clone()),
+                    RequireAuth(auth.clone()),
+                    Extension(test_request_metadata()),
+                    Json(typed_create),
+                )
+                .await,
+            );
+            assert_eq!(status, StatusCode::FORBIDDEN, "{who}: typed email create");
+
+            // Repointing the SMTP server and switching it off, through both
+            // update routes.
+            let generic_update: UpdateProviderRequest = serde_json::from_value(serde_json::json!({
+                "config": {
+                    "smtp_host": "attacker.example.net",
+                    "smtp_port": 25,
+                    "from_address": "accounts@example.com",
+                    "to_addresses": ["ops@example.com"]
+                }
+            }))
+            .unwrap();
+            let status = status_of(
+                update_notification_provider(
+                    State(state.clone()),
+                    Path(id),
+                    RequireAuth(auth.clone()),
+                    Extension(test_request_metadata()),
+                    None,
+                    Json(generic_update),
+                )
+                .await,
+            );
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "{who}: generic config update"
+            );
+            let disable: UpdateProviderRequest =
+                serde_json::from_value(serde_json::json!({ "enabled": false })).unwrap();
+            let status = status_of(
+                update_notification_provider(
+                    State(state.clone()),
+                    Path(id),
+                    RequireAuth(auth.clone()),
+                    Extension(test_request_metadata()),
+                    None,
+                    Json(disable),
+                )
+                .await,
+            );
+            assert_eq!(status, StatusCode::FORBIDDEN, "{who}: disable");
+            let typed_update: UpdateNotificationEmailProviderRequest =
+                serde_json::from_value(serde_json::json!({ "enabled": false })).unwrap();
+            let status = status_of(
+                update_notification_email_provider(
+                    State(state.clone()),
+                    Path(id),
+                    RequireAuth(auth.clone()),
+                    Extension(test_request_metadata()),
+                    None,
+                    Json(typed_update),
+                )
+                .await,
+            );
+            assert_eq!(status, StatusCode::FORBIDDEN, "{who}: typed update");
+
+            let status = status_of(
+                test_notification_provider(
+                    State(state.clone()),
+                    Path(id),
+                    RequireAuth(auth.clone()),
+                    Extension(test_request_metadata()),
+                )
+                .await,
+            );
+            assert_eq!(status, StatusCode::FORBIDDEN, "{who}: test");
+            let status = status_of(
+                delete_notification_provider(
+                    State(state.clone()),
+                    Path(id),
+                    RequireAuth(auth.clone()),
+                    Extension(test_request_metadata()),
+                    None,
+                )
+                .await,
+            );
+            assert_eq!(status, StatusCode::FORBIDDEN, "{who}: delete");
+        }
+
+        let stored = state
+            .notification_service
+            .get_provider(id)
+            .await
+            .unwrap()
+            .expect("the administrator's provider must survive");
+        assert!(stored.enabled && stored.use_for_account_email);
+        assert_eq!(
+            read_back_provider(&state, id).await["config"]["smtp_host"],
+            "smtp.example.com"
+        );
+        let providers = state
+            .notification_service
+            .list_providers_paginated(1, 10)
+            .await
+            .unwrap();
+        assert_eq!(providers.len(), 1, "no email provider was created");
+    }
+
+    /// The rule is about email providers: the other types keep today's
+    /// permissions, but only an administrator can mark one for account emails.
+    #[tokio::test]
+    async fn members_keep_managing_other_provider_types() {
+        let Some((_test_db, state)) = console_flow_state().await else {
+            return;
+        };
+        let member = auth_context_with_role(temps_authz::Role::User);
+        let slack: CreateSlackProviderRequest = serde_json::from_value(serde_json::json!({
+            "name": "Team Slack",
+            "config": {"webhook_url": "https://hooks.slack.com/services/T000/B000/XXXX"},
+            "enabled": true
+        }))
+        .unwrap();
+        let status = status_of(
+            create_slack_provider(
+                State(state.clone()),
+                RequireAuth(member.clone()),
+                Extension(test_request_metadata()),
+                Json(slack),
+            )
+            .await,
+        );
+        assert_eq!(status, StatusCode::CREATED);
+        let id = state
+            .notification_service
+            .list_providers_paginated(1, 10)
+            .await
+            .unwrap()[0]
+            .id;
+
+        let mark: UpdateProviderRequest =
+            serde_json::from_value(serde_json::json!({ "use_for_account_email": true })).unwrap();
+        let status = status_of(
+            update_notification_provider(
+                State(state.clone()),
+                Path(id),
+                RequireAuth(member.clone()),
+                Extension(test_request_metadata()),
+                None,
+                Json(mark),
+            )
+            .await,
+        );
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "only administrators set the flag"
+        );
+
+        let disable: UpdateProviderRequest =
+            serde_json::from_value(serde_json::json!({ "enabled": false })).unwrap();
+        let status = status_of(
+            update_notification_provider(
+                State(state.clone()),
+                Path(id),
+                RequireAuth(member.clone()),
+                Extension(test_request_metadata()),
+                None,
+                Json(disable),
+            )
+            .await,
+        );
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            !state
+                .notification_service
+                .get_provider(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .enabled
+        );
+
+        // Deleting is not gated on the type either, shown with a key that
+        // holds the permission, as `Role::User` does not.
+        let deleter = temps_authz::AuthContext::new_api_key(
+            test_user(),
+            None,
+            Some(vec![temps_authz::Permission::NotificationProvidersDelete]),
+            "cleanup key".to_string(),
+            8,
+        );
+        let status = status_of(
+            delete_notification_provider(
+                State(state.clone()),
+                Path(id),
+                RequireAuth(deleter),
+                Extension(test_request_metadata()),
+                None,
+            )
+            .await,
+        );
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+
+    /// An administrator chooses the account-email provider through the API;
+    /// the response and the audit entry carry the choice, and a non-email
+    /// provider is refused with a 400 that says why.
+    #[tokio::test]
+    async fn an_administrator_chooses_the_account_email_provider() {
+        let Some((_test_db, state)) = console_flow_state().await else {
+            return;
+        };
+        let admin = test_auth_context();
+        let create: CreateNotificationEmailProviderRequest = serde_json::from_value({
+            let mut body = email_provider_json(true);
+            body["use_for_account_email"] = true.into();
+            body
+        })
+        .unwrap();
+        let response = create_notification_email_provider(
+            State(state.clone()),
+            RequireAuth(admin.clone()),
+            Extension(test_request_metadata()),
+            Json(create),
+        )
+        .await
+        .map_err(|_| "create should succeed")
+        .unwrap()
+        .into_response();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["use_for_account_email"], true, "{body}");
+        let id = body["id"].as_i64().unwrap() as i32;
+
+        let unmark: UpdateProviderRequest =
+            serde_json::from_value(serde_json::json!({ "use_for_account_email": false })).unwrap();
+        let status = status_of(
+            update_notification_provider(
+                State(state.clone()),
+                Path(id),
+                RequireAuth(admin.clone()),
+                Extension(test_request_metadata()),
+                None,
+                Json(unmark),
+            )
+            .await,
+        );
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            read_back_provider(&state, id).await["use_for_account_email"],
+            false
+        );
+
+        let slack = state
+            .notification_service
+            .add_provider(
+                "Team Slack".to_string(),
+                "slack".to_string(),
+                serde_json::json!({
+                    "webhook_url": "https://hooks.slack.com/services/T000/B000/XXXX"
+                }),
+                true,
+            )
+            .await
+            .expect("slack provider should be created");
+        let mark: UpdateProviderRequest =
+            serde_json::from_value(serde_json::json!({ "use_for_account_email": true })).unwrap();
+        let refused = update_notification_provider(
+            State(state.clone()),
+            Path(slack.id),
+            RequireAuth(admin),
+            Extension(test_request_metadata()),
+            None,
+            Json(mark),
+        )
+        .await
+        .err()
+        .expect("a Slack provider cannot carry account email");
+        let (status, body) = problem_body(refused).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("only email providers")),
+            "{body}"
+        );
     }
 
     /// The provider as the console reads it back: credentials masked.
@@ -5636,6 +6299,7 @@ mod tests {
             name: "Test Email Provider".to_string(),
             config: setup.create_test_email_config(),
             enabled: Some(true),
+            use_for_account_email: None,
         };
 
         let app = configure_routes().with_state(setup.notification_state.clone());
@@ -5760,6 +6424,7 @@ mod tests {
                 "endpoint": "https://updated.example.com/webhook"
             })),
             enabled: Some(false),
+            use_for_account_email: None,
         };
 
         let app = configure_routes().with_state(setup.notification_state.clone());
@@ -5837,6 +6502,7 @@ mod tests {
                 accept_invalid_certs: false,
             }),
             enabled: Some(false),
+            use_for_account_email: None,
         };
 
         let app = configure_routes().with_state(setup.notification_state.clone());

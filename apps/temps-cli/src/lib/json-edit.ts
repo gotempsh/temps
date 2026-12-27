@@ -12,6 +12,7 @@
  * `path:=value` forces a string (`version:=1.10` keeps the text).
  */
 
+import { createReadStream } from 'node:fs'
 import { ValidationError } from '../utils/errors.js'
 
 /** Largest JSON document read from a file or stdin. Request bodies are capped well below this. */
@@ -118,17 +119,11 @@ async function readBounded(chunks: AsyncIterable<Uint8Array | string>, tooLarge:
   return Buffer.concat(buffers).toString('utf8')
 }
 
-/**
- * A file's text, refusing one over MAX_JSON_INPUT_BYTES without reading it:
- * a regular file by its size, a pipe or device (no size) by streaming.
- */
+/** A file's text, refusing one over MAX_JSON_INPUT_BYTES once that much is read. */
 async function readFileBounded(source: string, what: string): Promise<string> {
   const tooLarge = () => `${what} in ${source} is larger than ${MAX_JSON_INPUT_BYTES} bytes`
-  const file = Bun.file(source)
   try {
-    if (file.size > MAX_JSON_INPUT_BYTES) throw new ValidationError(tooLarge())
-    // Bun's ReadableStream is async-iterable at runtime; the DOM typings omit it.
-    return await readBounded(file.stream() as unknown as AsyncIterable<Uint8Array>, tooLarge)
+    return await readBounded(createReadStream(source), tooLarge)
   } catch (err) {
     if (err instanceof ValidationError) throw err
     throw new ValidationError(`Could not read ${what} from ${source}: ${(err as Error).message}`)

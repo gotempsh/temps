@@ -66,6 +66,10 @@ split_commits = false
 commit_preprocessors = [
   # Replace issue numbers
   { pattern = '\((\w+\s)?#([0-9]+)\)', replace = "([#${2}](https://github.com/gotempsh/temps/issues/${2}))" },
+  # A subject on `main` cannot be edited, so one that would mislead an operator
+  # is corrected here. #2717 reads as if Vault replaced the installation's own
+  # key, whose file and backup are still needed.
+  { pattern = '^feat\(core\): keep the key that protects secrets in HashiCorp Vault', replace = "feat(core): let a key in HashiCorp Vault also protect a new installation's data keys (`encryption_key` and its backup are still required)" },
 ]
 # regex for parsing and grouping commits
 commit_parsers = [

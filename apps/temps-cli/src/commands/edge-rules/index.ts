@@ -8,6 +8,7 @@
 import type { Command } from 'commander'
 import { requireAuth } from '../../config/store.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
+import { readTextFile, saveFile } from '../../lib/files.js'
 import {
   createEdgeRule,
   deleteEdgeRule,
@@ -62,9 +63,9 @@ async function connect(): Promise<void> {
 }
 
 async function readFile(path: string): Promise<string> {
-  const file = Bun.file(path)
-  if (!(await file.exists())) throw new Error(`File not found: ${path}`)
-  return file.text()
+  const text = await readTextFile(path)
+  if (text === undefined) throw new Error(`File not found: ${path}`)
+  return text
 }
 
 async function fetchList(projectId: number): Promise<EdgeRuleListResponse> {
@@ -497,7 +498,7 @@ async function exportAction(options: ProjectOptions & { output?: string }): Prom
   const file = { rules: list.rules.map((r) => toSpec(saved(r))) }
   const text = `${JSON.stringify(file, null, 2)}\n`
   if (options.output) {
-    await Bun.write(options.output, text)
+    await saveFile(options.output, text)
     success(`Wrote ${file.rules.length} rules to ${options.output}`)
   } else {
     process.stdout.write(text)

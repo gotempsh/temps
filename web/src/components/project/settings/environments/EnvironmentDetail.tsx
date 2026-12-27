@@ -30,6 +30,7 @@ import { EnvironmentContainerExecCard } from './EnvironmentContainerExecCard'
 import { EnvironmentEgressCard } from './EnvironmentEgressCard'
 import { EnvironmentImageSourceCard } from './EnvironmentImageSourceCard'
 import { EnvironmentIngressCard } from './EnvironmentIngressCard'
+import { EnvironmentPostgresLoginCard } from './EnvironmentPostgresLoginCard'
 import { EnvironmentVolumesCard } from './EnvironmentVolumesCard'
 import { PurgeAssetCacheCard } from './PurgeAssetCacheCard'
 import { InternalAccessCard } from '../InternalAccessCard'
@@ -349,6 +350,12 @@ export function EnvironmentDetail({
 
       <CredentialDeliveryCard
         key={`credential-delivery:${environment.id}`}
+        projectId={project.id}
+        environmentId={environment.id}
+      />
+
+      <EnvironmentPostgresLoginCard
+        key={`postgres-login:${environment.id}`}
         projectId={project.id}
         environmentId={environment.id}
       />

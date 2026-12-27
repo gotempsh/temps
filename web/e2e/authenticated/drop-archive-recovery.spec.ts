@@ -3,6 +3,7 @@
 
 import { expect, test } from '@playwright/test'
 import { strToU8, zipSync } from 'fflate'
+import { pageAlert } from '../fixtures'
 
 const validArchive = {
   name: 'project.zip',
@@ -59,7 +60,7 @@ for (const rejection of [
       mimeType: 'application/zip',
       buffer: Buffer.from('This is plain text, not a ZIP archive'),
     })
-    const feedback = page.getByRole('alert')
+    const feedback = pageAlert(page)
     await expect(feedback).toContainText('Invalid ZIP archive')
     await expect(feedback).toContainText(rejection.instruction)
     await expect(feedback).toContainText(
@@ -105,7 +106,7 @@ test('temporary inspection failures retain a working retry on the same archive',
   })
   await page.goto('/drop')
   await page.getByLabel('Project archive or HTML').setInputFiles(validArchive)
-  await expect(page.getByRole('alert')).toContainText('Try again shortly')
+  await expect(pageAlert(page)).toContainText('Try again shortly')
   await page
     .getByRole('button', { name: 'Retry preset detection', exact: true })
     .click()

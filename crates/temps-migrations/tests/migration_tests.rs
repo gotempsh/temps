@@ -16344,7 +16344,7 @@ async fn test_environment_image_sources_is_created_checked_and_reverses() -> any
     // Why it is paused is a later column without a default or a backfill:
     // taking it away and adding it again leaves a paused source paused, for
     // no stated reason, which reads as "a person did".
-    const PAUSE_REASON: &str = "m20261225_000029_image_source_pause_reason";
+    const PAUSE_REASON: &str = "m20261226_000002_image_source_pause_reason";
     db.execute_unprepared(
         "UPDATE environment_image_sources SET paused = true, pause_reason = 'rollback' \
          WHERE environment_id = 9811",
@@ -16515,5 +16515,265 @@ async fn credential_rotated_at_round_trip(
     for table in tables {
         assert!(column_exists(db, table, "rotated_at").await?);
     }
+    Ok(())
+}
+
+/// Storing a variable's value in another encrypted form, marked as such by its
+/// transaction, is not a change of the value: no history entry, detection
+/// marker and check results kept. Anything else keeps the triggers as they
+/// were, also inside a marked transaction, and `down` restores the functions.
+#[tokio::test]
+async fn test_env_var_reencryption_is_not_a_value_change_and_reverses() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261225_000032_env_var_reencryption_triggers";
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            println!("Docker is not available, skipping test: {error}");
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    env_var_reencryption_round_trip(&db, MIGRATION).await
+}
+
+async fn env_var_reencryption_round_trip(
+    db: &DatabaseConnection,
+    migration: &str,
+) -> anyhow::Result<()> {
+    const MARK: &str = "SELECT set_config('temps.env_var_reencryption', 'on', true);";
+    // Their code, whatever its indentation.
+    let functions = || async move {
+        anyhow::Ok(
+            db.query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT string_agg(regexp_replace(prosrc, '\\s+', ' ', 'g'), '|' ORDER BY proname) \
+                        AS sources FROM pg_proc \
+                 WHERE proname IN ('record_env_var_history', \
+                                   'reschedule_http_checks_after_env_change')",
+            ))
+            .await?
+            .expect("both functions")
+            .try_get::<String>("", "sources")?,
+        )
+    };
+    // Runs `update` in its own transaction against a variable with a finished
+    // check, and reports whether it entered the history, whether the check
+    // became due, and whether detection forgot the variable.
+    let effect = |update: String| async move {
+        db.execute_unprepared(
+            "DELETE FROM env_var_history; \
+             UPDATE http_checks SET next_check_at = NOW() + INTERVAL '1 day', last_result = '{}'; \
+             DELETE FROM env_var_history; \
+             INSERT INTO env_check_detection(env_var_id, observed_updated_at) \
+             SELECT id, NOW() FROM env_vars ON CONFLICT DO NOTHING",
+        )
+        .await?;
+        db.execute_unprepared(&format!("BEGIN; {update}; COMMIT"))
+            .await?;
+        let row = db
+            .query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT EXISTS(SELECT 1 FROM env_var_history) AS recorded, \
+                        EXISTS(SELECT 1 FROM http_checks WHERE next_check_at <= NOW()) AS due, \
+                        NOT EXISTS(SELECT 1 FROM env_check_detection) AS forgotten",
+            ))
+            .await?
+            .expect("one row");
+        anyhow::Ok((
+            row.try_get::<bool>("", "recorded")?,
+            row.try_get::<bool>("", "due")?,
+            row.try_get::<bool>("", "forgotten")?,
+        ))
+    };
+    let edited = (true, true, true);
+    let untouched = (false, false, false);
+
+    let before = Migrator::migrations()
+        .iter()
+        .position(|candidate| candidate.name() == migration)
+        .unwrap_or_else(|| panic!("migration {migration} not found in Migrator"));
+    Migrator::up(db, Some(before as u32)).await?;
+    let original = functions().await?;
+    db.execute_unprepared(
+        "INSERT INTO projects (name, repo_name, repo_owner, directory, main_branch, preset, \
+                 created_at, updated_at, slug) \
+         VALUES ('shop', 'repo', 'owner', '.', 'main', 'nodejs', now(), now(), 'shop'); \
+         INSERT INTO env_vars (project_id, key, value, created_at, updated_at) \
+         SELECT id, 'TOKEN', 'plain', now(), now() FROM projects; \
+         INSERT INTO http_checks (project_id, env_var_id, name, encrypted_spec) \
+         SELECT project_id, id, 'check', 'spec' FROM env_vars",
+    )
+    .await?;
+    assert_eq!(
+        effect(format!(
+            "{MARK} UPDATE env_vars SET value = 'sealed-1', is_encrypted = TRUE"
+        ))
+        .await?,
+        edited,
+        "the mark means nothing before the migration"
+    );
+
+    Migrator::up(db, Some(1)).await?;
+    db.execute_unprepared("UPDATE env_vars SET value = 'plain', is_encrypted = FALSE")
+        .await?;
+    assert_eq!(
+        effect(format!(
+            "{MARK} UPDATE env_vars SET value = 'sealed-2', is_encrypted = TRUE"
+        ))
+        .await?,
+        untouched
+    );
+    assert_eq!(
+        effect("UPDATE env_vars SET value = 'sealed-3'".to_string()).await?,
+        edited,
+        "the mark ended with its transaction"
+    );
+    assert_eq!(
+        effect(format!(
+            "{MARK} UPDATE env_vars SET value = 'sealed-4', updated_at = now()"
+        ))
+        .await?,
+        edited,
+        "an edit sets updated_at and counts even when marked"
+    );
+
+    roll_back_through(db, migration).await?;
+    assert_eq!(functions().await?, original, "down restores both functions");
+    assert_eq!(
+        effect(format!("{MARK} UPDATE env_vars SET value = 'sealed-5'")).await?,
+        edited
+    );
+    Migrator::up(db, None).await?;
+    assert_ne!(functions().await?, original);
+    Ok(())
+}
+
+/// The upgrade marks no provider for account emails, not even an enabled
+/// `email` one that already existed: who added it is unknown, so an
+/// administrator chooses. New rows default to unmarked, and `down` removes
+/// the column and keeps the rows.
+#[tokio::test]
+async fn test_account_email_flag_starts_unset_for_every_provider() -> anyhow::Result<()> {
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            // Only a missing Docker skips the test; any other startup failure
+            // is a broken setup and must stay visible.
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping account email migration test: Docker unavailable");
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let name = "m20261226_000001_notification_provider_account_email";
+    let before = Migrator::migrations().len() as u32 - steps_back_to(name);
+    Migrator::up(&db, Some(before)).await?;
+    db.execute_unprepared(
+        "INSERT INTO notification_providers (id, name, provider_type, config, enabled, \
+         created_at, updated_at) VALUES \
+         (9101, 'enabled email', 'email', 'x', true, now(), now()), \
+         (9102, 'disabled email', 'email', 'x', false, now(), now()), \
+         (9103, 'slack', 'slack', 'x', true, now(), now())",
+    )
+    .await?;
+
+    Migrator::up(&db, Some(1)).await?;
+    let flags = |id: i32| {
+        let db = &db;
+        async move {
+            db.query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                format!("SELECT use_for_account_email FROM notification_providers WHERE id = {id}"),
+            ))
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("notification provider {id} is missing"))?
+            .try_get::<bool>("", "use_for_account_email")
+            .map_err(anyhow::Error::from)
+        }
+    };
+    assert!(
+        !flags(9101).await?,
+        "an existing enabled email provider is not trusted for account emails"
+    );
+    assert!(
+        !flags(9102).await?,
+        "a disabled email provider is not marked"
+    );
+    assert!(!flags(9103).await?, "a non-email provider is never marked");
+    db.execute_unprepared(
+        "INSERT INTO notification_providers (id, name, provider_type, config, enabled, \
+         created_at, updated_at) VALUES (9104, 'new email', 'email', 'x', true, now(), now())",
+    )
+    .await?;
+    assert!(
+        !flags(9104).await?,
+        "a provider added after the upgrade starts unmarked"
+    );
+
+    Migrator::down(&db, Some(1)).await?;
+    let columns = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT column_name FROM information_schema.columns \
+             WHERE table_name = 'notification_providers' \
+             AND column_name = 'use_for_account_email'"
+                .to_string(),
+        ))
+        .await?;
+    assert!(columns.is_empty(), "down must remove use_for_account_email");
+    let survivors = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT id FROM notification_providers WHERE id BETWEEN 9101 AND 9104".to_string(),
+        ))
+        .await?;
+    assert_eq!(survivors.len(), 4, "down must keep the providers");
     Ok(())
 }

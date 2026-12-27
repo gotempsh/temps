@@ -49,7 +49,8 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
         "project PostgreSQL login settings control deployment credentials and database ownership; operators manage them directly",
         &[
             "get_project_postgres_login", "preview_project_postgres_login",
-            "set_project_postgres_login",
+            "set_project_postgres_login", "get_environment_postgres_login",
+            "preview_environment_postgres_login", "set_environment_postgres_login",
         ],
     ),
     (

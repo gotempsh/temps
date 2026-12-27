@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { readFile } from 'node:fs/promises'
 import { requireAuth } from '../../config/store.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
 import { enrichVisitor } from '../../api/sdk.gen.js'
@@ -278,13 +279,8 @@ export async function enrichVisitorAction(
 
   let fileContents: string | undefined
   if (options.file !== undefined) {
-    if (typeof Bun === 'undefined') {
-      throw new Error(
-        '--file needs the Bun runtime. Run this command with bunx @temps-sdk/cli, or pass the JSON inline with --data.',
-      )
-    }
     try {
-      fileContents = await Bun.file(options.file).text()
+      fileContents = new TextDecoder().decode(await readFile(options.file))
     } catch (e) {
       const detail = e instanceof Error ? e.message : String(e)
       throw new Error(

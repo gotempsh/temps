@@ -46,11 +46,13 @@ use crate::types::{
 use temps_core::problemdetails::{new as problem_new, Problem};
 
 pub(crate) mod account_approval;
+mod account_email;
 mod previous_address;
 mod role_audit;
 mod self_service;
 mod sign_in_audit;
 mod user_problem;
+pub use account_email::*;
 use previous_address::{affects_administrator, tell_previous_address};
 use self_service::require_self_service_mfa_user;
 use sign_in_audit::{
@@ -338,13 +340,14 @@ pub async fn verify_mfa_challenge(
             // signed in, so it is not written for a sign-in that failed after
             // the code was accepted (those are recorded as failures above).
             let audit = MfaVerifiedAudit {
-                context: audit_context,
+                context: audit_context.clone(),
                 username: user.email.clone(),
                 administrator: auth_state.is_administrator_for_audit(user.id).await,
             };
             if let Err(e) = auth_state.audit_service.create_audit_log(&audit).await {
                 error!("Failed to create audit log: {}", e);
             }
+            crate::awaited_second_factor_rule::turn_on(&auth_state, audit_context).await;
 
             Ok((StatusCode::NO_CONTENT, response_headers))
         }
@@ -627,6 +630,8 @@ pub async fn verify_step_up(
             RequiredPasswordChangeResponse,
             AuthResponse,
             EmailStatusResponse,
+            AccountEmailCapability,
+            AccountEmailStatus,
             crate::oidc_types::OidcProviderSummary,
             RouteUser,
             RouteRole,
@@ -922,13 +927,6 @@ pub struct RequiredPasswordChangeResponse {
     pub user_id: i32,
     pub mfa_enrollment_required: bool,
     pub mfa_setup: Option<MfaSetupResponse>,
-}
-
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct EmailStatusResponse {
-    pub email_configured: bool,
-    pub password_reset_available: bool,
-    pub oidc_providers: Vec<crate::oidc_types::OidcProviderSummary>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1504,70 +1502,6 @@ pub async fn login(
 }
 
 #[utoipa::path(
-    get,
-    path = "/auth/email-status",
-    responses(
-        (status = 200, description = "Email configuration status", body = EmailStatusResponse),
-        (status = 500, description = "Internal server error")
-    ),
-    tag = "Authentication"
-)]
-pub async fn email_status(State(state): State<Arc<AuthState>>) -> Json<EmailStatusResponse> {
-    let email_configured = state.auth_service.is_email_configured().await;
-    let oidc_providers = state
-        .oidc_service
-        .list_enabled_providers()
-        .await
-        .unwrap_or_default();
-
-    Json(EmailStatusResponse {
-        email_configured,
-        password_reset_available: email_configured,
-        oidc_providers,
-    })
-}
-
-#[utoipa::path(
-    post,
-    path = "/auth/password-reset/request",
-    request_body = EmailRequest,
-    responses(
-        (status = 200, description = "Reset email sent if account exists", body = AuthResponse),
-        (status = 503, description = "Email service not configured")
-    ),
-    tag = "Authentication"
-)]
-pub async fn request_password_reset(
-    State(state): State<Arc<AuthState>>,
-    Json(body): Json<EmailRequest>,
-) -> Result<impl IntoResponse, temps_core::problemdetails::Problem> {
-    if !state.auth_service.is_email_configured().await {
-        return Err(problem_new(StatusCode::SERVICE_UNAVAILABLE)
-            .with_title("Email Service Not Configured")
-            .with_detail("Password reset is not available without email configuration"));
-    }
-
-    let email = &body.email;
-
-    match state.auth_service.request_password_reset(email).await {
-        Ok(_) | Err(_) => {
-            // Always return success to prevent email enumeration
-            Ok(Json(AuthResponse {
-                success: true,
-                message:
-                    "If an account exists with this email, a password reset link has been sent"
-                        .to_string(),
-                user_id: None,
-                mfa_required: false,
-                mfa_enrollment_required: false,
-                mfa_setup: None,
-                password_change_required: false,
-            }))
-        }
-    }
-}
-
-#[utoipa::path(
     post,
     path = "/auth/password-reset/verify",
     request_body = ResetPasswordRequest,
@@ -2097,7 +2031,7 @@ async fn assign_role(
     }
 
     let role_audit = RoleAssignedAudit {
-        context: audit_context,
+        context: audit_context.clone(),
         target_user_id,
         role: assign_req.role_type.clone(),
         username: user_to_update.name.clone(),
@@ -2108,6 +2042,8 @@ async fn assign_role(
     if let Err(e) = app_state.audit_service.create_audit_log(&role_audit).await {
         error!("Failed to create audit log: {}", e);
     }
+    // They may be the first administrator with a second factor.
+    crate::awaited_second_factor_rule::turn_on(&app_state, audit_context).await;
 
     Ok((StatusCode::OK, Json(RouteUserWithRoles::from(updated))).into_response())
 }
@@ -2657,7 +2593,7 @@ async fn restore_user(
     };
 
     let user_audit = UserRestoredAudit {
-        context: audit_context,
+        context: audit_context.clone(),
         target_user_id: user_id,
         username: restored_user.user.name.clone(),
         email: restored_user.user.email.clone(),
@@ -2668,6 +2604,7 @@ async fn restore_user(
     if let Err(e) = app_state.audit_service.create_audit_log(&user_audit).await {
         error!("Failed to create audit log: {}", e);
     }
+    crate::awaited_second_factor_rule::turn_on(&app_state, audit_context).await;
 
     Ok(Json(RouteUserWithRoles::from(restored_user)).into_response())
 }
@@ -3116,13 +3053,14 @@ async fn verify_and_enable_mfa(
     };
 
     let mfa_audit = MfaEnabledAudit {
-        context: audit_context,
+        context: audit_context.clone(),
         username: user.name.clone(),
     };
 
     if let Err(e) = app_state.audit_service.create_audit_log(&mfa_audit).await {
         error!("Failed to create audit log: {}", e);
     }
+    crate::awaited_second_factor_rule::turn_on(&app_state, audit_context).await;
 
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -3198,6 +3136,10 @@ mod tests {
         restore_user, update_user, verify_mfa_challenge, AdminTargetDenied, AssignRoleRequest,
         CreateUserRequest, LoginRequest, RoleChangeDenied, UpdateUserRequest,
     };
+    use super::{
+        email_status, request_password_reset, AccountEmailCapability, AccountEmailStatus,
+        EmailRequest, EMAIL_CONFIGURATION_CHECK_FAILED_PROBLEM_TYPE,
+    };
     use crate::audit::PendingLoginStep;
     use crate::auth_service::UserAuthError;
     use crate::context::AuthContext;
@@ -3209,6 +3151,7 @@ mod tests {
     use async_trait::async_trait;
     use axum::extract::{Path, State};
     use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
     use axum::{Extension, Json};
     use chrono::Utc;
     use sea_orm::{DatabaseBackend, DatabaseConnection, DbErr, MockDatabase};
@@ -4857,6 +4800,177 @@ mod tests {
         assert!(summary.slug.contains('-'));
     }
 
+    /// An email provider exists, but none is marked for account emails.
+    struct EmailWithoutAccountEmail;
+
+    #[async_trait]
+    impl NotificationService for EmailWithoutAccountEmail {
+        async fn send_email(&self, _message: EmailMessage) -> Result<(), NotificationError> {
+            Ok(())
+        }
+
+        async fn send_notification(
+            &self,
+            _notification: NotificationData,
+        ) -> Result<(), NotificationError> {
+            Ok(())
+        }
+
+        async fn is_configured(&self) -> Result<bool, NotificationError> {
+            Ok(true)
+        }
+
+        async fn is_email_provider_configured(&self) -> Result<bool, NotificationError> {
+            Ok(true)
+        }
+    }
+
+    /// Password reset is offered only when a provider is marked for account
+    /// emails: any other email provider does not count, and the capability
+    /// says what is missing and where it is fixed.
+    #[tokio::test]
+    async fn password_reset_needs_a_provider_marked_for_account_emails() {
+        let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        let state = crate::http_test_support::auth_state_with_notifications(
+            db,
+            Arc::new(EmailWithoutAccountEmail),
+        );
+
+        let Json(status) = email_status(State(state.clone())).await;
+        assert!(status.email_configured);
+        assert!(!status.password_reset_available);
+        assert!(!status.account_email.configured);
+        assert_eq!(
+            status.account_email.status,
+            AccountEmailStatus::NotConfigured
+        );
+        assert_eq!(
+            status.account_email.setup_path.as_deref(),
+            Some(temps_core::notifications::ACCOUNT_EMAIL_SETUP_PATH)
+        );
+        assert!(status
+            .account_email
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("account emails")));
+
+        let refused = request_password_reset(
+            State(state),
+            Json(EmailRequest {
+                email: "admin@example.com".to_string(),
+            }),
+        )
+        .await
+        .err()
+        .expect("no provider is marked for account emails");
+        assert_eq!(
+            refused.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    /// The providers cannot be read: every check fails, as with a database
+    /// pool timeout.
+    struct ProviderChecksFail;
+
+    #[async_trait]
+    impl NotificationService for ProviderChecksFail {
+        async fn send_email(&self, _message: EmailMessage) -> Result<(), NotificationError> {
+            panic!("no email may be sent while the configuration is unknown");
+        }
+
+        async fn send_notification(
+            &self,
+            _notification: NotificationData,
+        ) -> Result<(), NotificationError> {
+            Ok(())
+        }
+
+        async fn is_configured(&self) -> Result<bool, NotificationError> {
+            Err(NotificationError::ConfigurationError(
+                "pool timed out".to_string(),
+            ))
+        }
+
+        async fn is_email_provider_configured(&self) -> Result<bool, NotificationError> {
+            Err(NotificationError::ConfigurationError(
+                "pool timed out".to_string(),
+            ))
+        }
+
+        async fn is_account_email_configured(&self) -> Result<bool, NotificationError> {
+            Err(NotificationError::ConfigurationError(
+                "pool timed out".to_string(),
+            ))
+        }
+
+        async fn send_account_email(
+            &self,
+            _message: EmailMessage,
+        ) -> Result<(), NotificationError> {
+            panic!("no account email may be sent while the configuration is unknown");
+        }
+    }
+
+    /// A failed check is not "nothing is set up": the status says the check
+    /// failed and gives no setup advice, and password reset answers with its
+    /// own retryable error instead of the "not configured" 503.
+    #[tokio::test]
+    async fn a_failed_account_email_check_is_not_reported_as_missing_setup() {
+        let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        let state = crate::http_test_support::auth_state_with_notifications(
+            db,
+            Arc::new(ProviderChecksFail),
+        );
+
+        let Json(status) = email_status(State(state.clone())).await;
+        assert_eq!(status.account_email.status, AccountEmailStatus::CheckFailed);
+        assert!(!status.account_email.configured);
+        assert!(!status.password_reset_available);
+        assert!(
+            status.account_email.setup_path.is_none(),
+            "a failed check must not send an administrator to fix the setup"
+        );
+        assert!(status
+            .account_email
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("Could not check")));
+
+        let refused = request_password_reset(
+            State(state),
+            Json(EmailRequest {
+                email: "admin@example.com".to_string(),
+            }),
+        )
+        .await
+        .err()
+        .expect("reset must not proceed when the check failed")
+        .into_response();
+        assert_eq!(refused.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(refused.into_body(), usize::MAX)
+            .await
+            .expect("problem body");
+        let problem: Value = serde_json::from_slice(&body).expect("problem json");
+        assert_eq!(
+            problem["type"],
+            EMAIL_CONFIGURATION_CHECK_FAILED_PROBLEM_TYPE
+        );
+        assert_eq!(problem["title"], "Could Not Check Email Configuration");
+        assert!(
+            !problem.to_string().contains("pool timed out"),
+            "the public response must not carry the internal cause: {problem}"
+        );
+    }
+
+    #[test]
+    fn a_configured_account_email_capability_has_nothing_to_fix() {
+        let capability = AccountEmailCapability::new(true);
+        assert!(capability.configured);
+        assert_eq!(capability.status, AccountEmailStatus::Configured);
+        assert!(capability.reason.is_none() && capability.setup_path.is_none());
+    }
+
     /// Second-factor hardening driven through the real routes and the
     /// production session middleware.
     mod mfa_http {
@@ -4966,6 +5080,92 @@ mod tests {
             let mut update: users::ActiveModel = user.into();
             update.mfa_enabled = Set(true);
             update.update(db).await.unwrap()
+        }
+
+        /// On a new installation the rule for sensitive actions waits for an
+        /// administrator with a second factor. Setting one up turns it on and
+        /// says so in the audit log; somebody who is no administrator does not.
+        #[tokio::test]
+        async fn the_first_administrator_with_a_second_factor_turns_the_rule_on() {
+            use sea_orm::TransactionTrait;
+            let Some(test) = test_db().await else { return };
+            let db = test.connection_arc();
+            let audit = std::sync::Arc::new(crate::http_test_support::RecordingAudit::default());
+            let state = crate::http_test_support::recording_auth_state(db.clone(), audit.clone());
+            let app = router(state.clone(), db.clone());
+            let (admin, admin_secret) = mfa_user(&db, false, &[]).await;
+            let transaction = db.begin().await.unwrap();
+            assert!(
+                temps_config::store_new_installation_rules(&transaction, admin.id)
+                    .await
+                    .unwrap()
+            );
+            transaction.commit().await.unwrap();
+            make_admin(&state, &db, admin.id).await;
+            let (user, user_secret) = mfa_user(&db, false, &[]).await;
+
+            for (person, secret, on) in [(user, user_secret, false), (admin, admin_secret, true)] {
+                let cookie = session_cookie(&state, person.id).await;
+                let (status, body) = send(
+                    &app,
+                    "POST",
+                    "/users/me/mfa/verify",
+                    Some(("cookie", &cookie)),
+                    Some(serde_json::json!({ "code": code_at(&secret, Utc::now()) })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+                let settings = crate::auth_service::get_settings_on(db.as_ref())
+                    .await
+                    .unwrap();
+                assert_eq!(settings.require_mfa_for_sensitive_actions, on);
+                assert_eq!(settings.second_factor_awaits_administrator, !on);
+                let recorded: Vec<_> = audit
+                    .events()
+                    .into_iter()
+                    .filter(|event| event.operation_type == "SECOND_FACTOR_RULE_TURNED_ON")
+                    .map(|event| event.user_id)
+                    .collect();
+                assert_eq!(recorded, if on { vec![Some(person.id)] } else { vec![] });
+            }
+        }
+
+        /// Giving the admin role to somebody who has a second factor already
+        /// turns the waiting rule on at once, not at their next sign-in.
+        #[tokio::test]
+        async fn a_promotion_can_bring_the_first_administrator_with_a_second_factor() {
+            use sea_orm::TransactionTrait;
+            let Some(test) = test_db().await else { return };
+            let db = test.connection_arc();
+            let state = auth_state(db.clone());
+            let app = router(state.clone(), db.clone());
+            let admin =
+                insert_user(&db, &format!("admin-{}@example.com", uuid::Uuid::new_v4())).await;
+            let transaction = db.begin().await.unwrap();
+            temps_config::store_new_installation_rules(&transaction, admin.id)
+                .await
+                .unwrap();
+            transaction.commit().await.unwrap();
+            make_admin(&state, &db, admin.id).await;
+            let cookie = session_cookie(&state, admin.id).await;
+            let (without, _) = mfa_user(&db, false, &[]).await;
+            let (with, _) = mfa_user(&db, true, &[]).await;
+
+            for (person, on) in [(without, false), (with, true)] {
+                let (status, body) = send(
+                    &app,
+                    "POST",
+                    &format!("/users/{}/roles", person.id),
+                    Some(("cookie", &cookie)),
+                    Some(serde_json::json!({"role_type": "admin"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                let settings = crate::auth_service::get_settings_on(db.as_ref())
+                    .await
+                    .unwrap();
+                assert_eq!(settings.require_mfa_for_sensitive_actions, on);
+            }
         }
 
         async fn login(

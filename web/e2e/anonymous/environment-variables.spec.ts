@@ -99,6 +99,9 @@ async function mockApi(page: Page) {
   return { revealed, deleted }
 }
 const path = '/projects/example-app/environment-variables'
+/** The filter's own choice; the page header has an "Environment" one too. */
+const environmentFilter = (page: Page) =>
+  page.locator('#variable-filters').getByLabel('Environment', { exact: true })
 const row = (page: Page, key: string) =>
   page.getByRole('row').filter({
     has: page.getByRole('link', { name: `View ${key} details`, exact: true }),
@@ -112,7 +115,7 @@ test('environment and name filters persist, include preview inheritance, and lim
   await expect(row(page, 'PROD_ONLY')).toBeVisible()
   await expect(row(page, 'PREVIEW_DEFAULT')).toHaveCount(0)
   await page.getByRole('button', { name: /^Filters/ }).click()
-  await page.getByLabel('Environment', { exact: true }).click()
+  await environmentFilter(page).click()
   await page.getByRole('option', { name: 'preview', exact: true }).click()
   await expect(row(page, 'PROD_ONLY')).toHaveCount(0)
   await expect(row(page, 'PREVIEW_DEFAULT')).toBeVisible()
@@ -183,7 +186,7 @@ test('full values are available only after reveal and on demand, including integ
   await expect(page.getByRole('dialog').locator('pre')).toHaveText(fullValue)
   await page.keyboard.press('Escape')
   await page.getByRole('button', { name: /^Filters/ }).click()
-  await page.getByLabel('Environment', { exact: true }).click()
+  await environmentFilter(page).click()
   await page.getByRole('option', { name: 'preview', exact: true }).click()
   await expect(
     page.getByRole('button', { name: 'View full DATABASE_URL value' })
@@ -272,7 +275,7 @@ test('filters and full-value dialog stay closed until requested', async ({
   const filters = page.getByRole('button', { name: /^Filters/ })
   await expect(row(page, 'SHARED_VALUE')).toBeVisible()
   await expect(filters).toHaveAttribute('aria-expanded', 'false')
-  await expect(filters).toContainText('preview')
+  await expect(row(page, 'PROD_ONLY')).toHaveCount(0)
   await expect(
     page.getByRole('textbox', { name: 'Filter environment variables by name' })
   ).toBeHidden()
@@ -292,6 +295,7 @@ test('filters and full-value dialog stay closed until requested', async ({
   await expect(
     page.getByRole('textbox', { name: 'Filter environment variables by name' })
   ).toHaveValue('shared')
+  await expect(environmentFilter(page)).toContainText('preview')
   await page.screenshot({
     path: '/tmp/temps-variables-filters-open.png',
     fullPage: true,
@@ -418,17 +422,19 @@ test('environment failure keeps manual variable management and preserves an expl
     path: '/tmp/pr1153-environments-failure.png',
     contentType: 'image/png',
   })
+  // Saving and deleting ask for the environments again. Let that fail too, so
+  // that it is the button that recovers the page.
+  const retry = page.getByRole('button', { name: 'Retry environments' })
+  await expect(retry).toBeVisible({ timeout: 20000 })
   fail = false
-  await page.getByRole('button', { name: 'Retry environments' }).click()
+  await retry.click()
   await expect(
     page.getByRole('button', { name: 'Retry environments' })
   ).toHaveCount(0)
   await expect(
     page.getByRole('button', { name: /^Add variable/ })
   ).toBeEnabled()
-  await expect(page.getByLabel('Environment', { exact: true })).toContainText(
-    'preview'
-  )
+  await expect(environmentFilter(page)).toContainText('preview')
   await expect(page).toHaveURL(/environment=2/)
 })
 
@@ -486,7 +492,9 @@ test('Compose missing keys follow the selected environment including preview inh
     .getByRole('row')
     .filter({ hasText: 'DATABASE_URL' })
   await expect(missingDatabase).toContainText('Not configured')
-  await expect(missingDatabase).toContainText('Value missing')
+  await expect(
+    missingDatabase.getByRole('button', { name: 'Checks: Value missing' })
+  ).toBeVisible()
   await expect(row(page, 'DATABASE_URL')).toHaveCount(0)
   await page.screenshot({
     path: '/tmp/pr1153-missing-production-variable.png',
@@ -497,11 +505,11 @@ test('Compose missing keys follow the selected environment including preview inh
     contentType: 'image/png',
   })
   await page.getByRole('button', { name: /^Filters/ }).click()
-  await page.getByLabel('Environment', { exact: true }).click()
+  await environmentFilter(page).click()
   await page.getByRole('option', { name: 'staging', exact: true }).click()
   await expect(row(page, 'DATABASE_URL')).toBeVisible()
   await expect(missingDatabase).not.toContainText('Not configured')
-  await page.getByLabel('Environment', { exact: true }).click()
+  await environmentFilter(page).click()
   await page.getByRole('option', { name: 'preview', exact: true }).click()
   await expect(missingDatabase).toContainText('Not configured')
   await expect(row(page, 'PREVIEW_KEY')).toBeVisible()
@@ -579,9 +587,11 @@ for (const mode of ['Add', 'Import'] as const) {
         json: { detail: 'Environments unavailable' },
       })
     )
-    await page.evaluate(() =>
-      window.dispatchEvent(new Event('visibilitychange'))
-    )
+    // What a dropped connection does: the console asks again once it is back.
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('offline'))
+      window.dispatchEvent(new Event('online'))
+    })
     const dialog = page.getByRole('dialog')
     await expect(dialog.getByRole('alert')).toContainText(
       'Environment choices are unavailable',

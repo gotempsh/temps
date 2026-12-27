@@ -36,6 +36,9 @@ utoipa = { workspace = true }
 sysinfo = { workspace = true }
 hex = { workspace = true }
 sha2 = { workspace = true }
+base64 = { workspace = true }
+libc = { workspace = true }
+zeroize = { workspace = true, features = ["serde"] }
 tracing = { workspace = true }
 sqlx = { workspace = true }
 # The control plane's mutual-TLS clients for node agents (`node_client`).
@@ -46,6 +49,10 @@ rustls-pemfile = { workspace = true }
 [dev-dependencies]
 temps-test-utils = { path = "../temps-test-utils" }
 tempfile = { workspace = true }
+# Vault for the key provider tests: a double for its errors, and a real one.
+wiremock = { workspace = true }
+testcontainers = { workspace = true }
+temps-test-containers = { path = "../temps-test-containers" }
 futures = { workspace = true }
 # `test-util` gives the paused clock that lets a settings guard time out at once.
 tokio = { workspace = true, features = ["test-util"] }

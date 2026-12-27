@@ -197,6 +197,22 @@ describe('temps settings (advanced)', () => {
     expect(run.bodies).toEqual([{ request: 'PUT /settings', body: { ...current, shield: { enabled: true, mode: 'monitor' } } }])
   })
 
+  test('apply refuses to start the wait for the second factor rule again', async () => {
+    const field = 'second_factor_awaits_administrator'
+    const apply = (value: boolean, stored: boolean) =>
+      runWithApi(registerSettingsCommands, ['settings', 'apply', `${field}=${value}`, '--yes'], {
+        'GET /settings': { ...current, [field]: stored },
+        'PUT /settings': { success: true, message: 'ok' },
+      })
+    const refused = await apply(true, false)
+    expect(refused.error?.message).toContain('cannot be turned on')
+    expect(refused.requests).toEqual(['GET /settings'])
+    for (const run of [await apply(true, true), await apply(false, true)]) {
+      expect(run.error).toBeUndefined()
+      expect(run.requests).toContain('PUT /settings')
+    }
+  })
+
   test('apply asks before a setting that can lock you out, and refuses without a terminal', async () => {
     const run = await runWithApi(
       registerSettingsCommands,

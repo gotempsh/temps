@@ -21,16 +21,45 @@
 # Re-runnable: versions already on npm are checked and skipped.
 set -u
 
+case "${BASH_SOURCE[0]}" in
+  */*) SCRIPT_DIR="${BASH_SOURCE[0]%/*}" ;;
+  *)   SCRIPT_DIR=. ;;
+esac
+REPO_ROOT="$(CDPATH='' cd -- "$SCRIPT_DIR/../.." && pwd)" || exit 1
+
+# Prints a top-level string field of a package.json (indented with two spaces
+# or one tab, as they all are), or fails. Bash only, so it needs no tool on PATH.
+manifest_field() {
+  local line pattern=$'^(  |\t)"'"$2"$'": "([^"]+)"'
+  while IFS= read -r line; do
+    if [[ "$line" =~ $pattern ]]; then
+      printf '%s' "${BASH_REMATCH[2]}"; return 0
+    fi
+  done < "$1"
+  return 1
+}
+
 # Order matters: analytics-core first, the packages depending on it after.
-PACKAGES=(
-  "@temps-sdk/analytics-core@0.0.6"
-  "@temps-sdk/react-analytics@0.0.9"
-  "@temps-sdk/analytics-browser@0.0.8"
-  "@temps-sdk/svelte-analytics@0.0.6"
-  "@temps-sdk/vue-analytics@0.0.6"
-  "@temps-sdk/plugin@0.1.0-beta.2"
-  "@temps-sdk/cli@0.1.38"
+MANIFESTS=(
+  sdks/node/packages/analytics-core
+  sdks/node/packages/react-analytics
+  sdks/node/packages/analytics-browser
+  sdks/node/packages/svelte-analytics
+  sdks/node/packages/vue-analytics
+  sdks/node/packages/plugin-sdk
+  apps/temps-cli
 )
+# name@version of each, read from the manifests: `npm pack` names a tarball
+# after its manifest, so a version written here would be stale after every bump.
+PACKAGES=()
+for dir in "${MANIFESTS[@]}"; do
+  if ! name="$(manifest_field "$REPO_ROOT/$dir/package.json" name)" ||
+     ! version="$(manifest_field "$REPO_ROOT/$dir/package.json" version)"; then
+    echo "✗ no package name and version in $dir/package.json" >&2; exit 1
+  fi
+  PACKAGES+=("$name@$version")
+done
+unset dir name version
 REQUIRED_FIRST="${PACKAGES[0]}"   # abort the whole run if this one fails
 
 VALIDATE_TIMEOUT=900   # seconds to wait for automated review
