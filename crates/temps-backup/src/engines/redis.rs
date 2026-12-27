@@ -106,6 +106,8 @@ impl BackupEngine for RedisEngine {
             .ok_or_else(|| BackupError::PermanentFailure {
                 reason: format!("service {} not found", service_id),
             })?;
+        let settings = v2_common::open_service_settings(&service, &deps.encryption_service)?;
+        let password = password_in(&settings);
 
         let (s3_source, s3_client) = v2_common::load_and_build_s3_client(
             deps.db.as_ref(),
@@ -148,6 +150,7 @@ impl BackupEngine for RedisEngine {
                 ctx,
                 &node,
                 &service,
+                &password,
                 &s3_source,
                 &s3_client,
                 &target_container,
@@ -174,7 +177,7 @@ impl BackupEngine for RedisEngine {
                     service_id: service.id,
                     service: service.name.clone(),
                     container_name: target_container.clone(),
-                    password: service_password(&deps, &service),
+                    password: password.clone(),
                     destination: local_destination(&deps, &s3_source)?,
                     key: s3_key.clone(),
                 };
@@ -275,6 +278,7 @@ async fn run_walg_backup(
     ctx: &BackupContext,
     node: &Node,
     service: &temps_entities::external_services::Model,
+    password: &str,
     s3_source: &temps_entities::s3_sources::Model,
     s3_client: &aws_sdk_s3::Client,
     container_name: &str,
@@ -298,7 +302,7 @@ async fn run_walg_backup(
                 service_id: service.id,
                 service: service.name.clone(),
                 container_name: container_name.to_string(),
-                password: service_password(deps, service),
+                password: password.to_string(),
                 s3: local_credentials(deps, s3_source)?,
                 backup_uuid: backup_uuid.to_string(),
             };
@@ -379,18 +383,11 @@ async fn run_walg_backup(
     })
 }
 
-/// The password of a Redis on this host, from its stored configuration
-/// (empty for one without auth). A worker's travels sealed with its config.
-fn service_password(
-    deps: &RedisDeps,
-    service: &temps_entities::external_services::Model,
-) -> String {
-    let config_json = deps
-        .encryption_service
-        .decrypt_string(service.config.as_deref().unwrap_or("{}"))
-        .unwrap_or_else(|_| "{}".to_string());
-    let cfg: Value = serde_json::from_str(&config_json).unwrap_or_else(|_| json!({}));
-    cfg.get("password")
+/// The password of a Redis on this host, from its settings (empty for one
+/// without auth). A worker's travels sealed with its config.
+fn password_in(settings: &Value) -> String {
+    settings
+        .get("password")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string()
