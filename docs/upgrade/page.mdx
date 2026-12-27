@@ -69,12 +69,12 @@ Up to version 0.1.0-beta.55 an upload could also be stored under a tag you chose
 
 Only names are removed, never an image or a container. Deployments, rollbacks and running containers keep working. A name stays when something may use it:
 
-- a deployment refers to it and has not finished (the server is looked at again), or pulled the same image from a registry under it
+- a deployment refers to it and has not finished (its servers are looked at again), or pulled the same image from a registry under it
 - a container on that server, running or stopped, was created from it, other than by the deployments of the upload
 - a managed service is configured with it, Temps built an image under it, or it is one of Temps' own images
 - a plugin provided the same image
 
-Administrators see the removed and the kept names under **Monitoring → Server**, and the server log has every name with its image ID.
+Administrators see the removed and the kept names under **Monitoring → Server** or with `bunx @temps-sdk/cli server uploaded-image-names`, and the server log has every name with its image ID.
 
 Three limits:
 

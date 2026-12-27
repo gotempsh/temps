@@ -6,14 +6,9 @@ import { useCallback } from 'react'
 import { useLocation } from 'react-router'
 import { listUploadedImageNamesOptions } from '@/api/client/@tanstack/react-query.gen'
 import type { ServerImageNamesResponse } from '@/api/client/types.gen'
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from '@/components/ui/card'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
+import { scrollElementToTop } from '@/lib/scroll-to-element'
 import {
   UPLOADED_IMAGE_NAMES_ANCHOR,
   countNames,
@@ -103,7 +98,7 @@ export function UploadedImageNamesCard() {
   // The card appears after the page: bring it into view for its own link.
   const show = useCallback(
     (card: HTMLDivElement | null) => {
-      if (linked) card?.scrollIntoView?.({ block: 'start' })
+      if (linked && card) scrollElementToTop(card)
     },
     [linked]
   )
@@ -120,10 +115,6 @@ export function UploadedImageNamesCard() {
         <CardTitle className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
           Uploaded image names
         </CardTitle>
-        <CardDescription>
-          Uploaded images keep only the name Temps gives them, and names that
-          may be in use
-        </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
         {servers.map((server) => (

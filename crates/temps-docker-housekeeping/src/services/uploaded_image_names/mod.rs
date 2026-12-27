@@ -17,7 +17,7 @@
 //! own name for the project and environment of each such deployment, and the
 //! deployments refer to that one from then on. The chosen name is then treated
 //! like any other. A deployment that has not finished keeps its name, and the
-//! server is looked at again.
+//! servers that have it are looked at again.
 //!
 //! A name stays when
 //!
@@ -70,7 +70,7 @@ const FIRST_RETRY: Duration = Duration::from_secs(10 * 60);
 const MAX_RETRY: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// Most names of each kind kept for administrators. All are logged.
-const MAX_STORED_NAMES: usize = 500;
+const MAX_STORED_NAMES: usize = 200;
 
 /// States of a deployment that is still being built or rolled out.
 const UNFINISHED_STATES: [&str; 5] = ["pending", "running", "deploying", "built", "ready"];
@@ -97,11 +97,12 @@ pub enum UploadedImageNamesError {
     },
     #[error("Cannot read which images the settings name, so no name was removed: {reason}")]
     Settings { reason: String },
-    #[error("Failed to {operation} on {server}: {reason}")]
+    #[error("Failed to {operation} on {server}: {source}")]
     Host {
         server: String,
         operation: &'static str,
-        reason: String,
+        #[source]
+        source: ImageNameHostError,
     },
     #[error("{count} names could not be removed on {server}; the first, '{name}': {reason}")]
     NotRemoved {
@@ -112,29 +113,75 @@ pub enum UploadedImageNamesError {
     },
 }
 
+/// Why a Docker daemon could not be asked about the names of its images.
+#[derive(Debug, thiserror::Error)]
+pub enum ImageNameHostError {
+    #[error("cannot connect to Docker: {source}")]
+    Connect {
+        #[source]
+        source: Box<bollard::errors::Error>,
+    },
+    #[error("{source}")]
+    Docker {
+        #[source]
+        source: Box<temps_docker_util::DockerUtilError>,
+    },
+    #[error("{node} is offline")]
+    Offline { node: String },
+    #[error("the agent of {node} did not do it: {source}")]
+    Agent {
+        node: String,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    #[error("cannot read the workers: {source}")]
+    Workers {
+        #[source]
+        source: DbErr,
+    },
+    #[error("only the control plane names uploaded images, so {image_id} got no name")]
+    NotControlPlane { image_id: String },
+}
+
+impl From<temps_docker_util::DockerUtilError> for ImageNameHostError {
+    fn from(source: temps_docker_util::DockerUtilError) -> Self {
+        Self::Docker {
+            source: Box::new(source),
+        }
+    }
+}
+
 fn database(operation: &'static str) -> impl Fn(DbErr) -> UploadedImageNamesError {
     move |source| UploadedImageNamesError::Database { operation, source }
 }
 
 /// A Docker daemon whose uploaded images are looked at: this host's, or a
-/// worker's through its agent. An error says why, for an administrator.
+/// worker's through its agent.
 #[async_trait::async_trait]
 pub trait ImageNameHost: Send + Sync {
     /// See [`temps_docker_util::image_names::names_of_uploads`].
-    async fn names_of_uploads(&self, image_ids: &[String]) -> Result<Vec<NamedImage>, String>;
+    async fn names_of_uploads(
+        &self,
+        image_ids: &[String],
+    ) -> Result<Vec<NamedImage>, ImageNameHostError>;
     /// See [`temps_docker_util::image_names::give_upload_name`]. Only the
     /// control plane is asked: its daemon has the images under the names the
     /// deployments refer to, and a worker receives them from there.
     async fn give_upload_name(
         &self,
-        _image_id: &str,
+        image_id: &str,
         _project_id: i32,
         _environment_id: i32,
-    ) -> Result<String, String> {
-        Err("only the control plane names uploaded images".to_string())
+    ) -> Result<String, ImageNameHostError> {
+        Err(ImageNameHostError::NotControlPlane {
+            image_id: image_id.to_string(),
+        })
     }
     /// See [`temps_docker_util::image_names::remove_names`].
-    async fn remove_names(&self, names: &[ImageName]) -> Result<Vec<NameRemoval>, String>;
+    async fn remove_names(
+        &self,
+        names: &[ImageName],
+    ) -> Result<Vec<NameRemoval>, ImageNameHostError>;
 }
 
 /// One server to look at.
@@ -142,23 +189,31 @@ pub struct ImageNameServer {
     pub node_id: i32,
     pub name: String,
     /// Or why it cannot be asked now.
-    pub host: Result<Arc<dyn ImageNameHost>, String>,
+    pub host: Result<Arc<dyn ImageNameHost>, ImageNameHostError>,
 }
 
 /// The workers, implemented where they are known (`temps-deployments`).
 #[async_trait::async_trait]
 pub trait WorkerImageNameHosts: Send + Sync {
-    async fn worker_image_name_hosts(&self) -> Result<Vec<ImageNameServer>, String>;
+    async fn worker_image_name_hosts(&self) -> Result<Vec<ImageNameServer>, ImageNameHostError>;
+}
+
+fn local_docker() -> Result<bollard::Docker, ImageNameHostError> {
+    bollard::Docker::connect_with_unix_defaults().map_err(|source| ImageNameHostError::Connect {
+        source: Box::new(source),
+    })
 }
 
 #[async_trait::async_trait]
 impl ImageNameHost for super::DefaultDockerClient {
-    async fn names_of_uploads(&self, image_ids: &[String]) -> Result<Vec<NamedImage>, String> {
-        let docker =
-            bollard::Docker::connect_with_unix_defaults().map_err(|error| error.to_string())?;
+    async fn names_of_uploads(
+        &self,
+        image_ids: &[String],
+    ) -> Result<Vec<NamedImage>, ImageNameHostError> {
+        let docker = local_docker()?;
         temps_docker_util::image_names::names_of_uploads(&docker, image_ids)
             .await
-            .map_err(|error| error.to_string())
+            .map_err(Into::into)
     }
 
     async fn give_upload_name(
@@ -166,9 +221,8 @@ impl ImageNameHost for super::DefaultDockerClient {
         image_id: &str,
         project_id: i32,
         environment_id: i32,
-    ) -> Result<String, String> {
-        let docker =
-            bollard::Docker::connect_with_unix_defaults().map_err(|error| error.to_string())?;
+    ) -> Result<String, ImageNameHostError> {
+        let docker = local_docker()?;
         temps_docker_util::image_names::give_upload_name(
             &docker,
             image_id,
@@ -176,15 +230,17 @@ impl ImageNameHost for super::DefaultDockerClient {
             environment_id,
         )
         .await
-        .map_err(|error| error.to_string())
+        .map_err(Into::into)
     }
 
-    async fn remove_names(&self, names: &[ImageName]) -> Result<Vec<NameRemoval>, String> {
-        let docker =
-            bollard::Docker::connect_with_unix_defaults().map_err(|error| error.to_string())?;
+    async fn remove_names(
+        &self,
+        names: &[ImageName],
+    ) -> Result<Vec<NameRemoval>, ImageNameHostError> {
+        let docker = local_docker()?;
         temps_docker_util::image_names::remove_names(&docker, names)
             .await
-            .map_err(|error| error.to_string())
+            .map_err(Into::into)
     }
 }
 
@@ -209,6 +265,8 @@ struct Reference {
     /// The image was uploaded, not pulled.
     uploaded: bool,
     has_container: bool,
+    /// Still being built or rolled out.
+    unfinished: bool,
 }
 
 /// The deployments that refer to one image.
@@ -310,10 +368,10 @@ impl UploadedImageNamesService {
             self.workers
                 .worker_image_name_hosts()
                 .await
-                .map_err(|reason| UploadedImageNamesError::Host {
+                .map_err(|source| UploadedImageNamesError::Host {
                     server: "the workers".to_string(),
                     operation: "read the servers to look at",
-                    reason,
+                    source,
                 })?,
         );
         let done: HashSet<i32> = image_name_cleanups::Entity::find()
@@ -345,16 +403,30 @@ impl UploadedImageNamesService {
             }
         };
         let mut all_done = true;
+        // It comes first, and until it is done it can still give an image its
+        // own name and with that free a chosen one on the workers.
+        let mut control_plane_open = servers
+            .iter()
+            .any(|server| server.node_id == CONTROL_PLANE_NODE_ID);
         for server in servers {
             let mut outcome = Outcome::default();
             let failure = match &server.host {
                 Ok(host) => self
-                    .look_at(&server, host.as_ref(), &in_use, &mut outcome)
+                    .look_at(
+                        &server,
+                        host.as_ref(),
+                        &in_use,
+                        control_plane_open,
+                        &mut outcome,
+                    )
                     .await
                     .err()
                     .map(|error| error.to_string()),
-                Err(reason) => Some(reason.clone()),
+                Err(error) => Some(error.to_string()),
             };
+            if server.node_id == CONTROL_PLANE_NODE_ID {
+                control_plane_open = failure.is_some();
+            }
             for name in &outcome.removed {
                 info!(
                     node_id = server.node_id,
@@ -399,8 +471,11 @@ impl UploadedImageNamesService {
         Ok(all_done)
     }
 
-    /// What was done on every server that is still there.
-    pub async fn results(&self) -> Result<Vec<ServerImageNames>, UploadedImageNamesError> {
+    /// What was done on every server that is still there, or on one.
+    pub async fn results(
+        &self,
+        node_id: Option<i32>,
+    ) -> Result<Vec<ServerImageNames>, UploadedImageNamesError> {
         let names: HashMap<i32, String> = nodes::Entity::find()
             .select_only()
             .columns([nodes::Column::Id, nodes::Column::Name])
@@ -417,6 +492,7 @@ impl UploadedImageNamesService {
         rows.sort_by_key(|row| row.node_id);
         Ok(rows
             .into_iter()
+            .filter(|row| node_id.is_none_or(|node_id| row.node_id == node_id))
             .filter(|row| row.node_id == CONTROL_PLANE_NODE_ID || names.contains_key(&row.node_id))
             .map(|cleanup| ServerImageNames {
                 node_name: names.get(&cleanup.node_id).cloned(),
@@ -430,13 +506,14 @@ impl UploadedImageNamesService {
         server: &ImageNameServer,
         host: &dyn ImageNameHost,
         in_use: &HashMap<String, KeptReason>,
+        control_plane_open: bool,
         outcome: &mut Outcome,
     ) -> Result<(), UploadedImageNamesError> {
         let failed = |operation| {
-            move |reason| UploadedImageNamesError::Host {
+            move |source| UploadedImageNamesError::Host {
                 server: server.name.clone(),
                 operation,
-                reason,
+                source,
             }
         };
         let mut seen: HashSet<String> = HashSet::new();
@@ -455,7 +532,7 @@ impl UploadedImageNamesService {
                 recorded = self.recorded(&images).await?;
             }
             let candidates = self
-                .decide(server.node_id, images, &recorded, in_use, outcome)
+                .decide(images, &recorded, in_use, control_plane_open, outcome)
                 .await?;
             for batch in candidates.chunks(MAX_IMAGE_NAMES_BATCH) {
                 let answers = host
@@ -530,10 +607,10 @@ impl UploadedImageNamesService {
                 let own = host
                     .give_upload_name(image_id, project_id, environment_id)
                     .await
-                    .map_err(|reason| UploadedImageNamesError::Host {
+                    .map_err(|source| UploadedImageNamesError::Host {
                         server: server.to_string(),
                         operation: "name an uploaded image",
-                        reason,
+                        source,
                     })?;
                 let deployments = self
                     .db
@@ -581,13 +658,15 @@ impl UploadedImageNamesService {
     }
 
     /// The names that can go. The ones that stay are noted in `outcome`,
-    /// except Temps' own.
+    /// except Temps' own. A name an upload was deployed by is noted to be
+    /// looked at again as long as its deployments can still get Temps' own
+    /// name: they have not finished, or the control plane is not done.
     async fn decide(
         &self,
-        node_id: i32,
         images: Vec<NamedImage>,
         recorded: &HashMap<String, Recorded>,
         in_use: &HashMap<String, KeptReason>,
+        control_plane_open: bool,
         outcome: &mut Outcome,
     ) -> Result<Vec<ImageName>, UploadedImageNamesError> {
         let nothing = Recorded::default();
@@ -600,17 +679,20 @@ impl UploadedImageNamesService {
                     continue;
                 }
                 let canonical = canonical_image_reference(&name);
-                let mut references = record.by_name(&name).peekable();
-                let reason = if references.peek().is_some() {
-                    // Finished ones refer to Temps' own name by now.
-                    if node_id == CONTROL_PLANE_NODE_ID
-                        && !record.has_plugin_claim()
-                        && references.any(|reference| reference.uploaded)
-                    {
-                        outcome.left.push((
-                            name.clone(),
-                            "a deployment that uses it has not finished".to_string(),
-                        ));
+                let references: Vec<&Reference> = record.by_name(&name).collect();
+                let reason = if !references.is_empty() {
+                    let mut uploads = references.iter().filter(|reference| reference.uploaded);
+                    let waits_for = if record.has_plugin_claim() {
+                        None
+                    } else if uploads.clone().any(|reference| reference.unfinished) {
+                        Some("a deployment that uses it has not finished")
+                    } else if control_plane_open && uploads.next().is_some() {
+                        Some("a deployment uses it, and the control plane is not done")
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = waits_for {
+                        outcome.left.push((name.clone(), reason.to_string()));
                     }
                     Some(KeptReason::Deployment)
                 } else if record.has_plugin_claim() {
@@ -641,9 +723,9 @@ impl UploadedImageNamesService {
         }
         let built = self.names_of_builds(&open).await?;
         let (keep, remove): (Vec<_>, Vec<_>) = open.into_iter().partition(|name| {
-            tag_spellings(&name.name)
+            build_names(&name.name)
                 .iter()
-                .any(|spelling| built.contains(spelling))
+                .any(|build| built.contains(build))
         });
         outcome.kept.extend(keep.into_iter().map(|name| KeptName {
             name: name.name,
@@ -752,7 +834,8 @@ impl UploadedImageNamesService {
                    EXISTS (
                        SELECT 1 FROM deployment_containers c
                        WHERE c.deployment_id = d.id AND c.deleted_at IS NULL
-                   ) AS has_container
+                   ) AS has_container,
+                   d.state = ANY($2::text[]) AS unfinished
             FROM deployments d
             CROSS JOIN LATERAL (VALUES
                 (d.metadata ->> 'uploadedImageId', true),
@@ -761,7 +844,10 @@ impl UploadedImageNamesService {
             WHERE ids.image_id = ANY($1::text[])
               AND d.metadata ->> 'externalImageRef' IS NOT NULL
             "#,
-            [ids.into()],
+            [
+                ids.into(),
+                UNFINISHED_STATES.map(String::from).to_vec().into(),
+            ],
         ))
         .all(self.db.as_ref())
         .await
@@ -796,7 +882,7 @@ impl UploadedImageNamesService {
         }
         let spellings: Vec<String> = names
             .iter()
-            .flat_map(|name| tag_spellings(&name.name))
+            .flat_map(|name| build_names(&name.name))
             .collect();
         Ok(self
             .strings(
@@ -893,7 +979,9 @@ impl UploadedImageNamesService {
                 ON CONFLICT (node_id) DO UPDATE SET
                     completed_at = EXCLUDED.completed_at,
                     last_error = EXCLUDED.last_error,
-                    removed = done.removed || EXCLUDED.removed,
+                    removed = jsonb_path_query_array(
+                        done.removed || EXCLUDED.removed, $7::text::jsonpath
+                    ),
                     removed_count = done.removed_count + EXCLUDED.removed_count,
                     kept = EXCLUDED.kept,
                     kept_count = EXCLUDED.kept_count,
@@ -906,6 +994,7 @@ impl UploadedImageNamesService {
                     count(outcome.removed.len()).into(),
                     json(serde_json::to_value(KeptNames(kept)))?.into(),
                     count(outcome.kept.len()).into(),
+                    format!("$[0 to {}]", MAX_STORED_NAMES - 1).into(),
                 ],
             ))
             .await
@@ -951,6 +1040,21 @@ impl UploadedImageNamesService {
             })
             .map_err(database(operation))
     }
+}
+
+/// The names of builds that `name` can belong to: its own spellings, and what
+/// comes before each `-` in its tag. A build for several platforms records the
+/// first one's tag, and the others are `<tag>-<architecture>`.
+fn build_names(name: &str) -> Vec<String> {
+    let mut names = tag_spellings(name);
+    let tag = name.rfind(':').map_or(name.len(), |colon| colon + 1);
+    names.extend(
+        name[tag..]
+            .match_indices('-')
+            .filter(|(dash, _)| *dash > 0)
+            .map(|(dash, _)| name[..tag + dash].to_string()),
+    );
+    names
 }
 
 /// SQL pattern of the names given to images a plugin handed over.

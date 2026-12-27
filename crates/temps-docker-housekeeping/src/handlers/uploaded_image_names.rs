@@ -6,13 +6,19 @@
 
 use std::sync::Arc;
 
-use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::get, Json, Router};
-use serde::Serialize;
+use axum::{
+    extract::{Query, State},
+    http::StatusCode,
+    response::IntoResponse,
+    routing::get,
+    Json, Router,
+};
+use serde::{Deserialize, Serialize};
 use temps_auth::{permission_guard, RequireAuth};
 use temps_core::error_builder::{internal_server_error, ErrorBuilder};
 use temps_core::problemdetails::Problem;
 use temps_entities::image_name_cleanups::{KeptName, KeptReason, RemovedName};
-use utoipa::{OpenApi, ToSchema};
+use utoipa::{IntoParams, OpenApi, ToSchema};
 
 use crate::services::uploaded_image_names::{
     ServerImageNames, UploadedImageNamesError, UploadedImageNamesService,
@@ -36,6 +42,13 @@ pub fn configure_routes() -> Router<Arc<UploadedImageNamesService>> {
         "/docker/uploaded-image-names",
         get(list_uploaded_image_names),
     )
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct UploadedImageNamesQuery {
+    /// Only this server. 0 is the control plane.
+    pub node_id: Option<i32>,
 }
 
 /// What was done about names of uploaded images that Temps did not give.
@@ -173,8 +186,10 @@ impl From<UploadedImageNamesError> for Problem {
     tag = "Nodes",
     get,
     path = "/docker/uploaded-image-names",
+    params(UploadedImageNamesQuery),
     responses(
         (status = 200, description = "What was done on each server", body = UploadedImageNamesResponse),
+        (status = 400, description = "The server ID is not a number"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Not an instance administrator"),
         (status = 500, description = "The result could not be read")
@@ -184,6 +199,7 @@ impl From<UploadedImageNamesError> for Problem {
 async fn list_uploaded_image_names(
     RequireAuth(auth): RequireAuth,
     State(service): State<Arc<UploadedImageNamesService>>,
+    Query(query): Query<UploadedImageNamesQuery>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, SettingsRead);
     if !auth.is_instance_admin() {
@@ -193,7 +209,7 @@ async fn list_uploaded_image_names(
             .detail("Only an instance administrator can read the names of uploaded images")
             .build());
     }
-    let servers = service.results().await?;
+    let servers = service.results(query.node_id).await?;
     Ok(Json(UploadedImageNamesResponse {
         servers: servers.into_iter().map(Into::into).collect(),
     }))
@@ -211,13 +227,17 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
-    use crate::services::uploaded_image_names::{ImageNameServer, WorkerImageNameHosts};
+    use crate::services::uploaded_image_names::{
+        ImageNameHostError, ImageNameServer, WorkerImageNameHosts,
+    };
 
     struct NoWorkers;
 
     #[async_trait::async_trait]
     impl WorkerImageNameHosts for NoWorkers {
-        async fn worker_image_name_hosts(&self) -> Result<Vec<ImageNameServer>, String> {
+        async fn worker_image_name_hosts(
+            &self,
+        ) -> Result<Vec<ImageNameServer>, ImageNameHostError> {
             Ok(Vec::new())
         }
     }
@@ -246,6 +266,14 @@ mod tests {
     }
 
     async fn get_names(db: MockDatabase, auth: Option<AuthContext>) -> (StatusCode, String) {
+        get_names_of("", db, auth).await
+    }
+
+    async fn get_names_of(
+        query: &str,
+        db: MockDatabase,
+        auth: Option<AuthContext>,
+    ) -> (StatusCode, String) {
         let db = Arc::new(db.into_connection());
         let data = tempfile::tempdir().expect("a directory");
         let config = crate::services::uploaded_image_names::test_server_config(data.path());
@@ -260,7 +288,7 @@ mod tests {
             Arc::new(NoWorkers),
         );
         let mut request = Request::builder()
-            .uri("/docker/uploaded-image-names")
+            .uri(format!("/docker/uploaded-image-names{query}"))
             .body(Body::empty())
             .expect("request");
         if let Some(auth) = auth {
@@ -328,12 +356,14 @@ mod tests {
             ("id", Value::from(3)),
             ("name", Value::from("worker-3")),
         ])];
-        let db = no_queries()
-            .append_query_results([nodes])
-            .append_query_results([[row(9), row(3), row(0)]]);
+        let db = || {
+            no_queries()
+                .append_query_results([nodes.clone()])
+                .append_query_results([[row(9), row(3), row(0)]])
+        };
 
         let admin = AuthContext::new_session(user(), Role::Admin);
-        let (status, body) = get_names(db, Some(admin)).await;
+        let (status, body) = get_names(db(), Some(admin.clone())).await;
 
         assert_eq!(status, StatusCode::OK, "{body}");
         let body: serde_json::Value = serde_json::from_str(&body).expect("JSON");
@@ -347,6 +377,18 @@ mod tests {
         assert_eq!(servers[0]["kept"][0]["container"], "helper");
         assert_eq!(servers[1]["node_name"], "worker-3");
         assert_eq!(servers[1]["last_error"], "the server is offline");
+
+        for (node, listed) in [(3, vec![3]), (9, vec![])] {
+            let query = format!("?node_id={node}");
+            let (status, body) = get_names_of(&query, db(), Some(admin.clone())).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let body: serde_json::Value = serde_json::from_str(&body).expect("JSON");
+            let servers = body["servers"].as_array().expect("servers");
+            let ids: Vec<_> = servers.iter().map(|server| &server["node_id"]).collect();
+            assert_eq!(ids, listed);
+        }
+        let (status, _) = get_names_of("?node_id=x", no_queries(), Some(admin)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

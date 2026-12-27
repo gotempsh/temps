@@ -69062,11 +69062,20 @@ export type LookupDnsARecordsResponse = LookupDnsARecordsResponses[keyof LookupD
 export type ListUploadedImageNamesData = {
     body?: never;
     path?: never;
-    query?: never;
+    query?: {
+        /**
+         * Only this server. 0 is the control plane.
+         */
+        node_id?: number;
+    };
     url: '/docker/uploaded-image-names';
 };
 
 export type ListUploadedImageNamesErrors = {
+    /**
+     * The server ID is not a number
+     */
+    400: unknown;
     /**
      * Unauthorized
      */

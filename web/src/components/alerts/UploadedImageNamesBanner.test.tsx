@@ -7,14 +7,22 @@ import { cleanup, fireEvent, render } from '@testing-library/react'
 import type { ReactNode } from 'react'
 import { MemoryRouter } from 'react-router'
 import { listUploadedImageNamesQueryKey } from '@/api/client/@tanstack/react-query.gen'
+import { client as apiClient } from '@/api/client/client.gen'
 import type { ServerImageNamesResponse } from '@/api/client/types.gen'
+import { ServerMonitoring } from '@/components/monitoring/ServerMonitoring'
 import { UploadedImageNamesCard } from '@/components/monitoring/UploadedImageNamesCard'
 import { AuthContext } from '@/contexts/AuthContext-shared'
+import { installBrowserWindow } from '@/test/dom'
 import { UploadedImageNamesBanner } from './UploadedImageNamesBanner'
 
+installBrowserWindow()
+const realFetch = globalThis.fetch
+const realBaseUrl = apiClient.getConfig().baseUrl
 afterEach(() => {
   cleanup()
   localStorage.clear()
+  globalThis.fetch = realFetch
+  apiClient.setConfig({ baseUrl: realBaseUrl })
 })
 
 const done: ServerImageNamesResponse = {
@@ -49,11 +57,11 @@ const away: ServerImageNamesResponse = {
 function show(
   content: ReactNode,
   servers: ServerImageNamesResponse[],
-  role = 'admin'
-) {
-  const client = new QueryClient({
+  role = 'admin',
+  client = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: Infinity } },
   })
+) {
   client.setQueryData(listUploadedImageNamesQueryKey(), { servers })
   return render(
     <QueryClientProvider client={client}>
@@ -121,6 +129,26 @@ test('stays dismissed until more names are removed', () => {
   expect(view.getByRole('status').textContent).toContain('4 names')
 })
 
+test('a console left open asks again for names removed since', async () => {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+  })
+  const view = show(<UploadedImageNamesBanner />, [], 'admin', client)
+  expect(view.queryByRole('status')).toBeNull()
+  const intervals = client
+    .getQueryCache()
+    .findAll({ queryKey: listUploadedImageNamesQueryKey() })
+    .flatMap((query) => query.observers)
+    .map((observer) => observer.options.refetchInterval)
+  expect(intervals).toEqual([300_000])
+
+  client.setQueryData(listUploadedImageNamesQueryKey(), { servers: [done] })
+  const notice = await view.findByRole('status')
+  expect(notice.textContent).toContain('3 names')
+  view.unmount()
+  client.clear()
+})
+
 test('the server page lists every server with names or a failed look', () => {
   const view = show(<UploadedImageNamesCard />, [
     done,
@@ -154,4 +182,26 @@ test('the server page says nothing when there is nothing to tell', () => {
   expect(
     show(<UploadedImageNamesCard />, [done], 'user').container.textContent
   ).toBe('')
+})
+
+test('the server page lists the names also without a metrics store', async () => {
+  apiClient.setConfig({ baseUrl: 'http://localhost/api' })
+  globalThis.fetch = (async (input: Request | string | URL) => {
+    const { pathname } = new URL(
+      input instanceof Request ? input.url : String(input)
+    )
+    const metrics = pathname.includes('/metrics')
+    return new Response(
+      JSON.stringify(metrics ? { title: 'Metrics unavailable' } : []),
+      {
+        status: metrics ? 503 : 200,
+        headers: { 'content-type': 'application/json' },
+      }
+    )
+  }) as typeof fetch
+  const view = show(<ServerMonitoring />, [done])
+  await view.findByText('Metric collection is not set up')
+  expect(
+    view.getByRole('region', { name: 'Control plane' }).textContent
+  ).toContain('web:1 sha256:aa')
 })

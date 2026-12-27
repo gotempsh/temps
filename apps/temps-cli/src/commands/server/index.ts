@@ -3,6 +3,7 @@
 
 import type { Command } from "commander";
 import { metricWindowQuery, registerServerExtraCommands } from "./extra.js";
+import { registerUploadedImageNamesCommand } from "./uploaded-image-names.js";
 import { requireAuth } from "../../config/store.js";
 import { setupClient, client, getErrorMessage } from "../../lib/api-client.js";
 import {
@@ -190,6 +191,7 @@ export function registerServerCommands(program: Command): void {
     .option("--json", "Output in JSON format")
     .action(serverMetricsAction);
   registerServerExtraCommands(server);
+  registerUploadedImageNamesCommand(server);
 
   server
     .command("docker-disk-usage")

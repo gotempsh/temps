@@ -35,7 +35,7 @@ use temps_docker_housekeeping::services::orphaned_images::{
     OrphanSweepError, OwnedImageDaemon, WorkerImageDaemon, WorkerImageDaemonSet, WorkerImageDaemons,
 };
 use temps_docker_housekeeping::services::uploaded_image_names::{
-    ImageNameHost, ImageNameServer, WorkerImageNameHosts,
+    ImageNameHost, ImageNameHostError, ImageNameServer, WorkerImageNameHosts,
 };
 use temps_docker_housekeeping::services::{image_ownership, image_references};
 
@@ -564,7 +564,7 @@ struct WorkerImages {
     node_id: i32,
     node_name: String,
     /// Its agent, or why it cannot be asked now.
-    remote: Result<Arc<temps_deployer::remote::RemoteNodeDeployer>, String>,
+    remote: Result<Arc<temps_deployer::remote::RemoteNodeDeployer>, ImageNameHostError>,
 }
 
 impl DeploymentService {
@@ -593,7 +593,9 @@ impl DeploymentService {
             let node_id = node.id;
             let node_name = node.name.clone();
             let remote = if node.status == OFFLINE_NODE_STATUS {
-                Err("the server is offline".to_string())
+                Err(ImageNameHostError::Offline {
+                    node: node_name.clone(),
+                })
             } else {
                 match self.remote_container_operations(node).await {
                     Ok(operations) => match operations.runtime_health_remote() {
@@ -613,7 +615,10 @@ impl DeploymentService {
                             %error,
                             "Could not reach a worker node to look after its images; it is tried again on a later run"
                         );
-                        Err(error.to_string())
+                        Err(ImageNameHostError::Agent {
+                            node: node_name.clone(),
+                            source: Box::new(error),
+                        })
                     }
                 }
             };
@@ -657,43 +662,58 @@ impl WorkerImageDaemons for DeploymentService {
 }
 
 /// A worker's uploaded images, reached through its agent.
-struct RemoteImageNames(Arc<temps_deployer::remote::RemoteNodeDeployer>);
+struct RemoteImageNames {
+    node_name: String,
+    remote: Arc<temps_deployer::remote::RemoteNodeDeployer>,
+}
+
+impl RemoteImageNames {
+    fn failed(&self, error: temps_deployer::DeployerError) -> ImageNameHostError {
+        ImageNameHostError::Agent {
+            node: self.node_name.clone(),
+            source: Box::new(error),
+        }
+    }
+}
 
 #[async_trait::async_trait]
 impl ImageNameHost for RemoteImageNames {
     async fn names_of_uploads(
         &self,
         image_ids: &[String],
-    ) -> Result<Vec<temps_deployer::NamedImage>, String> {
-        temps_deployer::ContainerDeployer::names_of_uploads(self.0.as_ref(), image_ids)
+    ) -> Result<Vec<temps_deployer::NamedImage>, ImageNameHostError> {
+        temps_deployer::ContainerDeployer::names_of_uploads(self.remote.as_ref(), image_ids)
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| self.failed(error))
     }
 
     async fn remove_names(
         &self,
         names: &[temps_deployer::ImageName],
-    ) -> Result<Vec<temps_deployer::NameRemoval>, String> {
-        temps_deployer::ContainerDeployer::remove_image_names(self.0.as_ref(), names)
+    ) -> Result<Vec<temps_deployer::NameRemoval>, ImageNameHostError> {
+        temps_deployer::ContainerDeployer::remove_image_names(self.remote.as_ref(), names)
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| self.failed(error))
     }
 }
 
 #[async_trait::async_trait]
 impl WorkerImageNameHosts for DeploymentService {
-    async fn worker_image_name_hosts(&self) -> Result<Vec<ImageNameServer>, String> {
+    async fn worker_image_name_hosts(&self) -> Result<Vec<ImageNameServer>, ImageNameHostError> {
         Ok(self
             .workers_with_images()
             .await
-            .map_err(|error| error.to_string())?
+            .map_err(|source| ImageNameHostError::Workers { source })?
             .into_iter()
             .map(|worker| ImageNameServer {
                 node_id: worker.node_id,
-                name: worker.node_name,
-                host: worker
-                    .remote
-                    .map(|remote| Arc::new(RemoteImageNames(remote)) as Arc<dyn ImageNameHost>),
+                name: worker.node_name.clone(),
+                host: worker.remote.map(|remote| {
+                    Arc::new(RemoteImageNames {
+                        node_name: worker.node_name,
+                        remote,
+                    }) as Arc<dyn ImageNameHost>
+                }),
             })
             .collect())
     }
@@ -1644,13 +1664,16 @@ mod tests {
             .expect("the node list is read");
         let reasons: Vec<_> = servers
             .iter()
-            .map(|server| (server.node_id, server.host.as_ref().err().cloned()))
+            .map(|server| {
+                let reason = server.host.as_ref().err().map(ToString::to_string);
+                (server.node_id, reason)
+            })
             .collect();
         let [(3, Some(no_token)), (5, Some(offline))] = reasons.as_slice() else {
             panic!("both nodes with a reason: {reasons:?}");
         };
         assert!(no_token.contains("token"), "{no_token}");
-        assert_eq!(offline, "the server is offline");
+        assert!(offline.ends_with(" is offline"), "{offline}");
         assert!(service.worker_image_name_hosts().await.is_err());
     }
 }

@@ -18,9 +18,11 @@
 //! by the image's ID, and their deployments have another name for it by now.
 //!
 //! Docker removes a name by its text, with no condition on the image behind
-//! it. If something moves a name in the moment between the check and the
-//! removal, the new name is lost and Docker fetches that image again when it
-//! is next needed.
+//! it, and does not say when a container is created. Both are therefore looked
+//! at again right before each removal. What remains is the time of one request:
+//! a container created from the name just then runs on without it, and a name
+//! moved to another image just then is taken from that image, which Docker
+//! deletes if it has no other name and no container.
 
 use std::collections::{HashMap, HashSet};
 
@@ -127,8 +129,9 @@ pub async fn give_upload_name(
             }),
         )
         .await
-        .map_err(|source| DockerUtilError::ImageInventory {
-            operation: "name an uploaded image",
+        .map_err(|source| DockerUtilError::ImageNaming {
+            operation: "give an uploaded image the name",
+            name: repository.clone(),
             source,
         })?;
     Ok(format!("{repository}:immutable"))
@@ -178,10 +181,11 @@ pub async fn remove_names(
     if names.is_empty() {
         return Ok(Vec::new());
     }
-    let used = names_containers_use(docker).await?;
+    let mut used = NamesInUse::default();
+    used.refresh(docker).await?;
     let mut answers = Vec::with_capacity(names.len());
     for name in names {
-        answers.push(match remove_name(docker, name, &used).await {
+        answers.push(match remove_name(docker, name, &mut used).await {
             Ok(answer) => answer,
             Err(error) => NameRemoval::Failed {
                 reason: error.to_string(),
@@ -211,107 +215,169 @@ struct NameUser {
 
 /// The image name each container, running or stopped, was created from. The
 /// container list is not enough: it shows an ID once the name has moved.
-async fn names_containers_use(
-    docker: &Docker,
-) -> Result<HashMap<String, Vec<NameUser>>, DockerUtilError> {
-    let failed = |operation| move |source| DockerUtilError::ImageInventory { operation, source };
-    let containers = docker
-        .list_containers(Some(ListContainersOptions {
-            all: true,
-            ..Default::default()
-        }))
-        .await
-        .map_err(failed("list the containers of the Docker daemon"))?;
-    let mut used: HashMap<String, Vec<NameUser>> = HashMap::new();
-    for id in containers.into_iter().filter_map(|container| container.id) {
-        let container = match docker
-            .inspect_container(&id, None::<InspectContainerOptions>)
+#[derive(Default)]
+struct NamesInUse {
+    users: HashMap<String, Vec<NameUser>>,
+    /// A container keeps what it was created from, so each is read once.
+    read: HashSet<String>,
+}
+
+impl NamesInUse {
+    /// Read the containers that were created since the last time.
+    async fn refresh(&mut self, docker: &Docker) -> Result<(), DockerUtilError> {
+        let failed =
+            |operation| move |source| DockerUtilError::ImageInventory { operation, source };
+        let containers = docker
+            .list_containers(Some(ListContainersOptions {
+                all: true,
+                ..Default::default()
+            }))
             .await
-        {
-            Ok(container) => container,
-            Err(error) if is_not_found(&error) => continue,
-            Err(error) => {
-                return Err(failed("read which image a container was created from")(
-                    error,
-                ))
+            .map_err(failed("list the containers of the Docker daemon"))?;
+        for id in containers.into_iter().filter_map(|container| container.id) {
+            if self.read.contains(&id) {
+                continue;
             }
-        };
-        let Some(config) = container.config else {
-            continue;
-        };
-        if let Some(image) = config.image {
-            let user = NameUser {
-                container: container
-                    .name
-                    .map(|name| name.trim_start_matches('/').to_string())
-                    .unwrap_or(id),
-                image_id: container.image,
-                deployment: config
-                    .labels
-                    .and_then(|labels| labels.get(DEPLOYMENT_CONTAINER_LABEL)?.parse().ok()),
+            let container = match docker
+                .inspect_container(&id, None::<InspectContainerOptions>)
+                .await
+            {
+                Ok(container) => container,
+                Err(error) if is_not_found(&error) => continue,
+                Err(error) => {
+                    return Err(failed("read which image a container was created from")(
+                        error,
+                    ))
+                }
             };
-            used.entry(canonical_image_reference(&image))
-                .or_default()
-                .push(user);
+            self.read.insert(id.clone());
+            let Some(config) = container.config else {
+                continue;
+            };
+            if let Some(image) = config.image {
+                let user = NameUser {
+                    container: container
+                        .name
+                        .map(|name| name.trim_start_matches('/').to_string())
+                        .unwrap_or(id),
+                    image_id: container.image,
+                    deployment: config
+                        .labels
+                        .and_then(|labels| labels.get(DEPLOYMENT_CONTAINER_LABEL)?.parse().ok()),
+                };
+                self.users
+                    .entry(canonical_image_reference(&image))
+                    .or_default()
+                    .push(user);
+            }
         }
+        Ok(())
     }
-    Ok(used)
+
+    /// The answer when a container needs `name`. Those of the deployments that
+    /// have another name for the image do not.
+    fn answer(&self, name: &ImageName) -> Option<NameRemoval> {
+        let its_own = |user: &NameUser| {
+            user.image_id.as_deref() == Some(name.image_id.as_str())
+                && user
+                    .deployment
+                    .is_some_and(|deployment| name.deployments.contains(&deployment))
+        };
+        self.users
+            .get(&canonical_image_reference(&name.name))
+            .and_then(|users| users.iter().find(|user| !its_own(user)))
+            .map(|user| NameRemoval::InUse {
+                container: user.container.clone(),
+            })
+    }
+}
+
+/// The names of the image `name` is a name of, that one first as Docker spells
+/// it; or why there is nothing to remove. An ID or a digest is not a name.
+async fn names_with(
+    docker: &Docker,
+    name: &ImageName,
+) -> Result<Result<Vec<String>, NameRemoval>, DockerUtilError> {
+    let image = match docker.inspect_image(&name.name).await {
+        Ok(image) => image,
+        Err(error) if is_not_found(&error) => return Ok(Err(NameRemoval::Absent)),
+        Err(source) => {
+            return Err(DockerUtilError::ImageNaming {
+                operation: "read the image named",
+                name: name.name.clone(),
+                source,
+            })
+        }
+    };
+    if image.id.as_deref() != Some(name.image_id.as_str()) {
+        return Ok(Err(NameRemoval::Moved));
+    }
+    let asked = canonical_image_reference(&name.name);
+    let (mut names, others): (Vec<_>, Vec<_>) = image
+        .repo_tags
+        .unwrap_or_default()
+        .into_iter()
+        .partition(|other| canonical_image_reference(other) == asked);
+    if names.is_empty() {
+        return Ok(Err(NameRemoval::Absent));
+    }
+    names.extend(others);
+    Ok(Ok(names))
 }
 
 async fn remove_name(
     docker: &Docker,
     name: &ImageName,
-    used: &HashMap<String, Vec<NameUser>>,
-) -> Result<NameRemoval, DockerError> {
+    used: &mut NamesInUse,
+) -> Result<NameRemoval, DockerUtilError> {
     if is_own_name(&name.name) {
         return Ok(NameRemoval::Failed {
             reason: "it is a name Temps itself gave".to_string(),
         });
     }
-    let its_own = |user: &&NameUser| {
-        user.image_id.as_deref() == Some(name.image_id.as_str())
-            && user
-                .deployment
-                .is_some_and(|deployment| name.deployments.contains(&deployment))
+    if let Some(answer) = used.answer(name) {
+        return Ok(answer);
+    }
+    match names_with(docker, name).await? {
+        Err(nothing) => return Ok(nothing),
+        Ok(names) if names.len() == 1 => {
+            docker
+                .tag_image(
+                    &name.image_id,
+                    Some(TagImageOptions {
+                        repo: Some(format!(
+                            "{OWN_IMAGE_PREFIX}uploaded/{}",
+                            name.image_id.trim_start_matches("sha256:")
+                        )),
+                        tag: Some("kept".to_string()),
+                    }),
+                )
+                .await
+                .map_err(|source| DockerUtilError::ImageNaming {
+                    operation: "give one of Temps' names to the image named",
+                    name: name.name.clone(),
+                    source,
+                })?;
+        }
+        Ok(_) => {}
+    }
+    used.refresh(docker).await?;
+    if let Some(answer) = used.answer(name) {
+        return Ok(answer);
+    }
+    // Last, so that as little as possible can happen before the removal.
+    let names = match names_with(docker, name).await? {
+        Ok(names) if names.len() > 1 => names,
+        Ok(_) => {
+            return Ok(NameRemoval::Failed {
+                reason: "it is the only name of the image".to_string(),
+            })
+        }
+        Err(nothing) => return Ok(nothing),
     };
-    if let Some(user) = used
-        .get(&canonical_image_reference(&name.name))
-        .and_then(|users| users.iter().find(|user| !its_own(user)))
-    {
-        return Ok(NameRemoval::InUse {
-            container: user.container.clone(),
-        });
-    }
-    let image = match docker.inspect_image(&name.name).await {
-        Ok(image) => image,
-        Err(error) if is_not_found(&error) => return Ok(NameRemoval::Absent),
-        Err(error) => return Err(error),
-    };
-    if image.id.as_deref() != Some(name.image_id.as_str()) {
-        return Ok(NameRemoval::Moved);
-    }
-    if !image
-        .repo_tags
-        .unwrap_or_default()
-        .iter()
-        .any(|other| *other != name.name)
-    {
-        docker
-            .tag_image(
-                &name.image_id,
-                Some(TagImageOptions {
-                    repo: Some(format!(
-                        "{OWN_IMAGE_PREFIX}uploaded/{}",
-                        name.image_id.trim_start_matches("sha256:")
-                    )),
-                    tag: Some("kept".to_string()),
-                }),
-            )
-            .await?;
-    }
     match docker
         .remove_image(
-            &name.name,
+            &names[0],
             Some(RemoveImageOptions {
                 force: false,
                 noprune: true,
@@ -323,7 +389,11 @@ async fn remove_name(
     {
         Ok(_) => Ok(NameRemoval::Removed),
         Err(error) if is_not_found(&error) => Ok(NameRemoval::Absent),
-        Err(error) => Err(error),
+        Err(source) => Err(DockerUtilError::ImageNaming {
+            operation: "remove the image name",
+            name: name.name.clone(),
+            source,
+        }),
     }
 }
 

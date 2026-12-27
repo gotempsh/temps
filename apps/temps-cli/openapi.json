@@ -138461,6 +138461,18 @@
       "get": {
         "description": "An uploaded image has one name, the one Temps gives it. Images uploaded to\nan older version can have further names; each server is looked at once and\nthey are removed, unless something may use them. The names are those of\nevery project, so only an instance administrator can read them.",
         "operationId": "list_uploaded_image_names",
+        "parameters": [
+          {
+            "description": "Only this server. 0 is the control plane.",
+            "in": "query",
+            "name": "node_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -138471,6 +138483,9 @@
               }
             },
             "description": "What was done on each server"
+          },
+          "400": {
+            "description": "The server ID is not a number"
           },
           "401": {
             "description": "Unauthorized"

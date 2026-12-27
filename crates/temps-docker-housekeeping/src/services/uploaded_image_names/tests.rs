@@ -30,6 +30,8 @@ struct Daemon {
     used: HashMap<String, String>,
     /// Names Docker does not remove now.
     refused: Mutex<HashSet<String>>,
+    /// Docker gives no names now.
+    unnamed: Mutex<bool>,
 }
 
 impl Daemon {
@@ -57,7 +59,10 @@ impl Daemon {
 
 #[async_trait::async_trait]
 impl ImageNameHost for Daemon {
-    async fn names_of_uploads(&self, image_ids: &[String]) -> Result<Vec<NamedImage>, String> {
+    async fn names_of_uploads(
+        &self,
+        image_ids: &[String],
+    ) -> Result<Vec<NamedImage>, ImageNameHostError> {
         let images = self.images.lock().unwrap();
         Ok(images
             .iter()
@@ -74,7 +79,12 @@ impl ImageNameHost for Daemon {
         image_id: &str,
         project_id: i32,
         environment_id: i32,
-    ) -> Result<String, String> {
+    ) -> Result<String, ImageNameHostError> {
+        if *self.unnamed.lock().unwrap() {
+            return Err(ImageNameHostError::Offline {
+                node: "Docker".to_string(),
+            });
+        }
         let name = own_name(image_id, project_id, environment_id);
         let mut images = self.images.lock().unwrap();
         for image in images.iter_mut() {
@@ -85,7 +95,10 @@ impl ImageNameHost for Daemon {
         Ok(name)
     }
 
-    async fn remove_names(&self, names: &[ImageName]) -> Result<Vec<NameRemoval>, String> {
+    async fn remove_names(
+        &self,
+        names: &[ImageName],
+    ) -> Result<Vec<NameRemoval>, ImageNameHostError> {
         let mut images = self.images.lock().unwrap();
         let refused = self.refused.lock().unwrap();
         Ok(names
@@ -141,24 +154,27 @@ pub(crate) fn server_config(data_dir: &std::path::Path) -> temps_config::ServerC
     }
 }
 
-/// A worker's ID, and its daemon or the reason it cannot be asked.
-type Worker = (i32, Result<Arc<Daemon>, String>);
+/// A worker's ID, and its daemon unless it is offline.
+type Worker = (i32, Option<Arc<Daemon>>);
 
 #[derive(Default)]
 struct Workers(Mutex<Vec<Worker>>);
 
 #[async_trait::async_trait]
 impl WorkerImageNameHosts for Workers {
-    async fn worker_image_name_hosts(&self) -> Result<Vec<ImageNameServer>, String> {
+    async fn worker_image_name_hosts(&self) -> Result<Vec<ImageNameServer>, ImageNameHostError> {
         let workers = self.0.lock().unwrap();
         Ok(workers
             .iter()
             .map(|(node_id, daemon)| ImageNameServer {
                 node_id: *node_id,
                 name: format!("worker-{node_id}"),
-                host: daemon
-                    .clone()
-                    .map(|daemon| daemon as Arc<dyn ImageNameHost>),
+                host: match daemon {
+                    Some(daemon) => Ok(daemon.clone() as Arc<dyn ImageNameHost>),
+                    None => Err(ImageNameHostError::Offline {
+                        node: format!("worker-{node_id}"),
+                    }),
+                },
             })
             .collect())
     }
@@ -410,6 +426,9 @@ async fn an_uploaded_image_keeps_only_names_in_use() -> TestResult {
                     "registry.example.com/api:1",
                     "postgres:18",
                     "shop-12:latest",
+                    // Of the same build, for another architecture.
+                    "shop-12:latest-arm64",
+                    "node:22-slim",
                     "ghcr.io/gotempsh/gateway:1",
                     "tool:1",
                 ],
@@ -430,6 +449,7 @@ async fn an_uploaded_image_keeps_only_names_in_use() -> TestResult {
             UPLOAD,
             "postgres:18",
             "shop-12:latest",
+            "shop-12:latest-arm64",
             "ghcr.io/gotempsh/gateway:1",
             "tool:1"
         ]
@@ -440,7 +460,7 @@ async fn an_uploaded_image_keeps_only_names_in_use() -> TestResult {
     assert_eq!(daemon.names("sha256:dd"), [claim, "plugin/app:1"]);
     assert_eq!(daemon.names("sha256:ee"), ["python:3"]);
 
-    let results = service.results().await?;
+    let results = service.results(None).await?;
     let [result] = results.as_slice() else {
         panic!("one server: {results:?}");
     };
@@ -458,22 +478,24 @@ async fn an_uploaded_image_keeps_only_names_in_use() -> TestResult {
         [
             name("alpine:3", "sha256:bb"),
             name("node:22", "sha256:aa"),
+            name("node:22-slim", "sha256:aa"),
             name("registry.example.com/api:1", "sha256:aa"),
             name("shop/web:3", "sha256:bb"),
             name(older, "sha256:cc"),
         ]
     );
-    assert_eq!(result.cleanup.removed_count, 5);
+    assert_eq!(result.cleanup.removed_count, 6);
     assert_eq!(
         kept(result),
         [
             ("ghcr.io/gotempsh/gateway:1", KeptReason::Temps),
             ("postgres:18", KeptReason::Service),
             ("shop-12:latest", KeptReason::Build),
+            ("shop-12:latest-arm64", KeptReason::Build),
             ("tool:1", KeptReason::Container),
         ]
     );
-    assert_eq!(result.cleanup.kept_count, 4);
+    assert_eq!(result.cleanup.kept_count, 5);
     Ok(())
 }
 
@@ -531,7 +553,7 @@ async fn the_images_of_other_projects_keep_their_names() -> TestResult {
     ];
     others.sort();
     assert_eq!(setup.references(other.0).await?, others);
-    let results = service.results().await?;
+    let results = service.results(None).await?;
     assert_eq!(kept(&results[0]), [(registry, KeptReason::Deployment)]);
     Ok(())
 }
@@ -561,7 +583,7 @@ async fn an_unfinished_deployment_keeps_the_name_it_started_with() -> TestResult
     let row = |state: &str, name: &str| (state.to_string(), name.to_string(), name.to_string());
     let references = setup.references(setup.project).await?;
     assert_eq!(references, [row("running", "web:1")]);
-    let first = service.results().await?.remove(0).cleanup;
+    let first = service.results(None).await?.remove(0).cleanup;
     assert_eq!(first.completed_at, None);
     let error = first.last_error.expect("why it is not done");
     assert!(error.contains("has not finished"), "{error}");
@@ -572,6 +594,82 @@ async fn an_unfinished_deployment_keeps_the_name_it_started_with() -> TestResult
     assert_eq!(daemon.names("sha256:aa"), std::slice::from_ref(&own));
     let references = setup.references(setup.project).await?;
     assert_eq!(references, [row("deployed", &own)]);
+    Ok(())
+}
+
+/// A worker keeps a chosen name as long as the control plane can still free
+/// it, because the deployment has not finished or the control plane could not
+/// name the image, and loses it afterwards.
+#[tokio::test]
+async fn a_worker_waits_for_the_control_plane() -> TestResult {
+    let Some(setup) = Setup::new().await? else {
+        return Ok(());
+    };
+    setup
+        .deploy("web:1", uploaded("web:1", "sha256:aa"))
+        .await?;
+    setup.worker(3).await?;
+    let db = setup.db.connection_arc();
+    let [local, worker] =
+        [(); 2].map(|()| Arc::new(Daemon::with(&[("sha256:aa", &["web:1", "node:22"])])));
+    *setup.workers.0.lock().unwrap() = vec![(3, Some(worker.clone()))];
+    let service = setup.service(&local);
+    let of_worker = || async {
+        let mut results = service.results(None).await?;
+        Ok::<_, UploadedImageNamesError>(results.remove(1).cleanup)
+    };
+
+    db.execute_unprepared("UPDATE deployments SET state = 'running'")
+        .await?;
+    assert!(!service.look_at_servers().await?);
+    assert_eq!(worker.names("sha256:aa"), ["web:1"]);
+    let waiting = of_worker().await?;
+    assert_eq!(waiting.completed_at, None);
+    let error = waiting.last_error.expect("why it is not done");
+    assert!(error.contains("has not finished"), "{error}");
+
+    db.execute_unprepared("UPDATE deployments SET state = 'deployed'")
+        .await?;
+    *local.unnamed.lock().unwrap() = true;
+    assert!(!service.look_at_servers().await?);
+    assert_eq!(worker.names("sha256:aa"), ["web:1"]);
+    let waiting = of_worker().await?;
+    assert_eq!(waiting.completed_at, None);
+    let error = waiting.last_error.expect("why it is not done");
+    assert!(error.contains("the control plane is not done"), "{error}");
+
+    *local.unnamed.lock().unwrap() = false;
+    assert!(service.look_at_servers().await?);
+    let own = setup.own_name("sha256:aa");
+    assert_eq!(local.names("sha256:aa"), std::slice::from_ref(&own));
+    // The daemon in this test drops the last name; Docker gives the image one
+    // of Temps' names first.
+    assert!(worker.names("sha256:aa").is_empty());
+    assert!(of_worker().await?.completed_at.is_some());
+    Ok(())
+}
+
+/// A control plane that does not have the image cannot free its name. The
+/// worker keeps the name and is done, instead of waiting forever.
+#[tokio::test]
+async fn a_worker_does_not_wait_for_an_image_only_it_has() -> TestResult {
+    let Some(setup) = Setup::new().await? else {
+        return Ok(());
+    };
+    setup
+        .deploy("web:1", uploaded("web:1", "sha256:aa"))
+        .await?;
+    setup.worker(3).await?;
+    let local = Arc::new(Daemon::default());
+    let worker = Arc::new(Daemon::with(&[("sha256:aa", &["web:1"])]));
+    *setup.workers.0.lock().unwrap() = vec![(3, Some(worker.clone()))];
+    let service = setup.service(&local);
+
+    assert!(service.look_at_servers().await?);
+
+    assert_eq!(worker.names("sha256:aa"), ["web:1"]);
+    let results = service.results(None).await?;
+    assert_eq!(kept(&results[1]), [("web:1", KeptReason::Deployment)]);
     Ok(())
 }
 
@@ -592,7 +690,7 @@ async fn a_server_is_looked_at_once() -> TestResult {
     assert!(service.look_at_servers().await?);
 
     assert_eq!(daemon.names("sha256:aa"), [UPLOAD, "mine:1"]);
-    assert_eq!(service.results().await?[0].cleanup.removed_count, 1);
+    assert_eq!(service.results(None).await?[0].cleanup.removed_count, 1);
     Ok(())
 }
 
@@ -608,7 +706,7 @@ async fn a_failed_removal_is_tried_again() -> TestResult {
     let service = setup.service(&daemon);
 
     assert!(!service.look_at_servers().await?);
-    let first = service.results().await?.remove(0).cleanup;
+    let first = service.results(None).await?.remove(0).cleanup;
     assert_eq!(first.completed_at, None);
     let error = first.last_error.expect("why it is not done");
     assert!(
@@ -619,13 +717,40 @@ async fn a_failed_removal_is_tried_again() -> TestResult {
 
     daemon.refused.lock().unwrap().clear();
     assert!(service.look_at_servers().await?);
-    let second = service.results().await?.remove(0).cleanup;
+    let second = service.results(None).await?.remove(0).cleanup;
     assert!(second.completed_at.is_some());
     assert_eq!(second.last_error, None);
     assert_eq!(second.removed_count, 2);
     let removed: Vec<_> = second.removed.0.iter().map(|name| &name.name).collect();
     assert_eq!(removed, ["a:1", "b:1"]);
     assert_eq!(daemon.names("sha256:aa"), [UPLOAD]);
+    Ok(())
+}
+
+/// The list has a limit over all attempts; the count has every name.
+#[tokio::test]
+async fn the_list_of_removed_names_has_a_limit() -> TestResult {
+    let Some(setup) = Setup::new().await? else {
+        return Ok(());
+    };
+    setup.deploy(UPLOAD, uploaded(UPLOAD, "sha256:aa")).await?;
+    let half = MAX_STORED_NAMES / 2 + 10;
+    let names: Vec<String> = (0..2 * half).map(|name| format!("web:{name}")).collect();
+    let all: Vec<&str> = std::iter::once(UPLOAD)
+        .chain(names.iter().map(String::as_str))
+        .collect();
+    let daemon = Arc::new(Daemon::with(&[("sha256:aa", &all)]));
+    *daemon.refused.lock().unwrap() = names[half..].iter().cloned().collect();
+    let service = setup.service(&daemon);
+
+    assert!(!service.look_at_servers().await?);
+    daemon.refused.lock().unwrap().clear();
+    assert!(service.look_at_servers().await?);
+
+    let result = service.results(None).await?.remove(0).cleanup;
+    assert_eq!(result.removed_count, i32::try_from(names.len())?);
+    let listed: Vec<_> = result.removed.0.iter().map(|name| &name.name).collect();
+    assert_eq!(listed, names[..MAX_STORED_NAMES].iter().collect::<Vec<_>>());
     Ok(())
 }
 
@@ -645,10 +770,7 @@ async fn every_worker_is_looked_at_when_it_can_be_reached() -> TestResult {
     setup.worker(4).await?;
     let [local, near, away] = ["sha256:aa", "sha256:other-id", "sha256:aa"]
         .map(|id| Arc::new(Daemon::with(&[(id, &[UPLOAD, "shop/web:3", "node:22"])])));
-    *setup.workers.0.lock().unwrap() = vec![
-        (3, Err("the server is offline".to_string())),
-        (4, Ok(near.clone())),
-    ];
+    *setup.workers.0.lock().unwrap() = vec![(3, None), (4, Some(near.clone()))];
     let service = setup.service(&local);
 
     assert!(!service.look_at_servers().await?);
@@ -657,7 +779,7 @@ async fn every_worker_is_looked_at_when_it_can_be_reached() -> TestResult {
         [UPLOAD.to_string(), setup.own_name("sha256:aa")]
     );
     assert_eq!(near.names("sha256:other-id"), [UPLOAD]);
-    let results = service.results().await?;
+    let results = service.results(None).await?;
     let of = |node_id: i32| {
         let result = results.iter().find(|row| row.cleanup.node_id == node_id);
         result.expect("a result")
@@ -666,7 +788,7 @@ async fn every_worker_is_looked_at_when_it_can_be_reached() -> TestResult {
     assert_eq!(of(3).cleanup.completed_at, None);
     assert_eq!(
         of(3).cleanup.last_error.as_deref(),
-        Some("the server is offline")
+        Some("worker-3 is offline")
     );
     assert_eq!(
         of(4).cleanup.removed.0,
@@ -677,7 +799,7 @@ async fn every_worker_is_looked_at_when_it_can_be_reached() -> TestResult {
     );
     assert!(of(4).cleanup.completed_at.is_some());
 
-    setup.workers.0.lock().unwrap()[0].1 = Ok(away.clone());
+    setup.workers.0.lock().unwrap()[0].1 = Some(away.clone());
     assert!(service.look_at_servers().await?);
     assert_eq!(away.names("sha256:aa"), [UPLOAD]);
     Ok(())
@@ -704,7 +826,7 @@ async fn nothing_goes_while_a_service_configuration_cannot_be_read() -> TestResu
         UploadedImageNamesError::ServiceConfig { .. }
     ));
     assert_eq!(daemon.names("sha256:aa"), [UPLOAD, "node:22"]);
-    let result = service.results().await?.remove(0).cleanup;
+    let result = service.results(None).await?.remove(0).cleanup;
     assert_eq!(result.completed_at, None);
     let recorded = result.last_error.expect("why it is not done");
     assert!(recorded.contains("'db'"), "{recorded}");
@@ -748,17 +870,28 @@ async fn names_go_from_a_real_docker_daemon() -> TestResult {
     struct Real(bollard::Docker);
     #[async_trait::async_trait]
     impl ImageNameHost for Real {
-        async fn names_of_uploads(&self, ids: &[String]) -> Result<Vec<NamedImage>, String> {
+        async fn names_of_uploads(
+            &self,
+            ids: &[String],
+        ) -> Result<Vec<NamedImage>, ImageNameHostError> {
             let names = temps_docker_util::image_names::names_of_uploads(&self.0, ids);
-            names.await.map_err(|error| error.to_string())
+            Ok(names.await?)
         }
-        async fn give_upload_name(&self, id: &str, p: i32, e: i32) -> Result<String, String> {
+        async fn give_upload_name(
+            &self,
+            id: &str,
+            p: i32,
+            e: i32,
+        ) -> Result<String, ImageNameHostError> {
             let name = temps_docker_util::image_names::give_upload_name(&self.0, id, p, e);
-            name.await.map_err(|error| error.to_string())
+            Ok(name.await?)
         }
-        async fn remove_names(&self, names: &[ImageName]) -> Result<Vec<NameRemoval>, String> {
+        async fn remove_names(
+            &self,
+            names: &[ImageName],
+        ) -> Result<Vec<NameRemoval>, ImageNameHostError> {
             let answers = temps_docker_util::image_names::remove_names(&self.0, names);
-            answers.await.map_err(|error| error.to_string())
+            Ok(answers.await?)
         }
     }
 
@@ -862,7 +995,7 @@ async fn names_go_from_a_real_docker_daemon() -> TestResult {
     assert_eq!(container?.image.as_deref(), Some(image_id.as_str()));
     let refers = ("deployed".to_string(), own.clone(), own);
     assert_eq!(setup.references(setup.project).await?, [refers]);
-    let result = service.results().await?.remove(0);
+    let result = service.results(None).await?.remove(0);
     let mut removed = result.cleanup.removed.0.clone();
     removed.sort_by(|a, b| a.name.cmp(&b.name));
     assert_eq!(

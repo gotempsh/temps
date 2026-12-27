@@ -18,6 +18,9 @@ import {
 export const UPLOADED_IMAGE_NAMES_DISMISSED_KEY =
   'temps-uploaded-image-names-dismissed'
 
+/** A console left open learns this late of names removed since. */
+const REFETCH_INTERVAL_MS = 5 * 60_000
+
 function readDismissed(): string | null {
   try {
     return localStorage.getItem(UPLOADED_IMAGE_NAMES_DISMISSED_KEY)
@@ -38,7 +41,10 @@ export function UploadedImageNamesBanner() {
   const { data } = useQuery({
     ...listUploadedImageNamesOptions(),
     enabled: isAdmin,
-    staleTime: 10 * 60_000,
+    staleTime: 60_000,
+    // Temps looks at a server a minute after the start, and at one that was
+    // away hours later: a console left open has to ask again.
+    refetchInterval: REFETCH_INTERVAL_MS,
   })
 
   const { removed, kept } = nameTotals(data?.servers)

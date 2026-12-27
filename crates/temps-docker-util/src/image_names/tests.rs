@@ -136,6 +136,7 @@ async fn only_the_names_asked_for_go() {
             asked(&moved, &uploaded),
             asked(&format!("{unique}-absent:1"), &uploaded),
             asked(&own, &uploaded),
+            asked(&uploaded, &uploaded),
         ],
     )
     .await;
@@ -179,19 +180,22 @@ async fn only_the_names_asked_for_go() {
     assert_eq!(answers[3], NameRemoval::InUse { container: former });
     assert_eq!(answers[4], NameRemoval::Absent);
     assert!(matches!(answers[5], NameRemoval::Failed { .. }));
+    assert_eq!(answers[6], NameRemoval::Absent, "an ID is not a name");
     all.retain(|name| *name != spare);
     assert_eq!(left, all);
     assert_eq!(others_left, [other]);
 }
 
 /// Docker deletes an image with its last name, so an image gets one of Temps'
-/// names before that goes.
+/// names before that goes, however the name is spelled. A name a container was
+/// created from after the first look stays.
 #[tokio::test]
 async fn an_image_never_loses_its_last_name() {
     let Some(docker) = daemon("an_image_never_loses_its_last_name").await else {
         return;
     };
-    let name = format!("{}:1", unique_name("last"));
+    let short = unique_name("last");
+    let name = format!("{short}:latest");
     commit_unique_image(&docker, &name, [])
         .await
         .expect("a test image");
@@ -202,20 +206,27 @@ async fn an_image_never_loses_its_last_name() {
         .id
         .expect("an image ID");
 
-    let answers = remove_names(
-        &docker,
-        &[ImageName {
-            name: name.clone(),
-            image_id: image_id.clone(),
-            deployments: Vec::new(),
-        }],
-    )
-    .await;
+    let asked = ImageName {
+        name: short.clone(),
+        image_id: image_id.clone(),
+        deployments: Vec::new(),
+    };
+    let mut used = NamesInUse::default();
+    used.refresh(&docker).await.expect("read the containers");
+    let container = format!("{short}-container");
+    create_from(&docker, &container, &name).await;
+    let late = remove_name(&docker, &asked, &mut used).await;
+    let after_late = names_of(&docker, &image_id).await;
+    remove_container(&docker, &container).await;
+
+    let answers = remove_names(&docker, &[asked]).await;
     let left = names_of(&docker, &image_id).await;
     for name in left.iter().chain([&name]) {
         force_remove_image(&docker, name).await;
     }
 
+    assert_eq!(late.expect("look"), NameRemoval::InUse { container });
+    assert!(after_late.contains(&name), "{after_late:?}");
     assert_eq!(answers.expect("remove the name"), [NameRemoval::Removed]);
     assert_eq!(left.len(), 1);
     assert!(is_own_name(&left[0]), "{left:?}");

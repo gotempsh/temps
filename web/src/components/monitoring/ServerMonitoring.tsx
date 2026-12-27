@@ -820,6 +820,7 @@ export function ServerMonitoring({
             </Button>
           </CardContent>
         </Card>
+        {!embedded && <UploadedImageNamesCard />}
       </div>
     )
   }
