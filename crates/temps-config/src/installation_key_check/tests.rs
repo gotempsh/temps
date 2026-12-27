@@ -209,6 +209,54 @@ impl Server {
         .await;
     }
 
+    async fn project_id(&self) -> i32 {
+        use sea_orm::EntityTrait;
+        temps_entities::projects::Entity::find()
+            .one(self.database.connection_arc().as_ref())
+            .await
+            .unwrap()
+            .expect("there is a project")
+            .id
+    }
+
+    async fn salt(&self, key: &EncryptionService) {
+        self.run(&format!(
+            "INSERT INTO analytics_identity_salts (day, salt) VALUES ('2026-01-01', '{}') \
+             ON CONFLICT (day) DO UPDATE SET salt = excluded.salt",
+            key.encrypt_string("salt").unwrap()
+        ))
+        .await;
+    }
+
+    /// An event of the project, and one its project's own key sealed.
+    async fn workflow_event(&self, key: &EncryptionService) {
+        self.run(
+            "INSERT INTO environments (name, slug, subdomain, host, upstreams, created_at, \
+             updated_at, project_id) SELECT 'e', 'e', 'e', 'e.example.com', '[]', now(), now(), \
+             id FROM projects LIMIT 1",
+        )
+        .await;
+        use sea_orm::EntityTrait;
+        let environment = temps_entities::environments::Entity::find()
+            .one(self.database.connection_arc().as_ref())
+            .await
+            .unwrap()
+            .expect("there is an environment");
+        let (project, environment) = (environment.project_id, environment.id);
+        let data = format!(
+            "temps-workflows/v1|project:{project}|environment:{environment}|\
+             run:00000000-0000-0000-0000-000000000000|event|4:paid|2:42"
+        );
+        let sealed = key.encrypt_with_aad(b"{}", data.as_bytes()).unwrap();
+        self.run(&format!(
+            "INSERT INTO workflow_events (project_id, environment_id, name, event_key, \
+             payload_encrypted, source) VALUES \
+             ({project}, {environment}, 'paid', '42', '{sealed}', 'api'), \
+             ({project}, {environment}, 'paid', '43', 'pk1:id:sealed', 'api')"
+        ))
+        .await;
+    }
+
     /// One no release uses any more, of the one project there is.
     async fn unused_value(&self, key: &EncryptionService) {
         self.run(
@@ -728,6 +776,163 @@ async fn no_cluster_ca_is_made_until_the_key_fits() {
     crate::cluster_ca::ensure_cluster_ca(&settings, &server.right)
         .await
         .expect("it is made with the right key");
+}
+
+/// Half of the entered secrets were sealed with each key.
+async fn half_and_half() -> Option<Server> {
+    let server = Server::new().await?;
+    server.project().await;
+    for n in 0..3 {
+        server.secret(&format!("A_{n}"), &server.right).await;
+        server.secret(&format!("B_{n}"), &server.wrong).await;
+    }
+    Some(server)
+}
+
+/// Neither key is recorded, whichever comes first and whatever is saved with it.
+#[tokio::test]
+async fn an_unclear_result_is_not_decided_by_what_is_saved_later() {
+    for first_is_a in [true, false] {
+        let Some(server) = half_and_half().await else {
+            return;
+        };
+        let (first, other) = if first_is_a {
+            (&server.right, &server.wrong)
+        } else {
+            (&server.wrong, &server.right)
+        };
+        assert!(!server.start(first).await);
+        let doubt = server.doubt().await.expect("it is in doubt at once");
+        assert_eq!((doubt.first_opened, doubt.first_tried), (3, 6));
+
+        for n in 0..5 {
+            server.secret(&format!("SAVED_{n}"), first).await;
+        }
+        for key in [other, first, other, first] {
+            assert!(!server.start(key).await, "first is A: {first_is_a}");
+        }
+        let later = server.doubt().await.expect("it still is");
+        assert_eq!((later.first_opened, later.first_tried), (3, 6));
+        assert_eq!((later.values_opened, later.values_tried), (8, 11));
+
+        // Somebody decides, by deleting what one of them does not open.
+        let left = if first_is_a { "B_%" } else { "A_%" };
+        server
+            .run(&format!("DELETE FROM secrets WHERE key LIKE '{left}'"))
+            .await;
+        assert!(server.start(first).await);
+    }
+}
+
+/// The other key is accepted as well once nothing is left that it does not open.
+#[tokio::test]
+async fn an_unclear_result_is_decided_for_the_other_key_too() {
+    let Some(server) = half_and_half().await else {
+        return;
+    };
+    let old = server.right.encrypt_string("value").unwrap();
+    server.mcp_server("of-a", &[old]).await;
+    assert!(!server.start(&server.right).await);
+    server.run("DELETE FROM secrets WHERE key LIKE 'A_%'").await;
+    assert!(!server.start(&server.wrong).await, "the MCP server is left");
+    let doubt = server.doubt().await.unwrap();
+    assert_eq!((doubt.values_opened, doubt.values_tried), (3, 4));
+    server.run("DELETE FROM project_mcp_definitions").await;
+    assert!(server.start(&server.wrong).await);
+}
+
+/// A few values the first key sealed itself do not keep the right one out.
+#[tokio::test]
+async fn the_other_key_is_right_when_it_opened_most_from_the_start() {
+    let Some(server) = Server::new().await else {
+        return;
+    };
+    server.project().await;
+    for n in 0..4 {
+        server.secret(&format!("A_{n}"), &server.right).await;
+    }
+    server.secret("B", &server.wrong).await;
+    assert!(!server.start(&server.wrong).await);
+    for n in 0..9 {
+        server.secret(&format!("SAVED_{n}"), &server.wrong).await;
+    }
+    assert!(!server.start(&server.wrong).await);
+    assert!(server.start(&server.right).await);
+}
+
+/// Nobody entered anything. What Temps replaces by itself is not proof while an
+/// old workspace value does not open.
+#[tokio::test]
+async fn a_replaced_value_does_not_outweigh_an_old_workspace_value() {
+    for made_by_an_earlier_release in [false, true] {
+        let Some(server) = Server::new().await else {
+            return;
+        };
+        server.project().await;
+        server.unused_value(&server.right).await;
+        server.salt(&server.right).await;
+        if made_by_an_earlier_release {
+            server.salt(&server.wrong).await;
+            server.cluster_ca(&server.wrong).await;
+        }
+        assert!(!server.start(&server.wrong).await);
+        server.salt(&server.wrong).await;
+        for _ in 0..2 {
+            assert!(!server.start(&server.wrong).await);
+        }
+        // With as much from each, nobody can tell.
+        assert_eq!(
+            server.start(&server.right).await,
+            !made_by_an_earlier_release
+        );
+    }
+}
+
+/// Only a workflow's data shows the key: its project's key, or a payload from
+/// before projects had one.
+#[tokio::test]
+async fn workflow_data_shows_the_key() {
+    let id = "11111111-1111-4111-8111-111111111111";
+    for has_project_key in [true, false] {
+        let Some(server) = Server::new().await else {
+            return;
+        };
+        server.project().await;
+        if has_project_key {
+            let project = server.project_id().await;
+            let wrapped = server.right.create_project_data_key(project, id).unwrap();
+            server
+                .run(&format!(
+                    "INSERT INTO workflow_project_keys (id, project_id, wrapped_key) \
+                     VALUES ('{id}', {project}, '{wrapped}')"
+                ))
+                .await;
+        } else {
+            server.workflow_event(&server.right).await;
+        }
+        assert!(!server.start(&server.wrong).await, "{has_project_key}");
+        assert!(server.doubt().await.is_some(), "it is in doubt at once");
+        server.cluster_ca(&server.wrong).await;
+        server.salt(&server.wrong).await;
+        for _ in 0..2 {
+            assert!(!server.start(&server.wrong).await, "{has_project_key}");
+        }
+        assert!(server.start(&server.right).await, "{has_project_key}");
+    }
+}
+
+/// A new column that is tied to its row is either tried or said to be left out.
+#[test]
+fn every_column_tied_to_its_row_is_accounted_for() {
+    for column in ENCRYPTED_COLUMNS {
+        let is_tied = matches!(
+            column.binding,
+            temps_core::stored_encryption::Binding::Row(_)
+        );
+        let is_known =
+            associated_data(column).is_some() || NOT_TRIED.contains(&(column.table, column.column));
+        assert_eq!(is_tied, is_known, "{}.{}", column.table, column.column);
+    }
 }
 
 /// Every name in the list is a column there is.

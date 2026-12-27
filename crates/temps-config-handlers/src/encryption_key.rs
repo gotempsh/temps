@@ -226,6 +226,8 @@ mod tests {
             unopened_columns: serde_json::json!(["webhooks.secret"]),
             values_opened: 1,
             values_tried: 4,
+            first_opened: 1,
+            first_tried: 4,
             noted_at: "2026-01-15T12:30:00Z".parse().unwrap(),
             last_start_at: "2026-01-16T12:30:00Z".parse().unwrap(),
         }

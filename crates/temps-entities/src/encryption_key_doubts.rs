@@ -28,6 +28,9 @@ pub struct Model {
     pub unopened_columns: Json,
     pub values_opened: i32,
     pub values_tried: i32,
+    /// What the first key that did not fit opened, of the values that decided.
+    pub first_opened: i32,
+    pub first_tried: i32,
     pub noted_at: DBDateTime,
     pub last_start_at: DBDateTime,
 }

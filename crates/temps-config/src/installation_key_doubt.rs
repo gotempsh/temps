@@ -118,6 +118,9 @@ pub(crate) struct Before {
     pub values: Vec<RememberedValues>,
     /// The keys that did not fit since then.
     pub key_refs: Vec<String>,
+    /// How many values the first of these opened, of those that decided.
+    pub opened: usize,
+    pub tried: usize,
 }
 
 pub(crate) async fn before(db: &impl ConnectionTrait) -> Result<Option<Before>, DbErr> {
@@ -139,12 +142,15 @@ fn read(doubt: encryption_key_doubts::Model) -> Result<Before, DbErr> {
     Ok(Before {
         values: serde_json::from_value(doubt.judged_by).map_err(failed)?,
         key_refs: serde_json::from_value(doubt.key_refs).map_err(failed)?,
+        opened: usize::try_from(doubt.first_opened).unwrap_or(0),
+        tried: usize::try_from(doubt.first_tried).unwrap_or(0),
     })
 }
 
 /// Remember that the key does not fit. The values an earlier doubt rests on
-/// stay while there is one of them, and so does every key that did not fit;
-/// what an administrator is told is brought up to date.
+/// stay while there is one of them, and so does every key that did not fit and
+/// what the first of them opened; what an administrator is told is brought up to
+/// date.
 ///
 /// Another control plane can start with another file at the same time, so what
 /// it noted since the judgement stays too.
@@ -171,6 +177,8 @@ pub(crate) async fn note(
     let mut before = earlier.map(read).transpose()?.unwrap_or(Before {
         values: Vec::new(),
         key_refs: Vec::new(),
+        opened,
+        tried,
     });
     if let Some(values) = &judgement.remember {
         if before.values == judgement.remembered {
@@ -191,6 +199,8 @@ pub(crate) async fn note(
         unopened_columns: Set(serde_json::to_value(columns).map_err(json)?),
         values_opened: Set(count(opened)),
         values_tried: Set(count(tried)),
+        first_opened: Set(count(before.opened)),
+        first_tried: Set(count(before.tried)),
         noted_at: Set(noted_at.unwrap_or(now)),
         last_start_at: Set(now),
     })

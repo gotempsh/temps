@@ -1634,6 +1634,8 @@ mod tests {
             unopened_columns: serde_json::json!([]),
             values_opened: 0,
             values_tried: 1,
+            first_opened: 0,
+            first_tried: 1,
             noted_at: chrono::Utc::now(),
             last_start_at: chrono::Utc::now(),
         };
