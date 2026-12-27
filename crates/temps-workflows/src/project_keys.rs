@@ -256,10 +256,12 @@ mod tests {
             let judged = temps_config::try_installation_key(env.conn.as_ref(), &other).await;
             assert_eq!(
                 judged.unwrap(),
-                temps_config::KeyEvidence::OpensNone {
+                temps_config::KeyEvidence::Unclear(temps_config::Unclear {
+                    opened: 0,
                     tried: 1,
                     columns: vec![format!("{table}.{column}")],
-                }
+                    not_judged: Vec::new(),
+                })
             );
             set(table, column, None).await.unwrap();
         }

@@ -140,6 +140,9 @@ pub enum MfaChallengeError {
     },
     #[error("MFA verifier configuration is invalid for user {user_id}: {reason}")]
     VerifierConfiguration { user_id: i32, reason: String },
+    /// No code can be checked against it, so trying another one does not help.
+    #[error("The stored second factor of user {user_id} cannot be read: {reason}")]
+    SecretUnreadable { user_id: i32, reason: String },
     #[error("MFA verification clock failed for user {user_id}: {reason}")]
     VerificationClock { user_id: i32, reason: String },
     #[error("MFA verifier could not run for user {user_id}: {reason}")]
@@ -170,8 +173,10 @@ pub enum MfaChallengeError {
 impl MfaChallengeError {
     fn from_guard(error: crate::mfa_guard::MfaGuardError) -> Self {
         match error {
-            crate::mfa_guard::MfaGuardError::InvalidSecret { user_id, reason }
-            | crate::mfa_guard::MfaGuardError::InvalidRecoveryCodes { user_id, reason } => {
+            crate::mfa_guard::MfaGuardError::InvalidSecret { user_id, reason } => {
+                MfaChallengeError::SecretUnreadable { user_id, reason }
+            }
+            crate::mfa_guard::MfaGuardError::InvalidRecoveryCodes { user_id, reason } => {
                 MfaChallengeError::VerifierConfiguration { user_id, reason }
             }
             crate::mfa_guard::MfaGuardError::VerifierUnavailable { user_id, reason }
@@ -5134,7 +5139,7 @@ mod tests {
 
         assert!(matches!(
             result,
-            Err(MfaChallengeError::VerifierConfiguration { user_id, .. })
+            Err(MfaChallengeError::SecretUnreadable { user_id, .. })
                 if user_id == user.id
         ));
     }

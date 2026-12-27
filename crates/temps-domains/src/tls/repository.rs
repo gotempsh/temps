@@ -296,6 +296,7 @@ impl DefaultCertificateRepository {
         // Encrypt the private key before saving
         let encrypted_private_key = if !cert.private_key_pem.is_empty() {
             self.encryption_service
+                .made_by_temps()
                 .encrypt_string(&cert.private_key_pem)
                 .map_err(|e| {
                     RepositoryError::Internal(format!("Failed to encrypt private key: {}", e))

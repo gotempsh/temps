@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! What the first key that did not fit opened, so that an unclear result is not
-//! decided by what is saved after it.
+//! Whether a doubt remembers every value there was when it began, and where there
+//! are values nobody can judge.
 
 use sea_orm_migration::prelude::*;
 
@@ -16,11 +16,8 @@ impl MigrationTrait for Migration {
             .get_connection()
             .execute_unprepared(
                 "ALTER TABLE encryption_key_doubts
-                     ADD COLUMN IF NOT EXISTS first_opened integer NOT NULL DEFAULT 0,
-                     ADD COLUMN IF NOT EXISTS first_tried integer NOT NULL DEFAULT 0;
-                 UPDATE encryption_key_doubts
-                     SET first_opened = values_opened, first_tried = values_tried
-                     WHERE first_tried = 0",
+                     ADD COLUMN IF NOT EXISTS remembers_all boolean NOT NULL DEFAULT FALSE,
+                     ADD COLUMN IF NOT EXISTS not_judged jsonb NOT NULL DEFAULT '[]'",
             )
             .await?;
         Ok(())
@@ -31,8 +28,8 @@ impl MigrationTrait for Migration {
             .get_connection()
             .execute_unprepared(
                 "ALTER TABLE encryption_key_doubts
-                     DROP COLUMN IF EXISTS first_opened,
-                     DROP COLUMN IF EXISTS first_tried",
+                     DROP COLUMN IF EXISTS remembers_all,
+                     DROP COLUMN IF EXISTS not_judged",
             )
             .await?;
         Ok(())
@@ -43,14 +40,14 @@ impl MigrationTrait for Migration {
 mod tests {
     use super::*;
 
-    /// A row written before these columns: its counts are the first ones, and
-    /// running the migration again leaves what was noted since alone.
+    /// A row from before these columns remembers only some values, and running the
+    /// migration again leaves what was noted since alone.
     #[tokio::test]
-    async fn a_doubt_there_is_keeps_its_counts() {
+    async fn a_doubt_there_is_does_not_remember_all() {
         if !temps_test_utils::external_database_configured()
             && !temps_test_utils::docker_available().await
         {
-            eprintln!("Skipping a_doubt_there_is_keeps_its_counts: database unavailable");
+            eprintln!("Skipping a_doubt_there_is_does_not_remember_all: database unavailable");
             return;
         }
         let mut test = temps_test_utils::TestDatabase::new().await.unwrap();
@@ -67,36 +64,31 @@ mod tests {
         )
         .await
         .unwrap();
-        let first = || async {
-            let row = db
-                .query_one(sea_orm::Statement::from_string(
-                    sea_orm::DbBackend::Postgres,
-                    "SELECT first_opened, first_tried FROM encryption_key_doubts",
-                ))
-                .await
-                .unwrap()
-                .unwrap();
-            (
-                row.try_get::<i32>("", "first_opened").unwrap(),
-                row.try_get::<i32>("", "first_tried").unwrap(),
-            )
+        let remembers_all = || async {
+            db.query_one(sea_orm::Statement::from_string(
+                sea_orm::DbBackend::Postgres,
+                "SELECT remembers_all FROM encryption_key_doubts",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get::<bool>("", "remembers_all")
+            .unwrap()
         };
 
         Migration.up(&manager).await.unwrap();
-        assert_eq!(first().await, (1, 5));
+        assert!(!remembers_all().await);
 
-        db.execute_unprepared(
-            "UPDATE encryption_key_doubts SET values_opened = 10, values_tried = 14",
-        )
-        .await
-        .unwrap();
+        db.execute_unprepared("UPDATE encryption_key_doubts SET remembers_all = TRUE")
+            .await
+            .unwrap();
         Migration.up(&manager).await.unwrap();
-        assert_eq!(first().await, (1, 5));
+        assert!(remembers_all().await);
 
         Migration.down(&manager).await.unwrap();
         Migration.down(&manager).await.unwrap();
         assert!(!manager
-            .has_column("encryption_key_doubts", "first_tried")
+            .has_column("encryption_key_doubts", "remembers_all")
             .await
             .unwrap());
         test.cleanup().await;

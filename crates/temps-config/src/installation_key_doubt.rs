@@ -4,10 +4,10 @@
 //! What Temps may do with an encryption key that is not known to be the right
 //! one.
 //!
-//! A start whose key does not open the stored secrets leaves a row in
-//! `encryption_key_doubts`: which key, some values it did not open, so that
-//! nothing sealed later passes for proof, and what an administrator is told.
-//! The row goes when a key is recorded as the installation's own.
+//! A start that cannot tell leaves a row in `encryption_key_doubts`: which key,
+//! what was stored then, so that nothing sealed later passes for proof, and what
+//! an administrator is told. The row goes when a key is recorded as the
+//! installation's own.
 //!
 //! Two questions follow from it:
 //!
@@ -21,6 +21,8 @@
 //! that is swapped after the right key was recorded is noticed as well, also by
 //! a server an administrator started in spite of it.
 
+use std::collections::HashSet;
+
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, EntityTrait,
@@ -31,7 +33,7 @@ use temps_core::key_provider::KeyProvider;
 use temps_core::EncryptionService;
 use temps_entities::{encryption_data_key_wraps, encryption_data_keys, encryption_key_doubts};
 
-use crate::installation_key_check::{Judgement, KeyEvidence, RememberedValues};
+use crate::installation_key_check::{RememberedValues, Unclear, ValueId};
 
 /// Whether the key of this process is on record as the one this installation
 /// uses. Only then may Temps encrypt stored values nobody just entered.
@@ -46,8 +48,8 @@ pub async fn installation_key_is_recorded(
 }
 
 /// Whether the key of this process is not the installation's: another one is on
-/// record, or none is and the last start found that it does not fit the stored
-/// secrets.
+/// record, or none is and the last start could not tell whether it is the right
+/// one.
 pub async fn installation_key_is_doubted(
     db: &impl ConnectionTrait,
     encryption: &EncryptionService,
@@ -62,7 +64,7 @@ pub(crate) fn own_key(encryption: &EncryptionService) -> String {
 
 /// The key files the derivation key was wrapped with, by their fingerprint. A
 /// wrap opens with the file of its fingerprint only.
-async fn recorded_keys(db: &impl ConnectionTrait) -> Result<Vec<String>, DbErr> {
+pub(crate) async fn recorded_keys(db: &impl ConnectionTrait) -> Result<Vec<String>, DbErr> {
     encryption_data_key_wraps::Entity::find()
         .select_only()
         .column(encryption_data_key_wraps::Column::KeyRef)
@@ -80,10 +82,10 @@ async fn recorded_keys(db: &impl ConnectionTrait) -> Result<Vec<String>, DbErr> 
 pub enum InstallationKeyStatus {
     /// It is on record as the installation's own.
     Confirmed,
-    /// Nothing stored shows whether it is.
+    /// No start has judged it yet.
     NotConfirmed,
-    /// Another one is on record, or the last start found that it does not open
-    /// what is stored. Then that is known in detail.
+    /// Another one is on record, or the last start could not tell whether it is.
+    /// Then that is known in detail.
     DoesNotFit(Option<Box<encryption_key_doubts::Model>>),
 }
 
@@ -113,14 +115,13 @@ pub(crate) async fn current(
         .await
 }
 
-/// What there was before the first doubtful start.
+/// What there was when the first key did not fit.
 pub(crate) struct Before {
-    pub values: Vec<RememberedValues>,
+    /// Every value, or `None` when they were too many, or an earlier version noted
+    /// only some.
+    pub values: Option<HashSet<ValueId>>,
     /// The keys that did not fit since then.
     pub key_refs: Vec<String>,
-    /// How many values the first of these opened, of those that decided.
-    pub opened: usize,
-    pub tried: usize,
 }
 
 /// A row as it is in the database, also one from before a column was added.
@@ -128,10 +129,8 @@ pub(crate) struct Before {
 struct Noted {
     judged_by: Vec<RememberedValues>,
     key_refs: Vec<String>,
-    values_opened: i32,
-    values_tried: i32,
-    first_opened: Option<i32>,
-    first_tried: Option<i32>,
+    #[serde(default)]
+    remembers_all: bool,
 }
 
 pub(crate) async fn before(db: &impl ConnectionTrait) -> Result<Option<Before>, DbErr> {
@@ -156,90 +155,72 @@ pub(crate) async fn before(db: &impl ConnectionTrait) -> Result<Option<Before>, 
     else {
         return Ok(None);
     };
-    let noted: Noted = serde_json::from_value(row.try_get("", "noted")?)
-        .map_err(|error| DbErr::Json(format!("encryption_key_doubts: {error}")))?;
-    let count = |number: i32| usize::try_from(number).unwrap_or(0);
+    let noted: Noted = serde_json::from_value(row.try_get("", "noted")?).map_err(json)?;
     Ok(Some(Before {
-        values: noted.judged_by,
+        values: noted.remembers_all.then(|| {
+            let of_column = |seen: RememberedValues| {
+                let (table, column) = (seen.table, seen.column);
+                seen.starts
+                    .into_iter()
+                    .map(move |start| (table.clone(), column.clone(), start))
+            };
+            noted.judged_by.into_iter().flat_map(of_column).collect()
+        }),
         key_refs: noted.key_refs,
-        opened: count(noted.first_opened.unwrap_or(noted.values_opened)),
-        tried: count(noted.first_tried.unwrap_or(noted.values_tried)),
     }))
 }
 
-fn read(doubt: encryption_key_doubts::Model) -> Result<Before, DbErr> {
-    let failed = |error| DbErr::Json(format!("encryption_key_doubts: {error}"));
-    Ok(Before {
-        values: serde_json::from_value(doubt.judged_by).map_err(failed)?,
-        key_refs: serde_json::from_value(doubt.key_refs).map_err(failed)?,
-        opened: usize::try_from(doubt.first_opened).unwrap_or(0),
-        tried: usize::try_from(doubt.first_tried).unwrap_or(0),
-    })
+fn json(error: serde_json::Error) -> DbErr {
+    DbErr::Json(format!("encryption_key_doubts: {error}"))
 }
 
-/// Remember that the key does not fit. The values an earlier doubt rests on
-/// stay while there is one of them, and so does every key that did not fit and
-/// what the first of them opened; what an administrator is told is brought up to
-/// date.
+/// Remember that it is unclear whether the key is the right one. What there was
+/// at the first doubt stays, and so does every key that did not fit since; what
+/// an administrator is told is brought up to date.
 ///
 /// Another control plane can start with another file at the same time, so what
 /// it noted since the judgement stays too.
 pub(crate) async fn note(
     db: &DatabaseConnection,
     encryption: &EncryptionService,
-    judgement: &Judgement,
+    unclear: &Unclear,
+    values: Option<&[RememberedValues]>,
 ) -> Result<(), DbErr> {
-    let (opened, tried, columns) = match &judgement.evidence {
-        KeyEvidence::OpensNone { tried, columns } => (0, *tried, columns),
-        KeyEvidence::OpensTooFew {
-            opened,
-            tried,
-            columns,
-        } => (*opened, *tried, columns),
-        KeyEvidence::NothingStored | KeyEvidence::Opens | KeyEvidence::CannotTell => return Ok(()),
-    };
     let txn = db.begin().await?;
     // Held until the commit: a row to lock may not exist yet.
     txn.execute_unprepared("LOCK TABLE encryption_key_doubts IN SHARE ROW EXCLUSIVE MODE")
         .await?;
     let earlier = current(&txn).await?;
-    let noted_at = earlier.as_ref().map(|doubt| doubt.noted_at);
-    let mut before = earlier.map(read).transpose()?.unwrap_or(Before {
-        values: Vec::new(),
-        key_refs: Vec::new(),
-        opened,
-        tried,
-    });
-    if let Some(values) = &judgement.remember {
-        if before.values == judgement.remembered {
-            before.values.clone_from(values);
-        }
-    }
+    let mut key_refs: Vec<String> = earlier
+        .map(|doubt| serde_json::from_value(doubt.key_refs))
+        .transpose()
+        .map_err(json)?
+        .unwrap_or_default();
     let own = own_key(encryption);
-    if !before.key_refs.contains(&own) {
-        before.key_refs.push(own);
+    if !key_refs.contains(&own) {
+        key_refs.push(own);
     }
     let count = |number: usize| i32::try_from(number).unwrap_or(i32::MAX);
     let now = chrono::Utc::now();
-    let json = |error: serde_json::Error| DbErr::Json(error.to_string());
+    let list = |names: &[String]| serde_json::to_value(names).map_err(json);
     encryption_key_doubts::Entity::insert(encryption_key_doubts::ActiveModel {
         id: Set(encryption_key_doubts::ROW_ID),
-        key_refs: Set(serde_json::to_value(&before.key_refs).map_err(json)?),
-        judged_by: Set(serde_json::to_value(&before.values).map_err(json)?),
-        unopened_columns: Set(serde_json::to_value(columns).map_err(json)?),
-        values_opened: Set(count(opened)),
-        values_tried: Set(count(tried)),
-        first_opened: Set(count(before.opened)),
-        first_tried: Set(count(before.tried)),
-        noted_at: Set(noted_at.unwrap_or(now)),
+        key_refs: Set(list(&key_refs)?),
+        judged_by: Set(serde_json::to_value(values.unwrap_or_default()).map_err(json)?),
+        remembers_all: Set(values.is_some()),
+        unopened_columns: Set(list(&unclear.columns)?),
+        not_judged: Set(list(&unclear.not_judged)?),
+        values_opened: Set(count(unclear.opened)),
+        values_tried: Set(count(unclear.tried)),
+        noted_at: Set(now),
         last_start_at: Set(now),
     })
     .on_conflict(
         OnConflict::column(encryption_key_doubts::Column::Id)
             .update_columns([
                 encryption_key_doubts::Column::KeyRefs,
-                encryption_key_doubts::Column::JudgedBy,
                 encryption_key_doubts::Column::UnopenedColumns,
+                encryption_key_doubts::Column::NotJudged,
                 encryption_key_doubts::Column::ValuesOpened,
                 encryption_key_doubts::Column::ValuesTried,
                 encryption_key_doubts::Column::LastStartAt,

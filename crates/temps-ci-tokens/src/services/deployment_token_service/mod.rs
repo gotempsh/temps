@@ -839,6 +839,7 @@ impl DeploymentTokenService {
         // Encrypt the token for storage (so we can retrieve it for deployments)
         let encrypted_token = self
             .encryption_service
+            .made_by_temps()
             .encrypt_string(&token)
             .map_err(|e| {
                 DeploymentTokenServiceError::InternalServerError(format!(
@@ -1197,6 +1198,7 @@ impl DeploymentTokenService {
 
         let encrypted_token = self
             .encryption_service
+            .made_by_temps()
             .encrypt_string(&new_token)
             .map_err(|e| {
                 DeploymentTokenServiceError::InternalServerError(format!(
@@ -1526,6 +1528,7 @@ impl DeploymentTokenService {
         // Encrypt the token for storage
         let encrypted_token = self
             .encryption_service
+            .made_by_temps()
             .encrypt_string(&token)
             .map_err(|e| {
                 DeploymentTokenServiceError::InternalServerError(format!(
@@ -1602,6 +1605,7 @@ impl DeploymentTokenService {
         let token = self.generate_token();
         let encrypted_token = self
             .encryption_service
+            .made_by_temps()
             .encrypt_string(&token)
             .map_err(|e| {
                 DeploymentTokenServiceError::InternalServerError(format!(
@@ -1690,6 +1694,7 @@ impl DeploymentTokenService {
         let token_prefix = token.chars().take(8).collect::<String>();
         let encrypted_token = self
             .encryption_service
+            .made_by_temps()
             .encrypt_string(&token)
             .map_err(|e| {
                 DeploymentTokenServiceError::InternalServerError(format!(

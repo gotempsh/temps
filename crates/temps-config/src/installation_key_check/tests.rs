@@ -28,9 +28,13 @@ async fn a_key_is_judged_by_the_secrets_it_opens() {
     let right = EncryptionService::new(&"a".repeat(64)).unwrap();
     let wrong = EncryptionService::new(&"b".repeat(64)).unwrap();
     let of = |evidence: Result<KeyEvidence, DbErr>| evidence.expect("the secrets are read");
-    let opens_none = |columns: &[&str]| KeyEvidence::OpensNone {
-        tried: 1,
-        columns: columns.iter().map(ToString::to_string).collect(),
+    let opens = |opened, tried, columns: &[&str]| {
+        KeyEvidence::Unclear(Unclear {
+            opened,
+            tried,
+            columns: columns.iter().map(ToString::to_string).collect(),
+            not_judged: Vec::new(),
+        })
     };
     let nothing = of(try_installation_key(db.as_ref(), &right).await);
     assert_eq!(nothing, KeyEvidence::NothingStored);
@@ -64,7 +68,7 @@ async fn a_key_is_judged_by_the_secrets_it_opens() {
     );
     assert_eq!(
         of(try_installation_key(db.as_ref(), &wrong).await),
-        opens_none(&[salt])
+        opens(0, 1, &[salt])
     );
 
     // The wrong key wrote today's, and it still opens nothing else.
@@ -82,11 +86,12 @@ async fn a_key_is_judged_by_the_secrets_it_opens() {
     .await;
     assert_eq!(
         of(try_installation_key(db.as_ref(), &wrong).await),
-        opens_none(&["settings.data"])
+        opens(1, 2, &["settings.data"])
     );
+    // Nobody entered anything, so it does not know better either.
     assert_eq!(
         of(try_installation_key(db.as_ref(), &right).await),
-        KeyEvidence::Opens
+        opens(1, 2, &[salt])
     );
 }
 
@@ -100,21 +105,21 @@ async fn every_listed_column_can_be_looked_at() {
     for column in ENCRYPTED_COLUMNS {
         database
             .connection_arc()
-            .query_all(rows_with_secrets(column, Some(1), &[]))
+            .query_all(rows_with_secrets(column, Some(1)))
             .await
             .unwrap_or_else(|error| panic!("{}.{}: {error}", column.table, column.column));
     }
 }
 
 /// Two keys, and what a server with either does at a start.
-struct Server {
-    database: TestDatabase,
-    right: Arc<EncryptionService>,
-    wrong: Arc<EncryptionService>,
+pub(crate) struct Server {
+    pub(crate) database: TestDatabase,
+    pub(crate) right: Arc<EncryptionService>,
+    pub(crate) wrong: Arc<EncryptionService>,
 }
 
 impl Server {
-    async fn new() -> Option<Self> {
+    pub(crate) async fn new() -> Option<Self> {
         Some(Self {
             database: migrated().await?,
             right: Arc::new(EncryptionService::new(&"a".repeat(64)).unwrap()),
@@ -122,21 +127,32 @@ impl Server {
         })
     }
 
-    async fn run(&self, sql: &str) {
+    pub(crate) async fn run(&self, sql: &str) {
         self.database.execute_sql(sql).await.expect(sql);
     }
 
     /// The first thing a start does, before anything seals a value. Returns
     /// whether the key may encrypt what is stored.
-    async fn start(&self, key: &Arc<EncryptionService>) -> bool {
-        let db = self.database.connection_arc();
-        DataKeys::new(db.clone(), key.clone(), Arc::new(key.local_key_provider()))
-            .ensure_derivation_key()
-            .await
-            .expect("the server starts");
-        installation_key_is_recorded(db.as_ref(), key)
+    pub(crate) async fn start(&self, key: &Arc<EncryptionService>) -> bool {
+        self.started(key).await;
+        installation_key_is_recorded(self.database.connection_arc().as_ref(), key)
             .await
             .unwrap()
+    }
+
+    /// The same, for what the server does after it. It is a process of its own:
+    /// `right` and `wrong` seal what they are told to, as an earlier release does.
+    pub(crate) async fn started(&self, key: &Arc<EncryptionService>) -> DataKeys {
+        let of = if Arc::ptr_eq(key, &self.right) {
+            "a"
+        } else {
+            "b"
+        };
+        let own = Arc::new(EncryptionService::new(&of.repeat(64)).unwrap());
+        let provider = Arc::new(own.local_key_provider());
+        let keys = DataKeys::new(self.database.connection_arc(), own, provider);
+        keys.ensure_derivation_key().await.expect("it starts");
+        keys
     }
 
     fn settings(&self) -> crate::ConfigService {
@@ -150,7 +166,7 @@ impl Server {
         crate::ConfigService::new(Arc::new(config), self.database.connection_arc())
     }
 
-    async fn doubt(&self) -> Option<temps_entities::encryption_key_doubts::Model> {
+    pub(crate) async fn doubt(&self) -> Option<temps_entities::encryption_key_doubts::Model> {
         installation_key_doubt::current(self.database.connection_arc().as_ref())
             .await
             .unwrap()
@@ -171,7 +187,7 @@ impl Server {
         .await;
     }
 
-    async fn project(&self) {
+    pub(crate) async fn project(&self) {
         self.run(
             "INSERT INTO projects (name, slug, repo_name, repo_owner, directory, main_branch, \
              preset, created_at, updated_at) VALUES ('p', 'p', 'r', 'o', '/', 'main', \
@@ -191,7 +207,7 @@ impl Server {
         .await;
     }
 
-    async fn secret(&self, name: &str, key: &EncryptionService) {
+    pub(crate) async fn secret(&self, name: &str, key: &EncryptionService) {
         self.run(&format!(
             "INSERT INTO secrets (project_id, key, value, created_at, updated_at) \
              SELECT id, '{name}', '{}', now(), now() FROM projects LIMIT 1",
@@ -228,14 +244,18 @@ impl Server {
         .await;
     }
 
-    /// An event of the project, and one its project's own key sealed.
-    async fn workflow_event(&self, key: &EncryptionService) {
+    async fn environment(&self) {
         self.run(
             "INSERT INTO environments (name, slug, subdomain, host, upstreams, created_at, \
              updated_at, project_id) SELECT 'e', 'e', 'e', 'e.example.com', '[]', now(), now(), \
              id FROM projects LIMIT 1",
         )
         .await;
+    }
+
+    /// An event of the project, and one its project's own key sealed.
+    async fn workflow_event(&self, key: &EncryptionService) {
+        self.environment().await;
         use sea_orm::EntityTrait;
         let environment = temps_entities::environments::Entity::find()
             .one(self.database.connection_arc().as_ref())
@@ -258,7 +278,7 @@ impl Server {
     }
 
     /// One no release uses any more, of the one project there is.
-    async fn unused_value(&self, key: &EncryptionService) {
+    pub(crate) async fn unused_value(&self, key: &EncryptionService) {
         self.run(
             "INSERT INTO users (name, email, created_at, updated_at) \
              VALUES ('u', 'user@example.com', now(), now())",
@@ -348,8 +368,7 @@ async fn a_key_never_proves_itself_with_what_was_saved_with_it() {
     server
         .mcp_server("before", std::slice::from_ref(&old))
         .await;
-    let more = REMEMBERED_PER_COLUMN + 5;
-    for n in 0..more {
+    for n in 0..25 {
         server.s3_source(&format!("old-{n}"), &server.right).await;
     }
     assert!(!server.start(&server.wrong).await);
@@ -365,17 +384,15 @@ async fn a_key_never_proves_itself_with_what_was_saved_with_it() {
         .await;
     assert!(!server.start(&server.wrong).await, "the MCP server is left");
 
-    // That one is gone as well, but there is another nobody remembered.
+    // That one is gone as well, and so every value from before.
     server.run("DELETE FROM project_mcp_definitions").await;
-    server.mcp_server("another", &[old]).await;
     for _ in 0..2 {
         assert!(!server.start(&server.wrong).await);
         let doubt = server.doubt().await.expect("still in doubt");
-        assert_eq!(
-            doubt.unopened_columns,
-            serde_json::json!(["project_mcp_definitions.config"])
-        );
+        assert_eq!((doubt.values_opened, doubt.values_tried), (52, 52));
+        assert_eq!(doubt.unopened_columns, serde_json::json!([]));
     }
+    server.mcp_server("another", &[old]).await;
 
     // The right file is back.
     assert!(server.start(&server.right).await);
@@ -396,127 +413,80 @@ async fn a_restart_does_not_accept_a_key_while_a_secret_does_not_open() {
 
     server.run("DELETE FROM secrets").await;
     server.secret("LEFT", &server.right).await;
-    for n in 0..REMEMBERED_PER_COLUMN + 5 {
+    for n in 0..25 {
         server.secret(&format!("NEW_{n}"), &server.wrong).await;
     }
     for _ in 0..3 {
         assert!(!server.start(&server.wrong).await);
         let doubt = server.doubt().await.expect("still in doubt");
-        let opened = REMEMBERED_PER_COLUMN as i32 + 5;
-        assert_eq!(
-            (doubt.values_opened, doubt.values_tried),
-            (opened, opened + 1)
-        );
+        assert_eq!((doubt.values_opened, doubt.values_tried), (25, 26));
     }
     assert!(server.start(&server.right).await, "the right file is back");
 }
 
-/// Nothing was ever entered, and there are more of the values Temps made than
-/// are remembered.
+/// The original key is lost, and what is left of it nobody can enter again or
+/// delete. It is no reason for a doubt next to secrets that all open, and one
+/// where there are none.
 #[tokio::test]
-async fn a_restart_does_not_accept_a_key_while_a_made_value_does_not_open() {
+async fn leftovers_alone_are_no_reason_for_a_doubt() {
+    for entered in [true, false] {
+        let Some(server) = Server::new().await else {
+            return;
+        };
+        server.project().await;
+        server.unused_value(&server.wrong).await;
+        server.salt(&server.wrong).await;
+        server.certificate("own.example.com", &server.right).await;
+        if entered {
+            server.secret("OWN", &server.right).await;
+        }
+        assert_eq!(server.start(&server.right).await, entered);
+        assert_eq!(server.doubt().await.is_some(), !entered);
+    }
+}
+
+/// A server with the right key, and one secret of a key lost long ago.
+#[tokio::test]
+async fn one_secret_that_does_not_open_is_for_a_person_to_decide() {
     let Some(server) = Server::new().await else {
         return;
     };
-    let sealed = server.right.encrypt_string("key").unwrap();
+    server.project().await;
+    for n in 0..30 {
+        server.secret(&format!("OWN_{n}"), &server.right).await;
+    }
+    server.secret("LEFT", &server.wrong).await;
+    let keys = server.started(&server.right).await;
+    let doubt = server.doubt().await.expect("it is in doubt");
+    assert_eq!((doubt.values_opened, doubt.values_tried), (30, 31));
+    assert_eq!(doubt.unopened_columns, serde_json::json!(["secrets.value"]));
+    keys.keep_key(&keys.own_key(), |_, _| Box::pin(async { Ok(()) }))
+        .await
+        .expect("one decision is enough");
+    assert!(server.start(&server.right).await);
+}
+
+/// An old workspace value and a certificate are all there is, and a person puts a
+/// new certificate in place of that one.
+#[tokio::test]
+async fn a_replaced_certificate_does_not_decide() {
+    let Some(server) = Server::new().await else {
+        return;
+    };
+    server.project().await;
+    server.unused_value(&server.right).await;
+    server.certificate("www.example.com", &server.right).await;
+    assert!(!server.start(&server.wrong).await);
     server
         .run(&format!(
-            "INSERT INTO domains (domain, status, private_key, created_at, updated_at) \
-             SELECT 'd' || n || '.example.com', 'active', '{sealed}' , now(), now() \
-             FROM generate_series(1, {}) n",
-            REMEMBERED_PER_COLUMN + 1
+            "UPDATE domains SET private_key = '{}'",
+            server.wrong.encrypt_string("key").unwrap()
         ))
         .await;
-    // Each has its own nonce.
-    for n in 1..=REMEMBERED_PER_COLUMN + 1 {
-        let sealed = server.right.encrypt_string("key").unwrap();
-        server
-            .run(&format!(
-                "UPDATE domains SET private_key = '{sealed}' WHERE domain = 'd{n}.example.com'"
-            ))
-            .await;
-    }
-    assert!(!server.start(&server.wrong).await);
-    let remembered = server.doubt().await.unwrap().judged_by[0]["starts"].clone();
-    for start in remembered.as_array().unwrap() {
-        server
-            .run(&format!(
-                "DELETE FROM domains WHERE starts_with(private_key, '{}')",
-                start.as_str().unwrap()
-            ))
-            .await;
-    }
     for _ in 0..2 {
-        assert!(!server.start(&server.wrong).await, "one is left");
+        assert!(!server.start(&server.wrong).await);
     }
     assert!(server.start(&server.right).await);
-}
-
-/// The original key is lost, and one value of it is left that no release uses
-/// any more and nobody can delete.
-#[tokio::test]
-async fn an_unused_value_of_a_lost_key_does_not_keep_the_next_one_out() {
-    let Some(server) = Server::new().await else {
-        return;
-    };
-    server.project().await;
-    server.unused_value(&server.right).await;
-    assert!(!server.start(&server.wrong).await, "it shows the key");
-    server.run("DELETE FROM encryption_key_doubts").await;
-
-    server.secret("OLD", &server.right).await;
-    assert!(!server.start(&server.wrong).await);
-    server.run("DELETE FROM secrets").await;
-    server.secret("NEW", &server.wrong).await;
-    assert!(server.start(&server.wrong).await);
-}
-
-/// With that key, only the certificate code sealed something.
-#[tokio::test]
-async fn a_certificate_does_not_stand_in_for_what_was_entered() {
-    let Some(server) = Server::new().await else {
-        return;
-    };
-    server.project().await;
-    server.unused_value(&server.right).await;
-    assert!(!server.start(&server.wrong).await);
-    server.certificate("new.example.com", &server.wrong).await;
-    for _ in 0..2 {
-        assert!(!server.start(&server.wrong).await, "nobody entered it");
-    }
-    assert!(server.start(&server.right).await);
-}
-
-/// Nothing was entered, and there are more copies of old certificates than are
-/// remembered. A new certificate is not one of the values that decided.
-#[tokio::test]
-async fn a_certificate_does_not_stand_in_for_what_is_not_remembered() {
-    let Some(server) = Server::new().await else {
-        return;
-    };
-    for n in 0..=REMEMBERED_PER_COLUMN {
-        server
-            .run(&format!(
-                "INSERT INTO tls_acme_certificates (domain, certificate, private_key, \
-                 expires_at, issued_at) VALUES ('d{n}.example.com', 'c', '{}', now(), now())",
-                server.right.encrypt_string("once").unwrap()
-            ))
-            .await;
-    }
-    assert!(!server.start(&server.wrong).await);
-    server.certificate("new.example.com", &server.wrong).await;
-    let remembered = server.doubt().await.unwrap().judged_by[0]["starts"].clone();
-    for start in remembered.as_array().unwrap() {
-        server
-            .run(&format!(
-                "DELETE FROM tls_acme_certificates WHERE starts_with(private_key, '{}')",
-                start.as_str().unwrap()
-            ))
-            .await;
-    }
-    assert!(!server.start(&server.wrong).await, "one is left");
-    server.run("DELETE FROM tls_acme_certificates").await;
-    assert!(server.start(&server.wrong).await, "none is left");
 }
 
 /// Two control planes, each with another wrong file, start at the same time.
@@ -527,74 +497,86 @@ async fn starts_at_the_same_time_remember_both_keys() {
     };
     server.project().await;
     server.secret("OLD", &server.right).await;
-    let other = EncryptionService::new(&"c".repeat(64)).unwrap();
+    let other = Arc::new(EncryptionService::new(&"c".repeat(64)).unwrap());
     let db = server.database.connection_arc();
     let one = judge(db.as_ref(), &server.wrong).await.unwrap();
-    // The other notes its own first, and the first value is gone by then.
     let two = judge(db.as_ref(), &other).await.unwrap();
-    installation_key_doubt::note(db.as_ref(), &other, &two)
-        .await
-        .unwrap();
+    let note = |key: Arc<EncryptionService>, judgement: Judgement| {
+        let db = db.clone();
+        async move {
+            let KeyEvidence::Unclear(unclear) = judgement.evidence else {
+                panic!("it is in doubt");
+            };
+            installation_key_doubt::note(db.as_ref(), &key, &unclear, judgement.values.as_deref())
+                .await
+                .unwrap();
+        }
+    };
+    note(other.clone(), two).await;
     let noted = server.doubt().await.unwrap().judged_by;
+    // What it saw is gone by then.
     let one = Judgement {
-        remember: Some(Vec::new()),
+        values: Some(Vec::new()),
         ..one
     };
-    installation_key_doubt::note(db.as_ref(), &server.wrong, &one)
-        .await
-        .unwrap();
+    note(server.wrong.clone(), one).await;
     let doubt = server.doubt().await.unwrap();
     assert_eq!(doubt.judged_by, noted, "what the other noted stays");
-    let keys = [&other, server.wrong.as_ref()].map(installation_key_doubt::own_key);
+    let keys = [&other, &server.wrong].map(|key| installation_key_doubt::own_key(key));
     assert_eq!(doubt.key_refs, serde_json::json!(keys));
 
     server.run("DELETE FROM encryption_key_doubts").await;
-    let (first, second) = tokio::join!(
-        installation_key_doubt::note(db.as_ref(), &other, &two),
-        installation_key_doubt::note(db.as_ref(), &server.wrong, &one)
-    );
-    first.and(second).unwrap();
+    let one = judge(db.as_ref(), &server.wrong).await.unwrap();
+    let two = judge(db.as_ref(), &other).await.unwrap();
+    tokio::join!(note(other, two), note(server.wrong.clone(), one));
     let kept = server.doubt().await.unwrap().key_refs;
     assert_eq!(kept.as_array().unwrap().len(), 2, "{kept}");
 }
 
-/// The same, but that key is lost and its last secret is given up.
+/// Every value the first start did not open is gone, and there are new ones.
 #[tokio::test]
-async fn a_doubted_key_is_accepted_once_it_opens_every_secret() {
+async fn a_key_in_doubt_stays_so_until_a_person_decides() {
     let Some(server) = Server::new().await else {
         return;
     };
     server.project().await;
-    server.secret("LEFT", &server.right).await;
-    server.cluster_ca(&server.right).await;
+    server.secret("LOST", &server.right).await;
     assert!(!server.start(&server.wrong).await);
+    server.run("DELETE FROM secrets").await;
     server.secret("NEW", &server.wrong).await;
-    server.secret("ANOTHER", &server.wrong).await;
-    assert!(!server.start(&server.wrong).await, "most of them open");
-
-    server.run("DELETE FROM secrets WHERE key = 'LEFT'").await;
+    for _ in 0..2 {
+        assert!(!server.start(&server.wrong).await, "it sealed that itself");
+    }
+    let keys = server.started(&server.wrong).await;
+    keys.keep_key(&keys.own_key(), |_, _| Box::pin(async { Ok(()) }))
+        .await
+        .expect("a person keeps it");
     assert!(server.start(&server.wrong).await);
 }
 
-/// The first rows of a column are leftovers of an earlier key. They are what
-/// the wrong key's start remembers, and most of all the others open.
+/// With nothing stored any more there is nothing to lose with any key.
 #[tokio::test]
-async fn leftovers_among_the_remembered_values_do_not_keep_the_right_key_out() {
+async fn a_doubt_ends_when_nothing_is_stored_any_more() {
     let Some(server) = Server::new().await else {
         return;
     };
     server.project().await;
-    let earlier = EncryptionService::new(&"c".repeat(64)).unwrap();
-    for n in 0..REMEMBERED_PER_COLUMN {
-        server.secret(&format!("LEFT_{n}"), &earlier).await;
-    }
-    for n in 0..REMEMBERED_PER_COLUMN * 2 {
-        server.secret(&format!("OWN_{n}"), &server.right).await;
-    }
-    for _ in 0..2 {
-        assert!(!server.start(&server.wrong).await);
-    }
-    assert!(server.start(&server.right).await);
+    server.secret("LOST", &server.right).await;
+    assert!(!server.start(&server.wrong).await);
+    server.run("DELETE FROM secrets").await;
+    // A token it sealed itself is something, even if it may be plain.
+    server
+        .run(&format!(
+            "INSERT INTO git_providers (name, provider_type, auth_method, auth_config, \
+             is_active, is_default, created_at, updated_at) VALUES ('g', 'gitea', 'pat', \
+             '{{\"token\":\"{}\"}}', true, false, now(), now())",
+            server.wrong.encrypt_string("token").unwrap()
+        ))
+        .await;
+    assert!(!server.start(&server.wrong).await);
+    server.run("DELETE FROM git_providers").await;
+    assert!(server.start(&server.wrong).await);
+    assert_eq!(server.doubt().await, None);
 }
 
 /// Nothing was saved at all: what the server made itself is no proof either.
@@ -647,79 +629,25 @@ async fn a_key_file_swapped_later_is_compared_with_the_record() {
     assert!(!doubted(db.as_ref(), &server.right).await.unwrap());
 }
 
-/// The key is lost: with the old values gone, the new key is the right one.
-#[tokio::test]
-async fn a_new_key_is_recorded_once_the_values_of_the_lost_one_are_gone() {
-    let Some(server) = Server::new().await else {
-        return;
-    };
-    server.s3_source("old", &server.right).await;
-    assert!(!server.start(&server.wrong).await);
-
-    server.run("DELETE FROM s3_sources").await;
-    server.s3_source("new", &server.wrong).await;
-
-    assert!(server.start(&server.wrong).await);
-    assert_eq!(server.doubt().await, None);
-}
-
-/// Leftovers of an earlier key do not keep a healthy server from encrypting,
-/// and a few values of its own do not make a wrong key right.
-#[tokio::test]
-async fn most_of_the_entered_values_decide() {
-    for (opened, unopened, fits) in [(3, 1, true), (1, 1, false), (1, 3, false)] {
-        let Some(server) = Server::new().await else {
-            return;
-        };
-        for n in 0..opened {
-            server.s3_source(&format!("own-{n}"), &server.right).await;
-        }
-        for n in 0..unopened {
-            server.s3_source(&format!("left-{n}"), &server.wrong).await;
-        }
-        // Temps made these itself, so they do not count next to what was entered.
-        server.cluster_ca(&server.right).await;
-
-        assert_eq!(
-            server.start(&server.right).await,
-            fits,
-            "{opened} open and {unopened} do not"
-        );
-        // Two secrets each.
-        let counts = server
-            .doubt()
-            .await
-            .map(|doubt| (doubt.values_opened, doubt.values_tried));
-        assert_eq!(
-            counts,
-            (!fits).then_some((opened * 2, (opened + unopened) * 2))
-        );
-    }
-}
-
-/// Neither right nor wrong after a look at the first rows only.
+/// The last of many is the one that does not open.
 #[tokio::test]
 async fn every_value_is_tried() {
     let Some(server) = Server::new().await else {
         return;
     };
-    let left = server.wrong.encrypt_string("left").unwrap();
     let own = server.right.encrypt_string("own").unwrap();
-    for (count, sealed) in [(200, left), (300, own)] {
-        server
-            .run(&format!(
-                "INSERT INTO s3_sources (name, bucket_name, access_key_id, secret_key, region, \
-                 bucket_path, created_at, updated_at) \
-                 SELECT 's', 'b', '{sealed}', '{sealed}', 'r', '/', now(), now() \
-                 FROM generate_series(1, {count})"
-            ))
-            .await;
-    }
-    // Most of the first ones open with the other key, which opens 200 of 500.
-    assert!(!server.start(&server.wrong).await);
+    server
+        .run(&format!(
+            "INSERT INTO s3_sources (name, bucket_name, access_key_id, secret_key, region, \
+             bucket_path, created_at, updated_at) \
+             SELECT 's', 'b', '{own}', '{own}', 'r', '/', now(), now() \
+             FROM generate_series(1, 500)"
+        ))
+        .await;
+    server.s3_source("left", &server.wrong).await;
+    assert!(!server.start(&server.right).await);
     let doubt = server.doubt().await.unwrap();
-    assert_eq!((doubt.values_opened, doubt.values_tried), (400, 1000));
-    assert!(server.start(&server.right).await);
+    assert_eq!((doubt.values_opened, doubt.values_tried), (1000, 1002));
 }
 
 /// An earlier release encrypted a value with one key and then with another.
@@ -778,105 +706,168 @@ async fn no_cluster_ca_is_made_until_the_key_fits() {
         .expect("it is made with the right key");
 }
 
-/// Half of the entered secrets were sealed with each key.
-async fn half_and_half() -> Option<Server> {
-    let server = Server::new().await?;
-    server.project().await;
-    for n in 0..3 {
-        server.secret(&format!("A_{n}"), &server.right).await;
-        server.secret(&format!("B_{n}"), &server.wrong).await;
-    }
-    Some(server)
-}
-
-/// Neither key is recorded, whichever comes first and whatever is saved with it.
+/// Neither key is recorded, whichever comes first, however many it opens and
+/// whatever is saved with it.
 #[tokio::test]
 async fn an_unclear_result_is_not_decided_by_what_is_saved_later() {
-    for first_is_a in [true, false] {
-        let Some(server) = half_and_half().await else {
+    for (of_a, of_b, first_is_a) in [(3, 3, true), (3, 3, false), (4, 1, true), (4, 1, false)] {
+        let Some(server) = Server::new().await else {
             return;
         };
-        let (first, other) = if first_is_a {
-            (&server.right, &server.wrong)
+        server.project().await;
+        for n in 0..of_a {
+            server.secret(&format!("A_{n}"), &server.right).await;
+        }
+        for n in 0..of_b {
+            server.secret(&format!("B_{n}"), &server.wrong).await;
+        }
+        let (first, other, opened) = if first_is_a {
+            (&server.right, &server.wrong, of_a)
         } else {
-            (&server.wrong, &server.right)
+            (&server.wrong, &server.right, of_b)
         };
         assert!(!server.start(first).await);
         let doubt = server.doubt().await.expect("it is in doubt at once");
-        assert_eq!((doubt.first_opened, doubt.first_tried), (3, 6));
+        let count = |doubt: &temps_entities::encryption_key_doubts::Model| {
+            (doubt.values_opened, doubt.values_tried)
+        };
+        assert_eq!(count(&doubt), (opened, of_a + of_b));
 
         for n in 0..5 {
             server.secret(&format!("SAVED_{n}"), first).await;
         }
         for key in [other, first, other, first] {
-            assert!(!server.start(key).await, "first is A: {first_is_a}");
+            assert!(!server.start(key).await, "{of_a} {of_b} {first_is_a}");
         }
         let later = server.doubt().await.expect("it still is");
-        assert_eq!((later.first_opened, later.first_tried), (3, 6));
-        assert_eq!((later.values_opened, later.values_tried), (8, 11));
-
-        // Somebody decides, by deleting what one of them does not open.
-        let left = if first_is_a { "B_%" } else { "A_%" };
-        server
-            .run(&format!("DELETE FROM secrets WHERE key LIKE '{left}'"))
-            .await;
-        assert!(server.start(first).await);
+        assert_eq!(count(&later), (opened + 5, of_a + of_b + 5));
+        assert_eq!(later.judged_by, doubt.judged_by);
     }
 }
 
-/// The other key is accepted as well once nothing is left that it does not open.
+/// A value that may be plain says nothing when it does not open, for no key. It
+/// only means that something else has to show it.
 #[tokio::test]
-async fn an_unclear_result_is_decided_for_the_other_key_too() {
-    let Some(server) = half_and_half().await else {
+async fn a_value_that_may_be_plain_is_not_a_vote() {
+    let Some(server) = Server::new().await else {
         return;
     };
-    let old = server.right.encrypt_string("value").unwrap();
-    server.mcp_server("of-a", &[old]).await;
-    assert!(!server.start(&server.right).await);
-    server.run("DELETE FROM secrets WHERE key LIKE 'A_%'").await;
-    assert!(!server.start(&server.wrong).await, "the MCP server is left");
-    let doubt = server.doubt().await.unwrap();
-    assert_eq!((doubt.values_opened, doubt.values_tried), (3, 4));
-    server.run("DELETE FROM project_mcp_definitions").await;
-    assert!(server.start(&server.wrong).await);
-}
-
-/// Only some values are remembered of a column with many. All of these can be of
-/// one key that opens far fewer than half of them.
-#[tokio::test]
-async fn remembered_values_do_not_stand_for_the_ones_that_are_not() {
-    for opened_by_the_first in [40, 0] {
-        let Some(server) = Server::new().await else {
-            return;
-        };
-        server.project().await;
-        let third = EncryptionService::new(&"c".repeat(64)).unwrap();
-        for n in 0..35 {
-            server.secret(&format!("RIGHT_{n}"), &server.right).await;
-        }
-        for n in 35..100 - opened_by_the_first {
-            server.secret(&format!("THIRD_{n}"), &third).await;
-        }
-        for n in 0..opened_by_the_first {
-            server.secret(&format!("WRONG_{n}"), &server.wrong).await;
-        }
-        assert!(!server.start(&server.wrong).await);
-        let doubt = server.doubt().await.expect("it is on record");
+    let provider = |key: &EncryptionService| {
+        format!(
+            "INSERT INTO git_providers (name, provider_type, auth_method, auth_config, \
+             webhook_secret, is_active, is_default, created_at, updated_at) \
+             VALUES ('g', 'gitea', 'pat', '{{\"token\":\"{}\"}}', '{}', true, false, now(), \
+             now())",
+            key.encrypt_string("token").unwrap(),
+            // As `temps setup` stores it.
+            "5f".repeat(32),
+        )
+    };
+    server.run(&provider(&server.right)).await;
+    server.run(&provider(&server.wrong)).await;
+    for key in [&server.right, &server.wrong, &server.right] {
+        assert!(!server.start(key).await, "each opens one of two");
+        let doubt = server.doubt().await.expect("it is in doubt");
+        assert_eq!((doubt.values_opened, doubt.values_tried), (0, 0));
         assert_eq!(
-            (doubt.first_opened, doubt.first_tried),
-            (opened_by_the_first, 100)
-        );
-        assert!(
-            !server.start(&server.right).await,
-            "it opens 35 of 100, and the first {opened_by_the_first}"
+            doubt.not_judged,
+            serde_json::json!(["git_providers.auth_config"])
         );
     }
+
+    // Some of it does not open next to a secret that does, and none does not.
+    server.run("DELETE FROM encryption_key_doubts").await;
+    server.project().await;
+    server.secret("OWN", &server.right).await;
+    assert!(server.start(&server.right).await);
+}
+
+/// What `temps setup` leaves behind is a server like any other.
+#[tokio::test]
+async fn a_plain_webhook_secret_is_no_reason_for_a_doubt() {
+    let Some(server) = Server::new().await else {
+        return;
+    };
+    server
+        .run(&format!(
+            "INSERT INTO git_providers (name, provider_type, auth_method, auth_config, \
+             webhook_secret, is_active, is_default, created_at, updated_at) \
+             VALUES ('GitHub', 'github', 'pat', '{{\"token\":\"{}\"}}', '{}', true, true, \
+             now(), now())",
+            server.right.encrypt_string("token").unwrap(),
+            "0123456789abcdef".repeat(4),
+        ))
+        .await;
+    assert!(server.start(&server.right).await);
+}
+
+/// All there is of a workflow is in blob storage, where no start looks.
+#[tokio::test]
+async fn a_key_nothing_can_show_is_in_doubt_at_once() {
+    let Some(server) = Server::new().await else {
+        return;
+    };
+    server.project().await;
+    server.environment().await;
+    server
+        .run(
+            "INSERT INTO workflow_runs (id, project_id, environment_id, workflow_name, \
+             status, has_blob_payloads) SELECT '11111111-1111-4111-8111-111111111111', \
+             project_id, id, 'w', 'completed', true FROM environments",
+        )
+        .await;
+    assert!(!server.start(&server.wrong).await);
+    let doubt = server.doubt().await.expect("it is in doubt");
+    assert_eq!(
+        doubt.not_judged,
+        serde_json::json!(["workflow_runs (blob storage)"])
+    );
+    let refused = crate::cluster_ca::ensure_cluster_ca(&server.settings(), &server.wrong).await;
+    assert!(matches!(
+        refused,
+        Err(crate::cluster_ca::ClusterCaError::KeyDoubted)
+    ));
+    server.cluster_ca(&server.wrong).await;
+    assert!(!server.start(&server.wrong).await, "it made that itself");
+}
+
+/// A value a data key sealed does not say anything about this key.
+#[tokio::test]
+async fn a_value_of_a_data_key_is_not_judged() {
+    let Some(server) = Server::new().await else {
+        return;
+    };
+    server.project().await;
+    server.secret("OWN", &server.right).await;
+    server
+        .run(
+            "INSERT INTO secrets (project_id, key, value, created_at, updated_at) \
+             SELECT id, 'NAMED', 'tk1:k1:c29tZXRoaW5n', now(), now() FROM projects",
+        )
+        .await;
+    assert!(server.start(&server.right).await);
+}
+
+/// A third key sealed most of them, and the first that starts none.
+#[tokio::test]
+async fn the_second_key_has_to_open_all_as_well() {
+    let Some(server) = Server::new().await else {
+        return;
+    };
+    server.project().await;
+    let third = EncryptionService::new(&"c".repeat(64)).unwrap();
+    for n in 0..5 {
+        server.secret(&format!("RIGHT_{n}"), &server.right).await;
+    }
+    server.secret("THIRD", &third).await;
+    assert!(!server.start(&server.wrong).await);
+    assert!(!server.start(&server.right).await);
 }
 
 /// The original key is taken back on its own, also when more was saved with the
-/// wrong one than there was, and there is too much to remember all of it.
+/// wrong one than there was.
 #[tokio::test]
-async fn the_original_key_of_many_values_is_taken_back() {
+async fn the_original_key_is_taken_back() {
     let Some(server) = Server::new().await else {
         return;
     };
@@ -892,60 +883,97 @@ async fn the_original_key_of_many_values_is_taken_back() {
     assert!(server.start(&server.right).await);
 }
 
-/// `temps doctor` of this release, before its migrations ran.
+/// With too many values to remember, the original key is still taken back when it
+/// opens all there are, and a person decides when it does not.
 #[tokio::test]
-async fn a_doubt_of_an_earlier_version_is_read() {
-    let Some(server) = Server::new().await else {
-        return;
-    };
-    server.project().await;
-    server.secret("BEFORE", &server.right).await;
-    assert!(!server.start(&server.wrong).await);
-    for name in ["SINCE_1", "SINCE_2"] {
-        server.secret(name, &server.wrong).await;
-    }
-    server
-        .run("ALTER TABLE encryption_key_doubts DROP COLUMN first_opened, DROP COLUMN first_tried")
-        .await;
-    let db = server.database.connection_arc();
-    assert_eq!(
-        try_installation_key(db.as_ref(), &server.wrong)
-            .await
-            .unwrap(),
-        KeyEvidence::OpensTooFew {
-            opened: 2,
-            tried: 3,
-            columns: vec!["secrets.value".to_string()],
+async fn too_many_values_to_remember_are_not_taken_for_all() {
+    for saved_since in [false, true] {
+        let Some(server) = Server::new().await else {
+            return;
+        };
+        server.project().await;
+        server
+            .run(&format!(
+                "INSERT INTO secrets (project_id, key, value, created_at, updated_at) \
+                 SELECT p.id, 'K' || n, '{}', now(), now() \
+                 FROM projects p, generate_series(1, {}) n",
+                server.right.encrypt_string("value").unwrap(),
+                REMEMBERED + 1
+            ))
+            .await;
+        assert!(!server.start(&server.wrong).await);
+        let doubt = server.doubt().await.expect("it is in doubt");
+        assert!(!doubt.remembers_all);
+        assert_eq!(doubt.judged_by, serde_json::json!([]));
+        if saved_since {
+            server.secret("SINCE", &server.wrong).await;
         }
-    );
-    assert_eq!(
-        try_installation_key(db.as_ref(), &server.right)
-            .await
-            .unwrap(),
-        KeyEvidence::Opens
-    );
+        assert_eq!(server.start(&server.right).await, !saved_since);
+    }
 }
 
-/// A few values the first key sealed itself do not keep the right one out.
+/// An earlier version noted some of the values. What was saved since cannot be
+/// told from them, so a person decides. `temps doctor` reads it before the
+/// migration, too.
 #[tokio::test]
-async fn the_other_key_is_right_when_it_opened_most_from_the_start() {
-    let Some(server) = Server::new().await else {
-        return;
-    };
-    server.project().await;
-    for n in 0..4 {
-        server.secret(&format!("A_{n}"), &server.right).await;
+async fn a_doubt_of_an_earlier_version_is_not_taken_for_all() {
+    for saved_since in [false, true] {
+        let Some(server) = Server::new().await else {
+            return;
+        };
+        server.project().await;
+        server.secret("BEFORE", &server.right).await;
+        assert!(!server.start(&server.wrong).await);
+        if saved_since {
+            for name in ["SINCE_1", "SINCE_2"] {
+                server.secret(name, &server.wrong).await;
+            }
+        }
+        let db = server.database.connection_arc();
+        let of = |key: Arc<EncryptionService>| {
+            let db = db.clone();
+            async move { try_installation_key(db.as_ref(), &key).await.unwrap() }
+        };
+        server
+            .run(
+                "ALTER TABLE encryption_key_doubts DROP COLUMN remembers_all, \
+                 DROP COLUMN not_judged",
+            )
+            .await;
+        let evidence = of(server.right.clone()).await;
+        if saved_since {
+            assert!(matches!(evidence, KeyEvidence::Unclear(_)), "{evidence:?}");
+        } else {
+            assert_eq!(evidence, KeyEvidence::Opens);
+        }
+        assert!(matches!(
+            of(server.wrong.clone()).await,
+            KeyEvidence::Unclear(_)
+        ));
     }
-    server.secret("B", &server.wrong).await;
-    assert!(!server.start(&server.wrong).await);
-    for n in 0..9 {
-        server.secret(&format!("SAVED_{n}"), &server.wrong).await;
-    }
-    assert!(!server.start(&server.wrong).await);
-    assert!(server.start(&server.right).await);
 }
 
-/// Nobody entered anything. What Temps replaces by itself is not proof while an
+/// Of a value's text alone.
+#[test]
+fn a_token_that_was_never_sealed_is_recognised() {
+    let key = EncryptionService::new(&"a".repeat(64)).unwrap();
+    for sealed in ["", "token"] {
+        let sealed = key.encrypt_string(sealed).unwrap();
+        assert_eq!(look(&sealed), Look::Sealed, "{sealed}");
+    }
+    for plain in [
+        "plain",
+        "ghp_0123456789abcdefghijABCDEFGHIJ012345",
+        "glpat-0123456789abcdefghij",
+        &"0123456789abcdef".repeat(4),
+        "-----BEGIN PRIVATE KEY-----",
+    ] {
+        assert_eq!(look(plain), Look::Plain, "{plain}");
+    }
+    assert_eq!(look("tk1:k1:c29tZXRoaW5n"), Look::Other);
+}
+
+/// Nobody entered anything. What Temps replaces by itself does not decide while an
 /// old workspace value does not open.
 #[tokio::test]
 async fn a_replaced_value_does_not_outweigh_an_old_workspace_value() {
