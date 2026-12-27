@@ -101,8 +101,10 @@ fn key_lines(s3: &S3Credentials) -> Result<String, String> {
 }
 
 /// Shell that holds the lock on the `walg.env` at `path` until it exits, or
-/// exits after 30 seconds without it. Whoever replaces the file as `postgres`
-/// takes it, so that none works from what another is replacing. It waits in a
+/// says so and exits after 30 seconds without it. Everything that replaces the
+/// file takes it, so that none works from what another is replacing: a renewal
+/// of the key, and the backups of the control-plane database, of a cluster and
+/// of a single database, whose own script takes the same lock. It waits in a
 /// loop because BusyBox has no `flock -w`. Never run it as root: `postgres`
 /// could not open the lock file that creates.
 pub fn lock_walg_env_script(path: &str) -> String {
@@ -110,7 +112,9 @@ pub fn lock_walg_env_script(path: &str) -> String {
     format!(
         "exec 9>>{lock} || exit 1; \
          if command -v flock >/dev/null 2>&1; then n=0; until flock -n 9; do \
-         n=$((n+1)); [ $n -lt 30 ] || exit 4; sleep 1; done; fi; "
+         n=$((n+1)); [ $n -lt 30 ] || {{ \
+         echo 'another write of walg.env did not finish in 30 seconds' >&2; exit 4; }}; \
+         sleep 1; done; fi; "
     )
 }
 
@@ -317,7 +321,12 @@ mod tests {
                     cmd: Some(vec![
                         "sh".to_string(),
                         "-c".to_string(),
-                        "mkdir -p /var/lib && adduser -D -h /var/lib/postgresql postgres && touch /ready; sleep 300"
+                        // Its own `flock`, which also records that it was refused.
+                        "mkdir -p /var/lib /usr/local/bin && \
+                         printf '%s\\n' '#!/bin/sh' '/bin/flock \"$@\" && exit' \
+                         'touch /tmp/refused; exit 1' > /usr/local/bin/flock && \
+                         chmod 755 /usr/local/bin/flock && \
+                         adduser -D -h /var/lib/postgresql postgres && touch /ready; sleep 300"
                             .to_string(),
                     ]),
                     ..Default::default()
@@ -342,21 +351,42 @@ mod tests {
         assert_eq!(listing.trim(), "-rw------- postgres\nnew-token");
     }
 
+    type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+    /// What `script` prints in the container, as `postgres`.
+    async fn sh(docker: &Docker, name: &str, script: &str) -> TestResult<String> {
+        let result = run_exec_as(
+            docker,
+            name,
+            vec!["sh".to_string(), "-c".to_string(), script.to_string()],
+            None,
+            Duration::from_secs(60),
+            Some("postgres"),
+        )
+        .await?;
+        Ok(result.output)
+    }
+
+    /// Wait until `check` succeeds in the container. It never succeeding is a
+    /// failure of the test, not a reason to go on.
+    async fn wait_until(docker: &Docker, name: &str, check: &str) -> TestResult<()> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            match sh(docker, name, check).await {
+                Ok(_) => return Ok(()),
+                Err(error) if std::time::Instant::now() > deadline => {
+                    return Err(format!("still not true after 20s: {check}: {error}").into());
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+    }
+
     async fn in_container(
         docker: &Docker,
         name: &str,
-    ) -> Result<(WalgEnvKey, WalgEnvKey, String), Box<dyn std::error::Error>> {
+    ) -> TestResult<(WalgEnvKey, WalgEnvKey, String)> {
         let path = "/var/lib/postgresql/walg.env";
-        let sh = |script: String| {
-            run_exec_as(
-                docker,
-                name,
-                vec!["sh".to_string(), "-c".to_string(), script],
-                None,
-                Duration::from_secs(30),
-                Some("postgres"),
-            )
-        };
         docker
             .start_container(
                 name,
@@ -364,38 +394,39 @@ mod tests {
             )
             .await?;
         // The user exists a moment after the container starts.
-        for _ in 0..50 {
-            if sh("[ -e /ready ]".to_string()).await.is_ok() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        wait_until(docker, name, "[ -e /ready ]").await?;
         let s3 = s3(Some("new-token"));
         let absent = replace_walg_env_key(docker, name, path, &s3).await?;
-        sh(format!("printf %s {} > {path}", shell_escape(OLD))).await?;
-        // It waits for another writer, also where `flock` is BusyBox's.
-        let other_writer = sh(format!(
-            "exec 9>>{path}.lock; flock 9; touch /tmp/locked; sleep 3"
-        ));
+        let write_old = format!("printf %s {} > {path}", shell_escape(OLD));
+        sh(docker, name, &write_old).await?;
+        // It waits for another writer, also where `flock` is BusyBox's. The
+        // writer keeps the lock until the renewal tried to take it and was refused.
+        let hold = format!(
+            "exec 9>>{path}.lock; flock 9; touch /tmp/locked; n=0; \
+             while [ ! -e /tmp/release ] && [ $n -lt 500 ]; do n=$((n+1)); sleep 0.1; done"
+        );
         let renewal = async {
-            for _ in 0..100 {
-                if sh("[ -e /tmp/locked ]".to_string()).await.is_ok() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            let started = std::time::Instant::now();
-            let outcome = replace_walg_env_key(docker, name, path, &s3).await;
-            (outcome, started.elapsed())
+            wait_until(docker, name, "[ -e /tmp/locked ]").await?;
+            let waiting = async {
+                let seen = wait_until(docker, name, "[ -e /tmp/refused ]").await;
+                let meanwhile = sh(docker, name, &format!("cat {path}")).await;
+                sh(docker, name, "touch /tmp/release").await?;
+                seen?;
+                meanwhile
+            };
+            let renewed = replace_walg_env_key(docker, name, path, &s3);
+            let (renewed, meanwhile) = tokio::join!(renewed, waiting);
+            TestResult::Ok((renewed?, meanwhile?))
         };
-        let (other_writer, (replaced, waited)) = tokio::join!(other_writer, renewal);
-        other_writer?;
-        let replaced = replaced?;
-        assert!(waited > Duration::from_secs(1), "{waited:?}");
-        let listing = sh(format!(
-            "ls -l {path} | awk '{{print $1, $3}}'; . {path}; echo \"$AWS_SESSION_TOKEN\""
-        ))
-        .await?;
-        Ok((absent, replaced, listing.output))
+        let (held, renewal) = tokio::join!(sh(docker, name, &hold), renewal);
+        let (replaced, meanwhile) = renewal?;
+        held?;
+        if meanwhile.trim() != OLD.trim() {
+            return Err(format!("changed while another held the lock: {meanwhile}").into());
+        }
+        let show =
+            format!("ls -l {path} | awk '{{print $1, $3}}'; . {path}; echo \"$AWS_SESSION_TOKEN\"");
+        let listing = sh(docker, name, &show).await?;
+        Ok((absent, replaced, listing))
     }
 }

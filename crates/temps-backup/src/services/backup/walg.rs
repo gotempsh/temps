@@ -427,9 +427,23 @@ impl BackupService {
     /// `walg.env` of every database on this server that archives there, the
     /// control-plane one included, so archiving never outlives its key.
     /// Returns how many changed; what fails is logged and tried again at the
-    /// next renewal.
+    /// next renewal. A key that already expired is not handed out: a database
+    /// may archive to the same bucket with the working key of another source.
     pub async fn renew_archive_keys(&self, s3_source_id: i32) -> Result<usize, BackupError> {
-        let s3 = self.walg_credentials(&self.get_s3_source(s3_source_id).await?)?;
+        let source = self.get_s3_source(s3_source_id).await?;
+        if let Some(expired_at) = source
+            .credentials_expire_at
+            .filter(|expire_at| *expire_at <= Utc::now())
+        {
+            warn!(
+                s3_source_id,
+                %expired_at,
+                "the stored key of the S3 source has expired, so the databases that archive there \
+                 keep the one they have until a new key is fetched"
+            );
+            return Ok(0);
+        }
+        let s3 = self.walg_credentials(&source)?;
         let internal = match self.renew_internal_archive_key(&s3).await {
             Ok(renewed) => usize::from(renewed),
             Err(error) => {
@@ -791,6 +805,9 @@ fn container_serves_host(container: &bollard::models::ContainerSummary, db_host:
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "docker-tests")]
+    use super::super::test_support::config_service_for;
+    use super::super::test_support::make_scope_test_service;
     use super::*;
     use bollard::models::{ContainerSummary, ContainerSummaryNetworkSettings, EndpointSettings};
     use std::collections::HashMap;
@@ -882,6 +899,285 @@ mod tests {
             assert!(!script.contains("s3cr3t"), "{script}");
             assert!(!script.contains("WALG_S3_PREFIX"), "{script}");
         }
+    }
+
+    /// Both scripts change the file only once a renewal of the key has let go
+    /// of it. Needs `flock` (util-linux), as in the PostgreSQL images; skips
+    /// where it is missing.
+    #[test]
+    fn a_backup_waits_for_a_renewal_of_the_key() {
+        if std::process::Command::new("flock")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("skipping: flock is not installed here");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("walg.env");
+        let path_str = path.to_str().unwrap();
+        std::fs::write(&path, WORKING).unwrap();
+        let replaced = format!("{}\n", new_walg_env());
+        for (script, before, after) in [
+            (walg_env_replace_script(path_str), WORKING, &replaced[..]),
+            (
+                walg_env_restore_script(path_str, ATTEMPT),
+                &replaced[..],
+                WORKING,
+            ),
+        ] {
+            let renewal = std::fs::File::create(dir.path().join("walg.env.lock")).unwrap();
+            renewal.lock().unwrap();
+            let mut backup = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&script)
+                .env(WALG_ENV_CONTENTS_VAR, new_walg_env())
+                .spawn()
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            assert!(backup.try_wait().unwrap().is_none(), "no wait: {script}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+            renewal.unlock().unwrap();
+            assert!(backup.wait().unwrap().success());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), after);
+        }
+    }
+
+    /// The key `id` of a source for `s3://backups`, as it is stored.
+    fn source(
+        service: &BackupService,
+        id: &str,
+        credentials_expire_at: Option<chrono::DateTime<Utc>>,
+    ) -> S3Source {
+        let encrypt = |value: &str| service.encryption_service.encrypt_string(value).unwrap();
+        S3Source {
+            id: 4,
+            name: "source".to_string(),
+            bucket_name: "backups".to_string(),
+            region: "auto".to_string(),
+            endpoint: Some("https://s3.example.test".to_string()),
+            bucket_path: String::new(),
+            access_key_id: encrypt(id),
+            secret_key: encrypt("secret"),
+            session_token: Some(encrypt("token")),
+            credentials_expire_at,
+            force_path_style: None,
+            is_default: false,
+            managed_by_cloud: true,
+            lifecycle_reconcile_failed_at: None,
+            lifecycle_reconcile_generation: 0,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            backing_service_id: None,
+            worker_credentials: temps_entities::s3_sources::WORKER_CREDENTIALS_SCOPED.to_string(),
+        }
+    }
+
+    /// A service whose database answers each query with the next of `rows`.
+    fn service_over(rows: sea_orm::MockDatabase) -> BackupService {
+        make_scope_test_service(Arc::new(rows.into_connection()))
+    }
+
+    #[tokio::test]
+    async fn a_stored_key_that_expired_replaces_no_other() {
+        let encryption = service_over(mock_database());
+        let hour = chrono::Duration::hours(1);
+        for (expire_at, handed_out) in [
+            (Some(Utc::now() - hour), false),
+            (Some(Utc::now() + hour), true),
+            (None, true),
+        ] {
+            let source = source(&encryption, "stored", expire_at);
+            // The source is all the database answers, so going on to look for
+            // the databases that archive there fails.
+            let service = service_over(mock_database().append_query_results([[source]]));
+            let outcome = service.renew_archive_keys(4).await;
+            assert_eq!(outcome.is_err(), handed_out, "{expire_at:?}: {outcome:?}");
+            assert!(handed_out || matches!(outcome, Ok(0)), "{outcome:?}");
+        }
+    }
+
+    /// Only a base backup of Temps leaves a copy of the key. Without one no
+    /// container is looked for, which here would fail: the database is local.
+    #[tokio::test]
+    async fn only_a_database_that_archives_with_wal_g_is_looked_for() {
+        for (command, looked_for) in [
+            ("", false),
+            ("cp %p /mnt/wal/%f", false),
+            (". /var/lib/postgresql/walg.env && wal-g wal-push %p", true),
+        ] {
+            let null = || sea_orm::Value::String(None);
+            let settings = std::collections::BTreeMap::from([
+                ("archive_mode", sea_orm::Value::from("on")),
+                ("archive_command", sea_orm::Value::from(command)),
+                ("archive_library", null()),
+                ("archive_command_source", null()),
+                ("archive_command_sourcefile", null()),
+            ]);
+            let service = service_over(mock_database().append_query_results([[settings]]));
+            let s3 = service
+                .walg_credentials(&source(&service, "stored", None))
+                .unwrap();
+            let outcome = service.renew_internal_archive_key(&s3).await;
+            match outcome {
+                Ok(renewed) => assert!(!renewed && !looked_for, "{command}"),
+                Err(error) => {
+                    assert!(looked_for, "{command}: {error}");
+                    assert!(error.to_string().contains("is local"), "{error}");
+                }
+            }
+        }
+    }
+
+    fn mock_database() -> sea_orm::MockDatabase {
+        sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+    }
+
+    /// The whole renewal against the image of the bundled database: which
+    /// container it is, where its `walg.env` is, and the swap. One that could
+    /// not be done is done at the next renewal from the stored key, without a
+    /// new one having come.
+    #[cfg(feature = "docker-tests")]
+    #[tokio::test]
+    async fn the_control_plane_database_gets_the_stored_key_once_it_can() {
+        use sea_orm::{ActiveModelTrait, ConnectionTrait, Database, IntoActiveModel};
+        use sea_orm_migration::MigratorTrait;
+        use temps_providers::externalsvc::exec_util::run_exec_as;
+        use temps_test_containers::TestContainerExt;
+        use testcontainers::core::{ContainerPort, WaitFor};
+        use testcontainers::runners::AsyncRunner;
+        use testcontainers::{GenericImage, ImageExt};
+
+        if !temps_test_utils::docker_available().await {
+            println!("Docker not available, skipping");
+            return;
+        }
+        let name = format!("temps-renew-key-test-{}", uuid::Uuid::new_v4().simple());
+        let container = GenericImage::new("timescale/timescaledb-ha", "pg18")
+            .with_exposed_port(ContainerPort::Tcp(5432))
+            .with_wait_for(WaitFor::message_on_stderr(
+                "database system is ready to accept connections",
+            ))
+            .with_env_var("POSTGRES_PASSWORD", "postgres")
+            // With it off PostgreSQL hides the command: nothing is archived.
+            .with_cmd(["postgres", "-c", "archive_mode=on"])
+            .with_container_name(&name)
+            .with_test_labels()
+            .start()
+            .await
+            .expect("PostgreSQL container failed to start");
+        let port = container.get_host_port_ipv4(5432).await.unwrap();
+        let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+        // The init-time server logs the ready message too, and then restarts.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let db = loop {
+            match Database::connect(&url).await {
+                Ok(db) if db.execute_unprepared("SELECT 1").await.is_ok() => break Arc::new(db),
+                _ => assert!(
+                    std::time::Instant::now() < deadline,
+                    "PostgreSQL never accepted connections"
+                ),
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        };
+        temps_migrations::Migrator::up(&*db, None).await.unwrap();
+
+        // The database is reached by the name of its container, as in Compose.
+        let mut service = make_scope_test_service(db.clone());
+        service.config_service =
+            config_service_for(&format!("postgres://postgres:postgres@{name}/postgres"));
+        let expires = Utc::now() + chrono::Duration::days(1);
+        let stored = source(&service, "stored-id", Some(expires));
+        stored
+            .clone()
+            .into_active_model()
+            .insert(db.as_ref())
+            .await
+            .unwrap();
+
+        let docker = bollard::Docker::connect_with_local_defaults().unwrap();
+        let sh = |user: &'static str, script: String| {
+            let (docker, name) = (&docker, &name);
+            async move {
+                run_exec_as(
+                    docker,
+                    name,
+                    vec!["sh".to_string(), "-c".to_string(), script],
+                    None,
+                    std::time::Duration::from_secs(30),
+                    Some(user),
+                )
+                .await
+                .unwrap()
+                .output
+            }
+        };
+        let pgdata = sh("postgres", "printf %s \"$PGDATA\"".to_string()).await;
+        let path = internal_walg_env_path(pgdata.trim());
+        let dir = path.trim_end_matches("/walg.env").to_string();
+        sh(
+            "postgres",
+            format!(
+                "printf '%s\\n' \"export WALG_S3_PREFIX='s3://backups/internal_db/walg'\" \
+                 \"export AWS_ENDPOINT='https://s3.example.test'\" \
+                 \"export AWS_ACCESS_KEY_ID='old-id'\" > {path}"
+            ),
+        )
+        .await;
+        let key = || {
+            sh(
+                "postgres",
+                format!(". {path}; printf %s \"$AWS_ACCESS_KEY_ID\""),
+            )
+        };
+
+        // It does not archive with WAL-G yet.
+        assert_eq!(service.renew_archive_keys(4).await.unwrap(), 0);
+        assert_eq!(key().await, "old-id");
+
+        db.execute_unprepared(&format!(
+            "ALTER SYSTEM SET archive_command = '{}'",
+            internal_walg_archive_command(pgdata.trim())
+        ))
+        .await
+        .unwrap();
+        db.execute_unprepared("SELECT pg_reload_conf()")
+            .await
+            .unwrap();
+        // The reload only signals the server.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let settings = service.read_archive_settings().await.unwrap();
+            if settings.archive_command.contains("wal-g") {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{settings:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+
+        // The file cannot be replaced for now: the old key stays, whole.
+        sh("root", format!("chmod 500 {dir}")).await;
+        let s3 = service.walg_credentials(&stored).unwrap();
+        let error = service.renew_internal_archive_key(&s3).await.unwrap_err();
+        assert!(error.to_string().contains(&path), "{error}");
+        assert_eq!(service.renew_archive_keys(4).await.unwrap(), 0);
+        assert_eq!(key().await, "old-id");
+
+        // It can again, and the next renewal does it.
+        sh("root", format!("chmod 700 {dir}")).await;
+        assert_eq!(service.renew_archive_keys(4).await.unwrap(), 1);
+        assert_eq!(key().await, "stored-id");
+
+        // The stored key ran out, and the database has a working one by now.
+        sh("postgres", format!("sed -i s/stored-id/other-id/ {path}")).await;
+        let mut expired = stored.into_active_model();
+        expired.credentials_expire_at =
+            sea_orm::Set(Some(Utc::now() - chrono::Duration::minutes(1)));
+        expired.update(db.as_ref()).await.unwrap();
+        assert_eq!(service.renew_archive_keys(4).await.unwrap(), 0);
+        assert_eq!(key().await, "other-id");
     }
 
     #[test]

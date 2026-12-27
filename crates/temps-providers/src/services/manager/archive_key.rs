@@ -16,7 +16,7 @@ use temps_entities::external_services;
 use tracing::warn;
 
 /// Where a PostgreSQL container keeps the file `archive_command` reads.
-const WALG_ENV_PATH: &str = "/var/lib/postgresql/walg.env";
+pub(super) const WALG_ENV_PATH: &str = "/var/lib/postgresql/walg.env";
 
 impl ExternalServiceManager {
     /// Put the key of `s3` in the `walg.env` of every running PostgreSQL on

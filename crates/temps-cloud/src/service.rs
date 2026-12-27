@@ -2723,9 +2723,10 @@ mod tests {
         assert!(matches!(outcome, UpsertOutcome::SameBucket));
     }
 
-    /// The sources it was asked to renew the archiving keys of.
+    /// The sources it was asked to renew the archiving keys of, and whether the
+    /// next time fails.
     #[derive(Default)]
-    struct RecordingProvisioner(std::sync::Mutex<Vec<i32>>);
+    struct RecordingProvisioner(std::sync::Mutex<Vec<i32>>, std::sync::atomic::AtomicBool);
 
     #[async_trait::async_trait]
     impl ManagedBackupScheduleProvisioner for RecordingProvisioner {
@@ -2762,6 +2763,9 @@ mod tests {
             s3_source_id: i32,
         ) -> Result<usize, temps_core::ManagedBackupScheduleError> {
             self.0.lock().unwrap().push(s3_source_id);
+            if self.1.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return Err(temps_core::ManagedBackupScheduleError::NotAuthorized { s3_source_id });
+            }
             Ok(1)
         }
 
@@ -2862,21 +2866,29 @@ mod tests {
         assert_eq!(*provisioner.0.lock().unwrap(), [7]);
     }
 
-    /// Cloud is away, and a database that was down last time still has an old key.
+    /// Cloud is away, and a database that was down last time still has an old
+    /// key: every tick offers it the stored one again, also after one that failed.
     #[tokio::test]
     async fn the_stored_key_reaches_the_archiving_copies_when_no_new_one_comes() {
         let db = Arc::new(
             sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
-                .append_query_results([vec![managed_row(7, "bucket")]])
+                .append_query_results([
+                    vec![managed_row(7, "bucket")],
+                    vec![managed_row(7, "bucket")],
+                ])
                 .into_connection(),
         );
         let service = test_cloud_service(db);
         let provisioner = Arc::new(RecordingProvisioner::default());
+        provisioner
+            .1
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         service.set_schedule_provisioner(provisioner.clone());
 
         service.rotate_managed_backup_credentials().await;
+        service.rotate_managed_backup_credentials().await;
 
-        assert_eq!(*provisioner.0.lock().unwrap(), [7]);
+        assert_eq!(*provisioner.0.lock().unwrap(), [7, 7]);
     }
 
     #[tokio::test]
