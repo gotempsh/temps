@@ -37,6 +37,7 @@ pub use temps_service_protocol::{
     WorkerRestoreResult, WorkerS3Destination,
 };
 
+use temps_service_protocol::removal::{self, ContainerRemoval};
 use temps_service_protocol::{ServiceOperation, ServiceOperationRequest, SERVICE_OPERATION_PATH};
 
 use crate::services::{service_operation_command, WriteGuardStep};
@@ -230,26 +231,16 @@ impl std::fmt::Debug for ServiceWorkloadCreateRequest {
 const WORKLOAD_CREATE_TIMEOUT: Duration = Duration::from_secs(600);
 const WORKLOAD_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// What a node says of the removal of a service container.
-#[derive(Debug)]
-enum Removed {
+/// What a node says of the removal of a service container by its name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub(crate) enum Removed {
     /// Nothing is left, or nothing was there.
     Completely,
     /// These data volumes are left, with the reasons.
     KeepingVolumes(String),
     /// The container is gone; the agent is too old to say more.
     VolumesUnchecked,
-}
-
-/// What is known of a removed service's data once its container is gone and no
-/// volume was reported left.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[must_use]
-pub(crate) enum RemovedData {
-    /// The node says that no data volume is left.
-    Gone,
-    /// The node's agent is too old to say whether one is.
-    NotReported,
 }
 
 impl RemoteServiceClient {
@@ -465,11 +456,13 @@ impl RemoteServiceClient {
         Ok(())
     }
 
-    /// Remove a service container (and its volumes) on the remote node. A
-    /// data volume the node could not remove is logged: a caller that can ask
-    /// again uses [`Self::remove_service_and_data`].
+    /// Remove a service container (and its volumes) on the remote node, by its
+    /// name. A data volume the node could not remove is logged: a caller that
+    /// can ask again uses [`Self::remove_container_by_name`].
     pub async fn remove_service(&self, container_name: &str) -> Result<(), ExternalServiceError> {
-        if let Removed::KeepingVolumes(volumes) = self.remove_container_of(container_name).await? {
+        if let Removed::KeepingVolumes(volumes) =
+            self.remove_container_by_name(container_name).await?
+        {
             warn!(
                 container = container_name,
                 node = %self.node_name,
@@ -479,31 +472,13 @@ impl RemoteServiceClient {
         Ok(())
     }
 
-    /// [`Self::remove_service`], failing while the node says that a data volume
-    /// is left. A removal of the same service asked for later finds no container
-    /// and clears the volume named after it.
+    /// Remove whatever container has the name `container_name` on the remote
+    /// node, and its data volumes. While one of those is left, the next try
+    /// finds no container and clears the volume named after it.
     ///
     /// Sends one request, whatever the answer: the container's name is free once
     /// it is gone, so a second one could remove another service's container.
-    pub(crate) async fn remove_service_and_data(
-        &self,
-        container_name: &str,
-    ) -> Result<RemovedData, ExternalServiceError> {
-        match self.remove_container_of(container_name).await? {
-            Removed::Completely => Ok(RemovedData::Gone),
-            Removed::VolumesUnchecked => Ok(RemovedData::NotReported),
-            Removed::KeepingVolumes(volumes) => Err(ExternalServiceError::InternalError {
-                reason: format!(
-                    "the container '{container_name}' on node {} is gone, but its data volume \
-                     could not be removed: {volumes}",
-                    self.node_name
-                ),
-            }),
-        }
-    }
-
-    /// Remove a service container, and what its node says of its data volumes.
-    async fn remove_container_of(
+    pub(crate) async fn remove_container_by_name(
         &self,
         container_name: &str,
     ) -> Result<Removed, ExternalServiceError> {
@@ -527,6 +502,26 @@ impl RemoteServiceClient {
                 None => Removed::Completely,
             },
         )
+    }
+
+    /// Remove container `container_name` and its data volumes on the remote
+    /// node, only while it is still the one Docker gave `container_id`. An agent
+    /// from before this route answers [`AgentSupport::Unsupported`] and removes
+    /// nothing.
+    pub(crate) async fn remove_container_by_id(
+        &self,
+        container_name: &str,
+        container_id: &str,
+    ) -> Result<AgentSupport<ContainerRemoval>, ExternalServiceError> {
+        info!(
+            container = container_name,
+            container_id,
+            node = %self.node_name,
+            "Removing a service container on its remote node by its ID"
+        );
+        let path = removal::service_container_path(container_name, container_id);
+        let request = self.client.delete(format!("{}{}", self.agent_url, path));
+        self.agent_call_if_supported(request, &path).await
     }
 
     /// Get the status of a service on the remote node.

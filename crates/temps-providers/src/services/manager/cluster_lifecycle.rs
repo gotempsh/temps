@@ -3,6 +3,7 @@
 
 //! Cluster start/stop claims, role reconcilers and cluster retry.
 
+use super::member_container::RemovedContainer;
 use crate::services::*;
 use chrono::Utc;
 use sea_orm::{
@@ -568,6 +569,7 @@ impl ExternalServiceManager {
         // Before tearing anything down: a member list that cannot fit would
         // only fail again after the leftover members were removed.
         validate_cluster_member_count(&service.name, effective_members.len())?;
+        Self::new_cluster_ordinals(lock, service_id, &service.name, &effective_members).await?;
 
         // Update status to "creating" and clear previous error
         let mut service_update: external_services::ActiveModel = service.into();
@@ -618,40 +620,33 @@ impl ExternalServiceManager {
         lock.commit().await?;
 
         for member in &leftover_members {
-            // Try to remove the container (ignore errors — it may not exist)
-            if let Some(node_id) = member.node_id {
-                if let Ok(client) = self.get_remote_client(node_id).await {
-                    if let Err(e) = client.remove_service(&member.container_name).await {
-                        warn!(
-                            "Retry cleanup: failed to remove remote container '{}' on node {}: {}",
-                            member.container_name, node_id, e
-                        );
-                    }
-                }
-            } else if let Some(docker) = self.docker.get() {
-                let _ = docker
-                    .remove_container(
-                        &member.container_name,
-                        Some(bollard::query_parameters::RemoveContainerOptions {
-                            force: true,
-                            ..Default::default()
-                        }),
-                    )
-                    .await;
-
-                // Also remove the volume
-                let volume_name = format!("{}_data", member.container_name);
-                let _ = docker
-                    .remove_volume(
-                        &volume_name,
-                        None::<bollard::query_parameters::RemoveVolumeOptions>,
-                    )
-                    .await;
-            } else {
-                debug!(
+            // Try to remove the container (it may not exist). One that stays
+            // fails the rebuild with its name taken.
+            let removed = self
+                .remove_container_of_member(
+                    member.node_id,
+                    &member.container_name,
+                    member.container_id.as_deref(),
+                )
+                .await;
+            match removed {
+                Ok(RemovedContainer::Gone { volumes_left: None }) => {}
+                Ok(RemovedContainer::Gone {
+                    volumes_left: Some(volumes),
+                }) => warn!(
+                    node_id = ?member.node_id,
+                    "Retry cleanup: failed to remove the data volume of '{}': {}",
+                    member.container_name, volumes
+                ),
+                Ok(RemovedContainer::NoLocalDaemon) => debug!(
                     container_name = %member.container_name,
                     "Retry cleanup: no local Docker daemon in this process; nothing to remove locally"
-                );
+                ),
+                Err(e) => warn!(
+                    node_id = ?member.node_id,
+                    "Retry cleanup: failed to remove container '{}': {}",
+                    member.container_name, e
+                ),
             }
         }
 

@@ -1,0 +1,473 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Removals against a Docker daemon whose containers change under them.
+
+use super::super::CreateInProgress;
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{Method, Request, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::routing::delete;
+use axum::{Json, Router};
+use serde_json::json;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
+use temps_service_protocol::removal::{self, ContainerRemoval};
+use tower::ServiceExt;
+
+const OLD: &str = "01d0";
+const NEW: &str = "4e34";
+
+#[derive(Clone, Debug, PartialEq)]
+struct Container {
+    id: &'static str,
+    name: String,
+    volume: String,
+}
+
+/// What the daemon does right after it answered the first look-up.
+type Then = Box<dyn FnOnce(&mut Host) + Send>;
+
+#[derive(Default)]
+struct Host {
+    containers: Vec<Container>,
+    volumes: BTreeSet<String>,
+    asked: Vec<String>,
+    after_look_up: Option<Then>,
+    /// Every look-up fails, as while the daemon restarts.
+    broken: bool,
+    /// The answer to a container's removal waits for this.
+    hold_removal: Option<Arc<tokio::sync::Notify>>,
+    /// Whether a create could take this name while a volume was removed.
+    watched_name: String,
+    name_was_free: bool,
+}
+
+/// The daemon, which can keep the caller waiting for an answer to a removal it
+/// has carried out.
+async fn docker(host: State<Arc<Mutex<Host>>>, method: Method, uri: Uri) -> Response {
+    let hold = (method == Method::DELETE && uri.path().contains("/containers/"))
+        .then(|| host.lock().unwrap().hold_removal.clone())
+        .flatten();
+    let answer = answer(&host, method, uri);
+    if let Some(hold) = hold {
+        hold.notified().await;
+    }
+    answer
+}
+
+/// Containers answer to their name and to their ID, and a volume that a
+/// container was created with cannot be removed, as in Docker.
+fn answer(host: &Mutex<Host>, method: Method, uri: Uri) -> Response {
+    let mut host = host.lock().unwrap();
+    let path: Vec<String> = uri
+        .path()
+        .split('/')
+        .filter(|part| !part.is_empty() && !part.starts_with("v1."))
+        .map(str::to_string)
+        .collect();
+    let path: Vec<&str> = path.iter().map(String::as_str).collect();
+    host.asked.push(format!("{method} {}", path.join("/")));
+    let failed = |status: StatusCode, message: &str| {
+        (status, Json(json!({ "message": message }))).into_response()
+    };
+    let position = |host: &Host, reference: &str| {
+        host.containers
+            .iter()
+            .position(|c| c.name == reference || c.id == reference)
+    };
+    match (method, path.as_slice()) {
+        (Method::GET, ["containers", reference, "json"]) => {
+            if host.broken {
+                return failed(StatusCode::INTERNAL_SERVER_ERROR, "daemon is restarting");
+            }
+            let answer = match position(&host, reference) {
+                Some(at) => {
+                    let found = &host.containers[at];
+                    Json(json!({
+                        "Id": found.id,
+                        "Name": format!("/{}", found.name),
+                        "Mounts": [{ "Type": "volume", "Name": found.volume }]
+                    }))
+                    .into_response()
+                }
+                None => failed(StatusCode::NOT_FOUND, "no such container"),
+            };
+            if let Some(then) = host.after_look_up.take() {
+                then(&mut host);
+            }
+            answer
+        }
+        (Method::POST, ["containers", reference, "stop"]) => match position(&host, reference) {
+            Some(_) => StatusCode::NO_CONTENT.into_response(),
+            None => failed(StatusCode::NOT_FOUND, "no such container"),
+        },
+        (Method::DELETE, ["containers", reference]) => match position(&host, reference) {
+            Some(at) => {
+                host.containers.remove(at);
+                StatusCode::NO_CONTENT.into_response()
+            }
+            None => failed(StatusCode::NOT_FOUND, "no such container"),
+        },
+        (Method::DELETE, ["volumes", volume]) => {
+            host.name_was_free |= CreateInProgress::claim(&host.watched_name).is_some();
+            if host.containers.iter().any(|c| c.volume == *volume) {
+                failed(StatusCode::CONFLICT, "volume is in use")
+            } else if host.volumes.remove(*volume) {
+                StatusCode::NO_CONTENT.into_response()
+            } else {
+                failed(StatusCode::NOT_FOUND, "no such volume")
+            }
+        }
+        _ => failed(StatusCode::NOT_FOUND, "not stubbed"),
+    }
+}
+
+/// An agent whose Docker has container `id` under `name`, if any, and the data
+/// volume of that name.
+struct Agent {
+    name: String,
+    host: Arc<Mutex<Host>>,
+    router: Router,
+    state: Arc<crate::handlers::AgentState>,
+    daemon: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        self.daemon.abort();
+    }
+}
+
+fn container(id: &'static str, name: &str) -> Container {
+    Container {
+        id,
+        name: name.to_string(),
+        volume: format!("{name}_data"),
+    }
+}
+
+impl Agent {
+    /// `name` is unique per test: the create claims are one set per process.
+    async fn with(name: &str, id: Option<&'static str>) -> Self {
+        let host = Arc::new(Mutex::new(Host {
+            containers: id.map(|id| container(id, name)).into_iter().collect(),
+            volumes: [format!("{name}_data")].into(),
+            watched_name: name.to_string(),
+            ..Default::default()
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new().fallback(docker).with_state(host.clone());
+        let daemon = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = bollard::Docker::connect_with_http(
+            &format!("http://{address}"),
+            5,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .unwrap();
+        let state = crate::test_engines::agent_state_with_docker(
+            crate::test_engines::service_runtime(),
+            crate::test_engines::plugin_builder(),
+            client,
+        );
+        let router = Router::new()
+            .route(
+                "/agent/services/{name}",
+                delete(super::super::remove_service),
+            )
+            .route(
+                removal::SERVICE_CONTAINER_ROUTE,
+                delete(super::remove_service_container),
+            )
+            .with_state(state.clone());
+        Self {
+            name: name.to_string(),
+            host,
+            router,
+            state,
+            daemon,
+        }
+    }
+
+    async fn delete(&self, path: &str) -> (StatusCode, serde_json::Value) {
+        let request = Request::delete(path).body(Body::empty()).unwrap();
+        let response = self.router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    /// Ask for the removal of the container known as `id`.
+    async fn remove(&self, id: &str) -> (StatusCode, serde_json::Value) {
+        self.delete(&removal::service_container_path(&self.name, id))
+            .await
+    }
+
+    /// [`Self::remove`], answered with an outcome.
+    async fn outcome(&self, id: &str) -> ContainerRemoval {
+        let (status, body) = self.remove(id).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        serde_json::from_value(body["data"].clone()).unwrap()
+    }
+
+    fn containers(&self) -> Vec<Container> {
+        self.host.lock().unwrap().containers.clone()
+    }
+
+    fn has_volume(&self) -> bool {
+        let volume = format!("{}_data", self.name);
+        self.host.lock().unwrap().volumes.contains(&volume)
+    }
+
+    /// What the daemon was asked to change.
+    fn changes(&self) -> Vec<String> {
+        let host = self.host.lock().unwrap();
+        let changes = host.asked.iter().filter(|asked| !asked.starts_with("GET"));
+        changes.cloned().collect()
+    }
+
+    /// Replace the container right after the next look-up: gone, and another
+    /// one created under its name, on the same volume.
+    fn replaced_after_the_look_up(&self) {
+        let new = container(NEW, &self.name);
+        self.host.lock().unwrap().after_look_up =
+            Some(Box::new(move |host| host.containers = vec![new]));
+    }
+}
+
+/// The race: the name is given to a new container after it was looked up and
+/// before the delete. The new one and its data survive, on both routes.
+#[tokio::test]
+async fn a_container_that_takes_the_name_after_the_look_up_survives() {
+    let by_id = Agent::with("race-by-id", Some(OLD)).await;
+    by_id.replaced_after_the_look_up();
+    // A stop of the new container, while the removal runs.
+    let fence = &by_id.state.lifecycle_fence;
+    fence.record_stop("race-by-id", Some(9)).await;
+    assert!(
+        matches!(by_id.outcome(OLD).await, ContainerRemoval::Absent { .. }),
+        "this removal removed nothing"
+    );
+    assert!(
+        fence.admit_start("race-by-id", Some(1)).await.is_err(),
+        "a start from before that stop is still refused"
+    );
+
+    let by_name = Agent::with("race-by-name", Some(OLD)).await;
+    by_name.replaced_after_the_look_up();
+    let (status, body) = by_name.delete("/agent/services/race-by-name").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    for agent in [&by_id, &by_name] {
+        assert_eq!(agent.containers(), [container(NEW, &agent.name)]);
+        assert!(agent.has_volume(), "{}", agent.name);
+        let by_its_name = format!("containers/{}", agent.name);
+        assert!(
+            agent.changes().iter().all(|c| !c.contains(&by_its_name)),
+            "{:?}",
+            agent.changes()
+        );
+    }
+    // Asked again, the name is known to be another container's.
+    assert_eq!(
+        by_id.outcome(OLD).await,
+        ContainerRemoval::Replaced {
+            container_id: NEW.to_string()
+        }
+    );
+}
+
+#[tokio::test]
+async fn the_expected_container_goes_with_its_data() {
+    let agent = Agent::with("same", Some(OLD)).await;
+    agent
+        .state
+        .lifecycle_fence
+        .record_stop("same", Some(9))
+        .await;
+    assert_eq!(
+        agent.outcome(OLD).await,
+        ContainerRemoval::Removed { volumes_left: None }
+    );
+    assert!(agent.containers().is_empty() && !agent.has_volume());
+    assert_eq!(
+        agent.changes(),
+        [
+            format!("POST containers/{OLD}/stop"),
+            format!("DELETE containers/{OLD}"),
+            "DELETE volumes/same_data".to_string()
+        ]
+    );
+    let fence = &agent.state.lifecycle_fence;
+    assert!(
+        fence.admit_start("same", Some(1)).await.is_ok(),
+        "forgotten"
+    );
+}
+
+#[tokio::test]
+async fn another_container_under_the_name_is_not_touched() {
+    let agent = Agent::with("other", Some(NEW)).await;
+    assert_eq!(
+        agent.outcome(OLD).await,
+        ContainerRemoval::Replaced {
+            container_id: NEW.to_string()
+        }
+    );
+    assert_eq!(agent.containers(), [container(NEW, "other")]);
+    assert!(agent.has_volume());
+    assert_eq!(agent.changes(), Vec::<String>::new());
+}
+
+/// Its container went before: only the data volume is left to clear. A stop
+/// recorded for the name may be a coming container's, and stays.
+#[tokio::test]
+async fn an_absent_container_leaves_its_volume_to_clear() {
+    let agent = Agent::with("absent", None).await;
+    let fence = &agent.state.lifecycle_fence;
+    fence.record_stop("absent", Some(9)).await;
+    for _ in ["cleared", "nothing left to clear"] {
+        assert_eq!(
+            agent.outcome(OLD).await,
+            ContainerRemoval::Absent { volumes_left: None }
+        );
+        assert!(!agent.has_volume());
+    }
+    assert!(fence.admit_start("absent", Some(1)).await.is_err());
+}
+
+/// A volume is not the removed container's just by its name.
+#[tokio::test]
+async fn a_volume_the_container_did_not_mount_is_kept() {
+    let agent = Agent::with("unmounted", Some(OLD)).await;
+    agent.host.lock().unwrap().containers[0].volume = "elsewhere".to_string();
+    assert_eq!(
+        agent.outcome(OLD).await,
+        ContainerRemoval::Removed { volumes_left: None }
+    );
+    assert!(agent.containers().is_empty() && agent.has_volume());
+}
+
+/// Something else was created with the volume: it is never forced.
+#[tokio::test]
+async fn a_volume_in_use_is_named_and_kept() {
+    let agent = Agent::with("in-use", Some(OLD)).await;
+    let mut user = container(NEW, "in-use");
+    user.name = "a-debug-shell".to_string();
+    agent.host.lock().unwrap().containers.push(user);
+    for _ in ["removed", "absent"] {
+        let left = match agent.outcome(OLD).await {
+            ContainerRemoval::Removed { volumes_left }
+            | ContainerRemoval::Absent { volumes_left } => volumes_left,
+            other => panic!("{other:?}"),
+        };
+        assert!(left.is_some_and(|left| left.contains("in-use_data")));
+        assert!(agent.has_volume());
+    }
+}
+
+/// While a create holds the name nothing is looked up or deleted, and while a
+/// removal runs no create can take the name.
+#[tokio::test]
+async fn a_removal_and_a_create_never_share_the_name() {
+    let agent = Agent::with("busy", Some(OLD)).await;
+    let create = CreateInProgress::claim("busy").expect("free");
+    let (status, body) = agent.remove(OLD).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(agent.host.lock().unwrap().asked.is_empty());
+    assert!(!agent.containers().is_empty() && agent.has_volume());
+    drop(create);
+
+    agent.outcome(OLD).await;
+    assert!(!agent.has_volume());
+    assert!(!agent.host.lock().unwrap().name_was_free);
+
+    let by_name = Agent::with("busy-by-name", Some(OLD)).await;
+    let (status, _) = by_name.delete("/agent/services/busy-by-name").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!by_name.has_volume());
+    assert!(!by_name.host.lock().unwrap().name_was_free);
+    assert!(
+        CreateInProgress::claim("busy").is_some(),
+        "released at the end"
+    );
+}
+
+/// The expected container still exists under another name. It is not gone, so
+/// no answer may say so, whether or not something else has its old name.
+/// A caller that hangs up once the container is gone leaves no data volume behind
+/// under a free name: the removal keeps the name until it has cleared it.
+#[tokio::test]
+async fn a_removal_whose_caller_hangs_up_is_finished() {
+    for (name, by_id) in [("hung-up-by-id", true), ("hung-up-by-name", false)] {
+        let agent = Agent::with(name, Some(OLD)).await;
+        let answered = Arc::new(tokio::sync::Notify::new());
+        agent.host.lock().unwrap().hold_removal = Some(answered.clone());
+        let path = if by_id {
+            removal::service_container_path(name, OLD)
+        } else {
+            format!("/agent/services/{name}")
+        };
+        let request = Request::delete(path).body(Body::empty()).unwrap();
+        let caller = tokio::spawn(agent.router.clone().oneshot(request));
+        let until = |done: Box<dyn Fn() -> bool>| async move {
+            for _ in 0..500 {
+                if done() {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            false
+        };
+        let host = agent.host.clone();
+        assert!(until(Box::new(move || host.lock().unwrap().containers.is_empty())).await);
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        assert!(agent.has_volume());
+        assert!(CreateInProgress::claim(name).is_none(), "{name} is free");
+
+        answered.notify_one();
+        let held = name.to_string();
+        assert!(
+            until(Box::new(move || CreateInProgress::claim(&held).is_some())).await,
+            "{name} is never given up"
+        );
+        assert!(!agent.has_volume(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_renamed_container_is_reported_and_kept() {
+    let agent = Agent::with("renamed", Some(OLD)).await;
+    agent.host.lock().unwrap().containers[0].name = "kept-aside".to_string();
+    for _ in ["the name is free", "the name is taken"] {
+        let (status, body) = agent.remove(OLD).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("kept-aside"));
+        assert!(agent.has_volume());
+        assert_eq!(agent.changes(), Vec::<String>::new());
+        let taken = container(NEW, "renamed");
+        agent.host.lock().unwrap().containers.push(taken);
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_deleted_without_an_answer_or_an_id() {
+    let agent = Agent::with("unsure", Some(OLD)).await;
+    agent.host.lock().unwrap().broken = true;
+    let (status, body) = agent.remove(OLD).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(agent.changes(), Vec::<String>::new());
+
+    agent.host.lock().unwrap().broken = false;
+    let (status, body) = agent.remove("unsure").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(agent.changes(), Vec::<String>::new());
+    assert!(agent.has_volume());
+}

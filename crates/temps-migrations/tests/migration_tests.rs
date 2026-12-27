@@ -13897,6 +13897,60 @@ async fn test_orphaned_service_containers_migration_up_down_up() -> anyhow::Resu
     Ok(())
 }
 
+/// A clean-up recorded before the container's ID was kept has none after the
+/// upgrade and stays pending; `down` drops the ID and keeps the clean-ups.
+#[tokio::test]
+async fn test_orphaned_container_identity_migration_up_down_up() -> anyhow::Result<()> {
+    let container = start_pg_container!("test_orphaned_container_identity_migration_up_down_up");
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+
+    let target = "m20261227_000002_orphaned_container_identity";
+    let table = "orphaned_service_containers";
+    let before = Migrator::migrations().len() as u32 - steps_back_to(target);
+    Migrator::up(&db, Some(before)).await?;
+    assert!(!column_exists(&db, table, "container_id").await?);
+    db.execute_unprepared(
+        "INSERT INTO nodes (name, token_hash, address, private_address, role, status, \
+         labels, capacity) \
+         VALUES ('gone', 'h-gone', '127.0.0.9', '10.0.0.9', 'worker', 'offline', '{}', '{}'); \
+         INSERT INTO orphaned_service_containers (node_id, container_name) \
+         SELECT id, 'postgres-orders-3' FROM nodes WHERE name = 'gone'",
+    )
+    .await?;
+
+    Migrator::up(&db, Some(1)).await?;
+    db.execute_unprepared(
+        "INSERT INTO orphaned_service_containers (node_id, container_name, container_id) \
+         SELECT id, 'postgres-orders-4', '01d0' FROM nodes WHERE name = 'gone'",
+    )
+    .await?;
+    let ids = || async {
+        let rows = db
+            .query_all(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT container_id FROM orphaned_service_containers ORDER BY container_name"
+                    .to_string(),
+            ))
+            .await?;
+        rows.iter()
+            .map(|row| row.try_get::<Option<String>>("", "container_id"))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    assert_eq!(ids().await?, [None, Some("01d0".to_string())]);
+
+    roll_back_through(&db, target).await?;
+    assert!(!column_exists(&db, table, "container_id").await?);
+    assert_eq!(orphaned_container_count(&db).await?, 2);
+
+    Migrator::up(&db, Some(1)).await?;
+    assert_eq!(ids().await?, [None, None]);
+    Ok(())
+}
+
 /// A deployment token can belong to a sandbox: marking the sandbox
 /// destroyed revokes its tokens and no other, deleting it removes them,
 /// and `down` drops the column and the trigger.

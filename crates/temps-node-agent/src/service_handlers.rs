@@ -224,8 +224,9 @@ async fn ensure_service_network<'a>(
 }
 
 mod absent_removal;
-use absent_removal::{clear_volumes, container_already_absent, remove_absent_service_volumes};
+use absent_removal::{container_already_absent, remove_absent_service_volumes};
 mod attachments;
+pub mod identified_removal;
 pub(crate) use attachments::managed_networks;
 pub mod operation;
 mod overlay_address;
@@ -288,7 +289,7 @@ fn mounted_volume_names(
         (status = 200, description = "Service created", body = AgentResponse<ServiceCreateResponse>),
         (status = 400, description = "A volume that is not a named volume, or a network Temps does not manage on this node"),
         (status = 401, description = "Unauthorized"),
-        (status = 409, description = "A create for this service name is still running on this node"),
+        (status = 409, description = "A create or a removal for this service name is still running on this node"),
         (status = 500, description = "Service creation failed")
     ),
     security(("bearer_auth" = []))
@@ -362,14 +363,15 @@ async fn run_service_create(
 
     // One create per name at a time: a retry that arrives while an abandoned
     // attempt is still undoing itself would otherwise race it for the name
-    // and the volumes.
+    // and the volumes. A removal under the name holds it too, until it has
+    // cleared the volumes this create would mount.
     let Some(_in_progress) = CreateInProgress::claim(&container_name) else {
-        tracing::warn!(service = %container_name, "Refusing a service create: another create for this name is still running");
+        tracing::warn!(service = %container_name, "Refusing a service create: a create or removal for this name is still running");
         return error_response(
             StatusCode::CONFLICT,
             format!(
-                "A create for service '{}' is still running on this node (an earlier attempt \
-                 may be undoing itself); retry in a moment",
+                "A create or removal for service '{}' is still running on this node (an earlier \
+                 attempt may be undoing itself); retry in a moment",
                 container_name
             ),
         )
@@ -768,19 +770,20 @@ impl CallerWatch {
     }
 }
 
-/// Names of the services with a create running on this agent. Entries live
-/// only while their create runs, so the set holds at most one per create in
-/// flight.
+/// Names of the services with a create, or a removal, running on this agent.
+/// Entries live only while it runs, so the set holds at most one per request
+/// in flight.
 static CREATES_IN_PROGRESS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashSet<String>>,
 > = std::sync::LazyLock::new(Default::default);
 
 /// This agent's claim on creating one service name; released on drop, on
-/// every path out of the create.
+/// every path out of the create. A removal holds it as well, so that no create
+/// takes the name and its data volume between its check and its last delete.
 struct CreateInProgress(String);
 
 impl CreateInProgress {
-    /// The claim on `name`, or `None` while another create holds it.
+    /// The claim on `name`, or `None` while another request holds it.
     fn claim(name: &str) -> Option<Self> {
         let mut names = CREATES_IN_PROGRESS
             .lock()
@@ -1374,7 +1377,9 @@ pub async fn start_service(
     }
 }
 
-/// Remove a service container and optionally its volumes.
+/// Remove whatever service container has a name, and its volumes. A caller that
+/// knows the container's ID asks for it by that instead
+/// ([`identified_removal::remove_service_container`]).
 #[utoipa::path(
     tag = "Services",
     delete,
@@ -1392,6 +1397,32 @@ pub async fn remove_service(
     State(state): State<Arc<AgentState>>,
     Path(name): Path<String>,
 ) -> impl IntoResponse {
+    removal_to_its_end(name.clone(), remove_whatever_has_the_name(state, name)).await
+}
+
+/// Run `removal` of service `name` as its own task, and wait for it. The server
+/// drops a handler whose caller hangs up. A removal stopped after the container
+/// was gone would give up the name with the old data volume still there, for the
+/// next create under it to mount.
+async fn removal_to_its_end(
+    name: String,
+    removal: impl std::future::Future<Output = axum::response::Response> + Send + 'static,
+) -> axum::response::Response {
+    tokio::spawn(removal).await.unwrap_or_else(|error| {
+        tracing::error!(service = %name, %error, "Service removal task ended abnormally");
+        error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Removing service '{name}' ended before it finished: {error}"),
+        )
+        .into_response()
+    })
+}
+
+/// [`remove_service`], detached from its request.
+async fn remove_whatever_has_the_name(
+    state: Arc<AgentState>,
+    name: String,
+) -> axum::response::Response {
     tracing::info!(service = %name, "Removing service container");
 
     let docker = match state.docker.as_ref() {
@@ -1405,17 +1436,30 @@ pub async fn remove_service(
         }
     };
 
+    // Held until the volumes are gone, unless a create holds it: its container
+    // is then the one this request removes.
+    let claim = CreateInProgress::claim(&name);
+
     // Capture the actual named volumes before removing the container. Volume
     // names are not always derived from the final canonical container name
     // (notably MongoDB, managed S3, KV, and Blob).
-    let mounts = match docker
+    let (container, mounts) = match docker
         .inspect_container(&name, None::<InspectContainerOptions>)
         .await
     {
-        Ok(container) => container.mounts.unwrap_or_default(),
-        Err(bollard::errors::Error::DockerResponseServerError {
-            status_code: 404, ..
-        }) => Vec::new(),
+        // By its ID from here on: the name may be another container's by the
+        // time the next call reaches Docker.
+        Ok(container) => (
+            container.id.unwrap_or_else(|| name.clone()),
+            container.mounts.unwrap_or_default(),
+        ),
+        // Already gone: see the same answer below.
+        Err(error) if container_already_absent(&error) => {
+            let volume_names = mounted_volume_names(&name, Vec::new());
+            return remove_absent_service_volumes(docker, &name, volume_names, claim)
+                .await
+                .into_response();
+        }
         Err(error) => {
             tracing::error!(
                 service = %name,
@@ -1436,12 +1480,12 @@ pub async fn remove_service(
 
     // Stop first if running
     let _ = docker
-        .stop_container(&name, None::<StopContainerOptions>)
+        .stop_container(&container, None::<StopContainerOptions>)
         .await;
 
     match docker
         .remove_container(
-            &name,
+            &container,
             Some(RemoveContainerOptions {
                 force: true,
                 ..Default::default()
@@ -1458,7 +1502,7 @@ pub async fn remove_service(
         // The lifecycle fence is kept: this request removed nothing, and a
         // same-name replacement may own the fence's stop record by now.
         Err(e) if container_already_absent(&e) => {
-            return remove_absent_service_volumes(docker, &name, volume_names)
+            return remove_absent_service_volumes(docker, &name, volume_names, claim)
                 .await
                 .into_response();
         }
@@ -1482,7 +1526,7 @@ pub async fn remove_service(
     // names a volume that is still there. The control plane then keeps a
     // cluster member it was removing, and its retry takes the absent path
     // above. Nothing is left to retry the removal of a deleted service with.
-    let answer = match clear_volumes(docker, &name, volume_names).await {
+    let answer = match removal::clear_volumes(docker, &name, volume_names).await {
         Ok(()) => removal::REMOVED.to_string(),
         Err(left) => removal::removed_keeping_volumes(&left.to_string()),
     };

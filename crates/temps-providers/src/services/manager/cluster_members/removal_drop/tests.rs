@@ -656,6 +656,7 @@ impl Cluster {
             id: 5,
             node_id: 3,
             container_name: self.member.container_name.clone(),
+            container_id: None,
             service_id: None,
             attempts: 1,
             last_error: None,
@@ -1369,6 +1370,7 @@ async fn a_name_taken_during_the_clean_up_ends_it() {
         id: 5,
         node_id: 3,
         container_name: cluster.member.container_name.clone(),
+        container_id: None,
         service_id: Some(7),
         attempts: 0,
         last_error: None,
@@ -1416,6 +1418,42 @@ async fn a_name_taken_during_the_clean_up_ends_it() {
         [OPERATION],
         "nothing more was asked"
     );
+}
+
+/// No row holds the name of a recorded container, so the one that is stopped to
+/// force its drop is named by its ID where that is known.
+#[tokio::test]
+async fn a_clean_up_stops_the_container_that_was_recorded() {
+    for (container_id, stopped) in [
+        (Some("01d0"), "/agent/services/01d0/stop"),
+        (Some(""), "/agent/services/cluster-member-3/stop"),
+        (None, "/agent/services/cluster-member-3/stop"),
+    ] {
+        let cluster = Cluster::on_a_worker_answering(|_| DONE).await;
+        let orphan = orphaned_service_containers::Model {
+            id: 5,
+            node_id: 3,
+            container_name: cluster.member.container_name.clone(),
+            container_id: container_id.map(str::to_string),
+            service_id: Some(7),
+            attempts: 0,
+            last_error: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let mock = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([Vec::<service_members::Model>::new()]);
+        let manager =
+            mock_service_manager_with_db(Arc::new(cluster.client_reads(mock).into_connection()));
+        let steps = MemberDrop::of_orphan(&manager, &cluster.service, &orphan);
+        steps.stop_container().await.expect("stopped");
+        let asked = cluster.worker.asked();
+        let paths: Vec<&str> = asked
+            .iter()
+            .filter_map(|asked| asked.split('?').next())
+            .collect();
+        assert_eq!(paths, [stopped]);
+    }
 }
 
 /// An in-place restore releases the containers its cluster's removed members left
@@ -1468,6 +1506,7 @@ async fn a_clean_up_drops_from_the_monitor_it_looked_up() {
         id: 5,
         node_id: 3,
         container_name: "cluster-member-3".to_string(),
+        container_id: None,
         service_id: Some(7),
         attempts: 0,
         last_error: None,

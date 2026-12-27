@@ -22,6 +22,36 @@ pub(crate) enum MemberStepError {
         container_name: String,
         source: bollard::errors::Error,
     },
+    #[error(transparent)]
+    Remove(#[from] temps_service_protocol::removal::RemovalError),
+    #[error(
+        "the name '{container_name}' belongs to another container on {place} now ({container_id}), \
+         not to the one Temps created for this member, so nothing was deleted. Remove that \
+         container by hand if it is not needed, then try again"
+    )]
+    Replaced {
+        container_name: String,
+        place: String,
+        container_id: String,
+    },
+    #[error(
+        "the agent on node '{node}' is older than this server and deletes a container by its name \
+         alone, which another one may have by now: container '{container_name}' is kept until the \
+         node's agent is updated"
+    )]
+    AgentCannotCompare {
+        node: String,
+        container_name: String,
+    },
+    #[error(
+        "the container '{container_name}' on node {node_id} is gone, but its data volume could \
+         not be removed: {volumes}"
+    )]
+    VolumesLeft {
+        container_name: String,
+        node_id: i32,
+        volumes: String,
+    },
     #[error("the monitor could not be read: {reason}")]
     MonitorUnreadable { reason: String },
     #[error("the monitor reports it as the primary: trigger a failover first")]

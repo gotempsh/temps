@@ -1,13 +1,13 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Clearing the data volumes of a removed service, and removing one whose
-//! container Docker no longer has: idempotent, and under the name's create
-//! claim.
+//! Removing a service whose container Docker no longer has: idempotent, and
+//! under the name's create claim.
 
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use bollard::query_parameters::InspectContainerOptions;
+use temps_service_protocol::removal::clear_volumes;
 
 use super::{error_response, ok_response, CreateInProgress};
 
@@ -23,74 +23,25 @@ pub(super) fn container_already_absent(error: &bollard::errors::Error) -> bool {
     )
 }
 
-/// A data volume Docker did not remove.
-#[derive(Debug, thiserror::Error)]
-#[error("'{volume}' ({source})")]
-pub(super) struct VolumeLeft {
-    volume: String,
-    source: bollard::errors::Error,
-}
-
-/// The data volumes that are still there after a service's removal, by name.
-#[derive(Debug, thiserror::Error)]
-#[error("{}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "))]
-pub(super) struct VolumesLeft(Vec<VolumeLeft>);
-
-/// Remove the data volumes of service `name`, whose container is gone. `Err`
-/// names the ones that are still there and why; a volume that was not there is
-/// none of them. Every volume is tried.
-pub(super) async fn clear_volumes(
-    docker: &bollard::Docker,
-    name: &str,
-    volume_names: std::collections::HashSet<String>,
-) -> Result<(), VolumesLeft> {
-    let mut left = Vec::new();
-    for volume_name in volume_names {
-        match docker
-            .remove_volume(
-                &volume_name,
-                None::<bollard::query_parameters::RemoveVolumeOptions>,
-            )
-            .await
-        {
-            Ok(()) => {
-                tracing::info!(service = %name, volume = %volume_name, "Service data volume removed");
-            }
-            Err(error) if container_already_absent(&error) => {}
-            Err(source) => {
-                tracing::error!(service = %name, volume = %volume_name, "Failed to remove a service's data volume: {}", source);
-                left.push(VolumeLeft {
-                    volume: volume_name,
-                    source,
-                });
-            }
-        }
-    }
-    if left.is_empty() {
-        Ok(())
-    } else {
-        left.sort_by(|a, b| a.volume.cmp(&b.volume));
-        Err(VolumesLeft(left))
-    }
-}
-
 /// The removal of service `name` whose container Docker no longer has.
 ///
 /// Its data volume is cleared too, so a member re-added under the same
 /// name starts from a fresh volume, never on a surviving `pg_autoctl.cfg`
 /// with the old member's identity. That is done holding the name's create
-/// claim ([`CreateInProgress`]), the one every create of `name` takes for
-/// its whole run, and only once the container is confirmed still absent
-/// under it: a create running now refuses the removal (409, retry), and a
-/// create that finished meanwhile owns the volume, which is left alone. A
-/// volume that cannot be removed fails the removal, so it is not reported
+/// claim ([`CreateInProgress`]; `claim`, when the removal has it already), the
+/// one every create of `name` takes for its whole run, and only once the
+/// container is confirmed still absent under it: a create running now refuses
+/// the removal (409, retry), and a create that finished meanwhile owns the
+/// volume, which is left alone. A volume that cannot be removed fails the
+/// removal, so it is not reported
 /// complete while the old identity survives.
 pub(super) async fn remove_absent_service_volumes(
     docker: &bollard::Docker,
     name: &str,
     volume_names: std::collections::HashSet<String>,
+    claim: Option<CreateInProgress>,
 ) -> axum::response::Response {
-    let Some(_claim) = CreateInProgress::claim(name) else {
+    let Some(_claim) = claim.or_else(|| CreateInProgress::claim(name)) else {
         tracing::warn!(service = %name, "Refusing to clear an absent service's volumes: a create for this name is running");
         return error_response(
             StatusCode::CONFLICT,
@@ -177,10 +128,8 @@ mod tests {
             {
                 Json(json!({ "Id": "abc", "Name": "/orders" })).into_response()
             }
-            (Method::POST, ["containers", "orders", "stop"]) => {
-                StatusCode::NO_CONTENT.into_response()
-            }
-            (Method::DELETE, ["containers", "orders"])
+            (Method::POST, ["containers", "abc", "stop"]) => StatusCode::NO_CONTENT.into_response(),
+            (Method::DELETE, ["containers", "abc"])
                 if daemon.container.swap(false, Ordering::SeqCst) =>
             {
                 StatusCode::NO_CONTENT.into_response()

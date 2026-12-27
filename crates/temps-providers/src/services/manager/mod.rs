@@ -33,6 +33,7 @@ mod lost_members;
 mod lost_node_members;
 mod managed_s3;
 mod member_addresses;
+mod member_container;
 mod member_watch;
 mod networking;
 mod node_loss;

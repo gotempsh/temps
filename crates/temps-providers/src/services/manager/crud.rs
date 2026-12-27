@@ -3,6 +3,7 @@
 
 //! Create, read, list, update and delete of managed services.
 
+use super::member_container::RemovedContainer;
 use super::persistence::PublishedHostPorts;
 use super::remote::expected_remote_container_name;
 use crate::externalsvc::{
@@ -1660,68 +1661,42 @@ impl ExternalServiceManager {
                         });
                         continue;
                     }
-                    match self.get_remote_client(node_id).await {
-                        Ok(client) => {
-                            if let Err(e) = client.remove_service(&member.container_name).await {
-                                let msg = format!(
-                                    "Failed to remove remote container '{}' on node {}: {}",
-                                    member.container_name, node_id, e
-                                );
-                                error!("{}", msg);
-                                errors.push(msg);
-                            }
-                        }
-                        Err(e) => {
-                            let msg = format!(
-                                "Failed to connect to node {} to remove '{}': {}",
-                                node_id, member.container_name, e
-                            );
-                            error!("{}", msg);
-                            errors.push(msg);
-                        }
-                    }
-                } else {
-                    // Local container. If this process has no local Docker
-                    // daemon (control-plane profile), there is nothing local
-                    // to clean up here — that's expected, not a failure.
-                    match self.docker.get() {
-                        Some(docker) => {
-                            if let Err(e) = docker
-                                .remove_container(
-                                    &member.container_name,
-                                    Some(bollard::query_parameters::RemoveContainerOptions {
-                                        force: true,
-                                        ..Default::default()
-                                    }),
-                                )
-                                .await
-                            {
-                                let msg = format!(
-                                    "Failed to remove local container '{}': {}",
-                                    member.container_name, e
-                                );
-                                error!("{}", msg);
-                                errors.push(msg);
-                            }
-
-                            // Also remove the volume
-                            let volume_name = format!("{}_data", member.container_name);
-                            if let Err(e) = docker
-                                .remove_volume(
-                                    &volume_name,
-                                    None::<bollard::query_parameters::RemoveVolumeOptions>,
-                                )
-                                .await
-                            {
-                                warn!("Failed to remove volume '{}': {}", volume_name, e);
-                            }
-                        }
-                        None => {
-                            debug!(
-                                container_name = %member.container_name,
-                                "No local Docker daemon in this process; skipping local cleanup for member"
-                            );
-                        }
+                }
+                let removed = self
+                    .remove_container_of_member(
+                        member.node_id,
+                        &member.container_name,
+                        member.container_id.as_deref(),
+                    )
+                    .await;
+                match removed {
+                    Ok(RemovedContainer::Gone { volumes_left: None }) => {}
+                    Ok(RemovedContainer::Gone {
+                        volumes_left: Some(volumes),
+                    }) => warn!(
+                        service_id,
+                        node_id = ?member.node_id,
+                        "Failed to remove the data volume of '{}': {}", member.container_name, volumes
+                    ),
+                    // There is nothing local to clean up here: that's
+                    // expected (control-plane profile), not a failure.
+                    Ok(RemovedContainer::NoLocalDaemon) => debug!(
+                        container_name = %member.container_name,
+                        "No local Docker daemon in this process; skipping local cleanup for member"
+                    ),
+                    Err(e) => {
+                        let msg = match member.node_id {
+                            Some(node_id) => format!(
+                                "Failed to remove remote container '{}' on node {}: {}",
+                                member.container_name, node_id, e
+                            ),
+                            None => format!(
+                                "Failed to remove local container '{}': {}",
+                                member.container_name, e
+                            ),
+                        };
+                        error!("{}", msg);
+                        errors.push(msg);
                     }
                 }
             }
