@@ -436,7 +436,11 @@ mod tests {
                 assert_ne!(verdict.status, "operational", "{source:?} HTTP {code}");
                 assert_eq!(verdict.http_status, None, "{source:?} HTTP {code}");
                 assert!(verdict.message.is_some());
-                if code >= 500 {
+                if source == ResponseSource::Asleep {
+                    // Asleep is no outage: its next visitor wakes it.
+                    assert_eq!(verdict.status, UNVERIFIED_STATUS, "HTTP {code}");
+                    assert!(!verdict.retry, "HTTP {code}");
+                } else if code >= 500 {
                     assert_ne!(
                         verdict.status, UNVERIFIED_STATUS,
                         "{source:?} HTTP {code}: an outage stays one"

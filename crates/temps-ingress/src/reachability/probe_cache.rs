@@ -147,6 +147,18 @@ impl<V> Drop for InFlight<V> {
 /// The answers of one kind of probe (see the module documentation).
 pub struct ProbeCache<V> {
     inner: Arc<Mutex<Inner<V>>>,
+    /// Whether an answer says nothing about the address: it is not kept, and
+    /// the last one that did stands.
+    says_nothing: fn(&V) -> bool,
+}
+
+impl<V> ProbeCache<V> {
+    fn leaving_out(says_nothing: fn(&V) -> bool) -> Self {
+        Self {
+            says_nothing,
+            ..Self::default()
+        }
+    }
 }
 
 impl<V> Default for ProbeCache<V> {
@@ -159,6 +171,7 @@ impl<V> Default for ProbeCache<V> {
                 in_flight: BTreeSet::new(),
                 forgotten_at: HashMap::new(),
             })),
+            says_nothing: |_| false,
         }
     }
 }
@@ -188,6 +201,10 @@ where
             return probe().await;
         };
         let value = probe().await;
+        if (self.says_nothing)(&value) {
+            // The last answer now, not when the probe began.
+            return self.last(&key).unwrap_or(value);
+        }
         self.store(key, value.clone(), running.started);
         value
     }
@@ -251,10 +268,13 @@ where
         };
         let cache = Self {
             inner: Arc::clone(&self.inner),
+            says_nothing: self.says_nothing,
         };
         tokio::spawn(async move {
             let value = probe().await;
-            cache.store(key, value, running.started);
+            if !(cache.says_nothing)(&value) {
+                cache.store(key, value, running.started);
+            }
             drop(running);
         });
     }
@@ -300,13 +320,25 @@ where
 }
 
 /// The network checks reachability makes of an address, one cache each.
-#[derive(Default)]
 pub struct Probes {
     lookups: ProbeCache<Result<Vec<IpAddr>, String>>,
     forwards: ProbeCache<ForwardProbe>,
     gates: ProbeCache<GateProbe>,
     plain_http: ProbeCache<PlainHttp>,
     internal: ProbeCache<InternalProbe>,
+}
+
+impl Default for Probes {
+    fn default() -> Self {
+        Self {
+            lookups: ProbeCache::default(),
+            forwards: ProbeCache::default(),
+            gates: ProbeCache::default(),
+            plain_http: ProbeCache::default(),
+            // It fell asleep since it was last looked at.
+            internal: ProbeCache::leaving_out(|found| matches!(found, InternalProbe::Asleep)),
+        }
+    }
 }
 
 impl Probes {
@@ -400,14 +432,9 @@ impl Probes {
                 .unwrap_or(InternalProbe::Asleep);
         }
         let (question, key) = (question.clone(), key.to_string());
-        let last = self.internal.last(&cache_key);
         self.internal
             .get(cache_key, mode, move || async move {
-                match super::internal_check::probe(&question, &key, mode).await {
-                    // It fell asleep since `asleep` was read.
-                    InternalProbe::Asleep => last.unwrap_or(InternalProbe::Asleep),
-                    found => found,
-                }
+                super::internal_check::probe(&question, &key, mode).await
             })
             .await
     }
@@ -786,6 +813,41 @@ mod tests {
             .get(key("0"), ProbeMode::Cached, || std::future::ready(u32::MAX))
             .await;
         assert_eq!(oldest, u32::MAX, "the oldest answer was the one dropped");
+    }
+
+    /// A probe that learns nothing writes nothing: a newer answer that came
+    /// in while it ran is the one that stands, not the one it started from.
+    #[tokio::test(start_paused = true)]
+    async fn a_probe_that_learns_nothing_keeps_the_newest_answer() {
+        const NOTHING: u32 = 0;
+        let cache = ProbeCache::<u32>::leaving_out(|value| *value == NOTHING);
+        cache
+            .get(key("a.test"), ProbeMode::Fresh, || std::future::ready(1))
+            .await;
+        let slow = cache.get(
+            key("a.test"),
+            ProbeMode::Fresh,
+            answering_after(Duration::from_secs(5), NOTHING),
+        );
+        let newer = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            // Started later, and answered while the slow one still runs.
+            cache
+                .get(key("a.test"), ProbeMode::Fresh, || std::future::ready(2))
+                .await
+        };
+        assert_eq!(tokio::join!(slow, newer), (2, 2));
+        assert_eq!(cache.last(&key("a.test")), Some(2));
+
+        // Nor does one in the background.
+        tokio::time::advance(FRESH_FOR + Duration::from_secs(1)).await;
+        cache
+            .get(key("a.test"), ProbeMode::Cached, || {
+                std::future::ready(NOTHING)
+            })
+            .await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(cache.last(&key("a.test")), Some(2));
     }
 
     /// An environment that falls asleep while it is being asked keeps the
