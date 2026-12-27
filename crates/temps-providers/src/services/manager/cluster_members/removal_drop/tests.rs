@@ -9,6 +9,7 @@ use crate::services::manager::pending_removals::drop_orphan;
 use crate::services::test_support::*;
 use crate::services::test_worker::{TestWorker, DENIED, DONE, HANGS_UP, NO_ROUTE, OPERATION};
 use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 const MEMBER: &str = "/agent/services/cluster-member-3";
@@ -484,19 +485,19 @@ impl Cluster {
     /// times. The monitor itself cannot be read here (no server is running),
     /// so nothing but a drop's own answer can confirm it.
     async fn remove(&self, drops: usize, already_admitted: bool, readable: bool) -> Ran {
-        self.remove_writing(drops, already_admitted, readable, &[Some(1); 3], None)
+        self.remove_writing(drops, already_admitted, readable, &[Some(1); 3], &[])
             .await
     }
 
     /// [`Self::remove`], its writes changing that many rows, or failing. The
-    /// member's status reads as `stored` after them, if it is read at all.
+    /// member's status reads as each of `stored` after them, or cannot be read.
     async fn remove_writing(
         &self,
         drops: usize,
         already_admitted: bool,
         readable: bool,
         writes: &[Option<u64>],
-        stored: Option<&str>,
+        stored: &[Option<&str>],
     ) -> Ran {
         let node = || vec![self.worker.node.clone()];
         let mut mock = MockDatabase::new(DatabaseBackend::Postgres);
@@ -507,11 +508,14 @@ impl Cluster {
                 .append_query_results([node()]);
             mock = self.client_reads(mock);
         }
-        if let Some(status) = stored {
-            mock = mock.append_query_results([vec![std::collections::BTreeMap::from([(
-                "status",
-                sea_orm::Value::from(status),
-            )])]]);
+        for status in stored {
+            mock = match status {
+                Some(status) => mock.append_query_results([vec![BTreeMap::from([(
+                    "status",
+                    sea_orm::Value::from(*status),
+                )])]]),
+                None => mock.append_query_errors([sea_orm::DbErr::Custom("reset".to_string())]),
+            };
         }
         // Whether the member's own node is lost.
         mock = self.client_reads(mock.append_query_results([node()]));
@@ -646,12 +650,16 @@ async fn a_refused_removal_deletes_nothing() {
 #[tokio::test]
 async fn a_refused_removal_that_cannot_be_taken_back_says_so() {
     for (writes, stored, taken_back) in [
-        (&[None, Some(1)][..], None, true),
-        (&[None, Some(0)][..], Some("running"), true),
-        (&[None, None, None][..], Some("running"), true),
-        (&[None, None, None][..], Some("removing"), false),
-        (&[None, None, None][..], None, false),
-        (&[Some(0)][..], Some("removing"), false),
+        (&[None, Some(1)][..], &[][..], true),
+        (&[None, Some(0)][..], &[Some("running")][..], true),
+        (&[None, None, None][..], &[Some("running")][..], true),
+        (
+            &[None, None, None][..],
+            &[None, Some("removing")][..],
+            false,
+        ),
+        (&[None, None, None][..], &[None, None, None][..], false),
+        (&[Some(0)][..], &[Some("removing")][..], false),
     ] {
         let cluster = Cluster::on_a_worker_answering(|_| NO_ROUTE).await;
         let ran = cluster.remove_writing(1, false, true, writes, stored).await;
@@ -665,9 +673,9 @@ async fn a_refused_removal_that_cannot_be_taken_back_says_so() {
                 assert!(!taken_back, "{writes:?} {stored:?}");
                 assert!(reason.contains("Update the node's agent"), "{reason}");
                 // Not claimed when nothing could be read.
-                let marked = match stored {
-                    Some(_) => "is still marked for removal",
-                    None => "may still be marked for removal",
+                let marked = match stored.last() {
+                    Some(Some(_)) => "is still marked for removal",
+                    _ => "may still be marked for removal",
                 };
                 assert!(reason.contains(marked), "{reason}");
             }
