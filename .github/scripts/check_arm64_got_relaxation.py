@@ -27,9 +27,11 @@ code is there in all of them, on any machine, so this looks for that: a direct
 branch to the `add` of an `adrp`/`add` pair, taken while the register holds a
 page of the GOT. What the register holds is followed backwards along every
 direct path to the branch, up to the start of the function. If a path cannot be
-followed that far, the check fails, as it cannot tell. The unwind table says
-where functions are, as hand-written code keeps tables of constants between them
-that can look like branches.
+followed that far, the check fails, as it cannot tell.
+
+Hand-written code keeps constants between its instructions, and some look like
+branches. Only the symbol table tells them apart, so run this before `strip`: in
+a stripped binary it still finds wrong addresses, but may be unable to decide.
 
 Usage: check_arm64_got_relaxation.py <binary>
 
@@ -42,6 +44,7 @@ import struct
 import sys
 from array import array
 from bisect import bisect_right
+from collections.abc import Iterator
 from pathlib import Path
 from typing import NamedTuple
 
@@ -52,6 +55,8 @@ PAGE = 0xFFF
 # How many instructions before and after a branch to follow its paths through: the
 # reach of a conditional branch, as compilers move unlikely code out of functions.
 WINDOW = 1 << 18
+# Paths are followed half as far, where every shorter branch is inside the window.
+REACH = WINDOW // 2
 
 
 class Finding(NamedTuple):
@@ -97,41 +102,44 @@ def sections(image: bytes) -> list[Section]:
     return found
 
 
-class Functions:
-    """Where functions start and end, from the unwind table."""
+def function_starts(image: bytes, listed: list[Section]) -> set[int]:
+    """The address of every function, from the unwind table."""
+    header = next((section for section in listed if section.name == ".eh_frame_hdr"), None)
+    if header is None:
+        raise ValueError("no unwind table, so functions cannot be located")
+    # Version 1; the encodings every linker uses: a 4-byte count, then a table of
+    # 4-byte offsets from this section.
+    if image[header.offset : header.offset + 4] != b"\x01\x1b\x03\x3b":
+        raise ValueError("unknown unwind table encoding")
+    count = struct.unpack_from("<I", image, header.offset + 8)[0]
+    table = struct.unpack_from(f"<{2 * count}i", image, header.offset + 12)
+    return {header.address + offset for offset in table[::2]}
+
+
+class DataMarks:
+    """Where the symbol table says that data (`$d`) and code (`$x`) begin."""
 
     def __init__(self, image: bytes, listed: list[Section]) -> None:
-        by_name = {section.name: section for section in listed}
-        if ".eh_frame_hdr" not in by_name or ".eh_frame" not in by_name:
-            raise ValueError("no unwind table, so functions cannot be located")
-        header, self.frames = by_name[".eh_frame_hdr"], by_name[".eh_frame"]
-        # Version 1; the encodings every linker uses: a 4-byte count, then a
-        # sorted table of 4-byte offsets from this section.
-        if image[header.offset : header.offset + 4] != b"\x01\x1b\x03\x3b":
-            raise ValueError("unknown unwind table encoding")
-        count = struct.unpack_from("<I", image, header.offset + 8)[0]
-        table = struct.unpack_from(f"<{2 * count}i", image, header.offset + 12)
         self.image = image
-        self.starts = [header.address + offset for offset in table[::2]]
-        self.entries = [header.address + offset for offset in table[1::2]]
+        self.by_name = {section.name: section for section in listed}
+        self.marks: list[tuple[int, bool]] | None = None
 
-    def between(self, low: int, high: int) -> list[int]:
-        return self.starts[bisect_right(self.starts, low - 1) : bisect_right(self.starts, high)]
+    def covers(self, address: int) -> bool:
+        if self.marks is None:
+            self.marks = sorted(self.read())
+        i = bisect_right(self.marks, (address, True)) - 1
+        return i >= 0 and not self.marks[i][1]
 
-    def around(self, address: int) -> tuple[int, int, bool]:
-        """Start and end of the function at an address, or of the gap between two."""
-        i = bisect_right(self.starts, address) - 1
-        after = self.starts[i + 1] if i + 1 < len(self.starts) else 1 << 64
-        if i < 0:
-            return 0, after, False
-        entry = self.entries[i]
-        begin, size = struct.unpack_from(
-            "<iI", self.image, entry - self.frames.address + self.frames.offset + 8
-        )
-        if entry + 8 + begin != self.starts[i]:
-            raise ValueError(f"unknown unwind entry encoding at {entry:#x}")
-        end = self.starts[i] + size
-        return (self.starts[i], end, True) if address < end else (end, after, False)
+    def read(self) -> Iterator[tuple[int, bool]]:
+        """Address, and whether code begins there."""
+        symbols, names = self.by_name.get(".symtab"), self.by_name.get(".strtab")
+        if symbols is None or names is None:
+            return
+        table = self.image[symbols.offset : symbols.offset + symbols.size]
+        for name, _, _, _, address, _ in struct.iter_unpack("<IBBHQQ", table):
+            mark = self.image[names.offset + name : names.offset + name + 2]
+            if mark in (b"$d", b"$x"):
+                yield address, mark == b"$x"
 
 
 def signed(value: int, bits: int) -> int:
@@ -185,16 +193,18 @@ def falls_through(word: int) -> bool:
     return word & 0xFC000000 != 0x14000000 and word & 0xFFE0001F != 0xD4200000 and word >> 16 != 0
 
 
-def reaching(words: array, branch: int, register: int, starts: set[int]) -> tuple[set[int], bool]:
+def reaching(
+    words: array, branch: int, register: int, starts: set[int], far: set[int]
+) -> tuple[set[int], bool]:
     """The instructions that may have set the register when `branch` runs.
 
-    Also whether that is all of them: false when a path leaves the window or
-    starts inside a function where no direct branch leads to. `starts` holds the
-    first instruction of every function; there, the register is the caller's.
+    Also whether that is all of them: false when a path goes out of reach, comes
+    from a branch in `far`, or starts inside a function where no direct branch
+    leads to. At a function's first instruction, in `starts`, the register is
+    the caller's.
     """
-    low, high = max(0, branch - WINDOW), min(len(words), branch + WINDOW)
     sources: dict[int, list[int]] = {}
-    for i in range(low, high):
+    for i in range(max(0, branch - WINDOW), min(len(words), branch + WINDOW)):
         if words[i] & 0x1C000000 == 0x14000000:
             offset = branch_offset(words[i])
             if offset is not None:
@@ -206,10 +216,13 @@ def reaching(words: array, branch: int, register: int, starts: set[int]) -> tupl
     while pending:
         at = pending.pop()
         before = list(sources.get(at, ()))
+        if at in far or abs(at - branch) >= REACH:
+            complete = False
+            continue
         if at not in starts:
-            if at > low and falls_through(words[at - 1]):
+            if at and falls_through(words[at - 1]):
                 before.append(at - 1)
-            if not before or at == low:
+            if not before:
                 complete = False
         for i in before:
             if overwrites(words[i], register):
@@ -220,15 +233,11 @@ def reaching(words: array, branch: int, register: int, starts: set[int]) -> tupl
     return setters, complete
 
 
-def holds_data(words: array) -> bool:
-    """Whether any word is in a group the architecture assigns no instructions."""
-    return any((word >> 25) & 0b1101 == 0b0001 for word in words)
-
-
 def scan(
-    words: array, base: int, got: list[tuple[int, int]], functions: Functions
+    words: array, base: int, got: list[tuple[int, int]], functions: set[int], data: DataMarks
 ) -> tuple[list[Finding], list[Undecided]]:
     """`got` holds the first and last page of every GOT section."""
+    starts = {(address - base) // 4 for address in functions}
     # `add xN, xN, #imm` directly after `adrp xN`.
     pairs = {
         i
@@ -238,39 +247,39 @@ def scan(
         and i
         and words[i - 1] & 0x9F00001F == 0x90000000 | (word & 31)
     }
-    findings: list[Finding] = []
-    undecided: list[Undecided] = []
+    entering = []
+    far = set()
     for i, word in enumerate(words):
         # Every direct branch has bits 28..26 = 0b101; skip the rest quickly.
         if word & 0x1C000000 != 0x14000000:
             continue
         offset = branch_offset(word)
-        if offset is None or i + offset not in pairs:
+        if offset is None:
             continue
-        target = i + offset
+        if i + offset in pairs:
+            entering.append((i, i + offset))
+        if not -REACH < offset < REACH:
+            far.add(i + offset)
+    findings: list[Finding] = []
+    undecided: list[Undecided] = []
+    for i, target in entering:
         register = words[target] & 31
         intended = adrp_page(words[target - 1], base + 4 * (target - 1))
         low12 = (words[target] >> 10) & 0xFFF
-        first, end, is_function = functions.around(base + 4 * i)
-        starts = {
-            (start - base) // 4
-            for start in functions.between(base + 4 * (i - WINDOW), base + 4 * (i + WINDOW))
-        }
-        setters, complete = reaching(words, i, register, starts)
+        setters, complete = reaching(words, i, register, starts, far)
         pages = {adrp_page(words[j], base + 4 * j) for j in setters if is_adrp(words[j])}
         wrong = [
             page
             for page in sorted(pages - {intended})
             if any(low <= page <= high for low, high in got)
         ]
+        if (complete and not wrong) or data.covers(base + 4 * i):
+            continue
         findings += [
             Finding(base + 4 * i, base + 4 * target, register, page + low12, intended + low12)
             for page in wrong
         ]
-        if wrong or complete:
-            continue
-        gap = words[max(0, first - base) // 4 : (end - base) // 4]
-        if is_function or not holds_data(gap):
+        if not wrong:
             undecided.append(Undecided(base + 4 * i, register))
     return findings, undecided
 
@@ -283,7 +292,8 @@ def check(image: bytes) -> tuple[int, list[Finding], list[Undecided]]:
         for section in listed
         if section.name in (".got", ".got.plt") and section.size
     ]
-    functions = Functions(image, listed)
+    functions = function_starts(image, listed)
+    data = DataMarks(image, listed)
     read = 0
     findings: list[Finding] = []
     undecided: list[Undecided] = []
@@ -295,7 +305,7 @@ def check(image: bytes) -> tuple[int, list[Finding], list[Undecided]]:
         if sys.byteorder == "big":
             words.byteswap()
         read += len(words)
-        wrong, unclear = scan(words, section.address, got, functions)
+        wrong, unclear = scan(words, section.address, got, functions, data)
         findings += wrong
         undecided += unclear
     if not read:

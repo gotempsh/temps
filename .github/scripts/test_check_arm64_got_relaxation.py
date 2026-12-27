@@ -16,7 +16,6 @@ TEXT = 0x10000
 GOT = 0x40000
 VARIABLE = 0x900128
 UNWIND = 0x1000000
-FRAMES = 0x1100000
 NOP = 0xD503201F
 RET = 0xD65F03C0
 
@@ -50,47 +49,35 @@ def b(at, target):
     return 0x14000000 | ((target - at) >> 2 & 0x3FFFFFF)
 
 
-def unwind_table(functions):
-    """`.eh_frame_hdr` and `.eh_frame` for functions given as (start, end) in words."""
-    rows, frames = b"", b""
-    for start, end in functions:
-        entry, start, size = FRAMES + len(frames), TEXT + 4 * start, 4 * (end - start)
-        rows += struct.pack("<ii", start - UNWIND, entry - UNWIND)
-        frames += struct.pack("<IIiI", 12, 0, start - entry - 8, size)
-    return b"\x01\x1b\x03\x3b" + struct.pack("<iI", 0, len(functions)) + rows, frames
-
-
-def elf(words, machine=183, names_index=5, functions=None):
-    """One function covers all the code unless `functions` says otherwise."""
-    code = struct.pack(f"<{len(words)}I", *words)
-    table, frames = unwind_table([(0, len(words))] if functions is None else functions)
-    names = b"\0.text\0.got\0.eh_frame_hdr\0.eh_frame\0.shstrtab\0"
-    table_at = 64 + len(code)
-    frames_at = table_at + len(table)
-    names_at = frames_at + len(frames)
-    headers_at = names_at + len(names)
+def elf(words, machine=183, names_index=6, functions=(0,), marks=()):
+    """`functions` holds the first word of each; `marks` are (word, symbol) pairs."""
+    names = b"\0.text\0.got\0.eh_frame_hdr\0.symtab\0.strtab\0.shstrtab\0"
+    unwind = b"\x01\x1b\x03\x3b" + struct.pack("<iI", 0, len(functions))
+    unwind += b"".join(struct.pack("<ii", TEXT + 4 * start - UNWIND, 0) for start in functions)
+    strings, symbols = b"\0", b""
+    for word, symbol in marks:
+        symbols += struct.pack("<IBBHQQ", len(strings), 0, 0, 1, TEXT + 4 * word, 0)
+        strings += symbol + b"\0"
+    parts = [
+        (b"", 0, 0, 0, b""),
+        (b".text", 1, 0x6, TEXT, struct.pack(f"<{len(words)}I", *words)),
+        (b".got", 1, 0x3, GOT, bytes(0x1000)),
+        (b".eh_frame_hdr", 1, 0x2, UNWIND, unwind),
+        (b".symtab", 2, 0, 0, symbols),
+        (b".strtab", 3, 0, 0, strings),
+        (b".shstrtab", 3, 0, 0, names),
+    ]
+    body, headers = b"", b""
+    for name, kind, flags, address, content in parts:
+        start = names.index(name + b"\0") if name else 0
+        size, at = len(content), 64 + len(body)
+        headers += struct.pack("<IIQQQQIIQQ", start, kind, flags, address, at, size, 0, 0, 4, 0)
+        body += content
     header = b"\x7fELF\x02\x01\x01" + bytes(9)
     header += struct.pack(
-        "<HHIQQQIHHHHHH", 3, machine, 1, 0, 0, headers_at, 0, 64, 0, 0, 64, 6, names_index
+        "<HHIQQQIHHHHHH", 3, machine, 1, 0, 0, 64 + len(body), 0, 64, 0, 0, 64, 7, names_index
     )
-
-    def section(name, kind, flags, address, offset, size):
-        start = names.index(name + b"\0") if name else 0
-        return struct.pack("<IIQQQQIIQQ", start, kind, flags, address, offset, size, 0, 0, 4, 0)
-
-    return (
-        header
-        + code
-        + table
-        + frames
-        + names
-        + section(b"", 0, 0, 0, 0, 0)
-        + section(b".text", 1, 0x6, TEXT, 64, len(code))
-        + section(b".got", 1, 0x3, GOT, 0, 0x1000)
-        + section(b".eh_frame_hdr", 1, 0x2, UNWIND, table_at, len(table))
-        + section(b".eh_frame", 1, 0x2, FRAMES, frames_at, len(frames))
-        + section(b".shstrtab", 3, 0, 0, names_at, len(names))
-    )
+    return header + body + headers
 
 
 def shared_load(second_pair, branch=b_hi, first_page=GOT + 0x698):
@@ -224,8 +211,8 @@ class GotRelaxationTests(unittest.TestCase):
         ]
         self.assertEqual(len(self.findings(words)), 1)
 
-    def undecided(self, words, functions=None):
-        _, findings, undecided = checker.check(elf(words, functions=functions))
+    def undecided(self, words, **layout):
+        _, findings, undecided = checker.check(elf(words, **layout))
         self.assertEqual(findings, [])
         return [case.branch for case in undecided]
 
@@ -241,23 +228,29 @@ class GotRelaxationTests(unittest.TestCase):
     def test_a_page_from_the_function_before_does_not_count(self):
         # The first function ends in a call that never returns.
         words = [adrp(25, TEXT, GOT), 0x94000004, b(TEXT + 8, TEXT + 20), RET, *relaxed(TEXT + 16)]
-        self.assertEqual(self.undecided(words, [(0, 2), (2, 6)]), [])
+        self.assertEqual(self.undecided(words, functions=(0, 2)), [])
 
     def test_a_page_set_before_code_moved_out_of_the_function_is_found(self):
         words = [adrp(25, TEXT, GOT), b_hi(TEXT + 4, TEXT + 20), *relaxed(TEXT + 8), RET]
         words += [b(TEXT + 20, TEXT + 12)]
-        _, findings, _ = checker.check(elf(words, functions=[(0, 5), (5, 6)]))
+        _, findings, _ = checker.check(elf(words, functions=(0, 5)))
         self.assertEqual([finding.branch for finding in findings], [TEXT + 20])
 
-    def test_constants_between_functions_are_not_branches(self):
-        # 0x428a2f98 and 0x23ef65cd, from the SHA-512 constants, are no instructions.
-        constant = b(TEXT + 5 * 4, TEXT + 4)
-        words = [*relaxed(TEXT), RET, 0x428A2F98, 0x23EF65CD, constant, NOP]
-        self.assertEqual(self.undecided(words, [(0, 3), (6, 7)]), [])
+    def test_only_constants_marked_as_data_are_not_branches(self):
+        # A constant that looks like a branch, then code without unwind entries.
+        words = [*relaxed(TEXT), RET, b(TEXT + 12, TEXT + 4), RET, b(TEXT + 20, TEXT + 4)]
+        marks = [(0, b"$x"), (3, b"$d"), (4, b"$x")]
+        self.assertEqual(self.undecided(words, marks=marks), [TEXT + 20])
+        self.assertEqual(self.undecided(words), [TEXT + 12, TEXT + 20])
 
-    def test_code_that_no_function_covers_is_undecided(self):
-        words = [*relaxed(TEXT), RET, NOP, NOP, b(TEXT + 5 * 4, TEXT + 4), NOP]
-        self.assertEqual(self.undecided(words, [(0, 3), (6, 7)]), [TEXT + 20])
+    def test_a_branch_from_out_of_reach_leaves_the_path_undecided(self):
+        # Word 0 jumps past the window to code that only seems to hold the right page.
+        far = checker.WINDOW + 100
+        branch = TEXT + 4 * (far + 1)
+        words = [adrp(25, TEXT, GOT), b(TEXT + 4, TEXT + 4 * far), *[NOP] * (far - 3)]
+        words += [adrp(25, TEXT + 4 * (far - 1), VARIABLE), NOP, b(branch, branch + 12), RET]
+        words += [*relaxed(branch + 8), RET]
+        self.assertEqual(self.undecided(words), [branch])
 
     def test_a_path_that_leaves_the_window_is_undecided(self):
         join = TEXT + 4 * (checker.WINDOW + 12)
@@ -268,7 +261,7 @@ class GotRelaxationTests(unittest.TestCase):
     def test_exit_status_and_message(self):
         cases = [
             (elf([RET, b(TEXT + 4, TEXT + 16), RET, *relaxed(TEXT + 12)]), 2, "could not be decided"),
-            (elf([NOP], names_index=6), 2, "the section names are missing"),
+            (elf([NOP], names_index=7), 2, "the section names are missing"),
             (elf([NOP]).replace(b".eh_frame_hdr", b".other_table_"), 2, "no unwind table"),
             (elf([NOP]).replace(b"\x01\x1b\x03\x3b", b"\x01\x1b\x03\x3c"), 2, "table encoding"),
             (elf(shared_load(untouched)), 0, "no wrong address"),
