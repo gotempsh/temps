@@ -1300,7 +1300,7 @@ pub mod test_utils {
             let certs = self.certificates.read().await;
             Ok(certs
                 .values()
-                .filter(|c| c.days_until_expiry() <= days as i64)
+                .filter(|c| c.days_until_expiry() <= days as i64 || c.has_lost_its_key())
                 .cloned()
                 .collect())
         }

@@ -350,8 +350,10 @@ async fn a_certificate_of_the_wrong_key_is_replaced_once_the_original_is_back() 
         let with_wrong = DefaultCertificateRepository::new(test_db.db.clone(), wrong.clone());
         let page = with_wrong.expiring_certificate_page(90, 0).await.unwrap();
         assert!(page.is_empty(), "the original key opens them: {page:?}");
-        // Valid for longer than any window.
-        let issued = row(db, &wrong, "issued.example.com", 300, false).await;
+        // Valid for longer than any window. Sealed as an issued one is, which a key
+        // that does not fit still does.
+        let seals = EncryptionService::new(&"b".repeat(64)).unwrap();
+        let issued = row(db, &seals, "issued.example.com", 300, false).await;
 
         started(&test_db, &original).await;
         assert_eq!(repo.waits_for_key().await.unwrap(), has_old_secret);
