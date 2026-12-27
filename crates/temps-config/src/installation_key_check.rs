@@ -316,6 +316,8 @@ struct Tally {
     columns: Vec<String>,
     /// It opens only what Temps can have made with it.
     says_nothing_for_it: bool,
+    /// Some values are of a column where not all were remembered.
+    is_a_part: bool,
 }
 
 impl Tally {
@@ -352,6 +354,7 @@ impl Tally {
     fn add(&mut self, other: Self) {
         self.opened += other.opened;
         self.tried += other.tried;
+        self.is_a_part |= other.is_a_part;
         self.columns.extend(other.columns);
         self.columns.truncate(NAMED_COLUMNS);
     }
@@ -425,17 +428,22 @@ async fn after_another_key(
     let is_most = |found: &Option<Tally>| found.as_ref().is_some_and(Tally::opens_most);
     let first_opened_none = doubt.opened == 0;
     // This key sealed nothing since the first one started, so all it opens is
-    // from before. What the first did not open is all that is remembered.
-    let opened_now = all.as_ref().map_or(0, |found| found.opened);
-    let unopened = doubt.tried.saturating_sub(doubt.opened);
-    let opened_before = before
+    // from before.
+    let most_of_then = all
         .as_ref()
-        .is_some_and(|found| found.opened * unopened * 2 > found.tried * doubt.tried);
-    let fits = if first_opened_none {
-        is_most(&all) || is_most(&before)
-    } else {
-        opened_now * 2 > doubt.tried || opened_before
-    };
+        .is_some_and(|found| found.opened * 2 > doubt.tried && !found.says_nothing_for_it);
+    // What the first did not open is remembered, unless it was too much. A part
+    // of it says nothing about the rest, which can be of a third key.
+    let before = before.filter(|found| !found.is_a_part);
+    let unopened = doubt.tried.saturating_sub(doubt.opened);
+    let fits = most_of_then
+        || if first_opened_none {
+            is_most(&all) || is_most(&before)
+        } else {
+            before
+                .as_ref()
+                .is_some_and(|found| found.opened * unopened * 2 > found.tried * doubt.tried)
+        };
     if fits {
         return Ok(Some(KeyEvidence::Opens));
     }
@@ -650,7 +658,9 @@ async fn tally(
                 }
             }
         };
+        let tried = tally.tried;
         try_column(db, encryption, column, wanted, starts, &mut tally).await?;
+        tally.is_a_part |= starts.len() >= REMEMBERED_PER_COLUMN && tally.tried > tried;
     }
     Ok(tally)
 }

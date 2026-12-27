@@ -841,6 +841,91 @@ async fn an_unclear_result_is_decided_for_the_other_key_too() {
     assert!(server.start(&server.wrong).await);
 }
 
+/// Only some values are remembered of a column with many. All of these can be of
+/// one key that opens far fewer than half of them.
+#[tokio::test]
+async fn remembered_values_do_not_stand_for_the_ones_that_are_not() {
+    for opened_by_the_first in [40, 0] {
+        let Some(server) = Server::new().await else {
+            return;
+        };
+        server.project().await;
+        let third = EncryptionService::new(&"c".repeat(64)).unwrap();
+        for n in 0..35 {
+            server.secret(&format!("RIGHT_{n}"), &server.right).await;
+        }
+        for n in 35..100 - opened_by_the_first {
+            server.secret(&format!("THIRD_{n}"), &third).await;
+        }
+        for n in 0..opened_by_the_first {
+            server.secret(&format!("WRONG_{n}"), &server.wrong).await;
+        }
+        assert!(!server.start(&server.wrong).await);
+        let doubt = server.doubt().await.expect("it is on record");
+        assert_eq!(
+            (doubt.first_opened, doubt.first_tried),
+            (opened_by_the_first, 100)
+        );
+        assert!(
+            !server.start(&server.right).await,
+            "it opens 35 of 100, and the first {opened_by_the_first}"
+        );
+    }
+}
+
+/// The original key is taken back on its own, also when more was saved with the
+/// wrong one than there was, and there is too much to remember all of it.
+#[tokio::test]
+async fn the_original_key_of_many_values_is_taken_back() {
+    let Some(server) = Server::new().await else {
+        return;
+    };
+    server.project().await;
+    for n in 0..30 {
+        server.secret(&format!("BEFORE_{n}"), &server.right).await;
+    }
+    assert!(!server.start(&server.wrong).await);
+    for n in 0..40 {
+        server.secret(&format!("SINCE_{n}"), &server.wrong).await;
+    }
+    assert!(!server.start(&server.wrong).await);
+    assert!(server.start(&server.right).await);
+}
+
+/// `temps doctor` of this release, before its migrations ran.
+#[tokio::test]
+async fn a_doubt_of_an_earlier_version_is_read() {
+    let Some(server) = Server::new().await else {
+        return;
+    };
+    server.project().await;
+    server.secret("BEFORE", &server.right).await;
+    assert!(!server.start(&server.wrong).await);
+    for name in ["SINCE_1", "SINCE_2"] {
+        server.secret(name, &server.wrong).await;
+    }
+    server
+        .run("ALTER TABLE encryption_key_doubts DROP COLUMN first_opened, DROP COLUMN first_tried")
+        .await;
+    let db = server.database.connection_arc();
+    assert_eq!(
+        try_installation_key(db.as_ref(), &server.wrong)
+            .await
+            .unwrap(),
+        KeyEvidence::OpensTooFew {
+            opened: 2,
+            tried: 3,
+            columns: vec!["secrets.value".to_string()],
+        }
+    );
+    assert_eq!(
+        try_installation_key(db.as_ref(), &server.right)
+            .await
+            .unwrap(),
+        KeyEvidence::Opens
+    );
+}
+
 /// A few values the first key sealed itself do not keep the right one out.
 #[tokio::test]
 async fn the_other_key_is_right_when_it_opened_most_from_the_start() {

@@ -123,6 +123,17 @@ pub(crate) struct Before {
     pub tried: usize,
 }
 
+/// A row as it is in the database, also one from before a column was added.
+#[derive(serde::Deserialize)]
+struct Noted {
+    judged_by: Vec<RememberedValues>,
+    key_refs: Vec<String>,
+    values_opened: i32,
+    values_tried: i32,
+    first_opened: Option<i32>,
+    first_tried: Option<i32>,
+}
+
 pub(crate) async fn before(db: &impl ConnectionTrait) -> Result<Option<Before>, DbErr> {
     // `temps doctor` also looks at a database this release has not migrated.
     let table = db
@@ -134,7 +145,26 @@ pub(crate) async fn before(db: &impl ConnectionTrait) -> Result<Option<Before>, 
     if !table.map_or(Ok(false), |row| row.try_get("", "found"))? {
         return Ok(None);
     }
-    current(db).await?.map(read).transpose()
+    let Some(row) = db
+        .query_one(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT to_jsonb(encryption_key_doubts) AS noted FROM encryption_key_doubts \
+             WHERE id = $1",
+            [encryption_key_doubts::ROW_ID.into()],
+        ))
+        .await?
+    else {
+        return Ok(None);
+    };
+    let noted: Noted = serde_json::from_value(row.try_get("", "noted")?)
+        .map_err(|error| DbErr::Json(format!("encryption_key_doubts: {error}")))?;
+    let count = |number: i32| usize::try_from(number).unwrap_or(0);
+    Ok(Some(Before {
+        values: noted.judged_by,
+        key_refs: noted.key_refs,
+        opened: count(noted.first_opened.unwrap_or(noted.values_opened)),
+        tried: count(noted.first_tried.unwrap_or(noted.values_tried)),
+    }))
 }
 
 fn read(doubt: encryption_key_doubts::Model) -> Result<Before, DbErr> {
