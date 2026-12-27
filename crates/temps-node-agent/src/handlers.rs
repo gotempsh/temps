@@ -441,6 +441,8 @@ fn container_error_status(error: &temps_deployer::DeployerError) -> StatusCode {
         image_exists,
         remove_images,
         list_owned_images,
+        uploaded_image_names,
+        remove_image_names,
         import_image,
         pull_image,
         crate::build_handler::build_image,
@@ -536,6 +538,8 @@ fn container_error_status(error: &temps_deployer::DeployerError) -> StatusCode {
         PullImageRequest,
         temps_deployer::remote::RemoveImagesRequest,
         temps_deployer::remote::ListOwnedImagesRequest,
+        temps_deployer::remote::UploadedImageNamesRequest,
+        temps_deployer::remote::RemoveImageNamesRequest,
         PullImageResponse,
         RegistryCredentials,
         NodeHealthReport,
@@ -2340,6 +2344,107 @@ pub async fn list_owned_images(
         }
         Err(error) => {
             tracing::error!(%error, "Could not list images on request of the control plane");
+            error_response(container_error_status(&error), error.to_string()).into_response()
+        }
+    }
+}
+
+/// The answer to a call with more images or names than one call accepts.
+fn too_many_image_names(requested: usize) -> Option<axum::response::Response> {
+    let max = temps_docker_util::image_names::MAX_IMAGE_NAMES_BATCH;
+    (requested > max).then(|| {
+        error_response(
+            StatusCode::BAD_REQUEST,
+            format!("Refusing {requested} images or names in one call; at most {max} are accepted"),
+        )
+        .into_response()
+    })
+}
+
+/// The images on this node's daemon that were uploaded to Temps, with every
+/// name each has: those with one of the given IDs, and those with a name
+/// Temps gives only to an uploaded image.
+#[utoipa::path(
+    tag = "Images",
+    post,
+    path = "/agent/images/names",
+    request_body = temps_deployer::remote::UploadedImageNamesRequest,
+    responses(
+        (status = 200, description = "The uploaded images on this node, with their names"),
+        (status = 400, description = "More images than one call accepts"),
+        (status = 401, description = "Unauthorized — invalid or missing bearer token"),
+        (status = 503, description = "Docker unavailable on this node"),
+        (status = 500, description = "The node's images could not be listed")
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn uploaded_image_names(
+    State(state): State<Arc<AgentState>>,
+    Json(request): Json<temps_deployer::remote::UploadedImageNamesRequest>,
+) -> impl IntoResponse {
+    if let Some(refusal) = too_many_image_names(request.image_ids.len()) {
+        return refusal;
+    }
+    match state
+        .container_deployer
+        .names_of_uploads(&request.image_ids)
+        .await
+    {
+        Ok(images) => AgentResponse::ok(images).into_response(),
+        Err(error) => {
+            tracing::error!(%error, "Could not list the names of uploaded images");
+            error_response(container_error_status(&error), error.to_string()).into_response()
+        }
+    }
+}
+
+/// Remove single names from images on this node's daemon, never an image.
+///
+/// A name stays when a container here, running or stopped, was created from
+/// it, or when it no longer names the image the control plane saw.
+#[utoipa::path(
+    tag = "Images",
+    post,
+    path = "/agent/images/names/remove",
+    request_body = temps_deployer::remote::RemoveImageNamesRequest,
+    responses(
+        (status = 200, description = "One answer per name, in request order: removed, absent, in_use, moved or failed"),
+        (status = 400, description = "More names than one call accepts"),
+        (status = 401, description = "Unauthorized — invalid or missing bearer token"),
+        (status = 503, description = "Docker unavailable on this node"),
+        (status = 500, description = "The node's containers could not be read; nothing was removed")
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn remove_image_names(
+    State(state): State<Arc<AgentState>>,
+    Json(request): Json<temps_deployer::remote::RemoveImageNamesRequest>,
+) -> impl IntoResponse {
+    if let Some(refusal) = too_many_image_names(request.names.len()) {
+        return refusal;
+    }
+    match state
+        .container_deployer
+        .remove_image_names(&request.names)
+        .await
+    {
+        Ok(answers) => {
+            for (name, answer) in request.names.iter().zip(&answers) {
+                tracing::info!(
+                    image = %name.name,
+                    image_id = %name.image_id,
+                    ?answer,
+                    "Asked by the control plane to remove a name of an uploaded image"
+                );
+            }
+            AgentResponse::ok(answers).into_response()
+        }
+        Err(error) => {
+            tracing::error!(
+                names = request.names.len(),
+                %error,
+                "Could not remove names of uploaded images"
+            );
             error_response(container_error_status(&error), error.to_string()).into_response()
         }
     }

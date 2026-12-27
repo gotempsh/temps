@@ -34,6 +34,9 @@ use temps_deployer::{ImageRemovalRequest, ImageRemovalStatus, MAX_IMAGE_REMOVAL_
 use temps_docker_housekeeping::services::orphaned_images::{
     OrphanSweepError, OwnedImageDaemon, WorkerImageDaemon, WorkerImageDaemonSet, WorkerImageDaemons,
 };
+use temps_docker_housekeeping::services::uploaded_image_names::{
+    ImageNameHost, ImageNameServer, WorkerImageNameHosts,
+};
 use temps_docker_housekeeping::services::{image_ownership, image_references};
 
 /// Most built images one project deletion reads. Newest first: an old image
@@ -556,16 +559,23 @@ impl OwnedImageDaemon for RemoteImageDaemon {
     }
 }
 
-#[async_trait::async_trait]
-impl WorkerImageDaemons for DeploymentService {
+/// A worker node whose images housekeeping looks after.
+struct WorkerImages {
+    node_id: i32,
+    node_name: String,
+    /// Its agent, or why it cannot be asked now.
+    remote: Result<Arc<temps_deployer::remote::RemoteNodeDeployer>, String>,
+}
+
+impl DeploymentService {
     /// Every node still reachable: active, draining, and drained (a drained
-    /// node runs no workloads but can still hold a deleted project's images,
-    /// and stopping new workloads must not stop housekeeping). An offline
-    /// node is not contacted, and one that cannot be reached is logged; both
-    /// are reported as unreachable, so the deleted projects stay recorded
-    /// until they have been checked. All rows are read in one query and each
-    /// worker's client is built from its row.
-    async fn worker_image_daemons(&self) -> Result<WorkerImageDaemonSet, OrphanSweepError> {
+    /// node runs no workloads but can still hold images, and stopping new
+    /// workloads must not stop housekeeping). An offline node is not
+    /// contacted, and one that cannot be reached is logged; both are returned
+    /// with the reason, so that they are looked at once they are back. All
+    /// rows are read in one query and each worker's client is built from its
+    /// row.
+    async fn workers_with_images(&self) -> Result<Vec<WorkerImages>, sea_orm::DbErr> {
         let candidates = nodes::Entity::find()
             .filter(
                 nodes::Column::Status.is_in(
@@ -577,39 +587,115 @@ impl WorkerImageDaemons for DeploymentService {
             )
             .order_by_asc(nodes::Column::Id)
             .all(self.db.as_ref())
-            .await
-            .map_err(|error| OrphanSweepError::Workers {
-                source: Box::new(error),
-            })?;
-        let mut set = WorkerImageDaemonSet::default();
+            .await?;
+        let mut workers = Vec::new();
         for node in candidates {
             let node_id = node.id;
             let node_name = node.name.clone();
-            if node.status == OFFLINE_NODE_STATUS {
-                set.unreachable.push(node_id);
-                continue;
-            }
-            match self.remote_container_operations(node).await {
-                Ok(operations) => match operations.runtime_health_remote() {
-                    Some(remote) => set.reachable.push(WorkerImageDaemon {
-                        node_id,
-                        node_name: node_name.clone(),
-                        daemon: Arc::new(RemoteImageDaemon { node_name, remote }),
-                    }),
-                    None => debug!(node_id, "Node has no remote agent; not sweeping its images"),
-                },
-                Err(error) => {
-                    warn!(
-                        node_id,
-                        node = %node_name,
-                        %error,
-                        "Could not reach a worker node to sweep images of deleted projects; it is swept on a later run"
-                    );
-                    set.unreachable.push(node_id);
+            let remote = if node.status == OFFLINE_NODE_STATUS {
+                Err("the server is offline".to_string())
+            } else {
+                match self.remote_container_operations(node).await {
+                    Ok(operations) => match operations.runtime_health_remote() {
+                        Some(remote) => Ok(remote),
+                        None => {
+                            debug!(
+                                node_id,
+                                "Node has no remote agent; not looking at its images"
+                            );
+                            continue;
+                        }
+                    },
+                    Err(error) => {
+                        warn!(
+                            node_id,
+                            node = %node_name,
+                            %error,
+                            "Could not reach a worker node to look after its images; it is tried again on a later run"
+                        );
+                        Err(error.to_string())
+                    }
                 }
+            };
+            workers.push(WorkerImages {
+                node_id,
+                node_name,
+                remote,
+            });
+        }
+        Ok(workers)
+    }
+}
+
+#[async_trait::async_trait]
+impl WorkerImageDaemons for DeploymentService {
+    /// A worker that cannot be asked is reported as unreachable, so the
+    /// deleted projects stay recorded until it has been checked.
+    async fn worker_image_daemons(&self) -> Result<WorkerImageDaemonSet, OrphanSweepError> {
+        let mut set = WorkerImageDaemonSet::default();
+        for worker in
+            self.workers_with_images()
+                .await
+                .map_err(|error| OrphanSweepError::Workers {
+                    source: Box::new(error),
+                })?
+        {
+            match worker.remote {
+                Ok(remote) => set.reachable.push(WorkerImageDaemon {
+                    node_id: worker.node_id,
+                    node_name: worker.node_name.clone(),
+                    daemon: Arc::new(RemoteImageDaemon {
+                        node_name: worker.node_name,
+                        remote,
+                    }),
+                }),
+                Err(_) => set.unreachable.push(worker.node_id),
             }
         }
         Ok(set)
+    }
+}
+
+/// A worker's uploaded images, reached through its agent.
+struct RemoteImageNames(Arc<temps_deployer::remote::RemoteNodeDeployer>);
+
+#[async_trait::async_trait]
+impl ImageNameHost for RemoteImageNames {
+    async fn names_of_uploads(
+        &self,
+        image_ids: &[String],
+    ) -> Result<Vec<temps_deployer::NamedImage>, String> {
+        temps_deployer::ContainerDeployer::names_of_uploads(self.0.as_ref(), image_ids)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn remove_names(
+        &self,
+        names: &[temps_deployer::ImageName],
+    ) -> Result<Vec<temps_deployer::NameRemoval>, String> {
+        temps_deployer::ContainerDeployer::remove_image_names(self.0.as_ref(), names)
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
+#[async_trait::async_trait]
+impl WorkerImageNameHosts for DeploymentService {
+    async fn worker_image_name_hosts(&self) -> Result<Vec<ImageNameServer>, String> {
+        Ok(self
+            .workers_with_images()
+            .await
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|worker| ImageNameServer {
+                node_id: worker.node_id,
+                name: worker.node_name,
+                host: worker
+                    .remote
+                    .map(|remote| Arc::new(RemoteImageNames(remote)) as Arc<dyn ImageNameHost>),
+            })
+            .collect())
     }
 }
 
@@ -1530,5 +1616,41 @@ mod tests {
             failing.worker_image_daemons().await,
             Err(OrphanSweepError::Workers { .. })
         ));
+    }
+
+    /// Every worker is listed for the names of its uploaded images, one that
+    /// cannot be asked with the reason, so that it is looked at later.
+    #[tokio::test]
+    async fn every_worker_is_listed_for_the_names_of_its_uploaded_images() {
+        let remote = || -> Arc<dyn temps_deployer::ContainerDeployer> {
+            Arc::new(
+                temps_deployer::remote::RemoteNodeDeployer::new(
+                    "http://127.0.0.1:9".to_string(),
+                    "unused".to_string(),
+                    "unused".to_string(),
+                )
+                .expect("remote"),
+            )
+        };
+        let db = sea_orm::MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![node_row(3, "active"), node_row(5, "offline")]])
+            .append_query_errors([DbErr::Custom("connection reset".to_string())])
+            .into_connection();
+        let service = super::super::tests::create_cleanup_service_for_test(Arc::new(db), remote());
+
+        let servers = service
+            .worker_image_name_hosts()
+            .await
+            .expect("the node list is read");
+        let reasons: Vec<_> = servers
+            .iter()
+            .map(|server| (server.node_id, server.host.as_ref().err().cloned()))
+            .collect();
+        let [(3, Some(no_token)), (5, Some(offline))] = reasons.as_slice() else {
+            panic!("both nodes with a reason: {reasons:?}");
+        };
+        assert!(no_token.contains("token"), "{no_token}");
+        assert_eq!(offline, "the server is offline");
+        assert!(service.worker_image_name_hosts().await.is_err());
     }
 }

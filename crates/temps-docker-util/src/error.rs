@@ -154,8 +154,9 @@ pub enum DockerUtilError {
     )]
     ImageListingEntryTooLarge { offset: u64, max_bytes: usize },
 
-    /// More images were passed to one removal call than it accepts.
-    #[error("Refusing to remove {requested} images in one call; at most {max} are accepted")]
+    /// More images, or names of images, were passed to one call than it
+    /// accepts.
+    #[error("Refusing {requested} images in one call; at most {max} are accepted")]
     ImageBatchTooLarge { requested: usize, max: usize },
 
     /// The Docker daemon rejected or aborted an upload.

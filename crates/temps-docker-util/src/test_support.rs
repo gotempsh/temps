@@ -18,7 +18,7 @@ pub(crate) const TEST_IMAGE: &str = "busybox:1.36";
 
 /// The local Docker client, or `None` (with a message) if no daemon answers.
 pub(crate) async fn docker_or_skip(test: &str) -> Option<Docker> {
-    let docker = match Docker::connect_with_local_defaults() {
+    let docker = match Docker::connect_with_defaults() {
         Ok(docker) => docker,
         Err(error) => {
             println!("Docker client unavailable, skipping {test}: {error}");
@@ -84,6 +84,80 @@ pub(crate) async fn remove_container(docker: &Docker, name: &str) {
                 v: true,
                 ..Default::default()
             }),
+        )
+        .await;
+}
+
+/// Creates the image `tag` with its own ID and `extra_labels`, committed from a
+/// container: nothing untagged is left that another client could remove.
+pub(crate) async fn commit_unique_image<'a>(
+    docker: &Docker,
+    tag: &str,
+    extra_labels: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use bollard::models::ContainerConfig;
+    use bollard::query_parameters::CommitContainerOptionsBuilder;
+
+    let (repo, version) = tag
+        .rsplit_once(':')
+        .ok_or_else(|| format!("{tag} has no tag after a ':'"))?;
+    // The nonce gives every image its own ID, as a per-deployment build has.
+    let mut labels = std::collections::HashMap::from([(
+        "sh.temps.test.nonce".to_string(),
+        uuid::Uuid::new_v4().to_string(),
+    )]);
+    labels.extend(
+        extra_labels
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value.to_string())),
+    );
+    let source = unique_name("image-source");
+    docker
+        .create_container(
+            Some(CreateContainerOptionsBuilder::new().name(&source).build()),
+            ContainerCreateBody {
+                image: Some(TEST_IMAGE.to_string()),
+                cmd: Some(vec!["true".to_string()]),
+                labels: Some(labels.clone()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let committed = docker
+        .commit_container(
+            CommitContainerOptionsBuilder::new()
+                .container(&source)
+                .repo(repo)
+                .tag(version)
+                .build(),
+            ContainerConfig {
+                labels: Some(labels),
+                ..Default::default()
+            },
+        )
+        .await;
+    let _ = docker
+        .remove_container(
+            &source,
+            Some(RemoveContainerOptions {
+                force: true,
+                ..Default::default()
+            }),
+        )
+        .await;
+    committed?;
+    Ok(())
+}
+
+pub(crate) async fn force_remove_image(docker: &Docker, tag: &str) {
+    let _ = docker
+        .remove_image(
+            tag,
+            Some(bollard::query_parameters::RemoveImageOptions {
+                force: true,
+                ..Default::default()
+            }),
+            None,
         )
         .await;
 }

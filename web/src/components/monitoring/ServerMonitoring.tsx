@@ -99,6 +99,7 @@ import { AlertTriangle, Pause, Play, RefreshCw, Settings } from 'lucide-react'
 import { useMemo, useState, type ReactNode } from 'react'
 import { Link, useSearchParams } from 'react-router'
 import { DiskHealthCard } from './DiskHealthCard'
+import { UploadedImageNamesCard } from './UploadedImageNamesCard'
 
 const METRICS_SETTINGS_PATH = '/settings/metrics-monitoring'
 const REFRESH_MS = 30_000
@@ -949,6 +950,7 @@ export function ServerMonitoring({
       {metricsEnabled && scope.kind === 'node' && (
         <DiskHealthCard nodeId={scope.id} />
       )}
+      {!embedded && <UploadedImageNamesCard />}
 
       {!noSamples && (
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">

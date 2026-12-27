@@ -41,6 +41,7 @@ pub mod error;
 pub mod exec;
 pub mod helper_limits;
 pub mod image_archive;
+pub mod image_names;
 pub mod image_reference;
 pub mod image_removal;
 pub mod image_user;

@@ -647,6 +647,32 @@ pub struct ListOwnedImagesRequest {
 /// Path of the agent's owned-image listing endpoint.
 pub const LIST_OWNED_IMAGES_PATH: &str = "/agent/images/owned";
 
+/// Body of `POST /agent/images/names`: the images of the node that were
+/// uploaded to Temps, with their names.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct UploadedImageNamesRequest {
+    /// Image IDs the control plane recorded for uploads. The node also lists
+    /// images with a name Temps gives only to an uploaded image.
+    pub image_ids: Vec<String>,
+}
+
+/// Path of the agent's listing of uploaded images' names.
+pub const UPLOADED_IMAGE_NAMES_PATH: &str = "/agent/images/names";
+
+/// Body of `POST /agent/images/names/remove`.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct RemoveImageNamesRequest {
+    /// Each name with the image it must still belong to.
+    #[schema(value_type = Vec<Object>)]
+    pub names: Vec<crate::ImageName>,
+}
+
+/// Path of the agent's endpoint that removes names from images.
+pub const REMOVE_IMAGE_NAMES_PATH: &str = "/agent/images/names/remove";
+
+/// Largest answer about image names read from a node.
+const MAX_IMAGE_NAMES_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
 /// Largest image-removal answer read from a node: 500 outcomes of a few
 /// hundred bytes each, with room to spare.
 const MAX_REMOVE_IMAGES_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -1859,6 +1885,51 @@ impl ContainerDeployer for RemoteNodeDeployer {
             "listing images",
         )
         .await
+    }
+
+    async fn names_of_uploads(
+        &self,
+        image_ids: &[String],
+    ) -> Result<Vec<crate::NamedImage>, DeployerError> {
+        self.agent_image_call(
+            UPLOADED_IMAGE_NAMES_PATH,
+            &UploadedImageNamesRequest {
+                image_ids: image_ids.to_vec(),
+            },
+            MAX_IMAGE_NAMES_RESPONSE_BYTES,
+            "listing the names of uploaded images",
+        )
+        .await
+    }
+
+    async fn remove_image_names(
+        &self,
+        names: &[crate::ImageName],
+    ) -> Result<Vec<crate::NameRemoval>, DeployerError> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let answers: Vec<crate::NameRemoval> = self
+            .agent_image_call(
+                REMOVE_IMAGE_NAMES_PATH,
+                &RemoveImageNamesRequest {
+                    names: names.to_vec(),
+                },
+                MAX_IMAGE_NAMES_RESPONSE_BYTES,
+                "removing names of images",
+            )
+            .await?;
+        if answers.len() != names.len() {
+            return Err(DeployerError::ImageRemoval {
+                location: format!("node {}", self.node_name),
+                reason: format!(
+                    "the agent returned {} answers for {} image names",
+                    answers.len(),
+                    names.len()
+                ),
+            });
+        }
+        Ok(answers)
     }
 }
 
@@ -4022,6 +4093,69 @@ mod tests {
         );
         assert_eq!(listed.unlisted, 2);
         assert_eq!(listed.images[0].in_use_by.as_deref(), Some("c0ffee"));
+    }
+
+    #[tokio::test]
+    async fn names_of_uploads_are_asked_for_and_removed_through_the_agent() {
+        let (address, server) = one_shot_agent(
+            "200 OK",
+            r#"{"success":true,"data":[{"image_id":"sha256:aa","names":["app:1"]}],"error":null}"#,
+        )
+        .await;
+        let images = test_remote(address)
+            .names_of_uploads(&["sha256:aa".to_string()])
+            .await
+            .expect("the agent's images");
+        let request = server.await.expect("mock agent task");
+        assert!(
+            request.starts_with("POST /agent/images/names "),
+            "{request}"
+        );
+        assert!(
+            request.contains(r#"{"image_ids":["sha256:aa"]}"#),
+            "{request}"
+        );
+        assert_eq!(images[0].names, ["app:1"]);
+
+        let name = crate::ImageName {
+            name: "app:1".to_string(),
+            image_id: "sha256:aa".to_string(),
+            deployments: Vec::new(),
+        };
+        let (address, server) = one_shot_agent(
+            "200 OK",
+            r#"{"success":true,"data":[{"status":"in_use","container":"web"}],"error":null}"#,
+        )
+        .await;
+        let answers = test_remote(address)
+            .remove_image_names(std::slice::from_ref(&name))
+            .await
+            .expect("the agent's answers");
+        let request = server.await.expect("mock agent task");
+        assert!(
+            request.starts_with("POST /agent/images/names/remove "),
+            "{request}"
+        );
+        assert!(
+            request.contains(r#"{"names":[{"name":"app:1","image_id":"sha256:aa"}]}"#),
+            "{request}"
+        );
+        assert_eq!(
+            answers,
+            [crate::NameRemoval::InUse {
+                container: "web".to_string()
+            }]
+        );
+
+        // An answer that does not say what happened to every name is none.
+        let (address, server) =
+            one_shot_agent("200 OK", r#"{"success":true,"data":[],"error":null}"#).await;
+        let short = test_remote(address).remove_image_names(&[name]).await;
+        server.abort();
+        assert!(
+            matches!(short, Err(DeployerError::ImageRemoval { .. })),
+            "{short:?}"
+        );
     }
 
     /// A node cannot make the control plane buffer an arbitrary answer.
