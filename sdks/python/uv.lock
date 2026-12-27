@@ -617,7 +617,7 @@ wheels = [
 
 [[package]]
 name = "temps-plugin-sdk"
-version = "0.1.0b68"
+version = "0.1.0b69"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },

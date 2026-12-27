@@ -39,7 +39,10 @@ const OTHER_PROJECT = 8
  * that hands the card a fresh `settings` object, as the real server does.
  * Each project keeps its own settings.
  */
-function serve() {
+function serve(
+  initial: Partial<AutofixSettingsResponse> = {},
+  ownerProblem: string | null = null
+) {
   const stored = new Map<number, AutofixSettingsResponse>(
     [PROJECT, OTHER_PROJECT].map((project_id) => [
       project_id,
@@ -50,6 +53,8 @@ function serve() {
         paused: false,
         protected_paths: [],
         test_command: project_id === OTHER_PROJECT ? 'make check' : null,
+        owner_access_recorded: true,
+        ...initial,
       },
     ])
   )
@@ -60,6 +65,7 @@ function serve() {
     configured: true,
     delivery: 'pull_request',
     source_kind: 'github',
+    owner_problem: ownerProblem,
     settings,
   })
   client.setConfig({
@@ -91,7 +97,7 @@ function serve() {
             test_command: string
           }
           writes.push({ path, body })
-          return save({ ...settings, ...body })
+          return save({ ...settings, ...body, owner_access_recorded: true })
         }
         return new Promise<Response>(() => {})
       },
@@ -209,4 +215,43 @@ test('switching to another cached project drops the unsaved edits', async () => 
     test_command: 'make check',
     protected_paths: [],
   })
+})
+
+test('settings from an earlier version ask to be saved again, until they are', async () => {
+  const writes = serve({
+    mode: 'propose',
+    owner_user_id: 3,
+    owner_access_recorded: false,
+  })
+  renderCard()
+
+  const notice = await screen.findByRole('alert')
+  expect(notice.textContent).toContain('Save these settings again')
+  expect(notice.textContent).toContain('the role of user 3 until')
+
+  // Nothing has to be edited first.
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+  await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
+  expect(writes).toHaveLength(1)
+  expect(writes[0]?.body).toMatchObject({ mode: 'propose' })
+})
+
+test('settings that start nothing on their own ask for nothing', async () => {
+  serve({ mode: 'off', owner_user_id: 3, owner_access_recorded: false })
+  renderCard()
+
+  await screen.findByPlaceholderText('npm test')
+  expect(screen.queryByRole('alert')).toBeNull()
+})
+
+test('the card says why automatic incidents are not starting', async () => {
+  serve(
+    { mode: 'propose', owner_user_id: 3 },
+    'Autofix for project 7 cannot act as user 3: API key 9 was revoked'
+  )
+  renderCard()
+
+  const notice = await screen.findByRole('alert')
+  expect(notice.textContent).toContain('Automatic incidents are not starting')
+  expect(notice.textContent).toContain('API key 9 was revoked.')
 })

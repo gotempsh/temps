@@ -109,6 +109,8 @@ test('Bunny DNS creation submits credentials and opens masked details', async ({
     description: provider.description,
     provider_type: 'bunny',
     credentials: { type: 'bunny', api_key: 'synthetic-key' },
+    // Not limited to a subdomain.
+    record_scope: [],
   })
   await expect(page.getByText('********', { exact: true })).toBeVisible()
   await expect(page.getByText('synthetic-key', { exact: true })).toHaveCount(0)

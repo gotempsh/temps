@@ -49,6 +49,7 @@ pub mod service;
 pub mod suggestion_handlers;
 pub mod suggestions;
 pub mod thread_kind;
+pub mod unattended;
 pub mod usage;
 pub mod watches;
 pub mod workspace_chats;

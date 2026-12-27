@@ -61,12 +61,25 @@ pub trait ContainerOperations: Send + Sync {
 pub struct TerminalSession(TerminalBackend);
 
 enum TerminalBackend {
-    Local {
-        docker: Arc<bollard::Docker>,
-        container_id: String,
-    },
+    /// The shell is running in the container.
+    Local(Box<LocalTerminal>),
     /// The worker accepted the terminal: its own host policy allows it.
     Remote(Box<AgentTerminalStream>),
+}
+
+/// A shell started in a container of this server's Docker, attached.
+struct LocalTerminal {
+    docker: Arc<bollard::Docker>,
+    container_id: String,
+    exec_id: String,
+    output: std::pin::Pin<
+        Box<
+            dyn futures::Stream<
+                    Item = Result<bollard::container::LogOutput, bollard::errors::Error>,
+                > + Send,
+        >,
+    >,
+    input: std::pin::Pin<Box<dyn tokio::io::AsyncWrite + Send>>,
 }
 
 type AgentTerminalStream =
@@ -76,10 +89,7 @@ impl TerminalSession {
     /// Relay between `socket` and the container until either side ends.
     pub async fn serve(self, socket: WebSocket) {
         match self.0 {
-            TerminalBackend::Local {
-                docker,
-                container_id,
-            } => serve_local_terminal(socket, docker, container_id).await,
+            TerminalBackend::Local(terminal) => serve_local_terminal(socket, *terminal).await,
             TerminalBackend::Remote(agent) => relay_remote_terminal(socket, *agent).await,
         }
     }
@@ -242,10 +252,61 @@ impl ContainerOperations for LocalContainerOperations {
         &self,
         container_id: String,
     ) -> Result<TerminalSession, DeploymentError> {
-        Ok(TerminalSession(TerminalBackend::Local {
-            docker: self.docker.clone(),
-            container_id,
-        }))
+        let exec = self
+            .docker
+            .create_exec(
+                &container_id,
+                bollard::models::ExecConfig {
+                    attach_stdin: Some(true),
+                    attach_stdout: Some(true),
+                    attach_stderr: Some(true),
+                    tty: Some(true),
+                    cmd: Some(vec![
+                        "/bin/sh".to_string(),
+                        "-c".to_string(),
+                        "if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi"
+                            .to_string(),
+                    ]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|error| {
+                error!(container_id = %container_id, %error, "Failed to create terminal exec");
+                Self::operation_error(&container_id, "terminal creation", error)
+            })?;
+        let started = self
+            .docker
+            .start_exec(
+                &exec.id,
+                Some(bollard::exec::StartExecOptions {
+                    detach: false,
+                    tty: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .map_err(|error| {
+                error!(container_id = %container_id, %error, "Failed to start terminal exec");
+                Self::operation_error(&container_id, "terminal start", error)
+            })?;
+        let StartExecResults::Attached { output, input } = started else {
+            error!(container_id = %container_id, "Terminal exec unexpectedly detached");
+            return Err(Self::operation_error(
+                &container_id,
+                "terminal start",
+                "the shell was started without a connection to it",
+            ));
+        };
+        Ok(TerminalSession(TerminalBackend::Local(Box::new(
+            LocalTerminal {
+                docker: self.docker.clone(),
+                container_id,
+                exec_id: exec.id,
+                output,
+                input,
+            },
+        ))))
     }
 }
 
@@ -640,59 +701,15 @@ async fn relay_remote_terminal(browser_socket: WebSocket, agent_stream: AgentTer
     }
 }
 
-async fn serve_local_terminal(
-    socket: WebSocket,
-    docker: Arc<bollard::Docker>,
-    container_id: String,
-) {
+async fn serve_local_terminal(socket: WebSocket, terminal: LocalTerminal) {
+    let LocalTerminal {
+        docker,
+        container_id,
+        exec_id,
+        output: mut docker_output,
+        input: mut docker_input,
+    } = terminal;
     debug!(container_id = %container_id, "Terminal session started");
-    let exec = match docker
-        .create_exec(
-            &container_id,
-            bollard::models::ExecConfig {
-                attach_stdin: Some(true),
-                attach_stdout: Some(true),
-                attach_stderr: Some(true),
-                tty: Some(true),
-                cmd: Some(vec![
-                    "/bin/sh".to_string(),
-                    "-c".to_string(),
-                    "if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi"
-                        .to_string(),
-                ]),
-                ..Default::default()
-            },
-        )
-        .await
-    {
-        Ok(exec) => exec,
-        Err(error) => {
-            error!(container_id = %container_id, %error, "Failed to create terminal exec");
-            return;
-        }
-    };
-    let exec_id = exec.id;
-    let (mut docker_output, mut docker_input) = match docker
-        .start_exec(
-            &exec_id,
-            Some(bollard::exec::StartExecOptions {
-                detach: false,
-                tty: true,
-                ..Default::default()
-            }),
-        )
-        .await
-    {
-        Ok(StartExecResults::Attached { output, input }) => (output, input),
-        Ok(StartExecResults::Detached) => {
-            error!(container_id = %container_id, "Terminal exec unexpectedly detached");
-            return;
-        }
-        Err(error) => {
-            error!(container_id = %container_id, %error, "Failed to start terminal exec");
-            return;
-        }
-    };
 
     let (mut ws_sender, mut ws_receiver) = socket.split();
     let output_exec_id = exec_id.clone();

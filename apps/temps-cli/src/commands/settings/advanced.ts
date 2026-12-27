@@ -422,6 +422,14 @@ async function applyAction(raw: string[] | undefined, options: ApplyOptions): Pr
   await requireAuth()
   await setupClient()
   let current = await withSpinner('Fetching settings...', readCurrentSettings)
+  // The server ignores it, because a whole document read earlier may say it.
+  // Somebody who asks for it alone must not be told that it was saved.
+  const waits = 'second_factor_awaits_administrator'
+  if (current[waits] !== true && assignments.some(({ path, value }) => path[0] === waits && value === true)) {
+    throw new ValidationError(
+      `${waits} cannot be turned on: the wait is over. To require a second factor now: temps settings apply require_mfa_for_sensitive_actions=true`,
+    )
+  }
   let body = mergeSettings(current, fromFile, assignments)
   const risky = sections.filter((section) => SENSITIVE_SETTINGS.has(section))
   const confirmed = await confirmRisk(

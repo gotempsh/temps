@@ -14,6 +14,7 @@ import { getFeatureMaturity, getHostFacts, getIpGeolocation, getTopology, listOp
 import { endpoint } from '../../lib/endpoint.js'
 import type { OperationKind, OperationStatusFilter, TopologyStatus } from '../../api/types.gen.js'
 import { call, connect, fail, output, parseIntegerFlag, type JsonOption } from '../../lib/command-kit.js'
+import { writeStream } from '../../lib/stream-output.js'
 import { json, newline, header, icons, keyValue } from '../../ui/output.js'
 import { ValidationError } from '../../utils/errors.js'
 
@@ -188,8 +189,6 @@ export function registerPlatformExtraCommands(platform: Command): void {
         parseAs: 'stream',
       })
       if (error || !response?.ok) fail(`Could not read ${path}`, error)
-      const body = new Response(data as ReadableStream | null)
-      if (options.output) await Bun.write(options.output, body)
-      else await Bun.write(Bun.stdout, body)
+      await writeStream(data as ReadableStream<Uint8Array> | null, options.output)
     })
 }

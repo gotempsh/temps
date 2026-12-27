@@ -24,6 +24,8 @@ import {
   blobUpdateSettings,
 } from '../../api/sdk.gen.js'
 import type { BlobResponse, EnableBlobRequest, ListBlobsResponse } from '../../api/types.gen.js'
+import { openFile } from '../../lib/files.js'
+import { writeStream } from '../../lib/stream-output.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { shellQuote } from '../../ui/terminal.js'
 import { promptConfirm } from '../../ui/prompts.js'
@@ -289,8 +291,8 @@ export function continuationCommand(projectId: number, prefix: string | undefine
 }
 
 async function putAction(file: string, options: PutOptions): Promise<void> {
-  const source = Bun.file(file)
-  if (!(await source.exists())) throw new ValidationError(`File not found: ${file}`)
+  const source = await openFile(file)
+  if (!source) throw new ValidationError(`File not found: ${file}`)
   const pathname = normalizePathname(options.pathname ?? basename(file))
   const projectId = await prepare(options.project)
   const result = await withSpinner(`Uploading ${pathname}...`, async () => {
@@ -324,12 +326,12 @@ async function getAction(rawPathname: string, options: GetOptions): Promise<void
   // api-coverage: GET /blob/{project_id}/{path}
   const { data, error, response } = await client.get({ url: blobObjectUrl(projectId, pathname), parseAs: 'stream' })
   if (error || !response?.ok) fail(`Could not download ${pathname}`, error)
-  const body = new Response(data as ReadableStream | null)
+  const body = data as ReadableStream<Uint8Array> | null
   if (output === '-') {
-    await Bun.write(Bun.stdout, body)
+    await writeStream(body)
     return
   }
-  const written = await Bun.write(output, body)
+  const written = await writeStream(body, output)
   success(`Saved ${pathname} to ${output} (${written} bytes)`)
 }
 

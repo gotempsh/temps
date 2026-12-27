@@ -19,6 +19,7 @@ mod audit;
 mod auth_cookies;
 mod auth_service;
 mod avatar;
+mod awaited_second_factor_rule;
 pub mod cli_auth_handler;
 pub mod cli_device_handler;
 mod cli_device_service;

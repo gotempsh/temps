@@ -25,13 +25,14 @@ import { supersedes } from '@/lib/server-draft'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Globe, Loader2, Trash2 } from 'lucide-react'
 import { useState } from 'react'
-import { useParams } from 'react-router'
+import { Link, useParams } from 'react-router'
 import { toast } from 'sonner'
 import { EnvironmentConfigurationCard } from './EnvironmentConfigurationCard'
 import { EnvironmentContainerExecCard } from './EnvironmentContainerExecCard'
 import { EnvironmentEgressCard } from './EnvironmentEgressCard'
 import { EnvironmentImageSourceCard } from './EnvironmentImageSourceCard'
 import { EnvironmentIngressCard } from './EnvironmentIngressCard'
+import { EnvironmentPostgresLoginCard } from './EnvironmentPostgresLoginCard'
 import { EnvironmentVolumesCard } from './EnvironmentVolumesCard'
 import { PurgeAssetCacheCard } from './PurgeAssetCacheCard'
 import { InternalAccessCard } from '../InternalAccessCard'
@@ -40,6 +41,7 @@ import { environmentEgress } from '@/components/workloads/egress-recording'
 import { OutboundActivityCard } from '@/components/workloads/OutboundActivityCard'
 import { OutboundRecordingCard } from '@/components/workloads/OutboundRecordingCard'
 import { ProjectIpAccessCard } from '../ProjectIpAccessCard'
+import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
 import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
 
 interface EnvironmentDetailProps {
@@ -208,6 +210,7 @@ export function EnvironmentDetail({
   }>()
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false)
   const queryClient = useQueryClient()
+  const isInstanceAdmin = useIsInstanceAdmin()
   const { handleSensitiveActionError, verificationDialog } =
     useSensitiveActionVerification()
 
@@ -354,6 +357,12 @@ export function EnvironmentDetail({
         environmentId={environment.id}
       />
 
+      <EnvironmentPostgresLoginCard
+        key={`postgres-login:${environment.id}`}
+        projectId={project.id}
+        environmentId={environment.id}
+      />
+
       <EnvironmentEgressCard
         key={`egress-profile:${environment.id}`}
         projectId={project.id}
@@ -367,6 +376,17 @@ export function EnvironmentDetail({
       <OutboundActivityCard
         key={`egress-activity:${environment.id}`}
         workload={environmentEgress(project.id, environment.id)}
+        action={
+          isInstanceAdmin ? (
+            <Button asChild variant="outline" size="sm">
+              <Link
+                to={`/settings/network-policy?kind=deployment&id=${environment.id}`}
+              >
+                Build allow-list
+              </Link>
+            </Button>
+          ) : undefined
+        }
       />
 
       <EnvironmentContainerExecCard

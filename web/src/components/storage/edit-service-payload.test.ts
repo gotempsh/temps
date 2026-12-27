@@ -5,8 +5,10 @@ import { expect, test } from 'bun:test'
 
 import {
   buildUpdateParameters,
+  containerSettingsUnavailableReason,
   envOverridesUnavailableReason,
   formatParameterValue,
+  isParameterEditable,
   refreshParameterInputs,
 } from './edit-service-payload'
 
@@ -131,4 +133,21 @@ test('a field edited but not yet held by the form takes the loaded value', () =>
   expect(refreshParameterInputs({ port: '5432' }, {}, () => true)).toEqual({
     port: '5432',
   })
+})
+
+test('a service on a worker node offers only what needs no new container', () => {
+  const worker = { nodeId: 3 }
+  expect(
+    ['port', 'docker_image', 'max_connections', 'ssl_mode', 'buckets'].filter(
+      (name) => isParameterEditable(name, worker)
+    )
+  ).toEqual(['ssl_mode', 'buckets'])
+  expect(containerSettingsUnavailableReason(worker)).toContain('worker node')
+  expect(envOverridesUnavailableReason(worker)).toContain('worker node')
+
+  for (const local of [{}, { nodeId: null }]) {
+    expect(isParameterEditable('port', local)).toBe(true)
+    expect(containerSettingsUnavailableReason(local)).toBeUndefined()
+    expect(envOverridesUnavailableReason(local)).toBeUndefined()
+  }
 })

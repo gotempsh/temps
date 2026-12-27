@@ -9,7 +9,8 @@ use std::sync::Arc;
 use chrono::Utc;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection,
-    EntityTrait, FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, Set, Statement,
+    EntityTrait, FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+    Statement, TransactionTrait,
 };
 use temps_entities::{
     control_plane_node_settings, network_policy_profiles, network_policy_rules,
@@ -59,6 +60,23 @@ pub struct NewRule {
     pub protocol: L4Protocol,
     pub action: Action,
     pub description: Option<String>,
+}
+
+/// One address and TCP port a subject may reach
+/// ([`NetworkPolicyService::allow_destinations`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllowedDestination {
+    pub address: std::net::IpAddr,
+    pub port: u16,
+    pub description: Option<String>,
+}
+
+/// What [`NetworkPolicyService::allow_destinations`] did.
+#[derive(Debug, Clone, Default)]
+pub struct AllowedDestinations {
+    pub created: Vec<network_policy_rules::Model>,
+    /// Destinations a rule already allowed.
+    pub already_allowed: usize,
 }
 
 /// A subject's stored rules, the link rules that point at it, and its
@@ -838,6 +856,106 @@ impl NetworkPolicyService {
             .insert(self.db.as_ref())
             .await
             .map_err(NetworkPolicyError::db("insert a network policy rule"))
+    }
+
+    /// Lets `subject` reach each of `destinations` with one operator rule
+    /// per address and port, all or none. A destination an allow rule of the
+    /// subject already covers is skipped, so applying the same list twice
+    /// adds nothing the second time, even at the same moment. Never changes
+    /// the subject's profile or an existing rule.
+    pub async fn allow_destinations(
+        &self,
+        subject: WorkloadRef,
+        destinations: &[AllowedDestination],
+        created_by: Option<i32>,
+    ) -> Result<AllowedDestinations, NetworkPolicyError> {
+        if subject.id <= 0 || !self.workload_exists(subject).await? {
+            return Err(NetworkPolicyError::validation(format!(
+                "subject {subject} does not exist"
+            )));
+        }
+        for destination in destinations {
+            if destination.port == 0 {
+                return Err(NetworkPolicyError::validation(format!(
+                    "port 0 of {} is not within 1-65535",
+                    destination.address
+                )));
+            }
+            if destination
+                .description
+                .as_ref()
+                .is_some_and(|d| d.chars().count() > MAX_DESCRIPTION)
+            {
+                return Err(NetworkPolicyError::validation(format!(
+                    "the description of {} is longer than {MAX_DESCRIPTION} characters",
+                    destination.address
+                )));
+            }
+        }
+        let tx = self
+            .db
+            .begin()
+            .await
+            .map_err(NetworkPolicyError::db("begin allowing destinations"))?;
+        // Every rule write updates this row (its revision trigger), so
+        // holding it makes the check below and the inserts one step.
+        network_policy_state::Entity::find_by_id(0_i16)
+            .lock_exclusive()
+            .one(&tx)
+            .await
+            .map_err(NetworkPolicyError::db("lock the network policy revision"))?;
+        let mut allowed: Vec<ParsedRule> = network_policy_rules::Entity::find()
+            .filter(network_policy_rules::Column::SubjectKind.eq(subject.kind.as_str()))
+            .filter(network_policy_rules::Column::SubjectId.eq(subject.id))
+            .all(&tx)
+            .await
+            .map_err(NetworkPolicyError::db(
+                "read a subject's network policy rules",
+            ))?
+            .iter()
+            // A stored rule this build cannot read covers nothing.
+            .filter_map(|row| ParsedRule::from_row(row).ok())
+            .collect();
+        let mut outcome = AllowedDestinations::default();
+        let now = Utc::now();
+        for destination in destinations {
+            if allowed
+                .iter()
+                .any(|rule| rule.allows_egress(destination.address, destination.port))
+            {
+                outcome.already_allowed += 1;
+                continue;
+            }
+            let port = i32::from(destination.port);
+            let created = network_policy_rules::ActiveModel {
+                subject_kind: Set(subject.kind.as_str().to_string()),
+                subject_id: Set(subject.id),
+                direction: Set("egress".to_string()),
+                peer_kind: Set("cidr".to_string()),
+                peer_ref: Set(Cidr::host(destination.address).to_string()),
+                port_start: Set(Some(port)),
+                port_end: Set(Some(port)),
+                protocol: Set("tcp".to_string()),
+                action: Set("allow".to_string()),
+                origin: Set("operator".to_string()),
+                link_table: Set(None),
+                link_id: Set(None),
+                description: Set(destination.description.clone()),
+                created_by: Set(created_by),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            }
+            .insert(&tx)
+            .await
+            .map_err(NetworkPolicyError::db("insert a network policy rule"))?;
+            allowed.push(ParsedRule::from_row(&created)?);
+            outcome.created.push(created);
+        }
+        tx.commit()
+            .await
+            .map_err(NetworkPolicyError::db("commit the allowed destinations"))?;
+        Ok(outcome)
     }
 
     /// Deletes an operator or system rule. Link rules belong to their link.

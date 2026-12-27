@@ -40,6 +40,10 @@ import {
   formatRelativeTime,
   cancelled,
 } from '../../ui/output.js'
+import { parseId } from './parse.js'
+import { registerRecordedDestinationCommands } from './recorded.js'
+
+export { parseId }
 
 /** Workload kinds a rule or profile can be attached to. */
 export const SUBJECT_KINDS = ['deployment', 'sandbox', 'service', 'function', 'job'] as const
@@ -61,14 +65,6 @@ export function requireOneOf<T extends string>(
 ): T {
   if ((allowed as readonly string[]).includes(value)) return value as T
   throw new Error(`Invalid ${flag} '${value}': expected one of ${allowed.join(', ')}`)
-}
-
-/** Parse a positive integer id, naming the argument in the error. */
-export function parseId(name: string, value: string): number {
-  if (!/^\d+$/.test(value) || Number(value) <= 0) {
-    throw new Error(`Invalid ${name} '${value}': expected a positive integer`)
-  }
-  return Number(value)
 }
 
 /** Parse a TCP/UDP port (1-65535). */
@@ -266,6 +262,8 @@ export function registerNetworkPolicyCommands(program: Command): void {
     )
     .option('--json', 'Output in JSON format')
     .action(effectiveAction)
+
+  registerRecordedDestinationCommands(netpol)
 
   const profile = netpol.command('profile').description("Manage a workload's egress and ingress profile")
 

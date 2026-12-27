@@ -634,6 +634,8 @@ pub struct AutofixIncidentOpenedAudit {
     pub error_group_id: i32,
     pub incident_id: String,
     pub trigger: String,
+    /// The API key the incident acts through; `None` for a signed-in user.
+    pub api_key_id: Option<i32>,
 }
 
 /// A user stopped a running or waiting autofix incident.
@@ -664,6 +666,8 @@ pub struct AutofixSettingsUpdatedAudit {
     pub min_confidence: i16,
     pub protected_paths: Vec<String>,
     pub has_test_command: bool,
+    /// The API key the change was made with; `None` for a signed-in user.
+    pub api_key_id: Option<i32>,
 }
 
 /// All autofix work of a project was paused or resumed.
@@ -672,6 +676,8 @@ pub struct AutofixPausedAudit {
     pub context: AuditContext,
     pub project_id: i32,
     pub paused: bool,
+    /// The API key the change was made with; `None` for a signed-in user.
+    pub api_key_id: Option<i32>,
 }
 
 impl_audit_operation!(AutofixIncidentOpenedAudit, "AUTOFIX_INCIDENT_OPENED");

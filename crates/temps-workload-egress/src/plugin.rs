@@ -15,12 +15,18 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use temps_core::plugin::{PluginError, ServiceRegistrationContext, TempsPlugin};
+use temps_core::plugin::{
+    PluginContext, PluginError, PluginRoutes, ServiceRegistrationContext, TempsPlugin,
+};
 use temps_network_policy::NodeRecordingStatus;
 use temps_workload_netpol::EgressRecordingCapability;
 use tracing::warn;
+use utoipa::openapi::OpenApi;
+use utoipa::OpenApi as OpenApiTrait;
 
 use crate::local::{LocalCapability, LocalEgressRecorder, LocalServing};
+use crate::proposal::EgressProposalService;
+use crate::proposal_handlers::{self, EgressProposalApiDoc, EgressProposalAppState};
 use crate::service::{EgressLogStore, EgressRecordingService, NodeRecordingCapabilities};
 
 /// Capabilities when no network-policy service runs: nobody has reported.
@@ -104,6 +110,24 @@ impl TempsPlugin for WorkloadEgressPlugin {
             ));
             Ok(())
         })
+    }
+
+    fn configure_routes(&self, context: &PluginContext) -> Option<PluginRoutes> {
+        // Without the network-policy service there are no rules to propose.
+        let policy = context.get_service::<temps_network_policy::NetworkPolicyService>()?;
+        Some(PluginRoutes::new(proposal_handlers::router(Arc::new(
+            EgressProposalAppState {
+                service: EgressProposalService::new(
+                    context.require_service::<EgressRecordingService>(),
+                    policy,
+                ),
+                audit: context.require_service::<dyn temps_core::AuditLogger>(),
+            },
+        ))))
+    }
+
+    fn openapi_schema(&self) -> Option<OpenApi> {
+        Some(<EgressProposalApiDoc as OpenApiTrait>::openapi())
     }
 }
 

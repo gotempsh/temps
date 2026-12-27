@@ -2021,6 +2021,15 @@ impl UserService {
         Ok(())
     }
 
+    /// Turn on the second factor rule of a new installation if it waited for
+    /// an administrator who has one (see
+    /// [`temps_config::turn_on_awaited_second_factor_rule`]).
+    pub(crate) async fn turn_on_awaited_second_factor_rule(
+        &self,
+    ) -> Result<bool, temps_config::settings_guard::StoreSettingsError> {
+        temps_config::turn_on_awaited_second_factor_rule(self.db.as_ref()).await
+    }
+
     pub async fn verify_mfa_code(
         &self,
         user_id: i32,

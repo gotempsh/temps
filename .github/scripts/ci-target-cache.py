@@ -29,6 +29,15 @@ crate that depends on them along: more than half the workspace, whatever the
 change was. A directory keeps the current time when a file under it was
 changed, added or deleted, so a build script still re-runs for those.
 
+A new workspace version is the exception to "rebuilds in place". Cargo names
+every output after a hash that includes the version, so after a release bump it
+writes a second copy of all workspace crates and their test binaries next to
+the restored ones, which nothing can use again. That filled the runner's disk
+on the build of a release commit, before `main` could save a build of the new
+version, so every later build started from the same old copy and failed too.
+`prepare` therefore removes the workspace's own outputs when the version
+differs. They would all be rebuilt anyway; third-party crates stay.
+
 `verify` checks the dangerous direction afterwards: a crate whose `.rs`
 sources changed, but which cargo reported as fresh, means stale code would be
 tested. It fails the job instead.
@@ -48,6 +57,7 @@ import re
 import subprocess
 import sys
 import time
+import tomllib
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -58,6 +68,8 @@ REPO_ROOT = HERE.parent.parent
 STAMP = ".ci-source-commit"
 # 2000-01-01T00:00:00Z: older than anything a build could have written.
 OLD = 946684800
+# https://bford.info/cachedir/
+CACHEDIR_TAG = "Signature: 8a477f597d28d172789f06886806bc55\n"
 SHA = re.compile(r"^[0-9a-f]{40}$")
 # Where cargo's targets live inside a package.
 COMPILED_DIRS = frozenset({"src", "tests", "benches", "examples"})
@@ -112,6 +124,49 @@ def parent_directories(paths: Iterable[str]) -> set[str]:
     return directories
 
 
+def workspace_version(sha: str, root: Path) -> str | None:
+    """The `[workspace.package]` version at a commit, or None without one."""
+    manifest = git("show", f"{sha}:Cargo.toml", root=root, check=False)
+    if manifest.returncode != 0:
+        return None
+    try:
+        parsed = tomllib.loads(manifest.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return None
+    return parsed.get("workspace", {}).get("package", {}).get("version")
+
+
+def drop_outputs_of_another_version(sha: str, target: Path, root: Path) -> bool:
+    """Remove the workspace's outputs when they were built as another version."""
+    before, now = workspace_version(sha, root), workspace_version("HEAD", root)
+    if before == now:
+        return False
+    print(f"The cached build is of version {before}, this one is {now}: removing the workspace's own outputs.")
+    # Cargo refuses to clean a directory without its marker, which it writes only
+    # when it creates the directory itself. The recorded commit proves that this
+    # one is a build directory.
+    # Resolved, because cargo runs from the root and would read a relative path
+    # from there.
+    target = target.resolve()
+    marker = target / "CACHEDIR.TAG"
+    try:
+        if not marker.exists():
+            marker.write_text(CACHEDIR_TAG, encoding="utf-8")
+        failure = subprocess.run(
+            ["cargo", "clean", "--workspace", "--locked", "--target-dir", str(target)], cwd=root, check=False
+        ).returncode
+    except OSError as error:
+        failure = error
+    if failure:
+        # Only space is at stake: cargo never reuses these outputs.
+        print(
+            "::warning title=Old build output kept::cargo clean failed "
+            f"({failure}), so this build needs about twice the space."
+        )
+        return False
+    return True
+
+
 def prepare(target: Path, root: Path = REPO_ROOT) -> str | None:
     """Restamp sources against the cached build; return its commit, or None."""
     sha = recorded_commit(target)
@@ -126,6 +181,7 @@ def prepare(target: Path, root: Path = REPO_ROOT) -> str | None:
     except subprocess.CalledProcessError as error:
         print(f"::warning title=Rebuilding every workspace crate::git diff {sha}..HEAD failed: {error.stderr!r}")
         return None
+    drop_outputs_of_another_version(sha, target, root)
     now = time.time()
     tracked = tracked_files(root)
     for path in tracked:

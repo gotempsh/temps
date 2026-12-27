@@ -10,7 +10,7 @@
  */
 import { useQuery } from '@tanstack/react-query'
 import { Activity } from 'lucide-react'
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 
 import type {
   EgressActivityRecord,
@@ -62,10 +62,13 @@ type OutcomeChoice = 'all' | EgressOutcomeFilter
 export function OutboundActivityCard({
   workload,
   disabled = false,
+  action,
 }: {
   workload: EgressWorkload
   /** A workload that is gone still shows what it recorded. */
   disabled?: boolean
+  /** What can be done with the records, shown under them. */
+  action?: ReactNode
 }) {
   const [page, setPage] = useState(1)
   const [outcome, setOutcome] = useState<OutcomeChoice>('all')
@@ -182,6 +185,7 @@ export function OutboundActivityCard({
             )}
           </>
         )}
+        {action}
       </CardContent>
     </Card>
   )

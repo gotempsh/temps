@@ -21,6 +21,19 @@ pub enum ClusterCaError {
     Pki(String),
     #[error("Cluster CA encryption failed: {0}")]
     Encryption(String),
+    /// A CA is stored, and its private key does not open with this server's
+    /// keys. It is never replaced on its own: every node trusts it.
+    #[error(
+        "The stored private key of the cluster CA cannot be decrypted with this server's \
+         encryption keys: {reason}"
+    )]
+    Unreadable { reason: String },
+}
+
+fn unreadable(error: &dyn std::fmt::Display) -> ClusterCaError {
+    ClusterCaError::Unreadable {
+        reason: error.to_string(),
+    }
 }
 
 fn decrypt_key(
@@ -29,8 +42,8 @@ fn decrypt_key(
 ) -> Result<String, ClusterCaError> {
     let bytes = encryption_service
         .decrypt(encrypted)
-        .map_err(|error| ClusterCaError::Encryption(error.to_string()))?;
-    String::from_utf8(bytes).map_err(|error| ClusterCaError::Encryption(error.to_string()))
+        .map_err(|error| unreadable(&error))?;
+    String::from_utf8(bytes).map_err(|error| unreadable(&error))
 }
 
 /// Return the existing cluster CA or initialize it transactionally.

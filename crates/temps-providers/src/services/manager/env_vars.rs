@@ -228,7 +228,7 @@ impl ExternalServiceManager {
         })?;
         let parameters = self.get_service_parameters(service_id_val).await?;
         let parameters = if service_type == ServiceType::Postgres {
-            self.project_postgres_environment_parameters(parameters, &service, project_id_val)
+            self.project_postgres_environment_parameters(parameters, &service, project_id_val, None)
                 .await?
         } else {
             parameters
@@ -359,30 +359,33 @@ impl ExternalServiceManager {
         let resource_name = crate::externalsvc::postgres::PostgresService::normalize_database_name(
             &crate::externalsvc::scoped_resource_name(&project_scope, &environment_scope),
         );
-        let scoped_postgres = if service_type == ServiceType::Postgres
-            && super::project_postgres_login::project_login_applies_to_service(
-                &service,
-                &parameters,
-            ) {
-            self.enabled_postgres_login_settings(project_id).await?
+        let scoped_postgres = if service_type == ServiceType::Postgres {
+            Some(
+                self.scoped_postgres_login_on(&service, &parameters, project_id, environment_id)
+                    .await?,
+            )
         } else {
             None
         };
-        let _assignment_guard = assignment_guard.filter(|_| scoped_postgres.is_some());
-        let project_login = if let Some(settings) = scoped_postgres {
-            self.check_project_database_assignment(service_id_val, project_id, &resource_name)
-                .await?;
-            let login = self
-                .allocate_project_postgres_login(self.db.as_ref(), project_id, service_id_val)
-                .await?;
-            let adopt_existing = super::project_postgres_login::can_adopt_database(
-                &settings,
-                service_id_val,
-                &resource_name,
-            );
-            Some((login, adopt_existing))
-        } else {
-            None
+        // The administrator's login changes nothing on the server, unless the
+        // environment had its own before.
+        let _assignment_guard = assignment_guard.filter(|_| {
+            scoped_postgres.as_ref().is_some_and(|scoped| {
+                scoped.scope != PostgresLoginScope::Administrator || scoped.switched_at.is_some()
+            })
+        });
+        let project_login = match scoped_postgres {
+            Some(scoped) => {
+                self.scoped_login_for_deployment(
+                    &service,
+                    &parameters,
+                    &resource_name,
+                    (project_id, environment_id),
+                    scoped,
+                )
+                .await?
+            }
+            None => None,
         };
 
         // Cluster services: build multi-host env vars from
@@ -733,7 +736,7 @@ impl ExternalServiceManager {
             });
         }
         let parameters = if service_type == ServiceType::Postgres {
-            self.project_postgres_environment_parameters(parameters, &service, project_id_val)
+            self.project_postgres_environment_parameters(parameters, &service, project_id_val, None)
                 .await?
         } else {
             parameters
@@ -854,7 +857,7 @@ impl ExternalServiceManager {
                     linked.service_id,
                     &linked,
                     &project.slug,
-                    &environment.slug,
+                    &environment,
                 )
                 .await
             {
@@ -885,7 +888,7 @@ impl ExternalServiceManager {
         service_id_val: i32,
         link: &project_services::Model,
         project_slug: &str,
-        environment_slug: &str,
+        environment: &temps_entities::environments::Model,
     ) -> Result<HashMap<String, String>, ExternalServiceError> {
         let service = self.get_service(service_id_val).await?;
         let service_type = ServiceType::from_str(&service.service_type).map_err(|_| {
@@ -896,15 +899,20 @@ impl ExternalServiceManager {
         })?;
         let parameters = self.get_service_parameters(service_id_val).await?;
         let parameters = if service_type == ServiceType::Postgres {
-            self.project_postgres_environment_parameters(parameters, &service, link.project_id)
-                .await?
+            self.project_postgres_environment_parameters(
+                parameters,
+                &service,
+                link.project_id,
+                Some(environment.id),
+            )
+            .await?
         } else {
             parameters
         };
         let provisioning = DatabaseProvisioningConfig::from_link(link)?;
         let (project_scope, environment_scope) = provisioning.runtime_scope(
             project_slug,
-            environment_slug,
+            &environment.slug,
             service_id_val,
             link.project_id,
         )?;
@@ -1027,8 +1035,13 @@ impl ExternalServiceManager {
         let parameters = self.get_service_parameters(service_id).await?;
         let parameters =
             if let (ServiceType::Postgres, Some(project_id)) = (service_type, project_id) {
-                self.project_postgres_environment_parameters(parameters, &service, project_id)
-                    .await?
+                self.project_postgres_environment_parameters(
+                    parameters,
+                    &service,
+                    project_id,
+                    environment_id,
+                )
+                .await?
             } else {
                 parameters
             };
@@ -2431,6 +2444,9 @@ mod tests {
         let db = Arc::new(
             sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
                 .append_query_results([vec![service.clone()], vec![service]])
+                .append_query_results([Vec::<
+                    temps_entities::environment_postgres_login_settings::Model,
+                >::new()])
                 .append_query_results([
                     Vec::<temps_entities::project_postgres_login_settings::Model>::new(),
                 ])
@@ -2444,7 +2460,12 @@ mod tests {
         );
 
         let error = manager
-            .preview_service_environment_variables(11, &link, "shop", "production")
+            .preview_service_environment_variables(
+                11,
+                &link,
+                "shop",
+                &environment_model(20, 10, "production"),
+            )
             .await
             .expect_err("a plain-http node is never sent the service's credentials");
 

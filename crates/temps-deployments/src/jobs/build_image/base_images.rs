@@ -239,6 +239,8 @@ mod tests {
             "FROM --platform=linux/amd64 registry-$TARGETARCH.example.com/app\n",
             "FROM node:22\nENV A=evil\nCOPY --from=$A /a /a\n",
             "FROM node:22\nRUN <<EOT\nFROM evil\n",
+            "FROM ${TARGETSTAGE:+evil}\n",
+            "FROM $UNSET\n",
         ] {
             let sources = base_images(dockerfile, &args(&[]));
             assert!(

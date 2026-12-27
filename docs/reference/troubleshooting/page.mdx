@@ -38,13 +38,14 @@ It checks, in order:
 |---------|----------------|
 | Version | Installed version and whether a newer release exists |
 | Data Directory | The data directory exists and is writable, the `encryption_key` and `auth_secret` files are present and valid, the GeoLite2 database and the `logs` directory |
+| Key provider | What protects the data keys, whether a provider named in `key-provider.toml` answers, and whether every stored data key opens. `temps serve` does not start when one does not |
 | Docker | The daemon answers, the host OS and number of running containers, BuildKit support, the Docker network for workloads (`temps-app-network` by default), and how many networks Docker can still create (its address pools) |
 | Database | TCP reachability, connection, server version, the TimescaleDB extension, and pending migrations |
 | Application | External URL, preview domain, Let's Encrypt contact email, DNS provider, GeoLite2 freshness, Git providers |
 | Multi-node networking | Workers, the control-plane overlay and managed-service DNS (only relevant with worker nodes) |
 | Connectivity | Outbound HTTPS to GitHub, Docker Hub and Let's Encrypt |
 
-Without `TEMPS_DATABASE_URL` (or `--database-url`), the database and application checks are skipped. Each check times out after 5 seconds. `temps doctor` always exits with status 0, so read the `FAIL` and `WARN` lines rather than relying on the exit code. `temps doctor mesh` checks the WireGuard mesh and does exit non-zero when a check fails. `temps doctor docker-pools` checks only Docker's address pools; see [Docker runs out of networks](#docker-address-pools).
+Without `TEMPS_DATABASE_URL` (or `--database-url`), the database and application checks are skipped. Each check times out after 5 seconds, except the key provider's, which gives the provider 30 seconds for each answer. `temps doctor` always exits with status 0, so read the `FAIL` and `WARN` lines rather than relying on the exit code. `temps doctor mesh` checks the WireGuard mesh and does exit non-zero when a check fails. `temps doctor docker-pools` checks only Docker's address pools; see [Docker runs out of networks](#docker-address-pools).
 
 ---
 

@@ -64,6 +64,7 @@ export const SETTING_FIELDS = {
   require_mfa_for_sensitive_actions: 'Ask everybody for a second factor before sensitive actions, and stop API keys from creating keys, users and roles',
   require_mfa_for_all_users: 'Require a second factor from everybody; people without one set it up at their next sign-in, except administrators while require_mfa_for_admins is on: they need single sign-on for that',
   screenshots: 'Deployment screenshots',
+  second_factor_awaits_administrator: 'Waiting to turn require_mfa_for_sensitive_actions on once an administrator has a second factor; false ends the wait and leaves a rule that is on alone, true cannot start it again',
   security_headers: 'Security headers added by the proxy',
   self_update: 'The console one-click update action',
   serve_profile: 'Serve profile the console last started with (recorded by the server)',
