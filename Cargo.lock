@@ -16712,6 +16712,7 @@ dependencies = [
  "sqlx 0.8.6",
  "tempfile",
  "temps-authz",
+ "temps-config",
  "temps-core",
  "temps-entities",
  "temps-migrations",

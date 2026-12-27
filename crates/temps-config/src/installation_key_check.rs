@@ -359,17 +359,26 @@ async fn judge_doubted(
     for wanted in ENTERED {
         found.add(tally(db, encryption, wanted, None).await?);
     }
+    // Taken before anything Temps makes is counted: it does that with this key
+    // as well.
+    let entered = found.tried > 0;
     let mut one_is_left = false;
     for wanted in ORIGINS {
         let of_before = tally(db, encryption, wanted, Some(before)).await?;
         one_is_left |= of_before.tried > 0;
         // Nobody can enter or delete an unused one.
-        let given_up = wanted == Origin::Unused && found.tried > 0;
+        let given_up = wanted == Origin::Unused && entered;
         if ENTERED.contains(&wanted) || given_up {
             continue;
         }
         // Not all of them are remembered.
-        found.add(if found.tried == 0 {
+        let decided = tried_columns(wanted).any(|column| {
+            before
+                .iter()
+                .any(|seen| seen.table == column.table && seen.column == column.column)
+        });
+        let all_count = found.tried == 0 || (decided && !entered);
+        found.add(if all_count {
             tally(db, encryption, wanted, None).await?
         } else {
             of_before

@@ -225,6 +225,11 @@ pub enum ExternalServiceError {
         reason: String,
     },
 
+    /// The service needs a certificate, and with this server's encryption key
+    /// the CA that signs it can neither be read nor made.
+    #[error("External service '{name}' cannot get its TLS certificate: {reason}")]
+    EncryptionKeyDoesNotFit { name: String, reason: String },
+
     /// A change was refused because carrying it out would leave the service
     /// running without the data it has: its container would be replaced by
     /// one on other storage, or a rename would start it on a new, empty
@@ -800,6 +805,7 @@ pub fn worker_node_required(error: &ExternalServiceError) -> Option<Problem> {
         | E::InvalidHealthcheck { .. }
         | E::HealthcheckUnsupported { .. }
         | E::ContinuousArchiveUnsupported { .. }
+        | E::EncryptionKeyDoesNotFit { .. }
         | E::HealthcheckDefaultConflictsWithService { .. }
         | E::ClusterMemberProvisioning { .. }
         | E::ClusterNotSettled { .. }

@@ -182,6 +182,7 @@ pub struct OpenedKeys {
 }
 
 /// Opens the stored data keys into one [`EncryptionService`].
+#[derive(Clone)]
 pub struct DataKeys {
     db: Arc<DatabaseConnection>,
     encryption: Arc<EncryptionService>,

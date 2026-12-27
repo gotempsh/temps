@@ -682,6 +682,10 @@ const ASK_FOR_THE_KEY: &[(&str, &str)] = &[
         "encryption_key_is_doubted(",
     ),
     (
+        "temps-domains/src/tls/repository.rs",
+        "installation_key_is_recorded(",
+    ),
+    (
         "temps-environments/src/services/env_var_encryption_backfill.rs",
         "installation_key_is_recorded(",
     ),
@@ -689,12 +693,24 @@ const ASK_FOR_THE_KEY: &[(&str, &str)] = &[
         "temps-environments/src/services/env_var_service.rs",
         "installation_key_is_recorded(",
     ),
+    (
+        "temps-git/src/services/git_provider_manager/tokens.rs",
+        "installation_key_is_doubted(",
+    ),
     ("temps-otel/src/plugin.rs", "encryption_key_is_recorded("),
+    (
+        "temps-providers/src/managed_tls.rs",
+        "installation_key_is_doubted(",
+    ),
     (
         "temps-registry-logins/src/services/settings_copy.rs",
         "installation_key_is_recorded(",
     ),
     ("temps-routes/src/gate.rs", "installation_key_is_doubted("),
+    (
+        "temps-workflows/src/project_keys.rs",
+        "installation_key_is_doubted(",
+    ),
 ];
 
 /// How many calls seal a value in each file of [`WRITERS`]. A new one has to be looked at once,

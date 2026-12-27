@@ -2170,7 +2170,7 @@ fn cluster_ca_problem(error: temps_config::cluster_ca::ClusterCaError, token: &s
         (status = 200, description = "Enrollment token minted", body = MintEnrollmentTokenResponse),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions"),
-        (status = 409, description = "The server's encryption key does not fit the stored secrets; nothing was created"),
+        (status = 409, description = "The server's encryption key does not fit the stored secrets, or the settings change it needs was refused; no token was created"),
         (status = 428, description = "This installation asks for the second factor before a machine can be let in; nothing was created"),
         (status = 500, description = "Internal server error")
     ),
@@ -5109,7 +5109,7 @@ impl AuditOperation for JoinTokenRevokedAudit {
         (status = 200, description = "Join token generated", body = GenerateJoinTokenResponse),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions"),
-        (status = 409, description = "The server's encryption key does not fit the stored secrets; nothing was created"),
+        (status = 409, description = "The server's encryption key does not fit the stored secrets, or the settings change it needs was refused; no token was created"),
         (status = 428, description = "This installation asks for the second factor before a machine can be let in; nothing was created"),
         (status = 500, description = "Internal server error")
     ),

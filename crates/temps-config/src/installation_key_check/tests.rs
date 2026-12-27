@@ -200,6 +200,30 @@ impl Server {
         .await;
     }
 
+    async fn certificate(&self, domain: &str, key: &EncryptionService) {
+        self.run(&format!(
+            "INSERT INTO domains (domain, status, private_key, created_at, updated_at) \
+             VALUES ('{domain}', 'active', '{}', now(), now())",
+            key.encrypt_string("key").unwrap()
+        ))
+        .await;
+    }
+
+    /// One no release uses any more, of the one project there is.
+    async fn unused_value(&self, key: &EncryptionService) {
+        self.run(
+            "INSERT INTO users (name, email, created_at, updated_at) \
+             VALUES ('u', 'user@example.com', now(), now())",
+        )
+        .await;
+        self.run(&format!(
+            "INSERT INTO workspace_sessions (project_id, user_id, preview_password_encrypted) \
+             SELECT p.id, u.id, '{}' FROM projects p, users u",
+            key.encrypt_string("old").unwrap()
+        ))
+        .await;
+    }
+
     async fn cluster_ca(&self, key: &EncryptionService) {
         self.run(&format!(
             "INSERT INTO settings (id, data, created_at, updated_at) VALUES (1, \
@@ -388,19 +412,7 @@ async fn an_unused_value_of_a_lost_key_does_not_keep_the_next_one_out() {
         return;
     };
     server.project().await;
-    server
-        .run(
-            "INSERT INTO users (name, email, created_at, updated_at) \
-             VALUES ('u', 'user@example.com', now(), now())",
-        )
-        .await;
-    server
-        .run(&format!(
-            "INSERT INTO workspace_sessions (project_id, user_id, preview_password_encrypted) \
-             SELECT p.id, u.id, '{}' FROM projects p, users u",
-            server.right.encrypt_string("old").unwrap()
-        ))
-        .await;
+    server.unused_value(&server.right).await;
     assert!(!server.start(&server.wrong).await, "it shows the key");
     server.run("DELETE FROM encryption_key_doubts").await;
 
@@ -409,6 +421,54 @@ async fn an_unused_value_of_a_lost_key_does_not_keep_the_next_one_out() {
     server.run("DELETE FROM secrets").await;
     server.secret("NEW", &server.wrong).await;
     assert!(server.start(&server.wrong).await);
+}
+
+/// With that key, only the certificate code sealed something.
+#[tokio::test]
+async fn a_certificate_does_not_stand_in_for_what_was_entered() {
+    let Some(server) = Server::new().await else {
+        return;
+    };
+    server.project().await;
+    server.unused_value(&server.right).await;
+    assert!(!server.start(&server.wrong).await);
+    server.certificate("new.example.com", &server.wrong).await;
+    for _ in 0..2 {
+        assert!(!server.start(&server.wrong).await, "nobody entered it");
+    }
+    assert!(server.start(&server.right).await);
+}
+
+/// Nothing was entered, and there are more copies of old certificates than are
+/// remembered. A new certificate is not one of the values that decided.
+#[tokio::test]
+async fn a_certificate_does_not_stand_in_for_what_is_not_remembered() {
+    let Some(server) = Server::new().await else {
+        return;
+    };
+    for n in 0..=REMEMBERED_PER_COLUMN {
+        server
+            .run(&format!(
+                "INSERT INTO tls_acme_certificates (domain, certificate, private_key, \
+                 expires_at, issued_at) VALUES ('d{n}.example.com', 'c', '{}', now(), now())",
+                server.right.encrypt_string("once").unwrap()
+            ))
+            .await;
+    }
+    assert!(!server.start(&server.wrong).await);
+    server.certificate("new.example.com", &server.wrong).await;
+    let remembered = server.doubt().await.unwrap().judged_by[0]["starts"].clone();
+    for start in remembered.as_array().unwrap() {
+        server
+            .run(&format!(
+                "DELETE FROM tls_acme_certificates WHERE starts_with(private_key, '{}')",
+                start.as_str().unwrap()
+            ))
+            .await;
+    }
+    assert!(!server.start(&server.wrong).await, "one is left");
+    server.run("DELETE FROM tls_acme_certificates").await;
+    assert!(server.start(&server.wrong).await, "none is left");
 }
 
 /// Two control planes, each with another wrong file, start at the same time.

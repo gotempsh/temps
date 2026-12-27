@@ -171,6 +171,23 @@ mod tests {
         assert!(text(KeyEvidence::CannotTell).contains("once a secret"));
     }
 
+    #[test]
+    fn a_key_that_opens_too_few_secrets_is_reported_with_what_does_not_open() {
+        let checked = none_stored(Ok(KeyEvidence::OpensTooFew {
+            opened: 1,
+            tried: 4,
+            columns: vec!["secrets.value".into(), "s3_sources.secret_key".into()],
+        }));
+        let CheckResult::Warn(text) = checked else {
+            panic!("{checked:?}");
+        };
+        assert!(text.contains("only 1 of the 4 secrets"), "{text}");
+        assert!(
+            text.contains("secrets.value, s3_sources.secret_key"),
+            "{text}"
+        );
+    }
+
     #[tokio::test]
     async fn a_key_that_opens_no_secret_is_reported() {
         let database = match temps_test_utils::TestDatabase::with_migrations().await {

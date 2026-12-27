@@ -1570,7 +1570,7 @@ pub struct NodeApiPeer(pub std::net::SocketAddr);
         (status = 201, description = "Node registered successfully", body = RegisterNodeResponse),
         (status = 200, description = "Node reconnected successfully", body = RegisterNodeResponse),
         (status = 400, description = "Validation error", ),
-        (status = 409, description = "The server's encryption key does not fit the stored secrets; the node was not registered", ),
+        (status = 409, description = "The server's encryption key does not fit the stored secrets, or the name or an address belongs to another node or to the control plane; the node was not registered"),
         (status = 500, description = "Internal server error", )
     )
 )]
