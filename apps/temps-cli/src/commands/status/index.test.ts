@@ -99,9 +99,14 @@ describe('environmentAccess', () => {
     const url = (address: AddressReachability, main: string) =>
       environmentAccess(main, { addresses: [server, address] }, false).url
     expect(url(web, 'https://shop.apps.example.com')).toBe('https://shop.example.com')
-    // A tunnel serves its hosts itself, whatever the proxy listens on.
-    for (const tunnel of [{ way_in: 'tunnel:office' }, { source: 'tunnel_host' }])
-      expect(url({ ...web, ...tunnel } as AddressReachability, 'http://shop.localho.st:8080')).toBe(
+    // What stands in front answers over HTTPS, whatever the proxy listens on.
+    for (const inFront of [
+      { way_in: 'tunnel:office' },
+      { source: 'tunnel_host' },
+      { way_in: 'cdn:cloudflare' },
+      { way_in: 'forwarded' },
+    ])
+      expect(url({ ...web, ...inFront } as AddressReachability, 'http://shop.localho.st:8080')).toBe(
         'https://shop.example.com'
       )
   })
