@@ -223,7 +223,9 @@ async fn ensure_service_network<'a>(
 }
 
 mod absent_removal;
-use absent_removal::{container_already_absent, remove_absent_service_volumes};
+use absent_removal::{
+    clear_volumes, container_already_absent, remove_absent_service_volumes, volumes_left,
+};
 mod attachments;
 pub(crate) use attachments::managed_networks;
 pub mod operation;
@@ -1380,10 +1382,10 @@ pub async fn start_service(
     path = "/agent/services/{name}",
     params(("name" = String, Path, description = "Service container name")),
     responses(
-        (status = 200, description = "Service removed, or it was already absent (its data volume cleared)", body = AgentResponse<String>),
+        (status = 200, description = "Service removed, or it was already absent; its data volume is cleared", body = AgentResponse<String>),
         (status = 409, description = "The container is absent and a create for this name is running; retry"),
         (status = 401, description = "Unauthorized"),
-        (status = 500, description = "Remove failed")
+        (status = 500, description = "Remove failed, or the container is gone and a data volume could not be removed; retry")
     ),
     security(("bearer_auth" = []))
 )]
@@ -1477,33 +1479,10 @@ pub async fn remove_service(
     // the previous member's `pg_autoctl.cfg` and masquerades as the old
     // identity, which deadlocks the monitor's view of the cluster.
     //
-    // Best-effort: a "volume in use" failure here usually means another
-    // container still mounts it (shouldn't happen, but harmless to log
-    // and continue).
-    for volume_name in volume_names {
-        match docker
-            .remove_volume(
-                &volume_name,
-                None::<bollard::query_parameters::RemoveVolumeOptions>,
-            )
-            .await
-        {
-            Ok(()) => {
-                tracing::info!(volume = %volume_name, "Service data volume removed");
-            }
-            Err(bollard::errors::Error::DockerResponseServerError {
-                status_code: 404, ..
-            }) => {
-                tracing::debug!(volume = %volume_name, "Service data volume already absent");
-            }
-            Err(e) => {
-                tracing::warn!(
-                    volume = %volume_name,
-                    "Failed to remove service data volume; cluster may inherit stale state on re-add: {}",
-                    e
-                );
-            }
-        }
+    // A volume that is still there fails the removal: the control plane then
+    // keeps the member, and the retry takes the absent path above.
+    if let Err(left) = clear_volumes(docker, &name, volume_names).await {
+        return volumes_left(&name, &left);
     }
 
     ok_response("removed".to_string()).into_response()
