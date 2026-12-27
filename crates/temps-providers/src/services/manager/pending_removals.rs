@@ -22,6 +22,11 @@
 //! (`next_member_ordinal`), so a container under that name on that node is
 //! always the removed member's, and a replacement, added or failed, never
 //! cancels the cleanup.
+//!
+//! An in-place restore removes the cluster the recorded member belonged to,
+//! monitor and data, and builds another. The transaction that writes the new
+//! members releases the service's records (`service_id` becomes `None`, as when
+//! the service is deleted): no monitor is left to ask about them.
 
 use chrono::{DateTime, Utc};
 use sea_orm::sea_query::{Expr, OnConflict};
@@ -34,7 +39,8 @@ use temps_providers_postgres::cluster_membership::MonitorDrop;
 use tracing::{info, warn};
 
 use super::cluster_members::{
-    confirm_failed_drop, ordinal_in_name, DropSteps, ForcedDrop, MemberDrop, MonitorListing,
+    confirm_failed_drop, ordinal_in_name, DropSteps, ForcedDrop, MemberDrop, MemberStepError,
+    MonitorListing,
 };
 use super::node_loss::{LOST_NODE_RECOVERY_HEARTBEAT_SECS, NODE_STATUS_OFFLINE};
 use crate::services::{ExternalServiceError, ExternalServiceManager, MEMBER_REMOVING_STATUS};
@@ -75,21 +81,17 @@ fn recovered_nodes(now: DateTime<Utc>) -> sea_orm::sea_query::SelectStatement {
         .to_owned()
 }
 
-/// The member rows that hold the container name of `orphan` on its node: what a
-/// removal by that name there would reach.
-fn holds_its_container_name(orphan: &orphaned_service_containers::Model) -> Condition {
-    Condition::all()
-        .add(service_members::Column::NodeId.eq(orphan.node_id))
-        .add(service_members::Column::ContainerName.eq(orphan.container_name.clone()))
-}
-
 /// The member rows that hold the name of recorded container `orphan`: under its
 /// container name on its node, or, in the service it belonged to, on any node
 /// under that name or the ordinal it ends in (the monitor's name for a member
 /// of an older cluster, `node-N`, comes from the ordinal).
 fn holds_the_name_of(orphan: &orphaned_service_containers::Model) -> Condition {
     let same_name = || service_members::Column::ContainerName.eq(orphan.container_name.clone());
-    let holders = Condition::any().add(holds_its_container_name(orphan));
+    let holders = Condition::any().add(
+        Condition::all()
+            .add(service_members::Column::NodeId.eq(orphan.node_id))
+            .add(same_name()),
+    );
     let Some(service_id) = orphan.service_id else {
         return holders;
     };
@@ -104,41 +106,25 @@ fn holds_the_name_of(orphan: &orphaned_service_containers::Model) -> Condition {
     )
 }
 
-/// The monitor of service `service_id`, if it was built after `orphan` was
-/// recorded. Only building the whole cluster writes a monitor's row, and an
-/// in-place restore or a retry removes the previous cluster first, so the
-/// monitor the recorded member was registered with is gone.
-fn monitor_built_since(
-    service_id: i32,
-    orphan: &orphaned_service_containers::Model,
-) -> sea_orm::Select<service_members::Entity> {
-    service_members::Entity::find()
-        .filter(service_members::Column::ServiceId.eq(service_id))
-        .filter(service_members::Column::Role.eq("monitor"))
-        .filter(service_members::Column::CreatedAt.gt(orphan.created_at))
-}
-
 /// Drop a member whose row is already gone and whose node is back. The
 /// monitor is read before anything is asked of it: the member runs again, so
 /// one it still lists is dropped as any running standby is, and never while
 /// it is the primary.
-pub(super) async fn drop_orphan(steps: &impl DropSteps) -> Result<(), String> {
+pub(super) async fn drop_orphan(steps: &impl DropSteps) -> Result<(), MemberStepError> {
     match steps.listing().await {
         MonitorListing::Absent => return Ok(()),
-        MonitorListing::Unreadable(reason) => return Err(reason),
-        MonitorListing::Primary => {
-            return Err(
-                "the monitor reports it as the primary: trigger a failover first".to_string(),
-            )
+        MonitorListing::Unreadable(reason) => {
+            return Err(MemberStepError::MonitorUnreadable { reason })
         }
+        MonitorListing::Primary => return Err(MemberStepError::StillPrimary),
         MonitorListing::Standby { .. } => {}
     }
     match steps.drop_member(MonitorDrop::Graceful).await {
         Ok(_) => Ok(()),
-        Err(failure) => confirm_failed_drop(steps, ForcedDrop::OnceStopped, failure)
-            .await
-            .map(|_| ())
-            .map_err(|failure| failure.to_string()),
+        Err(failure) => {
+            confirm_failed_drop(steps, ForcedDrop::OnceStopped, failure).await?;
+            Ok(())
+        }
     }
 }
 
@@ -177,9 +163,6 @@ impl ExternalServiceManager {
                 orphaned_service_containers::Column::ServiceId,
                 orphaned_service_containers::Column::Attempts,
                 orphaned_service_containers::Column::LastError,
-                // What [`monitor_built_since`] compares with: this member's
-                // cluster may have been built after the earlier record.
-                orphaned_service_containers::Column::CreatedAt,
                 orphaned_service_containers::Column::UpdatedAt,
             ])
             .to_owned(),
@@ -257,52 +240,34 @@ impl ExternalServiceManager {
     /// brought that member back too, perhaps as the primary by now. So the
     /// container and its data go only once the monitor is known not to list
     /// it (see [`Self::confirm_orphan_dropped`]).
-    ///
-    /// A cluster built again since the record has another monitor, which never
-    /// had this member: nothing is asked of it, whatever it lists under the
-    /// name. Only a member that holds the container name on this same node keeps
-    /// the container then.
     pub(crate) async fn remove_orphaned_container(
         &self,
         orphan: &orphaned_service_containers::Model,
-    ) -> Result<(), String> {
-        let unheld = |holders: Condition| async move {
-            self.name_is_unheld(orphan, holders)
-                .await
-                .map_err(|e| e.to_string())
-        };
-        if self.cluster_built_since(orphan).await? {
-            unheld(holds_its_container_name(orphan)).await?;
-        } else {
-            unheld(holds_the_name_of(orphan)).await?;
-            self.confirm_orphan_dropped(orphan)
-                .await
-                .map_err(|reason| {
-                    format!(
-                        "the failover monitor has not confirmed that it dropped '{}', so its \
-                         container and data are kept: {reason}",
-                        orphan.container_name
-                    )
-                })?;
-            unheld(holds_the_name_of(orphan)).await?;
-        }
+    ) -> Result<(), MemberStepError> {
+        self.orphans_name_is_free(Some(orphan)).await?;
+        self.confirm_orphan_dropped(orphan)
+            .await
+            .map_err(|source| MemberStepError::DropNotConfirmed {
+                container_name: orphan.container_name.clone(),
+                source: Box::new(source),
+            })?;
+        self.orphans_name_is_free(Some(orphan)).await?;
         super::cluster_members::within(
             super::cluster_members::MEMBER_CONTAINER_REMOVAL_TIMEOUT,
             "removing the orphaned container on its node",
             async {
                 self.get_remote_client(orphan.node_id)
-                    .await
-                    .map_err(|e| e.to_string())?
+                    .await?
                     .remove_service_and_data(&orphan.container_name)
-                    .await
-                    .map_err(|e| e.to_string())
+                    .await?;
+                Ok(())
             },
         )
         .await?;
         orphaned_service_containers::Entity::delete_by_id(orphan.id)
             .exec(self.db.as_ref())
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(ExternalServiceError::from)?;
         Ok(())
     }
 
@@ -312,39 +277,11 @@ impl ExternalServiceManager {
         &self,
         orphan: Option<&orphaned_service_containers::Model>,
     ) -> Result<(), ExternalServiceError> {
-        match orphan {
-            Some(orphan) => self.name_is_unheld(orphan, holds_the_name_of(orphan)).await,
-            None => Ok(()),
-        }
-    }
-
-    /// Whether the cluster `orphan` belonged to was built again since it was
-    /// recorded (see [`monitor_built_since`]).
-    async fn cluster_built_since(
-        &self,
-        orphan: &orphaned_service_containers::Model,
-    ) -> Result<bool, String> {
-        let Some(service_id) = orphan.service_id else {
-            return Ok(false);
+        let Some(orphan) = orphan else {
+            return Ok(());
         };
-        monitor_built_since(service_id, orphan)
-            .one(self.db.as_ref())
-            .await
-            .map(|monitor| monitor.is_some())
-            .map_err(|e| {
-                format!("could not read whether cluster {service_id} was built again: {e}")
-            })
-    }
-
-    /// `Err`, naming the member, while one of `holders` keeps `orphan` from
-    /// being removed.
-    async fn name_is_unheld(
-        &self,
-        orphan: &orphaned_service_containers::Model,
-        holders: Condition,
-    ) -> Result<(), ExternalServiceError> {
         let holder = service_members::Entity::find()
-            .filter(holders)
+            .filter(holds_the_name_of(orphan))
             .one(self.db.as_ref())
             .await?;
         match holder {
@@ -352,7 +289,9 @@ impl ExternalServiceManager {
             Some(holder) => Err(ExternalServiceError::InternalError {
                 reason: format!(
                     "member {} (status '{}') of service {} holds the name '{}'; the orphaned \
-                     container on node {} is kept until that member is gone",
+                     container on node {} is kept until that member is gone. If the cluster was \
+                     restored since, nothing uses the container: remove it on that node by hand \
+                     once its data is not needed",
                     holder.id,
                     holder.status,
                     holder.service_id,
@@ -365,19 +304,16 @@ impl ExternalServiceManager {
 
     /// Whether the monitor no longer lists the member `orphan` belonged to,
     /// dropping it if it still does. It is usually gone already, dropped when
-    /// it was removed. `Ok` too once the whole service was deleted, its
-    /// monitor with it.
+    /// it was removed. `Ok` too once the whole service was deleted, or its
+    /// cluster replaced by an in-place restore, the monitor with it.
     async fn confirm_orphan_dropped(
         &self,
         orphan: &orphaned_service_containers::Model,
-    ) -> Result<(), String> {
+    ) -> Result<(), MemberStepError> {
         let Some(service_id) = orphan.service_id else {
             return Ok(());
         };
-        let service = self
-            .get_service(service_id)
-            .await
-            .map_err(|e| e.to_string())?;
+        let service = self.get_service(service_id).await?;
         drop_orphan(&MemberDrop::of_orphan(self, &service, orphan)).await
     }
 
@@ -420,7 +356,8 @@ impl ExternalServiceManager {
                     );
                     outcome.containers_removed += 1;
                 }
-                Err(reason) => {
+                Err(error) => {
+                    let reason = error.to_string();
                     warn!(
                         node_id = orphan.node_id,
                         container = %orphan.container_name,
@@ -545,117 +482,33 @@ mod tests {
         assert_eq!(values.last(), Some(&sea_orm::Value::from(since)));
     }
 
-    /// The name of a container left on a lost node is a healthy member's on
-    /// another one, in a cluster not known to have been built again: what the
-    /// monitor lists under it is that member. Nothing is asked of the monitor,
-    /// and the container is kept.
+    /// A cluster restored in place names its members from the start again. The
+    /// name of a container left on a lost node is then a healthy member's on
+    /// another one, and what the monitor lists under it is that member: nothing
+    /// is asked of the monitor, and the container is kept.
     #[tokio::test]
-    async fn a_name_another_member_took_is_never_dropped() {
+    async fn a_name_a_restored_member_took_is_never_dropped() {
         let mut restored = service_member_model(9, 2, "replica");
         restored.container_name = "postgres-orders-2".to_string();
         restored.node_id = None;
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results([vec![], vec![restored]])
+                .append_query_results([vec![restored]])
                 .into_connection(),
         );
         let manager = mock_service_manager_with_db(db.clone());
         let reason = manager
             .remove_orphaned_container(&orphan(Some(7)))
             .await
-            .expect_err("kept");
+            .expect_err("kept")
+            .to_string();
         assert!(reason.contains("member 9"), "{reason}");
         assert!(reason.contains("on node 4 is kept"), "{reason}");
         drop(manager);
         let log = Arc::try_unwrap(db)
             .expect("database released")
             .into_transaction_log();
-        assert_eq!(
-            log.len(),
-            2,
-            "only the new monitor and the holder were looked up: {log:?}"
-        );
-    }
-
-    /// Built again since, a cluster has a new monitor that never had the
-    /// recorded member. One that holds the container name on that same node
-    /// still keeps the container: a removal there would reach it.
-    #[tokio::test]
-    async fn a_member_on_the_same_node_keeps_the_container_of_a_cluster_built_again() {
-        let mut holder = service_member_model(9, 2, "replica");
-        holder.container_name = "postgres-orders-2".to_string();
-        holder.node_id = Some(4);
-        let db = Arc::new(
-            MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results([vec![service_member_model(8, 0, "monitor")], vec![holder]])
-                .into_connection(),
-        );
-        let manager = mock_service_manager_with_db(db.clone());
-        let reason = manager
-            .remove_orphaned_container(&orphan(Some(7)))
-            .await
-            .expect_err("kept");
-        assert!(reason.contains("member 9"), "{reason}");
-        drop(manager);
-        let log = Arc::try_unwrap(db)
-            .expect("database released")
-            .into_transaction_log();
-        assert_eq!(log.len(), 2, "nothing else was read: {log:?}");
-        let holders = &log[1].statements()[0].sql;
-        assert!(
-            holders.contains("\"node_id\" = $1") && !holders.contains(" OR "),
-            "{holders}"
-        );
-    }
-
-    #[test]
-    fn only_a_monitor_newer_than_the_record_shows_a_cluster_built_again() {
-        let sql = monitor_built_since(7, &orphan(Some(7)))
-            .build(DatabaseBackend::Postgres)
-            .to_string();
-        for condition in [
-            r#""service_members"."service_id" = 7"#,
-            r#""service_members"."role" = 'monitor'"#,
-            r#""service_members"."created_at" > "#,
-        ] {
-            assert!(sql.contains(condition), "{sql}");
-        }
-        assert!(!sql.contains(" OR "), "{sql}");
-    }
-
-    /// A container recorded again under the same name dates from now: with the
-    /// earlier date, the monitor of the cluster it was just removed from would
-    /// pass for one built since.
-    #[tokio::test]
-    async fn a_container_recorded_again_dates_from_its_last_removal() {
-        let db = Arc::new(
-            MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results([vec![orphan(Some(7))]])
-                .append_exec_results([MockExecResult {
-                    last_insert_id: 0,
-                    rows_affected: 1,
-                }])
-                .into_connection(),
-        );
-        let manager = mock_service_manager_with_db(db.clone());
-        let mut member = service_member_model(8, 2, "replica");
-        member.node_id = Some(4);
-        manager
-            .delete_member_recording_its_container(&member)
-            .await
-            .expect("recorded");
-        drop(manager);
-        let log = Arc::try_unwrap(db)
-            .expect("database released")
-            .into_transaction_log();
-        assert!(
-            log.iter()
-                .flat_map(|transaction| transaction.statements())
-                .any(|statement| statement
-                    .sql
-                    .contains(r#""created_at" = "excluded"."created_at""#)),
-            "{log:?}"
-        );
+        assert_eq!(log.len(), 1, "only the holder was looked up: {log:?}");
     }
 
     #[test]

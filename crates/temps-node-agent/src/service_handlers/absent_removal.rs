@@ -23,6 +23,19 @@ pub(super) fn container_already_absent(error: &bollard::errors::Error) -> bool {
     )
 }
 
+/// A data volume Docker did not remove.
+#[derive(Debug, thiserror::Error)]
+#[error("'{volume}' ({source})")]
+pub(super) struct VolumeLeft {
+    volume: String,
+    source: bollard::errors::Error,
+}
+
+/// The data volumes that are still there after a service's removal, by name.
+#[derive(Debug, thiserror::Error)]
+#[error("{}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "))]
+pub(super) struct VolumesLeft(Vec<VolumeLeft>);
+
 /// Remove the data volumes of service `name`, whose container is gone. `Err`
 /// names the ones that are still there and why; a volume that was not there is
 /// none of them. Every volume is tried.
@@ -30,7 +43,7 @@ pub(super) async fn clear_volumes(
     docker: &bollard::Docker,
     name: &str,
     volume_names: std::collections::HashSet<String>,
-) -> Result<(), String> {
+) -> Result<(), VolumesLeft> {
     let mut left = Vec::new();
     for volume_name in volume_names {
         match docker
@@ -44,17 +57,20 @@ pub(super) async fn clear_volumes(
                 tracing::info!(service = %name, volume = %volume_name, "Service data volume removed");
             }
             Err(error) if container_already_absent(&error) => {}
-            Err(error) => {
-                tracing::error!(service = %name, volume = %volume_name, "Failed to remove a service's data volume: {}", error);
-                left.push(format!("'{volume_name}' ({error})"));
+            Err(source) => {
+                tracing::error!(service = %name, volume = %volume_name, "Failed to remove a service's data volume: {}", source);
+                left.push(VolumeLeft {
+                    volume: volume_name,
+                    source,
+                });
             }
         }
     }
     if left.is_empty() {
         Ok(())
     } else {
-        left.sort();
-        Err(left.join(", "))
+        left.sort_by(|a, b| a.volume.cmp(&b.volume));
+        Err(VolumesLeft(left))
     }
 }
 

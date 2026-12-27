@@ -74,11 +74,11 @@ impl DropSteps for Scripted {
         self.listing.clone()
     }
 
-    async fn stop_container(&self) -> Result<(), String> {
+    async fn stop_container(&self) -> Result<(), MemberStepError> {
         self.asked.lock().unwrap().push("stop");
         self.stops
             .then_some(())
-            .ok_or_else(|| "worker did not answer".to_string())
+            .ok_or_else(|| failed("worker did not answer").into())
     }
 
     async fn drop_member(&self, mode: MonitorDrop) -> Result<DroppedFromMonitor, DropFailure> {
@@ -285,7 +285,7 @@ async fn a_member_the_monitor_may_still_list_is_not_dropped() {
 #[tokio::test]
 async fn a_recorded_container_waits_for_the_monitor_too() {
     let steps = Scripted::listed_as(MonitorListing::Absent);
-    assert_eq!(drop_orphan(&steps).await, Ok(()));
+    assert!(drop_orphan(&steps).await.is_ok());
     assert_eq!(steps.asked(), ["read the monitor"]);
 
     for listing in [
@@ -298,7 +298,7 @@ async fn a_recorded_container_waits_for_the_monitor_too() {
     }
 
     let steps = Scripted::listed_as(MonitorListing::Standby { serving: true });
-    assert_eq!(drop_orphan(&steps).await, Ok(()));
+    assert!(drop_orphan(&steps).await.is_ok());
     assert_eq!(steps.asked(), ["read the monitor", "drop"]);
 
     let steps = Scripted {
@@ -1023,7 +1023,7 @@ async fn a_name_taken_during_the_clean_up_ends_it() {
         let failure = steps.drop_member(mode).await.unwrap_err();
         assert!(failure.to_string().contains("member 21"), "{failure}");
     }
-    let reason = steps.stop_container().await.unwrap_err();
+    let reason = steps.stop_container().await.unwrap_err().to_string();
     assert!(reason.contains("holds the name"), "{reason}");
     assert_eq!(
         cluster.worker.asked(),
@@ -1032,10 +1032,10 @@ async fn a_name_taken_during_the_clean_up_ends_it() {
     );
 }
 
-/// A cluster restored in place has a monitor of its own, which never had the
-/// member a removal left on a lost node, and may list a restored one elsewhere
-/// under its name. The container is removed from its node, and nothing is asked
-/// of the monitor.
+/// An in-place restore releases the containers its cluster's removed members left
+/// on lost nodes: their monitor is gone, and the new one may list a restored
+/// member elsewhere under the same name. The container is removed from its node,
+/// and nothing is asked of a monitor.
 #[tokio::test]
 async fn a_restored_clusters_leftover_is_removed_without_asking_its_monitor() {
     let cluster = Cluster::on_a_worker_answering(|_| DONE).await;
@@ -1043,15 +1043,15 @@ async fn a_restored_clusters_leftover_is_removed_without_asking_its_monitor() {
         id: 5,
         node_id: 3,
         container_name: cluster.member.container_name.clone(),
-        service_id: Some(7),
+        service_id: None,
         attempts: 1,
         last_error: None,
         created_at: Utc::now() - chrono::Duration::hours(1),
         updated_at: Utc::now(),
     };
     let mock = MockDatabase::new(DatabaseBackend::Postgres)
-        // The monitor built since, then no member under the name on that node.
-        .append_query_results([vec![cluster.monitor.clone()], vec![]]);
+        // No member under the name on that node, looked up twice.
+        .append_query_results([Vec::<service_members::Model>::new(), vec![]]);
     let db = Arc::new(
         cluster
             .client_reads(mock)

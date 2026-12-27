@@ -772,7 +772,8 @@ impl ExternalServiceManager {
     /// by that name, so no new member may take it while the cleanup is
     /// pending, whether that member's add succeeds or fails. The reservation
     /// and the member row's deletion commit together, so a concurrent add
-    /// sees one or the other.
+    /// sees one or the other. A record an in-place restore released from the
+    /// service (`precreate_cluster_members`) reserves its name all the same.
     pub(crate) async fn next_member_ordinal(
         &self,
         service_id: i32,
@@ -782,7 +783,11 @@ impl ExternalServiceManager {
         let used: std::collections::BTreeSet<i32> =
             existing_members.iter().map(|m| m.ordinal).collect();
         let reserved: HashSet<String> = orphaned_service_containers::Entity::find()
-            .filter(orphaned_service_containers::Column::ServiceId.eq(service_id))
+            .filter(
+                orphaned_service_containers::Column::ServiceId
+                    .eq(service_id)
+                    .or(orphaned_service_containers::Column::ServiceId.is_null()),
+            )
             .all(self.db.as_ref())
             .await?
             .into_iter()
@@ -2278,13 +2283,16 @@ pub(super) async fn within<T, F>(
     limit: std::time::Duration,
     what: &str,
     fut: F,
-) -> Result<T, String>
+) -> Result<T, MemberStepError>
 where
-    F: std::future::Future<Output = Result<T, String>>,
+    F: std::future::Future<Output = Result<T, MemberStepError>>,
 {
-    tokio::time::timeout(limit, fut)
-        .await
-        .unwrap_or_else(|_| Err(format!("{what} timed out after {}s", limit.as_secs())))
+    tokio::time::timeout(limit, fut).await.unwrap_or_else(|_| {
+        Err(MemberStepError::TimedOut {
+            step: what.to_string(),
+            seconds: limit.as_secs(),
+        })
+    })
 }
 
 /// The lowest ordinal (≥ 1; 0 is the monitor's) that no member holds and
@@ -2443,8 +2451,10 @@ pub(super) fn monitor_names(member: &service_members::Model) -> [String; 2] {
 
 mod removal_drop;
 mod removal_quorum;
+mod step_error;
 pub(super) use removal_drop::*;
 pub(super) use removal_quorum::*;
+pub(super) use step_error::MemberStepError;
 
 #[cfg(test)]
 mod tests;

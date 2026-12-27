@@ -184,7 +184,9 @@ pub(crate) trait DropSteps {
     fn listing(&self) -> impl std::future::Future<Output = MonitorListing> + Send;
     /// Stop the member's container and leave it, with its data, in place.
     /// `Ok` when nothing runs any more, a missing container included.
-    fn stop_container(&self) -> impl std::future::Future<Output = Result<(), String>> + Send;
+    fn stop_container(
+        &self,
+    ) -> impl std::future::Future<Output = Result<(), MemberStepError>> + Send;
     fn drop_member(
         &self,
         mode: MonitorDrop,
@@ -371,24 +373,21 @@ impl DropSteps for MemberDrop<'_> {
         )
     }
 
-    async fn stop_container(&self) -> Result<(), String> {
-        self.manager
-            .orphans_name_is_free(self.orphan)
-            .await
-            .map_err(|e| e.to_string())?;
+    async fn stop_container(&self) -> Result<(), MemberStepError> {
+        self.manager.orphans_name_is_free(self.orphan).await?;
         let stop = async {
             if let Some(node_id) = self.node_id {
-                return self
-                    .manager
+                self.manager
                     .get_remote_client(node_id)
-                    .await
-                    .map_err(|e| e.to_string())?
+                    .await?
                     .stop_service(self.container_name)
-                    .await
-                    .map_err(|e| e.to_string());
+                    .await?;
+                return Ok(());
             }
             let Some(docker) = self.manager.docker.get() else {
-                return Err("this server has no local Docker daemon".to_string());
+                return Err(MemberStepError::NoLocalDaemon {
+                    container_name: self.container_name.to_string(),
+                });
             };
             docker
                 .stop_container(
@@ -396,7 +395,10 @@ impl DropSteps for MemberDrop<'_> {
                     None::<bollard::query_parameters::StopContainerOptions>,
                 )
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|source| MemberStepError::Stop {
+                    container_name: self.container_name.to_string(),
+                    source,
+                })
         };
         let stopped = within(
             MEMBER_CONTAINER_REMOVAL_TIMEOUT,
@@ -684,11 +686,10 @@ impl ExternalServiceManager {
                 "removing the member's container on its worker",
                 async {
                     self.get_remote_client(node_id)
-                        .await
-                        .map_err(|e| e.to_string())?
+                        .await?
                         .remove_service_and_data(&member.container_name)
-                        .await
-                        .map_err(|e| e.to_string())
+                        .await?;
+                    Ok(())
                 },
             )
             .await;

@@ -1760,7 +1760,8 @@ async fn a_replacement_never_takes_the_name_of_a_container_awaiting_cleanup() {
     let error = manager
         .remove_orphaned_container(&record)
         .await
-        .expect_err("its agent does not answer here");
+        .expect_err("its agent does not answer here")
+        .to_string();
     assert!(
         !error.contains("holds the name"),
         "the cleanup goes for the old container, not stopped by the failed add: {error}"
@@ -1810,7 +1811,7 @@ fn the_lowest_free_ordinal_skips_names_awaiting_cleanup() {
 /// with an error naming it, instead of holding the request.
 #[tokio::test(start_paused = true)]
 async fn a_removal_step_that_never_answers_gives_up_at_its_bound() {
-    let never = std::future::pending::<Result<(), String>>();
+    let never = std::future::pending::<Result<(), MemberStepError>>();
     let error = super::within(
         std::time::Duration::from_secs(30),
         "removing the member's container on its worker",
@@ -1819,12 +1820,14 @@ async fn a_removal_step_that_never_answers_gives_up_at_its_bound() {
     .await
     .expect_err("never answers");
     assert_eq!(
-        error,
+        error.to_string(),
         "removing the member's container on its worker timed out after 30s"
     );
     assert_eq!(
-        super::within(std::time::Duration::from_secs(30), "x", async { Ok(7) }).await,
-        Ok(7)
+        super::within(std::time::Duration::from_secs(30), "x", async { Ok(7) })
+            .await
+            .ok(),
+        Some(7)
     );
 }
 

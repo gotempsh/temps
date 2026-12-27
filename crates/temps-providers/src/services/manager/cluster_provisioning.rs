@@ -17,7 +17,7 @@ use sea_orm::{
     Set, TransactionTrait,
 };
 use std::collections::{BTreeSet, HashMap};
-use temps_entities::{external_services, nodes, service_members};
+use temps_entities::{external_services, nodes, orphaned_service_containers, service_members};
 use tracing::{debug, error, info, warn};
 
 /// Whether a cluster member's container is ready: running, and healthy when
@@ -1849,7 +1849,10 @@ impl ExternalServiceManager {
 ///
 /// With `replace_existing` (an in-place restore rebuilding the cluster), the
 /// service's previous member rows are deleted in the same transaction, so
-/// the service never has no member layout on record.
+/// the service never has no member layout on record. The containers its
+/// removed members left on lost nodes are released from the service there too:
+/// the restore removed the monitor they were registered with, and the one it
+/// builds never had them.
 async fn precreate_cluster_members(
     db: &DatabaseConnection,
     service_id: i32,
@@ -1869,6 +1872,14 @@ async fn precreate_cluster_members(
     if replace_existing {
         service_members::Entity::delete_many()
             .filter(service_members::Column::ServiceId.eq(service_id))
+            .exec(&transaction)
+            .await?;
+        orphaned_service_containers::Entity::update_many()
+            .col_expr(
+                orphaned_service_containers::Column::ServiceId,
+                sea_orm::sea_query::Expr::value(Option::<i32>::None),
+            )
+            .filter(orphaned_service_containers::Column::ServiceId.eq(service_id))
             .exec(&transaction)
             .await?;
     }

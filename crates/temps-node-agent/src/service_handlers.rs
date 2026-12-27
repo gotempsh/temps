@@ -1483,7 +1483,7 @@ pub async fn remove_service(
     // above. Nothing is left to retry the removal of a deleted service with.
     let answer = match clear_volumes(docker, &name, volume_names).await {
         Ok(()) => removal::REMOVED.to_string(),
-        Err(left) => removal::removed_keeping_volumes(&left),
+        Err(left) => removal::removed_keeping_volumes(&left.to_string()),
     };
     ok_response(answer).into_response()
 }
