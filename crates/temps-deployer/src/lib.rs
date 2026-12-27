@@ -255,6 +255,13 @@ pub enum BuilderError {
     #[error("Image not found: {0}")]
     ImageNotFound(String),
 
+    #[error("Failed to import image '{image}': {source}")]
+    ImageArchive {
+        image: String,
+        #[source]
+        source: temps_docker_util::image_archive::ImageArchiveError,
+    },
+
     #[error("Other error: {0}")]
     Other(String),
 

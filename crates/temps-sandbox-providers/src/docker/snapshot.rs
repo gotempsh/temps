@@ -1028,8 +1028,8 @@ impl DockerSandboxProvider {
             };
 
             if !image_present {
-                // Load from the tarball. `docker load` imports all tags embedded
-                // in the tarball — the image will re-appear under `image_ref`.
+                // Load from the tarball, under `image_ref` whatever names the
+                // tarball carries.
                 tracing::info!(
                     image_ref = %image_ref,
                     path = %artifact.content_path.display(),
@@ -1076,53 +1076,17 @@ impl DockerSandboxProvider {
                         ),
                     }
                 })?;
-                let file_stream = futures::stream::try_unfold(file, |mut file| async move {
-                    use tokio::io::AsyncReadExt;
-                    let mut chunk = vec![0u8; 1024 * 1024];
-                    let read = file.read(&mut chunk).await?;
-                    if read == 0 {
-                        Ok::<Option<(bytes::Bytes, tokio::fs::File)>, std::io::Error>(None)
-                    } else {
-                        chunk.truncate(read);
-                        Ok::<Option<(bytes::Bytes, tokio::fs::File)>, std::io::Error>(Some((
-                            bytes::Bytes::from(chunk),
-                            file,
-                        )))
-                    }
-                });
-
-                let mut load_stream = self.docker.import_image_stream(
-                    bollard::query_parameters::ImportImageOptionsBuilder::new()
-                        .quiet(true)
-                        .build(),
-                    file_stream,
-                    None,
-                );
-
-                while let Some(result) = futures::StreamExt::next(&mut load_stream).await {
-                    match result {
-                        Ok(info) => {
-                            if let Some(ref detail) = info.error_detail {
-                                let msg = detail
-                                    .message
-                                    .as_deref()
-                                    .unwrap_or("unknown docker load error");
-                                return Err(AgentError::SandboxExecFailed {
-                                    run_id: config.run_id,
-                                    sandbox_id: String::new(),
-                                    reason: format!("snapshot: docker load error: {}", msg),
-                                });
-                            }
-                        }
-                        Err(e) => {
-                            return Err(AgentError::SandboxExecFailed {
-                                run_id: config.run_id,
-                                sandbox_id: String::new(),
-                                reason: format!("snapshot: docker load stream error: {}", e),
-                            });
-                        }
-                    }
-                }
+                temps_docker_util::image_archive::load_under_one_name(
+                    &self.docker,
+                    temps_docker_util::image_archive::file_stream(file),
+                    image_ref,
+                )
+                .await
+                .map_err(|error| AgentError::SandboxExecFailed {
+                    run_id: config.run_id,
+                    sandbox_id: String::new(),
+                    reason: format!("snapshot: {error}"),
+                })?;
 
                 self.docker
                     .inspect_image(expected_image_id)

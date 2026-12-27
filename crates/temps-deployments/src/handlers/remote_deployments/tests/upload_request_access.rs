@@ -661,6 +661,41 @@ impl temps_deployer::ImageBuilder for ImageStore {
     }
 }
 
+/// The uploader can correct an archive, and nobody but the operator can a
+/// daemon.
+#[test]
+fn a_refused_archive_is_the_uploaders_to_correct() {
+    use temps_deployer::BuilderError;
+    use temps_docker_util::image_archive::ImageArchiveError;
+
+    let refused = |source| BuilderError::ImageArchive {
+        image: "temps.internal/upload:immutable".to_string(),
+        source,
+    };
+    for (error, status, says) in [
+        (
+            refused(ImageArchiveError::SeveralImages),
+            StatusCode::BAD_REQUEST,
+            "more than one image",
+        ),
+        (
+            refused(ImageArchiveError::Stopped),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "stopped before",
+        ),
+        (
+            BuilderError::Other("no space left".to_string()),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "no space left",
+        ),
+    ] {
+        let problem = super::super::import_problem(error);
+        assert_eq!(problem.status_code, status);
+        let detail = problem.body["detail"].as_str().expect("a detail");
+        assert!(detail.contains(says), "{detail}");
+    }
+}
+
 /// Only an upload refused for a second person certainly has no deployment:
 /// after a database error the row may be there, and its image must be too.
 #[tokio::test]

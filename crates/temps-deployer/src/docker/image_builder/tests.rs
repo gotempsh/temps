@@ -17,6 +17,8 @@ use tempfile::TempDir;
 use tokio::fs;
 use tokio::time::{timeout, Duration};
 
+mod own_name;
+
 #[tokio::test]
 async fn local_context_stream_filters_ignored_files_and_preserves_exceptions() {
     let dir = tempfile::tempdir().unwrap();
@@ -803,7 +805,7 @@ async fn slow_image_archive_daemon(header_delay: Duration) -> Docker {
                         }
                     }
                     tokio::time::sleep(header_delay).await;
-                    b"{\"stream\":\"Loaded image: sha256:abc123\\n\"}\n"
+                    b"{\"stream\":\"Loaded image: temps.internal/app:immutable\\n\"}\n"
                 } else if path.contains("/get") {
                     tokio::time::sleep(header_delay).await;
                     b"image-archive-bytes"
@@ -833,15 +835,21 @@ async fn slow_image_archive_daemon(header_delay: Duration) -> Docker {
 #[tokio::test]
 async fn image_import_outlasts_the_default_client_timeout() {
     let docker = slow_image_archive_daemon(Duration::from_secs(2)).await;
-    let archive: ImageImportStream = Box::pin(futures::stream::once(async {
-        Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"image-archive-bytes"))
-    }));
+    let mut archive = tar::Builder::new(Vec::new());
+    let manifest = br#"[{"Config":"config.json","Layers":[]}]"#;
+    let mut header = tar::Header::new_gnu();
+    header.set_size(manifest.len() as u64);
+    archive
+        .append_data(&mut header, "manifest.json", manifest.as_slice())
+        .unwrap();
+    let archive = bytes::Bytes::from(archive.into_inner().unwrap());
+    let archive: ImageImportStream = Box::pin(futures::stream::once(async { Ok(archive) }));
 
     let image_id = import_stream_into_docker(&docker, archive, "temps.internal/app:immutable")
         .await
         .expect("a slow import must not hit the short client timeout");
 
-    assert_eq!(image_id, "sha256:abc123");
+    assert_eq!(image_id, "temps.internal/app:immutable");
 }
 
 /// The same limit applies to `GET /images/{name}/get`.
