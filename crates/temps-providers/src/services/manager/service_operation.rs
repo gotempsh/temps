@@ -30,7 +30,8 @@ use temps_providers_postgres::postgres_cluster_tls::{
 use temps_service_protocol::operation::{BackupTools, ClusterAuthStep, SwitchoverToken};
 use temps_service_protocol::{ServiceOperation, ServiceOperationCommand, ServiceOperationRefusal};
 
-use super::cluster_backup::build_walg_env;
+use super::archive_key::WALG_ENV_PATH;
+use super::cluster_backup::{build_walg_env, write_walg_env_script, WALG_ENV_VAR};
 use super::restored_databases::inventory_command;
 use crate::externalsvc::postgres_cluster::{
     AuthUpgradeStep, ClusterAuthSecrets, PostgresClusterService,
@@ -492,29 +493,21 @@ pub fn service_operation_command(
             let credentials = s3_credentials(destination);
             // `build_walg_env` quotes every value for the shell that sources
             // the file and refuses a line break, so no value can end its own
-            // line, the quoting or the heredoc.
+            // line or the quoting.
             let lines = build_walg_env(&credentials, walg_prefix, credentials.endpoint.as_deref())
                 .map_err(|reason| ServiceOperationRefusal::InvalidParameter {
                     operation: operation.name(),
                     parameter: "destination",
                     rule: format!("is not usable: {reason}"),
                 })?;
-            // chmod 0600: credentials. Written as root because the file may
-            // not exist yet and chown needs it; owned by postgres because the
-            // archiver and the backups run as that user. The new file takes
-            // the old one's place only once it is whole: a step that fails
-            // fails the operation and leaves the settings that were there.
-            shell(
-                format!(
-                    "set -e\numask 077\nnext=/var/lib/postgresql/walg.env.$$\n\
-                     trap 'rm -f \"$next\"' EXIT\n\
-                     cat > \"$next\" <<'WALG_ENV_EOF'\n{}\nWALG_ENV_EOF\n\
-                     chown postgres:postgres \"$next\"\n\
-                     chmod 0600 \"$next\"\n\
-                     mv -f \"$next\" /var/lib/postgresql/walg.env",
-                    lines.join("\n")
-                ),
-                None,
+            // As postgres, whose home directory it is: the archiver and the
+            // backups read the file as that user, and a lock file of root
+            // would shut them out. The contents go in the environment, which
+            // keeps the credentials off the command line.
+            command(
+                strings(["sh", "-c", &write_walg_env_script(WALG_ENV_PATH)]),
+                [(WALG_ENV_VAR.to_string(), lines.join("\n"))],
+                Some("postgres"),
             )
         }
         ServiceOperation::PushClusterBaseBackup {} => shell(

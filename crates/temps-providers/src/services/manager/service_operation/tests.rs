@@ -271,7 +271,7 @@ fn operations() -> Vec<(Value, BTreeMap<&'static str, Handling>)> {
 
 /// Text that would do something if a shell, psql, libpq or `docker exec`
 /// interpreted any of it.
-const PAYLOADS: [&str; 16] = [
+const PAYLOADS: [&str; 15] = [
     "$(touch pwned)",
     "`touch pwned`",
     "x'; touch pwned; '",
@@ -285,7 +285,6 @@ const PAYLOADS: [&str; 16] = [
     "-c",
     "--command=SELECT 1",
     "x\ntouch pwned",
-    "x\nWALG_ENV_EOF\ntouch pwned",
     "../../etc/passwd",
     "host=attacker.example sslmode=disable",
     "postgresql://attacker.example/postgres",
@@ -450,13 +449,11 @@ fn no_parameter_can_change_the_command_it_is_part_of() {
     }
 }
 
-/// The script that writes the settings file, without the container's path and
-/// owner, which this host does not have.
+/// The script that writes the settings file, without the container's path, which
+/// this host does not have.
 #[cfg(unix)]
 fn on_this_host(script: &str) -> String {
-    script
-        .replace("/var/lib/postgresql/", "./")
-        .replace("chown postgres:postgres", "true")
+    script.replace("/var/lib/postgresql/", "./")
 }
 
 /// A step that fails while the settings are written fails the operation, so
@@ -469,22 +466,35 @@ fn walg_settings_that_were_not_written_whole_change_nothing() {
         .into_iter()
         .find(|(wire, _)| wire["name"] == "write_walg_settings")
         .unwrap();
-    let script = on_this_host(&build(wire).unwrap().command[2]);
+    let built = build(wire).unwrap();
+    assert_eq!(
+        built.user,
+        Some("postgres"),
+        "root's lock file shuts it out"
+    );
+    let script = on_this_host(&built.command[2]);
+    assert!(
+        !script.contains("AWS_"),
+        "no credential on the command line"
+    );
     let run = |broken: Option<&str>| {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("walg.env"), "the older settings").unwrap();
         // Writes part of its output, then fails.
         let shadow = broken.map_or_else(String::new, |step| {
-            format!("{step}() {{ printf half; return 1; }}\n")
+            format!("{step}() {{ command printf half; return 1; }}\n")
         });
         let output = std::process::Command::new("sh")
             .current_dir(dir.path())
             .args(["-c", &format!("{shadow}{script}")])
+            .envs(built.environment.clone())
             .output()
             .unwrap();
         let left: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
+            // Everything that replaces the file locks this one.
+            .filter(|name| name != "walg.env.lock")
             .collect();
         assert_eq!(left, ["walg.env"], "no partial file stays behind");
         (
@@ -492,7 +502,7 @@ fn walg_settings_that_were_not_written_whole_change_nothing() {
             std::fs::read_to_string(dir.path().join("walg.env")).unwrap(),
         )
     };
-    for step in ["cat", "chmod", "mv"] {
+    for step in ["printf", "chmod", "mv"] {
         assert_eq!(
             run(Some(step)),
             (false, "the older settings".to_string()),
@@ -541,8 +551,9 @@ fn walg_settings_survive_the_shell_that_reads_them() {
                 .current_dir(dir.path())
                 .args([
                     "-c",
-                    &format!("{script}\n. ./walg.env\nprintf %s \"${variable}\""),
+                    &format!("({script})\n. ./walg.env\nprintf %s \"${variable}\""),
                 ])
+                .envs(built.environment.clone())
                 .output()
                 .unwrap();
             assert!(output.status.success(), "{path} {payload:?}: {output:?}");
