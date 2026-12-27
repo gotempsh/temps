@@ -20,6 +20,7 @@ use temps_core::EncryptionService;
 use temps_entities::{projects, registry_login_projects, registry_logins};
 use tracing::warn;
 
+use super::settings_copy::SettingsLogin;
 use crate::address::{registry_of_image, RegistryAddress};
 use crate::check::{CheckResult, CheckStatus};
 use crate::error::RegistryLoginError;
@@ -359,7 +360,7 @@ impl RegistryLoginService {
         let Some(registry) = registry_of_image(image) else {
             return Ok(None);
         };
-        self.follow_settings().await;
+        let waiting = self.follow_settings_or_wait().await;
         let enabled = || {
             registry_logins::Entity::find()
                 .filter(registry_logins::Column::Registry.eq(registry.as_str()))
@@ -383,6 +384,11 @@ impl RegistryLoginService {
                 .await
                 .map_err(RegistryLoginError::database("read"))?,
         };
+        // Nobody made a login for it on purpose, and the settings know better.
+        if let (Some(login), true) = (waiting, row.as_ref().is_none_or(|row| row.from_settings)) {
+            let registry_matches = login.registry() == registry;
+            return Ok(login.into_credentials().filter(|_| registry_matches));
+        }
         row.map(|row| self.credentials_of(row)).transpose()
     }
 
@@ -416,7 +422,7 @@ impl RegistryLoginService {
         &self,
         project_id: i32,
     ) -> Result<Vec<RegistryCredentials>, RegistryLoginError> {
-        self.follow_settings().await;
+        let waiting = self.follow_settings_or_wait().await;
         let enabled =
             || registry_logins::Entity::find().filter(registry_logins::Column::Enabled.eq(true));
         let own = enabled()
@@ -435,9 +441,10 @@ impl RegistryLoginService {
             .await
             .map_err(RegistryLoginError::database("read"))?;
         let mut registries = HashSet::new();
-        Ok(own
+        let mut credentials: Vec<_> = own
             .into_iter()
             .chain(shared)
+            .filter(|row| waiting.is_none() || !row.from_settings)
             .filter(|row| registries.insert(row.registry.clone()))
             .filter_map(|row| {
                 self.credentials_of(row)
@@ -450,7 +457,13 @@ impl RegistryLoginService {
                     })
                     .ok()
             })
-            .collect())
+            .collect();
+        credentials.extend(
+            waiting
+                .filter(|login| !registries.contains(login.registry()))
+                .and_then(SettingsLogin::into_credentials),
+        );
+        Ok(credentials)
     }
 
     fn credentials_of(

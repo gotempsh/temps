@@ -238,6 +238,19 @@ impl GateService {
         {
             return self.open_key(&row);
         }
+        // It has to last, and once the right key is back this one could not be
+        // read.
+        if temps_config::installation_key_is_doubted(self.db.as_ref(), &self.encryption)
+            .await
+            .map_err(db("reading whether the encryption key fits"))?
+        {
+            return Err(GateServiceError::Key {
+                operation: "made",
+                reason: "this server's encryption key does not open the secrets stored in the \
+                         database. Put the original encryption_key file back and restart"
+                    .into(),
+            });
+        }
         let key = gate::generate_signing_key()?;
         let sealed =
             self.encryption

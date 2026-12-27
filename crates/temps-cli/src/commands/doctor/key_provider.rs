@@ -98,9 +98,19 @@ pub(super) async fn check(
 /// Before the first is stored, the secrets show whether the key is the right one.
 fn none_stored(evidence: Result<KeyEvidence, DbErr>) -> CheckResult {
     match evidence {
-        Ok(KeyEvidence::OpensNone { columns }) => CheckResult::Warn(format!(
+        Ok(KeyEvidence::OpensNone { columns, .. }) => CheckResult::Warn(format!(
             "This server's encryption key opens none of the secrets in the database (tried in \
              {}). Put the original encryption_key file back",
+            columns.join(", ")
+        )),
+        Ok(KeyEvidence::OpensTooFew {
+            opened,
+            tried,
+            columns,
+        }) => CheckResult::Warn(format!(
+            "This server's encryption key opens only {opened} of the {tried} secrets it was tried \
+             on (not those in {}). Put the original encryption_key file back, or enter the \
+             secrets that do not open again",
             columns.join(", ")
         )),
         Ok(KeyEvidence::NothingStored | KeyEvidence::Opens) => CheckResult::Info(

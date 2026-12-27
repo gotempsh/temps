@@ -48,19 +48,12 @@ pub enum EnvVarEncryptionBackfillError {
     },
 
     #[error(
-        "Environment variables stored as plain text were left as they are: the server's \
-         encryption key does not open {} of {checked} values already encrypted in this database \
-         ({}). Encrypting with it could make readable values unreadable. Start the server with \
-         the encryption key those values were saved with, or save or delete them if that key is \
-         lost, then restart",
-        .unreadable.len(),
-        .unreadable.join(", ")
+        "Environment variables stored as plain text were left as they are: this server's \
+         encryption key was not seen to open what is already encrypted in the database. \
+         Encrypting with it could make readable values unreadable. Start the server with the \
+         encryption key the stored values were saved with"
     )]
-    KeyDoesNotOpenStoredValues {
-        checked: usize,
-        /// Table and row id of each sampled value the key did not open.
-        unreadable: Vec<String>,
-    },
+    KeyNotRecorded,
 }
 
 /// Why one variable was left as plain text. Never carries its value.
@@ -239,26 +232,22 @@ impl EnvVarEncryptionBackfill {
             })
     }
 
-    /// Refuse to write with a key that does not open what is already
-    /// encrypted: the rows are readable now and would no longer be once the
-    /// right key is back.
+    /// Refuse to write with a key that is not known to be the right one: the
+    /// rows are readable now and would no longer be once the right key is back.
     async fn check_key(&self) -> Result<(), EnvVarEncryptionBackfillError> {
-        let sample = temps_config::try_key_on_stored_values(
+        let recorded = temps_config::installation_key_is_recorded(
             self.db.as_ref(),
             self.encryption_service.as_ref(),
         )
         .await
         .map_err(|source| EnvVarEncryptionBackfillError::Database {
-            operation: "reading encrypted values to check the encryption key",
+            operation: "reading whether the encryption key is recorded",
             source,
         })?;
-        if sample.unreadable.is_empty() {
+        if recorded {
             Ok(())
         } else {
-            Err(EnvVarEncryptionBackfillError::KeyDoesNotOpenStoredValues {
-                checked: sample.checked,
-                unreadable: sample.unreadable,
-            })
+            Err(EnvVarEncryptionBackfillError::KeyNotRecorded)
         }
     }
 

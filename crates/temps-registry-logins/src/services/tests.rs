@@ -18,7 +18,10 @@ use temps_entities::{projects, registry_logins};
 use super::*;
 use crate::check::{CheckResult, CheckStatus, LoginChecker, LoginToCheck};
 use crate::error::RegistryLoginError;
-use crate::test_support::{config, database, logins, new_login, project, ScriptedChecker};
+use crate::test_support::{
+    config, database, database_before_the_first_start, encryption, logins, logins_with, new_login,
+    project, start_with, ScriptedChecker,
+};
 
 async fn user_of(logins: &RegistryLoginService, project_id: i32, image: &str) -> Option<String> {
     logins
@@ -708,6 +711,57 @@ async fn unreadable_settings_remove_nothing() {
         user_of(&logins, 1, "registry.example.com/a").await.unwrap(),
         "old"
     );
+}
+
+/// The wrong key file, and then the right one back. Images are pulled with the
+/// login meanwhile, and nothing is encrypted with the wrong key.
+#[tokio::test]
+async fn the_login_of_the_settings_is_used_as_it_is_while_the_key_does_not_fit() {
+    let Some(database) = database_before_the_first_start().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let sealed = encryption().encrypt_string("saved").unwrap();
+    database
+        .execute_sql(&format!(
+            "INSERT INTO s3_sources (name, bucket_name, access_key_id, secret_key, region, \
+             bucket_path, created_at, updated_at) \
+             VALUES ('s', 'b', '{sealed}', '{sealed}', 'r', '/', now(), now())"
+        ))
+        .await
+        .unwrap();
+    let old = old_login("registry.example.com", "old-pass");
+    write_settings(&db, old.clone()).await;
+
+    let wrong = Arc::new(temps_core::EncryptionService::new(&"1".repeat(64)).unwrap());
+    start_with(&database, wrong.clone()).await;
+    let logins = logins_with(db.clone(), wrong);
+    let found = logins.credentials_for(1, "registry.example.com/a").await;
+    assert_eq!(found.unwrap().unwrap().password.expose(), "old-pass");
+    assert_eq!(user_of(&logins, 1, "other.example.com/a").await, None);
+    let for_build = logins.credentials_for_project(1).await.unwrap();
+    assert_eq!(for_build.len(), 1);
+    assert_eq!(for_build[0].password.expose(), "old-pass");
+    let stored = registry_logins::Entity::find().all(db.as_ref()).await;
+    assert_eq!(stored.unwrap(), []);
+    assert_eq!(json(&settings(&db).await), json(&old));
+
+    // Turned off there, it is not used here either.
+    let off = DockerRegistrySettings {
+        enabled: false,
+        ..old.clone()
+    };
+    write_settings(&db, off).await;
+    assert_eq!(user_of(&logins, 1, "registry.example.com/a").await, None);
+    assert!(logins.credentials_for_project(1).await.unwrap().is_empty());
+    write_settings(&db, old).await;
+
+    start_with(&database, encryption()).await;
+    let logins = self::logins(db.clone());
+    let found = logins.credentials_for(1, "registry.example.com/a").await;
+    let found = found.unwrap().unwrap();
+    assert_eq!(found.password.expose(), "old-pass");
+    assert_ne!(found.login_id, 0, "it is stored encrypted now");
 }
 
 /// Someone made a login for the same registry on purpose.

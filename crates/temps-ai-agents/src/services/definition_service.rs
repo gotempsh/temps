@@ -13,12 +13,12 @@ use utoipa::ToSchema;
 use temps_entities::{project_mcp_definitions, project_skill_definitions};
 
 use super::legacy_encryption::{
-    self, check_key, count_row, is_sealed_without_marker, opens_a_stored_value, report_unreadable,
+    self, check_key, count_row, is_sealed_without_marker, report_unreadable,
     LegacyEncryptionSummary, Unreadable,
 };
 use crate::error::AgentError;
 
-pub(super) const ENCRYPTED_VALUE_PREFIX: &str = "temps-encrypted-v1:";
+const ENCRYPTED_VALUE_PREFIX: &str = "temps-encrypted-v1:";
 /// Named in the log when a stored value does not open.
 const TABLE: &str = "project_mcp_definitions";
 const MASKED_VALUE: &str = "***";
@@ -224,8 +224,8 @@ impl DefinitionService {
     /// What to store for the configuration `entered` in place of `stored`.
     ///
     /// Values entered next to one that is kept but does not open are refused
-    /// when the key opens nothing else either. It is then likely the wrong key,
-    /// and no single key would open the whole definition again.
+    /// unless the key is recorded as the installation's own. No single key might
+    /// open the whole definition again.
     async fn changed_config(
         &self,
         db: &impl ConnectionTrait,
@@ -246,13 +246,13 @@ impl DefinitionService {
         })?;
         if entered_any
             && !kept.is_empty()
-            && !opens_a_stored_value(db, &self.encryption_service).await?
+            && !temps_config::installation_key_is_recorded(db, &self.encryption_service).await?
         {
-            return Err(AgentError::EncryptionError {
+            return Err(AgentError::StoredValueUnreadable {
                 message: format!(
-                    "Nothing was saved: the server's encryption key opens none of the values \
-                     stored, so it may be the wrong one. Start the server with the key they were \
-                     encrypted with, or enter '{}' again too",
+                    "Nothing was saved: the server's encryption key was not seen to open what \
+                     is stored in the database. Start the server with the key the values were encrypted \
+                     with, or enter '{}' again too",
                     kept.join("', '")
                 ),
             });
@@ -990,7 +990,7 @@ impl DefinitionService {
             }
         })?;
         self.open(stored)
-            .map_err(|reason| AgentError::EncryptionError {
+            .map_err(|reason| AgentError::StoredValueUnreadable {
                 message: format!(
                     "The stored value '{field_path}' of MCP server '{slug}' {reason}. Enter it \
                      again, or start the server with the key it was encrypted with"

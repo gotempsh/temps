@@ -77,11 +77,10 @@ impl From<crate::services::env_var_service::EnvVarError> for Problem {
                     .detail(err.to_string())
                     .build()
             }
-            EnvVarError::DecryptionFailed { .. } => {
-                temps_core::error_builder::internal_server_error()
-                    .detail(err.to_string())
-                    .build()
-            }
+            EnvVarError::DecryptionFailed { .. } => temps_core::error_builder::conflict()
+                .title("Stored value cannot be read")
+                .detail(err.to_string())
+                .build(),
             EnvVarError::CannotDemoteSecret { .. } => temps_core::error_builder::bad_request()
                 .title("Secret cannot be converted back to a regular variable")
                 .detail(err.to_string())
@@ -260,8 +259,11 @@ impl From<crate::services::secret_service::SecretError> for Problem {
             SecretError::EnvironmentNotFound { .. } => temps_core::error_builder::not_found()
                 .detail(err.to_string())
                 .build(),
+            SecretError::DecryptionFailed { .. } => temps_core::error_builder::conflict()
+                .title("Stored value cannot be read")
+                .detail(err.to_string())
+                .build(),
             SecretError::EncryptionFailed { .. }
-            | SecretError::DecryptionFailed { .. }
             | SecretError::DatabaseConnection(_)
             | SecretError::Database(_) => temps_core::error_builder::internal_server_error()
                 .detail(err.to_string())
@@ -881,7 +883,7 @@ pub async fn get_resolved_environment_variables(
         (status = 200, description = "Regular manual or integration variable value", body = EnvironmentVariableValueResponse),
         (status = 403, description = "Marked secret values are write-only"),
         (status = 404, description = "Project, key, or integration not found"),
-        (status = 409, description = "Environment variable key is ambiguous"),
+        (status = 409, description = "Environment variable key is ambiguous, or its stored value does not open with the server's encryption key"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -1397,7 +1399,7 @@ pub async fn update_environment_variable(
         (status = 200, description = "Regular environment variable value", body = EnvironmentVariableValueResponse),
         (status = 403, description = "Marked secret values are write-only"),
         (status = 404, description = "Project or variable not found"),
-        (status = 409, description = "Environment variable key is ambiguous"),
+        (status = 409, description = "Environment variable key is ambiguous, or its stored value does not open with the server's encryption key"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -3166,6 +3168,23 @@ pub struct ApiDoc;
 mod tests {
     use super::*;
     use crate::handlers::granted_project::require_granted_project_write_authority_against;
+
+    /// Not a failure of the server: the caller can enter the value again.
+    #[test]
+    fn a_value_the_key_does_not_open_is_a_conflict() {
+        let variable = crate::services::env_var_service::EnvVarError::DecryptionFailed {
+            var_id: 5,
+            key: "API_TOKEN".to_string(),
+            reason: "the key does not open it".to_string(),
+        };
+        let secret = crate::services::secret_service::SecretError::DecryptionFailed {
+            secret_id: 7,
+            key: "API_TOKEN".to_string(),
+            reason: "the key does not open it".to_string(),
+        };
+        assert_eq!(Problem::from(variable).status_code, StatusCode::CONFLICT);
+        assert_eq!(Problem::from(secret).status_code, StatusCode::CONFLICT);
+    }
 
     /// An unreachable worker is a 409 the caller can retry; any other
     /// teardown failure is a 500 naming the environment.

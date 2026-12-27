@@ -9,6 +9,7 @@ pub mod disk_status;
 pub mod domain_ownership;
 pub mod enrollment_tokens;
 mod installation_key_check;
+mod installation_key_doubt;
 mod installation_secrets;
 pub mod key_provider_file;
 pub mod key_provider_wait;
@@ -24,7 +25,6 @@ pub mod public_ingress;
 mod retention;
 mod service;
 pub mod settings_guard;
-mod stored_value_sample;
 pub mod vault_key_provider;
 
 pub use app_settings::{
@@ -67,6 +67,9 @@ pub use disk_status::{
 };
 pub use enrollment_tokens::{EnrollmentError, EnrollmentTokenService, MintParams};
 pub use installation_key_check::{try_installation_key, KeyEvidence};
+pub use installation_key_doubt::{
+    installation_key_is_doubted, installation_key_is_recorded, InstallationKeyStatus,
+};
 pub use installation_secrets::{
     bootstrap_stateless_requested, inspect_installation_secrets_with, installation_key_source,
     resolve_installation_secrets, InspectedSecret, InstallationSecrets,
@@ -93,4 +96,3 @@ pub use service::{
     rebase_on_cloud_external_url, store_new_installation_rules, turn_on_awaited_second_factor_rule,
     NEW_INSTALLATION_SESSION_IDLE_MINUTES,
 };
-pub use stored_value_sample::{try_key_on_stored_values, SampledValues};

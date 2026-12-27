@@ -2144,6 +2144,12 @@ fn cluster_ca_problem(error: temps_config::cluster_ca::ClusterCaError, token: &s
             return refused;
         }
     }
+    if let temps_config::cluster_ca::ClusterCaError::KeyDoubted = &error {
+        return ErrorBuilder::new(StatusCode::CONFLICT)
+            .title("Encryption Key Does Not Fit")
+            .detail(format!("The {token} was not created. {error}."))
+            .build();
+    }
     error!(%error, "Failed to initialize the cluster CA before creating the {token}");
     ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
         .title("Cluster CA Initialization Failed")

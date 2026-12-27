@@ -2136,6 +2136,11 @@ async fn register_node_inner(
         .await
         .map_err(|e| {
             error!("Failed to provision cluster CA: {}", e);
+            if matches!(e, temps_config::cluster_ca::ClusterCaError::KeyDoubted) {
+                return problemdetails::new(StatusCode::CONFLICT)
+                    .with_title("Encryption Key Does Not Fit")
+                    .with_detail(format!("The node was not registered. {e}."));
+            }
             problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .with_title("Internal Server Error")
                 .with_detail("Failed to provision the cluster certificate authority")

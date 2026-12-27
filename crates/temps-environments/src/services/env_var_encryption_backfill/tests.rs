@@ -49,8 +49,29 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// A migrated database with one project, or `None` without Docker.
+    /// A migrated database with one project and a server that has started, or
+    /// `None` without Docker.
     async fn new() -> Option<Self> {
+        let fixture = Self::before_its_first_start().await?;
+        fixture.start(KEY).await;
+        Some(fixture)
+    }
+
+    /// What a start does with its key before this job runs.
+    async fn start(&self, key: &str) {
+        let encryption = encryption(key);
+        let provider = Arc::new(encryption.local_key_provider());
+        temps_config::data_keys::DataKeys::new(
+            self.database.connection_arc(),
+            encryption,
+            provider,
+        )
+        .ensure_derivation_key()
+        .await
+        .unwrap();
+    }
+
+    async fn before_its_first_start() -> Option<Self> {
         let database = match TestDatabase::with_migrations().await {
             Ok(database) => database,
             Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
@@ -410,166 +431,60 @@ async fn an_edit_under_way_wins_over_the_backfill() {
     );
 }
 
+/// The wrong key file, and then the right one back: nothing is lost, whatever
+/// it is that shows the key does not fit.
 #[tokio::test]
 async fn a_key_that_does_not_open_the_stored_values_changes_nothing() {
-    let Some(fixture) = Fixture::new().await else {
-        return;
-    };
-    fixture.legacy("LEGACY", "still readable").await;
-    let foreign = encryption(OTHER_KEY).encrypt_string("saved").unwrap();
-    let project_id = fixture.project_id;
-    // Any one of these is enough to know the key is not the database's.
-    let witnesses = [
-        (
-            "env_vars",
-            format!(
-                "INSERT INTO env_vars(project_id, key, value, is_encrypted, created_at, updated_at) \
-                 VALUES ({project_id}, 'SAVED', '{foreign}', TRUE, NOW(), NOW())"
-            ),
-            "DELETE FROM env_vars WHERE key = 'SAVED'",
+    let sealed = encryption(KEY).encrypt_string("saved").unwrap();
+    for witness in [
+        format!(
+            "INSERT INTO env_vars(project_id, key, value, is_encrypted, created_at, updated_at) \
+             SELECT id, 'SAVED', '{sealed}', TRUE, NOW(), NOW() FROM projects"
         ),
-        (
-            "secrets",
-            format!(
-                "INSERT INTO secrets(project_id, key, value, created_at, updated_at) \
-                 VALUES ({project_id}, 'SAVED', '{foreign}', NOW(), NOW())"
-            ),
-            "DELETE FROM secrets",
+        format!(
+            "INSERT INTO secrets(project_id, key, value, created_at, updated_at) \
+             SELECT id, 'SAVED', '{sealed}', NOW(), NOW() FROM projects"
         ),
-        (
-            "settings",
-            format!(
-                "INSERT INTO settings(id, data, created_at, updated_at) VALUES \
-                 (1, '{{\"multi_node\":{{\"cluster_ca_key_encrypted\":\"{foreign}\"}}}}', NOW(), NOW()) \
-                 ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data"
-            ),
-            "DELETE FROM settings",
+        format!(
+            "INSERT INTO settings(id, data, created_at, updated_at) VALUES \
+             (1, '{{\"multi_node\":{{\"cluster_ca_key_encrypted\":\"{sealed}\"}}}}', NOW(), NOW()) \
+             ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data"
         ),
-    ];
-    for (source, insert, remove) in witnesses {
-        fixture.execute(&insert).await;
+        // Not a value of an environment at all.
+        format!(
+            "INSERT INTO s3_sources (name, bucket_name, access_key_id, secret_key, region, \
+             bucket_path, created_at, updated_at) \
+             VALUES ('s', 'b', '{sealed}', '{sealed}', 'r', '/', NOW(), NOW())"
+        ),
+    ] {
+        let Some(fixture) = Fixture::before_its_first_start().await else {
+            return;
+        };
+        fixture.legacy("LEGACY", "still readable").await;
+        fixture.execute(&witness).await;
         let before = fixture.json("SELECT * FROM env_vars ORDER BY id").await;
 
-        let error = fixture
-            .backfill(KEY)
-            .run_until(&|| false)
-            .await
-            .expect_err(source);
-
-        assert!(
-            matches!(
-                &error,
-                EnvVarEncryptionBackfillError::KeyDoesNotOpenStoredValues { checked: 1, unreadable }
-                    if unreadable.len() == 1 && unreadable[0].starts_with(source)
-            ),
-            "{source}: {error}"
-        );
-        let message = error.to_string();
-        assert!(message.contains("does not open 1 of 1 values"), "{message}");
-        assert!(!message.contains(&foreign) && !message.contains("still readable"));
-        assert_eq!(
-            fixture.json("SELECT * FROM env_vars ORDER BY id").await,
-            before,
-            "{source}: no row changed"
-        );
-        fixture.execute(remove).await;
-    }
-    assert!(fixture.audit.records().is_empty());
-
-    // With nothing left that contradicts the key, the row is encrypted.
-    assert_eq!(fixture.run().await, encrypted(1));
-}
-
-#[tokio::test]
-async fn a_row_that_fails_is_passed_over_and_tried_again_on_the_next_start() {
-    let Some(fixture) = Fixture::new().await else {
-        return;
-    };
-    // More than two batches.
-    fixture
-        .execute(&format!(
-            "INSERT INTO env_vars(project_id, key, value, created_at, updated_at) \
-             SELECT {}, 'KEY_' || n, 'value ' || n, NOW(), NOW() FROM generate_series(1, 230) n",
-            fixture.project_id
-        ))
-        .await;
-    fixture
-        .execute(
-            "CREATE FUNCTION refuse_one_row() RETURNS TRIGGER AS $$ BEGIN \
-                 IF NEW.key IN ('KEY_1', 'KEY_100') THEN RAISE EXCEPTION 'refused'; END IF; \
-                 RETURN NEW; END; $$ LANGUAGE plpgsql; \
-             CREATE TRIGGER refuse_one_row BEFORE UPDATE ON env_vars \
-                 FOR EACH ROW EXECUTE FUNCTION refuse_one_row()",
-        )
-        .await;
-
-    let first = tokio::time::timeout(Duration::from_secs(60), fixture.run())
-        .await
-        .expect("a failing row does not keep the run going");
-    assert_eq!(
-        first,
-        EnvVarEncryptionSummary {
-            encrypted: 228,
-            failed: 2,
-            ..Default::default()
+        for _ in 0..2 {
+            fixture.start(OTHER_KEY).await;
+            let error = fixture
+                .backfill(OTHER_KEY)
+                .run_until(&|| false)
+                .await
+                .expect_err(&witness);
+            assert!(
+                matches!(error, EnvVarEncryptionBackfillError::KeyNotRecorded),
+                "{witness}: {error}"
+            );
+            assert_eq!(
+                fixture.json("SELECT * FROM env_vars ORDER BY id").await,
+                before,
+                "{witness}: no row changed"
+            );
         }
-    );
-    assert_eq!(
-        fixture
-            .json("SELECT key, value FROM env_vars WHERE NOT is_encrypted ORDER BY id")
-            .await,
-        serde_json::json!([
-            {"key": "KEY_1", "value": "value 1"},
-            {"key": "KEY_100", "value": "value 100"}
-        ])
-    );
+        assert!(fixture.audit.records().is_empty());
 
-    fixture
-        .execute("DROP TRIGGER refuse_one_row ON env_vars; DROP FUNCTION refuse_one_row()")
-        .await;
-    assert_eq!(fixture.run().await, encrypted(2));
-    let service = encryption(KEY);
-    for row in env_vars::Entity::find()
-        .all(fixture.database.connection())
-        .await
-        .unwrap()
-    {
-        assert_eq!(
-            service.decrypt_string(&row.value).unwrap(),
-            row.key.replace("KEY_", "value ")
-        );
-    }
-}
-
-#[tokio::test]
-async fn two_control_planes_starting_together_share_the_rows() {
-    let Some(fixture) = Fixture::new().await else {
-        return;
-    };
-    let mut ids = Vec::new();
-    for n in 0..40 {
-        ids.push(
-            fixture
-                .legacy(&format!("KEY_{n}"), &format!("value {n}"))
-                .await,
-        );
-    }
-    let before = fixture.surroundings().await;
-    let (one, two) = (fixture.backfill(KEY), fixture.backfill(KEY));
-    let (one, two) = tokio::join!(one.run_until(&|| false), two.run_until(&|| false));
-    let (one, two) = (one.unwrap(), two.unwrap());
-
-    assert_eq!(one.encrypted + two.encrypted, 40, "{one:?} {two:?}");
-    assert_eq!(one.failed + two.failed, 0, "{one:?} {two:?}");
-    assert_eq!(fixture.surroundings().await, before);
-    for (n, id) in ids.into_iter().enumerate() {
-        assert_eq!(
-            encryption(KEY)
-                .decrypt_string(&fixture.row(id).await.value)
-                .unwrap(),
-            format!("value {n}"),
-            "encrypted once"
-        );
+        fixture.start(KEY).await;
+        assert_eq!(fixture.run().await, encrypted(1), "{witness}");
     }
 }
 

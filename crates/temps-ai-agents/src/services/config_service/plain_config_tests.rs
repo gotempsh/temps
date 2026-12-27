@@ -4,6 +4,7 @@
 //! The start-up run that encrypts agent configuration saved as plain text.
 
 use super::*;
+use crate::services::legacy_encryption::start_with;
 use serde_json::{json, Value};
 use temps_core::EncryptionService;
 use temps_test_utils::TestDatabase;
@@ -74,11 +75,12 @@ async fn stored(db: &TestDatabase, id: i32) -> (Option<Value>, Option<Value>) {
     (agent.mcp_servers_config, agent.tools_config)
 }
 
-/// With the wrong key the run changes neither what is encrypted nor what is
+/// With another key the run changes neither what is encrypted nor what is
 /// plain text; with the right one it encrypts the plain text only.
 #[tokio::test]
 async fn only_plain_text_is_encrypted_and_only_with_the_right_key() {
     let Some(db) = database().await else { return };
+    start_with(&db.connection_arc(), &key("right")).await;
     let right = AgentConfigService::new(db.connection_arc(), key("right"));
     let seal = |service: &AgentConfigService, value: Value| {
         service
@@ -91,10 +93,7 @@ async fn only_plain_text_is_encrypted_and_only_with_the_right_key() {
     let mixed = (seal(&wrong, json!({ "lost": {} })), Some(tools.clone()));
     let (first, second) = two_agents(&db, sealed.clone(), mixed.clone()).await;
 
-    // The second agent has a value this key opens, so ask with a third key.
-    let refused = AgentConfigService::new(db.connection_arc(), key("neither"))
-        .encrypt_legacy_inline_configs()
-        .await;
+    let refused = wrong.encrypt_legacy_inline_configs().await;
     assert!(
         matches!(refused, Err(AgentError::EncryptionError { .. })),
         "{refused:?}"
@@ -135,8 +134,8 @@ async fn a_value_that_does_not_open_is_no_error() {
     assert_eq!(stored(&db, first).await, (sealed, None));
 }
 
-/// The address of an MCP server can be the only encrypted value there is. This
-/// run is the first at a start, so it must ask that one too.
+/// The address of an MCP server can be the only encrypted value there is. It
+/// shows that the key is wrong, and nothing is lost once the right one is back.
 #[tokio::test]
 async fn an_encrypted_mcp_address_tells_that_the_key_is_wrong() {
     let Some(db) = database().await else { return };
@@ -156,15 +155,20 @@ async fn an_encrypted_mcp_address_tells_that_the_key_is_wrong() {
     .await
     .unwrap();
 
-    let refused = AgentConfigService::new(db.connection_arc(), key("wrong"))
-        .encrypt_legacy_inline_configs()
-        .await;
-    assert!(
-        matches!(refused, Err(AgentError::EncryptionError { .. })),
-        "{refused:?}"
-    );
-    assert_eq!(stored(&db, agent).await, (None, Some(tools)));
+    // More than one start with it changes nothing either.
+    for _ in 0..2 {
+        start_with(&db.connection_arc(), &key("wrong")).await;
+        let refused = AgentConfigService::new(db.connection_arc(), key("wrong"))
+            .encrypt_legacy_inline_configs()
+            .await;
+        assert!(
+            matches!(refused, Err(AgentError::EncryptionError { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(stored(&db, agent).await, (None, Some(tools.clone())));
+    }
 
+    start_with(&db.connection_arc(), &key("right")).await;
     let summary = AgentConfigService::new(db.connection_arc(), key("right"))
         .encrypt_legacy_inline_configs()
         .await
