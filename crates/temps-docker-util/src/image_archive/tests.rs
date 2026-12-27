@@ -401,6 +401,86 @@ async fn links_are_limited() {
     ));
 }
 
+/// The tar reader holds these records in memory, and compressed they are small.
+#[tokio::test]
+async fn the_headers_of_an_entry_are_limited() {
+    let record = |kind: tar::EntryType, content: &[u8]| {
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(kind);
+        header.set_path("record").unwrap();
+        header.set_size(content.len() as u64);
+        header.set_cksum();
+        let mut archive = tar::Builder::new(Vec::new());
+        archive.append(&header, content).unwrap();
+        let mut bytes = archive.into_inner().unwrap();
+        bytes.truncate(bytes.len() - 1024);
+        bytes
+    };
+    let image = docker_archive(json!([{"Config": "c"}])).bytes();
+    let large = vec![b'a'; MAX_METADATA_BYTES as usize + 1];
+    for kind in [
+        tar::EntryType::GNULongName,
+        tar::EntryType::GNULongLink,
+        tar::EntryType::XHeader,
+    ] {
+        let read = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = read.clone();
+        let archive = [record(kind, &large), vec![0; 20_000_000]].concat();
+        let source: ArchiveStream = Box::pin(stream(archive).inspect(move |chunk| {
+            counter.fetch_add(
+                chunk.as_ref().unwrap().len(),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        }));
+        let (stream, outcome) = under_one_name(source, NAME).unwrap().into_parts();
+        assert!(stream.collect::<Vec<_>>().await.last().unwrap().is_err());
+        let error = outcome.error().unwrap();
+        assert!(
+            matches!(error, ImageArchiveError::HeadersTooLarge),
+            "{error:?}"
+        );
+        assert!(error.is_the_archives_fault());
+        let read = read.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(read < 5 * 1024 * 1024, "{read} bytes were read");
+    }
+
+    // What an archive needs of them still works, for any number of entries.
+    let comment = format!("900000 comment={}\n", "x".repeat(900_000 - 16));
+    assert_eq!(comment.len(), 900_000);
+    let records = record(tar::EntryType::XHeader, comment.as_bytes());
+    let mut file = Archive::default().file("layer.tar", "layer").bytes();
+    file.truncate(file.len() - 1024);
+    let mut archive = Vec::new();
+    for _ in 0..8 {
+        archive.extend_from_slice(&records);
+        archive.extend_from_slice(&file);
+    }
+    let (_, error) = renamed([archive, image].concat()).await;
+    assert!(error.is_none(), "{error:?}");
+}
+
+#[tokio::test]
+async fn paths_are_limited() {
+    let long = |length: usize| {
+        let mut archive = tar::Builder::new(Vec::new());
+        for (path, content) in [
+            ("x/".repeat(length / 2), &b"layer"[..]),
+            ("manifest.json".to_string(), br#"[{"Config":"c"}]"#),
+        ] {
+            let path = path.trim_end_matches('/');
+            let mut header = tar::Header::new_gnu();
+            header.set_size(content.len() as u64);
+            archive.append_data(&mut header, path, content).unwrap();
+        }
+        archive.into_inner().unwrap()
+    };
+    assert!(renamed(long(MAX_PATH_BYTES)).await.1.is_none());
+    assert!(matches!(
+        refusal_of_bytes(long(MAX_PATH_BYTES + 2)).await,
+        ImageArchiveError::Path { .. }
+    ));
+}
+
 #[tokio::test]
 async fn compressed_archives_are_read_and_unknown_ones_refused() {
     let archive = docker_archive(json!([{"Config": "c", "RepoTags": ["node:22"]}])).bytes();

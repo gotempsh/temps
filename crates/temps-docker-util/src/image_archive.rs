@@ -22,8 +22,8 @@
 //! the image. Docker takes no names from it.
 //!
 //! The archive is a stream on both sides. What is held in memory is the
-//! metadata, limited to [`MAX_METADATA_BYTES`], a few chunks, and the
-//! decompressor's window.
+//! metadata and the headers of an entry, limited to [`MAX_METADATA_BYTES`]
+//! each, a few chunks, and the decompressor's window.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
@@ -43,12 +43,16 @@ use crate::image_reference::{canonical_image_reference, ImageReference, ImageRef
 /// A tar archive on its way to or from Docker.
 pub type ArchiveStream = Pin<Box<dyn Stream<Item = io::Result<Bytes>> + Send>>;
 
-/// Largest `manifest.json` or `index.json`. One image needs a few kilobytes.
+/// Largest `manifest.json` or `index.json`, and most that may come between
+/// the contents of two files. One image needs a few kilobytes.
 pub const MAX_METADATA_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Most links in one archive. Each is remembered until the end; Docker wrote
 /// at most one per layer, and an image has at most 127.
 const MAX_LINKS: usize = 4096;
+
+/// Longest path of an entry or a link, as in Linux.
+const MAX_PATH_BYTES: usize = 4096;
 
 /// Largest zstd window, as a power of two (32 MiB). Every level up to 19 stays
 /// below it.
@@ -103,6 +107,8 @@ pub enum ImageArchiveError {
         "'{path}' in the image archive is {size} bytes, more than the {MAX_METADATA_BYTES} allowed"
     )]
     MetadataTooLarge { path: &'static str, size: u64 },
+    #[error("an entry of the image archive has more than {MAX_METADATA_BYTES} bytes of headers")]
+    HeadersTooLarge,
     #[error("'{path}' in the image archive cannot be read: {source}")]
     Metadata {
         path: &'static str,
@@ -155,6 +161,7 @@ impl ImageArchiveError {
             | Self::TooManyLinks
             | Self::Repeated { .. }
             | Self::MetadataTooLarge { .. }
+            | Self::HeadersTooLarge
             | Self::Metadata { .. }
             | Self::SeveralImages
             | Self::NoImage => true,
@@ -358,6 +365,32 @@ impl<R: Read> Read for Watched<R> {
     }
 }
 
+/// Limits what is read between the contents of two files. The tar reader keeps
+/// long names and extended headers in memory, whatever their size, before it
+/// hands out the entry they belong to.
+struct Limited<R> {
+    source: R,
+    /// What may still be read; `None` while the content of a file is copied.
+    left: Rc<Cell<Option<u64>>>,
+}
+
+impl<R: Read> Read for Limited<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let Some(left) = self.left.get() else {
+            return self.source.read(buffer);
+        };
+        if left == 0 && !buffer.is_empty() {
+            return Err(io::Error::other("the headers are too large"));
+        }
+        let most = usize::try_from(left)
+            .unwrap_or(usize::MAX)
+            .min(buffer.len());
+        let read = self.source.read(&mut buffer[..most])?;
+        self.left.set(Some(left - read as u64));
+        Ok(read)
+    }
+}
+
 /// Passes nothing on once the archive is refused: the tar writer completes the
 /// archive when it is dropped, and Docker would load what is there.
 struct UntilRefused<W> {
@@ -399,7 +432,11 @@ fn rename(
         ImageArchiveError::Unreadable(error) => read_error(error),
         other => other,
     })?;
-    let mut original = tar::Archive::new(source);
+    let left = Rc::new(Cell::new(None));
+    let mut original = tar::Archive::new(Limited {
+        source,
+        left: left.clone(),
+    });
     let refused = Rc::new(Cell::new(false));
     let target = UntilRefused {
         target,
@@ -412,7 +449,7 @@ fn rename(
         oci_index: false,
     };
     let copied = renamed
-        .copy_all(&mut original, name, &read_error)
+        .copy_all(&mut original, &left, name, &read_error)
         .and_then(|()| {
             // Whoever sends the original waits for all of it to be read, and
             // the checksum of a compressed one is at its end.
@@ -467,11 +504,24 @@ impl<W: Write> Renamed<W> {
     fn copy_all<R: Read>(
         &mut self,
         original: &mut tar::Archive<R>,
+        left: &Cell<Option<u64>>,
         name: &ImageName,
         read_error: &impl Fn(io::Error) -> ImageArchiveError,
     ) -> Result<(), ImageArchiveError> {
-        for entry in original.entries().map_err(read_error)? {
-            self.copy(entry.map_err(read_error)?, name, read_error)?;
+        let mut entries = original.entries().map_err(read_error)?;
+        loop {
+            left.set(Some(MAX_METADATA_BYTES));
+            let entry = entries.next().transpose();
+            let used_up = left.replace(None) == Some(0);
+            let entry = entry.map_err(|error| {
+                if used_up {
+                    ImageArchiveError::HeadersTooLarge
+                } else {
+                    read_error(error)
+                }
+            })?;
+            let Some(entry) = entry else { break };
+            self.copy(entry, name, read_error)?;
         }
         if self.docker_manifest || self.oci_index {
             Ok(())
@@ -650,7 +700,7 @@ fn plain_path(path: &[u8], base: &str) -> Result<String, ImageArchiveError> {
             .to_string(),
     };
     let path = std::str::from_utf8(path).map_err(|_| refused())?;
-    if path.chars().any(char::is_control) {
+    if path.len() > MAX_PATH_BYTES || path.chars().any(char::is_control) {
         return Err(refused());
     }
     let mut parts: Vec<&str> = base.split('/').filter(|part| !part.is_empty()).collect();

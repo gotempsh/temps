@@ -10,14 +10,19 @@ use sha2::{Digest, Sha256};
 
 /// The daemon to test with, and its architecture.
 async fn daemon() -> Option<(Docker, String)> {
-    let docker = Docker::connect_with_defaults().ok()?;
-    match docker.version().await {
-        Ok(version) => Some((docker, version.arch.unwrap_or_else(|| "amd64".to_string()))),
+    let docker = match Docker::connect_with_defaults() {
+        Ok(docker) => docker,
         Err(error) => {
             println!("Docker is not available, skipping: {error}");
-            None
+            return None;
         }
+    };
+    if let Err(error) = docker.ping().await {
+        println!("Docker is not available, skipping: {error}");
+        return None;
     }
+    let version = docker.version().await.expect("the daemon's version");
+    Some((docker, version.arch.unwrap_or_else(|| "amd64".to_string())))
 }
 
 fn add(archive: &mut tar::Builder<Vec<u8>>, path: &str, content: &[u8]) {

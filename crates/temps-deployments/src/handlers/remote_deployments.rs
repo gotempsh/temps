@@ -1036,15 +1036,17 @@ fn import_problem(error: temps_deployer::BuilderError) -> Problem {
     if let temps_deployer::BuilderError::ImageArchive { source, .. } = &error {
         if source.is_the_archives_fault() {
             warn!(%error, "Refused an uploaded image archive");
-            return problemdetails::new(StatusCode::BAD_REQUEST)
-                .with_title("Image Archive Not Supported")
-                .with_detail(source.to_string());
+            return temps_core::error_builder::bad_request()
+                .title("Image Archive Not Supported")
+                .detail(source.to_string())
+                .build();
         }
     }
     error!(%error, "Failed to import an uploaded image");
-    problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-        .with_title("Image Import Failed")
-        .with_detail(format!("Failed to import Docker image: {error}"))
+    temps_core::error_builder::internal_server_error()
+        .title("Image Import Failed")
+        .detail(format!("Failed to import Docker image: {error}"))
+        .build()
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
