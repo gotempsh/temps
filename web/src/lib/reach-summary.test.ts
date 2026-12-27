@@ -3,6 +3,7 @@
 
 import { expect, test } from 'bun:test'
 import {
+  extentDetail,
   extentLabel,
   isLocalOnlyAddress,
   isOnServerComputer,
@@ -123,6 +124,14 @@ test('an address on the server only is no use from another computer', () => {
     label: 'Reachable on the server only',
   })
   expect(extentLabel('this_computer', false)).not.toContain('your network')
+})
+
+test('says others were not checked, never that nobody else can open it', () => {
+  for (const onServer of [true, false]) {
+    const detail = extentDetail('this_computer', onServer)
+    expect(detail).toContain('not checked')
+    expect(detail).not.toMatch(/nowhere else|not on yours|\bonly\b/)
+  }
 })
 
 test('an app that lost the internet is broken, whatever still opens', () => {
