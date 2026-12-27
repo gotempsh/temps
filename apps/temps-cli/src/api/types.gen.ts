@@ -71327,7 +71327,7 @@ export type CreateServiceErrors = {
      */
     400: unknown;
     /**
-     * Service name, container, or volumes are already owned by another service or an active restore
+     * Service name, container, or volumes are already owned by another service or an active restore, or this server's encryption key does not open the stored secrets, so the service can get no TLS certificate; nothing was created
      */
     409: unknown;
     /**
@@ -74124,7 +74124,7 @@ export type UpdateServiceTlsErrors = {
      */
     404: ProblemDetails;
     /**
-     * A major upgrade is in progress, the service is still being created or starting, or the recreate guard kept its existing container so the mode was not applied
+     * A major upgrade is in progress, the service is still being created or starting, the recreate guard kept its existing container so the mode was not applied, or this server's encryption key does not open the stored secrets, so it makes no CA
      */
     409: ProblemDetails;
     /**
@@ -79549,7 +79549,7 @@ export type RegisterNodeErrors = {
      */
     400: unknown;
     /**
-     * The server's encryption key does not fit the stored secrets; the node was not registered
+     * The server's encryption key does not fit the stored secrets, or the name or an address belongs to another node or to the control plane; the node was not registered
      */
     409: unknown;
     /**
@@ -120462,7 +120462,7 @@ export type MintEnrollmentTokenErrors = {
      */
     403: unknown;
     /**
-     * The server's encryption key does not fit the stored secrets; nothing was created
+     * The server's encryption key does not fit the stored secrets, or the settings change it needs was refused; no token was created
      */
     409: unknown;
     /**
@@ -120572,7 +120572,7 @@ export type GenerateJoinTokenErrors = {
      */
     403: unknown;
     /**
-     * The server's encryption key does not fit the stored secrets; nothing was created
+     * The server's encryption key does not fit the stored secrets, or the settings change it needs was refused; no token was created
      */
     409: unknown;
     /**

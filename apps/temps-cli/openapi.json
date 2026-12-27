@@ -142956,7 +142956,7 @@
             "description": "Invalid request"
           },
           "409": {
-            "description": "Service name, container, or volumes are already owned by another service or an active restore"
+            "description": "Service name, container, or volumes are already owned by another service or an active restore, or this server's encryption key does not open the stored secrets, so the service can get no TLS certificate; nothing was created"
           },
           "422": {
             "content": {
@@ -147217,7 +147217,7 @@
                 }
               }
             },
-            "description": "A major upgrade is in progress, the service is still being created or starting, or the recreate guard kept its existing container so the mode was not applied"
+            "description": "A major upgrade is in progress, the service is still being created or starting, the recreate guard kept its existing container so the mode was not applied, or this server's encryption key does not open the stored secrets, so it makes no CA"
           },
           "500": {
             "content": {
@@ -155727,7 +155727,7 @@
             "description": "Validation error"
           },
           "409": {
-            "description": "The server's encryption key does not fit the stored secrets; the node was not registered"
+            "description": "The server's encryption key does not fit the stored secrets, or the name or an address belongs to another node or to the control plane; the node was not registered"
           },
           "500": {
             "description": "Internal server error"
@@ -222555,7 +222555,7 @@
             "description": "Insufficient permissions"
           },
           "409": {
-            "description": "The server's encryption key does not fit the stored secrets; nothing was created"
+            "description": "The server's encryption key does not fit the stored secrets, or the settings change it needs was refused; no token was created"
           },
           "428": {
             "description": "This installation asks for the second factor before a machine can be let in; nothing was created"
@@ -222683,7 +222683,7 @@
             "description": "Insufficient permissions"
           },
           "409": {
-            "description": "The server's encryption key does not fit the stored secrets; nothing was created"
+            "description": "The server's encryption key does not fit the stored secrets, or the settings change it needs was refused; no token was created"
           },
           "428": {
             "description": "This installation asks for the second factor before a machine can be let in; nothing was created"
