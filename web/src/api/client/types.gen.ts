@@ -99328,7 +99328,7 @@ export type PromoteDeploymentErrors = {
      */
     409: unknown;
     /**
-     * A plugin does not allow this image or this way to deploy
+     * The image is not allowed, by a plugin or by the project's rule about images that run as root, or a plugin does not allow this way to deploy
      */
     422: ProblemDetails;
     /**
@@ -99426,7 +99426,7 @@ export type RollbackToDeploymentErrors = {
      */
     409: unknown;
     /**
-     * A plugin does not allow this image or this way to deploy
+     * The image is not allowed, by a plugin or by the project's rule about images that run as root, or a plugin does not allow this way to deploy
      */
     422: ProblemDetails;
     /**

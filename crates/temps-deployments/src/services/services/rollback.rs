@@ -847,9 +847,15 @@ impl DeploymentService {
                         );
                     }
 
-                    return Err(DeploymentError::Other(format!(
-                        "Failed to deploy image during rollback: {failure_message}"
-                    )));
+                    return Err(match e {
+                        crate::workflow::WorkflowError::ImageRefused { reason } => DeploymentError::ImageRefused {
+                            deployment_id: rollback_deployment_id,
+                            reason,
+                        },
+                        _ => DeploymentError::Other(format!(
+                            "Failed to deploy image during rollback: {failure_message}"
+                        )),
+                    });
                 }
             }
 
@@ -946,7 +952,7 @@ impl DeploymentService {
         .await;
         if let Err(error) = execution_result {
             return Err(self
-                .fail_reuse_deployment(
+                .end_failed_reuse(
                     rollback_deployment_id,
                     "Rollback artifact reuse failed",
                     error,

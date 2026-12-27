@@ -187201,7 +187201,7 @@
                 }
               }
             },
-            "description": "A plugin does not allow this image or this way to deploy"
+            "description": "The image is not allowed, by a plugin or by the project's rule about images that run as root, or a plugin does not allow this way to deploy"
           },
           "500": {
             "description": "Internal server error"
@@ -187324,7 +187324,7 @@
                 }
               }
             },
-            "description": "A plugin does not allow this image or this way to deploy"
+            "description": "The image is not allowed, by a plugin or by the project's rule about images that run as root, or a plugin does not allow this way to deploy"
           },
           "500": {
             "description": "Internal server error"
