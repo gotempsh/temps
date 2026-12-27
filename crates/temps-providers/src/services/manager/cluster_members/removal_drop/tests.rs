@@ -1032,6 +1032,55 @@ async fn a_name_taken_during_the_clean_up_ends_it() {
     );
 }
 
+/// A cluster restored in place has a monitor of its own, which never had the
+/// member a removal left on a lost node, and may list a restored one elsewhere
+/// under its name. The container is removed from its node, and nothing is asked
+/// of the monitor.
+#[tokio::test]
+async fn a_restored_clusters_leftover_is_removed_without_asking_its_monitor() {
+    let cluster = Cluster::on_a_worker_answering(|_| DONE).await;
+    let orphan = orphaned_service_containers::Model {
+        id: 5,
+        node_id: 3,
+        container_name: cluster.member.container_name.clone(),
+        service_id: Some(7),
+        attempts: 1,
+        last_error: None,
+        created_at: Utc::now() - chrono::Duration::hours(1),
+        updated_at: Utc::now(),
+    };
+    let mock = MockDatabase::new(DatabaseBackend::Postgres)
+        // The monitor built since, then no member under the name on that node.
+        .append_query_results([vec![cluster.monitor.clone()], vec![]]);
+    let db = Arc::new(
+        cluster
+            .client_reads(mock)
+            .append_exec_results([sea_orm::MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
+            .into_connection(),
+    );
+    let manager = mock_service_manager_with_db(db.clone());
+    manager
+        .remove_orphaned_container(&orphan)
+        .await
+        .expect("removed");
+    assert_eq!(cluster.worker.asked(), [MEMBER]);
+    drop(manager);
+    let log = Arc::try_unwrap(db)
+        .expect("database released")
+        .into_transaction_log();
+    assert!(
+        log.iter()
+            .flat_map(|transaction| transaction.statements())
+            .any(|statement| statement
+                .sql
+                .starts_with("DELETE FROM \"orphaned_service_containers\"")),
+        "the record is gone: {log:?}"
+    );
+}
+
 /// The monitor on this server is looked up before the name is, and the drop
 /// goes to that container by its id: one a restore creates meanwhile under the
 /// same container name has another id, and is never asked.
