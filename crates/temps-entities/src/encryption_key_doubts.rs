@@ -19,8 +19,8 @@ pub struct Model {
     /// The fingerprints of the keys that did not fit.
     #[sea_orm(column_type = "JsonBinary")]
     pub key_refs: Json,
-    /// The stored values the first doubtful start was judged by, each by the
-    /// first characters of its encrypted form.
+    /// Stored values the key did not open at the first doubtful start, each by
+    /// the first characters of its encrypted form.
     #[sea_orm(column_type = "JsonBinary")]
     pub judged_by: Json,
     /// Some of the columns with values that did not open, as `table.column`.

@@ -191,6 +191,15 @@ impl Server {
         .await;
     }
 
+    async fn secret(&self, name: &str, key: &EncryptionService) {
+        self.run(&format!(
+            "INSERT INTO secrets (project_id, key, value, created_at, updated_at) \
+             SELECT id, '{name}', '{}', now(), now() FROM projects LIMIT 1",
+            key.encrypt_string("value").unwrap()
+        ))
+        .await;
+    }
+
     async fn cluster_ca(&self, key: &EncryptionService) {
         self.run(&format!(
             "INSERT INTO settings (id, data, created_at, updated_at) VALUES (1, \
@@ -299,6 +308,74 @@ async fn a_key_never_proves_itself_with_what_was_saved_with_it() {
     // The right file is back.
     assert!(server.start(&server.right).await);
     assert_eq!(server.doubt().await, None);
+}
+
+/// The values of the first doubtful start are gone, and one nobody remembered
+/// is left. More starts do not turn what the key sealed since then into proof,
+/// neither for it nor against the right one.
+#[tokio::test]
+async fn a_restart_does_not_accept_a_key_while_a_secret_does_not_open() {
+    let Some(server) = Server::new().await else {
+        return;
+    };
+    server.project().await;
+    server.secret("OLD", &server.right).await;
+    assert!(!server.start(&server.wrong).await);
+
+    server.run("DELETE FROM secrets").await;
+    server.secret("LEFT", &server.right).await;
+    for n in 0..REMEMBERED_PER_COLUMN + 5 {
+        server.secret(&format!("NEW_{n}"), &server.wrong).await;
+    }
+    for _ in 0..3 {
+        assert!(!server.start(&server.wrong).await);
+        let doubt = server.doubt().await.expect("still in doubt");
+        let opened = REMEMBERED_PER_COLUMN as i32 + 5;
+        assert_eq!(
+            (doubt.values_opened, doubt.values_tried),
+            (opened, opened + 1)
+        );
+    }
+    assert!(server.start(&server.right).await, "the right file is back");
+}
+
+/// The same, but that key is lost and its last secret is given up.
+#[tokio::test]
+async fn a_doubted_key_is_accepted_once_it_opens_every_secret() {
+    let Some(server) = Server::new().await else {
+        return;
+    };
+    server.project().await;
+    server.secret("LEFT", &server.right).await;
+    server.cluster_ca(&server.right).await;
+    assert!(!server.start(&server.wrong).await);
+    server.secret("NEW", &server.wrong).await;
+    server.secret("ANOTHER", &server.wrong).await;
+    assert!(!server.start(&server.wrong).await, "most of them open");
+
+    server.run("DELETE FROM secrets WHERE key = 'LEFT'").await;
+    assert!(server.start(&server.wrong).await);
+}
+
+/// The first rows of a column are leftovers of an earlier key. They are what
+/// the wrong key's start remembers, and most of all the others open.
+#[tokio::test]
+async fn leftovers_among_the_remembered_values_do_not_keep_the_right_key_out() {
+    let Some(server) = Server::new().await else {
+        return;
+    };
+    server.project().await;
+    let earlier = EncryptionService::new(&"c".repeat(64)).unwrap();
+    for n in 0..REMEMBERED_PER_COLUMN {
+        server.secret(&format!("LEFT_{n}"), &earlier).await;
+    }
+    for n in 0..REMEMBERED_PER_COLUMN * 2 {
+        server.secret(&format!("OWN_{n}"), &server.right).await;
+    }
+    for _ in 0..2 {
+        assert!(!server.start(&server.wrong).await);
+    }
+    assert!(server.start(&server.right).await);
 }
 
 /// Nothing was saved at all: what the server made itself is no proof either.

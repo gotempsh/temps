@@ -3195,6 +3195,8 @@ mod tests {
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results([vec![original]])
                 .append_query_results([Vec::<temps_entities::user_mfa_guards::Model>::new()])
+                // No recorded encryption key, so the plain seed stays.
+                .append_query_results([Vec::<temps_entities::user_mfa_guards::Model>::new()])
                 .append_query_results([vec![consumed]])
                 .append_exec_results([sea_orm::MockExecResult {
                     last_insert_id: 7,

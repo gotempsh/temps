@@ -5,9 +5,9 @@
 //! one.
 //!
 //! A start whose key does not open the stored secrets leaves a row in
-//! `encryption_key_doubts`: which key, which values there were, so that nothing
-//! sealed later passes for proof, and what an administrator is told. The row
-//! goes when a key is recorded as the installation's own.
+//! `encryption_key_doubts`: which key, some values it did not open, so that
+//! nothing sealed later passes for proof, and what an administrator is told.
+//! The row goes when a key is recorded as the installation's own.
 //!
 //! Two questions follow from it:
 //!

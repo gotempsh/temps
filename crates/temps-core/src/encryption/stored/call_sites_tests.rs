@@ -685,6 +685,10 @@ const ASK_FOR_THE_KEY: &[(&str, &str)] = &[
         "temps-environments/src/services/env_var_encryption_backfill.rs",
         "installation_key_is_recorded(",
     ),
+    (
+        "temps-environments/src/services/env_var_service.rs",
+        "installation_key_is_recorded(",
+    ),
     ("temps-otel/src/plugin.rs", "encryption_key_is_recorded("),
     (
         "temps-registry-logins/src/services/settings_copy.rs",

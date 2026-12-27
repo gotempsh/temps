@@ -556,3 +556,96 @@ async fn a_failing_database_ends_the_run_with_the_operation() {
         }
     ));
 }
+
+#[tokio::test]
+async fn a_row_that_fails_is_passed_over_and_tried_again_on_the_next_start() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    // More than two batches.
+    fixture
+        .execute(&format!(
+            "INSERT INTO env_vars(project_id, key, value, created_at, updated_at) \
+             SELECT {}, 'KEY_' || n, 'value ' || n, NOW(), NOW() FROM generate_series(1, 230) n",
+            fixture.project_id
+        ))
+        .await;
+    fixture
+        .execute(
+            "CREATE FUNCTION refuse_one_row() RETURNS TRIGGER AS $$ BEGIN \
+                 IF NEW.key IN ('KEY_1', 'KEY_100') THEN RAISE EXCEPTION 'refused'; END IF; \
+                 RETURN NEW; END; $$ LANGUAGE plpgsql; \
+             CREATE TRIGGER refuse_one_row BEFORE UPDATE ON env_vars \
+                 FOR EACH ROW EXECUTE FUNCTION refuse_one_row()",
+        )
+        .await;
+
+    let first = tokio::time::timeout(Duration::from_secs(60), fixture.run())
+        .await
+        .expect("a failing row does not keep the run going");
+    assert_eq!(
+        first,
+        EnvVarEncryptionSummary {
+            encrypted: 228,
+            failed: 2,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        fixture
+            .json("SELECT key, value FROM env_vars WHERE NOT is_encrypted ORDER BY id")
+            .await,
+        serde_json::json!([
+            {"key": "KEY_1", "value": "value 1"},
+            {"key": "KEY_100", "value": "value 100"}
+        ])
+    );
+
+    fixture
+        .execute("DROP TRIGGER refuse_one_row ON env_vars; DROP FUNCTION refuse_one_row()")
+        .await;
+    assert_eq!(fixture.run().await, encrypted(2));
+    let service = encryption(KEY);
+    for row in env_vars::Entity::find()
+        .all(fixture.database.connection())
+        .await
+        .unwrap()
+    {
+        assert_eq!(
+            service.decrypt_string(&row.value).unwrap(),
+            row.key.replace("KEY_", "value ")
+        );
+    }
+}
+
+#[tokio::test]
+async fn two_control_planes_starting_together_share_the_rows() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let mut ids = Vec::new();
+    for n in 0..40 {
+        ids.push(
+            fixture
+                .legacy(&format!("KEY_{n}"), &format!("value {n}"))
+                .await,
+        );
+    }
+    let before = fixture.surroundings().await;
+    let (one, two) = (fixture.backfill(KEY), fixture.backfill(KEY));
+    let (one, two) = tokio::join!(one.run_until(&|| false), two.run_until(&|| false));
+    let (one, two) = (one.unwrap(), two.unwrap());
+
+    assert_eq!(one.encrypted + two.encrypted, 40, "{one:?} {two:?}");
+    assert_eq!(one.failed + two.failed, 0, "{one:?} {two:?}");
+    assert_eq!(fixture.surroundings().await, before);
+    for (n, id) in ids.into_iter().enumerate() {
+        assert_eq!(
+            encryption(KEY)
+                .decrypt_string(&fixture.row(id).await.value)
+                .unwrap(),
+            format!("value {n}"),
+            "encrypted once"
+        );
+    }
+}

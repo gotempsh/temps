@@ -299,6 +299,60 @@ async fn a_save_with_the_wrong_key_does_not_mix_keys() {
     assert_eq!(value.unwrap(), "again");
 }
 
+/// A definition from before the encryption, saved while the key is not known to
+/// be the right one: what was kept can still be read once the right key is back.
+#[tokio::test]
+async fn a_kept_plain_value_is_not_encrypted_by_a_save_with_the_wrong_key() {
+    let Some(db) = database().await else { return };
+    let right = key("right");
+    define(
+        &db,
+        "sealed",
+        json!({ "env": { "A": sealed(&right, "one") } }),
+    )
+    .await;
+    let id = define(
+        &db,
+        "docs",
+        json!({ "url": "https://mcp.example.test/rpc", "env": { "A": "one", "B": "two" } }),
+    )
+    .await;
+    start_with(&db.connection_arc(), &key("wrong")).await;
+    let save = |service: DefinitionService, config: Value| async move {
+        service
+            .update_global_mcp(
+                "docs",
+                UpdateMcpDefinitionRequest {
+                    name: None,
+                    description: None,
+                    config: Some(config),
+                },
+            )
+            .await
+            .unwrap();
+    };
+    let edit = json!({ "url": "***", "env": { "A": "***", "B": "new" } });
+    save(
+        DefinitionService::new(db.connection_arc(), key("wrong")),
+        edit,
+    )
+    .await;
+    let after = stored(&db, id).await;
+    assert_eq!(after["url"], "https://mcp.example.test/rpc");
+    assert_eq!(after["env"]["A"], "one");
+    let entered = after["env"]["B"].as_str().unwrap();
+    assert!(entered.starts_with("temps-encrypted-v1:"), "{entered}");
+
+    // With the right key a save encrypts what it keeps as well.
+    start_with(&db.connection_arc(), &right).await;
+    let edit = json!({ "url": "***", "env": { "A": "***", "B": "again" } });
+    save(DefinitionService::new(db.connection_arc(), right), edit).await;
+    let after = stored(&db, id).await;
+    for value in [&after["url"], &after["env"]["A"], &after["env"]["B"]] {
+        assert!(value.as_str().unwrap().starts_with("temps-encrypted-v1:"));
+    }
+}
+
 /// The run waits for an edit under way and encrypts what that edit stored.
 #[tokio::test]
 async fn an_edit_made_meanwhile_wins() {

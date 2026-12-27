@@ -14,8 +14,9 @@
 //! seals values on its own: the key of the cluster CA, the token of a
 //! deployment. With the wrong key those, and whatever people save meanwhile,
 //! would soon look like proof that it is the right one. So what people entered
-//! decides first. After a start whose key did not fit, the values from before
-//! it decide, and that key never proves itself with a value it opens
+//! decides first. A key that did not fit once never proves itself with values it
+//! opens, only by none being left that it does not open; for another key, the
+//! values from before that start decide as well
 //! ([`crate::installation_key_doubt`]).
 
 use futures::TryStreamExt;
@@ -191,8 +192,8 @@ pub enum KeyEvidence {
     Opens,
     /// It opens none. `columns` has some of those it was tried on.
     OpensNone { tried: usize, columns: Vec<String> },
-    /// It opens half of them or fewer. `columns` has some of those that do not
-    /// open.
+    /// It opens half of them or fewer, or did not fit at an earlier start and
+    /// still does not open all. `columns` has some of those that do not open.
     OpensTooFew {
         opened: usize,
         tried: usize,
@@ -230,10 +231,16 @@ impl Tally {
     /// A single leftover of an earlier key must not count against a server
     /// that opens the rest, nor a single value it made itself count for it.
     fn evidence(&self) -> KeyEvidence {
-        let columns = self.columns.clone();
         if self.opened * 2 > self.tried {
             KeyEvidence::Opens
-        } else if self.opened == 0 {
+        } else {
+            self.doubtful()
+        }
+    }
+
+    fn doubtful(&self) -> KeyEvidence {
+        let columns = self.columns.clone();
+        if self.opened == 0 {
             KeyEvidence::OpensNone {
                 tried: self.tried,
                 columns,
@@ -245,6 +252,13 @@ impl Tally {
                 columns,
             }
         }
+    }
+
+    fn add(&mut self, other: Self) {
+        self.opened += other.opened;
+        self.tried += other.tried;
+        self.columns.extend(other.columns);
+        self.columns.truncate(NAMED_COLUMNS);
     }
 }
 
@@ -260,32 +274,45 @@ pub(crate) async fn judge(
     db: &DatabaseConnection,
     encryption: &EncryptionService,
 ) -> Result<Judgement, DbErr> {
-    if let Some(doubt) = crate::installation_key_doubt::before(db).await? {
-        if let Some(evidence) = judge_by(db, encryption, Some(&doubt.values)).await? {
-            return Ok(Judgement {
-                evidence,
-                remember: None,
-            });
-        }
-        // None of them is left. What this key opens now, it may have sealed
-        // itself since then.
+    let doubt = crate::installation_key_doubt::before(db).await?;
+    if let Some(doubt) = &doubt {
         let own = crate::installation_key_doubt::own_key(encryption);
         if doubt.key_refs.contains(&own) {
-            return without_proof(db, encryption).await;
+            return judge_doubted(db, encryption, &doubt.values).await;
         }
     }
-    let evidence = match judge_by(db, encryption, None).await? {
+    let of_all = judge_by(db, encryption, None).await?;
+    if of_all != Some(KeyEvidence::Opens) {
+        if let Some(doubt) = &doubt {
+            // A key that did not fit can have sealed most of what there is now.
+            if let Some(of_before) = judge_by(db, encryption, Some(&doubt.values)).await? {
+                let evidence = match of_before {
+                    KeyEvidence::Opens => KeyEvidence::Opens,
+                    doubtful => of_all.unwrap_or(doubtful),
+                };
+                return Ok(Judgement {
+                    evidence,
+                    remember: None,
+                });
+            }
+        }
+    }
+    let evidence = match of_all {
         Some(evidence) => evidence,
         None if only_with_the_owner(db).await? => KeyEvidence::CannotTell,
         None => KeyEvidence::NothingStored,
     };
-    judgement(db, evidence).await
+    judgement(db, encryption, evidence).await
 }
 
-async fn judgement(db: &DatabaseConnection, evidence: KeyEvidence) -> Result<Judgement, DbErr> {
+async fn judgement(
+    db: &DatabaseConnection,
+    encryption: &EncryptionService,
+    evidence: KeyEvidence,
+) -> Result<Judgement, DbErr> {
     let remember = match evidence {
         KeyEvidence::OpensNone { .. } | KeyEvidence::OpensTooFew { .. } => {
-            values_to_remember(db).await?
+            values_to_remember(db, encryption).await?
         }
         KeyEvidence::NothingStored | KeyEvidence::Opens | KeyEvidence::CannotTell => Vec::new(),
     };
@@ -295,29 +322,43 @@ async fn judgement(db: &DatabaseConnection, evidence: KeyEvidence) -> Result<Jud
     })
 }
 
-/// For a key that once did not fit: it does once nothing that was entered is
-/// left that it does not open.
-async fn without_proof(
+/// For a key that did not fit at an earlier start. It may have sealed any value
+/// it opens since then, so those say nothing, however many there are. It is the
+/// right one once nothing is left that it does not open: of what was entered,
+/// and of the values from before it.
+async fn judge_doubted(
     db: &DatabaseConnection,
     encryption: &EncryptionService,
+    before: &[RememberedValues],
 ) -> Result<Judgement, DbErr> {
-    let mut unopened = Tally::default();
-    let mut opened = false;
+    let mut found = Tally::default();
     for wanted in ENTERED {
-        let tally = tally(db, encryption, wanted, None, None).await?;
-        opened |= tally.opened > 0;
-        unopened.tried += tally.tried - tally.opened;
-        unopened.columns.extend(tally.columns);
+        found.add(tally(db, encryption, wanted, None, None).await?);
     }
-    unopened.columns.truncate(NAMED_COLUMNS);
-    let evidence = if unopened.tried > 0 {
-        unopened.evidence()
-    } else if opened {
-        KeyEvidence::Opens
-    } else {
-        KeyEvidence::NothingStored
-    };
-    judgement(db, evidence).await
+    let mut one_is_left = false;
+    for wanted in ORIGINS {
+        let of_before = tally(db, encryption, wanted, Some(before), None).await?;
+        one_is_left |= of_before.tried > 0;
+        if !ENTERED.contains(&wanted) {
+            found.add(of_before);
+        }
+    }
+    if found.opened == found.tried {
+        let evidence = if found.tried > 0 {
+            KeyEvidence::Opens
+        } else {
+            KeyEvidence::NothingStored
+        };
+        return judgement(db, encryption, evidence).await;
+    }
+    let evidence = found.doubtful();
+    if one_is_left {
+        return Ok(Judgement {
+            evidence,
+            remember: None,
+        });
+    }
+    judgement(db, encryption, evidence).await
 }
 
 /// Whether there are secrets, but only such as open together with something
@@ -336,34 +377,21 @@ async fn only_with_the_owner(db: &DatabaseConnection) -> Result<bool, DbErr> {
     Ok(false)
 }
 
-/// A few values of each column that was entered, or where nothing was, of the
-/// first origin there is.
-async fn values_to_remember(db: &DatabaseConnection) -> Result<Vec<RememberedValues>, DbErr> {
+/// A few values the key does not open, of each column that was entered, or
+/// where there are none, of the first origin that has some. Never one it opens:
+/// a key that did not fit before may have sealed that itself, and it would
+/// speak against the right one.
+async fn values_to_remember(
+    db: &DatabaseConnection,
+    encryption: &EncryptionService,
+) -> Result<Vec<RememberedValues>, DbErr> {
     let mut values = Vec::new();
     for wanted in ORIGINS {
         if !values.is_empty() && !ENTERED.contains(&wanted) {
             break;
         }
         for column in tried_columns(wanted) {
-            let rows = db
-                .query_all(rows_with_secrets(
-                    column,
-                    Some(REMEMBERED_PER_COLUMN as u64),
-                    &[],
-                ))
-                .await?;
-            let mut starts = Vec::new();
-            for row in rows {
-                let stored = row.try_get::<String>("", "stored")?;
-                starts.extend(
-                    secrets_in(column, wanted, &stored)
-                        .into_iter()
-                        // One that may be plain must not be copied.
-                        .filter(|(_, form)| *form != Form::SealedOrPlain)
-                        .map(|(secret, _)| secret.chars().take(FRAGMENT_LENGTH).collect()),
-                );
-            }
-            starts.truncate(REMEMBERED_PER_COLUMN);
+            let starts = unopened_in(db, encryption, column, wanted).await?;
             if !starts.is_empty() {
                 values.push(RememberedValues {
                     table: column.table.to_string(),
@@ -374,6 +402,30 @@ async fn values_to_remember(db: &DatabaseConnection) -> Result<Vec<RememberedVal
         }
     }
     Ok(values)
+}
+
+/// How up to [`REMEMBERED_PER_COLUMN`] values start that the key does not open.
+async fn unopened_in(
+    db: &DatabaseConnection,
+    encryption: &EncryptionService,
+    column: &EncryptedColumn,
+    wanted: Origin,
+) -> Result<Vec<String>, DbErr> {
+    let mut starts = Vec::new();
+    let mut found = db.stream(rows_with_secrets(column, None, &[])).await?;
+    while let Some(row) = found.try_next().await? {
+        for (secret, form) in secrets_in(column, wanted, &row.try_get::<String>("", "stored")?) {
+            // One that may be plain must not be copied.
+            if form == Form::SealedOrPlain || opens(encryption, &secret) {
+                continue;
+            }
+            starts.push(secret.chars().take(FRAGMENT_LENGTH).collect());
+            if starts.len() == REMEMBERED_PER_COLUMN {
+                return Ok(starts);
+            }
+        }
+    }
+    Ok(starts)
 }
 
 /// The columns with values of that origin that the key alone opens.

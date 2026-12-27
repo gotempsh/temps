@@ -189,23 +189,26 @@ impl DefinitionService {
         &self,
         config: &serde_json::Value,
     ) -> Result<serde_json::Value, AgentError> {
-        self.encrypt_changed_config(config, &serde_json::Value::Null)
+        self.encrypt_changed_config(config, &serde_json::Value::Null, true)
     }
 
     /// The same for a change of the configuration `stored`: a value it already
     /// holds encrypted stays exactly as it is, whether or not it opens. Any
     /// other encrypted value is refused, because encrypting it again would
-    /// hide what is wrong until something uses it.
+    /// hide what is wrong until something uses it. One it holds as plain text
+    /// stays that until `key_is_recorded`: it can be read now, and could not
+    /// once the right key is back.
     fn encrypt_changed_config(
         &self,
         config: &serde_json::Value,
         stored: &serde_json::Value,
+        key_is_recorded: bool,
     ) -> Result<serde_json::Value, AgentError> {
         let mut protected = config.clone();
         Self::transform_sensitive_config_values(&mut protected, |path, value| {
             let sealed = value.starts_with(ENCRYPTED_VALUE_PREFIX)
                 || is_sealed_without_marker(&self.encryption_service, value);
-            if sealed && stored_value(stored, path) == Some(value) {
+            if (sealed || !key_is_recorded) && stored_value(stored, path) == Some(value) {
                 return Ok(value.to_string());
             }
             if sealed {
@@ -233,7 +236,9 @@ impl DefinitionService {
         stored: &serde_json::Value,
     ) -> Result<serde_json::Value, AgentError> {
         Self::merge_masked_config(stored, &mut entered, "")?;
-        let protected = self.encrypt_changed_config(&entered, stored)?;
+        let key_is_recorded =
+            temps_config::installation_key_is_recorded(db, &self.encryption_service).await?;
+        let protected = self.encrypt_changed_config(&entered, stored, key_is_recorded)?;
         let mut kept = Vec::new();
         let mut entered_any = false;
         Self::transform_sensitive_config_values(&mut entered, |path, value| {
@@ -244,10 +249,7 @@ impl DefinitionService {
             }
             Ok(value.to_string())
         })?;
-        if entered_any
-            && !kept.is_empty()
-            && !temps_config::installation_key_is_recorded(db, &self.encryption_service).await?
-        {
+        if entered_any && !kept.is_empty() && !key_is_recorded {
             return Err(AgentError::StoredValueUnreadable {
                 message: format!(
                     "Nothing was saved: the server's encryption key was not seen to open what \

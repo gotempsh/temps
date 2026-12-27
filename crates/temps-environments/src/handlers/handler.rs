@@ -77,6 +77,10 @@ impl From<crate::services::env_var_service::EnvVarError> for Problem {
                     .detail(err.to_string())
                     .build()
             }
+            EnvVarError::KeyNotRecorded { .. } => temps_core::error_builder::conflict()
+                .title("Encryption key not confirmed")
+                .detail(err.to_string())
+                .build(),
             EnvVarError::DecryptionFailed { .. } => temps_core::error_builder::conflict()
                 .title("Stored value cannot be read")
                 .detail(err.to_string())
@@ -1273,6 +1277,7 @@ pub async fn dismiss_environment_variable_secret_suggestion(
         (status = 200, description = "Environment variables updated successfully", body = EnvironmentVariableResponse),
         (status = 400, description = "Invalid input"),
         (status = 404, description = "Project or variable not found"),
+        (status = 409, description = "The key is already used in the same scope, or the stored plain value cannot become a secret while the server's encryption key is not confirmed"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -3182,8 +3187,16 @@ mod tests {
             key: "API_TOKEN".to_string(),
             reason: "the key does not open it".to_string(),
         };
+        let not_confirmed = crate::services::env_var_service::EnvVarError::KeyNotRecorded {
+            var_id: 5,
+            key: "API_TOKEN".to_string(),
+        };
         assert_eq!(Problem::from(variable).status_code, StatusCode::CONFLICT);
         assert_eq!(Problem::from(secret).status_code, StatusCode::CONFLICT);
+        assert_eq!(
+            Problem::from(not_confirmed).status_code,
+            StatusCode::CONFLICT
+        );
     }
 
     /// An unreachable worker is a 409 the caller can retry; any other
