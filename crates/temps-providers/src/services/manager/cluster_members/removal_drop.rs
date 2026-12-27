@@ -317,6 +317,10 @@ pub(crate) struct MemberDrop<'a> {
     node_id: Option<i32>,
     container_name: &'a str,
     legacy_name: String,
+    /// The record of a member whose row is gone. Nothing then keeps its name
+    /// from a cluster restored meanwhile, so it is looked up again before
+    /// every request made under it.
+    orphan: Option<&'a orphaned_service_containers::Model>,
 }
 
 impl<'a> MemberDrop<'a> {
@@ -331,6 +335,7 @@ impl<'a> MemberDrop<'a> {
             node_id: member.node_id,
             container_name: &member.container_name,
             legacy_name: format!("node-{}", member.ordinal),
+            orphan: None,
         }
     }
 
@@ -352,6 +357,7 @@ impl<'a> MemberDrop<'a> {
             node_id: Some(orphan.node_id),
             container_name: &orphan.container_name,
             legacy_name,
+            orphan: Some(orphan),
         }
     }
 }
@@ -366,6 +372,10 @@ impl DropSteps for MemberDrop<'_> {
     }
 
     async fn stop_container(&self) -> Result<(), String> {
+        self.manager
+            .orphans_name_is_free(self.orphan)
+            .await
+            .map_err(|e| e.to_string())?;
         let stop = async {
             if let Some(node_id) = self.node_id {
                 return self
@@ -414,6 +424,7 @@ impl DropSteps for MemberDrop<'_> {
                 self.container_name,
                 &self.legacy_name,
                 mode,
+                self.orphan,
             )
             .await
     }
@@ -445,7 +456,8 @@ impl ExternalServiceManager {
     /// the legacy `node-N` name older clusters registered it with (see
     /// [`drop_under_either_name`]), within a bound: a forced drop within
     /// [`MONITOR_DROP_TIMEOUT`], a graceful one within
-    /// [`MEMBER_GRACEFUL_DROP_TIMEOUT`].
+    /// [`MEMBER_GRACEFUL_DROP_TIMEOUT`]. For the member of an `orphan`, only
+    /// while no other member holds its name, checked before each drop.
     ///
     /// [`MONITOR_DROP_TIMEOUT`]: super::super::lost_members::MONITOR_DROP_TIMEOUT
     async fn drop_member_from_monitor_within(
@@ -454,6 +466,7 @@ impl ExternalServiceManager {
         container_name: &str,
         legacy_name: &str,
         mode: MonitorDrop,
+        orphan: Option<&orphaned_service_containers::Model>,
     ) -> Result<DroppedFromMonitor, DropFailure> {
         let limit = match mode {
             MonitorDrop::Force => super::super::lost_members::MONITOR_DROP_TIMEOUT,
@@ -461,8 +474,10 @@ impl ExternalServiceManager {
         };
         tokio::time::timeout(
             limit,
-            drop_under_either_name(container_name, legacy_name, |name| {
+            drop_under_either_name(container_name, legacy_name, |name| async move {
+                self.orphans_name_is_free(orphan).await?;
                 self.drop_node_from_monitor_reporting(service_id, name, mode)
+                    .await
             }),
         )
         .await
@@ -502,6 +517,7 @@ impl ExternalServiceManager {
                 &member.container_name,
                 &format!("node-{}", member.ordinal),
                 mode,
+                None,
             )
             .await;
         match dropped {

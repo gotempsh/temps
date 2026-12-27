@@ -224,7 +224,11 @@ impl ExternalServiceManager {
     /// holds the name on another node, or would be known to the monitor by it: a
     /// cluster restored in place takes its names again from the start. What the
     /// monitor lists under the name is then that member, and dropping it would
-    /// take a healthy one out of its cluster.
+    /// take a healthy one out of its cluster. The restore may publish those rows
+    /// at any time, so they are looked up again before each drop, stop and
+    /// removal: it does so only after the old monitor's container is gone, and
+    /// before the new one's exists, so a drop sent right after the name was
+    /// found free does not reach the cluster that takes it.
     ///
     /// The member may still be registered: with the monitor down, a removal
     /// on a lost node finishes without its answer. A node that is back has
@@ -235,20 +239,12 @@ impl ExternalServiceManager {
         &self,
         orphan: &orphaned_service_containers::Model,
     ) -> Result<(), String> {
-        if let Some(holder) = service_members::Entity::find()
-            .filter(holds_the_name_of(orphan))
-            .one(self.db.as_ref())
-            .await
-            .map_err(|e| e.to_string())?
-        {
-            return Err(format!(
-                "member {} (status '{}') of service {} holds the name '{}'; the orphaned \
-                 container on node {} is kept until that member is gone. If the cluster was \
-                 restored since, nothing uses the container: remove it on that node by hand once \
-                 its data is not needed",
-                holder.id, holder.status, holder.service_id, orphan.container_name, orphan.node_id
-            ));
-        }
+        let name_is_free = || async {
+            self.orphans_name_is_free(Some(orphan))
+                .await
+                .map_err(|e| e.to_string())
+        };
+        name_is_free().await?;
         self.confirm_orphan_dropped(orphan)
             .await
             .map_err(|reason| {
@@ -258,6 +254,7 @@ impl ExternalServiceManager {
                     orphan.container_name
                 )
             })?;
+        name_is_free().await?;
         super::cluster_members::within(
             super::cluster_members::MEMBER_CONTAINER_REMOVAL_TIMEOUT,
             "removing the orphaned container on its node",
@@ -276,6 +273,37 @@ impl ExternalServiceManager {
             .await
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// `Err`, naming the member, while one holds the name of `orphan`, `Ok`
+    /// without an orphan.
+    pub(crate) async fn orphans_name_is_free(
+        &self,
+        orphan: Option<&orphaned_service_containers::Model>,
+    ) -> Result<(), ExternalServiceError> {
+        let Some(orphan) = orphan else {
+            return Ok(());
+        };
+        let holder = service_members::Entity::find()
+            .filter(holds_the_name_of(orphan))
+            .one(self.db.as_ref())
+            .await?;
+        match holder {
+            None => Ok(()),
+            Some(holder) => Err(ExternalServiceError::InternalError {
+                reason: format!(
+                    "member {} (status '{}') of service {} holds the name '{}'; the orphaned \
+                     container on node {} is kept until that member is gone. If the cluster was \
+                     restored since, nothing uses the container: remove it on that node by hand \
+                     once its data is not needed",
+                    holder.id,
+                    holder.status,
+                    holder.service_id,
+                    orphan.container_name,
+                    orphan.node_id
+                ),
+            }),
+        }
     }
 
     /// Whether the monitor no longer lists the member `orphan` belonged to,

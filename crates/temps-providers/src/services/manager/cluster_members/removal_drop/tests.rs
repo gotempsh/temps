@@ -971,3 +971,61 @@ async fn a_reachable_member_is_not_removed_while_the_monitor_is_down() {
         );
     }
 }
+
+/// A cluster restored while its clean-up runs takes the names of its members
+/// from the start again: the member the monitor lists under the recorded name is
+/// then the restored one. The name is looked up before every request, so one
+/// taken after the clean-up began ends it with nothing asked of any node.
+#[tokio::test]
+async fn a_name_taken_during_the_clean_up_ends_it() {
+    let cluster = Cluster::on_a_worker_answering(|_| DONE).await;
+    let orphan = orphaned_service_containers::Model {
+        id: 5,
+        node_id: 3,
+        container_name: cluster.member.container_name.clone(),
+        service_id: Some(7),
+        attempts: 0,
+        last_error: None,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let mut restored = cluster.member.clone();
+    restored.id = 21;
+    restored.node_id = None;
+    let free = Vec::<service_members::Model>::new;
+    let monitor = || vec![cluster.monitor.clone()];
+    let node = || vec![cluster.worker.node.clone()];
+
+    // Free: the drop is sent.
+    let mock = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([free(), monitor()])
+        .append_query_results([node()]);
+    let manager =
+        mock_service_manager_with_db(Arc::new(cluster.client_reads(mock).into_connection()));
+    let steps = MemberDrop::of_orphan(&manager, &cluster.service, &orphan);
+    assert!(steps.drop_member(MonitorDrop::Graceful).await.is_ok());
+    assert_eq!(cluster.worker.asked(), [OPERATION]);
+
+    // Taken: neither name is dropped, forced or not, and nothing is stopped.
+    let taken = || vec![restored.clone()];
+    let mock = MockDatabase::new(DatabaseBackend::Postgres).append_query_results([
+        taken(),
+        taken(),
+        taken(),
+        taken(),
+        taken(),
+    ]);
+    let manager = mock_service_manager_with_db(Arc::new(mock.into_connection()));
+    let steps = MemberDrop::of_orphan(&manager, &cluster.service, &orphan);
+    for mode in [MonitorDrop::Graceful, MonitorDrop::Force] {
+        let failure = steps.drop_member(mode).await.unwrap_err();
+        assert!(failure.to_string().contains("member 21"), "{failure}");
+    }
+    let reason = steps.stop_container().await.unwrap_err();
+    assert!(reason.contains("holds the name"), "{reason}");
+    assert_eq!(
+        cluster.worker.asked(),
+        [OPERATION],
+        "nothing more was asked"
+    );
+}
