@@ -13958,6 +13958,7 @@ version = "0.1.0-beta.69"
 dependencies = [
  "bollard",
  "bytes",
+ "flate2",
  "futures",
  "http 1.6.0",
  "http-body-util",
@@ -13971,6 +13972,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "uuid",
+ "zstd 0.14.5",
 ]
 
 [[package]]

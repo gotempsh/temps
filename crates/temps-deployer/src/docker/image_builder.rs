@@ -29,6 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use tempfile::TempDir;
+use temps_docker_util::image_archive::{file_stream, load_under_one_name};
 use temps_network::primary_endpoint::NODE_ENDPOINT_HOST;
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, error, info, warn};
@@ -277,68 +278,19 @@ fn image_archive_client(docker: &Docker) -> Docker {
     docker.clone().with_timeout(IMAGE_ARCHIVE_CLIENT_TIMEOUT)
 }
 
+/// Every import into this server's Docker goes through here: an archive's own
+/// names never reach the image store, which all projects share.
 async fn import_stream_into_docker(
     docker: &Docker,
     image_stream: ImageImportStream,
     tag: &str,
 ) -> Result<String, BuilderError> {
-    let import_stream = image_archive_client(docker).import_image_stream(
-        bollard::query_parameters::ImportImageOptions {
-            quiet: false,
-            ..Default::default()
-        },
-        image_stream,
-        None,
-    );
-
-    let mut image_id = None;
-    let mut stream = std::pin::Pin::new(Box::new(import_stream));
-
-    while let Some(result) = futures::StreamExt::next(&mut stream).await {
-        match result {
-            Ok(info) => {
-                if let Some(stream_msg) = info.stream {
-                    info!(message = %stream_msg.trim(), "Docker image import progress");
-                    if stream_msg.contains("Loaded image:") {
-                        image_id = stream_msg
-                            .split("Loaded image: ")
-                            .nth(1)
-                            .map(|value| value.trim().to_string());
-                    }
-                }
-            }
-            Err(error) => {
-                return Err(BuilderError::Other(format!(
-                    "Failed to import image '{tag}' into Docker: {error}"
-                )));
-            }
-        }
-    }
-
-    let image_id = image_id.ok_or_else(|| {
-        BuilderError::Other(format!(
-            "Docker completed the import for image '{tag}' without reporting an image ID"
-        ))
-    })?;
-
-    let (repository, image_tag) = split_repository_and_tag(tag);
-
-    docker
-        .tag_image(
-            &image_id,
-            Some(TagImageOptions {
-                repo: Some(repository.to_string()),
-                tag: Some(image_tag.to_string()),
-            }),
-        )
+    load_under_one_name(&image_archive_client(docker), image_stream, tag)
         .await
-        .map_err(|error| {
-            BuilderError::Other(format!(
-                "Failed to tag imported Docker image '{tag}' from ID '{image_id}': {error}"
-            ))
-        })?;
-
-    Ok(image_id)
+        .map_err(|source| BuilderError::ImageArchive {
+            image: tag.to_string(),
+            source,
+        })
 }
 
 /// Stream `file` in fixed-size chunks, keeping `dir` (which contains it)
@@ -646,6 +598,7 @@ impl ImageBuilder for DockerRuntime {
             t: Some(request.image_name.clone()),
             buildargs: Some(build_args),
             cachefrom: Some(request.cache_from.clone()),
+            pull: request.pull_base_images.then(|| "true".to_string()),
             labels: Some(labels),
             extrahosts,
             networkmode: if self.use_buildkit {
@@ -893,6 +846,7 @@ impl ImageBuilder for DockerRuntime {
             t: Some(request.image_name.clone()),
             buildargs: Some(build_args),
             cachefrom: Some(request.cache_from.clone()),
+            pull: request.pull_base_images.then(|| "true".to_string()),
             labels: Some(labels),
             extrahosts,
             networkmode: if self.use_buildkit {
@@ -1065,13 +1019,8 @@ impl ImageBuilder for DockerRuntime {
             .await
             .map_err(BuilderError::IoError)?;
 
-        let byte_stream: ImageImportStream = Box::pin(
-            tokio_util::codec::FramedRead::new(file, tokio_util::codec::BytesCodec::new())
-                .map(|result| result.map(|bytes| bytes.freeze())),
-        );
-
         let docker = self.require_docker_for_build()?;
-        import_stream_into_docker(&docker, byte_stream, tag).await
+        import_stream_into_docker(&docker, file_stream(file), tag).await
     }
 
     async fn import_image_stream(

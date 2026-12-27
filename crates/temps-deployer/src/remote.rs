@@ -422,7 +422,8 @@ pub fn prepare_build_context(
         )));
     }
     let spec = BuildSpec {
-        version: BuildSpec::version_for(&build_args),
+        pull_base_images: request.pull_base_images,
+        version: BuildSpec::version_for(&build_args, request.pull_base_images),
         image_name: request.image_name.clone(),
         dockerfile: dockerfile.to_string_lossy().into_owned(),
         platform: request.platform.clone(),
@@ -2188,10 +2189,10 @@ impl ImageBuilder for RemoteNodeDeployer {
                     temps_core::sealed_request::older_agent_message(&self.node_name),
                 ));
             }
-            // An agent that predates build arguments refuses version 2.
+            // An agent refuses the versions it predates.
             let upgrade = if detail.contains("Unsupported worker build protocol version") {
-                ". This worker runs an older Temps agent that cannot receive build arguments; \
-                 upgrade Temps on the worker"
+                ". This worker runs an older Temps agent that cannot build with these options \
+                 (build arguments, or fresh base images); upgrade Temps on the worker"
             } else {
                 ""
             };
@@ -2776,6 +2777,7 @@ mod tests {
         )
         .expect("git config");
         let request = BuildRequest {
+            pull_base_images: false,
             labels: Default::default(),
             registry_credentials: Default::default(),
             build_secrets: Default::default(),
@@ -2919,6 +2921,24 @@ mod tests {
         }
     }
 
+    /// Only version 3 says so, which an older worker refuses instead of
+    /// building with the images it has.
+    #[test]
+    fn a_worker_is_told_to_pull_base_images() {
+        let source = tempfile::tempdir().expect("source");
+        std::fs::write(source.path().join("Dockerfile"), "FROM node:22\n").expect("Dockerfile");
+        let mut request = context_request(source.path(), None);
+        for (pull, version) in [(false, 1), (true, 3)] {
+            request.pull_base_images = pull;
+            let (_, spec) = prepare_build_context(&request).expect("spec");
+            let sent = serde_json::to_string(&spec).expect("serialize");
+            let received: BuildSpec = serde_json::from_str(&sent).expect("deserialize");
+            assert_eq!(received.version, version);
+            assert_eq!(received.pull_base_images, pull);
+            assert_eq!(sent.contains("pull_base_images"), pull);
+        }
+    }
+
     /// BuildKit's own arguments change how a worker builds (its frontend
     /// image, cache export), so they are refused by name before anything is
     /// uploaded, and the refusal never quotes the value.
@@ -2952,6 +2972,7 @@ mod tests {
         std::fs::write(source.path().join("Dockerfile"), "FROM scratch\n").expect("Dockerfile");
         std::os::unix::fs::symlink("/etc/passwd", source.path().join("linked")).expect("symlink");
         let request = BuildRequest {
+            pull_base_images: false,
             labels: Default::default(),
             registry_credentials: Default::default(),
             build_secrets: Default::default(),
@@ -2989,6 +3010,7 @@ mod tests {
 
     fn context_request(root: &Path, dockerfile: Option<PathBuf>) -> BuildRequest {
         BuildRequest {
+            pull_base_images: false,
             labels: Default::default(),
             registry_credentials: Default::default(),
             build_secrets: Default::default(),
@@ -4433,6 +4455,7 @@ mod tests {
         .unwrap();
         let result = deployer
             .build_image(BuildRequest {
+                pull_base_images: false,
                 labels: Default::default(),
                 registry_credentials: Default::default(),
                 build_secrets: Default::default(),
@@ -4465,6 +4488,7 @@ mod tests {
         let source = tempfile::tempdir().unwrap();
         let result = deployer
             .build_image(BuildRequest {
+                pull_base_images: false,
                 labels: Default::default(),
                 registry_credentials: Default::default(),
                 build_secrets: crate::BuildSecrets::new(

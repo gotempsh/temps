@@ -12202,6 +12202,10 @@
               "null"
             ]
           },
+          "pull_base_images": {
+            "description": "[`crate::BuildRequest::pull_base_images`] (protocol v3).",
+            "type": "boolean"
+          },
           "version": {
             "format": "int32",
             "minimum": 0,
@@ -82917,6 +82921,15 @@
         "properties": {
           "identity_token": {
             "$ref": "#/components/schemas/SecretString"
+          },
+          "newest_build_version": {
+            "description": "The newest version of [`BuildSpec`] the runner can build. One that\nleaves it out predates it and builds up to version 2.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
