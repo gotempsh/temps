@@ -47,11 +47,38 @@ export function refreshParameterInputs(
   return next
 }
 
+/**
+ * The settings no container is created with. Temps does not replace the
+ * container of a service on a worker node, so these are all that can change
+ * there; the server refuses the others.
+ */
+const STORED_ONLY_PARAMETERS = ['buckets', 'ssl_mode']
+
+/** Why a service's container settings cannot be edited, if they cannot. */
+export function containerSettingsUnavailableReason(service: {
+  nodeId?: number | null
+}): string | undefined {
+  if (service.nodeId == null) return undefined
+  return "This service runs on a worker node, where Temps doesn't replace a service's container. Its image, ports, environment and other container settings can't be changed. To use other values, take a backup, create a service with them on the node and restore into it."
+}
+
+/** Whether an edit of the service can change `parameter`. */
+export function isParameterEditable(
+  parameter: string,
+  service: { nodeId?: number | null }
+): boolean {
+  return service.nodeId == null || STORED_ONLY_PARAMETERS.includes(parameter)
+}
+
 /** Why a service's environment overrides cannot be edited, if they cannot. */
 export function envOverridesUnavailableReason(service: {
   topology?: string | null
   backend?: unknown
+  nodeId?: number | null
 }): string | undefined {
+  if (service.nodeId != null) {
+    return "Environment overrides can't be changed for a service on a worker node."
+  }
   if (service.topology === 'cluster') {
     return "Environment overrides aren't available for PostgreSQL clusters yet: their members are created by the cluster reconciler, which does not apply them."
   }

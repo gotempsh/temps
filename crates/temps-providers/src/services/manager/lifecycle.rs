@@ -235,13 +235,20 @@ impl ExternalServiceManager {
                 .await?,
         );
 
-        // Try to stop existing container first (ignore errors — may not exist)
-        let container_name = create_params.name.clone();
-        if let Err(e) = client.stop_service(&container_name).await {
-            info!(
-                "Could not stop remote container {} (may not exist): {}",
-                container_name, e
-            );
+        // Neither the agent's create nor this function replaces a container,
+        // so one that is already there is left as it is, running or not:
+        // stopping it first would only take the service down.
+        if let Some(existing) = self
+            .worker_container(&client, service, *service_type, parameters)
+            .await?
+        {
+            return Err(ExternalServiceError::InitializationFailed {
+                id: service_id,
+                reason: format!(
+                    "node {node_id} already has the container '{existing}', which Temps does not \
+                     replace there; it was left as it is"
+                ),
+            });
         }
 
         // Create the container on the remote node. A database in `enforce`
