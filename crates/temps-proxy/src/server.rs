@@ -1013,20 +1013,25 @@ pub fn setup_proxy_server(
     // ADR-107 D3: the control plane's tunnel origin. Pingora cannot add a
     // listener once it runs, so it is bound now whether or not a tunnel runs
     // here yet.
+    let mut held_tunnel_origin = None;
     if let Some(origin) = proxy_config.tunnel_origin.as_deref() {
         // In a successor, the address the predecessor holds — claimed by
         // address, so the inherited socket is the one this process serves on
-        // (ADR-130). Otherwise the first candidate that binds.
+        // (ADR-130). Otherwise the first candidate that binds, held from here
+        // on and handed to the service below.
         let inherited = graceful_upgrade
             .as_ref()
             .filter(|upgrade| upgrade.receive)
             .and_then(|upgrade| upgrade.inherited_tunnel_origin);
-        if let Some(address) = inherited.or_else(|| {
-            first_bindable_tunnel_origin(tunnel_origin_candidates_for(
+        let address = inherited.or_else(|| {
+            let (address, listener) = bind_tunnel_origin(tunnel_origin_candidates_for(
                 &proxy_config,
                 temps_core::tunnel_origin::tunnel_origin_candidates(),
-            ))
-        }) {
+            ))?;
+            held_tunnel_origin = Some((address.to_string(), listener));
+            Some(address)
+        });
+        if let Some(address) = address {
             proxy_service.add_listener(downstream_tcp_listener(&address.to_string()));
             origin.mark_bound(address.port());
             info!(%address, "Tunnel origin listener configured for the control plane's tunnels");
@@ -1094,10 +1099,14 @@ pub fn setup_proxy_server(
 
     // A panic in the service (its listeners cannot bind) ends the process
     // instead of one thread, so the service manager sees it (issue #2251).
-    server.add_service(crate::fatal_service::ExitOnPanic::new(
+    let mut proxy_service = crate::fatal_service::ExitOnPanic::new(
         proxy_service,
         proxy_config.listeners_bound.clone().unwrap_or_default(),
-    ));
+    );
+    if let Some((address, listener)) = held_tunnel_origin {
+        proxy_service = proxy_service.holding(address, listener);
+    }
+    server.add_service(proxy_service);
 
     info!("Starting proxy server on {}", proxy_config.address);
     if let Some(ref tls_addr) = proxy_config.tls_address {
@@ -1164,7 +1173,7 @@ fn preflight_check_listen_addresses(proxy_config: &ProxyConfig) -> Result<()> {
 
 /// `candidates` without the ports this process's own listeners use (HTTP,
 /// TLS, the console's): they are not bound yet when the tunnel origin is
-/// chosen, so probing would find them free. Compared by port alone, so a
+/// chosen, so it would take them. Compared by port alone, so a
 /// wildcard listener (`0.0.0.0:7481`) excludes its loopback form too.
 fn tunnel_origin_candidates_for(
     proxy_config: &ProxyConfig,
@@ -1187,19 +1196,29 @@ fn tunnel_origin_candidates_for(
         .collect()
 }
 
-/// The first of `candidates` the control plane's tunnel origin can listen
-/// on (ADR-107 D3). The first is the default `edge_port`, which a worker
+/// Listen on the first of `candidates` that is free, for the control plane's
+/// tunnel origin (ADR-107 D3). The first is the default `edge_port`, which a worker
 /// agent on the same machine holds for its own connectors; the control
 /// plane then takes the next free one. Unlike the main listeners, none being
 /// free is not fatal: the proxy serves without it, and a tunnel placed on
 /// the control plane reports why it cannot start.
-fn first_bindable_tunnel_origin(
+///
+/// The socket is returned, not only its address: it stays bound until the
+/// service accepts on it. Testing a port, releasing it and leaving Pingora to
+/// bind it again would let another Temps process on the machine take it in
+/// between, and Pingora's failed bind ends the whole process.
+fn bind_tunnel_origin(
     candidates: impl IntoIterator<Item = std::net::SocketAddr>,
-) -> Option<std::net::SocketAddr> {
+) -> Option<(std::net::SocketAddr, std::net::TcpListener)> {
     let mut tried = Vec::new();
     for address in candidates {
-        match std::net::TcpListener::bind(address) {
-            Ok(_) => {
+        let bound = std::net::TcpListener::bind(address).and_then(|listener| {
+            // Pingora's runtime takes over only a socket that does not block.
+            listener.set_nonblocking(true)?;
+            Ok(listener)
+        });
+        match bound {
+            Ok(listener) => {
                 if !tried.is_empty() {
                     tracing::warn!(
                         %address,
@@ -1209,7 +1228,7 @@ fn first_bindable_tunnel_origin(
                          only on the control plane follow it"
                     );
                 }
-                return Some(address);
+                return Some((address, listener));
             }
             Err(error) => {
                 debug!(%address, %error, "tunnel origin port taken; trying the next one");
@@ -1887,15 +1906,53 @@ mod preflight_bind_tests {
             let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             probe.local_addr().unwrap()
         };
-        assert_eq!(first_bindable_tunnel_origin([taken, free]), Some(free));
-        assert_eq!(first_bindable_tunnel_origin([taken]), None);
+        let chosen = |candidates: &[std::net::SocketAddr]| {
+            bind_tunnel_origin(candidates.iter().copied()).map(|(address, _)| address)
+        };
+        assert_eq!(chosen(&[taken, free]), Some(free));
+        assert_eq!(chosen(&[taken]), None);
         drop(held);
-        assert_eq!(first_bindable_tunnel_origin([taken, free]), Some(taken));
+        assert_eq!(chosen(&[taken, free]), Some(taken));
+    }
+
+    /// Two servers on one machine that start at the same moment: each holds
+    /// the port it chose from then on, so no two choose the same one, however
+    /// close together they are.
+    #[test]
+    fn proxies_that_start_at_the_same_moment_choose_different_ports() {
+        const PROXIES: usize = 8;
+        for _ in 0..50 {
+            // More ports than proxies: another program may take one meanwhile.
+            let candidates: Vec<std::net::SocketAddr> = {
+                let free: Vec<_> = (0..2 * PROXIES)
+                    .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+                    .collect();
+                free.iter().map(|l| l.local_addr().unwrap()).collect()
+            };
+            let together = std::sync::Barrier::new(PROXIES);
+            let held: Vec<_> = std::thread::scope(|scope| {
+                let starting: Vec<_> = (0..PROXIES)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            together.wait();
+                            bind_tunnel_origin(candidates.iter().copied())
+                        })
+                    })
+                    .collect();
+                starting
+                    .into_iter()
+                    .map(|proxy| proxy.join().unwrap().expect("a free port"))
+                    .collect()
+            });
+            let ports: std::collections::HashSet<u16> =
+                held.iter().map(|(address, _)| address.port()).collect();
+            assert_eq!(ports.len(), PROXIES, "{held:?}");
+        }
     }
 
     /// ADR-107 D3: the fallback never takes a port the proxy's own HTTP or
     /// TLS listener (or the console's) is configured on, wildcard included:
-    /// they are bound after the choice, so the probe would find them free.
+    /// they are bound after the choice, so they still look free.
     #[test]
     fn the_tunnel_origin_never_takes_the_proxy_listener_ports() {
         let candidates: Vec<std::net::SocketAddr> = (7480..=7485)
@@ -1928,10 +1985,11 @@ mod preflight_bind_tests {
             ..Default::default()
         };
         assert_eq!(
-            first_bindable_tunnel_origin(tunnel_origin_candidates_for(
+            bind_tunnel_origin(tunnel_origin_candidates_for(
                 &proxy_config,
                 [taken, tls, next]
-            )),
+            ))
+            .map(|(address, _)| address),
             Some(next)
         );
         drop(held);
