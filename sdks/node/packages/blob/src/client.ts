@@ -435,7 +435,7 @@ export class BlobClient {
     if (project === undefined) {
       throw BlobError.missingConfig('projectId');
     }
-    return { pathname, requestUrl: `${this.apiUrl}/api/blob/${project}/${pathname}` };
+    return { pathname, requestUrl: `${this.apiUrl}/api/blob/${project}/${encodePathname(pathname)}` };
   }
 
   /**
@@ -443,19 +443,11 @@ export class BlobClient {
    * and, for a URL that has one, its project ID
    */
   private parseBlobUrl(url: string): { pathname: string; projectId?: string } {
-    let path: string;
+    let path = url;
 
-    // Handle both full URLs and relative paths
+    // Not with `new URL()`: it resolves dot segments, which are refused later
     if (url.startsWith('http://') || url.startsWith('https://')) {
-      try {
-        const parsedUrl = new URL(url);
-        path = parsedUrl.pathname;
-      } catch {
-        // If URL parsing fails, treat as pathname
-        path = url;
-      }
-    } else {
-      path = url;
+      path = url.replace(/^https?:\/\/[^/\\?#]*/, '').replace(/[?#].*$/s, '');
     }
 
     // Remove /api/blob/ prefix if present
@@ -482,6 +474,27 @@ export class BlobClient {
 
     return { pathname: path };
   }
+}
+
+/**
+ * Encode a pathname for a request URL. An encoded one stays as it is.
+ *
+ * Refuses `.` and `..` segments: resolving the URL would apply them, and the
+ * request would leave the folder, or the blob store, it was meant for.
+ */
+function encodePathname(pathname: string): string {
+  let encoded: string;
+  try {
+    encoded = encodeURI(pathname)
+      .replace(/%25([0-9a-f]{2})/gi, '%$1')
+      .replace(/[?#]/g, encodeURIComponent);
+  } catch {
+    throw BlobError.invalidInput('the pathname is not valid Unicode');
+  }
+  if (encoded.split(/\/|%2f/i).some((segment) => /^(\.|%2e){1,2}$/i.test(segment))) {
+    throw BlobError.invalidInput("a pathname cannot have '.' or '..' as a segment");
+  }
+  return encoded;
 }
 
 /**

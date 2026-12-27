@@ -112,12 +112,6 @@ impl BackupEngine for S3MirrorEngine {
         let service_id = v2_common::require_i32_param(&ctx.params, "service_id")?;
         let s3_source_id = v2_common::require_i32_param(&ctx.params, "s3_source_id")?;
 
-        // ── Destination S3 source + bucket reachability ──────────────────────
-        let s3_dest = v2_common::load_s3_source(deps.db.as_ref(), s3_source_id).await?;
-        let s3_dest_client =
-            v2_common::build_s3_client(&s3_dest, &deps.encryption_service, "s3-mirror-engine")?;
-        v2_common::assert_bucket_reachable(&s3_dest_client, &s3_dest.bucket_name).await?;
-
         // ── Source service config (host/port/creds) ──────────────────────────
         let service = temps_entities::external_services::Entity::find_by_id(service_id)
             .one(deps.db.as_ref())
@@ -128,12 +122,14 @@ impl BackupEngine for S3MirrorEngine {
             .ok_or_else(|| BackupError::PermanentFailure {
                 reason: format!("service {} not found", service_id),
             })?;
+        let src = v2_common::open_service_settings(&service, &deps.encryption_service)?;
 
-        let service_config_json = deps
-            .encryption_service
-            .decrypt_string(service.config.as_deref().unwrap_or("{}"))
-            .unwrap_or_else(|_| "{}".to_string());
-        let src: Value = serde_json::from_str(&service_config_json).unwrap_or_else(|_| json!({}));
+        // ── Destination S3 source + bucket reachability ──────────────────────
+        let s3_dest = v2_common::load_s3_source(deps.db.as_ref(), s3_source_id).await?;
+        let s3_dest_client =
+            v2_common::build_s3_client(&s3_dest, &deps.encryption_service, "s3-mirror-engine")?;
+        v2_common::assert_bucket_reachable(&s3_dest_client, &s3_dest.bucket_name).await?;
+
         let source_access_key = src
             .get("access_key")
             .or_else(|| src.get("access_key_id"))
