@@ -374,9 +374,16 @@ mod tests {
         let absent = replace_walg_env_key(docker, name, path, &s3).await?;
         sh(format!("printf %s {} > {path}", shell_escape(OLD))).await?;
         // It waits for another writer, also where `flock` is BusyBox's.
-        let other_writer = sh(format!("exec 9>>{path}.lock; flock 9; sleep 3"));
+        let other_writer = sh(format!(
+            "exec 9>>{path}.lock; flock 9; touch /tmp/locked; sleep 3"
+        ));
         let renewal = async {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            for _ in 0..100 {
+                if sh("[ -e /tmp/locked ]".to_string()).await.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
             let started = std::time::Instant::now();
             let outcome = replace_walg_env_key(docker, name, path, &s3).await;
             (outcome, started.elapsed())
