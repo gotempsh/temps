@@ -17,6 +17,12 @@ pub enum DeploymentError {
     #[error(transparent)]
     SourceRefused(#[from] temps_core::WorkloadSourceError),
 
+    /// The image a rollback or promotion would run is not allowed in its
+    /// environment. `deployment_id` is the new deployment, recorded as failed;
+    /// the environment keeps the one it had.
+    #[error("Deployment {deployment_id} was not started: {reason}")]
+    ImageRefused { deployment_id: i32, reason: String },
+
     #[error("Database error: {reason}")]
     DatabaseError { reason: String },
 

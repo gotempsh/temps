@@ -5,6 +5,10 @@ use super::cleanup::{recorded_container_ownership, RecordedContainerOwnership};
 use super::redeploy::check_redeploy_plan_batch;
 use super::reuse::deployment_asset_origin;
 use super::*;
+use axum::http::StatusCode;
+use temps_deployer::image_admission::{
+    ImageAdmission, ImageAdmissionDecision, ImageAdmissionRequest,
+};
 use temps_presets::stored_preset::StoredPresetConfigExt;
 
 use chrono::Utc;
@@ -5436,6 +5440,98 @@ async fn failed_rollback_keeps_current_deployment_active() -> Result<(), Box<dyn
         "a failed candidate must not stop the active deployment"
     );
 
+    Ok(())
+}
+
+/// A plugin's deployment check that gives the same answer about every image.
+struct AnswersEveryImage(Result<ImageAdmissionDecision, &'static str>);
+
+#[async_trait::async_trait]
+impl ImageAdmission for AnswersEveryImage {
+    async fn admit(
+        &self,
+        _: &ImageAdmissionRequest,
+    ) -> Result<ImageAdmissionDecision, Box<dyn std::error::Error + Send + Sync>> {
+        self.0.clone().map_err(Into::into)
+    }
+}
+
+/// A refused image is the caller's to change, so it is a 422 that says why. A
+/// check that broke says nothing about the image and stays a 500. Either way
+/// nothing starts and the environment keeps what it runs.
+#[tokio::test]
+async fn a_rollback_or_promotion_whose_image_is_refused_answers_422(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let test_db = match TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker unavailable; skipping: {error}");
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let db = test_db.connection_arc();
+    let (project, environment, target) = setup_test_data(&db).await?;
+
+    for (answer, status, reason) in [
+        (
+            Ok(ImageAdmissionDecision::Refuse {
+                reason: "it is not signed".to_string(),
+            }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "it is not signed",
+        ),
+        (
+            Err("the check broke"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the check broke",
+        ),
+    ] {
+        for rollback in [true, false] {
+            // Creating a container panics: the mock expects none.
+            let mut deployer = MockContainerDeployer::new();
+            expect_control_plane_images(&mut deployer, ControlPlaneImages::Held);
+            let mut service = create_deployment_service_for_test(db.clone());
+            service.deployer = Arc::new(deployer);
+            service.set_image_admission(Arc::new(AnswersEveryImage(answer.clone())));
+
+            let error = if rollback {
+                service.rollback_to_deployment(project.id, target.id).await
+            } else {
+                service
+                    .promote_deployment(project.id, target.id, environment.id)
+                    .await
+            }
+            .expect_err("the image is not run");
+
+            let attempt = deployments::Entity::find()
+                .filter(deployments::Column::EnvironmentId.eq(environment.id))
+                .order_by_desc(deployments::Column::Id)
+                .one(db.as_ref())
+                .await?
+                .ok_or("the attempt is recorded")?;
+            assert_ne!(attempt.id, target.id);
+            assert_eq!(attempt.state, "failed");
+            assert!(
+                attempt
+                    .cancelled_reason
+                    .is_some_and(|stored| stored.contains(reason)),
+                "rollback: {rollback}"
+            );
+
+            let problem = temps_core::problemdetails::Problem::from(error);
+            assert_eq!(problem.status_code, status, "rollback: {rollback}");
+            let body = serde_json::to_string(&problem.body)?;
+            assert!(body.contains(reason), "{body}");
+            assert!(body.contains(&attempt.id.to_string()), "{body}");
+
+            let environment = environments::Entity::find_by_id(environment.id)
+                .one(db.as_ref())
+                .await?
+                .ok_or("environment disappeared")?;
+            assert_ne!(environment.current_deployment_id, Some(attempt.id));
+        }
+    }
     Ok(())
 }
 
