@@ -129,8 +129,22 @@ pub async fn service_operation(
             user: built.user.map(str::to_string),
             detach: false,
         },
+        cleanup_of(&operation),
     )
     .await
+}
+
+/// What becomes of the container when the end of `operation`'s command is not
+/// known: Docker's answer was lost, or the control plane stopped waiting.
+/// Restarting it is the only way to be sure that nothing of a command still
+/// runs, which matters for one that changes the server. Looking for installed
+/// tools changes nothing and ends by itself, and the console asks for it to
+/// show what a backup would use: that must never interrupt the database.
+fn cleanup_of(operation: &ServiceOperation) -> ExecCleanupMode {
+    match operation {
+        ServiceOperation::CheckBackupTools { .. } => ExecCleanupMode::Wait,
+        _ => ExecCleanupMode::Restart,
+    }
 }
 
 /// Whether this node's Docker says `container` is a managed service's: it
@@ -330,6 +344,119 @@ mod tests {
 
     fn drop_node() -> Value {
         json!({"name": "drop_cluster_node", "node_name": "postgres-orders-2", "force": false})
+    }
+
+    /// A Docker daemon that runs the command to its end and then cannot say how
+    /// it ended. It counts the container's restarts and stops.
+    #[derive(Default)]
+    struct ForgetfulDaemon {
+        exec_inspected: std::sync::atomic::AtomicBool,
+        interruptions: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ForgetfulDaemon {
+        async fn answer(
+            State(daemon): State<Arc<Self>>,
+            request: axum::extract::Request,
+        ) -> axum::response::Response {
+            use std::sync::atomic::Ordering;
+            let uri = request.uri().clone();
+            let path: Vec<&str> = uri
+                .path()
+                .split('/')
+                .filter(|part| !part.is_empty() && !part.starts_with("v1."))
+                .collect();
+            match path.as_slice() {
+                ["containers", _, "json"] => Json(json!({
+                    "Id": canonical_id(),
+                    "Name": format!("/{NAME}"),
+                    "Config": {"Labels": service_labels(NAME)},
+                }))
+                .into_response(),
+                ["containers", _, "exec"] => {
+                    (StatusCode::CREATED, Json(json!({"Id": "exec-1"}))).into_response()
+                }
+                // Known before it starts, not after it ended.
+                ["exec", "exec-1", "json"] => {
+                    if daemon.exec_inspected.swap(true, Ordering::SeqCst) {
+                        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    }
+                    Json(json!({"ContainerID": canonical_id(), "Running": false})).into_response()
+                }
+                ["exec", "exec-1", "start"] => {
+                    // The command's output, which ends at once.
+                    tokio::spawn(async move { hyper::upgrade::on(request).await.map(drop) });
+                    (
+                        StatusCode::SWITCHING_PROTOCOLS,
+                        [("connection", "Upgrade"), ("upgrade", "tcp")],
+                    )
+                        .into_response()
+                }
+                ["containers", _, "restart" | "stop"] => {
+                    daemon.interruptions.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::NO_CONTENT.into_response()
+                }
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+    }
+
+    /// The console looks for a service's backup tools before anyone asks for a
+    /// backup. When Docker cannot say how that check ended, the database goes on
+    /// running. A command that changes the server still has its container
+    /// restarted, the only way to know nothing of it runs on.
+    #[tokio::test]
+    async fn looking_for_backup_tools_never_interrupts_the_service() {
+        use std::sync::atomic::Ordering;
+        for (operation, interruptions) in [
+            (json!({"name": "check_backup_tools", "tools": "wal_g"}), 0),
+            (
+                json!({"name": "check_backup_tools", "tools": "mariadb_pitr"}),
+                0,
+            ),
+            (drop_node(), 1),
+        ] {
+            let daemon = Arc::new(ForgetfulDaemon::default());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let router = Router::new()
+                .fallback(ForgetfulDaemon::answer)
+                .with_state(daemon.clone());
+            let server = tokio::spawn(async move { axum::serve(listener, router).await });
+            let docker = bollard::Docker::connect_with_http(
+                &format!("http://{address}"),
+                5,
+                bollard::API_DEFAULT_VERSION,
+            )
+            .unwrap();
+
+            let (status, body) = call(app(docker, false), NAME, operation.clone()).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            let error = body["error"].as_str().unwrap_or_default();
+            assert!(
+                error.contains("Failed to inspect completed Docker exec"),
+                "{operation}: {error}"
+            );
+            assert_eq!(
+                error.contains("its container was left running"),
+                interruptions == 0,
+                "{operation}: {error}"
+            );
+            // The clean-up runs after the answer.
+            let waited = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                while daemon.interruptions.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await;
+            assert_eq!(waited.is_ok(), interruptions > 0, "{operation}");
+            assert_eq!(
+                daemon.interruptions.load(Ordering::SeqCst),
+                interruptions,
+                "{operation}"
+            );
+            server.abort();
+        }
     }
 
     /// Policy or not, a managed service's container gets the command this agent

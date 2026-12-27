@@ -21,8 +21,9 @@ use std::sync::Arc;
 
 use crate::exec_timeout::{
     completed_exec_exit_code, exec_start_was_rejected, monitor_exec_until_stopped,
-    resolve_container_id, resolve_exec_container_id, run_exec_with_deadline, ExecCleanupGuard,
-    ExecCompletionError, ExecDeadlineOutcome,
+    resolve_container_id, resolve_exec_container_id, run_exec_with_cleanup_mode,
+    run_exec_with_deadline, ExecCleanupGuard, ExecCleanupMode, ExecCompletionError,
+    ExecDeadlineOutcome,
 };
 use crate::handlers::{
     captured_error_response, captured_ok_response, container_identity_error_status,
@@ -1641,7 +1642,16 @@ pub async fn service_exec(
         }
     };
     match resolve_service_container(docker, &request.container_name).await {
-        Ok(container_id) => run_in_service_container(docker, &limits, container_id, request).await,
+        Ok(container_id) => {
+            run_in_service_container(
+                docker,
+                &limits,
+                container_id,
+                request,
+                ExecCleanupMode::Restart,
+            )
+            .await
+        }
         Err(response) => response,
     }
 }
@@ -1671,11 +1681,14 @@ async fn resolve_service_container(
 
 /// Run `request`'s command in the container it names, already resolved to
 /// `cleanup_container_id`, within this agent's exec limits and deadline.
+/// `cleanup` is what becomes of the container when the end of an attached
+/// command is not known.
 async fn run_in_service_container(
     docker: &bollard::Docker,
     limits: &Arc<AgentResourceLimits>,
     cleanup_container_id: String,
     request: ServiceExecRequest,
+    cleanup: ExecCleanupMode,
 ) -> axum::response::Response {
     use bollard::exec::{CreateExecOptions, StartExecOptions};
 
@@ -1876,13 +1889,15 @@ async fn run_in_service_container(
         capture_permit,
         operation_permit,
         container_permit,
-    );
+    )
+    .with_cleanup_mode(cleanup);
 
-    let (output, response_permit) = match run_exec_with_deadline(
+    let (output, response_permit) = match run_exec_with_cleanup_mode(
         docker,
         &exec_create.id,
         &cleanup_container_id,
         SERVICE_EXEC_TIMEOUT,
+        cleanup,
         capture_exec_output(docker, &exec_create.id, SERVICE_EXEC_CAPTURE_LIMITS),
     )
     .await
@@ -1909,7 +1924,7 @@ async fn run_in_service_container(
                 cleanup_guard.disarm();
             }
             let cleanup_note = if cleanup_scheduled {
-                "its container restart was scheduled to stop any ambiguous command workload"
+                cleanup.after_lost_result()
             } else {
                 "Docker definitively rejected the command before it started; its container was not restarted"
             };
@@ -1927,8 +1942,9 @@ async fn run_in_service_container(
             return error_response(
                 StatusCode::GATEWAY_TIMEOUT,
                 format!(
-                    "Command in '{}' exceeded the 5-minute worker deadline; its container was restarted to stop the complete command workload",
-                    request.container_name
+                    "Command in '{}' exceeded the 5-minute worker deadline; {}",
+                    request.container_name,
+                    cleanup.after_deadline()
                 ),
             )
             .into_response();
@@ -1937,8 +1953,9 @@ async fn run_in_service_container(
             return error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!(
-                    "Command in '{}' exceeded the 5-minute worker deadline, but the worker could not restart its container to stop the complete workload: {error}",
-                    request.container_name
+                    "Command in '{}' exceeded the 5-minute worker deadline, {}: {error}",
+                    request.container_name,
+                    cleanup.after_failed_cleanup()
                 ),
             )
             .into_response();

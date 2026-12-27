@@ -1539,10 +1539,10 @@ async fn exec_container_with_cleanup(
     )
     .await;
 
-    let cleanup_action = if cleanup_mode == ExecCleanupMode::Stop {
-        "stopped"
-    } else {
-        "restarted"
+    let cleanup_action = match cleanup_mode {
+        ExecCleanupMode::Stop => "stopped",
+        ExecCleanupMode::Restart => "restarted",
+        ExecCleanupMode::Wait => "left running",
     };
     match result {
         ExecDeadlineOutcome::Completed(Ok((exit_code, stdout, stderr))) => {

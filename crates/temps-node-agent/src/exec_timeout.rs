@@ -25,6 +25,47 @@ pub(crate) enum ExecCleanupMode {
     #[default]
     Restart,
     Stop,
+    /// Leave the container alone and wait for the command to end. For a fixed
+    /// command of this agent's that only reads and ends by itself: a lost
+    /// result, a cancelled request included, is no reason to interrupt the
+    /// service it looked at.
+    Wait,
+}
+
+/// What the answer to a service command says became of its container.
+impl ExecCleanupMode {
+    /// Docker did not say how the command ended.
+    pub(crate) fn after_lost_result(self) -> &'static str {
+        match self {
+            Self::Restart => {
+                "its container restart was scheduled to stop any ambiguous command workload"
+            }
+            Self::Stop => {
+                "its container was scheduled to be stopped with any ambiguous command workload"
+            }
+            Self::Wait => "the command only reads, so its container was left running",
+        }
+    }
+
+    /// The command passed its deadline, and the clean-up succeeded.
+    pub(crate) fn after_deadline(self) -> &'static str {
+        match self {
+            Self::Restart => "its container was restarted to stop the complete command workload",
+            Self::Stop => "its container was stopped with the complete command workload",
+            Self::Wait => "it has ended since, and its container was left running",
+        }
+    }
+
+    /// The command passed its deadline, and so far the clean-up failed.
+    pub(crate) fn after_failed_cleanup(self) -> &'static str {
+        match self {
+            Self::Restart => {
+                "but the worker could not restart its container to stop the complete workload"
+            }
+            Self::Stop => "but the worker could not stop its container",
+            Self::Wait => "and its container was left running",
+        }
+    }
 }
 
 const ORPHAN_INITIAL_RETRY: Duration = Duration::from_secs(5);
@@ -47,6 +88,11 @@ pub(crate) enum ExecTerminationError {
         exec_id: String,
         container_id: String,
         reason: String,
+    },
+    #[error("Docker exec '{exec_id}' in container '{container_id}' has not ended yet")]
+    StillRunning {
+        exec_id: String,
+        container_id: String,
     },
     #[error("Failed to inspect timed-out Docker exec '{exec_id}': {source}")]
     Inspect {
@@ -148,7 +194,8 @@ pub(crate) fn exec_start_was_rejected(error: &bollard::errors::Error) -> bool {
 /// upstream request times out). Keeping this guard armed across every await
 /// ensures that cancellation and ambiguous output/inspection failures retain
 /// operation and per-container ownership while starting the same pinned-
-/// container cleanup workflow (restart for operator exec, stop for probes).
+/// container cleanup workflow (restart for operator exec, stop for probes, only
+/// waiting for read-only checks).
 /// Capture capacity is released as soon as its
 /// buffers disappear. Only a positively completed exec or a successful
 /// synchronous restart may disarm the lifecycle guard.
@@ -357,8 +404,12 @@ async fn terminate_exec_container(
     container_id: &str,
     mode: ExecCleanupMode,
 ) -> Result<(), ExecTerminationError> {
-    if mode == ExecCleanupMode::Restart {
-        return restart_exec_container(docker, exec_id, container_id).await;
+    match mode {
+        ExecCleanupMode::Restart => {
+            return restart_exec_container(docker, exec_id, container_id).await
+        }
+        ExecCleanupMode::Wait => return read_only_exec_ended(docker, exec_id, container_id).await,
+        ExecCleanupMode::Stop => {}
     }
     let stop = tokio::time::timeout(
         RESTART_REQUEST_TIMEOUT,
@@ -387,6 +438,29 @@ async fn terminate_exec_container(
             exec_id: exec_id.into(),
             container_id: container_id.into(),
             reason: error.to_string(),
+        }),
+    }
+}
+
+/// `Ok` once a read-only command has ended, or Docker does not know it any
+/// more: it changes nothing, so one that ran on unknown to Docker is harmless.
+async fn read_only_exec_ended(
+    docker: &Docker,
+    exec_id: &str,
+    container_id: &str,
+) -> Result<(), ExecTerminationError> {
+    match docker.inspect_exec(exec_id).await {
+        Ok(inspect) if inspect.running == Some(false) => Ok(()),
+        Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 404, ..
+        }) => Ok(()),
+        Ok(_) => Err(ExecTerminationError::StillRunning {
+            exec_id: exec_id.to_string(),
+            container_id: container_id.to_string(),
+        }),
+        Err(source) => Err(ExecTerminationError::Inspect {
+            exec_id: exec_id.to_string(),
+            source,
         }),
     }
 }
@@ -694,6 +768,61 @@ mod tests {
             0,
             "late cleanup must never resurrect a failed candidate"
         );
+        server.abort();
+        Ok(())
+    }
+
+    /// A read-only check whose result is lost, or whose request the control
+    /// plane gave up on, leaves the service it looked at alone. Its slots stay
+    /// taken until Docker says the command ended.
+    #[tokio::test]
+    async fn a_read_only_check_is_waited_for_and_its_container_left_alone(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (docker, state, server) = mock_docker(false).await?;
+        let timed_out = || {
+            run_exec_with_cleanup_mode(
+                &docker,
+                "exec-1",
+                CONTAINER_ID,
+                Duration::ZERO,
+                ExecCleanupMode::Wait,
+                std::future::pending::<()>(),
+            )
+        };
+        assert!(matches!(
+            timed_out().await,
+            ExecDeadlineOutcome::TerminationFailed(ExecTerminationError::StillRunning { .. })
+        ));
+
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let guard = ExecCleanupGuard::new_without_capture(
+            docker.clone(),
+            "exec-1".into(),
+            CONTAINER_ID.into(),
+            None,
+            slots.clone().acquire_owned().await?,
+        )
+        .with_cleanup_mode(ExecCleanupMode::Wait);
+        drop(guard);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(slots.available_permits(), 0, "the command still runs");
+
+        state.exec_running.store(false, Ordering::SeqCst);
+        tokio::time::timeout(ORPHAN_INITIAL_RETRY * 2, async {
+            while slots.available_permits() == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        assert!(matches!(
+            timed_out().await,
+            ExecDeadlineOutcome::ContainerTerminated
+        ));
+        // Docker lost track of the command, as after a restart of the daemon.
+        terminate_exec_container(&docker, "gone", CONTAINER_ID, ExecCleanupMode::Wait).await?;
+
+        assert_eq!(state.restart_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(state.stop_calls.load(Ordering::SeqCst), 0);
         server.abort();
         Ok(())
     }
