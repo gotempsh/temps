@@ -682,10 +682,7 @@ const ASK_FOR_THE_KEY: &[(&str, &str)] = &[
         "temps-config/src/cluster_ca.rs",
         "encryption_key_is_doubted(",
     ),
-    (
-        "temps-domains/src/tls/repository.rs",
-        "installation_key_is_recorded(",
-    ),
+    ("temps-domains/src/tls/repository.rs", "replaceable_values("),
     (
         "temps-environments/src/services/env_var_encryption_backfill.rs",
         "installation_key_is_recorded(",
@@ -750,7 +747,7 @@ const CALLS: &[(&str, usize)] = &[
     ("temps-dns/src/services/domain_delivery.rs", 1),
     ("temps-dns/src/services/provider_service.rs", 2),
     ("temps-domains/src/domain_service.rs", 2),
-    ("temps-domains/src/tls/repository.rs", 1),
+    ("temps-domains/src/tls/repository.rs", 2),
     ("temps-email/src/services/provider_service.rs", 2),
     ("temps-entities/src/s3_sources.rs", 3),
     (
