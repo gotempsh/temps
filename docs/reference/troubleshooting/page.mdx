@@ -205,6 +205,14 @@ A restored administrator can approve changes once their second factor and their 
 - **The backup could not be made.** The message has what `pg_dump` said. Fix that and start again.
 - **Temps was stopped while it made the backup.** Start again.
 
+- **Registered columns do not fit.** A program that extends Temps registered a column its table does not have. The message names it. Update that program.
+
+### Secrets cannot be saved
+
+The database was restored to an earlier time, or replaced, while Temps was running, and no longer has the keys Temps encrypts secrets with. Temps then saves no secret, because nobody could read it after the next start. Secrets that are in the database can still be read.
+
+Finish the restore, then restart Temps, and enter again what could not be saved. To avoid this, stop Temps before you restore its database.
+
 ### The GeoLite2 database is missing
 
 ```

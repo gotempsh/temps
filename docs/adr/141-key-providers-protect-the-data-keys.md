@@ -74,16 +74,21 @@ data of the value. A value copied into another column is not accepted there: the
 background job and the check compare the column it names with the one it is in, and
 report it like a value no key opens. A label changed to match does not open.
 
-It does **not** belong to its row, although that sounds stronger:
+It does **not** belong to its row, or to the project that owns it, although that
+sounds stronger:
 
 - It would stop little. Whoever can write to the database and wants another
   project's variable does not have to copy the value. They change
   `env_vars.project_id`, or the foreign key that leads to a stored credential, and
-  the value stays in its row.
+  the value stays in its row. Or they give their own account access to that project,
+  and the server shows it to them. Naming the project in the value changes none of
+  that.
 - It would cost more than it gives. A value is sealed before the database gives
   the row its id, and an upsert does not know which row it meets, so each of these
   would write the row, seal for its id and write again. A path that forgets the
-  second step, or a script that gives rows new ids, loses the value for good.
+  second step, or a script that gives rows new ids, loses the value for good. With
+  the project in it, every move or copy between projects, also those still to be
+  written, would have to seal the value again, and one that does not loses it.
 
 So a value in another row of the same column opens there. What limits that is who
 can write to the database, not the encryption. Two kinds of values were bound to
@@ -250,6 +255,50 @@ column than it writes to, and when the list and the real schema disagree.
 A process that cannot open the active data key does not seal with the installation
 key instead. Storing a secret then fails. A process that meets a value with a key
 it has not opened yet looks for new keys within five seconds.
+
+### A value is stored only together with its key
+
+The data keys are in the memory of every running server. When somebody restores the
+database to a time before them while Temps runs, what the servers go on saving is
+sealed with keys that are stored nowhere, and is lost at the next restart. Nobody
+should have to know that, so Temps looks after it itself:
+
+- **The database refuses such a value.** A trigger on each table with sealed values
+  looks up the key that a new value names, in the transaction that stores the value,
+  and keeps the key's row locked until that ends. That holds for every writer and
+  every server. It costs about 0.05 ms for a new secret, and an update that changes no
+  secret less than a tenth of that. The server puts the triggers there itself when it
+  starts, because the tables of programs outside core need them too, and always before
+  data keys start, so the backup from before has them. It reads the row as JSON: a
+  later migration can change or drop a column without knowing about it. The tools
+  `psql` and `pg_restore` pass, because a backup can bring the values back before the
+  keys.
+- **The background job asks the same** once for each batch, in its transaction.
+- **Each server looks every five seconds** whether its keys are stored. While they are
+  not, it seals nothing, not with the installation key either. The console says so on
+  every page, the log once, and every save that fails gives the reason. When the restore
+  was of a newer backup and the keys come back, the server goes on by itself.
+  Otherwise it needs a restart, which is part of a restore anyway: other parts of
+  Temps hold what they have read before.
+- **Connections a restore has broken are replaced.** `pg_restore --clean` makes the
+  TimescaleDB extension again, and every connection opened before that fails at each
+  query from then on. A server that cannot look for its keys closes those.
+- **What slips in during the restore is put right.** `pg_restore` makes the triggers
+  last. A value saved between the rows and the triggers can only be opened by the
+  server that saved it, so that server looks for such values for a minute and seals
+  them with the installation key. It does that only when the database is from before
+  data keys as a whole, which it says itself, in a row written after those of the keys.
+
+What is left: a server that is killed within those seconds takes the values of these
+seconds with it. Stopping Temps before a restore, as the instructions say, leaves
+nothing.
+
+### Data keys that were started stay started
+
+`encryption_installation` says since when data keys seal. Clearing those times would
+bring the installation key back without a word, so a stored key that seals values is
+enough: the installation counts as started, and a server that finds no active key among
+them does not start and says which one is missing.
 
 ### Columns of programs outside core
 
