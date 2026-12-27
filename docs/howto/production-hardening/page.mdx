@@ -191,7 +191,7 @@ Temps first backs up the database, reads the backup back and compares it with th
 
 Keep your own copy of `encryption_key` outside the server, as always. If Temps cannot make the backup, for example because a managed database does not allow it, the dialog says why and asks you to confirm that you made one.
 
-To go back, follow [Roll back an upgrade](/docs/upgrade#roll-back-an-upgrade) from step 3 with this file as the backup and the same `encryption_key`. Everything stored after the backup is lost, and if Temps is connected to Temps Cloud, you connect it again.
+To go back, **stop Temps on every server first**. Then follow [Roll back an upgrade](/docs/upgrade#roll-back-an-upgrade) from step 3 with this file as the backup and the same `encryption_key`. Everything stored after the backup is lost, and if Temps is connected to Temps Cloud, you connect it again.
 
 New secrets use the data keys ten minutes later. The stored ones are then encrypted again in the background, slowly on purpose, while everything keeps working. A restart does not lose the progress. At the end every secret is opened once more, and only then does the page say **Encrypted with data keys**.
 

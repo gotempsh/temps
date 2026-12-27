@@ -148,7 +148,7 @@ Do not continue if the dry run fails. Fix the reported prerequisite or select an
 
 ## Fence the target {{ anchor: true, id: 'fence-the-target' }}
 
-Stop every process that can write to the target control plane. For a typical systemd installation:
+Stop every process that can write to the target control plane, on every server that uses this database. Secrets that a running Temps saves in the seconds around the restore can be lost for good. For a typical systemd installation:
 
 ```bash
 sudo systemctl stop temps

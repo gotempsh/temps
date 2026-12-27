@@ -429,7 +429,7 @@ To roll back fully, restore the database as well.
 
 The example below is for a `deploy.sh` install (database container `temps-timescaledb`, user and database `temps`, data in `~/.temps/data`). Adjust names to your setup.
 
-1. **Stop every Temps process connected to this database**, including standalone proxies and other console nodes. Keep them stopped until restore completes.
+1. **Stop every Temps process connected to this database**, including standalone proxies and other console nodes. Keep them stopped until restore completes. Never restore the database while Temps runs: secrets saved in the seconds around the restore can be lost for good.
 
    ```bash
    sudo systemctl stop temps

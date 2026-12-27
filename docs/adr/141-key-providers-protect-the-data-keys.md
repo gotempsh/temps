@@ -264,8 +264,8 @@ sealed with keys that are stored nowhere, and is lost at the next restart. Nobod
 should have to know that, so Temps looks after it itself:
 
 - **The database refuses such a value.** A trigger on each table with sealed values
-  looks up the key that a new value names, in the transaction that stores the value,
-  and keeps the key's row locked until that ends. That holds for every writer and
+  looks up the key that a new value names, and a wrapped form of it, in the
+  transaction that stores the value, and keeps both rows locked until that ends. That holds for every writer and
   every server. It costs about 0.05 ms for a new secret, and an update that changes no
   secret less than a tenth of that. The server puts the triggers there itself when it
   starts, because the tables of programs outside core need them too, and always before
@@ -274,12 +274,17 @@ should have to know that, so Temps looks after it itself:
   `psql` and `pg_restore` pass, because a backup can bring the values back before the
   keys.
 - **The background job asks the same** once for each batch, in its transaction.
-- **Each server looks every five seconds** whether its keys are stored. While they are
-  not, it seals nothing, not with the installation key either. The console says so on
-  every page, the log once, and every save that fails gives the reason. When the restore
-  was of a newer backup and the keys come back, the server goes on by itself.
-  Otherwise it needs a restart, which is part of a restore anyway: other parts of
-  Temps hold what they have read before.
+- **Each server looks every five seconds** whether the next start could open its keys:
+  they are stored, each with what its key provider wrapped, and unchanged since the
+  server opened them. The provider is asked only about one that changed. While a key is
+  missing, the server seals nothing, not with the installation key either. The console
+  says so on every page, the log once, and every save that fails gives the reason. When
+  the keys come back, the server goes on by itself.
+- **It says what helps, because that differs.** A database from before data keys, or
+  another one, does without the keys: finish the restore and restart Temps. One that
+  uses data keys and lacks some, or only their wrapped form, does not open after a
+  restart. The running servers are then the last to have the keys, so Temps says to
+  put the rows back from a backup and **not** to restart before that.
 - **Connections a restore has broken are replaced.** `pg_restore --clean` makes the
   TimescaleDB extension again, and every connection opened before that fails at each
   query from then on. A server that cannot look for its keys closes those.
@@ -289,9 +294,10 @@ should have to know that, so Temps looks after it itself:
   them with the installation key. It does that only when the database is from before
   data keys as a whole, which it says itself, in a row written after those of the keys.
 
-What is left: a server that is killed within those seconds takes the values of these
-seconds with it. Stopping Temps before a restore, as the instructions say, leaves
-nothing.
+**Temps must be stopped before its database is restored, on every server.** All of this
+limits the damage when somebody does not. It does not replace stopping: a server that is
+killed within seconds of a live restore, before it has put such values right, takes what
+was saved in these seconds with it.
 
 ### Data keys that were started stay started
 
@@ -306,9 +312,44 @@ A program built on `temps-cli` can have tables of its own with values sealed by 
 same `EncryptionService`. It names them with
 `temps_cli::register_encrypted_columns`, before the command is dispatched like a key
 provider, with the same description core uses, also for values inside JSON. They are
-then checked, sealed again and counted like core's.
-`temps_config::stored_values_check::misfits` compares the registered columns with a
-migrated database, for that program's own tests.
+then checked, sealed again and counted like core's, and their tables get the trigger
+that refuses a value whose key is not stored.
+
+**What to register:** every column of its own tables in which `EncryptionService` seals
+something, one `EncryptedColumn` each:
+
+| Part | Says |
+|---|---|
+| table and column | Lowercase letters, digits and `_`. The table needs a primary key |
+| `placement` | `Whole`: the column is the value. `WhenTrue`: only in rows where a boolean column is true. `Json`: the paths of the values inside a document; `ANY_KEY` stands for every key of an object |
+| `Form`, in it | `Sealed`: always. `Marked`: behind a marker, and plain without it. `SealedOrPlain`: older rows can be plain, and nothing tells |
+| `purpose` | Which data key seals it. Provider credentials when nothing is said; one field of a document can differ |
+| `binding` | Nothing for a value only the key opens. `bound_to` for one sealed with associated data: an SQL expression over the row that gives the same text. The job cannot replace such a value, so only a value that is a whole column can have it |
+
+It seals with `encrypt_in("<table>.<column>", ..)`, in a document
+`"<table>.<column>/<first key of the path>"`, and opens with `decrypt_in`. A column of
+a core table that the program adds is registered the same way. It is not registered
+twice: a name that is on the list already is an error, and so is one with other
+characters.
+
+**When:** once, first thing in `main`, before `temps_cli::run` or `dispatch`, for **every**
+command and not only `serve`. The list is process-wide and has no memory: a process that
+was not told does not know the columns. These read it:
+
+| Command | Without the registration |
+|---|---|
+| `serve`, in each role that runs the console | The tables are not guarded, the values are not checked or sealed again, and a backup before the start does not compare them |
+| `setup`, and `serve` at its first start with a key file | Only core's values tell whether the key file is the right one |
+| `doctor` | The same, in its answer |
+| any other that opens the server's secrets (`backup`, `domain`, `network`) | Nothing today; they get it so that a later one cannot forget |
+
+Every server of the installation runs that program, also standalone proxies. A plain
+`temps` next to it knows only core's columns. It leaves the others alone, and takes
+nothing off the list the job works on.
+
+**A test of its own:** `temps_config::stored_values_check::misfits` compares the list with
+a migrated database, and is empty when all of it fits. At run time the console names a
+column that does not fit (`409`), and nothing starts.
 
 - A value sealed without naming a column gets the provider credentials key, on a new
   installation from the first start. It stays readable and the job adds the column.

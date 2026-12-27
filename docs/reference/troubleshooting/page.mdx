@@ -209,9 +209,12 @@ A restored administrator can approve changes once their second factor and their 
 
 ### Secrets cannot be saved
 
-The database was restored to an earlier time, or replaced, while Temps was running, and no longer has the keys Temps encrypts secrets with. Temps then saves no secret, because nobody could read it after the next start. Secrets that are in the database can still be read.
+The database no longer has a key Temps encrypts secrets with. Temps then saves no secret, because nobody could read it after the next start. Secrets that are in the database can still be read. The console, `temps settings stored-secrets` and the log say which case it is:
 
-Finish the restore, then restart Temps, and enter again what could not be saved. To avoid this, stop Temps before you restore its database.
+- **The database was restored or replaced while Temps was running.** Finish the restore, then restart Temps, and enter again what could not be saved.
+- **A key was deleted or changed in the database.** Restore the rows of `encryption_data_keys` and `encryption_data_key_wraps` from a backup. Temps goes on by itself within seconds. **Do not restart or stop Temps before that**: the running server still has the keys, and without the rows it does not start.
+
+**Always stop Temps, on every server, before you restore its database.** If a running server is killed within seconds of a restore, what it saved in those seconds is lost.
 
 ### The GeoLite2 database is missing
 
