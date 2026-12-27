@@ -310,9 +310,7 @@ impl DatabaseBackup for StartBackup {
         let directory = self.directory()?;
         prepare_directory(&directory).map_err(|error| self.failed(error))?;
         let _lock = acquire_backup_lock(&directory).map_err(|error| self.failed(error))?;
-        // Under the lock, so nobody is writing these.
-        remove_partial_files(&directory);
-        remove_orphaned_containers_locked(&directory).await;
+        remove_leftovers_locked(&directory).await;
         let (_, tools) = self.tools().await?;
         self.plan().await?.fits()?;
 
@@ -354,6 +352,20 @@ impl DatabaseBackup for StartBackup {
         made
     }
 
+    async fn remove_leftovers(&self) {
+        let Ok(directory) = self.directory() else {
+            return;
+        };
+        if !directory.is_dir() {
+            return;
+        }
+        // Held while a backup is made, and given back by the system when its
+        // process ends in whatever way.
+        if let Ok(_lock) = acquire_backup_lock(&directory) {
+            remove_leftovers_locked(&directory).await;
+        }
+    }
+
     async fn delete(&self, path: &str) -> std::io::Result<()> {
         remove_quietly(Path::new(&format!("{path}{PARTIAL}"))).await;
         match tokio::fs::remove_file(path).await {
@@ -361,6 +373,13 @@ impl DatabaseBackup for StartBackup {
             Ok(()) | Err(_) => Ok(()),
         }
     }
+}
+
+/// Only while holding the lock of `directory`, so nobody is writing these.
+async fn remove_leftovers_locked(directory: &Path) {
+    // The containers first: one that still writes would keep the room.
+    remove_orphaned_containers_locked(directory).await;
+    remove_partial_files(directory);
 }
 
 fn remove_partial_files(directory: &Path) {

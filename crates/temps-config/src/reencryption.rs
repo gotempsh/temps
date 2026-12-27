@@ -45,6 +45,7 @@ use temps_core::{EncryptionError, EncryptionService};
 use temps_entities::{encryption_installation, encryption_progress};
 use tracing::{debug, info, warn};
 
+use crate::data_keys::guard::{guard_tables, keys_are_stored, note_gone};
 use crate::stored_values_check::{
     verify_stored_values, StoredValuesCheck, StoredValuesCheckError, PROJECT_KEY_PREFIX,
 };
@@ -53,7 +54,8 @@ use crate::unreadable_values::{accepted, count_accepted, digest};
 /// Nothing else may wait long for this job. The other two say that the value
 /// stays the same: the triggers that react to a new value let it pass
 /// (`m20261225_000032`, `m20261226_000002`).
-const BATCH_SETTINGS: &str = "SET LOCAL lock_timeout = '2s'; SET LOCAL statement_timeout = '60s'; \
+pub(crate) const BATCH_SETTINGS: &str =
+    "SET LOCAL lock_timeout = '2s'; SET LOCAL statement_timeout = '60s'; \
      SET LOCAL temps.reencryption = 'on'; SET LOCAL temps.env_var_reencryption = 'on'";
 /// A column as `known_columns` names it.
 const COLUMN_NAME: &str = "(table_name || '.' || column_name)";
@@ -113,6 +115,11 @@ pub enum ReencryptionError {
         column: &'static str,
         row: String,
     },
+    #[error(
+        "the data keys are no longer in the database, so nothing is sealed with them: it was \
+         restored to an earlier time, or replaced, while Temps was running"
+    )]
+    KeysGone,
     #[error("the values were sealed again, and could not be checked: {0}")]
     Check(#[from] StoredValuesCheckError),
 }
@@ -208,7 +215,20 @@ pub async fn run(
     if let Err(error) = check_at_start(db.as_ref(), &encryption).await {
         warn!(%error, "The stored values could not be looked over again; that is done tomorrow");
     }
+    let mut guarded: Option<tokio::time::Instant> = None;
     loop {
+        // The tables of a program outside core may be made after the start.
+        if guarded.is_none_or(|last| last.elapsed() >= IDLE) {
+            guarded = Some(tokio::time::Instant::now());
+            match guard_tables(db.as_ref()).await {
+                Ok(0) => {}
+                Ok(tables) => info!(
+                    tables,
+                    "Tables with secrets take only what can be read again"
+                ),
+                Err(error) => debug!(%error, "Not every table with secrets is guarded yet"),
+            }
+        }
         let started = tokio::time::Instant::now();
         let pause = match step(db.as_ref(), &encryption, REST_FACTOR).await {
             Ok(Step::NotStarted | Step::Finished | Step::Incomplete | Step::Busy) => IDLE,
@@ -258,7 +278,7 @@ pub async fn step(
 ) -> Result<Step, ReencryptionError> {
     let progress = |operation| move |source| ReencryptionError::Progress { operation, source };
     // A server started without its keys must not report the values of the others.
-    if !encryption.data_keys().seals_every_purpose() {
+    if !encryption.data_keys().seals_every_purpose() || encryption.data_keys_gone() {
         return Ok(Step::NotStarted);
     }
     let installation = encryption_installation::Entity::find_by_id(encryption_installation::ROW_ID)
@@ -295,6 +315,14 @@ pub async fn step(
         .execute_unprepared(BATCH_SETTINGS)
         .await
         .map_err(progress("locking"))?;
+    // They stay until this transaction ends, and so does what it writes with them.
+    if !keys_are_stored(&transaction, encryption)
+        .await
+        .map_err(progress("looking for the data keys before"))?
+    {
+        note_gone(encryption);
+        return Err(ReencryptionError::KeysGone);
+    }
     let claimed = encryption_progress::Entity::find()
         .filter(encryption_progress::Column::FinishedAt.is_null())
         // Nothing else starts before the first one is done.
@@ -936,7 +964,7 @@ impl Filter {
             // Which value inside is sealed how is decided on the document; this
             // only leaves out rows that cannot hold one.
             Placement::Json(fields) => {
-                let names = fields.iter().filter_map(|field| match field.form {
+                let names = fields.iter().map(|field| match field.form {
                     Form::Marked(marker) => Some(marker.to_string()),
                     Form::Sealed | Form::SealedOrPlain => field
                         .path
@@ -945,12 +973,19 @@ impl Filter {
                         .find(|key| **key != ANY_KEY)
                         .map(|key| format!("\"{key}\"")),
                 });
-                let mut parts = Vec::new();
-                for name_in_document in names {
-                    values.push(name_in_document.into());
-                    parts.push(format!("position(${} in {name}::text) > 0", values.len()));
+                let names: Option<std::collections::BTreeSet<String>> = names.collect();
+                match names {
+                    Some(names) if !names.is_empty() => {
+                        let mut parts = Vec::new();
+                        for name_in_document in names {
+                            values.push(name_in_document.into());
+                            parts.push(format!("position(${} in {name}::text) > 0", values.len()));
+                        }
+                        format!("({})", parts.join(" OR "))
+                    }
+                    // Every value of a document can be sealed, whatever its name.
+                    Some(_) | None => format!("{name} IS NOT NULL"),
                 }
-                format!("({})", parts.join(" OR "))
             }
         };
         (!sql.is_empty()).then_some(Self { sql, values })
@@ -1197,7 +1232,7 @@ pub(crate) fn parameters(key: &[KeyColumn], values: Vec<String>, all: &mut Vec<V
 }
 
 /// Store `replacement` where `stored` still is; whether it was.
-async fn replace(
+pub(crate) async fn replace(
     transaction: &DatabaseTransaction,
     column: &'static EncryptedColumn,
     key: &[KeyColumn],
@@ -1263,7 +1298,7 @@ pub(crate) struct SealedPart {
 impl SealedPart {
     /// Some rows hold it unsealed: one that does not open may just be that.
     pub(crate) fn may_be_plain(&self) -> bool {
-        self.form == Form::SealedOrPlain
+        self.form == Form::SealedOrPlain && !EncryptionService::is_sealed_with_data_key(&self.part)
     }
 
     /// Whether what it opened to is a sealed value again. A release from before
@@ -1277,12 +1312,15 @@ impl SealedPart {
             Form::Marked(marker) => plain.strip_prefix(marker),
             Form::Sealed | Form::SealedOrPlain => None,
         };
-        inner.is_some() || matches!(EncryptionService::data_key_of(plain), Ok(Some(_)))
+        inner.is_some() || EncryptionService::is_sealed_with_data_key(plain)
     }
 
     /// Whether it says it was sealed for another column than it is in. Somebody
     /// moved it, and what it opens to is not what belongs here.
     pub(crate) fn is_misplaced(&self) -> bool {
+        if self.may_be_plain() {
+            return false;
+        }
         match EncryptionService::place_of(&self.part) {
             Ok(Some(place)) => self.place.as_deref() != Some(place),
             Ok(None) | Err(_) => false,
@@ -1365,7 +1403,7 @@ fn resealed(
         let plain = match encryption.decrypt_with_aad(part, bound_to) {
             Ok(plain) => zeroize::Zeroizing::new(plain),
             Err(_) => {
-                unreadable |= !sealed.may_be_plain() || part.starts_with(DATA_KEY_PREFIX);
+                unreadable |= !sealed.may_be_plain();
                 continue;
             }
         };

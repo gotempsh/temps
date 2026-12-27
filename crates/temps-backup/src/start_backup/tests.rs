@@ -216,3 +216,33 @@ async fn a_dump_that_fails_leaves_nothing_behind() {
     assert!(matches!(error, BackupError::NotPossible { .. }));
     assert!(error.allows_own());
 }
+
+#[tokio::test]
+async fn what_an_interrupted_backup_left_goes_unless_one_is_being_made() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let directory = data_dir.path().join(DIRECTORY);
+    let backup = StartBackup::new(
+        Arc::new(sea_orm::DatabaseConnection::Disconnected),
+        String::new(),
+        Some(data_dir.path().to_path_buf()),
+    );
+    // Without a directory there is nothing to do, and none is made.
+    backup.remove_leftovers().await;
+    assert!(!directory.exists());
+
+    prepare_directory(&directory).unwrap();
+    let write = || {
+        for name in ["kept.dump", "one.dump.partial", "two.dump.partial.tar"] {
+            std::fs::write(directory.join(format!("{FILE_PREFIX}{name}")), "x").unwrap();
+        }
+        std::fs::write(directory.join("something else.partial"), "x").unwrap();
+    };
+    write();
+    let running = acquire_backup_lock(&directory).unwrap();
+    backup.remove_leftovers().await;
+    assert_eq!(files(&directory).len(), 3);
+    drop(running);
+    backup.remove_leftovers().await;
+    assert_eq!(files(&directory), [format!("{FILE_PREFIX}kept.dump")]);
+    assert!(directory.join("something else.partial").exists());
+}

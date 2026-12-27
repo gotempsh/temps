@@ -16,7 +16,7 @@ use sea_orm::{
     AccessMode, ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction, DbErr,
     IsolationLevel, QueryResult, Statement, TransactionTrait,
 };
-use temps_core::data_keys::{KeyRing, DATA_KEY_PREFIX};
+use temps_core::data_keys::KeyRing;
 use temps_core::project_key_binding;
 use temps_core::stored_encryption::{columns, Binding, EncryptedColumn};
 use temps_core::EncryptionService;
@@ -520,7 +520,7 @@ fn opens(
         }
         let opened = encryption.decrypt_with_aad(&part.part, &bound_to);
         let Ok(plain) = opened.map(zeroize::Zeroizing::new) else {
-            if !part.may_be_plain() || part.part.starts_with(DATA_KEY_PREFIX) {
+            if !part.may_be_plain() {
                 return Ok(Opens::No);
             }
             // Nothing to say about one that cannot be anything else.

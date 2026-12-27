@@ -27,6 +27,8 @@ struct Fake {
     plan: Mutex<Result<BackupPlan, BackupError>>,
     fails: Mutex<Option<BackupError>>,
     made: AtomicUsize,
+    /// Files of an interrupted attempt, with the room there is without them.
+    left_over: Mutex<Option<BackupPlan>>,
     /// It is made once this has a permit.
     may_end: tokio::sync::Semaphore,
 }
@@ -38,6 +40,7 @@ impl Fake {
             plan: Mutex::new(Ok(plan(1, 2))),
             fails: Mutex::new(None),
             made: AtomicUsize::new(0),
+            left_over: Mutex::default(),
             may_end: tokio::sync::Semaphore::new(1_000),
         })
     }
@@ -80,6 +83,12 @@ impl DatabaseBackup for Fake {
             rows: 20,
             sealed_values: 2,
         })
+    }
+
+    async fn remove_leftovers(&self) {
+        if let Some(freed) = self.left_over.lock().unwrap().take() {
+            *self.plan.lock().unwrap() = Ok(freed);
+        }
     }
 
     async fn delete(&self, path: &str) -> std::io::Result<()> {
@@ -286,6 +295,23 @@ async fn nothing_starts_without_room_or_when_the_backup_is_not_whole() {
 }
 
 /// What was in order when it was asked for may not be when the backup is done.
+/// What an interrupted attempt left can fill the disk. Were the room looked at
+/// first, no attempt would ever get as far as removing it.
+#[tokio::test]
+async fn the_leftovers_of_an_interrupted_backup_do_not_take_the_room_of_the_next() {
+    let Some(test) = installation().await else {
+        return;
+    };
+    *test.backup.plan.lock().unwrap() = Ok(plan(900, 300));
+    *test.backup.left_over.lock().unwrap() = Some(plan(900, 1300));
+    assert_eq!(test.asked_and_ended().await.state, backups::KEPT);
+
+    // Nor do they stay until somebody asks.
+    *test.backup.left_over.lock().unwrap() = Some(plan(900, 1300));
+    test.start.delete_when_done().await.unwrap();
+    assert_eq!(*test.backup.left_over.lock().unwrap(), None);
+}
+
 #[tokio::test]
 async fn a_value_that_breaks_during_the_backup_stops_the_start() {
     let Some(test) = installation().await else {

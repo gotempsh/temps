@@ -103,6 +103,48 @@ async fn a_sealed_value_in_a_column_on_no_list_is_found_wherever_it_is() {
     );
 }
 
+/// The id of a key is no secret: a log line, a note or a script can name it.
+#[tokio::test]
+async fn an_ordinary_text_that_names_a_key_is_no_sealed_value() {
+    let Some(database) = migrated().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let encryption = EncryptionService::new(KEY).expect("a valid key");
+    let mut ring = KeyRing::default();
+    let id = KeyId::generate().expect("an id");
+    let purpose = KeyPurpose::ProviderCredentials;
+    ring.insert(id.clone(), purpose, DataKey::generate().expect("a key"));
+    ring.activate(purpose, id.clone());
+    encryption.install_data_keys(ring);
+    let sealed = encryption
+        .encrypt_string_in("webhooks.secret", "a secret")
+        .expect("it is sealed");
+    let long = "a-path/that-is-longer/than-forty/characters-and-goes-on";
+    for sql in [
+        "CREATE TABLE outside_notes (id integer PRIMARY KEY, value text)".to_string(),
+        format!(
+            "INSERT INTO outside_notes VALUES (1, 'tk1:{id}:'), (2, 'grep tk1:{id}: in the dump'),
+                 (3, 'tk1:{id}:webhooks.secret:'), (4, 'tk1:{id}:see {long}'),
+                 (5, 'tk1:{id}:{long}')"
+        ),
+    ] {
+        database.execute_sql(&sql).await.expect("it is stored");
+    }
+    assert_eq!(found(db.as_ref(), &encryption).await, Vec::<String>::new());
+    // One inside a longer text is found.
+    database
+        .execute_sql(&format!(
+            "INSERT INTO outside_notes VALUES (6, 'export SECRET=[{sealed}]')"
+        ))
+        .await
+        .expect("it is stored");
+    assert_eq!(
+        found(db.as_ref(), &encryption).await,
+        ["outside_notes.value"]
+    );
+}
+
 /// The end of a table is looked at too: that is where a program that was added
 /// later writes.
 #[tokio::test]

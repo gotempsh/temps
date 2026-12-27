@@ -10,6 +10,10 @@
 //!   data keys;
 //! - `POST /settings/encryption/unreadable`: give up values that open with no key.
 
+mod refused_saves;
+
+pub use refused_saves::explain_refused_saves;
+
 use axum::{
     extract::{Extension, State},
     http::StatusCode,
@@ -69,6 +73,10 @@ pub enum StoredSecretsState {
     /// Every value in a registered column is sealed with data keys, and no other
     /// column was found to hold one.
     DataKeys,
+    /// The data keys this server uses are no longer in its database, which was
+    /// restored to an earlier time or replaced while it was running. It saves no
+    /// secret until it was restarted.
+    KeysGone,
 }
 
 #[derive(Debug, Clone, serde::Serialize, ToSchema)]
@@ -338,6 +346,18 @@ fn stored_secrets_state(
 }
 
 async fn status(state: &EncryptionHandlerState) -> Result<EncryptionStatusResponse, Problem> {
+    let key_ref = state.data_keys.key_ref();
+    if state.data_keys.are_gone() {
+        // The database says nothing about this server any more.
+        return Ok(EncryptionStatusResponse {
+            key_provider: key_ref.provider().to_string(),
+            key_ref: key_ref.to_string(),
+            state: StoredSecretsState::KeysGone,
+            sealing_from: None,
+            reencryption: None,
+            backup: None,
+        });
+    }
     let sealing_from = state
         .data_keys
         .sealing_from()
@@ -356,7 +376,6 @@ async fn status(state: &EncryptionHandlerState) -> Result<EncryptionStatusRespon
         .as_ref()
         .is_some_and(|backup| backup.state == start_backups::RUNNING);
     let finished_at = progress.as_ref().and_then(|progress| progress.finished_at);
-    let key_ref = state.data_keys.key_ref();
     Ok(EncryptionStatusResponse {
         backup: backup.map(|backup| backup_response(backup, finished_at)),
         key_provider: key_ref.provider().to_string(),
@@ -451,6 +470,7 @@ fn data_key_problem(error: DataKeyError) -> Problem {
             (StatusCode::CONFLICT, "Data Key Not Protected")
         }
         DataKeyError::NoActiveKey { .. } => (StatusCode::CONFLICT, "Data Key Missing"),
+        DataKeyError::KeysGone => (StatusCode::CONFLICT, "Data Keys Gone"),
         DataKeyError::InstallationKeyNotRecorded { .. } => {
             (StatusCode::CONFLICT, "Encryption Key Not Recorded")
         }
@@ -479,6 +499,7 @@ fn reencryption_problem(error: ReencryptionError) -> Problem {
         | ReencryptionError::Progress { .. }
         | ReencryptionError::Seal { .. }
         | ReencryptionError::NotStored { .. }
+        | ReencryptionError::KeysGone
         | ReencryptionError::Check(_) => {
             error!(%error, "Failed to read the re-encryption progress");
             ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
@@ -495,11 +516,14 @@ fn check_problem(error: StoredValuesCheckError) -> Problem {
         StoredValuesCheckError::Running => (StatusCode::CONFLICT, "Check Already Running"),
         StoredValuesCheckError::Transaction { .. }
         | StoredValuesCheckError::Column { .. }
-        | StoredValuesCheckError::Unregistered { .. }
-        | StoredValuesCheckError::Misfit { .. } => (
+        | StoredValuesCheckError::Unregistered { .. } => (
             StatusCode::INTERNAL_SERVER_ERROR,
             "Stored Secrets Not Checked",
         ),
+        // Whoever runs the program that registered them can do something about it.
+        StoredValuesCheckError::Misfit { .. } => {
+            (StatusCode::CONFLICT, "Registered Columns Do Not Fit")
+        }
     };
     start_problem_with(status, title, &error)
 }

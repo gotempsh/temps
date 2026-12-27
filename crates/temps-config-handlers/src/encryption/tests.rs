@@ -123,6 +123,8 @@ impl DatabaseBackup for Dump {
         })
     }
 
+    async fn remove_leftovers(&self) {}
+
     async fn delete(&self, _: &str) -> std::io::Result<()> {
         Ok(())
     }
@@ -590,6 +592,99 @@ async fn lost_values_are_accepted_or_deleted_by_name_and_audited() {
         (&body["accepted"], &body["every_value_opens"]),
         (&1.into(), &true.into())
     );
+}
+
+/// The database was restored to a time before the keys while the server runs.
+#[tokio::test]
+async fn while_the_keys_are_gone_every_failed_save_says_so_and_nothing_starts() {
+    let Some(database) = database().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let encryption =
+        Arc::new(EncryptionService::new("12345678901234567890123456789012").expect("a key"));
+    let provider = Arc::new(encryption.local_key_provider());
+    let data_keys = Arc::new(DataKeys::new(db.clone(), encryption.clone(), provider));
+    // A new installation seals with data keys from its first start.
+    data_keys
+        .ensure_derivation_key()
+        .await
+        .expect("it is recorded");
+    let fails = || async { StatusCode::INTERNAL_SERVER_ERROR };
+    let routes = configure_encryption_routes()
+        .with_state(Arc::new(EncryptionHandlerState {
+            audit_service: audit_over(db.clone()),
+            start: Arc::new(GuardedStart::new(
+                db.clone(),
+                data_keys.clone(),
+                Arc::new(Dump::impossible()),
+            )),
+            data_keys: data_keys.clone(),
+            db: db.clone(),
+            sensitive_action_authorizer: Arc::new(Policy(true)),
+        }))
+        .route("/secrets", post(fails).get(fails))
+        .route("/fine", post(|| async { StatusCode::CREATED }))
+        .route("/invalid", post(|| async { StatusCode::BAD_REQUEST }));
+    let keys = data_keys.clone();
+    let app = routes.layer(axum::middleware::from_fn(move |request, next| {
+        explain_refused_saves(keys.clone(), request, next)
+    }));
+    let (status, _) = send(app.clone(), "POST", "/secrets", Some(admin())).await;
+    assert_eq!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "the keys are there"
+    );
+    assert!(!data_keys.are_gone());
+
+    database
+        .execute_sql("DELETE FROM encryption_data_keys WHERE purpose <> 'derivation'")
+        .await
+        .expect("they are gone");
+    let (status, answer) = send(app.clone(), "POST", "/secrets", Some(admin())).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(answer["title"], "Secrets Cannot Be Saved");
+    let detail = answer["detail"].as_str().expect("a reason");
+    assert!(detail.contains("restored to an earlier time"), "{detail}");
+    assert!(data_keys.are_gone() && encryption.encrypt_string("x").is_err());
+    for (method, uri, expected) in [
+        ("GET", "/secrets", StatusCode::INTERNAL_SERVER_ERROR),
+        ("POST", "/fine", StatusCode::CREATED),
+        ("POST", "/invalid", StatusCode::BAD_REQUEST),
+    ] {
+        let (status, _) = send(app.clone(), method, uri, Some(admin())).await;
+        assert_eq!(status, expected, "{method} {uri}");
+    }
+
+    let (status, answer) = send(app.clone(), "GET", "/settings/encryption", Some(admin())).await;
+    assert_eq!(
+        (status, &answer["state"]),
+        (StatusCode::OK, &"keys_gone".into())
+    );
+    let (status, answer) = send_body(
+        app,
+        "POST",
+        "/settings/encryption/data-keys",
+        Some(admin()),
+        Some(serde_json::json!({ "accept_other_connections": true })),
+    )
+    .await;
+    assert_eq!(
+        (status, &answer["title"]),
+        (StatusCode::CONFLICT, &"Data Keys Gone".into())
+    );
+}
+
+/// A program outside core registered a column its table does not have: whoever runs
+/// it can update it, and is told so.
+#[test]
+fn registered_columns_that_do_not_fit_are_named() {
+    let problem = start_problem(StartError::Check(StoredValuesCheckError::Misfit {
+        columns: vec!["outside.token is registered and does not exist".to_string()],
+    }));
+    assert_eq!(problem.status_code, StatusCode::CONFLICT);
+    assert!(format!("{problem:?}").contains("outside.token is registered"));
 }
 
 #[test]

@@ -31,7 +31,7 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use super::start::{StartError, StartRequest, Started};
-use super::DataKeys;
+use super::{DataKeyError, DataKeys};
 
 /// How long the backup is kept after every value was sealed again and checked.
 pub const KEPT_AFTER_THE_WORK: Duration = Duration::from_secs(7 * 24 * 3600);
@@ -129,6 +129,10 @@ pub trait DatabaseBackup: Send + Sync {
     /// Make it and compare it with the database. Leaves no file behind when it
     /// fails.
     async fn make(&self, name: &str) -> Result<MadeBackup, BackupError>;
+    /// Delete what an attempt left behind whose process ended before it could:
+    /// unfinished files, and containers that still work on one. Nothing is touched
+    /// while a backup is being made.
+    async fn remove_leftovers(&self);
     /// Delete the file and what belongs to it. One that is gone already is
     /// deleted.
     async fn delete(&self, path: &str) -> std::io::Result<()>;
@@ -221,6 +225,9 @@ impl GuardedStart {
             + 'static,
         P: FnOnce(T) + Send + 'static,
     {
+        if self.keys.are_gone() {
+            return Err(DataKeyError::KeysGone.into());
+        }
         if self.keys.sealing_from().await?.is_some() {
             return Ok(Asked::Already);
         }
@@ -245,12 +252,17 @@ impl GuardedStart {
             });
         }
         self.keys.check_start(request).await?;
-        self.plan().await?.fits()?;
-        let id = Uuid::new_v4();
-        let path = self.backup.path(&id.to_string());
+        // What an attempt left that was interrupted takes the room of this one, so
+        // it goes before the room is looked at.
         self.end_abandoned()
             .await
             .map_err(|source| StartError::Records { source })?;
+        self.backup.remove_leftovers().await;
+        self.plan().await?.fits()?;
+        // The backup then has what guards the tables too.
+        super::guard::guard_every_table(self.db.as_ref()).await?;
+        let id = Uuid::new_v4();
+        let path = self.backup.path(&id.to_string());
         if !self
             .record_running(id, &path, asked_by)
             .await
@@ -406,6 +418,7 @@ impl GuardedStart {
     /// [`KEPT_AFTER_THE_WORK`] has passed. While a value is left over, it stays.
     pub async fn delete_when_done(&self) -> Result<(), DbErr> {
         self.end_abandoned().await?;
+        self.backup.remove_leftovers().await;
         let due = self
             .db
             .query_one(Statement::from_sql_and_values(

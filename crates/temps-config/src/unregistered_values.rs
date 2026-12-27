@@ -19,7 +19,7 @@
 use std::collections::BTreeSet;
 
 use sea_orm::{ConnectionTrait, DatabaseBackend, DbErr, FromQueryResult, Statement};
-use temps_core::data_keys::DATA_KEY_PREFIX;
+use temps_core::data_keys::{sealed_at_start, DATA_KEY_PREFIX};
 use temps_core::stored_encryption::{columns, Binding, EncryptedColumn, Placement};
 use temps_core::EncryptionService;
 
@@ -33,6 +33,7 @@ const TEXT: usize = 16 * 1024;
 const TRIED: usize = 200;
 /// The shortest sealed value: a nonce and a tag, in base64.
 const SHORTEST: usize = 40;
+const UNPADDED: usize = SHORTEST - 2;
 
 /// A text or JSON column of the schema.
 #[derive(Debug, Clone, FromQueryResult)]
@@ -121,7 +122,8 @@ pub async fn holds_unregistered(
             DatabaseBackend::Postgres,
             format!(
                 "SELECT stored FROM ({rows}) AS looked_at \
-                 WHERE stored ~ '{DATA_KEY_PREFIX}|[A-Za-z0-9+/]{{{SHORTEST}}}' LIMIT {TRIED}"
+                 WHERE stored ~ '{DATA_KEY_PREFIX}[0-9a-z]+:[^[:space:]]*[A-Za-z0-9+/]{{{UNPADDED}}}|\
+                                 [A-Za-z0-9+/]{{{SHORTEST}}}' LIMIT {TRIED}"
             ),
         ))
         .await?;
@@ -146,11 +148,9 @@ pub async fn holds_unregistered(
 /// The values in `text` that this installation sealed.
 fn sealed_values<'a>(encryption: &EncryptionService, text: &'a str) -> Vec<&'a str> {
     let ring = encryption.data_keys();
-    let ends = |character: char| {
-        character.is_whitespace() || matches!(character, '"' | '\'' | '\\' | ',' | '}' | ')')
-    };
+    // The id of a key is no secret, and a text can say `tk1:` and name one.
     let named = text.match_indices(DATA_KEY_PREFIX).filter_map(|(at, _)| {
-        let value = text[at..].split(ends).next()?;
+        let value = sealed_at_start(&text[at..])?;
         EncryptionService::data_key_of(value)
             .is_ok_and(|id| id.is_some_and(|id| ring.contains(&id)))
             .then_some(value)

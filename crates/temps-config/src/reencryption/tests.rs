@@ -685,11 +685,24 @@ fn a_document_field_that_may_be_plain_is_left_alone_when_it_is() {
     ring.insert(id.clone(), KeyPurpose::ProviderCredentials, key);
     ring.activate(KeyPurpose::ProviderCredentials, id);
     encryption.install_data_keys(ring);
-    let plain = r#"{"token": "ghp_plain"}"#;
-    assert_eq!(
-        resealed(&encryption, &COLUMN, plain, Some(&[])).unwrap(),
-        Resealed::Nothing
-    );
+    for plain in [
+        "ghp_plain",
+        "tk1:p1:",
+        "tk1:p1:a token of their own",
+        "tk1:p1:x:y",
+    ] {
+        assert_eq!(
+            resealed(
+                &encryption,
+                &COLUMN,
+                &format!(r#"{{"token": "{plain}"}}"#),
+                Some(&[])
+            )
+            .unwrap(),
+            Resealed::Nothing,
+            "{plain}"
+        );
+    }
     let done = format!(
         r#"{{"token": "{}"}}"#,
         encryption
@@ -699,6 +712,30 @@ fn a_document_field_that_may_be_plain_is_left_alone_when_it_is() {
     assert_eq!(
         resealed(&encryption, &COLUMN, &done, Some(&[])).unwrap(),
         Resealed::Nothing
+    );
+}
+
+/// A secret can be a text that starts like a sealed value. It was not sealed
+/// twice, and is sealed again like any other.
+#[test]
+fn a_secret_that_starts_like_a_sealed_value_is_one_like_any_other() {
+    let encryption = service();
+    let column = &EncryptedColumn::new("webhooks", "secret");
+    let column: &'static EncryptedColumn = Box::leak(Box::new(*column));
+    let secret = "tk1:p1:my own secret";
+    let before = encryption.encrypt_string(secret).unwrap();
+    let mut ring = temps_core::data_keys::KeyRing::default();
+    let id = KeyId::parse("p1").unwrap();
+    let key = temps_core::data_keys::DataKey::generate().unwrap();
+    ring.insert(id.clone(), KeyPurpose::ProviderCredentials, key);
+    ring.activate(KeyPurpose::ProviderCredentials, id);
+    encryption.install_data_keys(ring);
+    let Resealed::Value(now) = resealed(&encryption, column, &before, Some(&[])).unwrap() else {
+        panic!("it is sealed again");
+    };
+    assert_eq!(
+        encryption.decrypt_in("webhooks.secret", &now).unwrap(),
+        secret.as_bytes()
     );
 }
 

@@ -854,6 +854,8 @@ async fn the_keys_of_the_release_before_open_before_its_database_is_migrated() {
         .await
         .expect("the keys are stored");
     for statement in [
+        // That release had no other keys.
+        "DELETE FROM encryption_data_keys WHERE purpose <> 'derivation'",
         "DROP TABLE encryption_progress",
         "ALTER TABLE encryption_installation DROP COLUMN sealing_from, \
          DROP COLUMN sealing_began_at, DROP COLUMN reencryption_pass, DROP COLUMN reencryption_checked_pass, \
@@ -871,7 +873,7 @@ async fn the_keys_of_the_release_before_open_before_its_database_is_migrated() {
         .open(Unopened::Refuse)
         .await
         .expect("the keys open");
-    assert_eq!(opened.opened, KEYS);
+    assert_eq!(opened.opened, 1);
     assert_eq!(encryption.derive_subkey(DOMAIN), derived);
 }
 
@@ -1003,6 +1005,51 @@ async fn a_missing_active_key_stops_the_start_and_seals_nothing() {
         // Nor can it be started a second time.
         assert!(!keys.start_sealing(Duration::ZERO).await.unwrap());
     }
+}
+
+/// Somebody who can write to the database clears what says that data keys seal, so
+/// that the next start would seal with the installation key again. A stored key
+/// that seals says that it has started.
+#[tokio::test]
+async fn clearing_the_times_does_not_bring_the_installation_key_back() {
+    let Some(database) = migrated().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    local_keys(db.clone(), service(KEY))
+        .ensure_derivation_key()
+        .await
+        .expect("a new installation seals with data keys");
+    database
+        .execute_sql(
+            "UPDATE encryption_installation SET sealing_from = NULL, sealing_began_at = NULL",
+        )
+        .await
+        .unwrap();
+    let encryption = service(KEY);
+    let keys = local_keys(db.clone(), encryption.clone());
+    assert!(keys.sealing_from().await.unwrap().is_some());
+    assert!(keys.is_sealing().await.unwrap());
+    // The keys still say from when on they are used.
+    keys.open(Unopened::Refuse).await.unwrap();
+    assert!(encryption.encrypt_string("x").unwrap().starts_with("tk1:"));
+
+    database
+        .execute_sql("UPDATE encryption_data_keys SET active_from = NULL")
+        .await
+        .unwrap();
+    let encryption = service(KEY);
+    let keys = local_keys(db.clone(), encryption.clone());
+    assert!(keys.sealing_from().await.unwrap().is_some());
+    assert!(keys.is_sealing().await.unwrap());
+    assert!(!keys.start_sealing(Duration::ZERO).await.unwrap());
+    let error = keys.open(Unopened::Refuse).await.unwrap_err();
+    assert!(matches!(error, DataKeyError::NoActiveKey { .. }), "{error}");
+    keys.open(Unopened::Report).await.unwrap();
+    assert!(matches!(
+        encryption.encrypt_string("x"),
+        Err(EncryptionError::NoActiveDataKey { .. })
+    ));
 }
 
 /// Sealing begins once. A database clock that is set back after that does not

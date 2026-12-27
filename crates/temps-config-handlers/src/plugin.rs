@@ -13,7 +13,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use temps_core::plugin::{
-    PluginContext, PluginError, PluginRoutes, ServiceRegistrationContext, TempsPlugin,
+    MiddlewareCondition, MiddlewarePriority, PluginContext, PluginError,
+    PluginMiddlewareCollection, PluginRoutes, ServiceRegistrationContext, TempsPlugin,
 };
 use temps_core::{WorkloadSourceGate, WorkloadSources};
 use utoipa::{openapi::OpenApi, OpenApi as OpenApiTrait};
@@ -283,6 +284,25 @@ impl TempsPlugin for ConfigPlugin {
         };
 
         Some(PluginRoutes::new(routes))
+    }
+
+    fn configure_middleware(&self, context: &PluginContext) -> Option<PluginMiddlewareCollection> {
+        // The standalone proxy's plugin context has none.
+        let data_keys = context.get_service::<temps_config::data_keys::DataKeys>()?;
+        let mut middleware = PluginMiddlewareCollection::new();
+        middleware.add_middleware(
+            "refused_saves",
+            self.name(),
+            MiddlewarePriority::Business,
+            MiddlewareCondition::Always,
+            move |request, next| {
+                let data_keys = data_keys.clone();
+                Box::pin(async move {
+                    Ok(crate::encryption::explain_refused_saves(data_keys, request, next).await)
+                })
+            },
+        );
+        Some(middleware)
     }
 
     fn openapi_schema(&self) -> Option<OpenApi> {

@@ -18,6 +18,7 @@
 //! administrator can ask for it ([`Unopened::Report`]).
 
 pub mod backup;
+pub mod guard;
 pub mod start;
 
 use std::collections::{BTreeMap, HashMap};
@@ -128,6 +129,13 @@ pub enum DataKeyError {
     OtherInstallationKey { key_ref: KeyRef },
 
     #[error(
+        "nothing was saved: the keys this server encrypts secrets with are no longer in its \
+         database. It was restored to an earlier time, or replaced, while Temps was running. \
+         Finish the restore, then restart Temps"
+    )]
+    KeysGone,
+
+    #[error(
         "this installation encrypts with data keys, and none is active for {purpose}: a row of \
          encryption_data_keys was removed or its active_from was cleared. Restore it from a \
          backup; nothing goes back to the installation key"
@@ -152,6 +160,7 @@ impl DataKeyError {
             | Self::NotMoved { .. }
             | Self::InstallationKeyNotRecorded { .. }
             | Self::OtherInstallationKey { .. }
+            | Self::KeysGone
             | Self::NoActiveKey { .. } => None,
         }
     }
@@ -170,6 +179,7 @@ impl DataKeyError {
             | Self::NoInstallationId
             | Self::NotMoved { .. }
             | Self::InstallationKeyNotRecorded { .. }
+            | Self::KeysGone
             | Self::Wrap { .. } => false,
         }
     }
@@ -294,6 +304,7 @@ impl DataKeys {
                 .await?,
         ];
         if is_new {
+            guard::guard_every_table(self.db.as_ref()).await?;
             keys.extend(self.new_sealing_keys(Duration::ZERO).await?);
         }
 
@@ -347,10 +358,14 @@ impl DataKeys {
             &'t DatabaseTransaction,
         ) -> futures::future::BoxFuture<'t, Result<T, E>>,
     {
+        if self.are_gone() {
+            return Err(DataKeyError::KeysGone.into());
+        }
         if self.sealing_from().await?.is_some() {
             return Ok(None);
         }
         self.require_own_keys(self.db.as_ref()).await?;
+        guard::guard_every_table(self.db.as_ref()).await?;
         let keys = self.new_sealing_keys(delay).await?;
         let transaction = self.db.begin().await.map_err(database("storing"))?;
         lock_installation(&transaction).await?;
@@ -467,9 +482,7 @@ impl DataKeys {
             .db
             .query_one(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "SELECT COALESCE(sealing_from <= now(), false) OR sealing_began_at IS NOT NULL \
-                        AS sealing \
-                 FROM encryption_installation WHERE id = $1",
+                format!("SELECT {SEALING} AS sealing FROM encryption_installation i WHERE id = $1"),
                 [encryption_installation::ROW_ID.into()],
             ))
             .await
@@ -491,9 +504,14 @@ impl DataKeys {
         open_data_keys(self.db.as_ref(), &self.encryption, provider, unopened).await
     }
 
-    /// Keep opening keys other processes add, until the task is dropped with
-    /// its runtime. One small query a minute.
+    /// Keep opening keys other processes add, and look whether the ones in use are
+    /// still stored ([`guard`]), until the task is dropped with its runtime. One
+    /// small query a minute, and one every few seconds.
     pub async fn keep_open(self: Arc<Self>) {
+        tokio::join!(self.keep_opening(), self.keep_looking_for_keys());
+    }
+
+    async fn keep_opening(&self) {
         let mut reported = None;
         let mut interval = tokio::time::interval(REFRESH_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -592,19 +610,37 @@ async fn opens_derivation_key(
         .map(|_| ())
 }
 
+/// Whether data keys seal new values, for the row `i` of `encryption_installation`.
+/// Read before the migrations run, so a column may not exist yet.
+///
+/// A stored key that seals values is enough to say so when the times are gone:
+/// they are only ever stored together, so somebody has cleared them. No key is
+/// active then, and the server says what is missing instead of going back to the
+/// installation key.
+const SEALING: &str = "(COALESCE((to_jsonb(i) ->> 'sealing_from')::timestamptz <= now(), false) \
+     OR to_jsonb(i) ->> 'sealing_began_at' IS NOT NULL \
+     OR (to_jsonb(i) ->> 'sealing_from' IS NULL \
+         AND EXISTS (SELECT 1 FROM encryption_data_keys s WHERE s.purpose <> 'derivation')))";
+
 /// From when on this installation seals with data keys. Kept apart from the
-/// keys, so that losing one does not look like not having started.
+/// keys, so that losing one does not look like not having started; and a key that
+/// is there says that it has, when the time is gone.
 async fn sealing_from(
     db: &impl ConnectionTrait,
 ) -> Result<Option<temps_core::DBDateTime>, DataKeyError> {
-    encryption_installation::Entity::find_by_id(encryption_installation::ROW_ID)
-        .select_only()
-        .column(encryption_installation::Column::SealingFrom)
-        .into_tuple::<Option<temps_core::DBDateTime>>()
-        .one(db)
-        .await
-        .map_err(database("reading"))?
-        .ok_or(DataKeyError::NoInstallationId)
+    db.query_one(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "SELECT COALESCE(i.sealing_from, i.sealing_began_at, \
+                         (SELECT min(k.created_at) FROM encryption_data_keys k \
+                          WHERE k.purpose <> 'derivation')) AS sealing_from \
+         FROM encryption_installation i WHERE i.id = $1",
+        [encryption_installation::ROW_ID.into()],
+    ))
+    .await
+    .map_err(database("reading"))?
+    .ok_or(DataKeyError::NoInstallationId)?
+    .try_get("", "sealing_from")
+    .map_err(database("reading"))
 }
 
 async fn insert(transaction: &DatabaseTransaction, keys: Vec<NewKey>) -> Result<(), DataKeyError> {
@@ -874,9 +910,7 @@ async fn stored(
     let sealing = db
         .query_one(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "SELECT COALESCE((to_jsonb(i) ->> 'sealing_from')::timestamptz <= now(), false) \
-                    OR to_jsonb(i) ->> 'sealing_began_at' IS NOT NULL AS sealing \
-             FROM encryption_installation i WHERE id = $1",
+            format!("SELECT {SEALING} AS sealing FROM encryption_installation i WHERE id = $1"),
             [encryption_installation::ROW_ID.into()],
         ))
         .await

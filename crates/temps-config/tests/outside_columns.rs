@@ -15,12 +15,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
+use temps_config::data_keys::guard::guard_tables;
 use temps_config::data_keys::{DataKeys, Unopened};
 use temps_config::reencryption::{progress, step, Step};
 use temps_config::stored_values_check::{check_stored_values, misfits};
 use temps_core::data_keys::KeyPurpose;
 use temps_core::stored_encryption::{
-    register, EncryptedColumn, Form, JsonField, Placement, ENCRYPTED_COLUMNS,
+    register, EncryptedColumn, Form, JsonField, Placement, ANY_KEY, ENCRYPTED_COLUMNS,
 };
 use temps_core::EncryptionService;
 use temps_test_utils::TestDatabase;
@@ -31,6 +32,12 @@ const OWN: &[EncryptedColumn] = &[
     EncryptedColumn::new("outside_vaults", "options").placed_at(Placement::Json(&[JsonField {
         path: &["login", "password"],
         form: Form::Sealed,
+        purpose: None,
+    }])),
+    // Every value of a document, whatever its name: there is none to look for.
+    EncryptedColumn::new("outside_vaults", "headers").placed_at(Placement::Json(&[JsonField {
+        path: &[ANY_KEY],
+        form: Form::SealedOrPlain,
         purpose: None,
     }])),
 ];
@@ -104,9 +111,10 @@ async fn columns_of_a_program_outside_core_are_worked_on_once_it_adds_them() {
         db.as_ref(),
         &format!(
             "CREATE TABLE outside_vaults (id bigint PRIMARY KEY, token_encrypted text, \
-                                          options jsonb);
+                                          options jsonb, headers jsonb);
              INSERT INTO outside_vaults VALUES
-                 (7, '{old}', '{{\"login\": {{\"password\": \"{inside}\"}}, \"port\": 1}}');
+                 (7, '{old}', '{{\"login\": {{\"password\": \"{inside}\"}}, \"port\": 1}}',
+                  '{{\"authorization\": \"{inside}\", \"accept\": \"text/plain\"}}');
              INSERT INTO analytics_identity_salts (day, salt) VALUES ('2026-01-01', '{old}');"
         ),
     )
@@ -143,7 +151,11 @@ async fn columns_of_a_program_outside_core_are_worked_on_once_it_adds_them() {
         .expect("it started");
     assert_eq!(
         state.unregistered,
-        ["outside_vaults.options", "outside_vaults.token_encrypted"]
+        [
+            "outside_vaults.headers",
+            "outside_vaults.options",
+            "outside_vaults.token_encrypted"
+        ]
     );
     assert_eq!(state.columns, ENCRYPTED_COLUMNS.len());
     assert_eq!(stored(db.as_ref()).await, (old.clone(), inside.clone()));
@@ -169,6 +181,19 @@ async fn columns_of_a_program_outside_core_are_worked_on_once_it_adds_them() {
         opened("outside_vaults.options/login", &password),
         "a password"
     );
+    let headers = db
+        .query_one(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT headers ->> 'authorization' AS sealed, headers ->> 'accept' AS plain \
+             FROM outside_vaults",
+        ))
+        .await
+        .expect("they are read")
+        .expect("a row");
+    let sealed: String = headers.try_get("", "sealed").expect("a header");
+    assert_eq!(opened("outside_vaults.headers/*", &sealed), "a password");
+    let plain: String = headers.try_get("", "plain").expect("a header");
+    assert_eq!(plain, "text/plain");
     rested(db.as_ref()).await;
     assert_eq!(work(&db, &encryption).await, Step::Finished);
     let state = progress(db.as_ref())
@@ -181,6 +206,20 @@ async fn columns_of_a_program_outside_core_are_worked_on_once_it_adds_them() {
         .await
         .expect("it is checked");
     assert_eq!((check.unreadable, check.unregistered), (vec![], vec![]));
+
+    // Its tables are guarded like those of core.
+    guard_tables(&db).await.expect("they are guarded");
+    let error = db
+        .execute_unprepared(&format!(
+            "UPDATE outside_vaults SET headers = \
+             jsonb_build_object('authorization', replace('{sealed}', 'tk1:', 'tk1:0'))"
+        ))
+        .await
+        .expect_err("no such key is stored");
+    assert!(
+        error.to_string().contains("outside_vaults.headers"),
+        "{error}"
+    );
 
     // A column that cannot be worked on stops the check instead of being left
     // out.
