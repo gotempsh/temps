@@ -46,6 +46,7 @@ use temps_entities::{encryption_installation, encryption_progress};
 use tracing::{debug, info, warn};
 
 use crate::data_keys::guard::{guard_tables, keys_are_stored, note, what_is_missing};
+use crate::installation_key_is_recorded;
 use crate::stored_values_check::{
     verify_stored_values, StoredValuesCheck, StoredValuesCheckError, PROJECT_KEY_PREFIX,
 };
@@ -283,6 +284,15 @@ pub async fn step(
     {
         return Ok(Step::NotStarted);
     }
+    // Nor one with another key file, which a provider can give the data keys all
+    // the same.
+    if !installation_key_is_recorded(db, encryption)
+        .await
+        .map_err(progress("comparing the encryption key with"))?
+    {
+        stop_without_keys(db, encryption).await?;
+        return Ok(Step::NotStarted);
+    }
     let installation = encryption_installation::Entity::find_by_id(encryption_installation::ROW_ID)
         .one(db)
         .await
@@ -318,16 +328,7 @@ pub async fn step(
         .await
         .map_err(progress("locking"))?;
     // They stay until this transaction ends, and so does what it writes with them.
-    if !keys_are_stored(&transaction, encryption)
-        .await
-        .map_err(progress("looking for the data keys before"))?
-    {
-        let missing = what_is_missing(&transaction)
-            .await
-            .map_err(progress("looking for the data keys before"))?;
-        note(encryption, missing);
-        return Err(ReencryptionError::KeysGone);
-    }
+    stop_without_keys(&transaction, encryption).await?;
     let claimed = encryption_progress::Entity::find()
         .filter(encryption_progress::Column::FinishedAt.is_null())
         // Nothing else starts before the first one is done.
@@ -389,6 +390,22 @@ pub async fn step(
         .map_err(progress("storing"))?;
     transaction.commit().await.map_err(progress("storing"))?;
     Ok(Step::Worked)
+}
+
+/// An error when the keys that seal new values are not stored any more.
+async fn stop_without_keys(
+    db: &impl ConnectionTrait,
+    encryption: &EncryptionService,
+) -> Result<(), ReencryptionError> {
+    let failed = |source| ReencryptionError::Progress {
+        operation: "looking for the data keys before",
+        source,
+    };
+    if keys_are_stored(db, encryption).await.map_err(failed)? {
+        return Ok(());
+    }
+    note(encryption, what_is_missing(db).await.map_err(failed)?);
+    Err(ReencryptionError::KeysGone)
 }
 
 /// How far it has got; `None` before it starts.
@@ -498,7 +515,13 @@ async fn check_at_start(
     db: &DatabaseConnection,
     encryption: &EncryptionService,
 ) -> Result<(), ReencryptionError> {
-    if !encryption.data_keys().seals_every_purpose() {
+    let is_own_key = installation_key_is_recorded(db, encryption)
+        .await
+        .map_err(|source| ReencryptionError::Progress {
+            operation: "comparing the encryption key with",
+            source,
+        })?;
+    if !encryption.data_keys().seals_every_purpose() || !is_own_key {
         return Ok(());
     }
     let row = encryption_installation::Entity::find_by_id(encryption_installation::ROW_ID)

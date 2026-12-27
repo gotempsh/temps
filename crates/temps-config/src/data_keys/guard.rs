@@ -25,6 +25,7 @@
 //!   ([`put_back`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -40,6 +41,7 @@ use temps_core::EncryptionService;
 use tracing::{debug, error, info, warn};
 
 use super::{database, installation_id, is_temporary, unwrap, DataKeyError, DataKeys, SEALING};
+use crate::installation_key_is_recorded;
 use crate::reencryption::{
     data_type, primary_key, quoted, replace, sealed_parts, ReencryptionError, BATCH_SETTINGS,
 };
@@ -329,7 +331,24 @@ impl DataKeys {
     pub async fn look_for_keys(&self) -> Result<bool, DataKeyError> {
         let stored = self.in_database().await?;
         note(&self.encryption, stored);
+        if stored == StoredDataKeys::Complete {
+            self.note_own_key().await;
+        }
         Ok(stored == StoredDataKeys::Complete)
+    }
+
+    /// Remember whether this server has the installation's key file. A recorded
+    /// key is not replaced, so it is asked for only until it was seen.
+    pub(super) async fn note_own_key(&self) {
+        if self.has_own_key.load(Ordering::Relaxed) {
+            return;
+        }
+        match installation_key_is_recorded(self.db.as_ref(), &self.encryption).await {
+            Ok(is_recorded) => self.has_own_key.store(is_recorded, Ordering::Relaxed),
+            Err(error) => {
+                debug!(%error, "Could not compare the encryption key with the one on record");
+            }
+        }
     }
 
     async fn in_database(&self) -> Result<StoredDataKeys, DataKeyError> {
@@ -427,7 +446,17 @@ impl DataKeys {
         }
     }
 
-    async fn put_back_and_say(&self) {
+    /// Not with another key file than the installation's: after the next start with
+    /// the right one, nobody could read these secrets.
+    pub(super) async fn put_back_and_say(&self) {
+        if !self.has_own_key.load(Ordering::Relaxed) {
+            warn!(
+                "This server's encryption_key file is not the one of this installation, so \
+                 secrets saved here while the database was being restored stay unreadable. Put \
+                 the original file back and enter them again"
+            );
+            return;
+        }
         match put_back(self.db.as_ref(), &self.encryption).await {
             Ok(0) => {}
             Ok(values) => warn!(

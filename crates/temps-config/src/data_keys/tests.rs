@@ -791,6 +791,124 @@ async fn a_probe_needs_both_directions_and_stores_nothing() {
     );
 }
 
+/// A provider outside core opens the data keys whatever key file the server has.
+/// One with another file, started all the same, neither works on the values the
+/// installation's key sealed nor seals one with its own.
+#[tokio::test]
+async fn nothing_is_sealed_again_with_the_key_file_of_another_installation() {
+    use crate::reencryption::{step, Step};
+    let Some(database) = migrated().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let run = |sql: String| {
+        let db = db.clone();
+        async move {
+            db.execute_unprepared(&sql)
+                .await
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+    };
+    let value = |day: &'static str| {
+        let db = db.clone();
+        async move {
+            db.query_one(Statement::from_string(
+                DatabaseBackend::Postgres,
+                format!("SELECT salt FROM analytics_identity_salts WHERE day = '{day}'"),
+            ))
+            .await
+            .expect("it is read")
+            .expect("a row")
+            .try_get::<String>("", "salt")
+            .expect("a text")
+        }
+    };
+    let store = |day: &str, sealed: &str| {
+        run(format!(
+            "INSERT INTO analytics_identity_salts (day, salt) VALUES ('{day}', '{sealed}')"
+        ))
+    };
+    let own = service(KEY);
+    let old = own.encrypt_string("from before").unwrap();
+    store("2026-01-01", &old).await;
+    let provider = Example::new();
+    let right = DataKeys::new(db.clone(), own.clone(), provider.clone());
+    right.ensure_derivation_key().await.expect("it is recorded");
+    right.open(Unopened::Refuse).await.expect("the keys open");
+    right
+        .start_sealing(Duration::ZERO)
+        .await
+        .expect("it starts");
+    right.open(Unopened::Refuse).await.expect("the keys open");
+
+    let foreign = service(OTHER_KEY);
+    let wrong = DataKeys::new(db.clone(), foreign.clone(), provider);
+    let refused = wrong.open(Unopened::Refuse).await.unwrap_err();
+    assert!(
+        matches!(refused, DataKeyError::OtherInstallationKey { .. }),
+        "{refused}"
+    );
+    wrong.open(Unopened::Report).await.expect("it starts");
+    assert!(foreign.data_keys().seals_every_purpose());
+    for _ in 0..3 {
+        assert_eq!(step(&db, &foreign, 0).await.unwrap(), Step::NotStarted);
+    }
+    assert!(crate::reencryption::progress(db.as_ref())
+        .await
+        .unwrap()
+        .is_none());
+
+    // The right server begins. The other one leaves its work alone too.
+    assert_eq!(step(&db, &own, 0).await.unwrap(), Step::Worked);
+    assert_eq!(step(&db, &foreign, 0).await.unwrap(), Step::NotStarted);
+    for _ in 0..500 {
+        if step(&db, &own, 0).await.unwrap() == Step::Finished {
+            break;
+        }
+        run("UPDATE encryption_progress SET finished_at = finished_at - interval '1 hour'".into())
+            .await;
+    }
+    let sealed = value("2026-01-01").await;
+    assert!(sealed.starts_with("tk1:"), "{sealed}");
+    let progress = crate::reencryption::progress(db.as_ref())
+        .await
+        .unwrap()
+        .expect("it has begun");
+    assert!(progress.finished_at.is_some());
+    assert!(progress.unreadable.is_empty(), "{progress:?}");
+    // Nor does it look over the finished work.
+    run("UPDATE encryption_installation SET checked_at = NULL".into()).await;
+    assert_eq!(step(&db, &foreign, 0).await.unwrap(), Step::NotStarted);
+
+    // The database from before data keys is put back while both run, and each
+    // had saved a secret.
+    assert!(right.look_for_keys().await.unwrap());
+    assert!(wrong.look_for_keys().await.unwrap());
+    let of_wrong = foreign
+        .encrypt_string_in("analytics_identity_salts.salt", "saved")
+        .unwrap();
+    run(
+        "DELETE FROM encryption_data_keys WHERE purpose <> 'derivation';
+         UPDATE encryption_installation SET sealing_from = NULL, sealing_began_at = NULL,
+                reencryption_pass = 0, reencrypted_at = NULL;
+         DELETE FROM encryption_progress; DELETE FROM analytics_identity_salts;
+         ALTER TABLE analytics_identity_salts DISABLE TRIGGER USER"
+            .into(),
+    )
+    .await;
+    store("2026-01-01", &old).await;
+    store("2026-01-02", &of_wrong).await;
+    assert!(!wrong.look_for_keys().await.unwrap());
+    wrong.put_back_and_say().await;
+    assert_eq!(value("2026-01-02").await, of_wrong);
+    assert!(!right.look_for_keys().await.unwrap());
+    right.put_back_and_say().await;
+    let saved = value("2026-01-02").await;
+    let after_a_restart = service(KEY);
+    assert_eq!(after_a_restart.decrypt_string(&saved).unwrap(), "saved");
+    assert_eq!(value("2026-01-01").await, old);
+}
+
 /// The provider opens the data keys, whichever key file is there. The values it
 /// does not protect yet would be unreadable.
 #[tokio::test]

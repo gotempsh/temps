@@ -23,6 +23,7 @@ pub mod start;
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -247,6 +248,9 @@ pub struct DataKeys {
     pub(crate) encryption: Arc<EncryptionService>,
     provider: Arc<dyn KeyProvider>,
     opened: guard::OpenedWraps,
+    /// The key file was seen on record as the installation's own. Kept, because a
+    /// restore can take the record away.
+    has_own_key: AtomicBool,
 }
 
 impl DataKeys {
@@ -262,6 +266,7 @@ impl DataKeys {
             encryption,
             provider,
             opened: guard::OpenedWraps::default(),
+            has_own_key: AtomicBool::new(false),
         }
     }
 
@@ -525,7 +530,9 @@ impl DataKeys {
     pub async fn open(&self, unopened: Unopened) -> Result<OpenedKeys, DataKeyError> {
         let provider = self.provider.as_ref();
         let db = self.db.as_ref();
-        open_stored(db, &self.encryption, provider, unopened, &self.opened).await
+        let opened = open_stored(db, &self.encryption, provider, unopened, &self.opened).await?;
+        self.note_own_key().await;
+        Ok(opened)
     }
 
     /// Keep opening keys other processes add, and look whether the ones in use are
