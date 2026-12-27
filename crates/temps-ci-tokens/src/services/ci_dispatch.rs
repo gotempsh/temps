@@ -884,7 +884,7 @@ impl CiDispatchService {
         let run_id = match claims {
             Ok(run_id) => run_id,
             Err(error) => {
-                self.fail(id, "Runner identity rejected; no local fallback")
+                self.refuse_runner(id, "Runner identity rejected; no local fallback")
                     .await?;
                 return Err(error);
             }
@@ -892,7 +892,7 @@ impl CiDispatchService {
         if build.run_id.as_deref() != Some(run_id.as_str()) {
             // Before provider discovery the runner retries; once recorded a mismatch is terminal.
             if build.run_id.is_some() {
-                self.fail(
+                self.refuse_runner(
                     id,
                     "Runner run identity differs from provider run; no local fallback",
                 )
@@ -914,7 +914,7 @@ impl CiDispatchService {
                  under Settings → Worker Nodes → CI builder, provision it again and redeploy",
                 spec.version
             );
-            self.fail(id, &reason).await?;
+            self.refuse_runner(id, &reason).await?;
             return Err(build_error(id, reason));
         }
         let token = format!("tbr_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
@@ -1250,14 +1250,26 @@ impl CiDispatchService {
             .await
     }
 
-    async fn fail(&self, id: Uuid, message: &str) -> Result<(), CiError> {
-        let message: String = self
-            .outputs
+    fn failure_text(&self, id: Uuid, message: &str) -> String {
+        self.outputs
             .mask(id, message)
             .chars()
             .filter(|c| !c.is_control())
             .take(1024)
-            .collect();
+            .collect()
+    }
+
+    /// Fail a build because the runner asking for it cannot have it. Another
+    /// runner may have claimed the build since the caller read it; that build
+    /// keeps running.
+    async fn refuse_runner(&self, id: Uuid, message: &str) -> Result<(), CiError> {
+        let message = self.failure_text(id, message);
+        self.db.execute(statement("UPDATE ci_builds SET state = 'failed', failure = $2, updated_at = NOW() WHERE id = $1 AND state = 'dispatched'", vec![id.into(), message.into()])).await?;
+        Ok(())
+    }
+
+    async fn fail(&self, id: Uuid, message: &str) -> Result<(), CiError> {
+        let message = self.failure_text(id, message);
         self.db.execute(statement("UPDATE ci_builds SET state = 'failed', failure = $2, updated_at = NOW() WHERE id = $1 AND state IN ('queued', 'dispatched', 'running')", vec![id.into(), message.into()])).await?;
         self.db.execute(statement("UPDATE deployment_tokens SET is_active = FALSE, updated_at = NOW() WHERE id = (SELECT token_id FROM ci_builds WHERE id = $1)", vec![id.into()])).await?;
         Ok(())
@@ -2263,6 +2275,31 @@ mod tests {
                 newest.is_none()
             );
         }
+        // A runner refused after another one claimed the build ends nothing.
+        let claimed = seed(&service, &config, "dispatched", None).await;
+        service
+            .claim(claimed, &claim(identity(&config, &key, None)))
+            .await
+            .unwrap();
+        service
+            .refuse_runner(claimed, "The CI runner is too old for this build")
+            .await
+            .unwrap();
+        let build = service.get(claimed).await.unwrap();
+        assert_eq!((build.state.as_str(), build.failure), ("running", None));
+        #[derive(FromQueryResult)]
+        struct ActiveToken {
+            is_active: bool,
+        }
+        let lease = ActiveToken::find_by_statement(statement(
+            "SELECT is_active FROM deployment_tokens WHERE id = $1",
+            vec![build.token_id.into()],
+        ))
+        .one(service.db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(lease.is_active);
         let cancelled = seed(&service, &config, "running", Some(&token)).await;
         conn.execute_unprepared("UPDATE deployments SET state = 'cancelled' WHERE id = 1")
             .await
