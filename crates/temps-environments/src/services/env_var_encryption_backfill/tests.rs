@@ -49,8 +49,29 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// A migrated database with one project, or `None` without Docker.
+    /// A migrated database with one project and a server that has started, or
+    /// `None` without Docker.
     async fn new() -> Option<Self> {
+        let fixture = Self::before_its_first_start().await?;
+        fixture.start(KEY).await;
+        Some(fixture)
+    }
+
+    /// What a start does with its key before this job runs.
+    async fn start(&self, key: &str) {
+        let encryption = encryption(key);
+        let provider = Arc::new(encryption.local_key_provider());
+        temps_config::data_keys::DataKeys::new(
+            self.database.connection_arc(),
+            encryption,
+            provider,
+        )
+        .ensure_derivation_key()
+        .await
+        .unwrap();
+    }
+
+    async fn before_its_first_start() -> Option<Self> {
         let database = match TestDatabase::with_migrations().await {
             Ok(database) => database,
             Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
@@ -410,74 +431,130 @@ async fn an_edit_under_way_wins_over_the_backfill() {
     );
 }
 
+/// The wrong key file, and then the right one back: nothing is lost, whatever
+/// it is that shows the key does not fit.
 #[tokio::test]
 async fn a_key_that_does_not_open_the_stored_values_changes_nothing() {
+    let sealed = encryption(KEY).encrypt_string("saved").unwrap();
+    for witness in [
+        format!(
+            "INSERT INTO env_vars(project_id, key, value, is_encrypted, created_at, updated_at) \
+             SELECT id, 'SAVED', '{sealed}', TRUE, NOW(), NOW() FROM projects"
+        ),
+        format!(
+            "INSERT INTO secrets(project_id, key, value, created_at, updated_at) \
+             SELECT id, 'SAVED', '{sealed}', NOW(), NOW() FROM projects"
+        ),
+        format!(
+            "INSERT INTO settings(id, data, created_at, updated_at) VALUES \
+             (1, '{{\"multi_node\":{{\"cluster_ca_key_encrypted\":\"{sealed}\"}}}}', NOW(), NOW()) \
+             ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data"
+        ),
+        // Not a value of an environment at all.
+        format!(
+            "INSERT INTO s3_sources (name, bucket_name, access_key_id, secret_key, region, \
+             bucket_path, created_at, updated_at) \
+             VALUES ('s', 'b', '{sealed}', '{sealed}', 'r', '/', NOW(), NOW())"
+        ),
+    ] {
+        let Some(fixture) = Fixture::before_its_first_start().await else {
+            return;
+        };
+        fixture.legacy("LEGACY", "still readable").await;
+        fixture.execute(&witness).await;
+        let before = fixture.json("SELECT * FROM env_vars ORDER BY id").await;
+
+        for _ in 0..2 {
+            fixture.start(OTHER_KEY).await;
+            let error = fixture
+                .backfill(OTHER_KEY)
+                .run_until(&|| false)
+                .await
+                .expect_err(&witness);
+            assert!(
+                matches!(error, EnvVarEncryptionBackfillError::KeyNotRecorded),
+                "{witness}: {error}"
+            );
+            assert_eq!(
+                fixture.json("SELECT * FROM env_vars ORDER BY id").await,
+                before,
+                "{witness}: no row changed"
+            );
+        }
+        assert!(fixture.audit.records().is_empty());
+
+        fixture.start(KEY).await;
+        assert_eq!(fixture.run().await, encrypted(1), "{witness}");
+    }
+}
+
+#[tokio::test]
+async fn a_stopping_server_leaves_the_rest_for_the_next_start() {
     let Some(fixture) = Fixture::new().await else {
         return;
     };
-    fixture.legacy("LEGACY", "still readable").await;
-    let foreign = encryption(OTHER_KEY).encrypt_string("saved").unwrap();
-    let project_id = fixture.project_id;
-    // Any one of these is enough to know the key is not the database's.
-    let witnesses = [
-        (
-            "env_vars",
-            format!(
-                "INSERT INTO env_vars(project_id, key, value, is_encrypted, created_at, updated_at) \
-                 VALUES ({project_id}, 'SAVED', '{foreign}', TRUE, NOW(), NOW())"
-            ),
-            "DELETE FROM env_vars WHERE key = 'SAVED'",
-        ),
-        (
-            "secrets",
-            format!(
-                "INSERT INTO secrets(project_id, key, value, created_at, updated_at) \
-                 VALUES ({project_id}, 'SAVED', '{foreign}', NOW(), NOW())"
-            ),
-            "DELETE FROM secrets",
-        ),
-        (
-            "settings",
-            format!(
-                "INSERT INTO settings(id, data, created_at, updated_at) VALUES \
-                 (1, '{{\"multi_node\":{{\"cluster_ca_key_encrypted\":\"{foreign}\"}}}}', NOW(), NOW()) \
-                 ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data"
-            ),
-            "DELETE FROM settings",
-        ),
-    ];
-    for (source, insert, remove) in witnesses {
-        fixture.execute(&insert).await;
-        let before = fixture.json("SELECT * FROM env_vars ORDER BY id").await;
-
-        let error = fixture
-            .backfill(KEY)
-            .run_until(&|| false)
-            .await
-            .expect_err(source);
-
-        assert!(
-            matches!(
-                &error,
-                EnvVarEncryptionBackfillError::KeyDoesNotOpenStoredValues { checked: 1, unreadable }
-                    if unreadable.len() == 1 && unreadable[0].starts_with(source)
-            ),
-            "{source}: {error}"
-        );
-        let message = error.to_string();
-        assert!(message.contains("does not open 1 of 1 values"), "{message}");
-        assert!(!message.contains(&foreign) && !message.contains("still readable"));
-        assert_eq!(
-            fixture.json("SELECT * FROM env_vars ORDER BY id").await,
-            before,
-            "{source}: no row changed"
-        );
-        fixture.execute(remove).await;
+    for n in 0..3 {
+        fixture.legacy(&format!("KEY_{n}"), "value").await;
     }
-    assert!(fixture.audit.records().is_empty());
+    // Before the batch and before the first row it may go on; then it stops.
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    let stopping = || asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 2;
 
-    // With nothing left that contradicts the key, the row is encrypted.
-    assert_eq!(fixture.run().await, encrypted(1));
+    let summary = fixture.backfill(KEY).run_until(&stopping).await.unwrap();
+
+    assert_eq!(
+        summary,
+        EnvVarEncryptionSummary {
+            encrypted: 1,
+            stopped: true,
+            ..Default::default()
+        }
+    );
+    assert_eq!(fixture.plain_text_count().await, 2);
+    assert_eq!(fixture.run().await, encrypted(2));
+}
+
+#[tokio::test]
+async fn a_start_with_nothing_left_is_one_query() {
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([
+                Vec::<std::collections::BTreeMap<String, sea_orm::Value>>::new(),
+            ])
+            .into_connection(),
+    );
+    let audit = Arc::new(RecordingAudit::default());
+    let backfill = EnvVarEncryptionBackfill::new(db.clone(), encryption(KEY), audit.clone());
+
+    assert_eq!(
+        backfill.run_until(&|| false).await.unwrap(),
+        EnvVarEncryptionSummary::default()
+    );
+
+    drop(backfill);
+    assert_eq!(Arc::try_unwrap(db).unwrap().into_transaction_log().len(), 1);
+    assert!(audit.records().is_empty());
+}
+
+#[tokio::test]
+async fn a_failing_database_ends_the_run_with_the_operation() {
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([DbErr::Custom("gone".to_string())])
+            .into_connection(),
+    );
+    let backfill =
+        EnvVarEncryptionBackfill::new(db, encryption(KEY), Arc::new(RecordingAudit::default()));
+
+    let error = backfill.run_until(&|| false).await.unwrap_err();
+
+    assert!(matches!(
+        error,
+        EnvVarEncryptionBackfillError::Database {
+            operation: "listing rows",
+            ..
+        }
+    ));
 }
 
 #[tokio::test]
@@ -571,73 +648,4 @@ async fn two_control_planes_starting_together_share_the_rows() {
             "encrypted once"
         );
     }
-}
-
-#[tokio::test]
-async fn a_stopping_server_leaves_the_rest_for_the_next_start() {
-    let Some(fixture) = Fixture::new().await else {
-        return;
-    };
-    for n in 0..3 {
-        fixture.legacy(&format!("KEY_{n}"), "value").await;
-    }
-    // Before the batch and before the first row it may go on; then it stops.
-    let asked = std::sync::atomic::AtomicUsize::new(0);
-    let stopping = || asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 2;
-
-    let summary = fixture.backfill(KEY).run_until(&stopping).await.unwrap();
-
-    assert_eq!(
-        summary,
-        EnvVarEncryptionSummary {
-            encrypted: 1,
-            stopped: true,
-            ..Default::default()
-        }
-    );
-    assert_eq!(fixture.plain_text_count().await, 2);
-    assert_eq!(fixture.run().await, encrypted(2));
-}
-
-#[tokio::test]
-async fn a_start_with_nothing_left_is_one_query() {
-    let db = Arc::new(
-        MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results([
-                Vec::<std::collections::BTreeMap<String, sea_orm::Value>>::new(),
-            ])
-            .into_connection(),
-    );
-    let audit = Arc::new(RecordingAudit::default());
-    let backfill = EnvVarEncryptionBackfill::new(db.clone(), encryption(KEY), audit.clone());
-
-    assert_eq!(
-        backfill.run_until(&|| false).await.unwrap(),
-        EnvVarEncryptionSummary::default()
-    );
-
-    drop(backfill);
-    assert_eq!(Arc::try_unwrap(db).unwrap().into_transaction_log().len(), 1);
-    assert!(audit.records().is_empty());
-}
-
-#[tokio::test]
-async fn a_failing_database_ends_the_run_with_the_operation() {
-    let db = Arc::new(
-        MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_errors([DbErr::Custom("gone".to_string())])
-            .into_connection(),
-    );
-    let backfill =
-        EnvVarEncryptionBackfill::new(db, encryption(KEY), Arc::new(RecordingAudit::default()));
-
-    let error = backfill.run_until(&|| false).await.unwrap_err();
-
-    assert!(matches!(
-        error,
-        EnvVarEncryptionBackfillError::Database {
-            operation: "listing rows",
-            ..
-        }
-    ));
 }

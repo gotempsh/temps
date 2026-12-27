@@ -26,16 +26,17 @@ use sea_orm::{
     IntoActiveModel, QueryFilter, QuerySelect, Set, TransactionTrait,
 };
 use temps_config::DockerRegistrySettings;
+use temps_core::secret_string::SecretString;
 use temps_entities::{registry_login_projects, registry_logins};
 use tracing::{info, warn};
 
-use super::login_service::{taken, RegistryLoginService};
+use super::login_service::{taken, RegistryCredentials, RegistryLoginService};
 use crate::address::RegistryAddress;
 use crate::check::CheckStatus;
 use crate::error::RegistryLoginError;
 
 /// The login a settings document describes. `None`: it has no account.
-struct SettingsLogin {
+pub(super) struct SettingsLogin {
     address: RegistryAddress,
     username: String,
     password: String,
@@ -57,15 +58,43 @@ impl SettingsLogin {
             enabled: settings.enabled,
         }))
     }
+
+    pub(super) fn registry(&self) -> &str {
+        &self.address.host
+    }
+
+    /// `None` when it is turned off.
+    pub(super) fn into_credentials(self) -> Option<RegistryCredentials> {
+        self.enabled.then(|| RegistryCredentials {
+            login_id: 0,
+            server_address: RegistryAddress::server_address(&self.address.host),
+            username: self.username,
+            password: SecretString::new(self.password),
+        })
+    }
 }
 
 impl RegistryLoginService {
     /// Bring the row in line with the settings document. Logged and
     /// swallowed on failure: the logins already stored keep working.
     pub async fn follow_settings(&self) {
-        if let Err(error) = self.try_follow_settings().await {
-            warn!("The registry login of the settings was not taken over: {error}");
+        self.follow_settings_or_wait().await;
+    }
+
+    /// [`Self::follow_settings`]. Returns the login of the settings when it has
+    /// no row yet because the encryption key is not known to be the right one:
+    /// images are pulled with it as it is.
+    pub(super) async fn follow_settings_or_wait(&self) -> Option<SettingsLogin> {
+        let error = self.try_follow_settings().await.err()?;
+        warn!("The registry login of the settings was not taken over: {error}");
+        if !matches!(error, RegistryLoginError::KeyNotRecorded) {
+            return None;
         }
+        self.settings_login(self.db.as_ref())
+            .await
+            .inspect_err(|error| warn!("It could not be read either: {error}"))
+            .ok()
+            .flatten()
     }
 
     pub(crate) async fn try_follow_settings(&self) -> Result<(), RegistryLoginError> {
@@ -138,6 +167,15 @@ impl RegistryLoginService {
                     login_id = row.id,
                     "Removing a registry login that was removed from the settings"
                 );
+            }
+            // Nobody entered the password just now: it is in the settings, where
+            // it can still be read.
+            (Some(_), _)
+                if !temps_config::installation_key_is_recorded(&txn, &self.encryption)
+                    .await
+                    .map_err(RegistryLoginError::database("save"))? =>
+            {
+                return Err(RegistryLoginError::KeyNotRecorded);
             }
             (Some(wanted), None) => {
                 let registry = wanted.address.host.clone();

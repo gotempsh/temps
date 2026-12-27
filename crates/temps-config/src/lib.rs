@@ -9,6 +9,7 @@ pub mod disk_status;
 pub mod domain_ownership;
 pub mod enrollment_tokens;
 mod installation_key_check;
+mod installation_key_doubt;
 mod installation_secrets;
 pub mod key_provider_file;
 pub mod key_provider_wait;
@@ -66,6 +67,9 @@ pub use disk_status::{
 };
 pub use enrollment_tokens::{EnrollmentError, EnrollmentTokenService, MintParams};
 pub use installation_key_check::{try_installation_key, KeyEvidence};
+pub use installation_key_doubt::{
+    installation_key_is_doubted, installation_key_is_recorded, InstallationKeyStatus,
+};
 pub use installation_secrets::{
     bootstrap_stateless_requested, inspect_installation_secrets_with, installation_key_source,
     resolve_installation_secrets, InspectedSecret, InstallationSecrets,
