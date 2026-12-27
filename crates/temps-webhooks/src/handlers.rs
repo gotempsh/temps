@@ -919,8 +919,8 @@ async fn retry_delivery(
                 delivery_id, result.success
             );
 
-            // An attempt with a history row was sent, whether or not its
-            // outcome could be saved; one without was never sent.
+            // An attempt with a history row was made, whether or not a request
+            // went out and its outcome could be saved.
             if result.attempt_id != 0 {
                 let audit = WebhookAudit {
                     context: AuditContext {
@@ -942,21 +942,7 @@ async fn retry_delivery(
             match result.record {
                 Some(record) => Ok(Json(WebhookDeliveryResponse::from(record))),
                 None => {
-                    let cause = result
-                        .recording_error
-                        .or(result.error_message)
-                        .unwrap_or_else(|| "unknown error".to_string());
-                    let detail = if result.attempt_id != 0 {
-                        format!(
-                            "Attempt {} of delivery {} for webhook {} was sent (success: {}) but its result could not be saved, so delivery history still shows it as pending: {}",
-                            result.attempt_number, delivery_id, webhook_id, result.success, cause
-                        )
-                    } else {
-                        format!(
-                            "Attempt {} of delivery {} for webhook {} could not be recorded and was not sent: {}",
-                            result.attempt_number, delivery_id, webhook_id, cause
-                        )
-                    };
+                    let detail = unsaved_retry_detail(&result, webhook_id, delivery_id);
                     Err(ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
                         .title("Failed to retry delivery")
                         .detail(detail)
@@ -971,6 +957,32 @@ async fn retry_delivery(
             error!("Failed to retry delivery: {}", e);
             Err(retry_delivery_problem(e))
         }
+    }
+}
+
+/// What happened to a retry whose result is not in the delivery history.
+fn unsaved_retry_detail(
+    result: &crate::service::WebhookDeliveryResult,
+    webhook_id: i32,
+    delivery_id: i32,
+) -> String {
+    let attempt = format!(
+        "Attempt {} of delivery {delivery_id} for webhook {webhook_id}",
+        result.attempt_number
+    );
+    let reason = result.error_message.as_deref().unwrap_or("unknown error");
+    let saving = result.recording_error.as_deref().unwrap_or(reason);
+    if result.attempt_id == 0 {
+        format!("{attempt} could not be recorded and was not sent: {saving}")
+    } else if result.sent {
+        format!(
+            "{attempt} was sent (success: {}) but its result could not be saved, so delivery history still shows it as pending: {saving}",
+            result.success
+        )
+    } else {
+        format!(
+            "{attempt} was not sent ({reason}), and that could not be saved, so delivery history still shows it as pending: {saving}"
+        )
     }
 }
 
@@ -1490,7 +1502,7 @@ mod retry_delivery_tests {
 
 #[cfg(test)]
 mod response_shape_tests {
-    use super::{WebhookDeliveryResponse, WebhookResponse};
+    use super::{unsaved_retry_detail, WebhookDeliveryResponse, WebhookResponse};
     use chrono::Utc;
 
     fn attempt(
@@ -1551,5 +1563,39 @@ mod response_shape_tests {
             response.events,
             vec!["deployment.succeeded", "deployment.failed", "future.event"]
         );
+    }
+
+    #[test]
+    fn an_unsaved_retry_says_whether_it_was_sent() {
+        let detail = |attempt_id, sent, success, error_message: Option<&str>| {
+            unsaved_retry_detail(
+                &crate::service::WebhookDeliveryResult {
+                    webhook_id: 10,
+                    delivery_id: 5,
+                    attempt_id,
+                    sent,
+                    success,
+                    status_code: None,
+                    error_message: error_message.map(str::to_string),
+                    attempt_number: 2,
+                    delivered_at: chrono::Utc::now(),
+                    record: None,
+                    recording_error: Some("database went away".to_string()),
+                },
+                10,
+                5,
+            )
+        };
+        let sent = detail(6, true, true, None);
+        assert!(sent.contains("was sent (success: true)"), "{sent}");
+        for unsent in [
+            detail(6, false, false, Some("the secret does not open")),
+            detail(0, false, false, None),
+        ] {
+            assert!(unsent.contains("was not sent"), "{unsent}");
+            assert!(unsent.contains("database went away"), "{unsent}");
+        }
+        assert!(detail(6, false, false, Some("the secret does not open"))
+            .contains("the secret does not open"));
     }
 }

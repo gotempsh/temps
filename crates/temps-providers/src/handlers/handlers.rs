@@ -151,6 +151,16 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
                 .value("service_id", *service_id)
                 .build(),
         ),
+        // The settings need a new container and the service runs on a worker
+        // node: a 409 naming them, with nothing stored or stopped.
+        E::WorkerContainerFixed { service_id, .. } => Some(
+            conflict()
+                .title("Change Needs A New Container")
+                .detail(error.to_string())
+                .value("error_code", "WORKER_CONTAINER_FIXED")
+                .value("service_id", *service_id)
+                .build(),
+        ),
         // A database that belongs to the other side (a sandbox's to a
         // deployment, or the reverse) was left untouched: a 409 naming the
         // database and what to rename or remove.
@@ -280,6 +290,7 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
         | E::ArchiveSourceDesynced { .. }
         | E::ParameterValidationFailed { .. }
         | E::DataSafetyRefusal { .. }
+        | E::WorkerContainerFixed { .. }
         | E::ClusterDnsUnavailable { .. }
         | E::StartFailed { .. }
         | E::ClusterRestoreFailed { .. }
@@ -407,6 +418,7 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         | E::ArchiveSourceDesynced { .. }
         | E::ParameterValidationFailed { .. }
         | E::DataSafetyRefusal { .. }
+        | E::WorkerContainerFixed { .. }
         | E::StartFailed { .. }
         | E::ClusterRestoreFailed { .. }
         | E::UpgradeInProgress { .. }
@@ -1372,7 +1384,7 @@ async fn rollback_unlinked_service(
         (status = 200, description = "Service updated successfully", body = ExternalServiceInfo),
         (status = 400, description = "Invalid request"),
         (status = 404, description = "Service not found"),
-        (status = 409, description = "A major upgrade is in progress, or duplicate service names prevent safe resource control"),
+        (status = 409, description = "A major upgrade is in progress, duplicate service names prevent safe resource control, or the service runs on a worker node and the change needs a new container (then nothing was changed)"),
         (status = 422, description = "A plugin does not allow this image for a managed service; nothing was changed", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error")
     ),

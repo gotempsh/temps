@@ -723,6 +723,79 @@
         ],
         "type": "object"
       },
+      "AccountEmailCapability": {
+        "description": "Whether account emails (password reset, email verification) can be sent,\nand if not, what is missing and where an administrator fixes it.",
+        "properties": {
+          "configured": {
+            "description": "`true` only when `status` is `configured`.",
+            "type": "boolean"
+          },
+          "reason": {
+            "description": "Why account emails are not sent; absent when they are.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "setup_path": {
+            "description": "Console path where an administrator chooses the provider; present\nonly when `status` is `not_configured`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/AccountEmailStatus"
+          }
+        },
+        "required": [
+          "configured",
+          "status"
+        ],
+        "type": "object"
+      },
+      "AccountEmailSetupResponse": {
+        "description": "Whether password reset and email verification mail is sent, and what is\nmissing if not, read from every provider (not one page of the list).",
+        "properties": {
+          "configured": {
+            "description": "A marked provider is enabled, so account emails are sent.",
+            "type": "boolean"
+          },
+          "email_providers": {
+            "description": "Email providers of any state. Zero means one must be added first.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "marked_providers": {
+            "description": "Providers marked for account emails, enabled ones first. A marked\nprovider that is disabled only needs enabling.",
+            "items": {
+              "$ref": "#/components/schemas/MarkedAccountEmailProviderResponse"
+            },
+            "type": "array"
+          },
+          "setup_path": {
+            "description": "Console path where an administrator chooses the provider.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "configured",
+          "email_providers",
+          "marked_providers",
+          "setup_path"
+        ],
+        "type": "object"
+      },
+      "AccountEmailStatus": {
+        "description": "Whether account emails can be sent, as far as the server could tell.",
+        "enum": [
+          "configured",
+          "not_configured",
+          "check_failed"
+        ],
+        "type": "string"
+      },
       "AcmeOrderResponse": {
         "properties": {
           "authorizations": {},
@@ -23079,6 +23152,13 @@
           },
           "name": {
             "type": "string"
+          },
+          "use_for_account_email": {
+            "description": "Use this provider for account emails (password reset, email\nverification). Email providers only; instance administrators only.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         },
         "required": [
@@ -35525,7 +35605,12 @@
       },
       "EmailStatusResponse": {
         "properties": {
+          "account_email": {
+            "$ref": "#/components/schemas/AccountEmailCapability",
+            "description": "Whether password reset and email verification mail has a provider."
+          },
           "email_configured": {
+            "description": "Whether any enabled email provider exists.",
             "type": "boolean"
           },
           "oidc_providers": {
@@ -35535,12 +35620,14 @@
             "type": "array"
           },
           "password_reset_available": {
+            "description": "Whether password reset can send its email: the same as\n`account_email.configured`.",
             "type": "boolean"
           }
         },
         "required": [
           "email_configured",
           "password_reset_available",
+          "account_email",
           "oidc_providers"
         ],
         "type": "object"
@@ -57662,6 +57749,28 @@
         ],
         "type": "object"
       },
+      "MarkedAccountEmailProviderResponse": {
+        "description": "An email provider marked for account emails.",
+        "properties": {
+          "enabled": {
+            "description": "Account emails go only through a marked provider that is enabled.",
+            "type": "boolean"
+          },
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "enabled"
+        ],
+        "type": "object"
+      },
       "Maturity": {
         "enum": [
           "stable",
@@ -63090,6 +63199,10 @@
           "updated_at": {
             "format": "date-time",
             "type": "string"
+          },
+          "use_for_account_email": {
+            "description": "Whether password reset and email verification mail goes through this\nprovider. Only email providers can be marked, by an administrator.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -63098,6 +63211,7 @@
           "provider_type",
           "config",
           "enabled",
+          "use_for_account_email",
           "created_at",
           "updated_at"
         ],
@@ -103735,6 +103849,13 @@
               "string",
               "null"
             ]
+          },
+          "use_for_account_email": {
+            "description": "Use this provider for account emails (password reset, email\nverification). Email providers only; instance administrators only.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -104570,6 +104691,13 @@
           "name": {
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "use_for_account_email": {
+            "description": "Use this provider for account emails (password reset, email\nverification). Email providers only; instance administrators only.",
+            "type": [
+              "boolean",
               "null"
             ]
           }
@@ -131069,7 +131197,7 @@
                 }
               }
             },
-            "description": "Email configuration status"
+            "description": "Email configuration status. A check that could not run is reported as `account_email.status = check_failed`, so sign-in options stay available."
           },
           "500": {
             "description": "Internal server error"
@@ -131355,8 +131483,11 @@
             },
             "description": "Reset email sent if account exists"
           },
+          "500": {
+            "description": "Whether a provider is set for account emails could not be checked; try again"
+          },
           "503": {
-            "description": "Email service not configured"
+            "description": "No email provider is set for account emails"
           }
         },
         "tags": [
@@ -135021,6 +135152,16 @@
           },
           "404": {
             "description": "Blob service not enabled"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The service runs on a worker node and the change needs a new container; nothing was changed"
           },
           "500": {
             "description": "Internal server error"
@@ -143614,7 +143755,7 @@
             "description": "Service not found"
           },
           "409": {
-            "description": "A major upgrade is in progress, or duplicate service names prevent safe resource control"
+            "description": "A major upgrade is in progress, duplicate service names prevent safe resource control, or the service runs on a worker node and the change needs a new container (then nothing was changed)"
           },
           "422": {
             "content": {
@@ -158126,6 +158267,16 @@
           "404": {
             "description": "KV service not enabled"
           },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The service runs on a worker node and the change needs a new container; nothing was changed"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -162941,6 +163092,42 @@
           }
         ],
         "summary": "Create a new notification provider",
+        "tags": [
+          "Notification Providers"
+        ],
+        "x-maturity": "beta"
+      }
+    },
+    "/notification-providers/account-email": {
+      "get": {
+        "operationId": "get_account_email_setup",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountEmailSetupResponse"
+                }
+              }
+            },
+            "description": "Account email setup"
+          },
+          "401": {
+            "description": "Not signed in"
+          },
+          "403": {
+            "description": "Missing notification_providers:read"
+          },
+          "500": {
+            "description": "The providers could not be read; try again"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Account email setup: which providers send password reset and email\nverification mail, and what is missing when none does",
         "tags": [
           "Notification Providers"
         ],
@@ -187014,7 +187201,7 @@
                 }
               }
             },
-            "description": "A plugin does not allow this image or this way to deploy"
+            "description": "The image is not allowed, by a plugin or by the project's rule about images that run as root, or a plugin does not allow this way to deploy"
           },
           "500": {
             "description": "Internal server error"
@@ -187137,7 +187324,7 @@
                 }
               }
             },
-            "description": "A plugin does not allow this image or this way to deploy"
+            "description": "The image is not allowed, by a plugin or by the project's rule about images that run as root, or a plugin does not allow this way to deploy"
           },
           "500": {
             "description": "Internal server error"

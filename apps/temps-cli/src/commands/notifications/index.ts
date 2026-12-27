@@ -149,6 +149,8 @@ interface UpdateOptions {
   id: string
   name?: string
   enabled?: string
+  /** Set by --use-for-account-email / --no-use-for-account-email; unset leaves it. */
+  useForAccountEmail?: boolean
   // Slack options
   webhookUrl?: string
   channel?: string
@@ -580,6 +582,8 @@ export function registerNotificationsCommands(program: Command): void {
     .option('--bot-token <token>', 'Bot token from @BotFather (for telegram)')
     .option('--chat-id <id>', 'Chat ID, e.g. -1001234567890 or @channelname (for telegram)')
     .option('--topic-id <id>', 'Forum topic ID (for telegram; empty string clears it)')
+    .option('--use-for-account-email', 'Send password reset and email verification through this email provider (administrators only)')
+    .option('--no-use-for-account-email', 'Stop sending account emails through this email provider (administrators only)')
     .option('--json', 'Output in JSON format')
     .option('-y, --yes', 'Skip confirmation prompts')
     .action(updateProvider)
@@ -1092,6 +1096,21 @@ async function updateProvider(options: UpdateOptions): Promise<void> {
   }
   const enabled = parsedEnabled
 
+  // A server older than the account email provider choice ignores the field
+  // and would report success: refuse before sending anything, other changes
+  // in the same call included.
+  const useForAccountEmail = options.useForAccountEmail
+  if (useForAccountEmail !== undefined && !supportsAccountEmailChoice(provider)) {
+    failure(ACCOUNT_EMAIL_UNSUPPORTED)
+    return
+  }
+  // Only email providers carry account email; the server would refuse it for
+  // any other type, so say so before sending anything.
+  if (useForAccountEmail !== undefined && providerType !== 'email') {
+    failure(`--use-for-account-email applies to email providers only; provider ${id} is ${providerType}`)
+    return
+  }
+
   // Check if any type-specific config options were provided
   const hasSlackConfig = hasSlackConfigChanges(options)
   const hasEmailConfig = hasEmailConfigChanges(options)
@@ -1108,7 +1127,7 @@ async function updateProvider(options: UpdateOptions): Promise<void> {
   } else if (providerType === 'telegram' && hasTelegramConfig) {
     await updateTelegramProviderAction(id, provider, options, enabled)
   } else {
-    // Generic update (name and/or enabled only)
+    // Generic update (name, enabled and/or use for account emails only)
     const updated = await withSpinner('Updating provider...', async () => {
       const { data, error } = await updateProvider2({
         client,
@@ -1116,6 +1135,7 @@ async function updateProvider(options: UpdateOptions): Promise<void> {
         body: {
           name: options.name ?? undefined,
           enabled: enabled ?? undefined,
+          use_for_account_email: useForAccountEmail,
         },
       })
       if (error) {
@@ -1124,6 +1144,8 @@ async function updateProvider(options: UpdateOptions): Promise<void> {
       return data
     })
 
+    if (!accountEmailChoiceApplied(`Provider ${id} was saved`, useForAccountEmail, updated)) return
+
     if (options.json && updated) {
       json(updated)
       return
@@ -1131,6 +1153,47 @@ async function updateProvider(options: UpdateOptions): Promise<void> {
 
     success(`Provider "${updated?.name ?? provider.name}" updated successfully`)
   }
+}
+
+/** Said when the server predates choosing the account email provider. */
+export const ACCOUNT_EMAIL_UNSUPPORTED =
+  'This server does not support choosing the account email provider; upgrade the server first.'
+
+/** Whether the server knows the account email choice: it reports it on every provider. */
+export function supportsAccountEmailChoice(provider: unknown): boolean {
+  return (
+    typeof provider === 'object' &&
+    provider !== null &&
+    typeof (provider as { use_for_account_email?: unknown }).use_for_account_email === 'boolean'
+  )
+}
+
+/**
+ * Whether the saved provider carries the account email choice that was asked
+ * for. A reply without it, or with another value, means the server did not
+ * apply it: report a failure rather than success. `outcome` says what did
+ * happen, e.g. `Provider 7 was saved`, so the operator knows the rest of the
+ * request took effect.
+ */
+export function accountEmailChoiceApplied(
+  outcome: string,
+  requested: boolean | undefined,
+  saved: unknown,
+): boolean {
+  if (requested === undefined) return true
+  if (!supportsAccountEmailChoice(saved)) {
+    failure(`${outcome}, but the server did not report the account email choice. ${ACCOUNT_EMAIL_UNSUPPORTED}`)
+    return false
+  }
+  const applied = (saved as { use_for_account_email: boolean }).use_for_account_email
+  if (applied !== requested) {
+    failure(
+      `${outcome}, but the server left it ${applied ? 'marked' : 'unmarked'} for account emails; ` +
+        `--${requested ? '' : 'no-'}use-for-account-email was not applied.`,
+    )
+    return false
+  }
+  return true
 }
 
 async function updateSlackProviderAction(
@@ -1188,6 +1251,7 @@ async function updateEmailProviderAction(
       body: {
         name: options.name ?? undefined,
         enabled: enabled ?? undefined,
+        use_for_account_email: options.useForAccountEmail,
         config: buildEmailConfigUpdate(options, currentConfig),
       },
     })
@@ -1196,6 +1260,8 @@ async function updateEmailProviderAction(
     }
     return data
   })
+
+  if (!accountEmailChoiceApplied(`Provider ${id} was saved`, options.useForAccountEmail, updated)) return
 
   if (options.json && updated) {
     json(updated)

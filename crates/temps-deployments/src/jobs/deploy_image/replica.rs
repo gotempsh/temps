@@ -944,7 +944,12 @@ impl DeployImageJob {
                     %error,
                     "Refused to create a container from an image"
                 );
-                Err(WorkflowError::JobExecutionFailed(error.to_string()))
+                Err(match error {
+                    ImageCheckError::Refused { .. } => WorkflowError::ImageRefused {
+                        reason: error.to_string(),
+                    },
+                    _ => WorkflowError::JobExecutionFailed(error.to_string()),
+                })
             }
         }
     }

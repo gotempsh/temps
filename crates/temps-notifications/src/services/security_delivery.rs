@@ -815,6 +815,7 @@ mod tests {
             provider_type: "email".to_string(),
             config: encryption.encrypt_string(&config.to_string()).unwrap(),
             enabled: true,
+            use_for_account_email: false,
             created_at: now,
             updated_at: now,
         }

@@ -702,8 +702,12 @@ async fn a_project_can_refuse_an_image_that_runs_as_root() {
     let error = job
         .check_and_record_image_user(&image_output(), &context_with(log.clone()))
         .await
-        .expect_err("refused")
-        .to_string();
+        .expect_err("refused");
+    assert!(
+        matches!(error, WorkflowError::ImageRefused { .. }),
+        "{error:?}"
+    );
+    let error = error.to_string();
 
     for part in ["'my-app:1' runs as root", "USER app", "Container security"] {
         assert!(error.contains(part), "{error}");

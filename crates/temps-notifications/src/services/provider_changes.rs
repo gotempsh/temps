@@ -279,6 +279,7 @@ mod tests {
             provider_type: "slack".to_string(),
             config: String::new(),
             enabled: true,
+            use_for_account_email: false,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
@@ -302,6 +303,7 @@ mod tests {
             name: None,
             config: None,
             enabled: Some(false),
+            use_for_account_email: None,
         };
         service
             .change_provider(PROVIDER, None, update.check_destination().await, editor)

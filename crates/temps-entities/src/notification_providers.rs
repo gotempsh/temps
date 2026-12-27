@@ -16,6 +16,10 @@ pub struct Model {
     pub provider_type: String,
     pub config: String,
     pub enabled: bool,
+    /// Whether password reset and email verification mail may go through
+    /// this provider (`email` providers only, set by an administrator).
+    /// Defaults to `false`; account emails use no other provider.
+    pub use_for_account_email: bool,
     pub created_at: DBDateTime,
     pub updated_at: DBDateTime,
 }

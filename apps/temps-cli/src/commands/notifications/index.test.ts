@@ -379,6 +379,7 @@ describe('invalid --topic-id', () => {
       name: 'alerts',
       provider_type: 'telegram',
       enabled: true,
+      use_for_account_email: false,
       created_at: '1970-01-01T00:00:00Z',
       updated_at: '1970-01-01T00:00:00Z',
       config: { bot_token: KEEP_STORED_SECRET, chat_id: '-1001', message_thread_id: null },
@@ -417,6 +418,161 @@ describe('notifications add credential sources', () => {
       { 'POST /notification-providers/telegram': { id: 1, name: 'tg', provider_type: 'telegram', enabled: true, config: {}, created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z' } })
     expect(run.error).toBeUndefined()
     expect(JSON.stringify(credentialBody(run, 'POST /notification-providers/telegram'))).toContain(`"bot_token":"${CREDENTIAL_SENTINEL}"`)
+  })
+})
+
+describe('notifications update --use-for-account-email', () => {
+  const emailProvider = {
+    id: 7,
+    name: 'Account mail',
+    provider_type: 'email',
+    enabled: false,
+    use_for_account_email: false,
+    config: {
+      smtp_host: 'smtp.example.com',
+      smtp_port: 587,
+      username: 'mailer',
+      password: '***',
+      from_address: 'accounts@example.com',
+      to_addresses: ['ops@example.com'],
+    },
+    created_at: '2026-01-01T00:00:00Z',
+    updated_at: '2026-01-01T00:00:00Z',
+  }
+  const routes = {
+    'GET /notification-providers/7': emailProvider,
+    'PUT /notification-providers/7': (_url: URL, body: unknown) => ({ ...emailProvider, ...(body as object) }),
+    'PUT /notification-providers/email/7': (_url: URL, body: unknown) => ({ ...emailProvider, ...(body as object) }),
+  }
+  const update = (...flags: string[]) =>
+    runWithApi(registerNotificationsCommands, ['notifications', 'update', '--id', '7', ...flags], routes)
+
+  test('alone, it sends only that field', async () => {
+    const run = await update('--use-for-account-email')
+    expect(run.error).toBeUndefined()
+    expect(run.exitCode).toBe(0)
+    expect(credentialBody(run, 'PUT /notification-providers/7')).toEqual({ use_for_account_email: true })
+  })
+
+  test('--no-use-for-account-email sends false', async () => {
+    const run = await update('--no-use-for-account-email')
+    expect(run.error).toBeUndefined()
+    expect(credentialBody(run, 'PUT /notification-providers/7')).toEqual({ use_for_account_email: false })
+  })
+
+  test('combined with --enabled, both are sent together', async () => {
+    const run = await update('--use-for-account-email', '--enabled', 'true')
+    expect(run.error).toBeUndefined()
+    expect(credentialBody(run, 'PUT /notification-providers/7')).toEqual({ enabled: true, use_for_account_email: true })
+  })
+
+  test('combined with an SMTP change, it goes with the email update', async () => {
+    const run = await update('--no-use-for-account-email', '--smtp-host', 'smtp2.example.com')
+    expect(run.error).toBeUndefined()
+    const body = credentialBody(run, 'PUT /notification-providers/email/7')
+    expect(body.use_for_account_email).toBe(false)
+    expect((body.config as Record<string, unknown>).smtp_host).toBe('smtp2.example.com')
+    expect(run.requests.filter((r) => r.startsWith('PUT'))).toEqual(['PUT /notification-providers/email/7'])
+  })
+
+  test('without the flag, the field is not sent', async () => {
+    const run = await update('--enabled', 'true')
+    expect(run.error).toBeUndefined()
+    expect(credentialBody(run, 'PUT /notification-providers/7')).toEqual({ enabled: true })
+  })
+
+  test('a non-email provider is refused before anything is sent', async () => {
+    const run = await runWithApi(registerNotificationsCommands,
+      ['notifications', 'update', '--id', '8', '--use-for-account-email'],
+      { 'GET /notification-providers/8': { ...emailProvider, id: 8, provider_type: 'slack', config: {} } })
+    expect(run.exitCode).not.toBe(0)
+    expect(run.stderr).toContain('applies to email providers only')
+    expect(run.requests.filter((r) => r.startsWith('PUT'))).toEqual([])
+  })
+})
+
+describe('notifications update --[no-]use-for-account-email against an older server', () => {
+  // A server that predates the choice: providers carry no such field.
+  const oldProvider = {
+    id: 7,
+    name: 'Account mail',
+    provider_type: 'email',
+    enabled: true,
+    config: {
+      smtp_host: 'smtp.example.com',
+      smtp_port: 587,
+      username: 'mailer',
+      password: '***',
+      from_address: 'accounts@example.com',
+      to_addresses: ['ops@example.com'],
+    },
+    created_at: '2026-01-01T00:00:00Z',
+    updated_at: '2026-01-01T00:00:00Z',
+  }
+  const newProvider = { ...oldProvider, use_for_account_email: false }
+  const echo = (base: object) => (_url: URL, body: unknown) => {
+    const { use_for_account_email: _ignored, ...rest } = body as Record<string, unknown>
+    return { ...base, ...rest }
+  }
+  const oldServer = {
+    'GET /notification-providers/7': oldProvider,
+    'PUT /notification-providers/7': echo(oldProvider),
+    'PUT /notification-providers/email/7': echo(oldProvider),
+  }
+  const puts = (run: { requests: string[] }) => run.requests.filter((r) => r.startsWith('PUT'))
+
+  for (const flags of [
+    ['--use-for-account-email'],
+    ['--no-use-for-account-email'],
+    ['--use-for-account-email', '--from-name', 'Accounts'],
+  ]) {
+    test(`refuses ${flags.join(' ')} before sending anything`, async () => {
+      const run = await runWithApi(registerNotificationsCommands, ['notifications', 'update', '--id', '7', ...flags], oldServer)
+      expect(run.exitCode).not.toBe(0)
+      expect(run.stderr).toContain(
+        'This server does not support choosing the account email provider; upgrade the server first.'
+      )
+      expect(puts(run)).toEqual([])
+    })
+  }
+
+  test('a save whose reply lacks the field is a failure, not success', async () => {
+    const run = await runWithApi(registerNotificationsCommands, ['notifications', 'update', '--id', '7', '--use-for-account-email'], {
+      'GET /notification-providers/7': newProvider,
+      'PUT /notification-providers/7': echo(oldProvider),
+    })
+    expect(puts(run)).toEqual(['PUT /notification-providers/7'])
+    expect(run.exitCode).not.toBe(0)
+    expect(run.stderr).toContain('did not report the account email choice')
+    expect(run.stdout).not.toContain('updated successfully')
+  })
+
+  test('a save that left the old value is a failure, on the email path too', async () => {
+    const run = await runWithApi(registerNotificationsCommands,
+      ['notifications', 'update', '--id', '7', '--use-for-account-email', '--from-name', 'Accounts'], {
+        'GET /notification-providers/7': newProvider,
+        'PUT /notification-providers/email/7': echo(newProvider),
+      })
+    expect(puts(run)).toEqual(['PUT /notification-providers/email/7'])
+    expect(run.exitCode).not.toBe(0)
+    expect(run.stderr).toContain('--use-for-account-email was not applied')
+  })
+
+  test('a current server applies it and succeeds', async () => {
+    const run = await runWithApi(registerNotificationsCommands,
+      ['notifications', 'update', '--id', '7', '--no-use-for-account-email', '--from-name', 'Accounts'], {
+        'GET /notification-providers/7': { ...newProvider, use_for_account_email: true },
+        'PUT /notification-providers/email/7': (_url: URL, body: unknown) => ({ ...newProvider, ...(body as object) }),
+      })
+    expect(run.error).toBeUndefined()
+    expect(run.exitCode).toBe(0)
+    expect(run.stdout).toContain('updated successfully')
+  })
+
+  test('without the flags, an older server still takes other changes', async () => {
+    const run = await runWithApi(registerNotificationsCommands, ['notifications', 'update', '--id', '7', '--enabled', 'false'], oldServer)
+    expect(run.exitCode).toBe(0)
+    expect(puts(run)).toEqual(['PUT /notification-providers/7'])
   })
 })
 
