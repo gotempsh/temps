@@ -168,7 +168,7 @@ pub trait ManagedBackupScheduleProvisioner: Send + Sync {
         s3_source_id: i32,
     ) -> Result<Vec<ManagedBackupArchiveConflict>, ManagedBackupScheduleError>;
 
-    /// The key of `s3_source_id` was just renewed: put it where continuous
+    /// The key of `s3_source_id` may have been renewed: put it where continuous
     /// WAL archiving keeps its copy, for every database on this server that
     /// archives there. Best effort: a database that cannot be reached is
     /// logged and tried again at the next renewal. Returns how many changed.

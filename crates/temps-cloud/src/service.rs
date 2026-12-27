@@ -1766,18 +1766,17 @@ impl CloudService {
     /// Existing destinations may still hold restorable data after opt-out.
     /// Keep their credentials fresh without creating or retargeting a source.
     pub(crate) async fn rotate_managed_backup_credentials(&self) {
-        let outcome = {
+        {
             let _backup = self.managed_backup_reconcile_lock.lock().await;
             self.provision_managed_backup_source(BackupScheduleAuthority::InstanceAdmin)
-                .await
-        };
-        if matches!(outcome, ManagedBackupOutcome::Provisioned) {
-            self.renew_archive_keys().await;
+                .await;
         }
+        // Even when no new key came: a database that missed the last one gets it.
+        self.renew_archive_keys().await;
     }
 
     /// Databases that archive to the managed destination all day keep their own
-    /// copy of its key: give them the one just fetched, before theirs expires.
+    /// copy of its key: give them the newest one stored, before theirs expires.
     async fn renew_archive_keys(&self) {
         let Some(provisioner) = self.schedule_provisioner.get() else {
             return;
@@ -2863,11 +2862,13 @@ mod tests {
         assert_eq!(*provisioner.0.lock().unwrap(), [7]);
     }
 
-    /// Nothing new was fetched, so the copies are left as they are.
+    /// Cloud is away, and a database that was down last time still has an old key.
     #[tokio::test]
-    async fn a_renewal_that_fetched_nothing_leaves_the_archiving_copies_alone() {
+    async fn the_stored_key_reaches_the_archiving_copies_when_no_new_one_comes() {
         let db = Arc::new(
-            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![managed_row(7, "bucket")]])
+                .into_connection(),
         );
         let service = test_cloud_service(db);
         let provisioner = Arc::new(RecordingProvisioner::default());
@@ -2875,7 +2876,7 @@ mod tests {
 
         service.rotate_managed_backup_credentials().await;
 
-        assert!(provisioner.0.lock().unwrap().is_empty());
+        assert_eq!(*provisioner.0.lock().unwrap(), [7]);
     }
 
     #[tokio::test]

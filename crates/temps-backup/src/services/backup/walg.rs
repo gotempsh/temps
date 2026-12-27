@@ -6,6 +6,7 @@
 
 use super::internal_archive::BaseBackupSteps;
 use super::*;
+use temps_providers::externalsvc::walg_env_key::lock_walg_env_script;
 
 impl BackupService {
     /// Find the Docker container that hosts the internal database by matching the host
@@ -513,7 +514,8 @@ impl BackupService {
                 walg_env_replace_script(&walg_env_path),
             ],
             Some(vec![contents]),
-            std::time::Duration::from_secs(30),
+            // Longer than the wait for the lock.
+            std::time::Duration::from_secs(60),
             Some("postgres"),
         )
         .await
@@ -630,14 +632,15 @@ fn walg_env_file_contents(env_vars: &[String], attempt: &str) -> String {
 /// [`WALG_ENV_CONTENTS_VAR`], readable only by its owner, and keeps the file it
 /// replaces as `<path>.prev`. It succeeds only once both are in place, and
 /// otherwise leaves walg.env as it was: the new file is written aside and
-/// renamed over it. `path` is derived from the container's PGDATA and is
-/// escaped like any other value reaching `sh -c`.
+/// renamed over it. It holds the lock that a renewal of the key takes too.
+/// `path` is derived from the container's PGDATA and is escaped like any other value reaching `sh -c`.
 fn walg_env_replace_script(path: &str) -> String {
     let env = shell_escape(path);
     let prev = shell_escape(&format!("{path}.prev"));
     let tmp = shell_escape(&format!("{path}.tmp"));
+    let lock = lock_walg_env_script(path);
     format!(
-        "rm -f {prev} {tmp} && {{ [ ! -e {env} ] || cp -p {env} {prev}; }} && umask 077 && \
+        "{lock}rm -f {prev} {tmp} && {{ [ ! -e {env} ] || cp -p {env} {prev}; }} && umask 077 && \
          printf '%s\\n' \"${WALG_ENV_CONTENTS_VAR}\" > {tmp} && chmod 600 {tmp} && \
          mv -f {tmp} {env}"
     )
@@ -717,8 +720,9 @@ fn walg_env_restore_script(path: &str, attempt: &str) -> String {
     let env = shell_escape(path);
     let prev = shell_escape(&format!("{path}.prev"));
     let attempt = shell_escape(attempt);
+    let lock = lock_walg_env_script(path);
     format!(
-        "if [ -e {env} ] && grep -qxF {attempt} {env}; then \
+        "{lock}if [ -e {env} ] && grep -qxF {attempt} {env}; then \
          if [ -e {prev} ]; then mv -f {prev} {env}; else rm -f {env}; fi; fi"
     )
 }
@@ -736,7 +740,7 @@ async fn run_walg_env_script(
         container_id,
         vec!["sh".to_string(), "-c".to_string(), script],
         None,
-        std::time::Duration::from_secs(30),
+        std::time::Duration::from_secs(60),
         Some("postgres"),
     )
     .await

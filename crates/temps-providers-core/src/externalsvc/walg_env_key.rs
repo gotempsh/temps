@@ -100,14 +100,28 @@ fn key_lines(s3: &S3Credentials) -> Result<String, String> {
     .map(|lines| lines.join("\n"))
 }
 
+/// Shell that holds the lock on the `walg.env` at `path` until it exits, or
+/// exits after 30 seconds without it. Whoever replaces the file as `postgres`
+/// takes it, so that none works from what another is replacing. It waits in a
+/// loop because BusyBox has no `flock -w`. Never run it as root: `postgres`
+/// could not open the lock file that creates.
+pub fn lock_walg_env_script(path: &str) -> String {
+    let lock = shell_escape(&format!("{path}.lock"));
+    format!(
+        "exec 9>>{lock} || exit 1; \
+         if command -v flock >/dev/null 2>&1; then n=0; until flock -n 9; do \
+         n=$((n+1)); [ $n -lt 30 ] || exit 4; sleep 1; done; fi; "
+    )
+}
+
 /// Shell that swaps the key lines and prints which [`WalgEnvKey`] it was. It
-/// takes the same lock as the writer of a standalone service's `walg.env`,
-/// waiting in a loop because BusyBox has no `flock -w`. It reads where the file
+/// holds the lock of [`lock_walg_env_script`], reads where the file
 /// archives to without running it, and renames a complete new file over the old
 /// one, or leaves it as it was. The scheme of the endpoint is not compared: files
 /// from before endpoints were normalized have none.
 fn replace_key_script(path: &str, s3: &S3Credentials, endpoint: Option<&str>) -> String {
     let env = shell_escape(path);
+    let lock = lock_walg_env_script(path);
     // Not the path of the source too: not every backup puts it in the prefix.
     let base = shell_escape(&format!("s3://{}/", s3.bucket_name));
     let endpoint = endpoint.unwrap_or_default();
@@ -119,9 +133,7 @@ fn replace_key_script(path: &str, s3: &S3Credentials, endpoint: Option<&str>) ->
     );
     format!(
         "umask 077; env={env}; [ -f \"$env\" ] || {{ echo absent; exit 0; }}; \
-         exec 9>>\"$env.lock\" || exit 1; \
-         if command -v flock >/dev/null 2>&1; then n=0; until flock -n 9; do \
-         n=$((n+1)); [ $n -lt 30 ] || exit 4; sleep 1; done; fi; \
+         {lock}\
          before=$(cksum < \"$env\") || exit 1; \
          value() {{ sed -n \"s/^export $1=//p\" \"$env\" | tr -d \"'\"; }}; \
          case \"$(value WALG_S3_PREFIX)\" in {base}*) ;; *) echo elsewhere; exit 0;; esac; \
@@ -361,7 +373,18 @@ mod tests {
         let s3 = s3(Some("new-token"));
         let absent = replace_walg_env_key(docker, name, path, &s3).await?;
         sh(format!("printf %s {} > {path}", shell_escape(OLD))).await?;
-        let replaced = replace_walg_env_key(docker, name, path, &s3).await?;
+        // It waits for another writer, also where `flock` is BusyBox's.
+        let other_writer = sh(format!("exec 9>>{path}.lock; flock 9; sleep 3"));
+        let renewal = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let started = std::time::Instant::now();
+            let outcome = replace_walg_env_key(docker, name, path, &s3).await;
+            (outcome, started.elapsed())
+        };
+        let (other_writer, (replaced, waited)) = tokio::join!(other_writer, renewal);
+        other_writer?;
+        let replaced = replaced?;
+        assert!(waited > Duration::from_secs(1), "{waited:?}");
         let listing = sh(format!(
             "ls -l {path} | awk '{{print $1, $3}}'; . {path}; echo \"$AWS_SESSION_TOKEN\""
         ))
