@@ -380,6 +380,37 @@ async fn a_restart_does_not_accept_a_key_while_a_made_value_does_not_open() {
     assert!(server.start(&server.right).await);
 }
 
+/// The original key is lost, and one value of it is left that no release uses
+/// any more and nobody can delete.
+#[tokio::test]
+async fn an_unused_value_of_a_lost_key_does_not_keep_the_next_one_out() {
+    let Some(server) = Server::new().await else {
+        return;
+    };
+    server.project().await;
+    server
+        .run(
+            "INSERT INTO users (name, email, created_at, updated_at) \
+             VALUES ('u', 'user@example.com', now(), now())",
+        )
+        .await;
+    server
+        .run(&format!(
+            "INSERT INTO workspace_sessions (project_id, user_id, preview_password_encrypted) \
+             SELECT p.id, u.id, '{}' FROM projects p, users u",
+            server.right.encrypt_string("old").unwrap()
+        ))
+        .await;
+    assert!(!server.start(&server.wrong).await, "it shows the key");
+    server.run("DELETE FROM encryption_key_doubts").await;
+
+    server.secret("OLD", &server.right).await;
+    assert!(!server.start(&server.wrong).await);
+    server.run("DELETE FROM secrets").await;
+    server.secret("NEW", &server.wrong).await;
+    assert!(server.start(&server.wrong).await);
+}
+
 /// Two control planes, each with another wrong file, start at the same time.
 #[tokio::test]
 async fn starts_at_the_same_time_remember_both_keys() {
@@ -558,15 +589,15 @@ async fn most_of_the_entered_values_decide() {
     }
 }
 
-/// A key is not called wrong after a look at the first rows only.
+/// Neither right nor wrong after a look at the first rows only.
 #[tokio::test]
-async fn every_value_is_tried_before_a_key_is_called_wrong() {
+async fn every_value_is_tried() {
     let Some(server) = Server::new().await else {
         return;
     };
     let left = server.wrong.encrypt_string("left").unwrap();
     let own = server.right.encrypt_string("own").unwrap();
-    for (count, sealed) in [(FIRST_ROWS * 2, left), (FIRST_ROWS * 3, own)] {
+    for (count, sealed) in [(200, left), (300, own)] {
         server
             .run(&format!(
                 "INSERT INTO s3_sources (name, bucket_name, access_key_id, secret_key, region, \
@@ -576,6 +607,10 @@ async fn every_value_is_tried_before_a_key_is_called_wrong() {
             ))
             .await;
     }
+    // Most of the first ones open with the other key, which opens 200 of 500.
+    assert!(!server.start(&server.wrong).await);
+    let doubt = server.doubt().await.unwrap();
+    assert_eq!((doubt.values_opened, doubt.values_tried), (400, 1000));
     assert!(server.start(&server.right).await);
 }
 

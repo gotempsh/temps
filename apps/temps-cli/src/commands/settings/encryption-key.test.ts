@@ -25,6 +25,11 @@ test('says that the key does not fit, where it is read from and what to do', asy
   expect(text).toContain('Put the original key back')
   expect(text).toContain('/data/encryption_key')
   expect(text).toContain('webhooks.secret')
+  expect(text).toContain('If it is lost, enter the secrets again')
+  // Another key is on record: entering them again does not change that.
+  const recorded = await run({ ...KEY, secrets_tried: 0, unopened: [] })
+  expect(recorded.stdout + recorded.stderr).toContain('Put the original key back')
+  expect(recorded.stdout + recorded.stderr).not.toContain('If it is lost')
 })
 
 test('says so when the key is the right one, or nothing tells', async () => {

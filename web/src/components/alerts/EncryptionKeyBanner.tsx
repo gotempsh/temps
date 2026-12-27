@@ -42,7 +42,8 @@ export function EncryptionKeyBanner() {
             at <code className="break-all">{data.source}</code>
           </>
         )}{' '}
-        and restart Temps. If it is lost, enter the secrets again.
+        and restart Temps.
+        {data.secrets_tried > 0 && ' If it is lost, enter the secrets again.'}
       </p>
     </div>
   )

@@ -12,20 +12,20 @@ import { EncryptionKeyBanner } from './EncryptionKeyBanner'
 
 afterEach(cleanup)
 
-const answer = (state: EncryptionKeyState) => ({
+const answer = (state: EncryptionKeyState, tried = 4) => ({
   state,
   source: '/data/encryption_key',
   since: '2026-01-15T12:30:00Z',
   secrets_opened: 0,
-  secrets_tried: 4,
+  secrets_tried: tried,
   unopened: ['webhooks.secret'],
 })
 
-function banner(state: EncryptionKeyState, role = 'admin') {
+function banner(state: EncryptionKeyState, role = 'admin', tried = 4) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: Infinity } },
   })
-  client.setQueryData(getEncryptionKeyOptions().queryKey, answer(state))
+  client.setQueryData(getEncryptionKeyOptions().queryKey, answer(state, tried))
   return show(client, role)
 }
 
@@ -43,6 +43,16 @@ test('says that the key does not fit and which file belongs there', () => {
   const text = banner('does_not_fit').getByRole('alert').textContent
   expect(text).toContain('it opened 0 of 4')
   expect(text).toContain('Put the original key back at /data/encryption_key')
+})
+
+test('does not say that new secrets are enough while another key is on record', () => {
+  const text = banner('does_not_fit', 'admin', 0).getByRole('alert').textContent
+  expect(text).toContain('Put the original key back at /data/encryption_key')
+  expect(text).not.toContain('enter the secrets again')
+  cleanup()
+  expect(banner('does_not_fit').getByRole('alert').textContent).toContain(
+    'enter the secrets again'
+  )
 })
 
 test('is not there while the key fits or nothing shows that it does not', () => {

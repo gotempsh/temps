@@ -19,6 +19,8 @@
 //! values from before that start decide as well
 //! ([`crate::installation_key_doubt`]).
 
+use std::sync::LazyLock;
+
 use futures::TryStreamExt;
 use sea_orm::{
     ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, Statement, StreamTrait, Value,
@@ -28,10 +30,6 @@ use temps_core::stored_encryption::{
     Binding, EncryptedColumn, Form, JsonField, Placement, ANY_KEY, ENCRYPTED_COLUMNS,
 };
 use temps_core::EncryptionService;
-
-/// How many rows of a column are tried at first. Only a key that opens most of
-/// them is settled with that: before one is called wrong, every value is tried.
-const FIRST_ROWS: u64 = 100;
 
 /// Enough columns to recognise what does not open.
 const NAMED_COLUMNS: usize = 5;
@@ -56,14 +54,18 @@ enum Origin {
     MadeForOnce,
     /// Replaced every day, so after a day with the wrong key it opens with it.
     ReplacedDaily,
+    /// An earlier release wrote it, and nothing reads, replaces or removes it
+    /// any more.
+    Unused,
 }
 
-const ORIGINS: [Origin; 5] = [
+const ORIGINS: [Origin; 6] = [
     Origin::Entered,
     Origin::EnteredAndSealedLater,
     Origin::Made,
     Origin::MadeForOnce,
     Origin::ReplacedDaily,
+    Origin::Unused,
 ];
 
 /// What a lost key takes away from people. As long as one of these does not
@@ -165,6 +167,11 @@ const NOT_JUST_ENTERED: &[(&str, &str, Origin)] = &[
     ),
     ("tls_acme_certificates", "private_key", Origin::MadeForOnce),
     ("analytics_identity_salts", "salt", Origin::ReplacedDaily),
+    (
+        "workspace_sessions",
+        "preview_password_encrypted",
+        Origin::Unused,
+    ),
 ];
 
 /// The one section of a mixed document that is [`Origin::Made`]: the key of the
@@ -350,18 +357,20 @@ async fn judge_doubted(
 ) -> Result<Judgement, DbErr> {
     let mut found = Tally::default();
     for wanted in ENTERED {
-        found.add(tally(db, encryption, wanted, None, None).await?);
+        found.add(tally(db, encryption, wanted, None).await?);
     }
     let mut one_is_left = false;
     for wanted in ORIGINS {
-        let of_before = tally(db, encryption, wanted, Some(before), None).await?;
+        let of_before = tally(db, encryption, wanted, Some(before)).await?;
         one_is_left |= of_before.tried > 0;
-        if ENTERED.contains(&wanted) {
+        // Nobody can enter or delete an unused one.
+        let given_up = wanted == Origin::Unused && found.tried > 0;
+        if ENTERED.contains(&wanted) || given_up {
             continue;
         }
         // Not all of them are remembered.
         found.add(if found.tried == 0 {
-            tally(db, encryption, wanted, None, None).await?
+            tally(db, encryption, wanted, None).await?
         } else {
             of_before
         });
@@ -460,15 +469,6 @@ fn tried_columns(wanted: Origin) -> impl Iterator<Item = &'static EncryptedColum
         .filter(move |column| has_origin(column, wanted))
 }
 
-/// Which values of a column are tried.
-#[derive(Clone, Copy)]
-struct Only<'a> {
-    /// Those that start with one of these, or any when there are none.
-    starts: &'a [String],
-    /// At most this many rows, or all.
-    rows: Option<u64>,
-}
-
 /// `None` when there is no value to go by. With `only`, no other value counts.
 async fn judge_by(
     db: &DatabaseConnection,
@@ -476,14 +476,10 @@ async fn judge_by(
     only: Option<&[RememberedValues]>,
 ) -> Result<Option<KeyEvidence>, DbErr> {
     for wanted in ORIGINS {
-        let mut found = tally(db, encryption, wanted, only, Some(FIRST_ROWS)).await?;
-        if found.tried == 0 {
-            continue;
+        let found = tally(db, encryption, wanted, only).await?;
+        if found.tried > 0 {
+            return Ok(Some(found.evidence()));
         }
-        if found.evidence() != KeyEvidence::Opens {
-            found = tally(db, encryption, wanted, only, None).await?;
-        }
-        return Ok(Some(found.evidence()));
     }
     Ok(None)
 }
@@ -493,7 +489,6 @@ async fn tally(
     encryption: &EncryptionService,
     wanted: Origin,
     only: Option<&[RememberedValues]>,
-    rows: Option<u64>,
 ) -> Result<Tally, DbErr> {
     let mut tally = Tally::default();
     for column in tried_columns(wanted) {
@@ -509,31 +504,23 @@ async fn tally(
                 }
             }
         };
-        try_column(
-            db,
-            encryption,
-            column,
-            wanted,
-            Only { starts, rows },
-            &mut tally,
-        )
-        .await?;
+        try_column(db, encryption, column, wanted, starts, &mut tally).await?;
     }
     Ok(tally)
 }
 
+/// With `starts`, only the values that start with one of these.
 async fn try_column(
     db: &DatabaseConnection,
     encryption: &EncryptionService,
     column: &EncryptedColumn,
     wanted: Origin,
-    only: Only<'_>,
+    starts: &[String],
     tally: &mut Tally,
 ) -> Result<(), DbErr> {
-    let Only { starts, rows } = only;
     let mut does_not_open = false;
     // Streamed: there can be more of them than fit in memory.
-    let mut found = db.stream(rows_with_secrets(column, rows, starts)).await?;
+    let mut found = db.stream(rows_with_secrets(column, None, starts)).await?;
     while let Some(row) = found.try_next().await? {
         for (secret, form) in secrets_in(column, wanted, &row.try_get::<String>("", "stored")?) {
             if !starts.is_empty() && !starts.iter().any(|start| secret.starts_with(start)) {
@@ -561,25 +548,32 @@ async fn try_column(
 /// earlier release that started with the wrong key could encrypt a value a
 /// second time, and that key opens the outside.
 fn opens(encryption: &EncryptionService, secret: &str) -> bool {
-    encryption
-        .decrypt(secret)
-        .is_ok_and(|opened| !markers().any(|marker| opened.starts_with(marker.as_bytes())))
+    encryption.decrypt(secret).is_ok_and(|opened| {
+        !MARKERS
+            .iter()
+            .any(|marker| opened.starts_with(marker.as_bytes()))
+    })
 }
 
-fn markers() -> impl Iterator<Item = &'static str> {
-    let marker = |form| match form {
-        Form::Marked(marker) => Some(marker),
-        Form::Sealed | Form::SealedOrPlain => None,
+/// How encrypted values that carry a marker start. Asked for every value.
+static MARKERS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+    let mut markers = Vec::new();
+    let mut add = |form| {
+        if let Form::Marked(marker) = form {
+            if !markers.contains(&marker) {
+                markers.push(marker);
+            }
+        }
     };
-    ENCRYPTED_COLUMNS
-        .iter()
-        .flat_map(move |column| match column.placement {
-            Placement::Whole(form) => vec![marker(form)],
-            Placement::WhenTrue(_) => Vec::new(),
-            Placement::Json(fields) => fields.iter().map(|field| marker(field.form)).collect(),
-        })
-        .flatten()
-}
+    for column in ENCRYPTED_COLUMNS {
+        match column.placement {
+            Placement::Whole(form) => add(form),
+            Placement::WhenTrue(_) => {}
+            Placement::Json(fields) => fields.iter().for_each(|field| add(field.form)),
+        }
+    }
+    markers
+});
 
 /// Whether some value of the column can be of that origin.
 fn has_origin(column: &EncryptedColumn, wanted: Origin) -> bool {

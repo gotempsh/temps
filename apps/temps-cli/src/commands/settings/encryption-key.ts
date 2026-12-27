@@ -52,7 +52,8 @@ function show(key: EncryptionKeyResponse): void {
   const opened = key.secrets_tried > 0 ? `: it opened ${key.secrets_opened} of ${key.secrets_tried}` : ''
   warning(
     `The encryption key does not fit the stored secrets${opened}. ` +
-      'Nothing stored was changed. Put the original key back and restart Temps. If it is lost, enter the secrets again',
+      'Nothing stored was changed. Put the original key back and restart Temps' +
+      (key.secrets_tried > 0 ? '. If it is lost, enter the secrets again' : ''),
   )
   if (key.since) keyValue('Since', key.since)
   if (key.unopened.length > 0) keyValue('Not opened', key.unopened.join(', '))
