@@ -138,6 +138,15 @@ interface BaseSpec {
    * JSON and invites the reader to treat one page as the total.
    */
   render?: (reply: unknown) => void
+  /**
+   * Check the reply against the body that was sent, before it is printed,
+   * also under `--json`. Return `false` after reporting the problem with
+   * `failure()`: nothing is printed and the command exits non-zero.
+   *
+   * For a field an older server ignores without an error: the reply is the
+   * only sign that the request did not do what it said.
+   */
+  verify?: (reply: unknown, body: unknown) => boolean
 }
 
 /** What a command that changes something can check in the reply. */
@@ -658,6 +667,7 @@ export function endpoint<F extends (options: never) => unknown>(
     }
 
     const data = await call(what, () => invoke(request) as Promise<{ data?: unknown; error?: unknown; response?: Response }>)
+    if (spec.verify && !spec.verify(data, request.body)) return
     const items = listItems(data)
     if (!options.json && spec.render) spec.render(data)
     else if (!options.json && items) printList(items, spec.description, 'Nothing to show')

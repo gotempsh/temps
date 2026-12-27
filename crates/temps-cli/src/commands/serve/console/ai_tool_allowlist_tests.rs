@@ -246,6 +246,7 @@ fn global_notification_operations_are_available_to_workspace_chats() {
     assert!(reads.contains(&"get_notification_route".to_string()));
     assert!(reads.contains(&"list_notification_providers".to_string()));
     assert!(reads.contains(&"get_notification_provider".to_string()));
+    assert!(reads.contains(&"get_account_email_setup".to_string()));
 }
 
 /// Every safe-POST entry must resolve to a real operation, or it silently

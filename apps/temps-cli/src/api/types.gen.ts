@@ -255,6 +255,56 @@ export type AccessVaultResponse = {
     version: number;
 };
 
+/**
+ * Whether account emails (password reset, email verification) can be sent,
+ * and if not, what is missing and where an administrator fixes it.
+ */
+export type AccountEmailCapability = {
+    /**
+     * `true` only when `status` is `configured`.
+     */
+    configured: boolean;
+    /**
+     * Why account emails are not sent; absent when they are.
+     */
+    reason?: string | null;
+    /**
+     * Console path where an administrator chooses the provider; present
+     * only when `status` is `not_configured`.
+     */
+    setup_path?: string | null;
+    status: AccountEmailStatus;
+};
+
+/**
+ * Whether password reset and email verification mail is sent, and what is
+ * missing if not, read from every provider (not one page of the list).
+ */
+export type AccountEmailSetupResponse = {
+    /**
+     * A marked provider is enabled, so account emails are sent.
+     */
+    configured: boolean;
+    /**
+     * Email providers of any state. Zero means one must be added first.
+     */
+    email_providers: number;
+    /**
+     * Providers marked for account emails, enabled ones first. A marked
+     * provider that is disabled only needs enabling.
+     */
+    marked_providers: Array<MarkedAccountEmailProviderResponse>;
+    /**
+     * Console path where an administrator chooses the provider.
+     */
+    setup_path: string;
+};
+
+/**
+ * Whether account emails can be sent, as far as the server could tell.
+ */
+export type AccountEmailStatus = 'configured' | 'not_configured' | 'check_failed';
+
 export type AcmeOrderResponse = {
     authorizations?: unknown;
     certificate_url?: string | null;
@@ -11387,6 +11437,11 @@ export type CreateNotificationEmailProviderRequest = {
     config: EmailConfig;
     enabled?: boolean | null;
     name: string;
+    /**
+     * Use this provider for account emails (password reset, email
+     * verification). Email providers only; instance administrators only.
+     */
+    use_for_account_email?: boolean | null;
 };
 
 export type CreateNotificationRouteRequest = {
@@ -17197,8 +17252,19 @@ export type EmailStatsResponse = {
 };
 
 export type EmailStatusResponse = {
+    /**
+     * Whether password reset and email verification mail has a provider.
+     */
+    account_email: AccountEmailCapability;
+    /**
+     * Whether any enabled email provider exists.
+     */
     email_configured: boolean;
     oidc_providers: Array<OidcProviderSummary>;
+    /**
+     * Whether password reset can send its email: the same as
+     * `account_email.configured`.
+     */
     password_reset_available: boolean;
 };
 
@@ -27276,6 +27342,18 @@ export type ManualRuleResponse = {
     topic_arn: string;
 };
 
+/**
+ * An email provider marked for account emails.
+ */
+export type MarkedAccountEmailProviderResponse = {
+    /**
+     * Account emails go only through a marked provider that is enabled.
+     */
+    enabled: boolean;
+    id: number;
+    name: string;
+};
+
 export type Maturity = 'stable' | 'beta' | 'experimental';
 
 export type McpDefinitionResponse = {
@@ -29917,6 +29995,11 @@ export type NotificationProviderResponse = {
      */
     route_notice?: string | null;
     updated_at: string;
+    /**
+     * Whether password reset and email verification mail goes through this
+     * provider. Only email providers can be marked, by an administrator.
+     */
+    use_for_account_email: boolean;
 };
 
 export type NotificationRoute = {
@@ -49351,6 +49434,11 @@ export type UpdateNotificationEmailProviderRequest = {
      * New name; must not be empty or only whitespace.
      */
     name?: string | null;
+    /**
+     * Use this provider for account emails (password reset, email
+     * verification). Email providers only; instance administrators only.
+     */
+    use_for_account_email?: boolean | null;
 };
 
 export type UpdateNotificationRouteRequest = {
@@ -49747,6 +49835,11 @@ export type UpdateProviderRequest = {
     config?: unknown;
     enabled?: boolean | null;
     name?: string | null;
+    /**
+     * Use this provider for account emails (password reset, email
+     * verification). Email providers only; instance administrators only.
+     */
+    use_for_account_email?: boolean | null;
 };
 
 /**
@@ -63918,7 +64011,7 @@ export type EmailStatusErrors = {
 
 export type EmailStatusResponses = {
     /**
-     * Email configuration status
+     * Email configuration status. A check that could not run is reported as `account_email.status = check_failed`, so sign-in options stay available.
      */
     200: EmailStatusResponse;
 };
@@ -64100,7 +64193,11 @@ export type RequestPasswordResetData = {
 
 export type RequestPasswordResetErrors = {
     /**
-     * Email service not configured
+     * Whether a provider is set for account emails could not be checked; try again
+     */
+    500: unknown;
+    /**
+     * No email provider is set for account emails
      */
     503: unknown;
 };
@@ -84135,6 +84232,37 @@ export type CreateNotificationProviderResponses = {
 
 export type CreateNotificationProviderResponse = CreateNotificationProviderResponses[keyof CreateNotificationProviderResponses];
 
+export type GetAccountEmailSetupData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/notification-providers/account-email';
+};
+
+export type GetAccountEmailSetupErrors = {
+    /**
+     * Not signed in
+     */
+    401: unknown;
+    /**
+     * Missing notification_providers:read
+     */
+    403: unknown;
+    /**
+     * The providers could not be read; try again
+     */
+    500: unknown;
+};
+
+export type GetAccountEmailSetupResponses = {
+    /**
+     * Account email setup
+     */
+    200: AccountEmailSetupResponse;
+};
+
+export type GetAccountEmailSetupResponse = GetAccountEmailSetupResponses[keyof GetAccountEmailSetupResponses];
+
 export type CreateCloudflareProviderData = {
     body: CreateCloudflareProviderRequest;
     path?: never;
@@ -98444,7 +98572,7 @@ export type PromoteDeploymentErrors = {
      */
     409: unknown;
     /**
-     * A plugin does not allow this image or this way to deploy
+     * The image is not allowed, by a plugin or by the project's rule about images that run as root, or a plugin does not allow this way to deploy
      */
     422: ProblemDetails;
     /**
@@ -98542,7 +98670,7 @@ export type RollbackToDeploymentErrors = {
      */
     409: unknown;
     /**
-     * A plugin does not allow this image or this way to deploy
+     * The image is not allowed, by a plugin or by the project's rule about images that run as root, or a plugin does not allow this way to deploy
      */
     422: ProblemDetails;
     /**

@@ -25,6 +25,7 @@ function telegramProvider(
     name,
     provider_type: 'telegram',
     enabled: true,
+    use_for_account_email: false,
     created_at: '1970-01-01T00:00:00Z',
     updated_at: '1970-01-01T00:00:00Z',
     config: { bot_token: '***', chat_id: chatId, message_thread_id: null },

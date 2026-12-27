@@ -590,9 +590,15 @@ impl DeploymentService {
                         );
                     }
 
-                    return Err(DeploymentError::Other(format!(
-                        "Failed to deploy image during promotion: {failure_message}"
-                    )));
+                    return Err(match e {
+                        crate::workflow::WorkflowError::ImageRefused { reason } => DeploymentError::ImageRefused {
+                            deployment_id: promoted_id,
+                            reason,
+                        },
+                        _ => DeploymentError::Other(format!(
+                            "Failed to deploy image during promotion: {failure_message}"
+                        )),
+                    });
                 }
             }
 
@@ -684,7 +690,7 @@ impl DeploymentService {
         .await;
         if let Err(error) = execution_result {
             return Err(self
-                .fail_reuse_deployment(promoted_id, "Promotion artifact reuse failed", error)
+                .end_failed_reuse(promoted_id, "Promotion artifact reuse failed", error)
                 .await);
         }
 
