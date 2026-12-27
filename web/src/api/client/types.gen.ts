@@ -53727,6 +53727,36 @@ export type ZoneScope = {
 };
 
 /**
+ * The encryption key this server runs with. Never the key itself.
+ */
+export type EncryptionKeyResponse = {
+    /**
+     * How many of the secrets it was tried on it opened.
+     */
+    secrets_opened: number;
+    /**
+     * How many it was tried on, once it did not fit. None when another key is
+     * on record.
+     */
+    secrets_tried: number;
+    /**
+     * Since when it does not fit (ISO 8601).
+     */
+    since?: string | null;
+    /**
+     * Where the key is read from: a file, or an environment variable.
+     */
+    source?: string | null;
+    state: EncryptionKeyState;
+    /**
+     * Some of the columns with secrets it does not open.
+     */
+    unopened: Array<string>;
+};
+
+export type EncryptionKeyState = 'confirmed' | 'not_confirmed' | 'does_not_fit';
+
+/**
  * Application settings stored in the database
  * All fields have sensible defaults for easy onboarding
  */
@@ -90028,7 +90058,11 @@ export type RevealGroupEnvVarErrors = {
      */
     404: unknown;
     /**
-     * The value could not be decrypted, or the reveal could not be audit-logged
+     * The stored value does not open with the server's encryption key
+     */
+    409: unknown;
+    /**
+     * The reveal could not be audit-logged
      */
     500: unknown;
 };
@@ -100432,7 +100466,7 @@ export type GetResolvedEnvironmentVariableValueErrors = {
      */
     404: unknown;
     /**
-     * Environment variable key is ambiguous
+     * Environment variable key is ambiguous, or its stored value does not open with the server's encryption key
      */
     409: unknown;
     /**
@@ -100619,7 +100653,7 @@ export type GetEnvironmentVariableValueErrors = {
      */
     404: unknown;
     /**
-     * Environment variable key is ambiguous
+     * Environment variable key is ambiguous, or its stored value does not open with the server's encryption key
      */
     409: unknown;
     /**
@@ -113291,6 +113325,10 @@ export type RevealMcpConfigErrors = {
      */
     404: unknown;
     /**
+     * The stored value does not open with the server's encryption key
+     */
+    409: unknown;
+    /**
      * Configuration read or audit failed
      */
     500: unknown;
@@ -121528,6 +121566,10 @@ export type RevealGlobalMcpConfigErrors = {
      * MCP server or field not found
      */
     404: unknown;
+    /**
+     * The stored value does not open with the server's encryption key
+     */
+    409: unknown;
     /**
      * Configuration read or audit failed
      */
@@ -131059,3 +131101,34 @@ export type IngestSentryEventResponses = {
 };
 
 export type IngestSentryEventResponse = IngestSentryEventResponses[keyof IngestSentryEventResponses];
+
+export type GetEncryptionKeyData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/settings/encryption-key';
+};
+
+export type GetEncryptionKeyErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * It could not be read
+     */
+    500: unknown;
+};
+
+export type GetEncryptionKeyResponses = {
+    /**
+     * What is known about the encryption key
+     */
+    200: EncryptionKeyResponse;
+};
+
+export type GetEncryptionKeyResponse = GetEncryptionKeyResponses[keyof GetEncryptionKeyResponses];
