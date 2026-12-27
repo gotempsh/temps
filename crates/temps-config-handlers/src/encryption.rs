@@ -358,11 +358,20 @@ async fn status(state: &EncryptionHandlerState) -> Result<EncryptionStatusRespon
             backup: None,
         });
     }
+    // The end of the backup is stored together with the start. Asked in this order,
+    // one that just ended cannot look like one that started nothing.
+    let mut backup = state.start.latest().await.map_err(records_problem)?;
+    let is_backing_up = backup
+        .as_ref()
+        .is_some_and(|backup| backup.state == start_backups::RUNNING);
     let sealing_from = state
         .data_keys
         .sealing_from()
         .await
         .map_err(data_key_problem)?;
+    if is_backing_up && sealing_from.is_some() {
+        backup = state.start.latest().await.map_err(records_problem)?;
+    }
     let progress = temps_config::reencryption::progress(state.db.as_ref())
         .await
         .map_err(reencryption_problem)?;
@@ -371,10 +380,6 @@ async fn status(state: &EncryptionHandlerState) -> Result<EncryptionStatusRespon
         .is_sealing()
         .await
         .map_err(data_key_problem)?;
-    let backup = state.start.latest().await.map_err(records_problem)?;
-    let is_backing_up = backup
-        .as_ref()
-        .is_some_and(|backup| backup.state == start_backups::RUNNING);
     let finished_at = progress.as_ref().and_then(|progress| progress.finished_at);
     Ok(EncryptionStatusResponse {
         backup: backup.map(|backup| backup_response(backup, finished_at)),
