@@ -23,6 +23,7 @@
     "generate:docs:mdx": "bun run scripts/generate-docs.ts --format mdx",
     "generate:docs:json": "bun run scripts/generate-docs.ts --format json",
     "generate:skill-docs": "bun run src/index.ts docs --format markdown --output ../../skills/temps-cli/references/COMMANDS.md && python3 ../../skills/temps/scripts/generate_command_references.py",
+    "test": "bun test --parallel=4",
     "typecheck": "tsc --noEmit",
     "link": "bun link"
   },
@@ -46,6 +47,7 @@
     "conf": "^15.0.2",
     "ink": "^6.6.0",
     "ink-spinner": "^5.0.0",
+    "js-yaml": "^5.6.1",
     "jsonc-parser": "^3.3.1",
     "ora": "^9.0.0",
     "react": "^19.2.3",

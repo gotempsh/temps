@@ -134,6 +134,7 @@ fn healthcheck_specific_problem(error: &ExternalServiceError) -> Option<Problem>
         | E::ArchiveSourceDesynced { .. }
         | E::ParameterValidationFailed { .. }
         | E::DataSafetyRefusal { .. }
+        | E::WorkerContainerFixed { .. }
         | E::ClusterDnsUnavailable { .. }
         | E::StartFailed { .. }
         | E::ClusterRestoreFailed { .. }

@@ -12,6 +12,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -161,6 +162,113 @@ class TargetCacheTests(unittest.TestCase):
         messages = Path(self.temp.name) / "messages.json"
         messages.write_text("\n".join([artifact("a", True), artifact("b", True)]), encoding="utf-8")
         self.assertEqual(self.quietly(cache.verify, self.base, [messages], self.root), 0)
+
+
+@unittest.skipUnless(shutil.which("cargo"), "needs cargo to build a throwaway workspace")
+class VersionBumpTests(unittest.TestCase):
+    """A release bump must not leave a second copy of the workspace in target/."""
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        # Resolved, because cargo reports real paths (macOS links /var).
+        root = self.root = Path(self.temp.name).resolve()
+        self.set_version("0.1.0-beta.1")
+        # `app-core` starts with another member's name; `outside` stands for a
+        # third-party crate, whose output has to stay.
+        dependency = '[dependencies]\noutside = { path = "../../outside" }\n'
+        for name in ("app", "app-core"):
+            write(root, f"crates/{name}/Cargo.toml",
+                  f'[package]\nname = "{name}"\nversion.workspace = true\nedition = "2021"\n{dependency}')
+            write(root, f"crates/{name}/src/lib.rs", "pub fn f() { outside::f() }\n#[test]\nfn t() {}\n")
+        write(root, "outside/Cargo.toml", '[package]\nname = "outside"\nversion = "1.0.0"\nedition = "2021"\n')
+        write(root, "outside/src/lib.rs", "pub fn f() {}\n")
+        write(root, ".gitignore", "/target\n")
+        self.target = root / "target"
+        self.build()
+        run(root, "init", "-q")
+        run(root, "add", ".")
+        run(root, "commit", "-qm", "base")
+        with contextlib.redirect_stdout(io.StringIO()):
+            cache.record(self.target, root)
+
+    def set_version(self, version: str) -> None:
+        write(self.root, "Cargo.toml",
+              '[workspace]\nresolver = "2"\nmembers = ["crates/*"]\nexclude = ["outside"]\n'
+              f'[workspace.package]\nversion = "{version}"\n')
+
+    def build(self) -> None:
+        subprocess.run(["cargo", "test", "--no-run", "--workspace", "--all-targets", "--offline", "--quiet",
+                        "--target-dir", str(self.target)], cwd=self.root, check=True, capture_output=True,
+                       env={**os.environ, "CARGO_INCREMENTAL": "0"})
+
+    def outputs(self, crate: str) -> set[str]:
+        """The files built for the crates with this in their name.
+
+        Searched in all of target/, because newer cargo versions arrange it
+        differently, and this test runs with whichever one is installed.
+        """
+        files = {str(path.relative_to(self.target)) for path in self.target.rglob("*") if path.is_file()}
+        return {path for path in files if crate in path}
+
+    def prepare(self) -> str:
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            self.assertIsNotNone(cache.prepare(self.target, self.root))
+        return printed.getvalue()
+
+    def bump(self) -> None:
+        self.set_version("0.1.0-beta.2")
+        subprocess.run(["cargo", "update", "--workspace", "--offline", "--quiet"],
+                       cwd=self.root, check=True, capture_output=True)
+        run(self.root, "commit", "-qam", "bump")
+
+    def test_a_new_version_replaces_the_old_outputs(self) -> None:
+        workspace, third_party = self.outputs("app"), self.outputs("outside")
+        self.assertTrue(workspace)
+        self.assertTrue(third_party)
+        self.bump()
+        self.assertIn("0.1.0-beta.1, this one is 0.1.0-beta.2", self.prepare())
+        self.assertEqual(self.outputs("app"), set())
+        self.assertEqual(self.outputs("outside"), third_party)
+        self.build()
+        self.assertEqual(len(self.outputs("app")), len(workspace))
+        self.assertEqual(self.outputs("outside"), third_party)
+
+    def test_a_restored_build_without_cargos_marker_is_cleaned_too(self) -> None:
+        self.bump()
+        (self.target / "CACHEDIR.TAG").unlink()
+        self.assertNotIn("failed", self.prepare())
+        self.assertEqual(self.outputs("app"), set())
+
+    def test_the_same_version_keeps_every_output(self) -> None:
+        before = self.outputs("app")
+        self.assertTrue(before)
+        write(self.root, "crates/app/src/lib.rs", "pub fn g() {}\n")
+        run(self.root, "commit", "-qam", "change")
+        self.assertNotIn("removing", self.prepare())
+        self.assertEqual(self.outputs("app"), before)
+
+    def test_a_failed_clean_still_reuses_the_build(self) -> None:
+        self.bump()
+        (self.root / "Cargo.lock").unlink()  # --locked refuses to run without it
+        self.assertIn("cargo clean failed", self.prepare())
+
+    def test_a_marker_that_cannot_be_written_still_reuses_the_build(self) -> None:
+        self.bump()
+        marker = self.target / "CACHEDIR.TAG"
+        marker.unlink()
+        # A link to nowhere: it does not exist, and writing through it fails.
+        marker.symlink_to(self.target / "missing" / "marker")
+        self.assertIn("cargo clean failed", self.prepare())
+
+    def test_a_relative_target_is_the_one_that_is_cleaned(self) -> None:
+        self.bump()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.root / "crates")
+        self.target = Path("../target")
+        self.prepare()
+        self.assertEqual(self.outputs("app"), set())
 
 
 class UntrackedEmbedTests(unittest.TestCase):
