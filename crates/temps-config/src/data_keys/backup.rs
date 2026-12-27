@@ -31,7 +31,7 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use super::start::{StartError, StartRequest, Started};
-use super::{DataKeyError, DataKeys};
+use super::DataKeys;
 
 /// How long the backup is kept after every value was sealed again and checked.
 pub const KEPT_AFTER_THE_WORK: Duration = Duration::from_secs(7 * 24 * 3600);
@@ -225,8 +225,8 @@ impl GuardedStart {
             + 'static,
         P: FnOnce(T) + Send + 'static,
     {
-        if self.keys.are_gone() {
-            return Err(DataKeyError::KeysGone.into());
+        if let Some(refused) = self.keys.missing() {
+            return Err(refused.into());
         }
         if self.keys.sealing_from().await?.is_some() {
             return Ok(Asked::Already);

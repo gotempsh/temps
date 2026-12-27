@@ -13,27 +13,33 @@
 //!   ([`guard_tables`], `sealed_value_has_its_key` in
 //!   `m20261227_000001_sealed_value_guard`). The work that seals values again asks
 //!   the same itself, once for each batch ([`keys_are_stored`]);
-//! - each server looks every few seconds whether its keys are still there
-//!   ([`DataKeys::look_for_keys`]), and seals nothing while they are not. Whoever
-//!   saves a secret is told, instead of finding out later. When the keys come back,
-//!   because the restore was of a newer backup, it goes on by itself;
+//! - each server looks every few seconds whether its keys are still there, each
+//!   with the wrapped form a start needs ([`DataKeys::look_for_keys`]), and seals
+//!   nothing while they are not. Whoever saves a secret is told, instead of finding
+//!   out later. When the keys come back, it goes on by itself. What helps depends on
+//!   the database ([`what_is_missing`]): one from another time is finished with a
+//!   restart, and one that lacks its own keys needs them from a backup first;
 //! - a restore brings the triggers back last, so a value can slip in while it is
 //!   running. The server that sealed it still has the key, and seals it again with
 //!   the installation key, as every other value of that database is
 //!   ([`put_back`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, Statement};
+use sea_orm::{
+    ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, FromQueryResult, Statement,
+};
 use sea_orm::{QueryResult, TransactionTrait};
-use temps_core::data_keys::KeyId;
+use temps_core::data_keys::{KeyId, KeyPurpose, StoredDataKeys};
+use temps_core::key_provider::{InstallationId, KeyBinding, WrappedKey};
 use temps_core::project_key_binding;
 use temps_core::stored_encryption::{columns, Binding, EncryptedColumn};
 use temps_core::EncryptionService;
 use tracing::{debug, error, info, warn};
 
-use super::{database, DataKeyError, DataKeys};
+use super::{database, installation_id, is_temporary, unwrap, DataKeyError, DataKeys, SEALING};
 use crate::reencryption::{
     data_type, primary_key, quoted, replace, sealed_parts, ReencryptionError, BATCH_SETTINGS,
 };
@@ -62,6 +68,16 @@ fn sealed_in(column: &EncryptedColumn) -> String {
         "(tk1:([0-9a-z]{{1,32}}):(?:{}[.]{}(?:/[^:]{{1,200}})?:)?[A-Za-z0-9+/]{{38,}}={{0,2}})",
         column.table, column.column
     )
+}
+
+/// A key this process uses, as it is stored now.
+#[derive(FromQueryResult)]
+struct InDatabase {
+    id: String,
+    purpose: String,
+    check_value: String,
+    /// What this process's key provider made of it.
+    wrapped_key: Option<String>,
 }
 
 /// The trigger's arguments by column, for each table.
@@ -166,65 +182,227 @@ async fn guard(
     transaction.commit().await
 }
 
-/// Whether the keys this process seals with are all stored. Inside a transaction,
-/// they then stay until it ends.
+/// Whether the keys this process seals with are all stored, each with a wrapped
+/// form. Inside a transaction, they then stay until it ends.
 pub(crate) async fn keys_are_stored(
     db: &impl ConnectionTrait,
     encryption: &EncryptionService,
 ) -> Result<bool, DbErr> {
     let ring = encryption.data_keys();
     let active: Vec<&str> = ring.active_ids().map(KeyId::as_str).collect();
-    let is_there = db
-        .query_one(Statement::from_string(
-            DatabaseBackend::Postgres,
-            "SELECT to_regclass('encryption_data_keys') IS NOT NULL AS is_there",
-        ))
-        .await?
-        .map_or(Ok(false), |row| row.try_get("", "is_there"))?;
-    if !is_there {
+    if !have_tables(db).await? {
         return Ok(active.is_empty());
     }
     let stored = db
         .query_all(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "SELECT id FROM encryption_data_keys WHERE id = ANY(string_to_array($1, ',')) \
-             FOR KEY SHARE",
+            "SELECT k.id FROM encryption_data_keys k \
+             JOIN encryption_data_key_wraps w ON w.data_key_id = k.id \
+             WHERE k.id = ANY(string_to_array($1, ',')) FOR KEY SHARE",
             [active.join(",").into()],
         ))
-        .await?;
+        .await?
+        .iter()
+        .map(|row| row.try_get::<String>("", "id"))
+        // One that several providers protect is there several times.
+        .collect::<Result<BTreeSet<_>, _>>()?;
     Ok(stored.len() == active.len())
 }
 
-/// Stop sealing, and say so once.
-pub(crate) fn note_gone(encryption: &EncryptionService) {
-    if encryption.set_data_keys_gone(true) {
-        error!(
+async fn have_tables(db: &impl ConnectionTrait) -> Result<bool, DbErr> {
+    db.query_one(Statement::from_string(
+        DatabaseBackend::Postgres,
+        "SELECT to_regclass('encryption_data_keys') IS NOT NULL \
+                AND to_regclass('encryption_data_key_wraps') IS NOT NULL \
+                AND to_regclass('encryption_installation') IS NOT NULL AS answer",
+    ))
+    .await?
+    .map_or(Ok(false), |row| row.try_get("", "answer"))
+}
+
+/// Keys of this process are not in the database: whether it does without them, or
+/// lacks them. It lacks them when it says that data keys seal, and has no key with
+/// a wrapped form for one of their purposes: then no start would succeed.
+pub(crate) async fn what_is_missing(db: &impl ConnectionTrait) -> Result<StoredDataKeys, DbErr> {
+    if !have_tables(db).await? {
+        return Ok(StoredDataKeys::Gone);
+    }
+    let lacks = db
+        .query_one(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            format!(
+                "SELECT {SEALING} AND (SELECT count(DISTINCT k.purpose) \
+                         FROM encryption_data_keys k \
+                         JOIN encryption_data_key_wraps w ON w.data_key_id = k.id) < $1 AS answer \
+                 FROM encryption_installation i"
+            ),
+            [(KeyPurpose::ALL.len() as i64).into()],
+        ))
+        .await?
+        .map_or(Ok(false), |row| row.try_get::<bool>("", "answer"))?;
+    Ok(if lacks {
+        StoredDataKeys::Damaged
+    } else {
+        StoredDataKeys::Gone
+    })
+}
+
+/// Stop or go on sealing, and say so once.
+pub(crate) fn note(encryption: &EncryptionService, stored: StoredDataKeys) {
+    if !encryption.set_stored_data_keys(stored) {
+        return;
+    }
+    match stored {
+        StoredDataKeys::Complete => {
+            info!("The keys this server encrypts secrets with are in its database again");
+        }
+        StoredDataKeys::Gone => error!(
             "The keys this server encrypts secrets with are no longer in its database: it was \
              restored to an earlier time, or replaced, while Temps was running. No secret is \
              saved from now on, because nobody could read it after the next start. Finish the \
              restore, then restart Temps"
-        );
+        ),
+        StoredDataKeys::Damaged => error!(
+            "A key this server encrypts secrets with, or its wrapped form, was deleted or changed \
+             in the database. No secret is saved from now on, because nobody could read it after \
+             the next start. Restore the rows of encryption_data_keys and \
+             encryption_data_key_wraps from a backup. Do not restart Temps before that: it still \
+             has the keys, and goes on by itself when the rows are back"
+        ),
+    }
+}
+
+/// The wrapped keys this process opened, as they were stored. While they are
+/// unchanged, looking at them again needs no call of the key provider.
+#[derive(Default)]
+pub(super) struct OpenedWraps(Mutex<HashMap<KeyId, OpenedWrap>>);
+
+/// Everything that has to be as it was for the key to open again.
+#[derive(PartialEq)]
+struct OpenedWrap {
+    installation: String,
+    wrapped: String,
+    check_value: String,
+}
+
+impl OpenedWrap {
+    fn new(installation: &InstallationId, wrapped: &WrappedKey, check_value: &str) -> Self {
+        Self {
+            installation: installation.to_string(),
+            wrapped: wrapped.as_str().to_string(),
+            check_value: check_value.to_string(),
+        }
+    }
+}
+
+impl OpenedWraps {
+    fn lock(&self) -> MutexGuard<'_, HashMap<KeyId, OpenedWrap>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The key `id` was opened from this.
+    pub(super) fn note(
+        &self,
+        id: &KeyId,
+        installation: &InstallationId,
+        wrapped: &WrappedKey,
+        check_value: &str,
+    ) {
+        let opened = OpenedWrap::new(installation, wrapped, check_value);
+        self.lock().insert(id.clone(), opened);
+    }
+
+    fn has(
+        &self,
+        id: &KeyId,
+        installation: &InstallationId,
+        wrapped: &WrappedKey,
+        check_value: &str,
+    ) -> bool {
+        self.lock().get(id) == Some(&OpenedWrap::new(installation, wrapped, check_value))
     }
 }
 
 impl DataKeys {
-    /// Look whether the keys that seal new values are still stored, and stop or go
-    /// on sealing accordingly; whether they are.
+    /// Look whether the next start could open the keys that seal new values, and
+    /// stop or go on sealing accordingly; whether it could.
     pub async fn look_for_keys(&self) -> Result<bool, DataKeyError> {
-        let stored = keys_are_stored(self.db.as_ref(), &self.encryption)
-            .await
-            .map_err(database("looking for"))?;
-        if !stored {
-            note_gone(&self.encryption);
-        } else if self.encryption.set_data_keys_gone(false) {
-            info!("The keys this server encrypts secrets with are in its database again");
-        }
-        Ok(stored)
+        let stored = self.in_database().await?;
+        note(&self.encryption, stored);
+        Ok(stored == StoredDataKeys::Complete)
     }
 
-    /// Whether this process stopped sealing because its keys are gone.
-    pub fn are_gone(&self) -> bool {
-        self.encryption.data_keys_gone()
+    async fn in_database(&self) -> Result<StoredDataKeys, DataKeyError> {
+        let looking = || database("looking for");
+        let db = self.db.as_ref();
+        let ring = self.encryption.data_keys();
+        let in_use = ring.in_use();
+        if in_use.is_empty() {
+            return Ok(StoredDataKeys::Complete);
+        }
+        if !have_tables(db).await.map_err(looking())? {
+            return Ok(StoredDataKeys::Gone);
+        }
+        let ids: Vec<&str> = in_use.iter().map(KeyId::as_str).collect();
+        let rows = InDatabase::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT k.id, k.purpose, k.check_value, w.wrapped_key \
+             FROM encryption_data_keys k \
+             LEFT JOIN encryption_data_key_wraps w ON w.data_key_id = k.id AND w.key_ref = $2 \
+             WHERE k.id = ANY(string_to_array($1, ','))",
+            [ids.join(",").into(), self.key_ref().as_str().into()],
+        ))
+        .all(db)
+        .await
+        .map_err(looking())?;
+        if rows.len() < in_use.len() {
+            return what_is_missing(db).await.map_err(looking());
+        }
+        let installation = match installation_id(db).await {
+            Ok(installation) => installation,
+            Err(DataKeyError::NoInstallationId) => return Ok(StoredDataKeys::Damaged),
+            Err(error) => return Err(error),
+        };
+        for row in rows {
+            let (Some(id), Some(purpose), Some(wrapped)) = (
+                KeyId::parse(&row.id),
+                KeyPurpose::parse(&row.purpose),
+                row.wrapped_key.map(WrappedKey::new),
+            ) else {
+                return Ok(StoredDataKeys::Damaged);
+            };
+            if self
+                .opened
+                .has(&id, &installation, &wrapped, &row.check_value)
+            {
+                continue;
+            }
+            if !ring.matches_check_value(&id, &row.check_value) {
+                return Ok(StoredDataKeys::Damaged);
+            }
+            let binding = KeyBinding::new(installation.clone(), id.clone(), purpose);
+            match unwrap(self.provider.as_ref(), &wrapped, &row.check_value, &binding).await {
+                Ok(_) => self
+                    .opened
+                    .note(&id, &installation, &wrapped, &row.check_value),
+                Err(error) if is_temporary(&error) => return Err(error),
+                Err(error) => {
+                    debug!(%error, "A stored data key does not open any more");
+                    return Ok(StoredDataKeys::Damaged);
+                }
+            }
+        }
+        Ok(StoredDataKeys::Complete)
+    }
+
+    /// Why this process stores no secret, while its keys cannot be opened from the
+    /// database.
+    pub fn missing(&self) -> Option<DataKeyError> {
+        match self.encryption.stored_data_keys() {
+            StoredDataKeys::Complete => None,
+            StoredDataKeys::Gone => Some(DataKeyError::KeysGone),
+            StoredDataKeys::Damaged => Some(DataKeyError::KeysDamaged),
+        }
     }
 
     /// Do that until the runtime ends.
@@ -338,7 +516,9 @@ pub(crate) async fn put_back(
         operation: "looking whether data keys had started for",
         source,
     };
-    if !encryption.data_keys_gone() || !is_from_before(db).await.map_err(failed)? {
+    if encryption.stored_data_keys() != StoredDataKeys::Gone
+        || !is_from_before(db).await.map_err(failed)?
+    {
         return Ok(0);
     }
     let mut rows = 0;

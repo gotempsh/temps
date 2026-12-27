@@ -16,7 +16,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use temps_config::data_keys::{DataKeyError, DataKeys};
+use temps_config::data_keys::DataKeys;
 use temps_core::error_builder::ErrorBuilder;
 use tracing::warn;
 
@@ -36,9 +36,14 @@ pub async fn explain_refused_saves(
         return response;
     };
     // The database refuses a value before this server has noticed anything.
-    if !data_keys.are_gone() && !matches!(data_keys.look_for_keys().await, Ok(false)) {
-        return response;
+    if data_keys.missing().is_none() {
+        if let Err(error) = data_keys.look_for_keys().await {
+            warn!(path, %error, "Could not look whether the data keys are stored");
+        }
     }
+    let Some(missing) = data_keys.missing() else {
+        return response;
+    };
     warn!(
         path,
         status = response.status().as_u16(),
@@ -47,7 +52,7 @@ pub async fn explain_refused_saves(
     ErrorBuilder::new(StatusCode::SERVICE_UNAVAILABLE)
         .type_("https://temps.sh/probs/data-keys-gone")
         .title("Secrets Cannot Be Saved")
-        .detail(DataKeyError::KeysGone.to_string())
+        .detail(missing.to_string())
         .build()
         .into_response()
 }

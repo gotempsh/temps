@@ -110,6 +110,7 @@ describe('temps settings stored-secrets', () => {
 
 test('keys that are gone are not described as in order', () => {
   expect(describeState({ ...before, state: 'keys_gone' })).toContain('restart Temps')
+  expect(describeState({ ...before, state: 'keys_damaged' })).toContain('do not restart Temps')
 })
 
 test('unfinished work is not described as done', () => {

@@ -104,6 +104,13 @@ pub enum EncryptionError {
     )]
     DataKeysGone,
 
+    #[error(
+        "Nothing was saved: a key this server encrypts secrets with, or its wrapped form, was \
+         deleted or changed in the database. Restore the rows of encryption_data_keys and \
+         encryption_data_key_wraps from a backup, and do not restart Temps before that"
+    )]
+    DataKeysDamaged,
+
     #[error("{place} is not a registered place for an encrypted value")]
     UnknownPlace { place: String },
 
@@ -229,7 +236,7 @@ pub struct EncryptionService {
     /// Told when a value names a data key that is not open here.
     key_missing: tokio::sync::Notify,
     /// The keys that seal new values are not in the database any more.
-    keys_gone: std::sync::atomic::AtomicBool,
+    stored_keys: std::sync::atomic::AtomicU8,
 }
 
 impl std::fmt::Debug for EncryptionService {
@@ -271,7 +278,7 @@ impl EncryptionService {
             master_key: Arc::new(key),
             ring: arc_swap::ArcSwap::default(),
             key_missing: tokio::sync::Notify::new(),
-            keys_gone: std::sync::atomic::AtomicBool::new(false),
+            stored_keys: std::sync::atomic::AtomicU8::new(0),
         })
     }
 
@@ -296,7 +303,7 @@ impl EncryptionService {
             master_key: Arc::new(key),
             ring: arc_swap::ArcSwap::default(),
             key_missing: tokio::sync::Notify::new(),
-            keys_gone: std::sync::atomic::AtomicBool::new(false),
+            stored_keys: std::sync::atomic::AtomicU8::new(0),
         }
     }
 

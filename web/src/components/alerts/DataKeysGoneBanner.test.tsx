@@ -35,6 +35,12 @@ test('says that secrets are not saved, and what ends it', () => {
   expect(text).toContain('restart Temps')
 })
 
+test('warns against a restart while the server is the last to have a key', () => {
+  const text = banner('keys_damaged').getByRole('alert').textContent
+  expect(text).toContain('Secrets cannot be saved')
+  expect(text).toContain('Do not restart Temps')
+})
+
 test('says nothing while the keys are there, or to somebody else', () => {
   expect(banner('data_keys').container.textContent).toBe('')
   cleanup()

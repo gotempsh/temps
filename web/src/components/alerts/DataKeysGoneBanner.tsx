@@ -9,8 +9,8 @@ import { ROUTE_FAILURE_IGNORE } from '@/lib/route-query-failures'
 
 /**
  * App-wide alert while the server saves no secret, because its database was
- * restored or replaced under it and no longer has the keys. It cannot be
- * dismissed: it goes with the restart that fixes it.
+ * restored or replaced under it and no longer has the keys, or because a key was
+ * deleted in it. It cannot be dismissed: it goes when that is put right.
  */
 export function DataKeysGoneBanner() {
   const isAdmin = useIsInstanceAdmin()
@@ -24,7 +24,8 @@ export function DataKeysGoneBanner() {
     // An older server has no such route.
     meta: { routeFailure: ROUTE_FAILURE_IGNORE },
   })
-  if (!isAdmin || data?.state !== 'keys_gone') return null
+  if (!isAdmin) return null
+  if (data?.state !== 'keys_gone' && data?.state !== 'keys_damaged') return null
   return (
     <div
       role="alert"
@@ -32,9 +33,19 @@ export function DataKeysGoneBanner() {
     >
       <KeyRound className="mt-0.5 size-4 shrink-0 text-red-700 dark:text-red-300" />
       <p className="min-w-0 flex-1">
-        <span className="font-medium">Secrets cannot be saved</span> — the
-        database was restored or replaced while Temps was running, and no longer
-        has the keys that encrypt them. Finish the restore, then restart Temps.
+        <span className="font-medium">Secrets cannot be saved</span> —{' '}
+        {data.state === 'keys_gone' ? (
+          'the database was restored or replaced while Temps was running, and no longer has the keys that encrypt them. Finish the restore, then restart Temps.'
+        ) : (
+          <>
+            a key that encrypts them was deleted or changed in the database.
+            Restore its rows from a backup.{' '}
+            <span className="font-medium">
+              Do not restart Temps before that
+            </span>
+            : it still has the keys.
+          </>
+        )}
       </p>
     </div>
   )

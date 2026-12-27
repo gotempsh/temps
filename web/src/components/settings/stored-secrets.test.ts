@@ -73,6 +73,13 @@ describe('storedSecretsSummary', () => {
     expect(summary.detail).toContain('restart Temps')
   })
 
+  test('a key that was deleted is put back before a restart', () => {
+    const summary = storedSecretsSummary(status({ state: 'keys_damaged' }))
+    expect(summary.title).toContain('cannot be saved')
+    expect(summary.detail).toContain('encryption_data_key_wraps')
+    expect(summary.detail).toContain('Do not restart Temps')
+  })
+
   test('work with exceptions is not called done', () => {
     const summary = storedSecretsSummary(status({ state: 'incomplete' }))
     expect(summary.title).toContain('exceptions')

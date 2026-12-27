@@ -1126,3 +1126,108 @@ async fn a_start_far_ahead_is_moved_to_the_usual_time() {
     assert!(row.try_get::<bool>("", "moved").unwrap());
     assert!(row.try_get::<i64>("", "keys").unwrap() > 0);
 }
+
+/// A server looks at the stored keys every few seconds. It asks the provider only
+/// about one that changed, and one that would not open at the next start counts as
+/// gone.
+#[tokio::test]
+async fn a_wrapped_key_that_changed_is_opened_again_before_it_counts() {
+    let Some(database) = migrated().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let provider = Example::new();
+    let keys = DataKeys::new(db.clone(), service(KEY), provider.clone());
+    keys.ensure_derivation_key().await.expect("they are stored");
+    keys.open(Unopened::Refuse).await.expect("they open");
+    let asked = provider.unwraps();
+    for _ in 0..3 {
+        assert!(keys.look_for_keys().await.expect("it looks"));
+    }
+    assert_eq!(provider.unwraps(), asked, "nothing changed");
+
+    let change = |statement: &'static str| {
+        let database = &database;
+        async move { database.execute_sql(statement).await.expect("changed") }
+    };
+    change("CREATE TABLE wraps AS SELECT * FROM encryption_data_key_wraps").await;
+    change("CREATE TABLE stored AS SELECT * FROM encryption_data_keys").await;
+    change("CREATE TABLE installation AS SELECT * FROM encryption_installation").await;
+    let back = "INSERT INTO encryption_data_key_wraps SELECT * FROM wraps \
+                ON CONFLICT (data_key_id, key_ref) DO UPDATE SET wrapped_key = EXCLUDED.wrapped_key";
+    for (changed, undone) in [
+        (
+            "UPDATE encryption_data_key_wraps SET wrapped_key = 'AAAA'",
+            back,
+        ),
+        // What another provider has does not help this one.
+        (
+            "DELETE FROM encryption_data_key_wraps WHERE key_ref = 'example:one'",
+            back,
+        ),
+        (
+            "UPDATE encryption_data_keys SET check_value = '00'",
+            "UPDATE encryption_data_keys k SET check_value = b.check_value FROM stored b \
+             WHERE b.id = k.id",
+        ),
+        // Every wrapped key is bound to it.
+        (
+            "UPDATE encryption_installation SET installation_id = 'another'",
+            "UPDATE encryption_installation SET installation_id = b.installation_id \
+             FROM installation b",
+        ),
+    ] {
+        change(changed).await;
+        assert!(!keys.look_for_keys().await.expect("it looks"), "{changed}");
+        assert!(matches!(keys.missing(), Some(DataKeyError::KeysDamaged)));
+        change(undone).await;
+        assert!(keys.look_for_keys().await.expect("it looks"), "{undone}");
+        assert!(keys.missing().is_none());
+    }
+
+    // Wrapped again by the same provider: opened once, and as good as before. A
+    // provider that is away for a moment says nothing about the keys.
+    let derivation = encryption_data_keys::Entity::find()
+        .filter(encryption_data_keys::Column::Purpose.eq("derivation"))
+        .one(db.as_ref())
+        .await
+        .expect("it is read")
+        .expect("it is stored");
+    let id = KeyId::parse(&derivation.id).expect("a valid id");
+    let binding = KeyBinding::new(
+        installation_id(db.as_ref()).await.expect("an id"),
+        id,
+        KeyPurpose::Derivation,
+    );
+    let wrap = encryption_data_key_wraps::Entity::find()
+        .filter(encryption_data_key_wraps::Column::DataKeyId.eq(&derivation.id))
+        .filter(encryption_data_key_wraps::Column::KeyRef.eq("example:one"))
+        .one(db.as_ref())
+        .await
+        .expect("it is read")
+        .expect("it is stored");
+    let key = provider
+        .unwrap(&WrappedKey::new(wrap.wrapped_key.clone()), &binding)
+        .await
+        .expect("it opens");
+    let again = provider.wrap(&key, &binding).await.expect("wrapped");
+    assert_ne!(again.as_str(), wrap.wrapped_key);
+    database
+        .execute_sql(&format!(
+            "UPDATE encryption_data_key_wraps SET wrapped_key = '{}' \
+             WHERE data_key_id = '{}' AND key_ref = 'example:one'",
+            again.as_str(),
+            derivation.id
+        ))
+        .await
+        .expect("it is changed");
+    provider.answers(Answer::Unavailable);
+    keys.look_for_keys().await.expect_err("nobody knows");
+    assert!(keys.missing().is_none());
+    provider.answers(Answer::Right);
+    let asked = provider.unwraps();
+    for _ in 0..2 {
+        assert!(keys.look_for_keys().await.expect("it looks"));
+    }
+    assert_eq!(provider.unwraps(), asked + 1);
+}

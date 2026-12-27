@@ -165,6 +165,20 @@ impl fmt::Debug for DataKey {
     }
 }
 
+/// Whether the data keys a process seals with can still be opened from its
+/// database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum StoredDataKeys {
+    Complete = 0,
+    /// They are not there, and the database does without: it was restored to an
+    /// earlier time, or replaced. A restart goes on with what it has.
+    Gone = 1,
+    /// A key or its wrapped form was deleted or changed, and no start would open
+    /// it. The running processes are the last to have it.
+    Damaged = 2,
+}
+
 /// The data keys a process has opened.
 #[derive(Debug, Clone, Default)]
 pub struct KeyRing {
@@ -218,6 +232,30 @@ impl KeyRing {
             .values()
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
+    }
+
+    /// The open keys a start needs once data keys seal: those of
+    /// [`Self::active_ids`], and the derivation key. None before that.
+    pub fn in_use(&self) -> Vec<KeyId> {
+        let mut ids: Vec<KeyId> = self
+            .active_ids()
+            .filter(|id| self.sealing.contains_key(*id))
+            .cloned()
+            .collect();
+        if !ids.is_empty() {
+            ids.extend(self.derivation.as_ref().map(|(id, _)| id.clone()));
+        }
+        ids
+    }
+
+    /// Whether the open key `id` is the one `check_value` was stored for.
+    pub fn matches_check_value(&self, id: &KeyId, check_value: &str) -> bool {
+        self.sealing(id)
+            .or_else(|| {
+                let (derivation, key) = self.derivation.as_ref()?;
+                (derivation == id).then_some(key)
+            })
+            .is_some_and(|key| key.matches_check_value(id, check_value))
     }
 
     /// Whether this process has every key that seals new values. Without one of
@@ -495,7 +533,7 @@ impl EncryptionService {
         data: &[u8],
         associated_data: &[u8],
     ) -> Result<String, EncryptionError> {
-        self.refuse_when_keys_are_gone()?;
+        self.refuse_without_stored_keys()?;
         // One ring for the choice and the key.
         let ring = self.ring.load();
         let Some(id) = ring.active(purpose) else {
@@ -539,28 +577,33 @@ impl EncryptionService {
         self.key_missing.notified().await;
     }
 
-    /// Say whether the data keys that seal new values are still stored. While they
-    /// are not, nothing is sealed, with the installation key neither: the database
-    /// is not the one this process started with, and what it would seal could not
-    /// be read after a restart. What is open here still opens.
+    /// Say whether the data keys that seal new values can still be opened from the
+    /// database. While they cannot, nothing is sealed, with the installation key
+    /// neither: what this process would seal could not be read after a restart.
+    /// What is open here still opens.
     ///
     /// Returns whether that is new.
-    pub fn set_data_keys_gone(&self, gone: bool) -> bool {
-        self.keys_gone
-            .swap(gone, std::sync::atomic::Ordering::AcqRel)
-            != gone
+    pub fn set_stored_data_keys(&self, stored: StoredDataKeys) -> bool {
+        self.stored_keys
+            .swap(stored as u8, std::sync::atomic::Ordering::AcqRel)
+            != stored as u8
     }
 
-    /// Whether the data keys are gone from the database.
-    pub fn data_keys_gone(&self) -> bool {
-        self.keys_gone.load(std::sync::atomic::Ordering::Acquire)
+    /// What was last said about the data keys in the database.
+    pub fn stored_data_keys(&self) -> StoredDataKeys {
+        let stored = self.stored_keys.load(std::sync::atomic::Ordering::Acquire);
+        [StoredDataKeys::Gone, StoredDataKeys::Damaged]
+            .into_iter()
+            .find(|state| *state as u8 == stored)
+            .unwrap_or(StoredDataKeys::Complete)
     }
 
-    fn refuse_when_keys_are_gone(&self) -> Result<(), EncryptionError> {
-        if self.data_keys_gone() {
-            return Err(EncryptionError::DataKeysGone);
+    fn refuse_without_stored_keys(&self) -> Result<(), EncryptionError> {
+        match self.stored_data_keys() {
+            StoredDataKeys::Complete => Ok(()),
+            StoredDataKeys::Gone => Err(EncryptionError::DataKeysGone),
+            StoredDataKeys::Damaged => Err(EncryptionError::DataKeysDamaged),
         }
-        Ok(())
     }
 
     /// Seal with the installation key, in the format from before data keys. For
@@ -628,7 +671,7 @@ impl EncryptionService {
         data: &[u8],
         associated_data: &[u8],
     ) -> Result<String, EncryptionError> {
-        self.refuse_when_keys_are_gone()?;
+        self.refuse_without_stored_keys()?;
         let ring = self.ring.load();
         let key = ring
             .sealing(id)
@@ -763,9 +806,13 @@ mod tests {
         let service = sealing_with("k1");
         let id = KeyId::parse("k1").unwrap();
         let sealed = service.encrypt_in("webhooks.secret", b"secret").unwrap();
-        assert!(service.set_data_keys_gone(true));
-        assert!(!service.set_data_keys_gone(true), "it was known");
-        assert!(service.data_keys_gone());
+        assert_eq!(service.stored_data_keys(), StoredDataKeys::Complete);
+        assert!(service.set_stored_data_keys(StoredDataKeys::Gone));
+        assert!(
+            !service.set_stored_data_keys(StoredDataKeys::Gone),
+            "it was known"
+        );
+        assert_eq!(service.stored_data_keys(), StoredDataKeys::Gone);
         for refused in [
             service.encrypt_in("webhooks.secret", b"x"),
             service.encrypt(b"x"),
@@ -781,8 +828,34 @@ mod tests {
             service.decrypt_in("webhooks.secret", &sealed).unwrap(),
             b"secret"
         );
-        assert!(service.set_data_keys_gone(false));
+        assert!(service.set_stored_data_keys(StoredDataKeys::Damaged));
+        assert!(matches!(
+            service.encrypt(b"x"),
+            Err(EncryptionError::DataKeysDamaged)
+        ));
+        assert!(service.set_stored_data_keys(StoredDataKeys::Complete));
         service.encrypt(b"x").unwrap();
+    }
+
+    #[test]
+    fn the_keys_in_use_are_those_a_start_needs() {
+        assert!(KeyRing::default().in_use().is_empty());
+        let mut ring = KeyRing::default();
+        let (derivation, sealing) = (KeyId::parse("d1").unwrap(), KeyId::parse("k1").unwrap());
+        let key = || DataKey::from_bytes([7; 32]);
+        ring.insert(derivation.clone(), KeyPurpose::Derivation, key());
+        assert!(ring.in_use().is_empty(), "the installation key seals");
+        ring.insert(sealing.clone(), KeyPurpose::Certificates, key());
+        ring.activate(KeyPurpose::Certificates, sealing.clone());
+        assert_eq!(ring.in_use(), [sealing.clone(), derivation.clone()]);
+        for id in [&sealing, &derivation] {
+            assert!(ring.matches_check_value(id, &key().check_value(id)));
+            assert!(!ring.matches_check_value(id, "another"));
+        }
+        let unknown = KeyId::parse("k2").unwrap();
+        ring.activate(KeyPurpose::NodeCredentials, unknown.clone());
+        assert_eq!(ring.in_use().len(), 2, "one that is not open is not used");
+        assert!(!ring.matches_check_value(&unknown, &key().check_value(&unknown)));
     }
 
     #[test]

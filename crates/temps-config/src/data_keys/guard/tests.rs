@@ -277,7 +277,7 @@ async fn no_secret_is_lost_when_the_database_is_restored_under_running_servers()
         step(&db, &first.encryption, 0).await,
         Err(ReencryptionError::KeysGone)
     ));
-    assert!(first.keys.are_gone() && !second.keys.are_gone());
+    assert!(first.keys.missing().is_some() && second.keys.missing().is_none());
     assert_eq!(
         step(&db, &first.encryption, 0).await.expect("no more"),
         Step::NotStarted
@@ -467,11 +467,97 @@ async fn connections_that_cannot_read_any_more_are_replaced() {
         .look_for_keys()
         .await
         .expect_err("no connection can read");
-    assert!(!server.keys.are_gone(), "that says nothing about the keys");
+    assert!(
+        server.keys.missing().is_none(),
+        "that says nothing about the keys"
+    );
 
     replace_broken_connections(&db).await;
     assert!(server.keys.look_for_keys().await.expect("a new one reads"));
     let connections = pool.size();
     replace_broken_connections(&db).await;
     assert_eq!(pool.size(), connections, "those that work stay");
+}
+
+/// Only the wrapped forms are deleted: everything still opens here, and nothing
+/// would after the next start. Putting the rows back is all it takes.
+#[tokio::test]
+async fn nothing_is_saved_while_the_wrapped_keys_are_gone() {
+    let Some(database) = migrated().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let first = Server::start(&db).await;
+    let second = Server::start(&db).await;
+    first.save(&db, "2026-01-01", "a").await.expect("saved");
+    assert_eq!(
+        step(&db, &first.encryption, 0).await.expect("it begins"),
+        Step::Worked
+    );
+    sql(
+        db.as_ref(),
+        "CREATE TABLE backup AS SELECT * FROM encryption_data_key_wraps;
+         DELETE FROM encryption_data_key_wraps",
+    )
+    .await;
+
+    // Before anybody has looked, the database refuses, and so does the job.
+    let refused = first
+        .save(&db, "2026-01-02", "b")
+        .await
+        .expect_err("no start could open it");
+    assert!(refused.contains("nothing was saved"), "{refused}");
+    assert!(matches!(
+        step(&db, &first.encryption, 0).await,
+        Err(ReencryptionError::KeysGone)
+    ));
+    assert!(!second.keys.look_for_keys().await.expect("it looks"));
+    for server in [&first, &second] {
+        let missing = server.keys.missing().expect("something is");
+        assert!(matches!(missing, DataKeyError::KeysDamaged));
+        assert!(missing.to_string().contains("Do not restart"), "{missing}");
+        let refused = server
+            .save(&db, "2026-01-02", "b")
+            .await
+            .expect_err("nothing is sealed");
+        assert!(refused.starts_with("Nothing was saved"), "{refused}");
+        assert_eq!(server.read(&salt(&db, "2026-01-01").await), "a");
+        // It does not put anything under the installation key either.
+        assert_eq!(put_back(&db, &server.encryption).await.expect("no"), 0);
+    }
+    let encryption = Arc::new(EncryptionService::new(KEY).expect("a valid key"));
+    let provider = Arc::new(encryption.local_key_provider());
+    let error = DataKeys::new(db.clone(), encryption, provider)
+        .open(Unopened::Refuse)
+        .await
+        .expect_err("a start needs them");
+    assert!(
+        error.to_string().contains("restore it from a backup"),
+        "{error}"
+    );
+
+    // One of them alone is not enough, whichever it is.
+    sql(
+        db.as_ref(),
+        "INSERT INTO encryption_data_key_wraps SELECT b.* FROM backup b
+         JOIN encryption_data_keys k ON k.id = b.data_key_id WHERE k.purpose <> 'derivation'",
+    )
+    .await;
+    assert!(!first.keys.look_for_keys().await.expect("it looks"));
+    sql(
+        db.as_ref(),
+        "INSERT INTO encryption_data_key_wraps SELECT * FROM backup ON CONFLICT DO NOTHING",
+    )
+    .await;
+    for (server, day) in [(&first, "2026-01-02"), (&second, "2026-01-03")] {
+        assert!(server.keys.look_for_keys().await.expect("it looks"));
+        assert!(server.keys.missing().is_none());
+        server.save(&db, day, "b").await.expect("it goes on");
+    }
+    assert_eq!(
+        step(&db, &first.encryption, 0).await.expect("it goes on"),
+        Step::Worked
+    );
+    let restarted = Server::start(&db).await;
+    assert_eq!(restarted.read(&salt(&db, "2026-01-03").await), "b");
 }

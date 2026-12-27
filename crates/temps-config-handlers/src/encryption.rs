@@ -77,6 +77,10 @@ pub enum StoredSecretsState {
     /// restored to an earlier time or replaced while it was running. It saves no
     /// secret until it was restarted.
     KeysGone,
+    /// A data key this server uses, or its wrapped form, was deleted or changed in
+    /// the database. It saves no secret until the rows are restored from a backup,
+    /// and must not be restarted before: it still has the keys.
+    KeysDamaged,
 }
 
 #[derive(Debug, Clone, serde::Serialize, ToSchema)]
@@ -347,12 +351,17 @@ fn stored_secrets_state(
 
 async fn status(state: &EncryptionHandlerState) -> Result<EncryptionStatusResponse, Problem> {
     let key_ref = state.data_keys.key_ref();
-    if state.data_keys.are_gone() {
-        // The database says nothing about this server any more.
+    let missing = match state.data_keys.missing() {
+        None => None,
+        Some(DataKeyError::KeysDamaged) => Some(StoredSecretsState::KeysDamaged),
+        Some(_) => Some(StoredSecretsState::KeysGone),
+    };
+    if let Some(missing) = missing {
+        // Nothing else matters before that is put right.
         return Ok(EncryptionStatusResponse {
             key_provider: key_ref.provider().to_string(),
             key_ref: key_ref.to_string(),
-            state: StoredSecretsState::KeysGone,
+            state: missing,
             sealing_from: None,
             reencryption: None,
             backup: None,
@@ -475,7 +484,9 @@ fn data_key_problem(error: DataKeyError) -> Problem {
             (StatusCode::CONFLICT, "Data Key Not Protected")
         }
         DataKeyError::NoActiveKey { .. } => (StatusCode::CONFLICT, "Data Key Missing"),
-        DataKeyError::KeysGone => (StatusCode::CONFLICT, "Data Keys Gone"),
+        DataKeyError::KeysGone | DataKeyError::KeysDamaged => {
+            (StatusCode::CONFLICT, "Data Keys Gone")
+        }
         DataKeyError::InstallationKeyNotRecorded { .. } => {
             (StatusCode::CONFLICT, "Encryption Key Not Recorded")
         }

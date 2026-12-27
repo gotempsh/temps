@@ -100,7 +100,7 @@ pub enum DataKeyError {
 
     #[error(
         "data key {key_id} ({purpose}) is not protected by {key_ref}, the key this process runs \
-         with"
+         with. If its row in encryption_data_key_wraps was deleted, restore it from a backup"
     )]
     NotProtected {
         key_id: KeyId,
@@ -136,6 +136,14 @@ pub enum DataKeyError {
     KeysGone,
 
     #[error(
+        "nothing was saved: a key this server encrypts secrets with, or its wrapped form, was \
+         deleted or changed in the database. Restore the rows of encryption_data_keys and \
+         encryption_data_key_wraps from a backup. Do not restart Temps before that: it still has \
+         the keys, and goes on by itself when the rows are back"
+    )]
+    KeysDamaged,
+
+    #[error(
         "this installation encrypts with data keys, and none is active for {purpose}: a row of \
          encryption_data_keys was removed or its active_from was cleared. Restore it from a \
          backup; nothing goes back to the installation key"
@@ -161,6 +169,7 @@ impl DataKeyError {
             | Self::InstallationKeyNotRecorded { .. }
             | Self::OtherInstallationKey { .. }
             | Self::KeysGone
+            | Self::KeysDamaged
             | Self::NoActiveKey { .. } => None,
         }
     }
@@ -180,6 +189,7 @@ impl DataKeyError {
             | Self::NotMoved { .. }
             | Self::InstallationKeyNotRecorded { .. }
             | Self::KeysGone
+            | Self::KeysDamaged
             | Self::Wrap { .. } => false,
         }
     }
@@ -235,6 +245,7 @@ pub struct DataKeys {
     pub(crate) db: Arc<DatabaseConnection>,
     pub(crate) encryption: Arc<EncryptionService>,
     provider: Arc<dyn KeyProvider>,
+    opened: guard::OpenedWraps,
 }
 
 impl DataKeys {
@@ -249,6 +260,7 @@ impl DataKeys {
             db,
             encryption,
             provider,
+            opened: guard::OpenedWraps::default(),
         }
     }
 
@@ -358,8 +370,8 @@ impl DataKeys {
             &'t DatabaseTransaction,
         ) -> futures::future::BoxFuture<'t, Result<T, E>>,
     {
-        if self.are_gone() {
-            return Err(DataKeyError::KeysGone.into());
+        if let Some(refused) = self.missing() {
+            return Err(refused.into());
         }
         if self.sealing_from().await?.is_some() {
             return Ok(None);
@@ -501,7 +513,8 @@ impl DataKeys {
     /// service.
     pub async fn open(&self, unopened: Unopened) -> Result<OpenedKeys, DataKeyError> {
         let provider = self.provider.as_ref();
-        open_data_keys(self.db.as_ref(), &self.encryption, provider, unopened).await
+        let db = self.db.as_ref();
+        open_stored(db, &self.encryption, provider, unopened, &self.opened).await
     }
 
     /// Keep opening keys other processes add, and look whether the ones in use are
@@ -528,8 +541,13 @@ impl DataKeys {
             }
             match stored(self.db.as_ref(), self.provider.key_ref()).await {
                 Ok(Some(stored)) => {
-                    let (result, failures) =
-                        open_missing(self.provider.as_ref(), &self.encryption, &stored).await;
+                    let (result, failures) = open_missing(
+                        self.provider.as_ref(),
+                        &self.encryption,
+                        &stored,
+                        &self.opened,
+                    )
+                    .await;
                     // Said once, not every minute.
                     if reported.as_ref() != Some(&result) {
                         report(&failures);
@@ -696,6 +714,18 @@ pub async fn open_data_keys(
     provider: &dyn KeyProvider,
     unopened: Unopened,
 ) -> Result<OpenedKeys, DataKeyError> {
+    let opened = guard::OpenedWraps::default();
+    open_stored(db, encryption, provider, unopened, &opened).await
+}
+
+/// [`open_data_keys`], and note in `wraps` what was opened.
+async fn open_stored(
+    db: &DatabaseConnection,
+    encryption: &EncryptionService,
+    provider: &dyn KeyProvider,
+    unopened: Unopened,
+    wraps: &guard::OpenedWraps,
+) -> Result<OpenedKeys, DataKeyError> {
     let Some(stored) = stored(db, provider.key_ref()).await? else {
         match refuse_unasked_move(db, provider).await {
             // A restored backup can be from before data keys.
@@ -706,7 +736,7 @@ pub async fn open_data_keys(
         }
         return Ok(OpenedKeys::default());
     };
-    let (result, mut failures) = open_missing(provider, encryption, &stored).await;
+    let (result, mut failures) = open_missing(provider, encryption, &stored, wraps).await;
     failures.extend(check_installation_key(db, encryption, provider).await?);
     if unopened == Unopened::Refuse && !failures.is_empty() {
         // One that waiting does not solve is the one to report.
@@ -1015,6 +1045,7 @@ async fn open_missing(
     provider: &dyn KeyProvider,
     encryption: &EncryptionService,
     stored: &StoredKeys,
+    wraps: &guard::OpenedWraps,
 ) -> (OpenedKeys, Vec<DataKeyError>) {
     let mut ring = encryption.data_keys().as_ref().clone();
     let mut result = OpenedKeys::default();
@@ -1049,7 +1080,11 @@ async fn open_missing(
             }
             Some(wrapped) => {
                 let binding = KeyBinding::new(stored.installation.clone(), id.clone(), purpose);
-                unwrap(provider, wrapped, &key.check_value, &binding).await
+                let opened = unwrap(provider, wrapped, &key.check_value, &binding).await;
+                if opened.is_ok() {
+                    wraps.note(&id, &stored.installation, wrapped, &key.check_value);
+                }
+                opened
             }
             None => Err(DataKeyError::NotProtected {
                 key_id: id.clone(),

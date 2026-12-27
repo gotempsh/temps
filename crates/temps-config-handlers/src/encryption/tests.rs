@@ -636,18 +636,40 @@ async fn while_the_keys_are_gone_every_failed_save_says_so_and_nothing_starts() 
         StatusCode::INTERNAL_SERVER_ERROR,
         "the keys are there"
     );
-    assert!(!data_keys.are_gone());
+    assert!(data_keys.missing().is_none());
 
+    // Only the wrapped forms: the server must not be restarted, and goes on when
+    // they are back.
+    for statement in [
+        "CREATE TABLE wraps AS SELECT * FROM encryption_data_key_wraps",
+        "DELETE FROM encryption_data_key_wraps",
+    ] {
+        database.execute_sql(statement).await.expect("changed");
+    }
+    let (status, answer) = send(app.clone(), "POST", "/secrets", Some(admin())).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let detail = answer["detail"].as_str().expect("a reason");
+    assert!(detail.contains("Do not restart Temps"), "{detail}");
+    let (_, answer) = send(app.clone(), "GET", "/settings/encryption", Some(admin())).await;
+    assert_eq!(answer["state"], "keys_damaged");
     database
-        .execute_sql("DELETE FROM encryption_data_keys WHERE purpose <> 'derivation'")
+        .execute_sql("INSERT INTO encryption_data_key_wraps SELECT * FROM wraps")
         .await
-        .expect("they are gone");
+        .expect("they are back");
+    assert!(data_keys.look_for_keys().await.expect("it looks"));
+
+    for statement in [
+        "DELETE FROM encryption_data_keys WHERE purpose <> 'derivation'",
+        "UPDATE encryption_installation SET sealing_from = NULL, sealing_began_at = NULL",
+    ] {
+        database.execute_sql(statement).await.expect("changed");
+    }
     let (status, answer) = send(app.clone(), "POST", "/secrets", Some(admin())).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(answer["title"], "Secrets Cannot Be Saved");
     let detail = answer["detail"].as_str().expect("a reason");
     assert!(detail.contains("restored to an earlier time"), "{detail}");
-    assert!(data_keys.are_gone() && encryption.encrypt_string("x").is_err());
+    assert!(data_keys.missing().is_some() && encryption.encrypt_string("x").is_err());
     for (method, uri, expected) in [
         ("GET", "/secrets", StatusCode::INTERNAL_SERVER_ERROR),
         ("POST", "/fine", StatusCode::CREATED),

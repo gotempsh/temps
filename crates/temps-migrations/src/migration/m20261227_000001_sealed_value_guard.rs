@@ -16,8 +16,9 @@
 //!
 //! - looks at values that are new in the row only, so a row with a value nobody
 //!   can open can still be edited;
-//! - keeps the row of the key locked until the transaction ends, so the key
-//!   cannot go in between;
+//! - asks for the key and for a wrapped form of it, without which no start can open
+//!   it, and keeps both locked until the transaction ends, so neither can go in
+//!   between;
 //! - reads the row as JSON, so a column can be dropped or changed later without
 //!   the trigger standing in the way;
 //! - lets PostgreSQL's own tools pass: they put a backup back table by table, the
@@ -52,15 +53,16 @@ BEGIN
         END IF;
         FOR sealed IN SELECT regexp_matches(stored, TG_ARGV[i + 1], 'g') LOOP
             CONTINUE WHEN strpos(before, sealed[1]) > 0;
-            PERFORM 1 FROM encryption_data_keys WHERE id = sealed[2] FOR KEY SHARE;
+            PERFORM 1 FROM encryption_data_keys k
+                JOIN encryption_data_key_wraps w ON w.data_key_id = k.id
+                WHERE k.id = sealed[2] LIMIT 1 FOR KEY SHARE;
             IF NOT FOUND THEN
                 RAISE EXCEPTION USING
                     ERRCODE = 'TK001',
                     MESSAGE = format('nothing was saved: data key %s, which encrypts the new '
-                        'value of %s.%s, is not in this database. It was restored to an earlier '
-                        'time or replaced while Temps was running', sealed[2], TG_TABLE_NAME,
-                        TG_ARGV[i]),
-                    HINT = 'Finish the restore, then restart Temps.';
+                        'value of %s.%s, or its wrapped form is not in this database',
+                        sealed[2], TG_TABLE_NAME, TG_ARGV[i]),
+                    HINT = 'The log of Temps says what helps.';
             END IF;
         END LOOP;
     END LOOP;

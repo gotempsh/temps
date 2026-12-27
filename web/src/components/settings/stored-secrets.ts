@@ -76,6 +76,12 @@ export function storedSecretsSummary(
         detail:
           'The database was restored or replaced while Temps was running, and no longer has the keys that encrypt them. Finish the restore, then restart Temps.',
       }
+    case 'keys_damaged':
+      return {
+        title: 'Secrets cannot be saved',
+        detail:
+          'A key that encrypts them was deleted or changed in the database. Restore encryption_data_keys and encryption_data_key_wraps from a backup. Do not restart Temps before that: it still has the keys.',
+      }
   }
 }
 

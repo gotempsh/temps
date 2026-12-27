@@ -36,7 +36,7 @@ use sea_orm::{
     DatabaseConnection, DatabaseTransaction, DbErr, EntityTrait, FromQueryResult, IntoActiveModel,
     QueryFilter, QueryOrder, QuerySelect, Set, Statement, TransactionTrait, Value,
 };
-use temps_core::data_keys::{KeyId, KeyPurpose, DATA_KEY_PREFIX};
+use temps_core::data_keys::{KeyId, KeyPurpose, StoredDataKeys, DATA_KEY_PREFIX};
 use temps_core::project_key_binding;
 use temps_core::stored_encryption::{
     columns, Binding, EncryptedColumn, Form, JsonField, Placement, ANY_KEY,
@@ -45,7 +45,7 @@ use temps_core::{EncryptionError, EncryptionService};
 use temps_entities::{encryption_installation, encryption_progress};
 use tracing::{debug, info, warn};
 
-use crate::data_keys::guard::{guard_tables, keys_are_stored, note_gone};
+use crate::data_keys::guard::{guard_tables, keys_are_stored, note, what_is_missing};
 use crate::stored_values_check::{
     verify_stored_values, StoredValuesCheck, StoredValuesCheckError, PROJECT_KEY_PREFIX,
 };
@@ -116,8 +116,8 @@ pub enum ReencryptionError {
         row: String,
     },
     #[error(
-        "the data keys are no longer in the database, so nothing is sealed with them: it was \
-         restored to an earlier time, or replaced, while Temps was running"
+        "the data keys are not in the database any more, or not complete, so nothing is sealed \
+         with them"
     )]
     KeysGone,
     #[error("the values were sealed again, and could not be checked: {0}")]
@@ -278,7 +278,9 @@ pub async fn step(
 ) -> Result<Step, ReencryptionError> {
     let progress = |operation| move |source| ReencryptionError::Progress { operation, source };
     // A server started without its keys must not report the values of the others.
-    if !encryption.data_keys().seals_every_purpose() || encryption.data_keys_gone() {
+    if !encryption.data_keys().seals_every_purpose()
+        || encryption.stored_data_keys() != StoredDataKeys::Complete
+    {
         return Ok(Step::NotStarted);
     }
     let installation = encryption_installation::Entity::find_by_id(encryption_installation::ROW_ID)
@@ -320,7 +322,10 @@ pub async fn step(
         .await
         .map_err(progress("looking for the data keys before"))?
     {
-        note_gone(encryption);
+        let missing = what_is_missing(&transaction)
+            .await
+            .map_err(progress("looking for the data keys before"))?;
+        note(encryption, missing);
         return Err(ReencryptionError::KeysGone);
     }
     let claimed = encryption_progress::Entity::find()
