@@ -239,7 +239,7 @@ bun run src/index.ts git-deploy-scenario
 
 # db-ha-failover: real Postgres HA (pg_auto_failover) automatic-failover
 # proof -- provision a 1-monitor + 2-data-node cluster, deploy an app through
-# the injected multi-host POSTGRES_URL, `docker stop` the elected primary,
+# the injected multi-host POSTGRES_URL, cut the elected primary off the network,
 # and assert a surviving replica gets promoted AND the same app (no
 # redeploy) resumes writing within a bounded window.
 bun run src/index.ts db-ha-failover-scenario --registry localhost:5111
@@ -1158,12 +1158,13 @@ of scope here.
    verified live), and confirm it got the cluster's multi-host
    `POSTGRES_URL`
 5. write 5 real rows through `/probe`
-6. `docker stop` the primary's container -- a real, ungraceful outage, not
-   an API call. `docker stop`, not `kill`: every cluster member's
-   `HostConfig.RestartPolicy` is `unless-stopped`, so Docker itself would
-   silently resurrect a `kill`ed container before pg_auto_failover's
-   monitor ever declared it unhealthy, masking whether real failover
-   happened at all
+6. cut the primary's container off its Docker networks -- what the loss of
+   its host looks like to the rest of the cluster. Not `docker stop` or
+   `docker kill`: Docker restarts a killed member, and Temps starts a stopped
+   one again within one health check, so the primary may be back before the
+   monitor gives up on it. That is a correct recovery without a failover, and
+   this scenario has to see a failover. A container that is cut off still
+   runs, so nothing restarts it
 7. poll cluster-health until the surviving replica reports a
    writable-primary state -- proves the monitor actually promoted it, not
    just that the old primary's row went stale
@@ -1174,8 +1175,7 @@ of scope here.
 9. assert the post-failover row count is monotonic -- the write actually
    landed, not just that the HTTP call returned 200
 10. teardown (`delete_service` removes cluster containers by name
-    regardless of running state, so the stopped ex-primary is cleaned up
-    too)
+    whatever their state, so the ex-primary is cleaned up too)
 
 Between steps 7 and 8, the scenario also asserts a platform-level symptom
 the PR's own root-cause narrative below cites: that the **console/CLI-facing
