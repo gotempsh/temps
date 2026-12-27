@@ -1766,9 +1766,41 @@ impl CloudService {
     /// Existing destinations may still hold restorable data after opt-out.
     /// Keep their credentials fresh without creating or retargeting a source.
     pub(crate) async fn rotate_managed_backup_credentials(&self) {
-        let _backup = self.managed_backup_reconcile_lock.lock().await;
-        self.provision_managed_backup_source(BackupScheduleAuthority::InstanceAdmin)
-            .await;
+        {
+            let _backup = self.managed_backup_reconcile_lock.lock().await;
+            self.provision_managed_backup_source(BackupScheduleAuthority::InstanceAdmin)
+                .await;
+        }
+        // Even when no new key came: a database that missed the last one gets it.
+        self.renew_archive_keys().await;
+    }
+
+    /// Databases that archive to the managed destination all day keep their own
+    /// copy of its key: give them the newest one stored, before theirs expires.
+    async fn renew_archive_keys(&self) {
+        let Some(provisioner) = self.schedule_provisioner.get() else {
+            return;
+        };
+        let source_id = match self.managed_backup_source_id().await {
+            Ok(Some(id)) => id,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%error, "could not look up the managed backup source to renew the keys of databases that archive to it");
+                return;
+            }
+        };
+        match provisioner.renew_archive_keys_for_source(source_id).await {
+            Ok(0) => {}
+            Ok(databases) => tracing::info!(
+                databases,
+                "renewed the Temps Cloud key of continuous WAL archiving"
+            ),
+            Err(error) => tracing::warn!(
+                %error,
+                "could not renew the Temps Cloud key of continuous WAL archiving; it is tried \
+                 again at the next renewal, and a backup of each database writes it too"
+            ),
+        }
     }
 
     /// Fetch (or refresh) the tenant's managed backup credential and upsert
@@ -2583,7 +2615,14 @@ mod tests {
     }
 
     fn test_cloud_service(db: Arc<sea_orm::DatabaseConnection>) -> CloudService {
-        let temp = tempfile::tempdir().expect("cloud-link state dir");
+        test_cloud_service_in(&tempfile::tempdir().expect("cloud-link state dir"), db)
+    }
+
+    /// The service over the link state kept in `temp`.
+    fn test_cloud_service_in(
+        temp: &tempfile::TempDir,
+        db: Arc<sea_orm::DatabaseConnection>,
+    ) -> CloudService {
         let link = Arc::new(CloudLink::load_for_loopback_development(
             temp.path().to_path_buf(),
             "test-agent",
@@ -2682,6 +2721,174 @@ mod tests {
             .expect("rotation against the same bucket should succeed");
 
         assert!(matches!(outcome, UpsertOutcome::SameBucket));
+    }
+
+    /// The sources it was asked to renew the archiving keys of, and whether the
+    /// next time fails.
+    #[derive(Default)]
+    struct RecordingProvisioner(std::sync::Mutex<Vec<i32>>, std::sync::atomic::AtomicBool);
+
+    #[async_trait::async_trait]
+    impl ManagedBackupScheduleProvisioner for RecordingProvisioner {
+        async fn schedule_for_source(
+            &self,
+            _: i32,
+        ) -> Result<Option<temps_core::ManagedBackupSchedule>, temps_core::ManagedBackupScheduleError>
+        {
+            Ok(None)
+        }
+
+        async fn ensure_schedule_for_source(
+            &self,
+            s3_source_id: i32,
+            _: u16,
+            _: BackupScheduleAuthority,
+        ) -> Result<temps_core::ManagedBackupSchedule, temps_core::ManagedBackupScheduleError>
+        {
+            Err(temps_core::ManagedBackupScheduleError::NotAuthorized { s3_source_id })
+        }
+
+        async fn archive_conflicts_for_source(
+            &self,
+            _: i32,
+        ) -> Result<
+            Vec<temps_core::ManagedBackupArchiveConflict>,
+            temps_core::ManagedBackupScheduleError,
+        > {
+            Ok(Vec::new())
+        }
+
+        async fn renew_archive_keys_for_source(
+            &self,
+            s3_source_id: i32,
+        ) -> Result<usize, temps_core::ManagedBackupScheduleError> {
+            self.0.lock().unwrap().push(s3_source_id);
+            if self.1.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return Err(temps_core::ManagedBackupScheduleError::NotAuthorized { s3_source_id });
+            }
+            Ok(1)
+        }
+
+        async fn release_schedules_for_source(
+            &self,
+            s3_source_id: i32,
+        ) -> Result<
+            temps_core::ReleasedManagedBackupSchedules,
+            temps_core::ManagedBackupScheduleError,
+        > {
+            Err(temps_core::ManagedBackupScheduleError::NotAuthorized { s3_source_id })
+        }
+    }
+
+    /// A renewed key reaches the databases that archive with a copy of it.
+    #[tokio::test]
+    async fn renewing_the_managed_key_renews_the_archiving_copies() {
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![managed_row(7, "bucket")], vec![]])
+                .into_connection(),
+        );
+        let service = test_cloud_service(db);
+        let provisioner = Arc::new(RecordingProvisioner::default());
+        service.set_schedule_provisioner(provisioner.clone());
+
+        service.renew_archive_keys().await;
+        // Without a managed source there is nothing to renew.
+        service.renew_archive_keys().await;
+
+        assert_eq!(*provisioner.0.lock().unwrap(), [7]);
+    }
+
+    /// The whole way: the loop's first tick, soon after startup, fetches a new
+    /// key from Cloud, stores it and renews the copies.
+    #[tokio::test]
+    async fn the_first_rotation_after_startup_renews_the_archiving_copies() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a local port");
+        let backend = format!("http://{}/", listener.local_addr().expect("its address"));
+        let cloud = axum::Router::new().route(
+            "/v1/backups/managed/capability",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "configured": true,
+                    "endpoint": "https://example.r2.cloudflarestorage.com",
+                    "region": "auto",
+                    "bucket_name": "bucket",
+                    "bucket_path": "tenant",
+                    "access_key_id": "new-id",
+                    "secret_key": "new-secret",
+                    "session_token": "new-token",
+                }))
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, cloud).await });
+        let temp = tempfile::tempdir().expect("cloud-link state dir");
+        let state_dir = temp.path().join("cloud-link");
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+        let state = serde_json::json!({
+            "instance_id": uuid::Uuid::new_v4(),
+            "base_url": backend,
+            "allow_loopback_development": true,
+            "token": "test-link-token",
+            "tenant_id": null,
+            "account_email": null,
+        });
+        std::fs::write(state_dir.join("state.json"), state.to_string()).expect("state file");
+        // Looked up, updated, then looked up again to renew the copies.
+        let rows = || vec![managed_row(7, "bucket")];
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([rows(), rows(), rows()])
+                .into_connection(),
+        );
+        let service = Arc::new(test_cloud_service_in(&temp, db));
+        service.link().set_managed_backup_destination(true);
+        let provisioner = Arc::new(RecordingProvisioner::default());
+        service.set_schedule_provisioner(provisioner.clone());
+
+        let (_cancel, cancelled) = tokio::sync::watch::channel(false);
+        tokio::time::pause();
+        let rotation = tokio::spawn(crate::backup_credential_rotation::run(
+            service.clone(),
+            cancelled,
+        ));
+        tokio::task::yield_now().await;
+        tokio::time::advance(std::time::Duration::from_secs(3 * 60)).await;
+        tokio::time::resume();
+        for _ in 0..100 {
+            if !provisioner.0.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        rotation.abort();
+        assert_eq!(*provisioner.0.lock().unwrap(), [7]);
+    }
+
+    /// Cloud is away, and a database that was down last time still has an old
+    /// key: every tick offers it the stored one again, also after one that failed.
+    #[tokio::test]
+    async fn the_stored_key_reaches_the_archiving_copies_when_no_new_one_comes() {
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([
+                    vec![managed_row(7, "bucket")],
+                    vec![managed_row(7, "bucket")],
+                ])
+                .into_connection(),
+        );
+        let service = test_cloud_service(db);
+        let provisioner = Arc::new(RecordingProvisioner::default());
+        provisioner
+            .1
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        service.set_schedule_provisioner(provisioner.clone());
+
+        service.rotate_managed_backup_credentials().await;
+        service.rotate_managed_backup_credentials().await;
+
+        assert_eq!(*provisioner.0.lock().unwrap(), [7, 7]);
     }
 
     #[tokio::test]

@@ -113,9 +113,14 @@ impl NotificationService for TestNotificationService {
 }
 
 pub(super) fn create_mock_config_service() -> Arc<temps_config::ConfigService> {
+    config_service_for("postgres://localhost:5432/test")
+}
+
+/// A config service whose `DATABASE_URL` is `database_url`.
+pub(super) fn config_service_for(database_url: &str) -> Arc<temps_config::ConfigService> {
     let server_config = temps_config::ServerConfig::new(
         "127.0.0.1:3000".to_string(),
-        "postgres://localhost:5432/test".to_string(),
+        database_url.to_string(),
         None,
         Some("127.0.0.1:3001".to_string()),
     )

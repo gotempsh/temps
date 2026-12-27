@@ -4,6 +4,9 @@
 //! WAL-G backup of PostgreSQL clusters. The in-place restore is in
 //! `cluster_restore`.
 
+use super::archive_key::WALG_ENV_PATH;
+use crate::externalsvc::postgres::shell_escape;
+use crate::externalsvc::walg_env_key::lock_walg_env_script;
 use crate::services::*;
 use chrono::Utc;
 use sea_orm::{ActiveModelTrait, Set};
@@ -40,10 +43,7 @@ fn build_walg_env(
         if value.contains(['\r', '\n']) {
             return Err(format!("{name} must not contain CR or LF characters"));
         }
-        Ok(format!(
-            "export {name}={}",
-            crate::externalsvc::postgres::shell_escape(value)
-        ))
+        Ok(format!("export {name}={}", shell_escape(value)))
     }
 
     let mut env = vec![
@@ -75,6 +75,26 @@ fn build_walg_env(
         env.push("export AWS_S3_FORCE_PATH_STYLE='true'".to_string());
     }
     Ok(env)
+}
+
+/// The variable that carries the contents of `walg.env` to the script writing
+/// it, which keeps the credentials off the command line any process in the
+/// container can read.
+const WALG_ENV_VAR: &str = "TEMPS_WALG_ENV";
+
+/// Shell that replaces the `walg.env` at `path` with [`WALG_ENV_VAR`], readable
+/// only by its owner. It holds the lock a renewal of the key takes too, and
+/// renames a complete file over the old one, which stays as it was if anything
+/// fails: `archive_command` reads it at any moment.
+fn write_walg_env_script(path: &str) -> String {
+    let env = shell_escape(path);
+    let tmp = shell_escape(&format!("{path}.tmp"));
+    let lock = lock_walg_env_script(path);
+    format!(
+        "umask 077; {lock}rm -f {tmp}; \
+         if printf '%s\\n' \"${WALG_ENV_VAR}\" > {tmp} && chmod 600 {tmp} && mv -f {tmp} {env}; \
+         then exit 0; fi; rm -f {tmp}; exit 1"
+    )
 }
 
 /// WAL-G's settings as plain `NAME=value` entries, for a container's
@@ -388,23 +408,20 @@ impl ExternalServiceManager {
         member: &ServiceMemberInfo,
         env_lines: &[String],
     ) -> Result<(), ExternalServiceError> {
-        // chmod 0600 — credentials. Owned by postgres because that's the
-        // user the archiver + backup commands run as.
-        let env_body = env_lines.join("\n");
-        let cmd = vec![
-            "sh".to_string(),
-            "-c".to_string(),
-            format!(
-                "umask 077 && cat > /var/lib/postgresql/walg.env <<'WALG_ENV_EOF'\n{}\nWALG_ENV_EOF\n\
-                 chown postgres:postgres /var/lib/postgresql/walg.env && \
-                 chmod 0600 /var/lib/postgresql/walg.env",
-                env_body
-            ),
-        ];
-
-        // Run as root because the file may not exist yet and chown
-        // requires it. The file ends up owned by postgres regardless.
-        let (exit_code, _stdout, stderr) = self.exec_in_member(member, cmd, None).await?;
+        // As postgres, whose home directory it is: the archiver and the backup
+        // read it as that user, and a lock file of root would shut them out.
+        let (exit_code, _stdout, stderr) = self
+            .exec_in_member_with_env(
+                member,
+                vec![
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    write_walg_env_script(WALG_ENV_PATH),
+                ],
+                Some("postgres"),
+                std::collections::HashMap::from([(WALG_ENV_VAR.to_string(), env_lines.join("\n"))]),
+            )
+            .await?;
         if exit_code != 0 {
             return Err(ExternalServiceError::InternalError {
                 reason: format!(
@@ -656,6 +673,85 @@ impl ExternalServiceManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Start the script that writes `contents`, as a member's shell runs it.
+    fn write(path: &std::path::Path, contents: &str) -> std::process::Child {
+        std::process::Command::new("sh")
+            .arg("-c")
+            .arg(write_walg_env_script(path.to_str().unwrap()))
+            .env(WALG_ENV_VAR, contents)
+            .spawn()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_member_gets_a_complete_walg_env_only_its_owner_can_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // A space and a quote, which the script must escape.
+        let path = dir.path().join("pg data's").join("walg.env");
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        // What an interrupted write left behind.
+        std::fs::write(path.with_extension("env.tmp"), "half").unwrap();
+        let mut key = credentials();
+        for secret in ["first'secret", "second"] {
+            key.secret_key = secret.to_string();
+            let env = build_walg_env(&key, "s3://backups/ha/walg", None)
+                .unwrap()
+                .join("\n");
+            assert!(write(&path, &env).wait().unwrap().success());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{env}\n"));
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let mut left: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["walg.env", "walg.env.lock"]);
+    }
+
+    /// Needs `flock` (util-linux), as in the PostgreSQL images; skips where it
+    /// is missing.
+    #[test]
+    fn a_member_write_waits_for_a_renewal_of_the_key() {
+        if std::process::Command::new("flock")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            eprintln!("skipping: flock is not installed here");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("walg.env");
+        std::fs::write(&path, "old\n").unwrap();
+        let renewal = std::fs::File::create(dir.path().join("walg.env.lock")).unwrap();
+        renewal.lock().unwrap();
+
+        let mut writer = write(&path, "new");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(writer.try_wait().unwrap().is_none(), "it did not wait");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old\n");
+
+        renewal.unlock().unwrap();
+        assert!(writer.wait().unwrap().success());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\n");
+    }
+
+    fn credentials() -> crate::S3Credentials {
+        crate::S3Credentials {
+            access_key_id: "key".to_string(),
+            secret_key: "secret".to_string(),
+            session_token: Some("token".to_string()),
+            region: "us-east-1".to_string(),
+            endpoint: None,
+            bucket_name: "backups".to_string(),
+            bucket_path: String::new(),
+            force_path_style: true,
+        }
+    }
 
     fn worker_destination() -> crate::remote_service_client::WorkerS3Destination {
         crate::remote_service_client::WorkerS3Destination {
