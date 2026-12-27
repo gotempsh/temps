@@ -95710,7 +95710,8 @@
           "reencrypting",
           "incomplete",
           "data_keys",
-          "keys_gone"
+          "keys_gone",
+          "keys_damaged"
         ],
         "type": "string"
       },
