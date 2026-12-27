@@ -24,6 +24,9 @@
 //! check binds it, would answer too.
 
 use std::any::Any;
+use std::net::TcpListener;
+#[cfg(unix)]
+use std::os::fd::IntoRawFd;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
@@ -113,6 +116,9 @@ pub struct ExitOnPanic<S> {
     inner: S,
     on_panic: OnPanic,
     bound: ListenersBound,
+    /// A listener this process has bound already, and the address the service
+    /// is configured with for it.
+    held: Option<(String, TcpListener)>,
 }
 
 impl<S: ServiceWithDependents> ExitOnPanic<S> {
@@ -128,7 +134,18 @@ impl<S: ServiceWithDependents> ExitOnPanic<S> {
             inner,
             on_panic,
             bound,
+            held: None,
         }
+    }
+
+    /// Serve `address` on `listener`, which must not block, instead of
+    /// binding it at the start. It goes into Pingora's listen table, where a
+    /// socket from a graceful upgrade is too, so the port is never free
+    /// between choosing it and accepting on it. `address` is the text the
+    /// service was given for this listener.
+    pub fn holding(mut self, address: String, listener: TcpListener) -> Self {
+        self.held = Some((address, listener));
+        self
     }
 }
 
@@ -166,6 +183,19 @@ impl<S: ServiceWithDependents> ServiceWithDependents for ExitOnPanic<S> {
         listeners_per_fd: usize,
         ready_notifier: ServiceReadyNotifier,
     ) {
+        // Without a listen table the socket is closed here, and Pingora binds
+        // the address itself.
+        let held = self.held.take();
+        #[cfg(unix)]
+        if let (Some((address, listener)), Some(fds)) = (held, &fds) {
+            let mut table = fds.lock();
+            if table.get(&address).is_none() {
+                // The table owns the descriptor from here on.
+                table.add(address, listener.into_raw_fd());
+            }
+        }
+        #[cfg(not(unix))]
+        drop(held);
         // Runs beside the service, which binds its listeners first thing.
         #[cfg(unix)]
         let watcher = match (&fds, self.inner.listen_addresses()) {
@@ -397,6 +427,61 @@ mod tests {
             "another program's socket must not count as the proxy's"
         );
         drop(held);
+    }
+
+    /// A port that was bound when it was chosen stays this process's until it
+    /// stops: whatever else on the machine wants it (a second server, a worker
+    /// agent) is refused before the service starts and while it runs, and a
+    /// visitor who came in between is served.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_held_listener_is_served_and_never_let_go() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let (service, bound, calls) = pingora_service::on(&address);
+        let mut service = service.holding(address.clone(), listener);
+
+        let refused = |when: &str| {
+            let error = std::net::TcpListener::bind(&address).expect_err(when);
+            assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse, "{when}");
+        };
+        refused("before the service starts");
+        let mut early = tokio::net::TcpStream::connect(&address).await.unwrap();
+
+        let (shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+        let (ready_tx, _ready) = tokio::sync::watch::channel(false);
+        let fds = pingora_service::fds();
+        let table = Arc::clone(&fds);
+        let running = tokio::spawn(async move {
+            service
+                .start_service(Some(fds), shutdown, 1, ServiceReadyNotifier::new(ready_tx))
+                .await;
+        });
+        assert!(bound.wait(Duration::from_secs(10)).await);
+        refused("while the service runs");
+        assert!(
+            table.lock().get(&address).is_some(),
+            "a graceful upgrade hands over what is in the table"
+        );
+
+        // `NoApp` ends every connection it accepts.
+        let mut late = tokio::net::TcpStream::connect(&address).await.unwrap();
+        for connection in [&mut early, &mut late] {
+            let read = tokio::time::timeout(Duration::from_secs(10), connection.read(&mut [0; 1]))
+                .await
+                .expect("the service accepts on the socket it was given");
+            assert_eq!(read.unwrap(), 0);
+        }
+
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), running)
+            .await
+            .expect("the service ends on shutdown")
+            .unwrap();
+        assert!(calls.lock().unwrap().is_empty());
     }
 
     /// A port Pingora binds itself is reported bound, and the service still
