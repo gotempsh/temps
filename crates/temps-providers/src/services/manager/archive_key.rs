@@ -20,23 +20,14 @@ const WALG_ENV_PATH: &str = "/var/lib/postgresql/walg.env";
 
 impl ExternalServiceManager {
     /// Put the key of `s3` in the `walg.env` of every running PostgreSQL on
-    /// this server that archives to its bucket. Returns how many were changed.
+    /// this server that archives to it. Returns how many were changed.
     /// One that fails is logged and keeps its key until the next renewal; the
     /// others go on. O(PostgreSQL services), one exec per container.
     pub async fn renew_local_archive_keys(
         &self,
         s3: &crate::S3Credentials,
     ) -> Result<usize, ExternalServiceError> {
-        let services = external_services::Entity::find()
-            .filter(external_services::Column::ServiceType.is_in([
-                "postgres",
-                "postgresql",
-                "timescale",
-                "timescaledb",
-            ]))
-            .filter(external_services::Column::Status.eq("running"))
-            .all(self.db.as_ref())
-            .await?;
+        let services = running_postgres().all(self.db.as_ref()).await?;
         if services.is_empty() {
             return Ok(0);
         }
@@ -46,23 +37,19 @@ impl ExternalServiceManager {
         };
         let mut renewed = 0;
         for service in services {
-            let containers = match self.resolve_member_containers(&service).await {
+            let containers = match self.local_archiving_containers(&service).await {
                 Ok(containers) => containers,
                 Err(error) => {
                     warn!(service_id = service.id, %error, "could not find the containers of a PostgreSQL service to renew its WAL archiving key");
                     continue;
                 }
             };
-            for container in containers
-                .iter()
-                .filter(|c| c.node_id.unwrap_or(0) == 0 && !is_role_monitor(&c.role))
-            {
-                let name = &container.container_name;
+            for name in &containers {
                 match replace_walg_env_key(&docker, name, WALG_ENV_PATH, s3).await {
                     Ok(WalgEnvKey::Replaced) => renewed += 1,
                     Ok(
                         WalgEnvKey::NotArchiving
-                        | WalgEnvKey::OtherBucket
+                        | WalgEnvKey::OtherDestination
                         | WalgEnvKey::ChangedMeanwhile,
                     ) => {}
                     Err(error) => warn!(
@@ -77,19 +64,87 @@ impl ExternalServiceManager {
         }
         Ok(renewed)
     }
+
+    /// The containers of `service` that hold data on this server. The source's
+    /// key reaches every database that archives there, so it never goes to a
+    /// worker node, and a monitor archives nothing.
+    async fn local_archiving_containers(
+        &self,
+        service: &external_services::Model,
+    ) -> Result<Vec<String>, ExternalServiceError> {
+        Ok(self
+            .resolve_member_containers(service)
+            .await?
+            .into_iter()
+            .filter(|member| member.worker().is_none() && !is_role_monitor(&member.role))
+            .map(|member| member.container_name)
+            .collect())
+    }
+}
+
+fn running_postgres() -> sea_orm::Select<external_services::Entity> {
+    external_services::Entity::find()
+        .filter(external_services::Column::ServiceType.is_in([
+            "postgres",
+            "postgresql",
+            "timescale",
+            "timescaledb",
+        ]))
+        .filter(external_services::Column::Status.eq("running"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sea_orm::{DatabaseBackend, MockDatabase};
+    use sea_orm::{DatabaseBackend, MockDatabase, QueryTrait};
     use std::sync::Arc;
+    use temps_entities::service_members;
+
+    #[test]
+    fn only_running_postgres_services_are_looked_at() {
+        let sql = running_postgres()
+            .build(DatabaseBackend::Postgres)
+            .to_string();
+        assert!(
+            sql.contains("IN ('postgres', 'postgresql', 'timescale', 'timescaledb')"),
+            "{sql}"
+        );
+        assert!(sql.contains(r#""status" = 'running'"#), "{sql}");
+    }
+
+    fn member(id: i32, role: &str, node_id: Option<i32>) -> service_members::Model {
+        let now = chrono::Utc::now();
+        service_members::Model {
+            id,
+            service_id: 1,
+            node_id,
+            role: role.to_string(),
+            container_id: None,
+            container_name: format!("pg-{id}"),
+            hostname: None,
+            port: None,
+            compute_ip: None,
+            status: "running".to_string(),
+            ordinal: id,
+            config: None,
+            provisioning_step: None,
+            provisioning_error: None,
+            monitor_dropped_at: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
 
     #[tokio::test]
-    async fn only_running_postgres_services_are_looked_at() {
+    async fn the_key_only_goes_to_the_data_members_on_this_server() {
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results([Vec::<external_services::Model>::new()])
+                .append_query_results([vec![
+                    member(1, "monitor", None),
+                    member(2, "primary", None),
+                    member(3, "replica", Some(0)),
+                    member(4, "replica", Some(7)),
+                ]])
                 .into_connection(),
         );
         let encryption =
@@ -101,17 +156,11 @@ mod tests {
             bollard::API_DEFAULT_VERSION,
         )
         .expect("a client that is never used");
-        let manager = ExternalServiceManager::new(db.clone(), encryption, Arc::new(docker), dns);
-        let s3 = crate::S3Credentials {
-            access_key_id: "id".to_string(),
-            secret_key: "secret".to_string(),
-            session_token: None,
-            region: "auto".to_string(),
-            endpoint: None,
-            bucket_name: "backups".to_string(),
-            bucket_path: String::new(),
-            force_path_style: false,
-        };
-        assert_eq!(manager.renew_local_archive_keys(&s3).await.expect("ok"), 0);
+        let manager = ExternalServiceManager::new(db, encryption, Arc::new(docker), dns);
+        let mut service = super::super::backup_support::tests::repoint_test_service(1, "postgres");
+        service.topology = "cluster".to_string();
+
+        let containers = manager.local_archiving_containers(&service).await;
+        assert_eq!(containers.expect("members"), ["pg-2", "pg-3"]);
     }
 }

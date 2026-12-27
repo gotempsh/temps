@@ -8,8 +8,8 @@
 //! Temps renews, that copy has to follow it, or archiving fails once the old
 //! key expires and PostgreSQL keeps all WAL until the disk is full.
 //!
-//! The file itself says where it archives, so a `walg.env` for another bucket
-//! is left alone, and one that does not exist is never created: a refresh
+//! The file itself says where it archives, so a `walg.env` for another store
+//! or bucket is left alone, and one that does not exist is never created: a refresh
 //! never turns archiving on or moves it.
 
 use std::time::Duration;
@@ -30,15 +30,15 @@ pub enum WalgEnvKey {
     Replaced,
     /// There is no `walg.env`: archiving is not set up here.
     NotArchiving,
-    /// `walg.env` archives to another bucket, with another key.
-    OtherBucket,
+    /// `walg.env` archives somewhere else, with another key.
+    OtherDestination,
     /// Somebody else, normally a base backup, was writing it at the same time.
     /// What they wrote has a current key too.
     ChangedMeanwhile,
 }
 
 /// Put the key of `s3` in the `walg.env` at `path` in `container`, if that file
-/// archives to the bucket of `s3`. The prefix, endpoint and every other line
+/// archives to the endpoint and bucket of `s3`. The prefix, endpoint and every other line
 /// stay as they are. No restart or reload is needed: `archive_command` reads
 /// the file for every segment.
 pub async fn replace_walg_env_key(
@@ -54,13 +54,15 @@ pub async fn replace_walg_env_key(
         )
     };
     let lines = key_lines(s3).map_err(failed)?;
+    // As a backup writes it, which for a store on this host is not as stored.
+    let endpoint = s3.resolve_endpoint_for_container(docker, container).await;
     let result = run_exec_as(
         docker,
         container,
         vec![
             "sh".to_string(),
             "-c".to_string(),
-            replace_key_script(path, &s3.bucket_name),
+            replace_key_script(path, s3, endpoint.as_deref()),
         ],
         Some(vec![format!("{KEY_LINES_VAR}={lines}")]),
         Duration::from_secs(60),
@@ -72,7 +74,7 @@ pub async fn replace_walg_env_key(
     match result.output.trim().lines().next_back().unwrap_or_default() {
         "replaced" => Ok(WalgEnvKey::Replaced),
         "absent" => Ok(WalgEnvKey::NotArchiving),
-        "other-bucket" => Ok(WalgEnvKey::OtherBucket),
+        "elsewhere" => Ok(WalgEnvKey::OtherDestination),
         "changed" => Ok(WalgEnvKey::ChangedMeanwhile),
         other => Err(failed(format!("unexpected answer {other:?}"))),
     }
@@ -100,20 +102,31 @@ fn key_lines(s3: &S3Credentials) -> Result<String, String> {
 
 /// Shell that swaps the key lines and prints which [`WalgEnvKey`] it was. It
 /// takes the same lock as the writer of a standalone service's `walg.env`,
-/// waiting in a loop because BusyBox has no `flock -w`. It
-/// reads the prefix without running the file and renames a complete new file
-/// over the old one, or leaves it as it was.
-fn replace_key_script(path: &str, bucket: &str) -> String {
+/// waiting in a loop because BusyBox has no `flock -w`. It reads where the file
+/// archives to without running it, and renames a complete new file over the old
+/// one, or leaves it as it was. The scheme of the endpoint is not compared: files
+/// from before endpoints were normalized have none.
+fn replace_key_script(path: &str, s3: &S3Credentials, endpoint: Option<&str>) -> String {
     let env = shell_escape(path);
-    let bucket = shell_escape(&format!("s3://{bucket}/"));
+    // Not the path of the source too: not every backup puts it in the prefix.
+    let base = shell_escape(&format!("s3://{}/", s3.bucket_name));
+    let endpoint = endpoint.unwrap_or_default();
+    let store = shell_escape(
+        endpoint
+            .split_once("://")
+            .map_or(endpoint, |(_, store)| store)
+            .trim_end_matches('/'),
+    );
     format!(
         "umask 077; env={env}; [ -f \"$env\" ] || {{ echo absent; exit 0; }}; \
          exec 9>>\"$env.lock\" || exit 1; \
          if command -v flock >/dev/null 2>&1; then n=0; until flock -n 9; do \
          n=$((n+1)); [ $n -lt 30 ] || exit 4; sleep 1; done; fi; \
          before=$(cksum < \"$env\") || exit 1; \
-         prefix=$(sed -n \"s/^export WALG_S3_PREFIX=//p\" \"$env\" | tr -d \"'\"); \
-         case \"$prefix\" in {bucket}*) ;; *) echo other-bucket; exit 0;; esac; \
+         value() {{ sed -n \"s/^export $1=//p\" \"$env\" | tr -d \"'\"; }}; \
+         case \"$(value WALG_S3_PREFIX)\" in {base}*) ;; *) echo elsewhere; exit 0;; esac; \
+         store=$(value AWS_ENDPOINT | sed 's|^[a-z]*://||; s|/*$||'); \
+         [ \"$store\" = {store} ] || {{ echo elsewhere; exit 0; }}; \
          tmp=\"$env.key.$$\"; \
          if grep -vE '^export AWS_(ACCESS_KEY_ID|SECRET_ACCESS_KEY|SESSION_TOKEN)=' \"$env\" > \"$tmp\" \
          && printf '%s\\n' \"${KEY_LINES_VAR}\" >> \"$tmp\" && chmod 600 \"$tmp\"; then \
@@ -149,7 +162,11 @@ mod tests {
         }
         let output = std::process::Command::new("sh")
             .arg("-c")
-            .arg(replace_key_script(path.to_str().unwrap(), &s3.bucket_name))
+            .arg(replace_key_script(
+                path.to_str().unwrap(),
+                s3,
+                s3.endpoint.as_deref(),
+            ))
             .env(KEY_LINES_VAR, key_lines(s3).unwrap())
             .output()
             .unwrap();
@@ -173,7 +190,7 @@ mod tests {
         export AWS_SECRET_ACCESS_KEY='old-secret'\n\
         export AWS_REGION='auto'\n\
         export AWS_SESSION_TOKEN='old-token'\n\
-        export AWS_ENDPOINT='http://store:9000'\n\
+        export AWS_ENDPOINT='https://s3.example.test'\n\
         export AWS_S3_FORCE_PATH_STYLE='true'\n";
 
     #[test]
@@ -185,7 +202,7 @@ mod tests {
             "# temps-walg-attempt 1\n\
              export WALG_S3_PREFIX='s3://backups/base/walg'\n\
              export AWS_REGION='auto'\n\
-             export AWS_ENDPOINT='http://store:9000'\n\
+             export AWS_ENDPOINT='https://s3.example.test'\n\
              export AWS_S3_FORCE_PATH_STYLE='true'\n\
              export AWS_ACCESS_KEY_ID='new-id'\n\
              export AWS_SECRET_ACCESS_KEY='new'\\''secret'\n\
@@ -204,14 +221,17 @@ mod tests {
     }
 
     #[test]
-    fn a_file_for_another_bucket_or_none_at_all_is_left_alone() {
+    fn a_file_for_another_destination_or_none_at_all_is_left_alone() {
         for other in [
+            // The same bucket name on another store.
+            OLD.replace("https://s3.example.test", "http://minio:9000"),
+            OLD.replace("export AWS_ENDPOINT='https://s3.example.test'\n", ""),
             OLD.replace("s3://backups/", "s3://backups-old/"),
             OLD.replace("s3://backups/", "s3://elsewhere/"),
             "export AWS_ACCESS_KEY_ID='old-id'\n".to_string(),
         ] {
             let (answer, after, left) = run(Some(&other), &s3(None));
-            assert_eq!(answer, "other-bucket");
+            assert_eq!(answer, "elsewhere", "{other}");
             assert_eq!(after.as_deref(), Some(other.as_str()));
             assert_eq!(left, ["walg.env"]);
         }
@@ -219,6 +239,17 @@ mod tests {
         assert_eq!(answer, "absent");
         assert_eq!(after, None);
         assert!(left.is_empty());
+    }
+
+    #[test]
+    fn the_destination_is_recognised_however_a_backup_wrote_it() {
+        for same in [
+            OLD.replace("https://s3.example.test", "s3.example.test/"),
+            // Without the path of the source.
+            OLD.replace("/base/walg", "/external_services/postgres/db/walg"),
+        ] {
+            assert_eq!(run(Some(&same), &s3(None)).0, "replaced", "{same}");
+        }
     }
 
     #[test]

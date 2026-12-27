@@ -2616,7 +2616,14 @@ mod tests {
     }
 
     fn test_cloud_service(db: Arc<sea_orm::DatabaseConnection>) -> CloudService {
-        let temp = tempfile::tempdir().expect("cloud-link state dir");
+        test_cloud_service_in(&tempfile::tempdir().expect("cloud-link state dir"), db)
+    }
+
+    /// The service over the link state kept in `temp`.
+    fn test_cloud_service_in(
+        temp: &tempfile::TempDir,
+        db: Arc<sea_orm::DatabaseConnection>,
+    ) -> CloudService {
         let link = Arc::new(CloudLink::load_for_loopback_development(
             temp.path().to_path_buf(),
             "test-agent",
@@ -2786,6 +2793,73 @@ mod tests {
         // Without a managed source there is nothing to renew.
         service.renew_archive_keys().await;
 
+        assert_eq!(*provisioner.0.lock().unwrap(), [7]);
+    }
+
+    /// The whole way: the loop's first tick, soon after startup, fetches a new
+    /// key from Cloud, stores it and renews the copies.
+    #[tokio::test]
+    async fn the_first_rotation_after_startup_renews_the_archiving_copies() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a local port");
+        let backend = format!("http://{}/", listener.local_addr().expect("its address"));
+        let cloud = axum::Router::new().route(
+            "/v1/backups/managed/capability",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "configured": true,
+                    "endpoint": "https://example.r2.cloudflarestorage.com",
+                    "region": "auto",
+                    "bucket_name": "bucket",
+                    "bucket_path": "tenant",
+                    "access_key_id": "new-id",
+                    "secret_key": "new-secret",
+                    "session_token": "new-token",
+                }))
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, cloud).await });
+        let temp = tempfile::tempdir().expect("cloud-link state dir");
+        let state_dir = temp.path().join("cloud-link");
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+        let state = serde_json::json!({
+            "instance_id": uuid::Uuid::new_v4(),
+            "base_url": backend,
+            "allow_loopback_development": true,
+            "token": "test-link-token",
+            "tenant_id": null,
+            "account_email": null,
+        });
+        std::fs::write(state_dir.join("state.json"), state.to_string()).expect("state file");
+        // Looked up, updated, then looked up again to renew the copies.
+        let rows = || vec![managed_row(7, "bucket")];
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([rows(), rows(), rows()])
+                .into_connection(),
+        );
+        let service = Arc::new(test_cloud_service_in(&temp, db));
+        service.link().set_managed_backup_destination(true);
+        let provisioner = Arc::new(RecordingProvisioner::default());
+        service.set_schedule_provisioner(provisioner.clone());
+
+        let (_cancel, cancelled) = tokio::sync::watch::channel(false);
+        tokio::time::pause();
+        let rotation = tokio::spawn(crate::backup_credential_rotation::run(
+            service.clone(),
+            cancelled,
+        ));
+        tokio::task::yield_now().await;
+        tokio::time::advance(std::time::Duration::from_secs(3 * 60)).await;
+        tokio::time::resume();
+        for _ in 0..100 {
+            if !provisioner.0.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        rotation.abort();
         assert_eq!(*provisioner.0.lock().unwrap(), [7]);
     }
 
