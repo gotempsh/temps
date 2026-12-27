@@ -4595,6 +4595,25 @@ async fn reuse_failure_preserves_existing_cancellation() -> Result<(), Box<dyn s
         .to_string()
         .contains("terminal state 'cancelled' was preserved"));
 
+    // An image refused after the cancellation does not hide it.
+    let error = service
+        .end_failed_reuse(
+            deployment.id,
+            "Rollback artifact reuse failed",
+            DeploymentError::ImageRefused {
+                deployment_id: deployment.id,
+                reason: "it is not signed".to_string(),
+            },
+        )
+        .await
+        .to_string();
+    for part in [
+        "it is not signed",
+        "terminal state 'cancelled' was preserved: cancelled by user",
+    ] {
+        assert!(error.contains(part), "{error}");
+    }
+
     let persisted = deployments::Entity::find_by_id(deployment.id)
         .one(db.as_ref())
         .await?
