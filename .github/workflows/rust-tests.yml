@@ -327,6 +327,9 @@ jobs:
       - name: Test release binary signing
         run: python3 .github/scripts/test_sign_release_binaries.py
 
+      - name: Test the check for wrong addresses in the Linux ARM64 binary
+        run: python3 .github/scripts/test_check_arm64_got_relaxation.py
+
       - name: Test installer release lookup and channel selection
         run: python3 .github/scripts/test_install_release_lookup.py
 
