@@ -554,10 +554,16 @@ async fn load_cloud_link(
         .map_err(|error| anyhow::anyhow!("Could not load stateless Cloud link state: {error}"));
     }
 
+    let key_is_recorded = temps_config::installation_key_is_recorded(db.as_ref(), &encryption)
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!("Could not read whether the encryption key is recorded: {error}")
+        })?;
     Ok(Arc::new(temps_cloud_client::CloudLink::load_encrypted(
         data_dir.to_path_buf(),
         env!("CARGO_PKG_VERSION"),
         encryption,
+        key_is_recorded,
     )))
 }
 

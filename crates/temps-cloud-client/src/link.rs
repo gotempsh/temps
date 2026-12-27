@@ -407,6 +407,10 @@ pub struct CloudLink {
     telemetry_fallback_pending: AtomicBool,
 }
 
+fn state_path(data_dir: &std::path::Path) -> PathBuf {
+    data_dir.join("cloud-link").join("state.json")
+}
+
 impl CloudLink {
     /// Load from disk. An unlinked or absent state is a normal outcome, not an
     /// error — most instances never connect anything.
@@ -414,12 +418,33 @@ impl CloudLink {
         Self::load_inner(data_dir, agent_version, false, None)
     }
 
+    /// `encrypt_plain_text`: whether a state file from before the encryption is
+    /// encrypted now. While the encryption key is not known to be the
+    /// installation's own it stays as it is, also when Temps saves it: it can be
+    /// read now, and could not once the right key is back.
     pub fn load_encrypted(
         data_dir: PathBuf,
         agent_version: impl Into<String>,
         encryption: Arc<temps_core::EncryptionService>,
+        encrypt_plain_text: bool,
     ) -> Self {
-        Self::load_inner(data_dir, agent_version, false, Some(encryption))
+        let encryption = Self::unless_plain(&data_dir, encryption, encrypt_plain_text);
+        Self::load_inner(data_dir, agent_version, false, encryption)
+    }
+
+    fn unless_plain(
+        data_dir: &std::path::Path,
+        encryption: Arc<temps_core::EncryptionService>,
+        encrypt_plain_text: bool,
+    ) -> Option<Arc<temps_core::EncryptionService>> {
+        if !encrypt_plain_text && EnrollmentState::is_plain_text(&state_path(data_dir)) {
+            tracing::warn!(
+                "The Cloud link state stays in plain text: this server's encryption key was not \
+                 seen to open what is already encrypted in the database"
+            );
+            return None;
+        }
+        Some(encryption)
     }
 
     /// Load Cloud credentials from PostgreSQL for a replaceable stateless
@@ -444,7 +469,7 @@ impl CloudLink {
                 operation: "load stateless Cloud link state",
                 reason: error.to_string(),
             })?;
-        let state_path = data_dir.join("cloud-link").join("state.json");
+        let state_path = state_path(&data_dir);
         let database_state_missing = row.is_none();
         let state = match row {
             Some(row) => {
@@ -544,8 +569,10 @@ impl CloudLink {
         data_dir: PathBuf,
         agent_version: impl Into<String>,
         encryption: Arc<temps_core::EncryptionService>,
+        encrypt_plain_text: bool,
     ) -> Self {
-        Self::load_inner(data_dir, agent_version, true, Some(encryption))
+        let encryption = Self::unless_plain(&data_dir, encryption, encrypt_plain_text);
+        Self::load_inner(data_dir, agent_version, true, encryption)
     }
 
     fn load_inner(
@@ -556,7 +583,7 @@ impl CloudLink {
     ) -> Self {
         // Credentials live in their own directory; state hardening must never
         // chmod an operator's shared TEMPS_DATA_DIR.
-        let state_path = data_dir.join("cloud-link").join("state.json");
+        let state_path = state_path(&data_dir);
         let loaded = encryption.as_ref().map_or_else(
             || EnrollmentState::load(&state_path),
             |encryption| EnrollmentState::load_encrypted(&state_path, encryption),
@@ -2627,14 +2654,19 @@ mod unreadable_state_tests {
             directory.path().to_path_buf(),
             "test-agent",
             encryption.clone(),
+            true,
         );
         first
             .configure(BackendUrl::loopback_development("http://127.0.0.1:19202").unwrap())
             .unwrap();
         drop(first);
 
-        let restarted =
-            CloudLink::load_encrypted(directory.path().to_path_buf(), "test-agent", encryption);
+        let restarted = CloudLink::load_encrypted(
+            directory.path().to_path_buf(),
+            "test-agent",
+            encryption,
+            true,
+        );
         assert!(restarted.allows_loopback_development());
         assert!(restarted.parse_backend("http://127.0.0.1:19202").is_ok());
         assert!(matches!(
@@ -2642,6 +2674,41 @@ mod unreadable_state_tests {
             LinkStatus::AwaitingEnrollment { base_url }
                 if base_url == "http://127.0.0.1:19202/"
         ));
+    }
+
+    /// The wrong key file, and then the right one back: a link from before the
+    /// encryption works all the time and is encrypted with the right key only.
+    #[test]
+    fn a_plain_link_is_encrypted_only_once_the_key_is_known_to_fit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = state_path(directory.path());
+        let mut state = EnrollmentState::new("https://cloud.test");
+        state.token = Some("inst_before_encryption".into());
+        state.save(&path).unwrap();
+        let load = |key: &str, key_is_recorded: bool| {
+            CloudLink::load_encrypted(
+                directory.path().to_path_buf(),
+                "test-agent",
+                Arc::new(temps_core::EncryptionService::new_from_password(key)),
+                key_is_recorded,
+            )
+        };
+        let raw = || std::fs::read_to_string(&path).unwrap();
+
+        let link = load("wrong", false);
+        assert!(!matches!(link.status(), LinkStatus::StateUnreadable { .. }));
+        assert!(raw().contains("inst_before_encryption"));
+
+        let link = load("right", true);
+        assert!(!matches!(link.status(), LinkStatus::StateUnreadable { .. }));
+        assert!(!raw().contains("inst_before_encryption"));
+
+        // An encrypted one is opened with either answer, and never replaced.
+        let encrypted = raw();
+        let link = load("right", false);
+        assert!(!matches!(link.status(), LinkStatus::StateUnreadable { .. }));
+        load("wrong", false);
+        assert_eq!(raw(), encrypted);
     }
 
     #[tokio::test]
@@ -2690,6 +2757,7 @@ mod unreadable_state_tests {
             directory.path().to_path_buf(),
             "test-agent",
             wrong_encryption,
+            true,
         );
 
         assert!(matches!(link.status(), LinkStatus::StateUnreadable { .. }));

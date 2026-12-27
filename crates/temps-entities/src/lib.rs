@@ -128,6 +128,7 @@ pub mod emails;
 pub mod encryption_data_key_wraps;
 pub mod encryption_data_keys;
 pub mod encryption_installation;
+pub mod encryption_key_doubts;
 pub mod encryption_progress;
 pub mod encryption_start_backups;
 pub mod env_var_environments;

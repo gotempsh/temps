@@ -60,6 +60,16 @@ impl TempsPlugin for CloudPlugin {
                     error: error.to_string(),
                 }
             })?;
+            // The start judged the key before any plugin was registered.
+            let key_is_recorded =
+                temps_config::installation_key_is_recorded(db.as_ref(), &encryption)
+                    .await
+                    .map_err(|error| PluginError::PluginRegistrationFailed {
+                        plugin_name: "cloud".to_string(),
+                        error: format!(
+                            "could not read whether the encryption key is recorded: {error}"
+                        ),
+                    })?;
             let link = if stateless {
                 Arc::new(
                     CloudLink::load_encrypted_postgres(
@@ -85,12 +95,14 @@ impl TempsPlugin for CloudPlugin {
                     self.data_dir.clone(),
                     self.agent_version.clone(),
                     encryption.clone(),
+                    key_is_recorded,
                 ))
             } else {
                 Arc::new(CloudLink::load_encrypted(
                     self.data_dir.clone(),
                     self.agent_version.clone(),
                     encryption.clone(),
+                    key_is_recorded,
                 ))
             };
             let service = Arc::new(CloudService::new(

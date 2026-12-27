@@ -67,6 +67,9 @@ const RELEASE_TIMEOUT: Duration = Duration::from_secs(30);
 /// the released listeners.
 const SERVING_DEADLINE: Duration = Duration::from_secs(90);
 
+/// How long everything held back waits for the writes that come before it.
+const FIRST_WRITES_DEADLINE: Duration = Duration::from_secs(30);
+
 /// How long the successor waits to be released before giving up and exiting,
 /// so a predecessor that died mid-handoff does not leave a process holding
 /// the public sockets and nothing else forever.
@@ -721,13 +724,18 @@ where
 ///
 /// Returns when the predecessor has gone, so the caller can refresh what the
 /// predecessor wrote about the attempt.
-pub(crate) async fn run_successor<F>(
+///
+/// `first_writes` runs once the predecessor stopped writing and before anything
+/// held back does.
+pub(crate) async fn run_successor<W, F>(
     paths: &HandoffPaths,
     gates: &HandoffGates,
     at_the_socket: std::sync::Arc<tokio::sync::Notify>,
+    first_writes: W,
     serving: F,
 ) -> Result<(), String>
 where
+    W: std::future::Future<Output = ()>,
     F: std::future::Future<Output = ()>,
 {
     let mut channel = tokio::time::timeout(
@@ -779,6 +787,15 @@ where
         }
     }
 
+    if tokio::time::timeout(FIRST_WRITES_DEADLINE, first_writes)
+        .await
+        .is_err()
+    {
+        warn!(
+            timeout_secs = FIRST_WRITES_DEADLINE.as_secs(),
+            "The first writes of this process did not finish in time; starting the rest anyway"
+        );
+    }
     info!("The previous version released its listeners; starting this process's own");
     gates.start.fire();
 

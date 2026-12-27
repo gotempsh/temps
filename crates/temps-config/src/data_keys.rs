@@ -26,7 +26,8 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::installation_key_check::{try_installation_key, KeyEvidence};
+use crate::installation_key_check::{judge, KeyEvidence};
+use crate::installation_key_doubt;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction, DbErr,
     EntityTrait, FromQueryResult, QueryFilter, QuerySelect, Set, Statement, TransactionTrait,
@@ -268,9 +269,12 @@ impl DataKeys {
     /// Values Temps derives then survive a new installation key. Only the
     /// control plane does this, after its migrations.
     ///
-    /// A key that opens none of the stored secrets is not this installation's,
-    /// and is not recorded: the process goes on as it would have before data
-    /// keys, and a later start records the right one.
+    /// This is where the key is judged, once per start and before the start
+    /// writes anything. One that does not open the stored secrets is not this
+    /// installation's, and is not recorded: the process goes on without
+    /// encrypting anything stored on its own
+    /// ([`crate::installation_key_doubt`]), and a later start records the right
+    /// one.
     ///
     /// An installation that has no encrypted value yet uses data keys from the
     /// start. Any other goes on with the installation key until an
@@ -282,20 +286,24 @@ impl DataKeys {
             return Ok(());
         }
         refuse_unasked_move(self.db.as_ref(), self.provider.as_ref()).await?;
-        let evidence = try_installation_key(self.db.as_ref(), &self.encryption)
+        let judgement = judge(self.db.as_ref(), &self.encryption)
             .await
             .map_err(database("checking the encryption key before storing"))?;
-        match evidence {
+        match &judgement.evidence {
             KeyEvidence::NothingStored | KeyEvidence::Opens => {}
-            KeyEvidence::OpensNone { columns } => {
-                warn!(
+            KeyEvidence::OpensNone { columns, .. } | KeyEvidence::OpensTooFew { columns, .. } => {
+                installation_key_doubt::note(self.db.as_ref(), &self.encryption, &judgement)
+                    .await
+                    .map_err(database("noting that the encryption key does not fit"))?;
+                error!(
                     key_ref = %self.encryption.local_key_provider().key_ref(),
-                    tried = columns.join(", "),
-                    "This server's encryption key opens none of the secrets in the database, so \
+                    do_not_open = columns.join(", "),
+                    "This server's encryption key does not open the secrets in the database, so \
                      it is probably not the one they were encrypted with. Temps starts, but those \
-                     secrets cannot be read. Put the original encryption_key file back and start \
-                     again. Until a key opens one of them, none is recorded as this \
-                     installation's own"
+                     secrets cannot be read, and until the key fits Temps encrypts nothing stored \
+                     on its own and makes no cluster CA. Put the original encryption_key file \
+                     back and restart. If that key is lost, enter these secrets again or delete \
+                     them"
                 );
                 return Ok(());
             }
@@ -331,6 +339,9 @@ impl DataKeys {
             .map_err(database("reading"))?;
         if stored.is_none() {
             insert(&transaction, keys).await?;
+            installation_key_doubt::clear(&transaction)
+                .await
+                .map_err(database("storing"))?;
         }
         transaction.commit().await.map_err(database("storing"))?;
         if is_new {

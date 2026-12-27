@@ -11,7 +11,7 @@
 //! - the database refuses such a value in the transaction that stores it, for
 //!   every writer and every server: a trigger on each table with sealed values
 //!   ([`guard_tables`], `sealed_value_has_its_key` in
-//!   `m20261227_000001_sealed_value_guard`). The work that seals values again asks
+//!   `m20261227_000005_sealed_value_guard`). The work that seals values again asks
 //!   the same itself, once for each batch ([`keys_are_stored`]);
 //! - each server looks every few seconds whether its keys are still there, each
 //!   with the wrapped form a start needs ([`DataKeys::look_for_keys`]), and seals

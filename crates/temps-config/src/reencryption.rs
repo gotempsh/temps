@@ -53,7 +53,7 @@ use crate::unreadable_values::{accepted, count_accepted, digest};
 
 /// Nothing else may wait long for this job. The other two say that the value
 /// stays the same: the triggers that react to a new value let it pass
-/// (`m20261225_000032`, `m20261226_000002`).
+/// (`m20261225_000032`, `m20261227_000003`).
 pub(crate) const BATCH_SETTINGS: &str =
     "SET LOCAL lock_timeout = '2s'; SET LOCAL statement_timeout = '60s'; \
      SET LOCAL temps.reencryption = 'on'; SET LOCAL temps.env_var_reencryption = 'on'";

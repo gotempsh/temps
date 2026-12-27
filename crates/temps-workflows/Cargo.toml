@@ -14,6 +14,7 @@ authors.workspace = true
 # the proxy, analytics or error tracking (ADR-106 §0).
 temps-core = { path = "../temps-core" }
 temps-authz = { path = "../temps-authz" }
+temps-config = { path = "../temps-config" }
 temps-entities = { path = "../temps-entities" }
 
 # Web framework

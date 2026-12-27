@@ -151,6 +151,10 @@ impl TempsPlugin for ConfigPlugin {
                              (POST /api/settings/cluster-ca/rotate) and enroll the nodes again"
                         );
                     }
+                    // Made at the first start with the right key.
+                    Err(error @ temps_config::cluster_ca::ClusterCaError::KeyDoubted) => {
+                        tracing::error!(%error, "Nodes cannot be enrolled until there is one");
+                    }
                     Err(error) => {
                         return Err(PluginError::PluginRegistrationFailed {
                             plugin_name: self.name().to_string(),
@@ -246,6 +250,10 @@ impl TempsPlugin for ConfigPlugin {
                     sensitive_action_authorizer: sensitive_action_authorizer.clone(),
                 })
             });
+        let encryption_key_state = Arc::new(crate::encryption_key::EncryptionKeyHandlerState {
+            config_service: config_service.clone(),
+            encryption_service: encryption_service.clone(),
+        });
 
         // Create SettingsState
         let settings_state = Arc::new(SettingsState {
@@ -272,6 +280,10 @@ impl TempsPlugin for ConfigPlugin {
                     .with_state(private_ingress_state),
             )
             .merge(crate::outbound::configure_outbound_routes().with_state(outbound_state))
+            .merge(
+                crate::encryption_key::configure_encryption_key_routes()
+                    .with_state(encryption_key_state),
+            )
             .merge(
                 crate::plugin_rules::configure_plugin_rules_routes().with_state(plugin_rules_state),
             );
@@ -310,6 +322,7 @@ impl TempsPlugin for ConfigPlugin {
         doc.merge(crate::onboarding::OnboardingApiDoc::openapi());
         doc.merge(crate::private_ingress::PrivateIngressApiDoc::openapi());
         doc.merge(crate::outbound::OutboundApiDoc::openapi());
+        doc.merge(crate::encryption_key::EncryptionKeyApiDoc::openapi());
         doc.merge(crate::plugin_rules::PluginRulesApiDoc::openapi());
         doc.merge(crate::encryption::EncryptionApiDoc::openapi());
         Some(doc)
@@ -398,6 +411,7 @@ mod tests {
         expected.merge(crate::outbound::OutboundApiDoc::openapi());
         expected.merge(crate::plugin_rules::PluginRulesApiDoc::openapi());
         expected.merge(crate::encryption::EncryptionApiDoc::openapi());
+        expected.merge(crate::encryption_key::EncryptionKeyApiDoc::openapi());
         assert_eq!(
             schema.paths.paths.keys().collect::<Vec<_>>(),
             expected.paths.paths.keys().collect::<Vec<_>>()
@@ -415,6 +429,7 @@ mod tests {
             .paths
             .paths
             .contains_key("/settings/unenforced-rules"));
+        assert!(schema.paths.paths.contains_key("/settings/encryption-key"));
         assert!(schema
             .paths
             .paths
@@ -507,10 +522,13 @@ mod tests {
             updated_at: chrono::Utc::now(),
         };
         let db = MockDatabase::new(DatabaseBackend::Postgres)
-            // `ensure_cluster_ca` first reads settings, then locks and reads
-            // the singleton row inside the initialization transaction. The
-            // final result lets the assertion read what startup persisted.
+            // `ensure_cluster_ca` first reads settings, then asks whether the
+            // encryption key is recorded or doubted, then locks and reads the
+            // singleton row inside the initialization transaction. The final
+            // result lets the assertion read what startup persisted.
             .append_query_results([
+                Vec::<temps_entities::settings::Model>::new(),
+                Vec::<temps_entities::settings::Model>::new(),
                 Vec::<temps_entities::settings::Model>::new(),
                 Vec::<temps_entities::settings::Model>::new(),
                 vec![initialized_row.clone()],

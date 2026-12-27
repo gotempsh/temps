@@ -55,6 +55,13 @@ pub enum EnvVarError {
         reason: String,
     },
 
+    /// Its stored value is plain text, and encrypting it with a key that is not
+    /// known to be the right one would lose it once the right one is back.
+    #[error(
+        "Environment variable '{key}' (id={var_id}) was not made a secret: its value is stored as plain text, and the server's encryption key was not seen to open what is stored in the database. Enter the value again as well, or start the server with its original encryption key"
+    )]
+    KeyNotRecorded { var_id: i32, key: String },
+
     /// `is_secret` is one-way: a row already marked secret cannot be flipped
     /// back to a normal env var. Toggling it off would let a caller leak the
     /// value by reading the next `list` response. The only way back is to
@@ -184,6 +191,25 @@ impl EnvVarService {
     /// Encrypt a value before storing it in the database.
     fn encrypt_value(&self, key: &str, value: &str) -> Result<String, EnvVarError> {
         seal(&self.encryption_service, key, value)
+    }
+
+    /// The stored value of a legacy plaintext row that becomes a secret without
+    /// a new value. It is encrypted so that the secret is unreadable at rest,
+    /// not merely hidden from the API, but only with the installation's own key.
+    async fn encrypt_for_promotion(
+        db: &impl sea_orm::ConnectionTrait,
+        encryption: &EncryptionService,
+        var_id: i32,
+        key: &str,
+        stored_value: &str,
+    ) -> Result<String, EnvVarError> {
+        if !temps_config::installation_key_is_recorded(db, encryption).await? {
+            return Err(EnvVarError::KeyNotRecorded {
+                var_id,
+                key: key.to_string(),
+            });
+        }
+        seal(encryption, key, stored_value)
     }
 
     /// Decrypt a stored value. If `is_encrypted` is false, returns the value as-is
@@ -792,10 +818,15 @@ impl EnvVarService {
                             active_var.secret_suggestion_dismissed_at = Set(None);
                         }
                     } else if promoted_to_secret && !was_encrypted {
-                        // Legacy plaintext row being promoted without a new
-                        // value: encrypt what is already there so the secret is
-                        // unreadable at rest, not merely hidden from the API.
-                        active_var.value = Set(seal(&encryption_service, &key, &stored_value)?);
+                        let ciphertext = Self::encrypt_for_promotion(
+                            txn,
+                            &encryption_service,
+                            var_id,
+                            &key,
+                            &stored_value,
+                        )
+                        .await?;
+                        active_var.value = Set(ciphertext);
                         active_var.is_encrypted = Set(true);
                     }
                     // Only touch the column on an actual promotion. Writing
@@ -2503,6 +2534,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_promoting_a_plain_row_waits_for_the_right_encryption_key() {
+        // The value can be read now. Encrypted with another key than the
+        // installation's, it would be gone once the right key is back.
+        let before =
+            make_env_var_model_full(8, 10, "LEGACY_KEY", "plain_secret_value", false, false);
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![before]])
+            .append_exec_results([checks_locked()])
+            .append_query_results([no_deleted_links()])
+            .append_query_results(vec![Vec::<env_var_environments::Model>::new()])
+            // No key is on record.
+            .append_query_results(vec![Vec::<env_var_environments::Model>::new()])
+            .into_connection();
+        let db = Arc::new(db);
+        let service = EnvVarService::new(db.clone(), make_encryption_service());
+
+        let refused = service
+            .update_environment_variable(
+                10,
+                8,
+                "LEGACY_KEY".to_string(),
+                None,
+                vec![],
+                false,
+                Some(true),
+            )
+            .await
+            .expect_err("the stored value must stay readable");
+        assert!(
+            matches!(refused, EnvVarError::KeyNotRecorded { var_id: 8, .. }),
+            "{refused:?}"
+        );
+        assert!(!refused.to_string().contains("plain_secret_value"));
+
+        drop(service);
+        let log = Arc::try_unwrap(db)
+            .expect("the service released the database")
+            .into_transaction_log();
+        assert!(!format!("{log:?}").contains("UPDATE \\\"env_vars\\\""));
+    }
+
+    #[tokio::test]
     async fn test_promoting_legacy_plaintext_row_encrypts_the_stored_value() {
         // Rows written before encryption was enabled hold plaintext. Promoting
         // one without supplying a new value must encrypt what is already there:
@@ -2514,6 +2587,7 @@ mod tests {
         // against the mock's canned return row: the returned model is whatever
         // the fixture says, so checking it would pass even if the encryption
         // branch were deleted.
+        use temps_core::key_provider::KeyProvider;
         let encryption_service = make_encryption_service();
         let before =
             make_env_var_model_full(8, 10, "LEGACY_KEY", "plain_secret_value", false, false);
@@ -2524,6 +2598,15 @@ mod tests {
             .append_exec_results([checks_locked()])
             .append_query_results([no_deleted_links()])
             .append_query_results(vec![Vec::<env_var_environments::Model>::new()])
+            .append_query_results([[std::collections::BTreeMap::from([(
+                "key_ref",
+                sea_orm::Value::from(
+                    encryption_service
+                        .local_key_provider()
+                        .key_ref()
+                        .to_string(),
+                ),
+            )])]])
             .append_query_results(vec![vec![after]])
             .append_exec_results(vec![MockExecResult {
                 last_insert_id: 0,

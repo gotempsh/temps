@@ -6,6 +6,7 @@ pub mod audit;
 mod granted_project;
 pub mod handler;
 pub mod ingress;
+mod problems;
 pub mod types;
 
 pub use audit::*;

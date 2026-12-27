@@ -18,8 +18,8 @@ use std::sync::Arc;
 
 use sea_orm::{
     sea_query::{Expr, LockType},
-    ColumnTrait, ConnectionTrait, DatabaseBackend, DbErr, EntityTrait, FromQueryResult,
-    QueryFilter, QueryOrder, QuerySelect, Statement, TransactionTrait,
+    ColumnTrait, ConnectionTrait, DatabaseBackend, DbErr, EntityTrait, QueryFilter, QueryOrder,
+    QuerySelect, Statement, TransactionTrait,
 };
 use serde::Serialize;
 use temps_core::{AuditLogger, AuditOperation, EncryptionService};
@@ -38,28 +38,6 @@ const BATCH_SIZE: u64 = 100;
 /// next start.
 const ROW_LOCK_TIMEOUT: &str = "10s";
 
-/// Already encrypted values the key is tried on before anything is written:
-/// the oldest and the latest few of each kind, so that a key replaced at some
-/// point shows, plus the private key of the cluster certificate authority,
-/// which nearly every server has.
-const ENCRYPTED_SAMPLE_SQL: &str = r#"
-(SELECT 'env_vars' AS source, id, value FROM env_vars WHERE is_encrypted ORDER BY id LIMIT 5)
-UNION
-(SELECT 'env_vars', id, value FROM env_vars WHERE is_encrypted ORDER BY updated_at DESC, id DESC LIMIT 5)
-UNION
-(SELECT 'secrets', id, value FROM secrets ORDER BY id LIMIT 5)
-UNION
-(SELECT 'secrets', id, value FROM secrets ORDER BY updated_at DESC, id DESC LIMIT 5)
-UNION
-(SELECT 'project_group_env_vars', id, value FROM project_group_env_vars ORDER BY id LIMIT 5)
-UNION
-(SELECT 'project_group_env_vars', id, value FROM project_group_env_vars ORDER BY updated_at DESC, id DESC LIMIT 5)
-UNION
-(SELECT 'settings', id, data #>> '{multi_node,cluster_ca_key_encrypted}' FROM settings
- WHERE data #>> '{multi_node,cluster_ca_key_encrypted}' IS NOT NULL)
-ORDER BY 1, 2
-"#;
-
 #[derive(Debug, Error)]
 pub enum EnvVarEncryptionBackfillError {
     #[error("Database error while {operation} to encrypt environment variables stored as plain text: {source}")]
@@ -70,19 +48,12 @@ pub enum EnvVarEncryptionBackfillError {
     },
 
     #[error(
-        "Environment variables stored as plain text were left as they are: the server's \
-         encryption key does not open {} of {checked} values already encrypted in this database \
-         ({}). Encrypting with it could make readable values unreadable. Start the server with \
-         the encryption key those values were saved with, or save or delete them if that key is \
-         lost, then restart",
-        .unreadable.len(),
-        .unreadable.join(", ")
+        "Environment variables stored as plain text were left as they are: this server's \
+         encryption key was not seen to open what is already encrypted in the database. \
+         Encrypting with it could make readable values unreadable. Start the server with the \
+         encryption key the stored values were saved with"
     )]
-    KeyDoesNotOpenStoredValues {
-        checked: usize,
-        /// Table and row id of each sampled value the key did not open.
-        unreadable: Vec<String>,
-    },
+    KeyNotRecorded,
 }
 
 /// Why one variable was left as plain text. Never carries its value.
@@ -151,13 +122,6 @@ impl AuditOperation for LegacyEnvironmentVariablesEncryptedAudit {
     fn serialize(&self) -> temps_core::AuditResult<String> {
         temps_core::serialize_audit_operation(self)
     }
-}
-
-#[derive(FromQueryResult)]
-struct EncryptedSample {
-    source: String,
-    id: i32,
-    value: String,
 }
 
 pub struct EnvVarEncryptionBackfill {
@@ -268,36 +232,22 @@ impl EnvVarEncryptionBackfill {
             })
     }
 
-    /// Refuse to write with a key that does not open what is already
-    /// encrypted: the rows are readable now and would no longer be once the
-    /// right key is back.
+    /// Refuse to write with a key that is not known to be the right one: the
+    /// rows are readable now and would no longer be once the right key is back.
     async fn check_key(&self) -> Result<(), EnvVarEncryptionBackfillError> {
-        let samples = EncryptedSample::find_by_statement(Statement::from_string(
-            DatabaseBackend::Postgres,
-            ENCRYPTED_SAMPLE_SQL,
-        ))
-        .all(self.db.as_ref())
+        let recorded = temps_config::installation_key_is_recorded(
+            self.db.as_ref(),
+            self.encryption_service.as_ref(),
+        )
         .await
         .map_err(|source| EnvVarEncryptionBackfillError::Database {
-            operation: "reading encrypted values to check the encryption key",
+            operation: "reading whether the encryption key is recorded",
             source,
         })?;
-        let unreadable = samples
-            .iter()
-            .filter(|sample| {
-                self.encryption_service
-                    .decrypt_string(&sample.value)
-                    .is_err()
-            })
-            .map(|sample| format!("{} id {}", sample.source, sample.id))
-            .collect::<Vec<_>>();
-        if unreadable.is_empty() {
+        if recorded {
             Ok(())
         } else {
-            Err(EnvVarEncryptionBackfillError::KeyDoesNotOpenStoredValues {
-                checked: samples.len(),
-                unreadable,
-            })
+            Err(EnvVarEncryptionBackfillError::KeyNotRecorded)
         }
     }
 

@@ -203,6 +203,19 @@ impl ServerKeys {
             .map_err(stop)
     }
 
+    /// The same for a process that took over from another one, which may write
+    /// only now. It serves already, so a failure does not stop it: until a later
+    /// start records the key, nothing stored is encrypted on its own.
+    pub(crate) async fn ensure_derivation_key_after_handoff(mut self, keys: Arc<DataKeys>) {
+        if let Err(error) = self.ensure_derivation_key(&keys).await {
+            error!(
+                %error,
+                "Could not check and record this server's encryption key after taking over from \
+                 the previous version. The next start tries again"
+            );
+        }
+    }
+
     /// Record a start without some of the keys, once the database can take it.
     /// The server starts also when that fails: it is how an operator gets in.
     pub(crate) async fn audit(&mut self, audit: &dyn AuditLogger) {
@@ -591,6 +604,35 @@ mod tests {
             server.audit(&audit).await;
             assert_eq!(audit.0.lock().unwrap().len(), 1);
         }
+    }
+
+    /// An update without a restart: the process before it did not know this
+    /// step, so there is no record yet.
+    #[tokio::test]
+    async fn a_process_that_took_over_records_the_key_it_runs_with() {
+        let database = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&format!("{error:#}")) =>
+            {
+                eprintln!("skipping: no test database ({error:#})");
+                return;
+            }
+            Err(error) => panic!("could not migrate a test database: {error:#}"),
+        };
+        let db = database.connection_arc();
+        let encryption = Arc::new(EncryptionService::new(KEY).unwrap());
+        let provider = Arc::new(encryption.local_key_provider());
+        let keys = Arc::new(DataKeys::new(db.clone(), encryption.clone(), provider));
+        let data_dir = tempfile::tempdir().unwrap();
+        let server =
+            ServerKeys::new("temps serve", data_dir.path(), DataKeyArgs::default()).unwrap();
+        server.ensure_derivation_key_after_handoff(keys).await;
+        assert!(
+            temps_config::installation_key_is_recorded(db.as_ref(), &encryption)
+                .await
+                .unwrap()
+        );
     }
 
     #[test]

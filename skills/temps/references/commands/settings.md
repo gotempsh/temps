@@ -20,6 +20,7 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 - [`settings public-ingress`](#settings-public-ingress)
 - [`settings refresh-routes`](#settings-refresh-routes)
 - [`settings weekly-digest`](#settings-weekly-digest)
+- [`settings encryption-key`](#settings-encryption-key)
 - [`settings outbound`](#settings-outbound)
 - [`settings stored-secrets`](#settings-stored-secrets)
 - [`settings unenforced-rules`](#settings-unenforced-rules)
@@ -46,6 +47,7 @@ Manage platform settings
 - `public-ingress` - Show where third parties (webhooks, email tracking) call back into Temps, and whether it is reachable
 - `refresh-routes` - Rebuild the proxy route table now instead of waiting for the next change
 - `weekly-digest` - Generate and send the weekly digest now
+- `encryption-key` - Show whether the server runs with the encryption key its stored secrets need
 - `outbound` - List every address this server contacts and what stops it, or make the server private
 - `stored-secrets` - Show what protects the stored secrets, or check that every one opens
 - `unenforced-rules` - List rules that are set on this server while the plugin that enforces them is not running
@@ -252,6 +254,16 @@ Rebuild the proxy route table now instead of waiting for the next change
 ### `settings weekly-digest`
 
 Generate and send the weekly digest now
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `settings encryption-key`
+
+Show whether the server runs with the encryption key its stored secrets need
 
 **Options:**
 

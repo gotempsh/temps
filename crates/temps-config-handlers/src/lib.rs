@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 pub mod encryption;
+pub mod encryption_key;
 mod enrollment_audit;
 mod handler;
 pub mod onboarding;

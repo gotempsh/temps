@@ -16,7 +16,7 @@
 //!   nothing any more, so a clock that is set back cannot bring the installation
 //!   key back.
 //!
-//! `down` refuses once data keys were started, as `m20261226_000001` does.
+//! `down` refuses once data keys were started, as `m20261227_000002` does.
 
 use sea_orm_migration::prelude::*;
 

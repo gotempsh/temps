@@ -215,6 +215,51 @@ impl DefaultCertificateRepository {
 }
 
 impl DefaultCertificateRepository {
+    /// What the renewal scheduler gets of `rows`. A private key that does not
+    /// open keeps no other certificate from being renewed. Once this server's
+    /// encryption key is known to be the installation's own, nothing opens it
+    /// any more, so the certificate is passed on without it, to be replaced.
+    /// Until then it stays as it is for the key that does open it.
+    async fn to_renew(
+        &self,
+        rows: Vec<temps_entities::domains::Model>,
+    ) -> Result<Vec<Certificate>, RepositoryError> {
+        let mut key_is_recorded = None;
+        let mut certs = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mut cert = Certificate::from(row);
+            match self.decrypt_certificate(cert.clone()) {
+                Ok(opened) => certs.push(opened),
+                Err(error) => {
+                    let recorded = match key_is_recorded {
+                        Some(recorded) => recorded,
+                        None => {
+                            temps_config::installation_key_is_recorded(
+                                self.db.as_ref(),
+                                &self.encryption_service,
+                            )
+                            .await?
+                        }
+                    };
+                    key_is_recorded = Some(recorded);
+                    tracing::error!(
+                        domain = %cert.domain,
+                        domain_id = cert.id,
+                        renewing = recorded,
+                        %error,
+                        "The private key of this certificate does not open with this server's \
+                         encryption key"
+                    );
+                    if recorded {
+                        cert.private_key_pem.clear();
+                        certs.push(cert);
+                    }
+                }
+            }
+        }
+        Ok(certs)
+    }
+
     /// `cert` as its live row stores it, with the columns saving it over an
     /// existing row changes.
     fn certificate_row(
@@ -665,12 +710,7 @@ impl CertificateRepository for DefaultCertificateRepository {
             .all(self.db.as_ref())
             .await?;
 
-        // Decrypt all certificates
-        let certs: Vec<Certificate> = results.into_iter().map(Into::into).collect();
-        certs
-            .into_iter()
-            .map(|cert| self.decrypt_certificate(cert))
-            .collect()
+        self.to_renew(results).await
     }
 
     async fn expiring_certificate_page(
@@ -690,10 +730,7 @@ impl CertificateRepository for DefaultCertificateRepository {
             .limit(100)
             .all(self.db.as_ref())
             .await?;
-        results
-            .into_iter()
-            .map(|row| self.decrypt_certificate(row.into()))
-            .collect()
+        self.to_renew(results).await
     }
 
     async fn save_dns_challenge(&self, data: DnsChallengeData) -> Result<(), RepositoryError> {

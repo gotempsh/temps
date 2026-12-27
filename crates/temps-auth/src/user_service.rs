@@ -3195,6 +3195,8 @@ mod tests {
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results([vec![original]])
                 .append_query_results([Vec::<temps_entities::user_mfa_guards::Model>::new()])
+                // No recorded encryption key, so the plain seed stays.
+                .append_query_results([Vec::<temps_entities::user_mfa_guards::Model>::new()])
                 .append_query_results([vec![consumed]])
                 .append_exec_results([sea_orm::MockExecResult {
                     last_insert_id: 7,
@@ -3654,6 +3656,36 @@ mod tests {
         let encryption = crate::mfa_guard::test_support::encryption();
         let service = UserService::new(db.db.clone(), encryption.clone());
 
+        // While the key is not known to be the installation's own, the seed
+        // stays as it is: the right key would not open it.
+        assert!(service
+            .verify_mfa_code(
+                user.id,
+                &crate::mfa_guard::test_support::code_at(&secret, Utc::now())
+            )
+            .await
+            .expect("it verifies with any key"));
+        let stored = temps_entities::users::Entity::find_by_id(user.id)
+            .one(db.db.as_ref())
+            .await
+            .unwrap()
+            .unwrap()
+            .mfa_secret;
+        assert_eq!(stored.as_deref(), Some(secret.as_str()));
+        // Forget that code, so the next one may be of the same time step.
+        temps_entities::user_mfa_guards::Entity::delete_many()
+            .exec(db.db.as_ref())
+            .await
+            .unwrap();
+
+        temps_config::data_keys::DataKeys::new(
+            db.db.clone(),
+            encryption.clone(),
+            Arc::new(encryption.local_key_provider()),
+        )
+        .ensure_derivation_key()
+        .await
+        .expect("the key goes on record at a start");
         let now = Utc::now();
         assert!(service
             .verify_mfa_code(

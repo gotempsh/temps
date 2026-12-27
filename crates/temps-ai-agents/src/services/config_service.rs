@@ -1,20 +1,27 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use sea_orm::sea_query::Expr;
+use sea_orm::sea_query::{Expr, LockType};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter, Set,
+    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter,
+    QueryOrder, QuerySelect, Set,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use utoipa::ToSchema;
 
-const ENCRYPTED_AGENT_CONFIG_PREFIX: &str = "temps-encrypted-agent-config-v1:";
-
 use temps_core::AgentYamlConfig;
 use temps_entities::{project_agents, projects, settings};
 
+use super::legacy_encryption::{
+    self, check_key, count_row, is_sealed_without_marker, report_unreadable,
+    LegacyEncryptionSummary, Unreadable,
+};
 use crate::error::AgentError;
+
+const ENCRYPTED_AGENT_CONFIG_PREFIX: &str = "temps-encrypted-agent-config-v1:";
+/// Named in the log when a stored value does not open.
+const TABLE: &str = "project_agents";
 
 /// Result of a YAML sync operation.
 pub struct SyncResult {
@@ -124,6 +131,13 @@ impl AgentConfigField {
             Self::Tools => "project_agents.tools_config",
         }
     }
+
+    fn column(self) -> &'static str {
+        match self {
+            Self::McpServers => "mcp_servers_config",
+            Self::Tools => "tools_config",
+        }
+    }
 }
 
 impl std::fmt::Display for AgentConfigField {
@@ -177,21 +191,28 @@ impl AgentConfigService {
             .transpose()
     }
 
-    fn encrypt_legacy_agent_config(
+    /// Why the start-up run leaves a stored value alone although it is not
+    /// usable. `None` for one that opens and for plain text.
+    fn unreadable_agent_config(
         &self,
-        value: Option<serde_json::Value>,
+        value: &serde_json::Value,
         field: AgentConfigField,
-    ) -> Result<Option<serde_json::Value>, AgentError> {
-        if value.as_ref().is_some_and(|value| {
-            value
-                .as_str()
-                .is_some_and(|raw| raw.starts_with(ENCRYPTED_AGENT_CONFIG_PREFIX))
-        }) {
-            // Sealed already. Whether it opens is for whoever reads it: this runs
-            // at every start, also at one without the keys.
-            return Ok(value);
+    ) -> Option<Unreadable> {
+        let raw = value.as_str()?;
+        if raw.starts_with(ENCRYPTED_AGENT_CONFIG_PREFIX) {
+            return self
+                .decrypt_agent_config(Some(value.clone()), field)
+                .is_err()
+                .then_some(Unreadable::DoesNotOpen);
         }
-        self.encrypt_agent_config(value, field)
+        is_sealed_without_marker(&self.encryption_service, raw).then_some(Unreadable::NoMarker)
+    }
+
+    fn is_plain_agent_config(&self, value: &serde_json::Value) -> bool {
+        !value.as_str().is_some_and(|raw| {
+            raw.starts_with(ENCRYPTED_AGENT_CONFIG_PREFIX)
+                || is_sealed_without_marker(&self.encryption_service, raw)
+        })
     }
 
     fn reject_masked_agent_config(
@@ -264,32 +285,102 @@ impl AgentConfigService {
             .collect()
     }
 
-    pub async fn encrypt_legacy_inline_configs(&self) -> Result<u64, AgentError> {
+    /// Encrypt the inline configurations an earlier release saved as plain
+    /// text, one row at a time. What is already encrypted is never replaced:
+    /// a value that does not open is reported and stays as it is.
+    pub async fn encrypt_legacy_inline_configs(
+        &self,
+    ) -> Result<LegacyEncryptionSummary, AgentError> {
         let agents = project_agents::Entity::find()
+            .order_by_asc(project_agents::Column::Id)
             .all(self.db.as_ref())
-            .await
-            .map_err(AgentError::Database)?;
-        let mut updated = 0;
+            .await?;
+        let mut summary = LegacyEncryptionSummary::default();
+        let mut plain = Vec::new();
         for agent in agents {
-            let protected_mcp = self.encrypt_legacy_agent_config(
-                agent.mcp_servers_config.clone(),
-                AgentConfigField::McpServers,
-            )?;
-            let protected_tools = self
-                .encrypt_legacy_agent_config(agent.tools_config.clone(), AgentConfigField::Tools)?;
-            if protected_mcp == agent.mcp_servers_config && protected_tools == agent.tools_config {
-                continue;
+            let mut has_plain = false;
+            for (field, value) in [
+                (AgentConfigField::McpServers, &agent.mcp_servers_config),
+                (AgentConfigField::Tools, &agent.tools_config),
+            ] {
+                let Some(value) = value else { continue };
+                if let Some(reason) = self.unreadable_agent_config(value, field) {
+                    summary.unreadable += 1;
+                    report_unreadable(TABLE, agent.id, field.column(), reason);
+                }
+                has_plain |= self.is_plain_agent_config(value);
             }
-            let mut active: project_agents::ActiveModel = agent.into();
-            active.mcp_servers_config = Set(protected_mcp);
-            active.tools_config = Set(protected_tools);
-            active
-                .update(self.db.as_ref())
-                .await
-                .map_err(AgentError::Database)?;
-            updated += 1;
+            if has_plain {
+                plain.push(agent.id);
+            }
         }
-        Ok(updated)
+        if plain.is_empty() {
+            return Ok(summary);
+        }
+        check_key(
+            self.db.as_ref(),
+            &self.encryption_service,
+            "Agent configuration",
+        )
+        .await?;
+        for id in plain {
+            count_row(
+                &mut summary,
+                TABLE,
+                id,
+                self.encrypt_plain_agent_configs(id).await,
+            )?;
+        }
+        Ok(summary)
+    }
+
+    /// Encrypt what is plain text in one agent. `false` when nothing is any
+    /// more. The row is read under its lock, so an edit made meanwhile wins.
+    async fn encrypt_plain_agent_configs(&self, id: i32) -> Result<bool, AgentError> {
+        let txn = legacy_encryption::begin(self.db.as_ref()).await?;
+        let Some(agent) = project_agents::Entity::find_by_id(id)
+            .lock(LockType::NoKeyUpdate)
+            .one(&txn)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let mut update = project_agents::Entity::update_many();
+        let mut changed = false;
+        for (column, field, value) in [
+            (
+                project_agents::Column::McpServersConfig,
+                AgentConfigField::McpServers,
+                agent.mcp_servers_config,
+            ),
+            (
+                project_agents::Column::ToolsConfig,
+                AgentConfigField::Tools,
+                agent.tools_config,
+            ),
+        ] {
+            let Some(value) = value.filter(|value| self.is_plain_agent_config(value)) else {
+                continue;
+            };
+            let encrypted = self.encrypt_agent_config(Some(value.clone()), field)?;
+            if self.decrypt_agent_config(encrypted.clone(), field)? != Some(value) {
+                return Err(AgentError::EncryptionError {
+                    message: format!("The encrypted {field} does not read back as the original"),
+                });
+            }
+            update = update.col_expr(column, Expr::value(encrypted));
+            changed = true;
+        }
+        if !changed {
+            return Ok(false);
+        }
+        // Not through the active model: the agent itself does not change.
+        update
+            .filter(project_agents::Column::Id.eq(id))
+            .exec(&txn)
+            .await?;
+        txn.commit().await?;
+        Ok(true)
     }
 
     /// Read the platform's configured default AI provider from agent_sandbox settings.
@@ -1332,6 +1423,9 @@ fn validate_agent_request(request: &UpsertAgentRequest) -> Result<(), AgentError
 }
 
 #[cfg(test)]
+mod plain_config_tests;
+
+#[cfg(test)]
 mod agent_request_validation_tests {
     use super::*;
 
@@ -1767,35 +1861,6 @@ mod tests {
             skills_config: None,
             tools_config: None,
         }
-    }
-
-    /// At a start without the server's own keys, the values it cannot open stay
-    /// as they are, and the start goes on.
-    #[test]
-    fn a_start_with_another_key_leaves_a_sealed_inline_config_as_it_is() {
-        let service = |key: &str| {
-            AgentConfigService::new(
-                Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection()),
-                Arc::new(temps_core::EncryptionService::new(key).expect("valid test key")),
-            )
-        };
-        let sealed = service(&"11".repeat(32))
-            .encrypt_agent_config(
-                Some(serde_json::json!({ "remote": { "headers": { "Authorization": "x" } } })),
-                AgentConfigField::McpServers,
-            )
-            .expect("sealed");
-        let other = service(&"22".repeat(32));
-
-        assert!(other
-            .decrypt_agent_config(sealed.clone(), AgentConfigField::McpServers)
-            .is_err());
-        assert_eq!(
-            other
-                .encrypt_legacy_agent_config(sealed.clone(), AgentConfigField::McpServers)
-                .expect("a start does not need to open it"),
-            sealed
-        );
     }
 
     #[test]

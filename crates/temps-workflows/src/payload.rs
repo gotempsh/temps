@@ -203,46 +203,48 @@ impl PayloadCodec {
                 blob_unavailable: false,
             });
         }
-        let ciphertext =
-            if let Some(keys) = self.project_keys.as_ref().filter(|_| scope.project_id > 0) {
-                let key = keys.active(scope.project_id).await?;
-                let wrapped =
-                    key.wrapped_key
-                        .as_deref()
-                        .ok_or(WorkflowError::ProjectKeyUnavailable {
-                            project_id: scope.project_id,
-                            key_id: key.id,
-                        })?;
-                let encrypted = self
-                    .encryption
-                    .encrypt_with_project_key(
-                        scope.project_id,
-                        &key.id.to_string(),
-                        wrapped,
-                        &plaintext,
-                        &scope.associated_data(field),
-                    )
-                    .map_err(|source| WorkflowError::Encryption {
-                        run_id: scope.run_id,
-                        field: field.label(),
-                        operation: "encrypt project payload",
-                        source,
+        let project_key = match self.project_keys.as_ref().filter(|_| scope.project_id > 0) {
+            Some(keys) => keys.active(scope.project_id).await?,
+            None => None,
+        };
+        let ciphertext = if let Some(key) = project_key {
+            let wrapped =
+                key.wrapped_key
+                    .as_deref()
+                    .ok_or(WorkflowError::ProjectKeyUnavailable {
+                        project_id: scope.project_id,
+                        key_id: key.id,
                     })?;
-                format!("pk1:{}:{encrypted}", key.id)
-            } else {
-                self.encryption
-                    .encrypt_for_with_aad(
-                        temps_core::data_keys::KeyPurpose::EnvironmentSecrets,
-                        &plaintext,
-                        &scope.associated_data(field),
-                    )
-                    .map_err(|source| WorkflowError::Encryption {
-                        run_id: scope.run_id,
-                        field: field.label(),
-                        operation: "encrypt",
-                        source,
-                    })?
-            };
+            let encrypted = self
+                .encryption
+                .encrypt_with_project_key(
+                    scope.project_id,
+                    &key.id.to_string(),
+                    wrapped,
+                    &plaintext,
+                    &scope.associated_data(field),
+                )
+                .map_err(|source| WorkflowError::Encryption {
+                    run_id: scope.run_id,
+                    field: field.label(),
+                    operation: "encrypt project payload",
+                    source,
+                })?;
+            format!("pk1:{}:{encrypted}", key.id)
+        } else {
+            self.encryption
+                .encrypt_for_with_aad(
+                    temps_core::data_keys::KeyPurpose::EnvironmentSecrets,
+                    &plaintext,
+                    &scope.associated_data(field),
+                )
+                .map_err(|source| WorkflowError::Encryption {
+                    run_id: scope.run_id,
+                    field: field.label(),
+                    operation: "encrypt",
+                    source,
+                })?
+        };
         let bytes = i32::try_from(plaintext.len()).unwrap_or(i32::MAX);
         if plaintext.len() <= inline {
             return Ok(StoredPayload {

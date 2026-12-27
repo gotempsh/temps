@@ -52,6 +52,12 @@ pub enum ManagedTlsError {
         "The managed-services CA (purpose '{purpose}') could not be read back after it was created"
     )]
     AuthorityMissing { purpose: String },
+    #[error(
+        "the CA of the managed services can be neither read nor made, because this server's \
+         encryption key does not open the secrets stored in the database. Put the original \
+         encryption_key file back and restart"
+    )]
+    KeyDoesNotFit,
     #[error("External service {service_id} has an unknown stored TLS mode '{value}'")]
     InvalidStoredMode { service_id: i32, value: String },
     #[error("The TLS record of external service {service_id} is inconsistent: {reason}")]
@@ -408,12 +414,38 @@ impl ManagedTlsService {
             .map_err(db_error("the managed-services CA"))
     }
 
+    /// Whether [`Self::ensure_authority`] can give a CA, asked before anything
+    /// is changed for a service that needs a certificate.
+    pub async fn check_authority(&self) -> Result<()> {
+        match self.authority().await? {
+            Some(record) => match self.decrypt_authority(record) {
+                Ok(_) => Ok(()),
+                Err(ManagedTlsError::Encryption { .. }) => Err(ManagedTlsError::KeyDoesNotFit),
+                Err(other) => Err(other),
+            },
+            None => self.refuse_doubted_key().await,
+        }
+    }
+
+    /// A CA has to last, and once the right key is back one made meanwhile
+    /// could not be read.
+    async fn refuse_doubted_key(&self) -> Result<()> {
+        let doubted = temps_config::installation_key_is_doubted(self.db.as_ref(), &self.encryption)
+            .await
+            .map_err(db_error("the managed-services CA"))?;
+        if doubted {
+            return Err(ManagedTlsError::KeyDoesNotFit);
+        }
+        Ok(())
+    }
+
     /// Return the managed-services CA, creating it on first use. Concurrent
     /// callers converge on the single row the unique `purpose` index admits.
     pub async fn ensure_authority(&self) -> Result<AuthorityMaterial> {
         if let Some(record) = self.authority().await? {
             return self.decrypt_authority(record);
         }
+        self.refuse_doubted_key().await?;
         let ca =
             managed_service_pki::generate_managed_services_ca(Utc::now()).map_err(|source| {
                 ManagedTlsError::Pki {
@@ -895,6 +927,9 @@ mod tests {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             // No CA yet.
             .append_query_results([Vec::<authorities::Model>::new()])
+            // The key is neither recorded nor doubted.
+            .append_query_results([Vec::<std::collections::BTreeMap<&str, sea_orm::Value>>::new()])
+            .append_query_results([Vec::<temps_entities::encryption_key_doubts::Model>::new()])
             // The insert (`RETURNING` on Postgres): no row, another request won.
             .append_query_results([Vec::<authorities::Model>::new()])
             // Read back: another request's CA won the race.
@@ -907,6 +942,45 @@ mod tests {
             material.key_pem, winner_key,
             "every caller gets the winner's key"
         );
+    }
+
+    #[tokio::test]
+    async fn no_ca_is_made_while_the_encryption_key_does_not_fit() {
+        let encryption = encryption();
+        let doubt = temps_entities::encryption_key_doubts::Model {
+            id: temps_entities::encryption_key_doubts::ROW_ID,
+            key_refs: serde_json::json!([]),
+            judged_by: serde_json::json!([]),
+            unopened_columns: serde_json::json!([]),
+            values_opened: 0,
+            values_tried: 1,
+            noted_at: Utc::now(),
+            last_start_at: Utc::now(),
+        };
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([Vec::<authorities::Model>::new()])
+                .append_query_results([
+                    Vec::<std::collections::BTreeMap<&str, sea_orm::Value>>::new(),
+                ])
+                .append_query_results([[doubt.clone()]])
+                .append_query_results([Vec::<authorities::Model>::new()])
+                .append_query_results([
+                    Vec::<std::collections::BTreeMap<&str, sea_orm::Value>>::new(),
+                ])
+                .append_query_results([[doubt]])
+                .into_connection(),
+        );
+        let service = ManagedTlsService::new(db.clone(), encryption);
+        for error in [
+            service.ensure_authority().await.err().unwrap(),
+            service.check_authority().await.unwrap_err(),
+        ] {
+            assert!(matches!(error, ManagedTlsError::KeyDoesNotFit), "{error}");
+        }
+        drop(service);
+        let log = Arc::try_unwrap(db).unwrap().into_transaction_log();
+        assert!(!format!("{log:?}").contains("INSERT"), "{log:?}");
     }
 
     #[tokio::test]

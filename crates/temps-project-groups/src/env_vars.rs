@@ -160,7 +160,7 @@ pub async fn inherited_env_vars(
     let mut resolved = HashMap::new();
     for (key, variable) in selected {
         let value = encryption.decrypt_string(&variable.value).map_err(|e| {
-            ProjectGroupError::Encryption {
+            ProjectGroupError::ValueUnreadable {
                 group_id,
                 key: key.clone(),
                 reason: e.to_string(),
@@ -221,7 +221,7 @@ impl GroupEnvVarService {
             });
         }
         let value = self.encryption.decrypt_string(&var.value).map_err(|e| {
-            ProjectGroupError::Encryption {
+            ProjectGroupError::ValueUnreadable {
                 group_id,
                 key: var.key.clone(),
                 reason: e.to_string(),

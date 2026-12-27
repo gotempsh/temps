@@ -176,7 +176,7 @@ const TRIGGERS: &[(&str, &str, &str)] = &[
     (
         "access_services",
         "sandbox_access_service_revision",
-        "skips it (`m20261226_000002`)",
+        "skips it (`m20261227_000003`)",
     ),
     (
         "cloudflare_access_providers",
@@ -206,7 +206,7 @@ const TRIGGERS: &[(&str, &str, &str)] = &[
     (
         "http_checks",
         "env_check_history_changed",
-        "skips it (`m20261226_000002`)",
+        "skips it (`m20261227_000003`)",
     ),
     (
         "nodes",
@@ -246,7 +246,7 @@ const TRIGGERS: &[(&str, &str, &str)] = &[
     (
         "secrets",
         "secret_history_changed",
-        "skips it (`m20261226_000002`)",
+        "skips it (`m20261227_000003`)",
     ),
     (
         "settings",
@@ -320,7 +320,7 @@ async fn sealing_with_data_keys_cannot_be_undone_by_a_rollback() {
     };
     let db = database.connection();
     let manager = SchemaManager::new(db);
-    let migration = crate::migration::m20261226_000001_reencryption::Migration;
+    let migration = crate::migration::m20261227_000002_reencryption::Migration;
     let has_started = || async {
         schema(db)
             .await
@@ -340,7 +340,7 @@ async fn sealing_with_data_keys_cannot_be_undone_by_a_rollback() {
     run(key("00000000000000d1", "derivation")).await;
 
     run("UPDATE encryption_installation SET sealing_from = now()".into()).await;
-    let backups = crate::migration::m20261226_000003_data_keys_backup::Migration;
+    let backups = crate::migration::m20261227_000004_data_keys_backup::Migration;
     for migration in [&backups as &dyn MigrationTrait, &migration] {
         let error = migration.down(&manager).await.expect_err("it has started");
         assert!(error.to_string().contains("cannot undo sealing"), "{error}");

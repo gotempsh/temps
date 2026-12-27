@@ -2,7 +2,7 @@
 
 > Auto-generated documentation for the Temps CLI.
 >
-> Generated on: 2026-12-26
+> Generated on: 2026-12-27
 
 ## Installation
 
@@ -4503,6 +4503,7 @@ Manage notification providers (Slack, Email, Webhook, Telegram, etc.)
 - `create-webhook-provider` - Create a new Webhook notification provider
 - `update-webhook-provider` - Update a Webhook notification provider
 - `reveal-provider-config` - Reveal notification provider config
+- `account-email` - Show which email provider sends password reset and verification emails, and what is missing
 
 ### `notifications list` (alias: `ls`)
 
@@ -4576,6 +4577,8 @@ Update a notification provider
 | `--bot-token <token>` | Bot token from @BotFather (for telegram) | - | No |
 | `--chat-id <id>` | Chat ID, e.g. -1001234567890 or @channelname (for telegram) | - | No |
 | `--topic-id <id>` | Forum topic ID (for telegram; empty string clears it) | - | No |
+| `--use-for-account-email` | Send password reset and email verification through this email provider (administrators only) | - | No |
+| `--no-use-for-account-email` | Stop sending account emails through this email provider (administrators only) | - | No |
 | `--json` | Output in JSON format | - | No |
 | `-y, --yes` | Skip confirmation prompts | - | No |
 | `--webhook-url-file <path>` | Read the Slack webhook URL from a file (- reads stdin) instead of --webhook-url | - | No |
@@ -4797,6 +4800,8 @@ Create a new Email notification provider
 | `--enabled` | Body field enabled | - | No |
 | `--no-enabled` | Set enabled to false | - | No |
 | `--name <value>` | Body field name [required] | - | Value needed |
+| `--use-for-account-email` | Send password reset and email verification through this provider (administrators only) | - | No |
+| `--no-use-for-account-email` | Set use_for_account_email to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -4836,6 +4841,16 @@ Update a Webhook notification provider
 ### `notifications reveal-provider-config <id> <field>`
 
 Reveal notification provider config
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `notifications account-email`
+
+Show which email provider sends password reset and verification emails, and what is missing
 
 **Options:**
 
@@ -6356,6 +6371,7 @@ Manage platform settings
 - `public-ingress` - Show where third parties (webhooks, email tracking) call back into Temps, and whether it is reachable
 - `refresh-routes` - Rebuild the proxy route table now instead of waiting for the next change
 - `weekly-digest` - Generate and send the weekly digest now
+- `encryption-key` - Show whether the server runs with the encryption key its stored secrets need
 - `outbound` - List every address this server contacts and what stops it, or make the server private
 - `stored-secrets` - Show what protects the stored secrets, or check that every one opens
 - `unenforced-rules` - List rules that are set on this server while the plugin that enforces them is not running
@@ -6556,6 +6572,16 @@ Rebuild the proxy route table now instead of waiting for the next change
 ### `settings weekly-digest`
 
 Generate and send the weekly digest now
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `settings encryption-key`
+
+Show whether the server runs with the encryption key its stored secrets need
 
 **Options:**
 

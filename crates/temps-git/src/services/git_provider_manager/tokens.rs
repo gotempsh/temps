@@ -212,14 +212,11 @@ impl GitProviderManager {
                                 connection_id
                             );
 
-                            // Update the database with new token
                             let expires_at = chrono::Utc::now() + chrono::Duration::hours(1);
-
-                            self.update_connection_tokens(
+                            self.store_installation_token(
                                 &connection,
                                 new_access_token.clone(),
-                                None, // No refresh token for GitHub Apps
-                                Some(expires_at),
+                                expires_at,
                             )
                             .await?;
 
@@ -436,11 +433,10 @@ impl GitProviderManager {
                 // replaced meanwhile: that write matches no row and returns
                 // `ConnectionGrantReplaced`, so a replacement PAT is never
                 // overwritten by an hour-long installation token.
-                self.update_connection_tokens(
+                self.store_installation_token(
                     &connection,
                     new_access_token.clone(),
-                    None,
-                    Some(Utc::now() + chrono::Duration::hours(1)),
+                    Utc::now() + chrono::Duration::hours(1),
                 )
                 .await?;
 
@@ -667,6 +663,29 @@ impl GitProviderManager {
         } else {
             Ok(None)
         }
+    }
+
+    /// Store a token minted for a GitHub App installation, unless this server's
+    /// encryption key does not fit what is stored. Then the caller uses the
+    /// token, and the stored one stays: Temps mints them on its own, so it would
+    /// replace what still shows which key is the right one.
+    pub(in crate::services) async fn store_installation_token(
+        &self,
+        connection: &git_provider_connections::Model,
+        access_token: String,
+        expires_at: UtcDateTime,
+    ) -> Result<(), GitProviderManagerError> {
+        if temps_config::installation_key_is_doubted(self.db.as_ref(), &self.encryption_service)
+            .await?
+        {
+            debug!(
+                connection_id = connection.id,
+                "Not storing the installation token: the encryption key does not fit"
+            );
+            return Ok(());
+        }
+        self.update_connection_tokens(connection, access_token, None, Some(expires_at))
+            .await
     }
 
     /// Store tokens issued for the grant `connection` was read under.
@@ -1228,6 +1247,7 @@ impl GitProviderManager {
 mod tests {
     use super::*;
     use crate::services::git_provider_manager::test_support::*;
+    use temps_entities::encryption_key_doubts;
     use temps_test_utils::TestDatabase;
 
     #[test]
@@ -1609,6 +1629,51 @@ mod tests {
         manager.providers_cache.write().await.insert(7, minter);
     }
 
+    /// No encryption key is on record.
+    fn no_record() -> [Vec<std::collections::BTreeMap<&'static str, sea_orm::Value>>; 1] {
+        [Vec::new()]
+    }
+
+    /// With the wrong encryption_key file the stored token still shows which
+    /// key is the right one.
+    #[tokio::test]
+    async fn a_minted_installation_token_replaces_nothing_while_the_key_does_not_fit() {
+        use sea_orm::{DatabaseBackend, MockDatabase};
+
+        let doubt = encryption_key_doubts::Model {
+            id: encryption_key_doubts::ROW_ID,
+            key_refs: serde_json::json!([]),
+            judged_by: serde_json::json!([]),
+            unopened_columns: serde_json::json!([]),
+            values_opened: 0,
+            values_tried: 1,
+            noted_at: chrono::Utc::now(),
+            last_start_at: chrono::Utc::now(),
+        };
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([[installation_connection()]])
+                .append_query_results([[github_app_provider()]])
+                .append_query_results(no_record())
+                .append_query_results([[doubt]])
+                .into_connection(),
+        );
+        let encryption = Arc::new(temps_core::EncryptionService::new(&"b".repeat(64)).unwrap());
+        let manager = github_app_manager(db.clone(), encryption);
+        use_stand_in_minter(&manager).await;
+
+        let token = manager
+            .validate_and_refresh_connection_token(11)
+            .await
+            .expect("the token is used all the same");
+        assert_eq!(token, "", "the stand-in minter's token is returned");
+        drop(manager);
+        let log = Arc::try_unwrap(db)
+            .expect("the manager released the database")
+            .into_transaction_log();
+        assert!(!format!("{log:?}").contains("UPDATE"), "{log:?}");
+    }
+
     #[tokio::test]
     async fn a_minted_installation_token_is_stored_only_for_the_grant_it_was_minted_for() {
         use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
@@ -1623,6 +1688,8 @@ mod tests {
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results([[installation_connection()]])
                 .append_query_results([[github_app_provider()]])
+                .append_query_results(no_record())
+                .append_query_results([Vec::<encryption_key_doubts::Model>::new()])
                 .append_exec_results([MockExecResult {
                     last_insert_id: 0,
                     rows_affected: 1,
@@ -1677,6 +1744,8 @@ mod tests {
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results([[installation_connection()]])
                 .append_query_results([[github_app_provider()]])
+                .append_query_results(no_record())
+                .append_query_results([Vec::<encryption_key_doubts::Model>::new()])
                 // The generation-checked write matches no row.
                 .append_exec_results([MockExecResult {
                     last_insert_id: 0,
