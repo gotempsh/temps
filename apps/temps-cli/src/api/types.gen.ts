@@ -255,6 +255,56 @@ export type AccessVaultResponse = {
     version: number;
 };
 
+/**
+ * Whether account emails (password reset, email verification) can be sent,
+ * and if not, what is missing and where an administrator fixes it.
+ */
+export type AccountEmailCapability = {
+    /**
+     * `true` only when `status` is `configured`.
+     */
+    configured: boolean;
+    /**
+     * Why account emails are not sent; absent when they are.
+     */
+    reason?: string | null;
+    /**
+     * Console path where an administrator chooses the provider; present
+     * only when `status` is `not_configured`.
+     */
+    setup_path?: string | null;
+    status: AccountEmailStatus;
+};
+
+/**
+ * Whether password reset and email verification mail is sent, and what is
+ * missing if not, read from every provider (not one page of the list).
+ */
+export type AccountEmailSetupResponse = {
+    /**
+     * A marked provider is enabled, so account emails are sent.
+     */
+    configured: boolean;
+    /**
+     * Email providers of any state. Zero means one must be added first.
+     */
+    email_providers: number;
+    /**
+     * Providers marked for account emails, enabled ones first. A marked
+     * provider that is disabled only needs enabling.
+     */
+    marked_providers: Array<MarkedAccountEmailProviderResponse>;
+    /**
+     * Console path where an administrator chooses the provider.
+     */
+    setup_path: string;
+};
+
+/**
+ * Whether account emails can be sent, as far as the server could tell.
+ */
+export type AccountEmailStatus = 'configured' | 'not_configured' | 'check_failed';
+
 export type AcmeOrderResponse = {
     authorizations?: unknown;
     certificate_url?: string | null;
@@ -11387,6 +11437,11 @@ export type CreateNotificationEmailProviderRequest = {
     config: EmailConfig;
     enabled?: boolean | null;
     name: string;
+    /**
+     * Use this provider for account emails (password reset, email
+     * verification). Email providers only; instance administrators only.
+     */
+    use_for_account_email?: boolean | null;
 };
 
 export type CreateNotificationRouteRequest = {
@@ -17197,8 +17252,19 @@ export type EmailStatsResponse = {
 };
 
 export type EmailStatusResponse = {
+    /**
+     * Whether password reset and email verification mail has a provider.
+     */
+    account_email: AccountEmailCapability;
+    /**
+     * Whether any enabled email provider exists.
+     */
     email_configured: boolean;
     oidc_providers: Array<OidcProviderSummary>;
+    /**
+     * Whether password reset can send its email: the same as
+     * `account_email.configured`.
+     */
     password_reset_available: boolean;
 };
 
@@ -17389,6 +17455,36 @@ export type EnableWireguardMeshRequest = {
      */
     node_api_port?: number | null;
 };
+
+/**
+ * The encryption key this server runs with. Never the key itself.
+ */
+export type EncryptionKeyResponse = {
+    /**
+     * How many of the secrets it was tried on it opened.
+     */
+    secrets_opened: number;
+    /**
+     * How many it was tried on, once it did not fit. None when another key is
+     * on record.
+     */
+    secrets_tried: number;
+    /**
+     * Since when it does not fit (ISO 8601).
+     */
+    since?: string | null;
+    /**
+     * Where the key is read from: a file, or an environment variable.
+     */
+    source?: string | null;
+    state: EncryptionKeyState;
+    /**
+     * Some of the columns with secrets it does not open.
+     */
+    unopened: Array<string>;
+};
+
+export type EncryptionKeyState = 'confirmed' | 'not_confirmed' | 'does_not_fit';
 
 /**
  * One DNS record on the wire. Mirrors `service_endpoints::Model` but
@@ -27246,6 +27342,18 @@ export type ManualRuleResponse = {
     topic_arn: string;
 };
 
+/**
+ * An email provider marked for account emails.
+ */
+export type MarkedAccountEmailProviderResponse = {
+    /**
+     * Account emails go only through a marked provider that is enabled.
+     */
+    enabled: boolean;
+    id: number;
+    name: string;
+};
+
 export type Maturity = 'stable' | 'beta' | 'experimental';
 
 export type McpDefinitionResponse = {
@@ -29887,6 +29995,11 @@ export type NotificationProviderResponse = {
      */
     route_notice?: string | null;
     updated_at: string;
+    /**
+     * Whether password reset and email verification mail goes through this
+     * provider. Only email providers can be marked, by an administrator.
+     */
+    use_for_account_email: boolean;
 };
 
 export type NotificationRoute = {
@@ -49321,6 +49434,11 @@ export type UpdateNotificationEmailProviderRequest = {
      * New name; must not be empty or only whitespace.
      */
     name?: string | null;
+    /**
+     * Use this provider for account emails (password reset, email
+     * verification). Email providers only; instance administrators only.
+     */
+    use_for_account_email?: boolean | null;
 };
 
 export type UpdateNotificationRouteRequest = {
@@ -49717,6 +49835,11 @@ export type UpdateProviderRequest = {
     config?: unknown;
     enabled?: boolean | null;
     name?: string | null;
+    /**
+     * Use this provider for account emails (password reset, email
+     * verification). Email providers only; instance administrators only.
+     */
+    use_for_account_email?: boolean | null;
 };
 
 /**
@@ -63888,7 +64011,7 @@ export type EmailStatusErrors = {
 
 export type EmailStatusResponses = {
     /**
-     * Email configuration status
+     * Email configuration status. A check that could not run is reported as `account_email.status = check_failed`, so sign-in options stay available.
      */
     200: EmailStatusResponse;
 };
@@ -64070,7 +64193,11 @@ export type RequestPasswordResetData = {
 
 export type RequestPasswordResetErrors = {
     /**
-     * Email service not configured
+     * Whether a provider is set for account emails could not be checked; try again
+     */
+    500: unknown;
+    /**
+     * No email provider is set for account emails
      */
     503: unknown;
 };
@@ -66081,10 +66208,16 @@ export type BlobUpdateErrors = {
      */
     404: unknown;
     /**
+     * The service runs on a worker node and the change needs a new container; nothing was changed
+     */
+    409: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type BlobUpdateError = BlobUpdateErrors[keyof BlobUpdateErrors];
 
 export type BlobUpdateResponses = {
     /**
@@ -71291,7 +71424,7 @@ export type CreateServiceErrors = {
      */
     400: unknown;
     /**
-     * Service name, container, or volumes are already owned by another service or an active restore
+     * Service name, container, or volumes are already owned by another service or an active restore, or this server's encryption key does not open the stored secrets, so the service can get no TLS certificate; nothing was created
      */
     409: unknown;
     /**
@@ -71818,7 +71951,7 @@ export type UpdateServiceErrors = {
      */
     404: unknown;
     /**
-     * A major upgrade is in progress, or duplicate service names prevent safe resource control
+     * A major upgrade is in progress, duplicate service names prevent safe resource control, or the service runs on a worker node and the change needs a new container (then nothing was changed)
      */
     409: unknown;
     /**
@@ -74088,7 +74221,7 @@ export type UpdateServiceTlsErrors = {
      */
     404: ProblemDetails;
     /**
-     * A major upgrade is in progress, the service is still being created or starting, or the recreate guard kept its existing container so the mode was not applied
+     * A major upgrade is in progress, the service is still being created or starting, the recreate guard kept its existing container so the mode was not applied, or this server's encryption key does not open the stored secrets, so it makes no CA
      */
     409: ProblemDetails;
     /**
@@ -79513,6 +79646,10 @@ export type RegisterNodeErrors = {
      */
     400: unknown;
     /**
+     * The server's encryption key does not fit the stored secrets, or the name or an address belongs to another node or to the control plane; the node was not registered
+     */
+    409: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -81192,10 +81329,16 @@ export type KvUpdateErrors = {
      */
     404: unknown;
     /**
+     * The service runs on a worker node and the change needs a new container; nothing was changed
+     */
+    409: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type KvUpdateError = KvUpdateErrors[keyof KvUpdateErrors];
 
 export type KvUpdateResponses = {
     /**
@@ -84088,6 +84231,37 @@ export type CreateNotificationProviderResponses = {
 };
 
 export type CreateNotificationProviderResponse = CreateNotificationProviderResponses[keyof CreateNotificationProviderResponses];
+
+export type GetAccountEmailSetupData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/notification-providers/account-email';
+};
+
+export type GetAccountEmailSetupErrors = {
+    /**
+     * Not signed in
+     */
+    401: unknown;
+    /**
+     * Missing notification_providers:read
+     */
+    403: unknown;
+    /**
+     * The providers could not be read; try again
+     */
+    500: unknown;
+};
+
+export type GetAccountEmailSetupResponses = {
+    /**
+     * Account email setup
+     */
+    200: AccountEmailSetupResponse;
+};
+
+export type GetAccountEmailSetupResponse = GetAccountEmailSetupResponses[keyof GetAccountEmailSetupResponses];
 
 export type CreateCloudflareProviderData = {
     body: CreateCloudflareProviderRequest;
@@ -89184,7 +89358,11 @@ export type RevealGroupEnvVarErrors = {
      */
     404: unknown;
     /**
-     * The value could not be decrypted, or the reveal could not be audit-logged
+     * The stored value does not open with the server's encryption key
+     */
+    409: unknown;
+    /**
+     * The reveal could not be audit-logged
      */
     500: unknown;
 };
@@ -98394,7 +98572,7 @@ export type PromoteDeploymentErrors = {
      */
     409: unknown;
     /**
-     * A plugin does not allow this image or this way to deploy
+     * The image is not allowed, by a plugin or by the project's rule about images that run as root, or a plugin does not allow this way to deploy
      */
     422: ProblemDetails;
     /**
@@ -98492,7 +98670,7 @@ export type RollbackToDeploymentErrors = {
      */
     409: unknown;
     /**
-     * A plugin does not allow this image or this way to deploy
+     * The image is not allowed, by a plugin or by the project's rule about images that run as root, or a plugin does not allow this way to deploy
      */
     422: ProblemDetails;
     /**
@@ -99500,6 +99678,10 @@ export type GetEnvironmentVariablesErrors = {
      */
     404: unknown;
     /**
+     * A stored value does not open with the server's encryption key
+     */
+    409: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -99573,6 +99755,10 @@ export type GetResolvedEnvironmentVariablesErrors = {
      */
     404: unknown;
     /**
+     * A stored value does not open with the server's encryption key
+     */
+    409: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -99626,7 +99812,7 @@ export type GetResolvedEnvironmentVariableValueErrors = {
      */
     404: unknown;
     /**
-     * Environment variable key is ambiguous
+     * Environment variable key is ambiguous, or its stored value does not open with the server's encryption key
      */
     409: unknown;
     /**
@@ -99674,6 +99860,10 @@ export type GetEnvironmentVariableValuesErrors = {
      * Project not found
      */
     404: unknown;
+    /**
+     * A stored value does not open with the server's encryption key
+     */
+    409: unknown;
     /**
      * Internal server error, or the reveal could not be audited
      */
@@ -99813,7 +100003,7 @@ export type GetEnvironmentVariableValueErrors = {
      */
     404: unknown;
     /**
-     * Environment variable key is ambiguous
+     * Environment variable key is ambiguous, or its stored value does not open with the server's encryption key
      */
     409: unknown;
     /**
@@ -99897,6 +100087,10 @@ export type GetEnvironmentVariableErrors = {
      */
     404: unknown;
     /**
+     * A stored value does not open with the server's encryption key
+     */
+    409: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -99936,6 +100130,10 @@ export type UpdateEnvironmentVariableErrors = {
      * Project or variable not found
      */
     404: unknown;
+    /**
+     * The key is already used in the same scope, or the stored plain value cannot become a secret while the server's encryption key is not confirmed
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -112485,6 +112683,10 @@ export type RevealMcpConfigErrors = {
      */
     404: unknown;
     /**
+     * The stored value does not open with the server's encryption key
+     */
+    409: unknown;
+    /**
      * Configuration read or audit failed
      */
     500: unknown;
@@ -120309,6 +120511,37 @@ export type GetDiskStatusResponses = {
 
 export type GetDiskStatusResponse = GetDiskStatusResponses[keyof GetDiskStatusResponses];
 
+export type GetEncryptionKeyData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/settings/encryption-key';
+};
+
+export type GetEncryptionKeyErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * It could not be read
+     */
+    500: unknown;
+};
+
+export type GetEncryptionKeyResponses = {
+    /**
+     * What is known about the encryption key
+     */
+    200: EncryptionKeyResponse;
+};
+
+export type GetEncryptionKeyResponse = GetEncryptionKeyResponses[keyof GetEncryptionKeyResponses];
+
 export type ListEnrollmentTokensData = {
     body?: never;
     path?: never;
@@ -120356,6 +120589,10 @@ export type MintEnrollmentTokenErrors = {
      * Insufficient permissions
      */
     403: unknown;
+    /**
+     * The server's encryption key does not fit the stored secrets, or the settings change it needs was refused; no token was created
+     */
+    409: unknown;
     /**
      * This installation asks for the second factor before a machine can be let in; nothing was created
      */
@@ -120462,6 +120699,10 @@ export type GenerateJoinTokenErrors = {
      * Insufficient permissions
      */
     403: unknown;
+    /**
+     * The server's encryption key does not fit the stored secrets, or the settings change it needs was refused; no token was created
+     */
+    409: unknown;
     /**
      * This installation asks for the second factor before a machine can be let in; nothing was created
      */
@@ -120722,6 +120963,10 @@ export type RevealGlobalMcpConfigErrors = {
      * MCP server or field not found
      */
     404: unknown;
+    /**
+     * The stored value does not open with the server's encryption key
+     */
+    409: unknown;
     /**
      * Configuration read or audit failed
      */

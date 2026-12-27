@@ -629,6 +629,60 @@ describe('BlobClient', () => {
         }
         expect(mockFetch).not.toHaveBeenCalled();
       });
+
+      it(`${name} stays inside the folder it was given`, async () => {
+        const client = new BlobClient({ projectId: 7 });
+        for (const part of [
+          '..',
+          '.',
+          '%2e%2e',
+          '.%2E',
+          '%2e',
+          '../../../../projects/7',
+          'x/../../2/a.txt',
+          'x/..',
+          '..%2F2%2Fa.txt',
+          '%2e%2e%2f%2e%2e%2fa.txt',
+        ]) {
+          for (const base of ['', '/api/blob/7/', `${TEST_API_URL}/api/blob/7/`]) {
+            const error = await read(client, `${base}users/1/${part}`).catch((e: unknown) => e);
+            expect((error as BlobError).code, base + part).toBe('INVALID_INPUT');
+          }
+        }
+        expect(mockFetch).not.toHaveBeenCalled();
+      });
+
+      it(`${name} requests exactly the pathname it was given`, async () => {
+        const client = new BlobClient({ projectId: 7 });
+        for (const [pathname, requested] of [
+          ['a#b.txt', 'a%23b.txt'],
+          ['a?b.txt', 'a%3Fb.txt'],
+          ['a b/é.txt', 'a%20b/%C3%A9.txt'],
+          // Encoded by the caller
+          ['a%20b%23.txt', 'a%20b%23.txt'],
+          ['100%.txt', '100%25.txt'],
+          ['.env', '.env'],
+          ['a../..b/...', 'a../..b/...'],
+          // `new URL()` turns the first into a slash and drops the second
+          ['..\\..\\a.txt', '..%5C..%5Ca.txt'],
+          ['.\t./a.txt', '.%09./a.txt'],
+        ]) {
+          mockFetch.mockResolvedValueOnce(createHeadResponse({}));
+          await read(client, pathname);
+          const url = mockFetch.mock.lastCall?.[0] as string;
+          expect(url).toBe(`${TEST_API_URL}/api/blob/7/${requested}`);
+          // What is sent once the URL is resolved
+          expect(new URL(url).href).toBe(url);
+        }
+        const error = await read(client, '\ud800').catch((e: unknown) => e);
+        expect((error as BlobError).code).toBe('INVALID_INPUT');
+      });
+
+      it(`${name} leaves out the query and fragment of a full URL`, async () => {
+        mockFetch.mockResolvedValueOnce(createHeadResponse({}));
+        await read(new BlobClient(), `${TEST_API_URL}/api/blob/7/a b.txt?v=1/../2#top`);
+        expect(mockFetch).toHaveBeenCalledWith(`${TEST_API_URL}/api/blob/7/a%20b.txt`, expect.any(Object));
+      });
     }
   });
 

@@ -43,81 +43,6 @@ use super::types::{
 use crate::services::EnvironmentTeardownError;
 use temps_core::problemdetails::Problem;
 
-impl From<crate::services::env_var_service::EnvVarError> for Problem {
-    fn from(err: crate::services::env_var_service::EnvVarError) -> Self {
-        use crate::services::env_var_service::EnvVarError;
-        match err {
-            EnvVarError::NotFound(msg) => {
-                temps_core::error_builder::not_found().detail(msg).build()
-            }
-            EnvVarError::EnvironmentNotFound { .. } => temps_core::error_builder::not_found()
-                .title("Environment not found")
-                .detail(err.to_string())
-                .build(),
-            EnvVarError::InvalidInput(msg) => {
-                temps_core::error_builder::bad_request().detail(msg).build()
-            }
-            EnvVarError::InvalidKey { ref source, .. } => temps_core::error_builder::bad_request()
-                .title("Invalid environment variable name")
-                .detail(source.to_string())
-                .value("field", source.field())
-                .build(),
-            EnvVarError::DatabaseConnectionError(msg) => {
-                temps_core::error_builder::internal_server_error()
-                    .detail(msg)
-                    .build()
-            }
-            EnvVarError::DatabaseError { reason } => {
-                temps_core::error_builder::internal_server_error()
-                    .detail(reason)
-                    .build()
-            }
-            EnvVarError::EncryptionFailed { .. } => {
-                temps_core::error_builder::internal_server_error()
-                    .detail(err.to_string())
-                    .build()
-            }
-            EnvVarError::DecryptionFailed { .. } => {
-                temps_core::error_builder::internal_server_error()
-                    .detail(err.to_string())
-                    .build()
-            }
-            EnvVarError::CannotDemoteSecret { .. } => temps_core::error_builder::bad_request()
-                .title("Secret cannot be converted back to a regular variable")
-                .detail(err.to_string())
-                .build(),
-            EnvVarError::SecretValueRequired { .. } => temps_core::error_builder::bad_request()
-                .detail(err.to_string())
-                .build(),
-            EnvVarError::SecretValueCannotBeRevealed { .. } => {
-                temps_core::error_builder::forbidden()
-                    .title("Secret environment variable is write-only")
-                    .detail(err.to_string())
-                    .build()
-            }
-            EnvVarError::SecretValueRequiresAuditedReveal { .. } => {
-                temps_core::error_builder::forbidden()
-                    .title(
-                        "Secret environment variable must be revealed through the audited endpoint",
-                    )
-                    .detail(err.to_string())
-                    .build()
-            }
-            EnvVarError::AmbiguousValue { .. } => temps_core::error_builder::conflict()
-                .title("Environment variable value is ambiguous")
-                .detail(err.to_string())
-                .build(),
-            EnvVarError::AlreadyExists { .. } => temps_core::error_builder::conflict()
-                .title("Environment Variable Already Exists")
-                .detail(err.to_string())
-                .build(),
-            EnvVarError::Other(msg) => temps_core::error_builder::internal_server_error()
-                .detail(msg)
-                .build(),
-        }
-    }
-}
-
 fn require_plaintext_environment_read(auth: &temps_auth::AuthContext) -> Result<(), Problem> {
     permission_guard!(auth, EnvironmentsRead);
     permission_guard!(auth, SecretsRead);
@@ -234,38 +159,6 @@ async fn require_project_environment_variable_reveal(
                     project_id
                 ))
                 .build())
-        }
-    }
-}
-
-impl From<crate::services::secret_service::SecretError> for Problem {
-    fn from(err: crate::services::secret_service::SecretError) -> Self {
-        use crate::services::secret_service::SecretError;
-        match err {
-            SecretError::NotFound { .. } => temps_core::error_builder::not_found()
-                .detail(err.to_string())
-                .build(),
-            SecretError::KeyAlreadyExists { .. } => temps_core::error_builder::conflict()
-                .detail(err.to_string())
-                .build(),
-            SecretError::ValueTooLarge { .. } => temps_core::error_builder::bad_request()
-                .detail(err.to_string())
-                .build(),
-            SecretError::InvalidKey { .. } => temps_core::error_builder::bad_request()
-                .detail(err.to_string())
-                .build(),
-            SecretError::InvalidComposeService { .. } => temps_core::error_builder::bad_request()
-                .detail(err.to_string())
-                .build(),
-            SecretError::EnvironmentNotFound { .. } => temps_core::error_builder::not_found()
-                .detail(err.to_string())
-                .build(),
-            SecretError::EncryptionFailed { .. }
-            | SecretError::DecryptionFailed { .. }
-            | SecretError::DatabaseConnection(_)
-            | SecretError::Database(_) => temps_core::error_builder::internal_server_error()
-                .detail(err.to_string())
-                .build(),
         }
     }
 }
@@ -580,6 +473,7 @@ pub async fn delete_environment_domain(
     responses(
         (status = 200, description = "List of environment variables", body = Vec<EnvironmentVariableResponse>),
         (status = 404, description = "Project not found"),
+        (status = 409, description = "A stored value does not open with the server's encryption key"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -671,6 +565,7 @@ fn masked_variable_response(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Project or variable not found"),
+        (status = 409, description = "A stored value does not open with the server's encryption key"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -714,6 +609,7 @@ pub async fn get_environment_variable(
     responses(
         (status = 200, description = "Resolved environment variables", body = Vec<ResolvedEnvVarResponse>),
         (status = 404, description = "Project not found"),
+        (status = 409, description = "A stored value does not open with the server's encryption key"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -881,7 +777,7 @@ pub async fn get_resolved_environment_variables(
         (status = 200, description = "Regular manual or integration variable value", body = EnvironmentVariableValueResponse),
         (status = 403, description = "Marked secret values are write-only"),
         (status = 404, description = "Project, key, or integration not found"),
-        (status = 409, description = "Environment variable key is ambiguous"),
+        (status = 409, description = "Environment variable key is ambiguous, or its stored value does not open with the server's encryption key"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -1271,6 +1167,7 @@ pub async fn dismiss_environment_variable_secret_suggestion(
         (status = 200, description = "Environment variables updated successfully", body = EnvironmentVariableResponse),
         (status = 400, description = "Invalid input"),
         (status = 404, description = "Project or variable not found"),
+        (status = 409, description = "The key is already used in the same scope, or the stored plain value cannot become a secret while the server's encryption key is not confirmed"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -1397,7 +1294,7 @@ pub async fn update_environment_variable(
         (status = 200, description = "Regular environment variable value", body = EnvironmentVariableValueResponse),
         (status = 403, description = "Marked secret values are write-only"),
         (status = 404, description = "Project or variable not found"),
-        (status = 409, description = "Environment variable key is ambiguous"),
+        (status = 409, description = "Environment variable key is ambiguous, or its stored value does not open with the server's encryption key"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -1481,6 +1378,7 @@ pub async fn get_environment_variable_value(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions to reveal values"),
         (status = 404, description = "Project not found"),
+        (status = 409, description = "A stored value does not open with the server's encryption key"),
         (status = 500, description = "Internal server error, or the reveal could not be audited")
     ),
     params(
@@ -3166,6 +3064,31 @@ pub struct ApiDoc;
 mod tests {
     use super::*;
     use crate::handlers::granted_project::require_granted_project_write_authority_against;
+
+    /// Not a failure of the server: the caller can enter the value again.
+    #[test]
+    fn a_value_the_key_does_not_open_is_a_conflict() {
+        let variable = crate::services::env_var_service::EnvVarError::DecryptionFailed {
+            var_id: 5,
+            key: "API_TOKEN".to_string(),
+            reason: "the key does not open it".to_string(),
+        };
+        let secret = crate::services::secret_service::SecretError::DecryptionFailed {
+            secret_id: 7,
+            key: "API_TOKEN".to_string(),
+            reason: "the key does not open it".to_string(),
+        };
+        let not_confirmed = crate::services::env_var_service::EnvVarError::KeyNotRecorded {
+            var_id: 5,
+            key: "API_TOKEN".to_string(),
+        };
+        assert_eq!(Problem::from(variable).status_code, StatusCode::CONFLICT);
+        assert_eq!(Problem::from(secret).status_code, StatusCode::CONFLICT);
+        assert_eq!(
+            Problem::from(not_confirmed).status_code,
+            StatusCode::CONFLICT
+        );
+    }
 
     /// An unreachable worker is a 409 the caller can retry; any other
     /// teardown failure is a 500 naming the environment.

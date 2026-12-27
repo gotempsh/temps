@@ -170,6 +170,7 @@ mod tests {
             provider_type: "cloudflare".to_string(),
             config: encryption().encrypt_string(&config.to_string()).unwrap(),
             enabled: true,
+            use_for_account_email: false,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
@@ -273,6 +274,7 @@ mod tests {
             provider_type: "email".to_string(),
             config: encryption().encrypt_string(&config.to_string()).unwrap(),
             enabled: true,
+            use_for_account_email: false,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };

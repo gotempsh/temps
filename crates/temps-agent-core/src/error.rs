@@ -81,6 +81,11 @@ pub enum AgentError {
     #[error("Git operation failed: {message}")]
     GitError { message: String },
 
+    /// It is encrypted with another key, or damaged. The request is fine and the
+    /// server works; somebody has to bring the key back or enter the value again.
+    #[error("{message}")]
+    StoredValueUnreadable { message: String },
+
     #[error("Encryption error: {message}")]
     EncryptionError { message: String },
 
@@ -618,6 +623,9 @@ impl From<AgentError> for Problem {
             }
             AgentError::GitError { .. } => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .with_title("Git Error")
+                .with_detail(error.to_string()),
+            AgentError::StoredValueUnreadable { .. } => problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Stored Value Cannot Be Read")
                 .with_detail(error.to_string()),
             AgentError::EncryptionError { .. } => {
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)

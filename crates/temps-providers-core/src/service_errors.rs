@@ -225,6 +225,11 @@ pub enum ExternalServiceError {
         reason: String,
     },
 
+    /// The service needs a certificate, and with this server's encryption key
+    /// the CA that signs it can neither be read nor made.
+    #[error("External service '{name}' cannot get its TLS certificate: {reason}")]
+    EncryptionKeyDoesNotFit { name: String, reason: String },
+
     /// A change was refused because carrying it out would leave the service
     /// running without the data it has: its container would be replaced by
     /// one on other storage, or a rename would start it on a new, empty
@@ -234,6 +239,23 @@ pub enum ExternalServiceError {
         service_id: i32,
         name: String,
         reason: String,
+    },
+
+    /// A change of settings was refused because it needs a new container and
+    /// the service runs on a worker node, whose container Temps does not
+    /// replace. Nothing was stored, and the service was not stopped.
+    #[error(
+        "Service {service_id} ('{name}') runs on worker node {node_id}, where Temps does not \
+         replace a service's container, and changing {settings} needs a new one. Nothing was \
+         changed and the service was not stopped. To use other values, take a backup, create a \
+         service with them on the node and restore into it"
+    )]
+    WorkerContainerFixed {
+        service_id: i32,
+        name: String,
+        node_id: i32,
+        /// The changed settings by name, never their values.
+        settings: String,
     },
 
     /// The service's container has no cluster resolver, so it cannot
@@ -758,6 +780,7 @@ pub fn worker_node_required(error: &ExternalServiceError) -> Option<Problem> {
         | E::ArchiveSourceDesynced { .. }
         | E::ParameterValidationFailed { .. }
         | E::DataSafetyRefusal { .. }
+        | E::WorkerContainerFixed { .. }
         | E::ClusterDnsUnavailable { .. }
         | E::StartFailed { .. }
         | E::ClusterRestoreFailed { .. }
@@ -782,6 +805,7 @@ pub fn worker_node_required(error: &ExternalServiceError) -> Option<Problem> {
         | E::InvalidHealthcheck { .. }
         | E::HealthcheckUnsupported { .. }
         | E::ContinuousArchiveUnsupported { .. }
+        | E::EncryptionKeyDoesNotFit { .. }
         | E::HealthcheckDefaultConflictsWithService { .. }
         | E::ClusterMemberProvisioning { .. }
         | E::ClusterNotSettled { .. }
