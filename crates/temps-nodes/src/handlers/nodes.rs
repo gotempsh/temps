@@ -1459,6 +1459,19 @@ pub fn validate_node_private_address(addr: &str) -> Result<std::net::IpAddr, Nod
     Ok(ip)
 }
 
+/// Why a node was not registered: the CA that signs its certificate is missing.
+fn cluster_ca_problem(error: &temps_config::cluster_ca::ClusterCaError) -> Problem {
+    error!("Failed to provision cluster CA: {error}");
+    if matches!(error, temps_config::cluster_ca::ClusterCaError::KeyDoubted) {
+        return problemdetails::new(StatusCode::CONFLICT)
+            .with_title("Encryption Key Does Not Fit")
+            .with_detail(format!("The node was not registered. {error}."));
+    }
+    problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+        .with_title("Internal Server Error")
+        .with_detail("Failed to provision the cluster certificate authority")
+}
+
 fn mtls_agent_address(address: &str) -> String {
     let address = address.trim();
     if address.starts_with("https://") {
@@ -1557,6 +1570,7 @@ pub struct NodeApiPeer(pub std::net::SocketAddr);
         (status = 201, description = "Node registered successfully", body = RegisterNodeResponse),
         (status = 200, description = "Node reconnected successfully", body = RegisterNodeResponse),
         (status = 400, description = "Validation error", ),
+        (status = 409, description = "The server's encryption key does not fit the stored secrets, or the name or an address belongs to another node or to the control plane; the node was not registered"),
         (status = 500, description = "Internal server error", )
     )
 )]
@@ -2134,12 +2148,7 @@ async fn register_node_inner(
             app_state.encryption_service.as_ref(),
         )
         .await
-        .map_err(|e| {
-            error!("Failed to provision cluster CA: {}", e);
-            problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("Internal Server Error")
-                .with_detail("Failed to provision the cluster certificate authority")
-        })?;
+        .map_err(|e| cluster_ca_problem(&e))?;
 
         // Server-authoritative SANs: the node's reachable host (the IP the
         // control plane connects to) + its registered name. The worker's own
@@ -5372,6 +5381,22 @@ mod join_telemetry_tests {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_registration_says_that_the_encryption_key_does_not_fit() {
+        use axum::http::StatusCode;
+        use temps_config::cluster_ca::ClusterCaError;
+        let problem = super::cluster_ca_problem(&ClusterCaError::KeyDoubted);
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        assert!(problem.body["detail"]
+            .to_string()
+            .contains("original encryption_key file"));
+
+        let failed = ClusterCaError::Pki("10.0.0.1 is unreachable".to_string());
+        let problem = super::cluster_ca_problem(&failed);
+        assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!problem.body["detail"].to_string().contains("10.0.0.1"));
+    }
 
     #[test]
     fn a_reported_network_id_outside_24_bits_is_dropped() {

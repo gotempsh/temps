@@ -923,8 +923,9 @@ impl ServeCommand {
                 &storage_identity,
             ))?;
         }
-        // A successor writes nothing until it is released (ADR-130), so the
-        // process it replaces, or the next ordinary start, stores this key.
+        // A successor writes nothing until it is released (ADR-130), and does
+        // this then, before anything else.
+        let keys_after_handoff = data_keys.clone();
         if !handoff_gates.is_successor() {
             rt.block_on(server_keys.ensure_derivation_key(&data_keys))?;
             rt.block_on(server_keys.audit(&crate::commands::recovery::audit_logger(db.clone())));
@@ -2078,8 +2079,16 @@ impl ServeCommand {
                         }
                     }
                 };
-                match self_update::handoff::run_successor(&paths, &gates, at_the_socket, serving)
-                    .await
+                let first_writes =
+                    server_keys.ensure_derivation_key_after_handoff(keys_after_handoff);
+                match self_update::handoff::run_successor(
+                    &paths,
+                    &gates,
+                    at_the_socket,
+                    first_writes,
+                    serving,
+                )
+                .await
                 {
                     Ok(()) => {
                         // The previous process wrote the attempt record on its
