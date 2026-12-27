@@ -189000,6 +189000,9 @@
           "404": {
             "description": "Project not found"
           },
+          "409": {
+            "description": "A stored value does not open with the server's encryption key"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -189112,6 +189115,9 @@
           },
           "404": {
             "description": "Project not found"
+          },
+          "409": {
+            "description": "A stored value does not open with the server's encryption key"
           },
           "500": {
             "description": "Internal server error"
@@ -189266,6 +189272,9 @@
           },
           "404": {
             "description": "Project not found"
+          },
+          "409": {
+            "description": "A stored value does not open with the server's encryption key"
           },
           "500": {
             "description": "Internal server error, or the reveal could not be audited"
@@ -189596,6 +189605,9 @@
           },
           "404": {
             "description": "Project or variable not found"
+          },
+          "409": {
+            "description": "A stored value does not open with the server's encryption key"
           },
           "500": {
             "description": "Internal server error"

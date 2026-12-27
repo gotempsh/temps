@@ -99546,6 +99546,10 @@ export type GetEnvironmentVariablesErrors = {
      */
     404: unknown;
     /**
+     * A stored value does not open with the server's encryption key
+     */
+    409: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -99618,6 +99622,10 @@ export type GetResolvedEnvironmentVariablesErrors = {
      * Project not found
      */
     404: unknown;
+    /**
+     * A stored value does not open with the server's encryption key
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -99720,6 +99728,10 @@ export type GetEnvironmentVariableValuesErrors = {
      * Project not found
      */
     404: unknown;
+    /**
+     * A stored value does not open with the server's encryption key
+     */
+    409: unknown;
     /**
      * Internal server error, or the reveal could not be audited
      */
@@ -99942,6 +99954,10 @@ export type GetEnvironmentVariableErrors = {
      * Project or variable not found
      */
     404: unknown;
+    /**
+     * A stored value does not open with the server's encryption key
+     */
+    409: unknown;
     /**
      * Internal server error
      */
