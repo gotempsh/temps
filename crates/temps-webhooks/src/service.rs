@@ -86,7 +86,8 @@ pub enum WebhookError {
 #[error(
     "Not sent: the signing secret stored for webhook {webhook_id} does not open with this server's \
      encryption key ({reason}), and an unsigned request would not show that it comes from Temps. \
-     Save a new secret for this webhook, or restore the encryption key, then retry the delivery"
+     Save a new secret for this webhook, or restore the encryption key, then run \
+     `temps webhooks deliveries retry`"
 )]
 struct UnreadableSecret {
     webhook_id: i32,
@@ -1578,6 +1579,11 @@ mod tests {
         let reason = result.error_message.expect("a reason");
         assert!(
             reason.contains("signing secret stored for webhook 10 does not open"),
+            "{reason}"
+        );
+        // The console shows this but has no retry of its own.
+        assert!(
+            reason.contains("`temps webhooks deliveries retry`"),
             "{reason}"
         );
         assert!(!received.is_finished(), "nothing was sent");
