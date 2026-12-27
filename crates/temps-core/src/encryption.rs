@@ -97,6 +97,13 @@ pub enum EncryptionError {
     )]
     NoActiveDataKey { purpose: &'static str },
 
+    #[error(
+        "Nothing was saved: the keys this server encrypts secrets with are no longer in its \
+         database, which was restored to an earlier time or replaced while Temps was running. \
+         Finish the restore, then restart Temps"
+    )]
+    DataKeysGone,
+
     #[error("{place} is not a registered place for an encrypted value")]
     UnknownPlace { place: String },
 
@@ -221,6 +228,8 @@ pub struct EncryptionService {
     ring: arc_swap::ArcSwap<keys::KeyRing>,
     /// Told when a value names a data key that is not open here.
     key_missing: tokio::sync::Notify,
+    /// The keys that seal new values are not in the database any more.
+    keys_gone: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for EncryptionService {
@@ -262,6 +271,7 @@ impl EncryptionService {
             master_key: Arc::new(key),
             ring: arc_swap::ArcSwap::default(),
             key_missing: tokio::sync::Notify::new(),
+            keys_gone: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -286,6 +296,7 @@ impl EncryptionService {
             master_key: Arc::new(key),
             ring: arc_swap::ArcSwap::default(),
             key_missing: tokio::sync::Notify::new(),
+            keys_gone: std::sync::atomic::AtomicBool::new(false),
         }
     }
 

@@ -212,6 +212,14 @@ impl KeyRing {
         self.active.get(&purpose)
     }
 
+    /// The keys that seal new values, once each.
+    pub fn active_ids(&self) -> impl Iterator<Item = &KeyId> {
+        self.active
+            .values()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+    }
+
     /// Whether this process has every key that seals new values. Without one of
     /// them, values that do not open here say nothing about the values.
     pub fn seals_every_purpose(&self) -> bool {
@@ -344,6 +352,53 @@ pub(super) fn split_named(value: &str) -> Result<Option<Named<'_>>, EncryptionEr
     }))
 }
 
+/// The shortest value: a nonce and a tag, in base64 without its padding.
+const SHORTEST_BODY: usize = (NONCE_LENGTH + 16) * 4 / 3 + 1;
+
+/// The value sealed with a data key that `text` starts with. A text that only
+/// looks like the beginning of one is none: anybody can write `tk1:` and the id
+/// of a key.
+pub fn sealed_at_start(text: &str) -> Option<&str> {
+    let length_of = |text: &str, belongs: fn(u8) -> bool| {
+        text.bytes()
+            .position(|byte| !belongs(byte))
+            .unwrap_or(text.len())
+    };
+    let is_name = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_';
+    let rest = text.strip_prefix(DATA_KEY_PREFIX)?;
+    let (id, rest) = rest.split_once(':')?;
+    KeyId::parse(id)?;
+    let place_length = length_of(rest, |byte| {
+        byte.is_ascii_graphic() && !matches!(byte, b':' | b'"' | b'\'' | b'\\')
+    });
+    let body = match rest.get(place_length..)?.strip_prefix(':') {
+        Some(body) => {
+            let (table, column) = rest.get(..place_length)?.split_once('.')?;
+            let column = column.split_once('/').map_or(column, |(column, _)| column);
+            let named = |name: &str| !name.is_empty() && name.bytes().all(is_name);
+            if !named(table) || !named(column) {
+                return None;
+            }
+            body
+        }
+        None => rest,
+    };
+    let length = length_of(body, |byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/')
+    });
+    if length < SHORTEST_BODY {
+        return None;
+    }
+    let padding = body
+        .bytes()
+        .skip(length)
+        .take(2)
+        .take_while(|byte| *byte == b'=')
+        .count();
+    let before = text.len() - body.len();
+    text.get(..before + length + padding)
+}
+
 /// What a value is authenticated with: the column it is for, and what its owner
 /// binds it to.
 fn authenticated(place: Option<&str>, associated_data: &[u8]) -> Vec<u8> {
@@ -362,6 +417,16 @@ impl EncryptionService {
     /// did.
     pub fn data_key_of(value: &str) -> Result<Option<KeyId>, EncryptionError> {
         Ok(split_named(value)?.map(|named| named.key_id))
+    }
+
+    /// Whether all of `value` has the form of one a data key sealed. An ordinary
+    /// text can start like one.
+    pub fn is_sealed_with_data_key(value: &str) -> bool {
+        sealed_at_start(value) == Some(value)
+            && split_named(value)
+                .ok()
+                .flatten()
+                .is_some_and(|named| BASE64.decode(named.body).is_ok())
     }
 
     /// The column `value` says it was sealed for. Only opening it shows that this
@@ -430,6 +495,7 @@ impl EncryptionService {
         data: &[u8],
         associated_data: &[u8],
     ) -> Result<String, EncryptionError> {
+        self.refuse_when_keys_are_gone()?;
         // One ring for the choice and the key.
         let ring = self.ring.load();
         let Some(id) = ring.active(purpose) else {
@@ -471,6 +537,41 @@ impl EncryptionService {
     /// Resolves once a value named a data key this process has not opened.
     pub async fn data_key_missing(&self) {
         self.key_missing.notified().await;
+    }
+
+    /// Say whether the data keys that seal new values are still stored. While they
+    /// are not, nothing is sealed, with the installation key neither: the database
+    /// is not the one this process started with, and what it would seal could not
+    /// be read after a restart. What is open here still opens.
+    ///
+    /// Returns whether that is new.
+    pub fn set_data_keys_gone(&self, gone: bool) -> bool {
+        self.keys_gone
+            .swap(gone, std::sync::atomic::Ordering::AcqRel)
+            != gone
+    }
+
+    /// Whether the data keys are gone from the database.
+    pub fn data_keys_gone(&self) -> bool {
+        self.keys_gone.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn refuse_when_keys_are_gone(&self) -> Result<(), EncryptionError> {
+        if self.data_keys_gone() {
+            return Err(EncryptionError::DataKeysGone);
+        }
+        Ok(())
+    }
+
+    /// Seal with the installation key, in the format from before data keys. For
+    /// values this process sealed with data keys that are gone from a database
+    /// that never had them, and for nothing else.
+    pub fn encrypt_with_installation_key(
+        &self,
+        data: &[u8],
+        associated_data: &[u8],
+    ) -> Result<String, EncryptionError> {
+        seal_with(&self.master_key, data, associated_data)
     }
 
     /// Replace the data keys this process has opened. Readers see the old set
@@ -527,6 +628,7 @@ impl EncryptionService {
         data: &[u8],
         associated_data: &[u8],
     ) -> Result<String, EncryptionError> {
+        self.refuse_when_keys_are_gone()?;
         let ring = self.ring.load();
         let key = ring
             .sealing(id)
@@ -615,6 +717,72 @@ mod tests {
         ring.activate(purpose, id);
         service.install_data_keys(ring);
         service
+    }
+
+    #[test]
+    fn a_text_that_only_starts_like_a_sealed_value_is_none() {
+        let service = sealing_with("k1");
+        let placed = service.encrypt_in("webhooks.secret", b"").unwrap();
+        let unplaced = service.encrypt(b"secret").unwrap();
+        let in_document = service
+            .encrypt_in("settings.data/geo", b"a longer secret")
+            .unwrap();
+        for value in [&placed, &unplaced, &in_document] {
+            assert_eq!(sealed_at_start(value), Some(value.as_str()));
+            assert!(EncryptionService::is_sealed_with_data_key(value), "{value}");
+            let within = format!("{value}\", and more");
+            assert_eq!(sealed_at_start(&within), Some(value.as_str()));
+            assert!(!EncryptionService::is_sealed_with_data_key(&within));
+        }
+        let body = "QUJD".repeat(10);
+        for text in [
+            "tk1:",
+            "tk1:k1",
+            "tk1:k1:",
+            "tk1:k1:a note about this key",
+            "tk1:k1:webhooks.secret:",
+            "tk1:k1:webhooks.secret:QUJD",
+            &format!("tk1:k1:not a place:{body}"),
+            &format!("tk1:k1:noplace:{body}"),
+            &format!("tk1:k1:.secret:{body}"),
+            &format!("tk1:K1:{body}"),
+            &format!("tk1::{body}"),
+            &body,
+        ] {
+            assert_eq!(sealed_at_start(text), None, "{text}");
+            assert!(!EncryptionService::is_sealed_with_data_key(text), "{text}");
+        }
+        // The end of a value that was cut off is not base64.
+        assert!(!EncryptionService::is_sealed_with_data_key(&format!(
+            "tk1:k1:{body}A"
+        )));
+    }
+
+    #[test]
+    fn while_the_data_keys_are_gone_nothing_is_sealed_and_everything_opens() {
+        let service = sealing_with("k1");
+        let id = KeyId::parse("k1").unwrap();
+        let sealed = service.encrypt_in("webhooks.secret", b"secret").unwrap();
+        assert!(service.set_data_keys_gone(true));
+        assert!(!service.set_data_keys_gone(true), "it was known");
+        assert!(service.data_keys_gone());
+        for refused in [
+            service.encrypt_in("webhooks.secret", b"x"),
+            service.encrypt(b"x"),
+            service.encrypt_for(KeyPurpose::Certificates, b"x"),
+            service.encrypt_with_data_key(&id, b"x"),
+            service.create_project_data_key(1, "key"),
+        ] {
+            let error = refused.unwrap_err();
+            assert!(matches!(error, EncryptionError::DataKeysGone));
+            assert!(error.to_string().starts_with("Nothing was saved"));
+        }
+        assert_eq!(
+            service.decrypt_in("webhooks.secret", &sealed).unwrap(),
+            b"secret"
+        );
+        assert!(service.set_data_keys_gone(false));
+        service.encrypt(b"x").unwrap();
     }
 
     #[test]
