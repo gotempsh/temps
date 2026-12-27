@@ -19,10 +19,10 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use crate::installation_key_check::{judge, KeyEvidence};
+use crate::installation_key_check::{judge, KeyEvidence, Unclear};
 use crate::installation_key_doubt;
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
@@ -237,6 +237,9 @@ pub struct DataKeys {
     db: Arc<DatabaseConnection>,
     encryption: Arc<EncryptionService>,
     provider: Arc<dyn KeyProvider>,
+    /// Why the key of this process was in doubt at its start. The noted doubt can
+    /// be about another server's key.
+    unclear: Arc<OnceLock<Unclear>>,
 }
 
 impl DataKeys {
@@ -251,7 +254,13 @@ impl DataKeys {
             db,
             encryption,
             provider,
+            unclear: Arc::default(),
         }
+    }
+
+    /// What spoke against the key of this process at its start.
+    pub fn unclear(&self) -> Option<&Unclear> {
+        self.unclear.get()
     }
 
     /// Store the installation key as the derivation key, unless one is stored.
@@ -293,6 +302,8 @@ impl DataKeys {
             .await
             .map_err(database("checking the encryption key before storing"))?;
         if let KeyEvidence::Unclear(unclear) = &judgement.evidence {
+            // Judged once per start, so there is no earlier answer to replace.
+            let _ = self.unclear.set(unclear.clone());
             let values = judgement.values.as_deref();
             installation_key_doubt::note(self.db.as_ref(), &self.encryption, unclear, values)
                 .await
@@ -314,6 +325,10 @@ impl DataKeys {
         }
         let first = self.wrapped_installation_key().await?;
         let transaction = self.db.begin().await.map_err(database("storing"))?;
+        // In the order of `keep_key`, or the two could wait for each other.
+        installation_key_doubt::lock(&transaction)
+            .await
+            .map_err(database("storing"))?;
         first.store(&transaction).await?;
         transaction.commit().await.map_err(database("storing"))?;
         Ok(false)

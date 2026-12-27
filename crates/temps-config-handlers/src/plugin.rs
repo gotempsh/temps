@@ -237,23 +237,22 @@ impl TempsPlugin for ConfigPlugin {
             audit_service: audit_service.clone(),
         });
 
+        // The standalone proxy's plugin context has no data keys.
+        let data_keys = context.get_service::<temps_config::data_keys::DataKeys>();
         let encryption_key_state = Arc::new(crate::encryption_key::EncryptionKeyHandlerState {
             config_service: config_service.clone(),
             encryption_service: encryption_service.clone(),
+            data_keys: data_keys.clone(),
         });
-
-        // The standalone proxy's plugin context has no data keys.
-        let keep_encryption_key_state = context
-            .get_service::<temps_config::data_keys::DataKeys>()
-            .map(|data_keys| {
-                Arc::new(crate::encryption_key::keep::KeepEncryptionKeyState {
-                    config_service: config_service.clone(),
-                    encryption_service: encryption_service.clone(),
-                    data_keys,
-                    sensitive_action_authorizer: sensitive_action_authorizer.clone(),
-                    audit_service: context.require_service::<temps_audit::AuditService>(),
-                })
-            });
+        let keep_encryption_key_state = data_keys.map(|data_keys| {
+            Arc::new(crate::encryption_key::keep::KeepEncryptionKeyState {
+                config_service: config_service.clone(),
+                encryption_service: encryption_service.clone(),
+                data_keys,
+                sensitive_action_authorizer: sensitive_action_authorizer.clone(),
+                audit_service: context.require_service::<temps_audit::AuditService>(),
+            })
+        });
 
         // Create SettingsState
         let settings_state = Arc::new(SettingsState {

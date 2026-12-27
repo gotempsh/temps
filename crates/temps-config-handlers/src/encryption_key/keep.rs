@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use temps_auth::{permission_guard, AuthContext, RequireAuth};
 use temps_config::data_keys::keep::{KeepKeyError, KeptKey};
 use temps_config::data_keys::DataKeys;
-use temps_config::ConfigService;
+use temps_config::{ConfigService, InstallationKeyStatus};
 use temps_core::error_builder::ErrorBuilder;
 use temps_core::problemdetails::Problem;
 use temps_core::{AuditContext, AuditOperation, RequestMetadata, SensitiveAction};
@@ -189,8 +189,13 @@ pub async fn keep_encryption_key(
         .map_err(problem)?;
     state.audit_service.publish(recorded);
     info!(user_id = auth.user_id(), "The encryption key was kept");
-    let answer = super::read(&state.config_service, &state.encryption_service).await?;
-    Ok(Json(answer))
+    // It is decided, so nothing that can fail may follow.
+    Ok(Json(EncryptionKeyResponse::new(
+        InstallationKeyStatus::Confirmed,
+        super::source(&state.config_service),
+        &state.encryption_service,
+        None,
+    )))
 }
 
 #[cfg(test)]

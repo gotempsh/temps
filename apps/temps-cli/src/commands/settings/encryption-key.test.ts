@@ -44,6 +44,16 @@ test('says that the key does not fit, where it is read from and what to do', asy
   expect(recorded.stdout + recorded.stderr).not.toContain('If it is lost')
 })
 
+test('shows what a server of an earlier release answers', async () => {
+  const { state, source, since, secrets_opened, secrets_tried, unopened } = KEY
+  const shown = await run({ state, source, since, secrets_opened, secrets_tried, unopened })
+  expect(shown.error).toBeUndefined()
+  const text = shown.stdout + shown.stderr
+  expect(text).toContain('it opened 0 of 4')
+  expect(text).toContain('/data/encryption_key')
+  expect(text).not.toContain('undefined')
+})
+
 test('says which key encrypts new secrets on a server started in spite of the record', async () => {
   const shown = await run({ ...KEY, can_be_kept: false, refuses_secrets: false, started_in_spite_of_the_record: true })
   const text = shown.stdout + shown.stderr

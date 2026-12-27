@@ -9,15 +9,15 @@
 //! finds out ([`EncryptionService::set_saves`]); every value passes here, so no
 //! place that saves one can be forgotten.
 
-use std::cell::Cell;
 use std::future::Future;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use super::{EncryptionError, EncryptionService};
 
 tokio::task_local! {
-    /// Why a value was refused while the task ran.
-    static REFUSED: Cell<Option<Refusal>>;
+    /// Why a value was refused while the task ran, or one it waits for.
+    static REFUSED: Arc<Mutex<Option<Refusal>>>;
 }
 
 /// What this process may encrypt.
@@ -118,19 +118,31 @@ impl EncryptionService {
 
 fn refuse(refusal: Refusal) -> Result<(), EncryptionError> {
     // Outside of `with_refusal` nobody asks.
-    let _ = REFUSED.try_with(|refused| refused.set(Some(refusal)));
+    let _ = REFUSED.try_with(|refused| {
+        *refused.lock().unwrap_or_else(PoisonError::into_inner) = Some(refusal);
+    });
     Err(refusal.into())
 }
 
 /// Run `work`, and also give why a value was not encrypted meanwhile. Every
 /// place that saves one has its own error for that.
 pub async fn with_refusal<T>(work: impl Future<Output = T>) -> (T, Option<Refusal>) {
-    REFUSED
-        .scope(Cell::new(None), async {
-            let answer = work.await;
-            (answer, REFUSED.with(Cell::get))
-        })
-        .await
+    let refused = Arc::new(Mutex::new(None));
+    let answer = REFUSED.scope(refused.clone(), work).await;
+    let refusal = *refused.lock().unwrap_or_else(PoisonError::into_inner);
+    (answer, refusal)
+}
+
+/// `work` for a task of its own that the caller waits for: [`with_refusal`] around
+/// the caller also learns what was refused there.
+pub fn note_for_caller<F: Future>(work: F) -> impl Future<Output = F::Output> {
+    let caller = REFUSED.try_with(Arc::clone).ok();
+    async move {
+        match caller {
+            Some(refused) => REFUSED.scope(refused, work).await,
+            None => work.await,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -193,5 +205,27 @@ mod tests {
         assert_eq!(refusal, Some(Refusal::KeyDoesNotFit));
         let (_, refusal) = with_refusal(async { service.made_by_temps().encrypt(b"value") }).await;
         assert_eq!(refusal, None);
+    }
+
+    /// Handlers finish a write on a task of its own.
+    #[tokio::test]
+    async fn a_refusal_on_a_task_the_caller_waits_for_is_noted() {
+        let service = Arc::new(service());
+        service.set_saves(Saves::OnlyMadeByTemps);
+        let refused = |service: &Arc<EncryptionService>| {
+            let service = service.clone();
+            async move {
+                service
+                    .encrypt(b"value")
+                    .map_err(|_| crate::error_builder::internal_server_error().build())
+            }
+        };
+        let write = crate::detached_write::run_to_completion("save", refused(&service));
+        let (answer, refusal) = with_refusal(write).await;
+        assert!(answer.is_err());
+        assert_eq!(refusal, Some(Refusal::KeyDoesNotFit));
+        // Also when nobody asks.
+        let write = crate::detached_write::run_to_completion("save", refused(&service));
+        assert!(write.await.is_err());
     }
 }

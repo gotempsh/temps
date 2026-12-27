@@ -25,15 +25,16 @@ use std::collections::HashSet;
 
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, EntityTrait,
-    QueryFilter, QuerySelect, Set, Statement, TransactionTrait,
+    ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction, DbErr,
+    EntityTrait, QueryFilter, QuerySelect, Set, Statement, TransactionTrait,
 };
 use temps_core::data_keys::KeyPurpose;
 use temps_core::key_provider::KeyProvider;
+use temps_core::saves::Saves;
 use temps_core::EncryptionService;
 use temps_entities::{encryption_data_key_wraps, encryption_data_keys, encryption_key_doubts};
 
-use crate::installation_key_check::{RememberedValues, Unclear, ValueId};
+use crate::installation_key_check::{RememberedValues, Unclear, ValueId, NONCE_LENGTH};
 
 /// Whether the key of this process is on record as the one this installation
 /// uses. Only then may Temps encrypt stored values nobody just entered.
@@ -56,6 +57,64 @@ pub async fn installation_key_is_doubted(
 ) -> Result<bool, DbErr> {
     let status = status(db, encryption).await?;
     Ok(matches!(status, InstallationKeyStatus::DoesNotFit(_)))
+}
+
+/// Which values that do not open Temps may replace with new ones on its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplaceableValues {
+    /// Every one: the key is the installation's, so nothing opens them any more.
+    All,
+    /// None: another key may still open them.
+    None,
+    /// The key is in doubt, but opens some of the secrets people entered. These
+    /// values are from before the doubt, so another key may open them. The others
+    /// were made while the server ran with another key for a while.
+    AllBut(HashSet<String>),
+}
+
+impl ReplaceableValues {
+    /// Whether `stored`, as it is in the database, is one of them.
+    pub fn allows(&self, stored: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::None => false,
+            Self::AllBut(starts) => {
+                let start: String = stored.chars().take(NONCE_LENGTH).collect();
+                !starts.contains(&start)
+            }
+        }
+    }
+}
+
+/// What of `column`, which holds values Temps can make again, it may replace when
+/// the key of this process does not open it.
+pub async fn replaceable_values(
+    db: &impl ConnectionTrait,
+    encryption: &EncryptionService,
+    table: &str,
+    column: &str,
+) -> Result<ReplaceableValues, DbErr> {
+    let recorded = recorded_keys(db).await?;
+    let own = own_key(encryption);
+    if recorded.contains(&own) {
+        return Ok(ReplaceableValues::All);
+    }
+    if !recorded.is_empty() || encryption.saves() != Saves::Open {
+        return Ok(ReplaceableValues::None);
+    }
+    let Some(doubt) = before(db)
+        .await?
+        .filter(|doubt| doubt.key_refs.contains(&own))
+    else {
+        return Ok(ReplaceableValues::None);
+    };
+    Ok(doubt.values.map_or(ReplaceableValues::None, |values| {
+        let of_column = values
+            .into_iter()
+            .filter(|(of, name, _)| of == table && name == column)
+            .map(|(_, _, start)| start);
+        ReplaceableValues::AllBut(of_column.collect())
+    }))
 }
 
 pub(crate) fn own_key(encryption: &EncryptionService) -> String {
@@ -174,6 +233,15 @@ fn json(error: serde_json::Error) -> DbErr {
     DbErr::Json(format!("encryption_key_doubts: {error}"))
 }
 
+/// Until the end of the transaction nobody else notes a doubt or decides one. The
+/// table, because there may be no row yet. Taken before a key is stored.
+pub(crate) async fn lock(transaction: &DatabaseTransaction) -> Result<(), DbErr> {
+    transaction
+        .execute_unprepared("LOCK TABLE encryption_key_doubts IN SHARE ROW EXCLUSIVE MODE")
+        .await?;
+    Ok(())
+}
+
 /// Remember that it is unclear whether the key is the right one. What there was
 /// at the first doubt stays, and so does every key that did not fit since; what
 /// an administrator is told is brought up to date.
@@ -187,9 +255,7 @@ pub(crate) async fn note(
     values: Option<&[RememberedValues]>,
 ) -> Result<(), DbErr> {
     let txn = db.begin().await?;
-    // Held until the commit: a row to lock may not exist yet.
-    txn.execute_unprepared("LOCK TABLE encryption_key_doubts IN SHARE ROW EXCLUSIVE MODE")
-        .await?;
+    lock(&txn).await?;
     let earlier = current(&txn).await?;
     let mut key_refs: Vec<String> = earlier
         .map(|doubt| serde_json::from_value(doubt.key_refs))

@@ -12,7 +12,8 @@ use std::sync::Arc;
 use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::get, Json, Router};
 use serde::Serialize;
 use temps_auth::{permission_guard, RequireAuth};
-use temps_config::{ConfigService, InstallationKeyStatus, SecretSource};
+use temps_config::data_keys::DataKeys;
+use temps_config::{ConfigService, InstallationKeyStatus, SecretSource, Unclear};
 use temps_core::error_builder::ErrorBuilder;
 use temps_core::key_provider::KeyProvider;
 use temps_core::problemdetails::Problem;
@@ -24,6 +25,8 @@ use utoipa::{OpenApi, ToSchema};
 pub struct EncryptionKeyHandlerState {
     pub config_service: Arc<ConfigService>,
     pub encryption_service: Arc<temps_core::EncryptionService>,
+    /// What this server judged at its start. The standalone proxy judges no key.
+    pub data_keys: Option<Arc<DataKeys>>,
 }
 
 pub type EncryptionKeyRouterState = Arc<EncryptionKeyHandlerState>;
@@ -78,10 +81,12 @@ pub struct EncryptionKeyResponse {
 }
 
 impl EncryptionKeyResponse {
+    /// `unclear` is what this server found at its start.
     fn new(
         status: InstallationKeyStatus,
         source: Option<SecretSource>,
         encryption: &EncryptionService,
+        unclear: Option<&Unclear>,
     ) -> Self {
         let key = encryption.local_key_provider().key_ref().to_string();
         let refuses_secrets = match encryption.saves() {
@@ -106,16 +111,35 @@ impl EncryptionKeyResponse {
             InstallationKeyStatus::Confirmed => state(EncryptionKeyState::Confirmed),
             InstallationKeyStatus::NotConfirmed => state(EncryptionKeyState::NotConfirmed),
             InstallationKeyStatus::DoesNotFit(None) => state(EncryptionKeyState::DoesNotFit),
-            InstallationKeyStatus::DoesNotFit(Some(doubt)) => Self {
-                can_be_kept: serde_json::from_value::<Vec<String>>(doubt.key_refs)
-                    .is_ok_and(|keys| keys.contains(&key)),
-                since: Some(doubt.noted_at),
-                secrets_opened: doubt.values_opened,
-                secrets_tried: doubt.values_tried,
-                unopened: serde_json::from_value(doubt.unopened_columns).unwrap_or_default(),
-                not_judged: serde_json::from_value(doubt.not_judged).unwrap_or_default(),
-                ..state(EncryptionKeyState::DoesNotFit)
-            },
+            InstallationKeyStatus::DoesNotFit(Some(doubt)) => {
+                let keys: Vec<String> = serde_json::from_value(doubt.key_refs).unwrap_or_default();
+                let answer = Self {
+                    can_be_kept: keys.contains(&key),
+                    since: Some(doubt.noted_at),
+                    ..state(EncryptionKeyState::DoesNotFit)
+                };
+                let count = |number: usize| i32::try_from(number).unwrap_or(i32::MAX);
+                match unclear {
+                    Some(unclear) => Self {
+                        secrets_opened: count(unclear.opened),
+                        secrets_tried: count(unclear.tried),
+                        unopened: unclear.columns.clone(),
+                        not_judged: unclear.not_judged.clone(),
+                        ..answer
+                    },
+                    // Every server notes there what it found, so with several keys it
+                    // may not be about this one.
+                    None if keys == [key.clone()] => Self {
+                        secrets_opened: doubt.values_opened,
+                        secrets_tried: doubt.values_tried,
+                        unopened: serde_json::from_value(doubt.unopened_columns)
+                            .unwrap_or_default(),
+                        not_judged: serde_json::from_value(doubt.not_judged).unwrap_or_default(),
+                        ..answer
+                    },
+                    None => answer,
+                }
+            }
         }
     }
 }
@@ -157,17 +181,9 @@ async fn get_encryption_key(
     State(state): State<EncryptionKeyRouterState>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, SettingsRead);
-    Ok(Json(
-        read(&state.config_service, &state.encryption_service).await?,
-    ))
-}
-
-pub(crate) async fn read(
-    config_service: &ConfigService,
-    encryption_service: &EncryptionService,
-) -> Result<EncryptionKeyResponse, Problem> {
-    let status = config_service
-        .encryption_key_status(encryption_service)
+    let status = state
+        .config_service
+        .encryption_key_status(&state.encryption_service)
         .await
         .map_err(|error| {
             error!(%error, "Failed to read what is known about the encryption key");
@@ -177,17 +193,21 @@ pub(crate) async fn read(
                 .detail("What is known about the encryption key could not be read. Try again.")
                 .build()
         })?;
-    // The status counts, and the start already read the key from there.
-    let source =
-        temps_config::installation_key_source(&config_service.data_dir()).unwrap_or_else(|error| {
-            error!(%error, "Failed to find out where the encryption key is read from");
-            None
-        });
-    Ok(EncryptionKeyResponse::new(
+    Ok(Json(EncryptionKeyResponse::new(
         status,
-        source,
-        encryption_service,
-    ))
+        source(&state.config_service),
+        &state.encryption_service,
+        state.data_keys.as_ref().and_then(|keys| keys.unclear()),
+    )))
+}
+
+/// Where the key is read from. The rest of the answer counts, and the start already
+/// read the key from there.
+fn source(config_service: &ConfigService) -> Option<SecretSource> {
+    temps_config::installation_key_source(&config_service.data_dir()).unwrap_or_else(|error| {
+        error!(%error, "Failed to find out where the encryption key is read from");
+        None
+    })
 }
 
 #[cfg(test)]
@@ -246,6 +266,7 @@ mod tests {
                 encryption_service: Arc::new(
                     temps_core::EncryptionService::new(&"1".repeat(64)).unwrap(),
                 ),
+                data_keys: None,
             }));
         let mut request = Request::builder()
             .uri("/settings/encryption-key")
@@ -285,7 +306,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_key_that_does_not_fit_is_reported_with_what_it_does_not_open() {
-        let (status, body) = ask(vec![vec![], vec![doubt().into_mock_row()]], admin()).await;
+        let own = EncryptionService::new(&"1".repeat(64)).unwrap();
+        let own = own.local_key_provider().key_ref().to_string();
+        let about = |keys: &[&str]| {
+            vec![encryption_key_doubts::Model {
+                key_refs: serde_json::json!(keys),
+                ..doubt()
+            }
+            .into_mock_row()]
+        };
+        let (status, body) = ask(vec![vec![], about(&[&own])], admin()).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(answer["state"], "does_not_fit");
@@ -298,21 +328,22 @@ mod tests {
             serde_json::json!(["git_providers.auth_config"])
         );
         assert!(!body.contains("start-of-a-secret"), "{body}");
-        assert_eq!(
-            answer["can_be_kept"], false,
-            "the doubt is about another key"
-        );
-        let own = EncryptionService::new(&"1".repeat(64)).unwrap();
-        let own = own.local_key_provider().key_ref().to_string();
         assert_eq!(answer["key"], own);
-        let doubt = encryption_key_doubts::Model {
-            key_refs: serde_json::json!(["local:0123", own]),
-            ..doubt()
-        };
-        let (_, body) = ask(vec![vec![], vec![doubt.into_mock_row()]], admin()).await;
-        let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(answer["can_be_kept"], true);
         assert_eq!(answer["refuses_secrets"], false);
+
+        // About another server's key, or perhaps about that one.
+        for (keys, can_be_kept) in [
+            (vec!["local:0123"], false),
+            (vec!["local:0123", own.as_str()], true),
+        ] {
+            let (_, body) = ask(vec![vec![], about(&keys)], admin()).await;
+            let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(answer["can_be_kept"], can_be_kept);
+            assert_eq!(answer["secrets_tried"], 0, "{body}");
+            assert_eq!(answer["unopened"], serde_json::json!([]));
+            assert_eq!(answer["not_judged"], serde_json::json!([]));
+        }
     }
 
     #[tokio::test]
@@ -336,7 +367,8 @@ mod tests {
     fn the_file_that_belongs_there_is_named() {
         let source = |source| {
             let key = EncryptionService::new(&"1".repeat(64)).unwrap();
-            EncryptionKeyResponse::new(InstallationKeyStatus::Confirmed, Some(source), &key).source
+            let status = InstallationKeyStatus::Confirmed;
+            EncryptionKeyResponse::new(status, Some(source), &key, None).source
         };
         let path = std::path::PathBuf::from("/data/encryption_key");
         assert_eq!(

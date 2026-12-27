@@ -1060,13 +1060,15 @@ async fn create_service(
     // away -- a closed page, a dropped connection, a client timeout -- cancels
     // only this wait, never a service half created or created but unlinked
     // and unaudited (#2503).
-    let creation = tokio::spawn(create_service_and_follow_up(
-        app_state.clone(),
-        auth.user_id(),
-        metadata,
-        engine,
-        target_project_id,
-        service_config,
+    let creation = tokio::spawn(temps_core::saves::note_for_caller(
+        create_service_and_follow_up(
+            app_state.clone(),
+            auth.user_id(),
+            metadata,
+            engine,
+            target_project_id,
+            service_config,
+        ),
     ));
     match creation.await {
         Ok(result) => result,
@@ -3446,6 +3448,7 @@ async fn run_to_completion<T: Send + 'static>(
     service_id: i32,
     work: impl std::future::Future<Output = Result<T, Problem>> + Send + 'static,
 ) -> Result<T, Problem> {
+    let work = temps_core::saves::note_for_caller(work);
     tokio::spawn(work).await.map_err(|error| {
         error!(service_id, operation, error = %error, "service operation stopped unexpectedly");
         internal_server_error()

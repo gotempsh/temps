@@ -45,7 +45,7 @@ const NAMED_COLUMNS: usize = 5;
 
 /// The part of a sealed value that recognises it: its random nonce, and nothing of
 /// what is in it.
-const NONCE_LENGTH: usize = 16;
+pub(crate) const NONCE_LENGTH: usize = 16;
 
 /// How many values are remembered after a doubtful start, some 400 kB. With more
 /// there, none is, and another key has to open them all.
@@ -300,6 +300,8 @@ struct Found {
     not_judged: Vec<String>,
     /// Another key may have sealed them since the doubt began, so they say nothing.
     since: usize,
+    /// Some of those were entered by people.
+    entered_since: bool,
     opens_something: bool,
     seen: Vec<RememberedValues>,
     seen_count: usize,
@@ -391,7 +393,9 @@ pub(crate) async fn judge(
     }
 
     let is_clear = found.is_clear() && !is_doubted && (before.is_none() || found.opens_something);
-    let opens_none_entered = found.entered.tried > 0 && found.entered.opened == 0;
+    // What was entered since is no evidence, but it is there, and does not open.
+    let some_entered = found.entered.tried > 0 || found.entered_since;
+    let opens_none_entered = some_entered && found.entered.opened == 0;
     let values = (found.seen_count <= REMEMBERED).then(|| std::mem::take(&mut found.seen));
     Ok(Judgement {
         evidence: if found.is_nothing() {
@@ -482,6 +486,7 @@ fn look_at(
     let id = (column.table.to_string(), column.column.to_string(), nonce);
     if !opens && before.is_some_and(|before| !before.contains(&id)) {
         found.since += 1;
+        found.entered_since |= secret.origin == Origin::Entered;
         return;
     }
     found.remember(column, &id.2);

@@ -324,6 +324,53 @@ async fn a_key_that_opens_some_secrets_or_has_none_against_it_saves() {
     saves(&keys).expect("it opens one of them");
 }
 
+/// What was saved since the first doubt is no evidence for or against a key, but a
+/// key that opens nothing people entered still saves none.
+#[tokio::test]
+async fn a_key_that_opens_nothing_entered_since_refuses_as_well() {
+    let Some(server) = Server::new().await else {
+        return;
+    };
+    server.project().await;
+    server.secret("ONE", &server.right).await;
+    server.secret("TWO", &server.wrong).await;
+    let keys = server.started(&server.wrong).await;
+    saves(&keys).expect("it opens one of them");
+    server.run("DELETE FROM secrets").await;
+    server.secret("ONE", &server.wrong).await;
+    server.secret("TWO", &server.wrong).await;
+
+    let keys = server.started(&server.right).await;
+    assert!(server.doubt().await.is_some());
+    assert!(is_doubted(saves(&keys)));
+}
+
+/// A first start and a decision wait for one another, and never both.
+#[tokio::test]
+async fn a_start_waits_for_a_decision() {
+    let Some(server) = Server::new().await else {
+        return;
+    };
+    let db = server.database.connection_arc();
+    let decision = db.begin().await.unwrap();
+    installation_key_doubt::lock(&decision).await.unwrap();
+    let start = server.started(&server.right);
+    let decide = async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        decision
+            .execute_unprepared(
+                "INSERT INTO encryption_data_keys (id, purpose, check_value, created_at) \
+                 VALUES (repeat('a', 32), 'derivation', 'value', now())",
+            )
+            .await
+            .expect("the start holds nothing the decision needs");
+        decision.rollback().await.unwrap();
+    };
+    let (keys, ()) = tokio::join!(start, decide);
+    saves(&keys).expect("it is recorded after that");
+    assert!(server.start(&server.right).await);
+}
+
 /// `--start-with-unopened-data-keys`: whoever says so can go on.
 #[tokio::test]
 async fn a_server_started_in_spite_of_the_record_saves() {

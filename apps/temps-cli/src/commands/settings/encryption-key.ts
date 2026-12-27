@@ -36,7 +36,8 @@ async function encryptionKeyAction(options: { json?: boolean }): Promise<void> {
   }
   newline()
   show(key)
-  keyValue('Key', key.key)
+  // A server of an earlier release does not say which.
+  if (key.key) keyValue('Key', key.key)
   if (key.source) keyValue('Read from', key.source)
   newline()
 }
@@ -73,5 +74,6 @@ function show(key: EncryptionKeyResponse): void {
   )
   if (key.since) keyValue('Since', key.since)
   if (key.unopened.length > 0) keyValue('Not opened', key.unopened.join(', '))
-  if (key.not_judged.length > 0) keyValue('Not judged', key.not_judged.join(', '))
+  // Nor this.
+  if (key.not_judged?.length > 0) keyValue('Not judged', key.not_judged.join(', '))
 }

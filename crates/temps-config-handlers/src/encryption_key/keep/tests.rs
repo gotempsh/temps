@@ -84,9 +84,13 @@ async fn in_doubt() -> Option<Installation> {
         temps_geo::MockGeoIpService::new(),
     ));
     let addresses = Arc::new(temps_geo::IpAddressService::new(db.clone(), geoip));
+    // Once a key is kept nothing is read any more: a database that answers nothing
+    // must not make a failure of it.
+    let gone =
+        Arc::new(sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection());
     let routes =
         configure_keep_encryption_key_routes().with_state(Arc::new(KeepEncryptionKeyState {
-            config_service: Arc::new(ConfigService::new(Arc::new(config), db.clone())),
+            config_service: Arc::new(ConfigService::new(Arc::new(config), gone)),
             encryption_service: encryption.clone(),
             data_keys: data_keys.clone(),
             sensitive_action_authorizer: Arc::new(DefaultSensitiveActionAuthorizer::new(
@@ -196,6 +200,62 @@ async fn an_administrator_keeps_the_key_they_saw() {
     assert_eq!(body["title"], "Encryption Key On Record");
 }
 
+/// Servers that share a database note their doubt in one place, and each still says
+/// what it found itself.
+#[tokio::test]
+async fn a_server_does_not_show_what_another_one_found() {
+    let Some(server) = in_doubt().await else {
+        return;
+    };
+    let db = server.database.connection_arc();
+    let own = Arc::new(EncryptionService::new(&"c".repeat(64)).unwrap());
+    server
+        .database
+        .execute_sql(&format!(
+            "INSERT INTO notification_providers \
+             (name, provider_type, config, enabled, created_at, updated_at) \
+             VALUES ('chat', 'slack', '{}', true, now(), now())",
+            own.encrypt_string("{}").unwrap()
+        ))
+        .await
+        .unwrap();
+    let provider = Arc::new(own.local_key_provider());
+    let other = Arc::new(DataKeys::new(db.clone(), own.clone(), provider));
+    other.ensure_derivation_key().await.expect("it starts");
+
+    for (encryption, data_keys, opened, tried) in [
+        (&server.encryption, &server.data_keys, 0, 1),
+        (&own, &other, 1, 2),
+    ] {
+        let config = temps_config::ServerConfig::new(
+            "127.0.0.1:0".to_string(),
+            "postgresql://test@localhost/test".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+        let state = Arc::new(super::super::EncryptionKeyHandlerState {
+            config_service: Arc::new(ConfigService::new(Arc::new(config), db.clone())),
+            encryption_service: encryption.clone(),
+            data_keys: Some(data_keys.clone()),
+        });
+        let routes = super::super::configure_encryption_key_routes().with_state(state);
+        let request = Request::builder()
+            .uri("/settings/encryption-key")
+            .extension(server.admin())
+            .body(Body::empty())
+            .unwrap();
+        let (status, body) = answer(routes.oneshot(request).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["can_be_kept"], true);
+        assert_eq!(
+            (&body["secrets_opened"], &body["secrets_tried"]),
+            (&serde_json::json!(opened), &serde_json::json!(tried)),
+            "{body}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn nobody_else_keeps_a_key() {
     let Some(mut server) = in_doubt().await else {
@@ -298,9 +358,23 @@ fn saving(server: &Installation) -> Router {
     };
     let data_keys = server.data_keys.clone();
     let missing = || async { (StatusCode::NOT_FOUND, "no such thing") };
+    // As handlers finish a write and its audit entry for a client that has gone.
+    let detached = {
+        let encryption = server.encryption.clone();
+        move || {
+            temps_core::detached_write::run_to_completion("save a secret", async move {
+                encryption
+                    .encrypt_string("entered")
+                    .map_err(|_| temps_core::error_builder::internal_server_error().build())
+            })
+        }
+    };
+    let finished =
+        axum::middleware::from_fn(temps_core::completed_writes::run_writes_to_completion);
     Router::new()
         .route("/secrets", post(save.clone()).get(save))
         .route("/missing", post(missing))
+        .route("/detached", post(detached).layer(finished))
         .layer(axum::middleware::from_fn(move |request, next| {
             explain_refused_saves(data_keys.clone(), request, next)
         }))
@@ -336,6 +410,9 @@ async fn a_refused_save_says_why_and_how_to_go_on() {
     ] {
         assert!(body.contains(part), "{part}: {body}");
     }
+    let (status, body) = send(&routes, "POST", "/detached").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.contains("temps encryption-key keep"), "{body}");
     // What has another reason keeps its answer, and so does what only reads.
     let (status, body) = send(&routes, "POST", "/missing").await;
     assert_eq!(

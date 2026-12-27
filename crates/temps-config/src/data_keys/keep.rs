@@ -139,8 +139,7 @@ impl DataKeys {
         let failed = database("deciding about");
         let transaction = self.db.begin().await.map_err(&failed)?;
         // A start that judges its own key waits, and then finds this decision.
-        transaction
-            .execute_unprepared("LOCK TABLE encryption_key_doubts IN SHARE ROW EXCLUSIVE MODE")
+        installation_key_doubt::lock(&transaction)
             .await
             .map_err(&failed)?;
         self.doubt(&transaction).await?;
