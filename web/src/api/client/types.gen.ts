@@ -100777,6 +100777,10 @@ export type UpdateEnvironmentVariableErrors = {
      */
     404: unknown;
     /**
+     * The key is already used in the same scope, or the stored plain value cannot become a secret while the server's encryption key is not confirmed
+     */
+    409: unknown;
+    /**
      * Internal server error
      */
     500: unknown;

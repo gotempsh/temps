@@ -189662,6 +189662,9 @@
           "404": {
             "description": "Project or variable not found"
           },
+          "409": {
+            "description": "The key is already used in the same scope, or the stored plain value cannot become a secret while the server's encryption key is not confirmed"
+          },
           "500": {
             "description": "Internal server error"
           }
