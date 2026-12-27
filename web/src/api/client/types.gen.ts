@@ -80381,6 +80381,10 @@ export type RegisterNodeErrors = {
      */
     400: unknown;
     /**
+     * The server's encryption key does not fit the stored secrets; the node was not registered
+     */
+    409: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -121221,6 +121225,10 @@ export type MintEnrollmentTokenErrors = {
      */
     403: unknown;
     /**
+     * The server's encryption key does not fit the stored secrets; nothing was created
+     */
+    409: unknown;
+    /**
      * This installation asks for the second factor before a machine can be let in; nothing was created
      */
     428: unknown;
@@ -121326,6 +121334,10 @@ export type GenerateJoinTokenErrors = {
      * Insufficient permissions
      */
     403: unknown;
+    /**
+     * The server's encryption key does not fit the stored secrets; nothing was created
+     */
+    409: unknown;
     /**
      * This installation asks for the second factor before a machine can be let in; nothing was created
      */

@@ -155726,6 +155726,9 @@
           "400": {
             "description": "Validation error"
           },
+          "409": {
+            "description": "The server's encryption key does not fit the stored secrets; the node was not registered"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -222551,6 +222554,9 @@
           "403": {
             "description": "Insufficient permissions"
           },
+          "409": {
+            "description": "The server's encryption key does not fit the stored secrets; nothing was created"
+          },
           "428": {
             "description": "This installation asks for the second factor before a machine can be let in; nothing was created"
           },
@@ -222675,6 +222681,9 @@
           },
           "403": {
             "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "The server's encryption key does not fit the stored secrets; nothing was created"
           },
           "428": {
             "description": "This installation asks for the second factor before a machine can be let in; nothing was created"
