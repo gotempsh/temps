@@ -1150,11 +1150,13 @@ jobs:
             # A beta/RC/stable lists everything since the previous non-nightly
             # release; the nightlies in between are folded into this section,
             # and so are libraries-only releases (libraries/v*) and package
-            # tags (sdk/*), which `v[0-9]*` does not match.
-            previous="$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude '*-nightly.*' "$RELEASE_TAG^" 2>/dev/null || true)"
+            # tags (sdk/*), which `v[0-9]*` does not match. v0.1.0-beta.69 was
+            # tagged but never published, so the next release lists its changes
+            # (cliff.toml ignores the tag too; `--ignore-tags` replaces that).
+            previous="$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude '*-nightly.*' --exclude 'v0.1.0-beta.69' "$RELEASE_TAG^" 2>/dev/null || true)"
             # Quoted so the pattern survives the action's unquoted expansion
             # of `args`; git-cliff matches it against the whole tag name.
-            ignore="--ignore-tags '.*-nightly\\..*'"
+            ignore="--ignore-tags '.*-nightly\\..*|^v0\\.1\\.0-beta\\.69\$'"
           fi
           range="$RELEASE_TAG"
           if [[ -n "$previous" ]]; then
