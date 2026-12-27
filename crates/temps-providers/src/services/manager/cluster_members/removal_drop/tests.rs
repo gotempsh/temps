@@ -829,8 +829,7 @@ async fn overlapping_removals_of_a_member_never_both_act() {
             .into_connection(),
     );
     let manager = mock_service_manager_with_db(db.clone());
-    let first = manager.member_removal_locks.for_service(8).await;
-    let _running = first.lock().await;
+    let _running = MemberRemovalClaim::try_new(&manager.cluster_work, 7, 8).unwrap();
     let error = manager.remove_cluster_member(7, 8).await.unwrap_err();
     assert!(
         matches!(
@@ -883,6 +882,112 @@ async fn a_removal_of_a_member_already_gone_stops_at_the_hold() {
         ),
         "{error:?}"
     );
+}
+
+/// An in-place restore marks its cluster `creating` under the row lock before it
+/// deletes anything, and its new members take the old names. A removal that read
+/// the cluster before stops at the hold, with nothing marked, a retry too.
+#[tokio::test]
+async fn a_removal_is_refused_while_its_cluster_is_rebuilt() {
+    for status in ["running", MEMBER_REMOVING_STATUS] {
+        let mut service = encrypted_service_model(7, serde_json::json!({}));
+        service.topology = "cluster".to_string();
+        service.status = "creating".to_string();
+        let mut member = service_member_model(8, 3, "replica");
+        member.status = status.to_string();
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![service]])
+                .append_query_results([vec![member.clone()]])
+                .into_connection(),
+        );
+        let manager = mock_service_manager_with_db(db.clone());
+        let quorum = RemovalQuorum {
+            lost_replacement: None,
+            member_out_of_quorum: true,
+            not_protecting: HashSet::new(),
+            protecting: None,
+            vouched: HashSet::new(),
+        };
+        let error = manager
+            .hold_member_for_removal(7, &member, &quorum)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                ExternalServiceError::ClusterNotSettled { service_id: 7, status, .. }
+                    if status == "creating"
+            ),
+            "{error:?}"
+        );
+        drop(manager);
+        let log = Arc::try_unwrap(db)
+            .expect("database released")
+            .into_transaction_log();
+        assert!(
+            log.iter()
+                .flat_map(|transaction| transaction.statements())
+                .all(|statement| !statement.sql.starts_with("UPDATE")),
+            "nothing was marked: {log:?}"
+        );
+    }
+}
+
+/// A restore may take a cluster over once a member's mark is older than a
+/// removal lasts, so a removal ends at its limit whatever it is waiting for,
+/// and one already past it asks nothing of the worker.
+#[tokio::test]
+async fn a_removal_never_outlives_its_mark() {
+    let mut cluster = Cluster::on_a_worker_answering(|_| DONE).await;
+    // Takes the connection and never answers it.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    cluster.worker.node.address = format!("https://{}", silent.local_addr().unwrap());
+    let with_mark_of_age = |age: chrono::Duration| {
+        let mock = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![cluster.monitor.clone(), cluster.member.clone()]])
+            .append_query_results([vec![cluster.worker.node.clone()]]);
+        let db = Arc::new(cluster.client_reads(mock).into_connection());
+        let manager = mock_service_manager_with_db(db.clone());
+        let held = HeldRemoval {
+            standing: None,
+            monitor_readable: Some(true),
+            already_admitted: false,
+            status_before: "running".to_string(),
+            marked_at: Utc::now() - age,
+        };
+        let (service, member) = (&cluster.service, &cluster.member);
+        async move {
+            let removed = manager
+                .carry_out_removal_in_time(service, member, &held, false, true)
+                .await;
+            drop(manager);
+            let log = Arc::try_unwrap(db)
+                .expect("database released")
+                .into_transaction_log();
+            (removed, log.len())
+        }
+    };
+
+    let just_in_time = MEMBER_REMOVAL_LIMIT - chrono::Duration::milliseconds(500);
+    for (age, began) in [(just_in_time, true), (MEMBER_REMOVAL_LIMIT, false)] {
+        let (removed, statements) = with_mark_of_age(age).await;
+        assert!(
+            matches!(
+                &removed,
+                Err(ExternalServiceError::ClusterMemberRemovalIncomplete {
+                    member_id: 8, reason, ..
+                }) if reason.contains("did not end within 240 seconds")
+            ),
+            "{removed:?}"
+        );
+        assert_eq!(
+            statements > 0,
+            began,
+            "a removal past its limit starts nothing"
+        );
+    }
+    assert!(MEMBER_REMOVAL_LIMIT < MEMBER_REMOVAL_SETTLED_AFTER);
 }
 
 /// With the monitor down nothing tells the primary from a standby: every data

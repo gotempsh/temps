@@ -199,9 +199,6 @@ pub struct ExternalServiceManager {
     /// Keep a link's database assignment stable from validation through
     /// scoped provisioning, without holding a database transaction open.
     project_database_assignment_locks: Arc<manager::ServiceLocks>,
-    /// One lock per cluster member, by its id, held by its removal from
-    /// admission to the end, so two removals never act on it at once.
-    member_removal_locks: Arc<manager::ServiceLocks>,
     /// The control plane's cluster resolver address (ADR-024), published by
     /// the deployer's probe only while cluster DNS is enabled and the
     /// resolver answers. Empty otherwise, and on processes that run no
@@ -225,9 +222,10 @@ pub struct ExternalServiceManager {
     /// Each cluster's last switchover and the members Temps fenced (F-ha-21),
     /// for the cluster health report. Shared by every clone.
     switchovers: Arc<SwitchoverRegistry>,
-    /// The clusters a Retry is rebuilding in this process, which an
-    /// in-place restore refuses to tear down. Shared by every clone.
-    cluster_retries: Arc<manager::ClusterRetries>,
+    /// The Retries and member removals running in this process, which never
+    /// run on one cluster at once. An in-place restore refuses to tear down a
+    /// cluster a Retry is rebuilding. Shared by every clone.
+    cluster_work: Arc<manager::ClusterWork>,
     /// Asked before a service runs an image somebody chose. The processes
     /// that build a manager without [`Self::with_workload_sources`] create no
     /// service from a request.
@@ -268,13 +266,12 @@ impl ExternalServiceManager {
             reconciler_shutdowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             service_tls_locks: Arc::default(),
             project_database_assignment_locks: Arc::default(),
-            member_removal_locks: Arc::default(),
             cluster_dns_slot: Arc::new(std::sync::RwLock::new(None)),
             worker_credentials,
             cpu_limits_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             primary_endpoints: Arc::default(),
             switchovers: Arc::default(),
-            cluster_retries: Arc::default(),
+            cluster_work: Arc::default(),
             workload_sources: temps_core::WorkloadSources::default(),
         }
     }
@@ -301,13 +298,12 @@ impl ExternalServiceManager {
             reconciler_shutdowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             service_tls_locks: Arc::default(),
             project_database_assignment_locks: Arc::default(),
-            member_removal_locks: Arc::default(),
             cluster_dns_slot: Arc::new(std::sync::RwLock::new(None)),
             worker_credentials,
             cpu_limits_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             primary_endpoints: Arc::default(),
             switchovers: Arc::default(),
-            cluster_retries: Arc::default(),
+            cluster_work: Arc::default(),
             workload_sources: temps_core::WorkloadSources::default(),
         }
     }

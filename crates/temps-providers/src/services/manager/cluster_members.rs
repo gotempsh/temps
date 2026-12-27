@@ -4,6 +4,7 @@
 //! Cluster membership: member queries, primary lookup, and adding, removing and
 //! promoting members.
 
+use super::cluster_lifecycle::MemberRemovalClaim;
 use super::cluster_provisioning::{
     cluster_member_fqdn, control_plane_members_publish_on_host_address, select_member_addressing,
     MemberAddressing,
@@ -1588,7 +1589,8 @@ impl ExternalServiceManager {
     }
 
     /// Under cluster `service_id`'s row lock, refuse while a Stop, Start or
-    /// member restart holds it ([`cluster_claim_is_held`]), or when removing
+    /// member restart holds it ([`cluster_claim_is_held`]), while it is
+    /// `creating` (provisioned, rebuilt or restored in place), or when removing
     /// `member` would break quorum ([`member_removal_breaks_quorum`]), else
     /// fence any stale claim and record `member` as
     /// [`MEMBER_REMOVING_STATUS`]. The member restart claims the cluster
@@ -1650,6 +1652,19 @@ impl ExternalServiceManager {
                 return Err(ExternalServiceError::ClusterBusy {
                     service_id,
                     action: "remove a member from",
+                });
+            }
+            // An in-place restore, a Retry or the first provisioning is
+            // replacing the members, or creating them: the container name may
+            // be another member's by the time this removal deletes it. The
+            // teardown claim writes this status under the same lock, from
+            // whichever process runs the restore.
+            if service.status == "creating" {
+                return Err(ExternalServiceError::ClusterNotSettled {
+                    service_id,
+                    action: "remove a member from",
+                    status: service.status,
+                    remedy: "Wait until its members are created or restored, then retry",
                 });
             }
             let members = service_members::Entity::find()
@@ -1861,18 +1876,18 @@ impl ExternalServiceManager {
                 ),
             });
         }
-        // One removal of a member at a time, to its end. A second one could
-        // otherwise still be deleting by container name after the first
-        // finished and a new member took the name.
-        let removals = self.member_removal_locks.for_service(member_id).await;
-        let Ok(_removing) = removals.try_lock() else {
-            return Err(ExternalServiceError::ClusterMemberRemovalIncomplete {
-                service_id,
-                member_id,
-                container_name: member.container_name.clone(),
-                reason: "another request is already removing it".to_string(),
-            });
-        };
+        // One removal of a member at a time, to its end, and none beside a
+        // Retry of its cluster. Either could otherwise still be deleting by
+        // container name once a new member has taken the name.
+        let _removing = MemberRemovalClaim::try_new(&self.cluster_work, service_id, member_id)
+            .map_err(
+                |reason| ExternalServiceError::ClusterMemberRemovalIncomplete {
+                    service_id,
+                    member_id,
+                    container_name: member.container_name.clone(),
+                    reason: reason.to_string(),
+                },
+            )?;
         // Block removal of whichever node pg_auto_failover *currently*
         // calls primary, regardless of what `service_members.role` says
         // (which is now always `replica` for data members — see the
@@ -1960,8 +1975,39 @@ impl ExternalServiceManager {
             .monitor_readable
             .unwrap_or(health.monitor_error.is_none());
 
-        self.carry_out_removal(&service, &member, &held, standing.lost, monitor_readable)
+        self.carry_out_removal_in_time(&service, &member, &held, standing.lost, monitor_readable)
             .await
+    }
+
+    /// [`Self::carry_out_removal`], ended [`MEMBER_REMOVAL_LIMIT`] after the
+    /// member was marked, wherever it is then. Whoever finds a mark older than
+    /// that knows its removal does nothing any more
+    /// ([`removal_may_still_run`]). A removal ended here stays `removing`, and
+    /// is finished by a retry like any other.
+    pub(super) async fn carry_out_removal_in_time(
+        &self,
+        service: &external_services::Model,
+        member: &service_members::Model,
+        held: &HeldRemoval,
+        lost: bool,
+        monitor_readable: bool,
+    ) -> Result<ClusterMemberRemoval, ExternalServiceError> {
+        let out_of_time = || ExternalServiceError::ClusterMemberRemovalIncomplete {
+            service_id: service.id,
+            member_id: member.id,
+            container_name: member.container_name.clone(),
+            reason: format!(
+                "it did not end within {} seconds",
+                MEMBER_REMOVAL_LIMIT.num_seconds()
+            ),
+        };
+        let left = (held.marked_at + MEMBER_REMOVAL_LIMIT - Utc::now())
+            .to_std()
+            .map_err(|_| out_of_time())?;
+        let removal = self.carry_out_removal(service, member, held, lost, monitor_readable);
+        tokio::time::timeout(left, removal)
+            .await
+            .unwrap_or_else(|_| Err(out_of_time()))
     }
 
     /// Remove `member`, admitted by [`Self::hold_member_for_removal`], to the
@@ -2270,6 +2316,27 @@ impl ExternalServiceManager {
 /// hold the removal request for the HTTP client's full timeout.
 pub(super) const MEMBER_CONTAINER_REMOVAL_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(30);
+
+/// How long a removal may act on its member, counted from when it marked it.
+/// Its steps are bounded each on their own and take less than this together.
+const MEMBER_REMOVAL_LIMIT: chrono::Duration = chrono::Duration::minutes(4);
+
+/// How long after a member was marked its removal may still run: its limit, and
+/// a margin for a step Docker was asked for right before it and for clocks that
+/// differ between processes.
+pub(super) const MEMBER_REMOVAL_SETTLED_AFTER: chrono::Duration = chrono::Duration::minutes(5);
+
+/// Whether a removal of `member` may still be running at `now`, in this process
+/// or another. A member stays `removing` when its removal stopped part way, so
+/// only a recent mark says that it may: a removal ends
+/// [`MEMBER_REMOVAL_LIMIT`] after its mark.
+pub(super) fn removal_may_still_run(
+    member: &service_members::Model,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    member.status == MEMBER_REMOVING_STATUS
+        && now - member.updated_at < MEMBER_REMOVAL_SETTLED_AFTER
+}
 
 /// How long a removal's graceful monitor drop may take, under both of the
 /// member's names. A graceful drop waits for the member to confirm, which a
