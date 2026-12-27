@@ -4,12 +4,15 @@
 //! Why a step that stops or removes a member's container failed.
 
 use super::removal_drop::DropFailure;
+use crate::services::manager::cluster_lifecycle::ClusterWorkConflict;
 use crate::services::ExternalServiceError;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum MemberStepError {
     #[error(transparent)]
     Service(#[from] ExternalServiceError),
+    #[error(transparent)]
+    Busy(#[from] ClusterWorkConflict),
     #[error("{step} timed out after {seconds}s")]
     TimedOut { step: String, seconds: u64 },
     #[error("container '{container_name}' cannot be stopped here: this server has no local Docker daemon")]

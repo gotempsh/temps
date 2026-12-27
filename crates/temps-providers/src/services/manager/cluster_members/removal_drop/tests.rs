@@ -535,7 +535,7 @@ impl Cluster {
             monitor_readable: Some(readable),
             already_admitted,
             status_before: "running".to_string(),
-            marked_at: "2026-01-02T03:04:05.678901Z".parse().unwrap(),
+            marked_at: Utc::now(),
         };
         let result = manager
             .carry_out_removal(&self.service, &self.member, &held, false, readable)
@@ -1024,7 +1024,8 @@ async fn overlapping_removals_of_a_member_never_both_act() {
             .into_connection(),
     );
     let manager = mock_service_manager_with_db(db.clone());
-    let _running = MemberRemovalClaim::try_new(&manager.cluster_work, 7, 8).unwrap();
+    let _running =
+        MemberRemovalClaim::try_new(&manager.cluster_work, 7, RemovalOf::Member(8)).unwrap();
     let error = manager.remove_cluster_member(7, 8).await.unwrap_err();
     assert!(
         matches!(
@@ -1154,7 +1155,7 @@ async fn a_removal_never_outlives_its_mark() {
         let (service, member) = (&cluster.service, &cluster.member);
         async move {
             let removed = manager
-                .carry_out_removal_in_time(service, member, &held, false, true)
+                .carry_out_removal(service, member, &held, false, true)
                 .await;
             drop(manager);
             let log = Arc::try_unwrap(db)
@@ -1455,6 +1456,51 @@ async fn a_clean_up_drops_from_the_monitor_it_looked_up() {
         ]
     );
     server.abort();
+}
+
+/// An agent from before it told says "removed" also when it could not remove the
+/// data volume. It is asked again: with the container gone it answers for the
+/// volume, and the member goes only once that is gone too.
+#[tokio::test]
+async fn an_older_agents_removal_is_checked_before_the_member_goes() {
+    const REMOVED: (&str, &str) = (
+        "200 OK",
+        r#"{"success":true,"data":"removed","error":null}"#,
+    );
+    const VOLUME_IN_USE: (&str, &str) = (
+        "500 Internal Server Error",
+        r#"{"success":false,"data":null,"error":"its data volume 'cluster-member-3_data' could not be removed"}"#,
+    );
+    const ABSENT: (&str, &str) = (
+        "200 OK",
+        r#"{"success":true,"data":"already absent","error":null}"#,
+    );
+    for (second, gone) in [(VOLUME_IN_USE, false), (ABSENT, true)] {
+        let removals = std::sync::atomic::AtomicUsize::new(0);
+        let cluster = Cluster::on_a_worker_answering(move |path| {
+            if path == OPERATION {
+                return DONE;
+            }
+            match removals.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => REMOVED,
+                _ => second,
+            }
+        })
+        .await;
+        let ran = cluster.remove(1, false, true).await;
+        assert_eq!(ran.asked, [OPERATION, MEMBER, MEMBER]);
+        assert_eq!(ran.row_deleted, gone, "{ran:?}");
+        match &ran.result {
+            Ok(_) => assert!(gone),
+            Err(ExternalServiceError::ClusterMemberRemovalIncomplete { reason, .. }) => {
+                assert!(
+                    !gone && reason.contains("cluster-member-3_data"),
+                    "{reason}"
+                )
+            }
+            other => panic!("{other:?}"),
+        }
+    }
 }
 
 /// A worker that removed the container and not its data volume says so: the

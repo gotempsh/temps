@@ -38,6 +38,7 @@ use temps_entities::{nodes, orphaned_service_containers, service_members};
 use temps_providers_postgres::cluster_membership::MonitorDrop;
 use tracing::{info, warn};
 
+use super::cluster_lifecycle::{MemberRemovalClaim, RemovalOf};
 use super::cluster_members::{
     confirm_failed_drop, ordinal_in_name, DropSteps, ForcedDrop, MemberDrop, MemberStepError,
     MonitorListing,
@@ -233,7 +234,9 @@ impl ExternalServiceManager {
     /// removal. A drop also goes to the monitor's container as it was found
     /// before that look-up, by its id: the restore publishes its rows before it
     /// creates its own monitor, so a drop sent while the name was free cannot
-    /// reach that one, which takes the old one's container name.
+    /// reach that one, which takes the old one's container name. A Retry can
+    /// rebuild a monitor on a worker, where only its name is asked: the two do
+    /// not run on one cluster at once ([`MemberRemovalClaim`]).
     ///
     /// The member may still be registered: with the monitor down, a removal
     /// on a lost node finishes without its answer. A node that is back has
@@ -244,6 +247,13 @@ impl ExternalServiceManager {
         &self,
         orphan: &orphaned_service_containers::Model,
     ) -> Result<(), MemberStepError> {
+        let _cleaning_up = orphan
+            .service_id
+            .map(|service_id| {
+                let what = RemovalOf::LeftContainer(orphan.id);
+                MemberRemovalClaim::try_new(&self.cluster_work, service_id, what)
+            })
+            .transpose()?;
         self.orphans_name_is_free(Some(orphan)).await?;
         self.confirm_orphan_dropped(orphan)
             .await
@@ -509,6 +519,35 @@ mod tests {
             .expect("database released")
             .into_transaction_log();
         assert_eq!(log.len(), 1, "only the holder was looked up: {log:?}");
+    }
+
+    /// A Retry can rebuild the cluster's monitor on a worker under the name it
+    /// had. The clean-up, which would ask it to drop a member, does not start
+    /// beside it, and a Retry does not start beside the clean-up.
+    #[tokio::test]
+    async fn a_clean_up_and_a_retry_never_run_on_one_cluster_at_once() {
+        use crate::services::manager::cluster_lifecycle::{ClusterRetryClaim, ClusterWorkConflict};
+        let manager = mock_service_manager(vec![]);
+        let retry = ClusterRetryClaim::try_new(&manager.cluster_work, 7).unwrap();
+        let error = manager
+            .remove_orphaned_container(&orphan(Some(7)))
+            .await
+            .expect_err("refused before anything is read");
+        assert!(
+            matches!(
+                error,
+                MemberStepError::Busy(ClusterWorkConflict::RetryRunning { service_id: 7 })
+            ),
+            "{error:?}"
+        );
+        drop(retry);
+        // It ends at its first read here, and leaves nothing behind it.
+        let error = manager
+            .remove_orphaned_container(&orphan(Some(7)))
+            .await
+            .expect_err("no database");
+        assert!(matches!(error, MemberStepError::Service(_)), "{error:?}");
+        ClusterRetryClaim::try_new(&manager.cluster_work, 7).expect("the clean-up ended");
     }
 
     #[test]

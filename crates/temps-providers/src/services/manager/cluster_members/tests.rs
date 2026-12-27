@@ -1462,6 +1462,43 @@ async fn test_remove_cluster_member_succeeds_for_a_member_whose_host_is_gone() {
     assert_eq!(recorded[0].service_id, Some(service_id));
 }
 
+/// The time limit of a removal covers what it does under the member's name.
+/// Once that is done the row's delete may take longer, held up here by another
+/// transaction: the removal waits for it and reports what happened.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn a_removal_past_its_limit_still_finishes_the_row() {
+    use sea_orm::{QuerySelect, TransactionTrait};
+    let (manager, _test_db) = setup_test_manager_or_skip!();
+    let db = manager.db.clone();
+    let (service_id, lost_id) =
+        insert_cluster_with_a_member_on_a_gone_host(db.as_ref(), "rm-slow", 2, 4351).await;
+    let service = manager.get_service(service_id).await.unwrap();
+    let find = || service_members::Entity::find_by_id(lost_id);
+    let member = find().one(db.as_ref()).await.unwrap().unwrap();
+    let left = std::time::Duration::from_secs(10);
+    let held = HeldRemoval {
+        standing: None,
+        monitor_readable: Some(false),
+        already_admitted: false,
+        status_before: member.status.clone(),
+        marked_at: Utc::now() - MEMBER_REMOVAL_LIMIT + chrono::Duration::from_std(left).unwrap(),
+    };
+
+    let blocking = db.begin().await.unwrap();
+    find().lock_exclusive().one(&blocking).await.unwrap();
+    let removal = manager.carry_out_removal(&service, &member, &held, true, false);
+    let unblock = async {
+        tokio::time::sleep(left + std::time::Duration::from_secs(1)).await;
+        blocking.commit().await.unwrap();
+    };
+    let (removed, ()) = tokio::join!(removal, unblock);
+
+    let removed = removed.expect("the member is gone, and the removal says so");
+    assert!(removed.orphaned_container.is_some());
+    assert!(find().one(db.as_ref()).await.unwrap().is_none());
+}
+
 /// Greptile on #2306: removing the member of a node that is gone for good
 /// must not leave that node undeletable. The member's row goes, and its
 /// container is recorded on its own, so deleting the node succeeds and

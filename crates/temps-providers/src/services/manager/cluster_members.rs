@@ -4,7 +4,7 @@
 //! Cluster membership: member queries, primary lookup, and adding, removing and
 //! promoting members.
 
-use super::cluster_lifecycle::MemberRemovalClaim;
+use super::cluster_lifecycle::{MemberRemovalClaim, RemovalOf};
 use super::cluster_provisioning::{
     cluster_member_fqdn, control_plane_members_publish_on_host_address, select_member_addressing,
     MemberAddressing,
@@ -1909,15 +1909,12 @@ impl ExternalServiceManager {
         // One removal of a member at a time, to its end, and none beside a
         // Retry of its cluster. Either could otherwise still be deleting by
         // container name once a new member has taken the name.
-        let _removing = MemberRemovalClaim::try_new(&self.cluster_work, service_id, member_id)
-            .map_err(
-                |reason| ExternalServiceError::ClusterMemberRemovalIncomplete {
-                    service_id,
-                    member_id,
-                    container_name: member.container_name.clone(),
-                    reason: reason.to_string(),
-                },
-            )?;
+        let _removing = MemberRemovalClaim::try_new(
+            &self.cluster_work,
+            service_id,
+            RemovalOf::Member(member_id),
+        )
+        .map_err(|conflict| conflict.refusing_removal(&member))?;
         // Block removal of whichever node pg_auto_failover *currently*
         // calls primary, regardless of what `service_members.role` says
         // (which is now always `replica` for data members — see the
@@ -2005,39 +2002,8 @@ impl ExternalServiceManager {
             .monitor_readable
             .unwrap_or(health.monitor_error.is_none());
 
-        self.carry_out_removal_in_time(&service, &member, &held, standing.lost, monitor_readable)
+        self.carry_out_removal(&service, &member, &held, standing.lost, monitor_readable)
             .await
-    }
-
-    /// [`Self::carry_out_removal`], ended [`MEMBER_REMOVAL_LIMIT`] after the
-    /// member was marked, wherever it is then. Whoever finds a mark older than
-    /// that knows its removal does nothing any more
-    /// ([`removal_may_still_run`]). A removal ended here stays `removing`, and
-    /// is finished by a retry like any other.
-    pub(super) async fn carry_out_removal_in_time(
-        &self,
-        service: &external_services::Model,
-        member: &service_members::Model,
-        held: &HeldRemoval,
-        lost: bool,
-        monitor_readable: bool,
-    ) -> Result<ClusterMemberRemoval, ExternalServiceError> {
-        let out_of_time = || ExternalServiceError::ClusterMemberRemovalIncomplete {
-            service_id: service.id,
-            member_id: member.id,
-            container_name: member.container_name.clone(),
-            reason: format!(
-                "it did not end within {} seconds",
-                MEMBER_REMOVAL_LIMIT.num_seconds()
-            ),
-        };
-        let left = (held.marked_at + MEMBER_REMOVAL_LIMIT - Utc::now())
-            .to_std()
-            .map_err(|_| out_of_time())?;
-        let removal = self.carry_out_removal(service, member, held, lost, monitor_readable);
-        tokio::time::timeout(left, removal)
-            .await
-            .unwrap_or_else(|_| Err(out_of_time()))
     }
 
     /// Remove `member`, admitted by [`Self::hold_member_for_removal`], to the
@@ -2051,6 +2017,116 @@ impl ExternalServiceManager {
         lost: bool,
         monitor_readable: bool,
     ) -> Result<ClusterMemberRemoval, ExternalServiceError> {
+        let (service_id, member_id) = (service.id, member.id);
+        let (removal, container) = self
+            .clear_admitted_member(service, member, held, lost, monitor_readable)
+            .await?;
+
+        // 3. Delete the service_members row, unless its container is still
+        //    there on a worker that refused or did not answer: that keeps
+        //    the member as being removed, for a retry. A container on a lost
+        //    node is recorded on its own (`orphaned_service_containers`) in
+        //    the same transaction as the row's delete, and removed when the
+        //    node comes back (`remove_orphaned_containers_on_recovered_nodes`):
+        //    the member is finished, so the dead node can be deleted.
+        let incomplete = match &container {
+            MemberContainer::Gone | MemberContainer::NoLocalDaemon => {
+                service_members::Entity::delete_by_id(member_id)
+                    .exec(self.db.as_ref())
+                    .await?;
+                None
+            }
+            MemberContainer::Orphaned => {
+                self.delete_member_recording_its_container(member).await?;
+                None
+            }
+            MemberContainer::Kept(reason) => Some(reason.clone()),
+        };
+
+        // 4. Drop the Tier-2 DNS record (best-effort — same policy as
+        //    delete_service: a stuck DNS plane shouldn't block removal).
+        if let Err(e) = self
+            .dns_registry
+            .delete_by_owner(
+                temps_dns::InternalOwnerKind::ServiceMember,
+                member_id as i64,
+            )
+            .await
+        {
+            warn!(
+                service_id,
+                member_id,
+                error = %e,
+                "Failed to drop DNS records for removed cluster member"
+            );
+        }
+
+        if let Some(reason) = incomplete {
+            return Err(ExternalServiceError::ClusterMemberRemovalIncomplete {
+                service_id,
+                member_id,
+                container_name: member.container_name.clone(),
+                reason,
+            });
+        }
+        info!(
+            service_id,
+            member_id,
+            role = %member.role,
+            ordinal = member.ordinal,
+            orphaned = removal.orphaned_container.is_some(),
+            "Cluster member removed; reconciler will refresh role records on next tick"
+        );
+        self.warn_linked_apps_holding_member_addresses(service_id, "member removed")
+            .await;
+
+        Ok(removal)
+    }
+
+    /// The steps of [`Self::carry_out_removal`] that act on the member under
+    /// its name: its registration, then its container and data. `Err` when its
+    /// row must stay.
+    ///
+    /// They end [`MEMBER_REMOVAL_LIMIT`] after the member was marked, wherever
+    /// they are then: whoever finds a mark older than that knows its removal
+    /// does nothing under the name any more ([`removal_may_still_run`]). A
+    /// removal ended here stays `removing`, and is finished by a retry like any
+    /// other. What follows goes by the member's id and is never cut short.
+    async fn clear_admitted_member(
+        &self,
+        service: &external_services::Model,
+        member: &service_members::Model,
+        held: &HeldRemoval,
+        lost: bool,
+        monitor_readable: bool,
+    ) -> Result<(ClusterMemberRemoval, MemberContainer), ExternalServiceError> {
+        let out_of_time = || ExternalServiceError::ClusterMemberRemovalIncomplete {
+            service_id: service.id,
+            member_id: member.id,
+            container_name: member.container_name.clone(),
+            reason: format!(
+                "it did not end within {} seconds",
+                MEMBER_REMOVAL_LIMIT.num_seconds()
+            ),
+        };
+        let left = (held.marked_at + MEMBER_REMOVAL_LIMIT - Utc::now())
+            .to_std()
+            .map_err(|_| out_of_time())?;
+        let clearing = self.drop_and_clear_member(service, member, held, lost, monitor_readable);
+        tokio::time::timeout(left, clearing)
+            .await
+            .unwrap_or_else(|_| Err(out_of_time()))
+    }
+
+    /// [`Self::clear_admitted_member`], without its limit.
+    async fn drop_and_clear_member(
+        &self,
+        service: &external_services::Model,
+        member: &service_members::Model,
+        held: &HeldRemoval,
+        lost: bool,
+        monitor_readable: bool,
+    ) -> Result<(ClusterMemberRemoval, MemberContainer), ExternalServiceError> {
         let (service_id, member_id) = (service.id, member.id);
         // 1. Drop the node from pg_auto_failover *first*. If we delete the
         //    container before this, pg_autoctl on the monitor will treat
@@ -2156,66 +2232,7 @@ impl ExternalServiceManager {
             );
         }
         removal.monitor_drop_error = dropped.as_ref().err().map(ToString::to_string);
-
-        // 3. Delete the service_members row, unless its container is still
-        //    there on a worker that refused or did not answer: that keeps
-        //    the member as being removed, for a retry. A container on a lost
-        //    node is recorded on its own (`orphaned_service_containers`) in
-        //    the same transaction as the row's delete, and removed when the
-        //    node comes back (`remove_orphaned_containers_on_recovered_nodes`):
-        //    the member is finished, so the dead node can be deleted.
-        let incomplete = match &container {
-            MemberContainer::Gone | MemberContainer::NoLocalDaemon => {
-                service_members::Entity::delete_by_id(member_id)
-                    .exec(self.db.as_ref())
-                    .await?;
-                None
-            }
-            MemberContainer::Orphaned => {
-                self.delete_member_recording_its_container(member).await?;
-                None
-            }
-            MemberContainer::Kept(reason) => Some(reason.clone()),
-        };
-
-        // 4. Drop the Tier-2 DNS record (best-effort — same policy as
-        //    delete_service: a stuck DNS plane shouldn't block removal).
-        if let Err(e) = self
-            .dns_registry
-            .delete_by_owner(
-                temps_dns::InternalOwnerKind::ServiceMember,
-                member_id as i64,
-            )
-            .await
-        {
-            warn!(
-                service_id,
-                member_id,
-                error = %e,
-                "Failed to drop DNS records for removed cluster member"
-            );
-        }
-
-        if let Some(reason) = incomplete {
-            return Err(ExternalServiceError::ClusterMemberRemovalIncomplete {
-                service_id,
-                member_id,
-                container_name: member.container_name.clone(),
-                reason,
-            });
-        }
-        info!(
-            service_id,
-            member_id,
-            role = %member.role,
-            ordinal = member.ordinal,
-            orphaned = removal.orphaned_container.is_some(),
-            "Cluster member removed; reconciler will refresh role records on next tick"
-        );
-        self.warn_linked_apps_holding_member_addresses(service_id, "member removed")
-            .await;
-
-        Ok(removal)
+        Ok((removal, container))
     }
 
     /// Run `pg_autoctl drop node --name <node_name>` inside the cluster's

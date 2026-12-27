@@ -230,6 +230,17 @@ impl std::fmt::Debug for ServiceWorkloadCreateRequest {
 const WORKLOAD_CREATE_TIMEOUT: Duration = Duration::from_secs(600);
 const WORKLOAD_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// What a node says of the removal of a service container.
+#[derive(Debug)]
+enum Removed {
+    /// Nothing is left, or nothing was there.
+    Completely,
+    /// These data volumes are left, with the reasons.
+    KeepingVolumes(String),
+    /// The container is gone; the agent is too old to say more.
+    VolumesUnchecked,
+}
+
 impl RemoteServiceClient {
     /// Create a new client for the given agent.
     ///
@@ -447,7 +458,7 @@ impl RemoteServiceClient {
     /// data volume the node could not remove is logged: a caller that can ask
     /// again uses [`Self::remove_service_and_data`].
     pub async fn remove_service(&self, container_name: &str) -> Result<(), ExternalServiceError> {
-        if let Some(volumes) = self.remove_container_of(container_name).await? {
+        if let Removed::KeepingVolumes(volumes) = self.remove_container_of(container_name).await? {
             warn!(
                 container = container_name,
                 node = %self.node_name,
@@ -458,15 +469,20 @@ impl RemoteServiceClient {
     }
 
     /// [`Self::remove_service`], failing while a data volume is left. The
-    /// next try finds no container and clears the volume named after it. An
-    /// agent from before it said so reports a removal without looking back.
+    /// next try finds no container and clears the volume named after it. That
+    /// is asked for at once of an agent from before it said whether one is
+    /// left, since only then does it answer for the volume.
     pub async fn remove_service_and_data(
         &self,
         container_name: &str,
     ) -> Result<(), ExternalServiceError> {
-        match self.remove_container_of(container_name).await? {
-            None => Ok(()),
-            Some(volumes) => Err(ExternalServiceError::InternalError {
+        let removed = match self.remove_container_of(container_name).await? {
+            Removed::VolumesUnchecked => self.remove_container_of(container_name).await?,
+            removed => removed,
+        };
+        match removed {
+            Removed::Completely | Removed::VolumesUnchecked => Ok(()),
+            Removed::KeepingVolumes(volumes) => Err(ExternalServiceError::InternalError {
                 reason: format!(
                     "the container '{container_name}' on node {} is gone, but its data volume \
                      could not be removed: {volumes}",
@@ -476,11 +492,11 @@ impl RemoteServiceClient {
         }
     }
 
-    /// Remove a service container; the data volumes its node could not remove.
+    /// Remove a service container, and what its node says of its data volumes.
     async fn remove_container_of(
         &self,
         container_name: &str,
-    ) -> Result<Option<String>, ExternalServiceError> {
+    ) -> Result<Removed, ExternalServiceError> {
         info!(
             "Removing service '{}' on remote node '{}'",
             container_name, self.node_name
@@ -488,11 +504,19 @@ impl RemoteServiceClient {
         let answer = self
             .agent_delete(&format!("/agent/services/{}", container_name))
             .await?;
-        Ok(answer
+        let answer = answer
             .as_ref()
             .and_then(serde_json::Value::as_str)
-            .and_then(temps_service_protocol::removal::volumes_kept)
-            .map(str::to_string))
+            .unwrap_or_default();
+        Ok(
+            match temps_service_protocol::removal::volumes_kept(answer) {
+                Some(volumes) => Removed::KeepingVolumes(volumes.to_string()),
+                None if temps_service_protocol::removal::volumes_unchecked(answer) => {
+                    Removed::VolumesUnchecked
+                }
+                None => Removed::Completely,
+            },
+        )
     }
 
     /// Get the status of a service on the remote node.

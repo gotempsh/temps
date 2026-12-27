@@ -110,7 +110,7 @@ pub async fn service_operation(
             tracing::warn!(
                 container = %container_name,
                 operation = operation.name(),
-                reason,
+                %reason,
                 "This worker's host policy denies commands in containers, and this one is not \
                  recognized as a managed service"
             );
@@ -147,6 +147,15 @@ fn cleanup_of(operation: &ServiceOperation) -> ExecCleanupMode {
     }
 }
 
+/// Why a container is not recognized as a managed service's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+enum NotAManagedService {
+    #[error("it belongs to an application, a Compose stack or a sandbox")]
+    OtherWorkload,
+    #[error("it does not carry this agent's managed-service labels")]
+    NoServiceLabels,
+}
+
 /// Whether this node's Docker says `container` is a managed service's: it
 /// carries the labels this agent gives one, naming that very container, and
 /// nothing that marks it as another workload. `Err` says what is wrong.
@@ -155,7 +164,9 @@ fn cleanup_of(operation: &ServiceOperation) -> ExecCleanupMode {
 /// so they prove no permission. They keep a service's maintenance commands,
 /// the only ones there are, out of the containers of applications, Compose
 /// stacks and sandboxes.
-fn recognized_managed_service(container: &ContainerInspectResponse) -> Result<(), &'static str> {
+fn recognized_managed_service(
+    container: &ContainerInspectResponse,
+) -> Result<(), NotAManagedService> {
     /// Labels only another kind of workload has. Docker Compose sets its own
     /// on every container it creates.
     const OTHER_WORKLOADS: [&str; 4] = [
@@ -169,7 +180,7 @@ fn recognized_managed_service(container: &ContainerInspectResponse) -> Result<()
         .as_ref()
         .and_then(|config| config.labels.as_ref());
     if labels.is_some_and(|labels| OTHER_WORKLOADS.iter().any(|key| labels.contains_key(*key))) {
-        return Err("it belongs to an application, a Compose stack or a sandbox");
+        return Err(NotAManagedService::OtherWorkload);
     }
     let name = container
         .name
@@ -177,7 +188,7 @@ fn recognized_managed_service(container: &ContainerInspectResponse) -> Result<()
         .unwrap_or_default()
         .trim_start_matches('/');
     if name.is_empty() || !created_as_managed_service(container, name) {
-        return Err("it does not carry this agent's managed-service labels");
+        return Err(NotAManagedService::NoServiceLabels);
     }
     Ok(())
 }

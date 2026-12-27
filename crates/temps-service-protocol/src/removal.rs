@@ -10,7 +10,11 @@
 //! it always did.
 
 /// The answer to a removal that left nothing behind.
-pub const REMOVED: &str = "removed";
+pub const REMOVED: &str = "removed with its data volumes";
+
+/// The answer of an agent from before it told the two apart: the container is
+/// gone, and a volume it could not remove is only in its own log.
+const REMOVED_UNCHECKED: &str = "removed";
 
 const REMOVED_KEEPING_VOLUMES: &str = "removed, but data volumes are left: ";
 
@@ -25,6 +29,13 @@ pub fn volumes_kept(answer: &str) -> Option<&str> {
     answer.strip_prefix(REMOVED_KEEPING_VOLUMES)
 }
 
+/// Whether `answer` leaves open that a data volume is still there. Asking the
+/// same agent again settles it: it finds no container then, and answers an
+/// error for a volume it cannot remove.
+pub fn volumes_unchecked(answer: &str) -> bool {
+    answer == REMOVED_UNCHECKED
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -35,6 +46,15 @@ mod tests {
         assert_eq!(volumes_kept(&removed_keeping_volumes(left)), Some(left));
         for answer in [REMOVED, "already absent", ""] {
             assert_eq!(volumes_kept(answer), None, "{answer}");
+        }
+    }
+
+    #[test]
+    fn only_an_older_agents_answer_leaves_the_volumes_open() {
+        assert!(volumes_unchecked("removed"));
+        let kept = removed_keeping_volumes("'orders_data' (volume is in use)");
+        for answer in [REMOVED, "already absent", kept.as_str()] {
+            assert!(!volumes_unchecked(answer), "{answer}");
         }
     }
 }
