@@ -764,6 +764,51 @@ async fn the_login_of_the_settings_is_used_as_it_is_while_the_key_does_not_fit()
     assert_ne!(found.login_id, 0, "it is stored encrypted now");
 }
 
+/// The login of the settings serves one project only. That holds while it is
+/// used as it stands in the settings, too.
+#[tokio::test]
+async fn a_waiting_settings_login_serves_only_its_projects() {
+    let Some(database) = database().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let own = project(&db, "own").await;
+    let other = project(&db, "other").await;
+    write_settings(&db, old_login("registry.example.com", "old-pass")).await;
+    let logins = self::logins(db.clone());
+    assert_eq!(
+        user_of(&logins, other, "registry.example.com/a")
+            .await
+            .as_deref(),
+        Some("old")
+    );
+    for sql in [
+        "UPDATE registry_logins SET all_projects = false".to_string(),
+        format!(
+            "INSERT INTO registry_login_projects (registry_login_id, project_id, registry) \
+             SELECT id, {own}, registry FROM registry_logins"
+        ),
+    ] {
+        database.execute_sql(&sql).await.unwrap();
+    }
+
+    // Another file than the recorded one: the row does not open.
+    let wrong = Arc::new(temps_core::EncryptionService::new(&"1".repeat(64)).unwrap());
+    let logins = logins_with(db.clone(), wrong);
+    let found = logins.credentials_for(own, "registry.example.com/a").await;
+    assert_eq!(found.unwrap().unwrap().password.expose(), "old-pass");
+    assert_eq!(logins.credentials_for_project(own).await.unwrap().len(), 1);
+    assert_eq!(
+        user_of(&logins, other, "registry.example.com/a").await,
+        None
+    );
+    assert!(logins
+        .credentials_for_project(other)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
 /// Someone made a login for the same registry on purpose.
 #[tokio::test]
 async fn the_settings_do_not_replace_a_login_made_on_purpose() {

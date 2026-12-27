@@ -6133,6 +6133,12 @@ mod tests {
         assert_eq!(problem.status_code, StatusCode::CONFLICT);
         assert_eq!(problem.body["detail"], "Not on this instance.");
 
+        let problem = cluster_ca_problem(ClusterCaError::KeyDoubted, "join token");
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        assert!(problem.body["detail"]
+            .to_string()
+            .contains("original encryption_key file"));
+
         let failed = ClusterCaError::Pki("10.0.0.1 is unreachable".to_string());
         let problem = cluster_ca_problem(failed, "join token");
         assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);

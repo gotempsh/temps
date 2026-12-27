@@ -360,7 +360,7 @@ impl RegistryLoginService {
         let Some(registry) = registry_of_image(image) else {
             return Ok(None);
         };
-        let waiting = self.follow_settings_or_wait().await;
+        let waiting = self.settings_login_for(project_id).await?;
         let enabled = || {
             registry_logins::Entity::find()
                 .filter(registry_logins::Column::Registry.eq(registry.as_str()))
@@ -390,6 +390,34 @@ impl RegistryLoginService {
             return Ok(login.into_credentials().filter(|_| registry_matches));
         }
         row.map(|row| self.credentials_of(row)).transpose()
+    }
+
+    /// The login of the settings while it waits for the right encryption key,
+    /// when it serves the project. Its row, if it has one, says which it serves,
+    /// also while its password cannot be read or brought up to date.
+    async fn settings_login_for(
+        &self,
+        project_id: i32,
+    ) -> Result<Option<SettingsLogin>, RegistryLoginError> {
+        let Some(login) = self.follow_settings_or_wait().await else {
+            return Ok(None);
+        };
+        let row = registry_logins::Entity::find()
+            .filter(registry_logins::Column::FromSettings.eq(true))
+            .one(self.db.as_ref())
+            .await
+            .map_err(RegistryLoginError::database("read"))?;
+        let Some(row) = row.filter(|row| !row.all_projects) else {
+            return Ok(Some(login));
+        };
+        let serves = registry_login_projects::Entity::find()
+            .filter(registry_login_projects::Column::RegistryLoginId.eq(row.id))
+            .filter(registry_login_projects::Column::ProjectId.eq(project_id))
+            .one(self.db.as_ref())
+            .await
+            .map_err(RegistryLoginError::database("read"))?
+            .is_some();
+        Ok(serves.then_some(login))
     }
 
     /// [`Self::credentials_for`] for a pull that can go ahead without: a
@@ -422,7 +450,7 @@ impl RegistryLoginService {
         &self,
         project_id: i32,
     ) -> Result<Vec<RegistryCredentials>, RegistryLoginError> {
-        let waiting = self.follow_settings_or_wait().await;
+        let waiting = self.settings_login_for(project_id).await?;
         let enabled =
             || registry_logins::Entity::find().filter(registry_logins::Column::Enabled.eq(true));
         let own = enabled()

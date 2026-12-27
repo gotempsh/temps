@@ -23,8 +23,8 @@
 
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseBackend, DbErr, EntityTrait, QueryFilter, QuerySelect,
-    Set, Statement,
+    ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, EntityTrait,
+    QueryFilter, QuerySelect, Set, Statement, TransactionTrait,
 };
 use temps_core::data_keys::KeyPurpose;
 use temps_core::key_provider::KeyProvider;
@@ -145,8 +145,11 @@ fn read(doubt: encryption_key_doubts::Model) -> Result<Before, DbErr> {
 /// Remember that the key does not fit. The values an earlier doubt rests on
 /// stay while there is one of them, and so does every key that did not fit;
 /// what an administrator is told is brought up to date.
+///
+/// Another control plane can start with another file at the same time, so what
+/// it noted since the judgement stays too.
 pub(crate) async fn note(
-    db: &impl ConnectionTrait,
+    db: &DatabaseConnection,
     encryption: &EncryptionService,
     judgement: &Judgement,
 ) -> Result<(), DbErr> {
@@ -159,14 +162,20 @@ pub(crate) async fn note(
         } => (*opened, *tried, columns),
         KeyEvidence::NothingStored | KeyEvidence::Opens | KeyEvidence::CannotTell => return Ok(()),
     };
-    let earlier = current(db).await?;
+    let txn = db.begin().await?;
+    // Held until the commit: a row to lock may not exist yet.
+    txn.execute_unprepared("LOCK TABLE encryption_key_doubts IN SHARE ROW EXCLUSIVE MODE")
+        .await?;
+    let earlier = current(&txn).await?;
     let noted_at = earlier.as_ref().map(|doubt| doubt.noted_at);
     let mut before = earlier.map(read).transpose()?.unwrap_or(Before {
         values: Vec::new(),
         key_refs: Vec::new(),
     });
     if let Some(values) = &judgement.remember {
-        before.values.clone_from(values);
+        if before.values == judgement.remembered {
+            before.values.clone_from(values);
+        }
     }
     let own = own_key(encryption);
     if !before.key_refs.contains(&own) {
@@ -197,9 +206,9 @@ pub(crate) async fn note(
             ])
             .to_owned(),
     )
-    .exec_without_returning(db)
+    .exec_without_returning(&txn)
     .await?;
-    Ok(())
+    txn.commit().await
 }
 
 /// The key is recorded, so nothing is in doubt any more.

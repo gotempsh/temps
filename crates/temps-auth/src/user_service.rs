@@ -3656,14 +3656,12 @@ mod tests {
         let encryption = crate::mfa_guard::test_support::encryption();
         let service = UserService::new(db.db.clone(), encryption.clone());
 
-        let now = Utc::now();
         // While the key is not known to be the installation's own, the seed
         // stays as it is: the right key would not open it.
-        let earlier = now - chrono::Duration::seconds(30);
         assert!(service
             .verify_mfa_code(
                 user.id,
-                &crate::mfa_guard::test_support::code_at(&secret, earlier)
+                &crate::mfa_guard::test_support::code_at(&secret, Utc::now())
             )
             .await
             .expect("it verifies with any key"));
@@ -3674,6 +3672,11 @@ mod tests {
             .unwrap()
             .mfa_secret;
         assert_eq!(stored.as_deref(), Some(secret.as_str()));
+        // Forget that code, so the next one may be of the same time step.
+        temps_entities::user_mfa_guards::Entity::delete_many()
+            .exec(db.db.as_ref())
+            .await
+            .unwrap();
 
         temps_config::data_keys::DataKeys::new(
             db.db.clone(),

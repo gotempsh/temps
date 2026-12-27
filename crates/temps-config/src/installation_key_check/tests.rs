@@ -339,6 +339,86 @@ async fn a_restart_does_not_accept_a_key_while_a_secret_does_not_open() {
     assert!(server.start(&server.right).await, "the right file is back");
 }
 
+/// Nothing was ever entered, and there are more of the values Temps made than
+/// are remembered.
+#[tokio::test]
+async fn a_restart_does_not_accept_a_key_while_a_made_value_does_not_open() {
+    let Some(server) = Server::new().await else {
+        return;
+    };
+    let sealed = server.right.encrypt_string("key").unwrap();
+    server
+        .run(&format!(
+            "INSERT INTO domains (domain, status, private_key, created_at, updated_at) \
+             SELECT 'd' || n || '.example.com', 'active', '{sealed}' , now(), now() \
+             FROM generate_series(1, {}) n",
+            REMEMBERED_PER_COLUMN + 1
+        ))
+        .await;
+    // Each has its own nonce.
+    for n in 1..=REMEMBERED_PER_COLUMN + 1 {
+        let sealed = server.right.encrypt_string("key").unwrap();
+        server
+            .run(&format!(
+                "UPDATE domains SET private_key = '{sealed}' WHERE domain = 'd{n}.example.com'"
+            ))
+            .await;
+    }
+    assert!(!server.start(&server.wrong).await);
+    let remembered = server.doubt().await.unwrap().judged_by[0]["starts"].clone();
+    for start in remembered.as_array().unwrap() {
+        server
+            .run(&format!(
+                "DELETE FROM domains WHERE starts_with(private_key, '{}')",
+                start.as_str().unwrap()
+            ))
+            .await;
+    }
+    for _ in 0..2 {
+        assert!(!server.start(&server.wrong).await, "one is left");
+    }
+    assert!(server.start(&server.right).await);
+}
+
+/// Two control planes, each with another wrong file, start at the same time.
+#[tokio::test]
+async fn starts_at_the_same_time_remember_both_keys() {
+    let Some(server) = Server::new().await else {
+        return;
+    };
+    server.project().await;
+    server.secret("OLD", &server.right).await;
+    let other = EncryptionService::new(&"c".repeat(64)).unwrap();
+    let db = server.database.connection_arc();
+    let one = judge(db.as_ref(), &server.wrong).await.unwrap();
+    // The other notes its own first, and the first value is gone by then.
+    let two = judge(db.as_ref(), &other).await.unwrap();
+    installation_key_doubt::note(db.as_ref(), &other, &two)
+        .await
+        .unwrap();
+    let noted = server.doubt().await.unwrap().judged_by;
+    let one = Judgement {
+        remember: Some(Vec::new()),
+        ..one
+    };
+    installation_key_doubt::note(db.as_ref(), &server.wrong, &one)
+        .await
+        .unwrap();
+    let doubt = server.doubt().await.unwrap();
+    assert_eq!(doubt.judged_by, noted, "what the other noted stays");
+    let keys = [&other, server.wrong.as_ref()].map(installation_key_doubt::own_key);
+    assert_eq!(doubt.key_refs, serde_json::json!(keys));
+
+    server.run("DELETE FROM encryption_key_doubts").await;
+    let (first, second) = tokio::join!(
+        installation_key_doubt::note(db.as_ref(), &other, &two),
+        installation_key_doubt::note(db.as_ref(), &server.wrong, &one)
+    );
+    first.and(second).unwrap();
+    let kept = server.doubt().await.unwrap().key_refs;
+    assert_eq!(kept.as_array().unwrap().len(), 2, "{kept}");
+}
+
 /// The same, but that key is lost and its last secret is given up.
 #[tokio::test]
 async fn a_doubted_key_is_accepted_once_it_opens_every_secret() {

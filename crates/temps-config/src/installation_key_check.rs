@@ -218,6 +218,8 @@ pub(crate) struct Judgement {
     pub evidence: KeyEvidence,
     /// `None` when it rests on the values already remembered.
     pub remember: Option<Vec<RememberedValues>>,
+    /// The values that were remembered when the key was judged.
+    pub remembered: Vec<RememberedValues>,
 }
 
 #[derive(Default)]
@@ -275,7 +277,19 @@ pub(crate) async fn judge(
     encryption: &EncryptionService,
 ) -> Result<Judgement, DbErr> {
     let doubt = crate::installation_key_doubt::before(db).await?;
-    if let Some(doubt) = &doubt {
+    let judgement = judge_after(db, encryption, doubt.as_ref()).await?;
+    Ok(Judgement {
+        remembered: doubt.map(|doubt| doubt.values).unwrap_or_default(),
+        ..judgement
+    })
+}
+
+async fn judge_after(
+    db: &DatabaseConnection,
+    encryption: &EncryptionService,
+    doubt: Option<&crate::installation_key_doubt::Before>,
+) -> Result<Judgement, DbErr> {
+    if let Some(doubt) = doubt {
         let own = crate::installation_key_doubt::own_key(encryption);
         if doubt.key_refs.contains(&own) {
             return judge_doubted(db, encryption, &doubt.values).await;
@@ -283,7 +297,7 @@ pub(crate) async fn judge(
     }
     let of_all = judge_by(db, encryption, None).await?;
     if of_all != Some(KeyEvidence::Opens) {
-        if let Some(doubt) = &doubt {
+        if let Some(doubt) = doubt {
             // A key that did not fit can have sealed most of what there is now.
             if let Some(of_before) = judge_by(db, encryption, Some(&doubt.values)).await? {
                 let evidence = match of_before {
@@ -293,6 +307,7 @@ pub(crate) async fn judge(
                 return Ok(Judgement {
                     evidence,
                     remember: None,
+                    remembered: Vec::new(),
                 });
             }
         }
@@ -319,13 +334,15 @@ async fn judgement(
     Ok(Judgement {
         evidence,
         remember: Some(remember),
+        remembered: Vec::new(),
     })
 }
 
 /// For a key that did not fit at an earlier start. It may have sealed any value
 /// it opens since then, so those say nothing, however many there are. It is the
 /// right one once nothing is left that it does not open: of what was entered,
-/// and of the values from before it.
+/// or where nothing was, of the first origin there is, and of the values from
+/// before it.
 async fn judge_doubted(
     db: &DatabaseConnection,
     encryption: &EncryptionService,
@@ -339,9 +356,15 @@ async fn judge_doubted(
     for wanted in ORIGINS {
         let of_before = tally(db, encryption, wanted, Some(before), None).await?;
         one_is_left |= of_before.tried > 0;
-        if !ENTERED.contains(&wanted) {
-            found.add(of_before);
+        if ENTERED.contains(&wanted) {
+            continue;
         }
+        // Not all of them are remembered.
+        found.add(if found.tried == 0 {
+            tally(db, encryption, wanted, None, None).await?
+        } else {
+            of_before
+        });
     }
     if found.opened == found.tried {
         let evidence = if found.tried > 0 {
@@ -356,6 +379,7 @@ async fn judge_doubted(
         return Ok(Judgement {
             evidence,
             remember: None,
+            remembered: Vec::new(),
         });
     }
     judgement(db, encryption, evidence).await

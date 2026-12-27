@@ -498,6 +498,10 @@ mod tests {
             StatusCode::CONFLICT
         );
         assert_eq!(
+            status(NodePairingAdminError::ClusterCa(ClusterCaError::KeyDoubted)),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
             status(NodePairingAdminError::InvalidName {
                 name: "Worker".into()
             }),

@@ -19,7 +19,6 @@ export function EncryptionKeyBanner() {
   const { data } = useQuery({
     ...getEncryptionKeyOptions(),
     staleTime: 5 * 60 * 1000,
-    retry: false,
     enabled: isAdmin,
   })
   if (!isAdmin || data?.state !== 'does_not_fit') return null
