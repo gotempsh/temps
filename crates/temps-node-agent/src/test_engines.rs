@@ -24,13 +24,17 @@ pub(crate) enum Admission {
     Malformed,
     #[default]
     Refused,
-    /// Admits any plan, as a database that mounts `volume` and never starts.
+    /// Admits any plan, as a database named `container` that mounts `volume`
+    /// and never starts. The agent creates one container per name at a time
+    /// in the whole process, so each test names its own.
     Admitted {
+        container: &'static str,
         volume: &'static str,
     },
 }
 
 struct AdmittedStub {
+    container: &'static str,
     volume: &'static str,
     attached: Arc<Mutex<Vec<Option<String>>>>,
 }
@@ -47,7 +51,7 @@ impl AdmittedStub {
 #[async_trait]
 impl AdmittedWorkload for AdmittedStub {
     fn container_name(&self) -> &str {
-        "temps-db"
+        self.container
     }
     fn engine(&self) -> String {
         "postgres".to_string()
@@ -200,7 +204,8 @@ impl NodeServiceRuntime for StubRuntime {
                 container: "temps-db".to_string(),
                 message: "refused: privileged".to_string(),
             }),
-            Admission::Admitted { volume } => Ok(Box::new(AdmittedStub {
+            Admission::Admitted { container, volume } => Ok(Box::new(AdmittedStub {
+                container,
                 volume,
                 attached: Arc::clone(&self.attached),
             })),

@@ -366,16 +366,7 @@ async fn run_service_create(
     // and the volumes. A removal under the name holds it too, until it has
     // cleared the volumes this create would mount.
     let Some(_in_progress) = CreateInProgress::claim(&container_name) else {
-        tracing::warn!(service = %container_name, "Refusing a service create: a create or removal for this name is still running");
-        return error_response(
-            StatusCode::CONFLICT,
-            format!(
-                "A create or removal for service '{}' is still running on this node (an earlier \
-                 attempt may be undoing itself); retry in a moment",
-                container_name
-            ),
-        )
-        .into_response();
+        return create_refused(&container_name);
     };
     // Marks the container this attempt creates, so an ambiguous create error
     // removes it only when it is this attempt's.
@@ -794,6 +785,19 @@ impl CreateInProgress {
     }
 }
 
+/// The answer to a create of `name` while another request holds its claim.
+fn create_refused(name: &str) -> axum::response::Response {
+    tracing::warn!(service = %name, "Refusing a service create: a create or removal for this name is still running");
+    error_response(
+        StatusCode::CONFLICT,
+        format!(
+            "A create or removal for service '{name}' is still running on this node (an earlier \
+             attempt may be undoing itself); retry in a moment"
+        ),
+    )
+    .into_response()
+}
+
 impl Drop for CreateInProgress {
     fn drop(&mut self) {
         CREATES_IN_PROGRESS
@@ -1027,6 +1031,13 @@ pub async fn create_service_workload(
             Ok(network) => network,
             Err(refused) => return attachments::refused(&refused),
         };
+    // As in `create_service`: one create or removal per name at a time. A
+    // removal still clearing the old container's data volume would otherwise
+    // race this create for it, and the new database could start on the old
+    // one's data.
+    let Some(_in_progress) = CreateInProgress::claim(&container_name) else {
+        return create_refused(&container_name);
+    };
     tracing::info!(
         service = %request.service_name,
         container = %container_name,
@@ -4544,6 +4555,7 @@ mod failed_create_cleanup_tests {
         let (state, server) = agent_on(&daemon).await;
         let runtime = std::sync::Arc::new(crate::test_engines::StubRuntime {
             admission: crate::test_engines::Admission::Admitted {
+                container: "postgres-orders-network",
                 volume: "orders_data",
             },
             ..Default::default()
@@ -4595,7 +4607,10 @@ mod failed_create_cleanup_tests {
         let create = |volume: &'static str, network: Option<&str>| {
             let state = crate::test_engines::agent_state_with_docker(
                 std::sync::Arc::new(crate::test_engines::StubRuntime {
-                    admission: crate::test_engines::Admission::Admitted { volume },
+                    admission: crate::test_engines::Admission::Admitted {
+                        container: "postgres-orders-attachments",
+                        volume,
+                    },
                     ..Default::default()
                 }),
                 crate::test_engines::plugin_builder(),
@@ -4627,6 +4642,75 @@ mod failed_create_cleanup_tests {
         let response = create("orders_data", Some(temps_core::NETWORK_NAME.as_str())).await;
         assert_ne!(response.status(), axum::http::StatusCode::BAD_REQUEST);
         assert!(!daemon.events().is_empty());
+        server.abort();
+    }
+
+    /// A database created or recreated from its workload spec takes the same
+    /// claim as any other create: refused before Docker is asked while a
+    /// removal under its name runs, and held against one until it ends.
+    #[tokio::test]
+    async fn a_database_create_and_a_removal_under_its_name_never_run_together() {
+        use axum::response::IntoResponse;
+        const NAME: &str = "postgres-orders-claimed";
+        let daemon =
+            std::sync::Arc::new(StubDaemon::new(Pull::Hang, ContainerCreate::Created, false));
+        let (state, server) = agent_on(&daemon).await;
+        let state = crate::test_engines::agent_state_with_docker(
+            std::sync::Arc::new(crate::test_engines::StubRuntime {
+                admission: crate::test_engines::Admission::Admitted {
+                    container: NAME,
+                    volume: "postgres-orders-claimed_data",
+                },
+                ..Default::default()
+            }),
+            crate::test_engines::plugin_builder(),
+            state.docker.clone().expect("the stub daemon's client"),
+        );
+        let create = |replace_existing: bool| {
+            let state = state.clone();
+            let body = temps_service_protocol::WorkloadCreateBody {
+                service_name: "orders-claimed".to_string(),
+                plan: serde_json::json!({}),
+                secrets: Default::default(),
+                network: None,
+                replace_existing,
+                overlay: None,
+            };
+            tokio::spawn(async move {
+                super::create_service_workload(axum::extract::State(state), axum::Json(body))
+                    .await
+                    .into_response()
+            })
+        };
+
+        let mut pulls = 0;
+        for replace_existing in [false, true] {
+            let before = daemon.events();
+            let removal = super::CreateInProgress::claim(NAME).expect("nothing holds the name");
+            // Refused at once; without the claim it would join the hung pull.
+            let refused =
+                tokio::time::timeout(std::time::Duration::from_secs(5), create(replace_existing))
+                    .await
+                    .expect("the create is refused, not run")
+                    .expect("the create answers");
+            assert_eq!(refused.status(), axum::http::StatusCode::CONFLICT);
+            assert_eq!(daemon.events(), before, "Docker was asked");
+            drop(removal);
+
+            let running = create(replace_existing);
+            pulls += 1;
+            daemon.wait_for("pull", pulls).await;
+            assert!(
+                super::CreateInProgress::claim(NAME).is_none(),
+                "a removal could start while the create runs"
+            );
+            running.abort();
+            let _ = running.await;
+            assert!(
+                super::CreateInProgress::claim(NAME).is_some(),
+                "the claim outlived the create"
+            );
+        }
         server.abort();
     }
 
