@@ -866,6 +866,36 @@ RETURNING s.*
         Ok(result.rows_affected == 1)
     }
 
+    /// The source's attempt has no deployment yet and is not `after` old:
+    /// scan again when it is, if the next scan is later than that. Never
+    /// before the registry's own wait has passed.
+    pub(crate) async fn scan_when_lost(
+        &self,
+        source: &sources::Model,
+        after: Duration,
+    ) -> Result<(), ImageAutomationError> {
+        let seconds = i64::try_from(after.as_secs()).unwrap_or(i64::MAX / 2);
+        still_claimed(
+            sources::Entity::update_many().col_expr(
+                sources::Column::NextScanAt,
+                Expr::cust_with_values(
+                    "LEAST(next_scan_at, GREATEST(last_attempted_at + $1 * interval '1 second', \
+                     registry_wait_until))",
+                    [seconds],
+                ),
+            ),
+            source,
+        )
+        .filter(sources::Column::LastAttemptSettledAt.is_null())
+        .filter(sources::Column::LastAttemptResentAt.is_null())
+        .exec(self.db.as_ref())
+        .await
+        .map_err(ImageAutomationError::database(
+            "schedule the scan that sends a lost request again",
+        ))?;
+        Ok(())
+    }
+
     /// Give back the chance [`Self::claim_resend`] took, after the second
     /// send could not be queued either.
     pub(crate) async fn release_resend(

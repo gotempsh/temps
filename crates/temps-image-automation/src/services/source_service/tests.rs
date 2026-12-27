@@ -1925,11 +1925,22 @@ async fn the_history_is_that_of_the_sources_own_deployments() {
     assert_eq!(history.last_deployment, None);
     assert_eq!(history.last_deployed.expect("live").deployment_id, 9002);
 
-    // After a rollback no request is on its way, and the image tells.
-    for (digest, shown) in [("sha256:x", Some(9004)), ("sha256:y", None)] {
-        db.execute_unprepared(&requested("NULL", digest))
-            .await
-            .unwrap();
+    // After a rollback no request is on its way, and the image tells. Not
+    // when the rollback retired a request that never got its deployment: the
+    // one there is of that image is an earlier request's.
+    for (digest, settled_at, shown) in [
+        ("sha256:x", "now()", Some(9004)),
+        ("sha256:y", "now()", None),
+        ("sha256:x", "NULL", None),
+    ] {
+        db.execute_unprepared(&format!(
+            "{}; UPDATE environment_image_sources SET last_attempt_settled_at = {settled_at} \
+             WHERE id = {}",
+            requested("NULL", digest),
+            source.id
+        ))
+        .await
+        .unwrap();
         let history = service.status(PROJECT, ENVIRONMENT).await.unwrap().history;
         assert_eq!(history.last_deployment.map(|d| d.deployment_id), shown);
     }

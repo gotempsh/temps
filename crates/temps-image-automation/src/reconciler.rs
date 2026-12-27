@@ -299,11 +299,15 @@ impl ImageReconciler {
             if let Some(attempt) = source.last_attempt_seq {
                 if source.last_attempt_settled_at.is_none()
                     && source.last_attempt_resent_at.is_none()
-                    && self.sources.claim_resend(source, RESEND_AFTER).await?
                 {
-                    return self
-                        .request_deployment(source, repository, resolved, attempt, true)
-                        .await;
+                    if self.sources.claim_resend(source, RESEND_AFTER).await? {
+                        return self
+                            .request_deployment(source, repository, resolved, attempt, true)
+                            .await;
+                    }
+                    // Too early to tell late from lost. Looked at again when
+                    // it can be told, not a day later for a daily source.
+                    self.sources.scan_when_lost(source, RESEND_AFTER).await?;
                 }
             }
             return Ok(ScanOutcome::Unchanged);
@@ -587,7 +591,11 @@ impl ImageReconciler {
                 ),
                 ("image".to_string(), image),
             ]),
-            bypass_throttling: false,
+            // The notification service holds a repeated title back for a day
+            // and up to a week, which would swallow the later steps of the
+            // series and the next outage. `tells_people` is the limit here: a
+            // few notices for one outage, however long it lasts.
+            bypass_throttling: true,
             project_id: Some(source.project_id),
             environment_id: Some(source.environment_id),
             source: Some(NotificationSource::Deployment),

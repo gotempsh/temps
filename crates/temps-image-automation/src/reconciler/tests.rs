@@ -841,6 +841,57 @@ async fn a_deployment_request_that_was_lost_is_sent_once_more_and_only_once() {
     assert_eq!(h.queue.image_jobs().len(), 2);
 }
 
+/// A source that is read once a day does not wait a day to find out that a
+/// request was lost: a scan that finds the request too young to tell is
+/// repeated when it is old enough, and not before the registry's own wait.
+/// One whose request arrived, and one that is read more often, keep their
+/// schedule.
+#[tokio::test]
+async fn a_daily_source_sends_a_lost_request_again_the_same_day() {
+    let Some(test) = database().await else { return };
+    let h = harness(
+        test.connection_arc(),
+        ScriptedRegistry::serving("latest", &digest('a')),
+        RecordingQueue::new(),
+    );
+    let source = saved_source(&h.sources).await;
+    let claimed = claim(&h.sources, &h.db, source.id).await;
+    assert!(matches!(
+        h.reconciler.scan(&claimed).await,
+        ScanOutcome::Deployed { .. }
+    ));
+
+    for (settled, next_scan, registry_wait, expected_minutes) in [
+        ("NULL", "1 day", "NULL", 6),
+        ("NULL", "1 day", "now() + interval '30 minutes'", 30),
+        ("NULL", "2 minutes", "NULL", 2),
+        ("now()", "1 day", "NULL", 24 * 60),
+    ] {
+        let claimed = claim(&h.sources, &h.db, source.id).await;
+        h.db.execute_unprepared(&format!(
+            "UPDATE environment_image_sources SET last_attempt_settled_at = {settled}, \
+                 last_attempted_at = now() - interval '4 minutes', \
+                 next_scan_at = now() + interval '{next_scan}', \
+                 registry_wait_until = {registry_wait}"
+        ))
+        .await
+        .unwrap();
+        let stored = reload(&h.db, claimed.id).await;
+        assert_eq!(h.reconciler.scan(&stored).await, ScanOutcome::Unchanged);
+
+        let next = reload(&h.db, source.id).await.next_scan_at;
+        let seconds = (next - chrono::Utc::now()).num_seconds();
+        assert!(
+            (expected_minutes * 60 - 45..=expected_minutes * 60).contains(&seconds),
+            "settled {settled}, next in {next_scan}, wait {registry_wait}: {seconds} s"
+        );
+        h.db.execute_unprepared("UPDATE environment_image_sources SET registry_wait_until = NULL")
+            .await
+            .unwrap();
+    }
+    assert_eq!(h.queue.image_jobs().len(), 1);
+}
+
 /// An attempt whose deployment was created is never sent again, and neither
 /// is one that is the environment's running image.
 #[tokio::test]
@@ -1856,6 +1907,12 @@ async fn repeated_failures_are_told_and_not_every_time() {
     assert_eq!(first.source, Some(NotificationSource::Deployment));
     assert!(first.message.contains("ghcr.io/org/app"), "{first:?}");
     assert!(first.message.contains("last 5 scans"), "{first:?}");
+    // Otherwise the tenth failure, or an outage a day later, reaches nobody.
+    assert!(h
+        .notifications
+        .sent()
+        .iter()
+        .all(|sent| sent.bypass_throttling));
 
     // A success starts the count again.
     h.registry.serve(Ok(None));

@@ -257,7 +257,9 @@ An attempt that is still not settled ten minutes later lost its request on the
 way: the queue is in memory by default, and a restart between recording the
 attempt and planning its deployment drops it. The next scan that resolves the
 same digest sends the request again under the same number, once per attempt
-(`last_attempt_resent_at`). If the first request was only late, the two meet
+(`last_attempt_resent_at`). A scan that finds the attempt younger than that is
+repeated when the ten minutes are over, also for a source that is read once a
+day. If the first request was only late, the two meet
 the "already has a deployment" check and one deployment is created.
 
 A request that finds its attempt's deployment cut short by a restart creates
@@ -401,9 +403,12 @@ project's deployment notifications are routed to, and so do the tenth, the
 twentieth, the fortieth and so on: a source nobody repairs is mentioned less
 and less. Which failure it is comes from the count that the failure's own
 statement increased, so several processes do not send it twice and no further
-column is needed. An instance without notifications configured shows the state on
-the source only. A notice that a restart prevents is not sent later: the state is
-on the source, and the next step of the series is told.
+column is needed. The notices ask the notification service not to hold back
+repeats, which it does for a day and up to a week: that would swallow the later
+steps and the next outage, and the series already limits how many there are. An
+instance without notifications configured shows the state on the source only. A
+notice that a restart prevents is not sent later: the state is on the source, and
+the next step of the series is told.
 
 ## Consequences
 

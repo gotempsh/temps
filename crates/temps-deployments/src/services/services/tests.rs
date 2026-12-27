@@ -4672,6 +4672,11 @@ async fn a_rollback_pauses_the_environments_image_source() -> Result<(), Box<dyn
 {
     use temps_entities::environment_image_sources as sources;
 
+    if !database_integration_tests_available().await {
+        eprintln!("Skipping rollback image source test: no database and no Docker");
+        return Ok(());
+    }
+
     #[derive(Default)]
     struct Operations(std::sync::Mutex<Vec<(String, Option<i32>, String)>>);
     #[async_trait::async_trait]
