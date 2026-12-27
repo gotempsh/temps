@@ -135,6 +135,9 @@ pub struct BuildInputs<'a> {
     /// anonymously, may resolve the same `FROM` to another image. `None` when
     /// no registry credentials are configured.
     pub registry_credentials: Option<&'a str>,
+    /// Whether the registry is asked again for every base image. One build may
+    /// then get another image than one that uses what its builder has.
+    pub pull_base_images: bool,
     pub cache_from: &'a [String],
     pub build_args: &'a [(String, String)],
     pub buildkit_build_args: &'a [(String, String)],
@@ -417,6 +420,9 @@ pub fn identify(
     if let Some(identity) = inputs.registry_credentials {
         canonical.field("registry_credentials", identity.as_bytes());
     }
+    if inputs.pull_base_images {
+        canonical.field("pull_base_images", b"true");
+    }
 
     Ok(BuildIdentity {
         fingerprint: canonical.finish(key),
@@ -494,6 +500,7 @@ mod tests {
                 builder: BuilderKind::ControlPlane,
                 registry_mirror_prefix: None,
                 registry_credentials: None,
+                pull_base_images: false,
                 cache_from: &self.cache_from,
                 build_args: &self.args,
                 buildkit_build_args: &[],
@@ -544,6 +551,27 @@ mod tests {
         assert_ne!(fingerprint(None), builder);
         let identity = account("builder", "pw-1").expect("an identity");
         assert!(!identity.contains("pw-1"), "{identity}");
+    }
+
+    /// A build that asks the registry for its base images again is never
+    /// answered with one that used what its builder had.
+    #[test]
+    fn a_fresh_pull_of_the_base_images_separates_builds() {
+        let owned = owned(Some(DOCKERFILE), &[]);
+        let fingerprint = |pull_base_images: bool| {
+            identify(
+                &BuildInputs {
+                    pull_base_images,
+                    ..owned.inputs()
+                },
+                &KEY,
+            )
+            .expect("identifiable")
+            .fingerprint
+        };
+        assert_eq!(fingerprint(true), fingerprint(true));
+        assert_ne!(fingerprint(true), fingerprint(false));
+        assert_eq!(fingerprint(false), owned.identify().fingerprint);
     }
 
     #[test]

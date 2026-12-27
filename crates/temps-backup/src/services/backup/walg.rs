@@ -718,7 +718,7 @@ fn endpoint_store(endpoint: &str) -> Option<String> {
     if endpoint.is_empty() {
         return None;
     }
-    // The normalized URL omits a default port; unparseable text is compared
+    // The normalized URL omits a default port; unparsable text is compared
     // as written. Either way the scheme is dropped.
     let url = temps_core::s3_endpoint::S3Endpoint::parse(endpoint, None)
         .map(|parsed| parsed.url())

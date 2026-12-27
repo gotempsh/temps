@@ -6032,6 +6032,10 @@ export type BuildSpec = {
         [key: string]: string;
     };
     platform?: string | null;
+    /**
+     * [`crate::BuildRequest::pull_base_images`] (protocol v3).
+     */
+    pull_base_images?: boolean;
     version: number;
 };
 
@@ -40135,6 +40139,11 @@ export type RunView = {
 
 export type RunnerClaim = {
     identity_token: SecretString;
+    /**
+     * The newest version of [`BuildSpec`] the runner can build. One that
+     * leaves it out predates it and builds up to version 2.
+     */
+    newest_build_version?: number | null;
 };
 
 export type RunnerFailure = {

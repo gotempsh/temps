@@ -255,6 +255,13 @@ pub enum BuilderError {
     #[error("Image not found: {0}")]
     ImageNotFound(String),
 
+    #[error("Failed to import image '{image}': {source}")]
+    ImageArchive {
+        image: String,
+        #[source]
+        source: temps_docker_util::image_archive::ImageArchiveError,
+    },
+
     #[error("Other error: {0}")]
     Other(String),
 
@@ -449,6 +456,10 @@ pub struct BuildRequest {
     /// worker build protocol.
     #[serde(skip)]
     pub registry_credentials: BuildRegistryCredentials,
+    /// Ask the registry for every image the Dockerfile names, even when Docker
+    /// has one of that name. The build fails when the registry does not answer.
+    #[serde(default)]
+    pub pull_base_images: bool,
 }
 
 /// The key Docker stores Docker Hub's credentials under, and the one the
@@ -2248,6 +2259,7 @@ mod tests {
         )
         .expect("a registry");
         let request = BuildRequest {
+            pull_base_images: false,
             cache_from: Vec::new(),
             image_name: "app:latest".to_string(),
             context_path: PathBuf::from("/context"),
@@ -2557,6 +2569,7 @@ mod tests {
         build_args.insert("ENV".to_string(), "production".to_string());
 
         let request = BuildRequest {
+            pull_base_images: false,
             labels: Default::default(),
             registry_credentials: Default::default(),
             build_secrets: Default::default(),
@@ -2797,6 +2810,7 @@ mod tests {
     #[test]
     fn test_serde_serialization() {
         let request = BuildRequest {
+            pull_base_images: false,
             labels: Default::default(),
             registry_credentials: Default::default(),
             build_secrets: Default::default(),
@@ -2872,6 +2886,7 @@ CMD ["echo", "Hello from container"]
         build_args.insert("RUST_VERSION".to_string(), "1.70".to_string());
 
         let request = BuildRequest {
+            pull_base_images: false,
             labels: Default::default(),
             registry_credentials: Default::default(),
             build_secrets: Default::default(),
@@ -3147,6 +3162,7 @@ CMD ["echo", "Hello from container"]
     #[test]
     fn build_secrets_never_reach_debug_output_or_the_wire() {
         let request = BuildRequest {
+            pull_base_images: false,
             labels: Default::default(),
             registry_credentials: Default::default(),
             build_secrets: BuildSecrets::new(
