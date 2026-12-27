@@ -519,6 +519,10 @@ impl TlsService {
                     .and_then(|p| p.alerts_enabled)
                     .unwrap_or(preferences.ssl_expiration_enabled);
                 let now = Utc::now();
+                // One without its private key cannot be served, however long it
+                // is valid.
+                let has_no_key =
+                    cert.private_key_pem.is_empty() && !cert.certificate_pem.is_empty();
                 let (renew_due, alert_due) = certificate_policy_due(
                     cert.expiration_time,
                     now,
@@ -526,9 +530,10 @@ impl TlsService {
                     alert_days,
                     alerts_enabled,
                 );
-                let automatic_renewal_due = cert.expiration_time.signed_duration_since(now)
-                    <= certificate_renewal_window(&cert, renewal_days);
-                if !renew_due {
+                let automatic_renewal_due = has_no_key
+                    || cert.expiration_time.signed_duration_since(now)
+                        <= certificate_renewal_window(&cert, renewal_days);
+                if !renew_due && !has_no_key {
                     if alert_due {
                         self.send_manual_renewal_notification(&cert).await;
                     }
@@ -1471,6 +1476,30 @@ fn load_private_key(content: &[u8]) -> Result<PrivateKeyDer<'static>, TlsError> 
 
 #[cfg(test)]
 mod tests {
+    /// Its private key was sealed with another encryption key, so it cannot be
+    /// served although it is valid for long.
+    #[tokio::test]
+    async fn a_fresh_certificate_without_its_private_key_is_renewed() {
+        let renewals = |private_key_pem: &str| {
+            let mut cert = expiring_cert("unreadable.example.test", "http-01");
+            cert.last_renewed = Some(Utc::now());
+            cert.expiration_time = Utc::now() + chrono::Duration::days(89);
+            cert.private_key_pem = private_key_pem.to_string();
+            async move {
+                let repo = Arc::new(MockCertificateRepository::new());
+                repo.save_certificate(cert).await.unwrap();
+                let report = TlsService::new(repo, Arc::new(MockCertificateProvider::new()))
+                    .unwrap()
+                    .check_and_renew_certificates(90)
+                    .await
+                    .unwrap();
+                report.auto_renewed.len() + report.renewal_failed.len()
+            }
+        };
+        assert_eq!(renewals("key").await, 0);
+        assert_eq!(renewals("").await, 1);
+    }
+
     #[tokio::test]
     async fn oversized_renewal_window_skips_fresh_certificates_on_daily_checks() {
         for age in 1..=5 {

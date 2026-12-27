@@ -125,6 +125,7 @@ fn healthcheck_specific_problem(error: &ExternalServiceError) -> Option<Problem>
         | E::SandboxAccessUnsupported { .. }
         | E::SandboxNamespaceConflict { .. }
         | E::ContinuousArchiveUnsupported { .. }
+        | E::EncryptionKeyDoesNotFit { .. }
         | E::ServiceClaimDenied { .. }
         | E::InvalidDatabaseProvisioning { .. }
         | E::ProjectNotFound { .. }

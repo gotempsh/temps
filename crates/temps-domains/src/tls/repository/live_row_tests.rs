@@ -265,3 +265,57 @@ async fn saving_an_owned_certificate_never_replaces_another_row() {
     assert_eq!(mine.certificate.as_deref(), Some("renewed-pem"));
     assert_eq!(stored(theirs.id).await, theirs);
 }
+
+/// A private key of the installation's own key, met by a server that runs with
+/// another one, and the other way round.
+#[tokio::test]
+async fn a_private_key_that_does_not_open_keeps_no_other_certificate_waiting() {
+    let Some((test_db, encryption, repo)) = setup().await else {
+        return;
+    };
+    let db = test_db.db.as_ref();
+    let other = EncryptionService::new(&"b".repeat(64)).unwrap();
+    let closed = row(db, &other, "closed.example.com", 5, false).await;
+    let opens = row(db, &encryption, "opens.example.com", 5, false).await;
+    let ids = |certs: &[Certificate]| certs.iter().map(|cert| cert.id).collect::<Vec<_>>();
+
+    // The key may be the wrong one: what it does not open is not replaced.
+    let page = repo.expiring_certificate_page(30, 0).await.unwrap();
+    assert_eq!(ids(&page), [opens.id]);
+    let all = repo.find_expiring_certificates(30).await.unwrap();
+    assert_eq!(ids(&all), [opens.id]);
+
+    // It is the installation's own, so nothing opens the other one any more.
+    temps_config::data_keys::DataKeys::new(
+        test_db.db.clone(),
+        encryption.clone(),
+        Arc::new(encryption.local_key_provider()),
+    )
+    .ensure_derivation_key()
+    .await
+    .unwrap();
+    assert!(
+        !temps_config::installation_key_is_recorded(db, &encryption)
+            .await
+            .unwrap(),
+        "half of them do not open"
+    );
+    row(db, &encryption, "another.example.com", 200, false).await;
+    test_db
+        .execute_sql("DELETE FROM encryption_key_doubts")
+        .await
+        .unwrap();
+    temps_config::data_keys::DataKeys::new(
+        test_db.db.clone(),
+        encryption.clone(),
+        Arc::new(encryption.local_key_provider()),
+    )
+    .ensure_derivation_key()
+    .await
+    .unwrap();
+    let page = repo.expiring_certificate_page(30, 0).await.unwrap();
+    assert_eq!(ids(&page), [closed.id, opens.id]);
+    assert_eq!(page[0].private_key_pem, "", "it is not passed on sealed");
+    assert_eq!(page[0].domain, "closed.example.com");
+    assert_eq!(page[1].private_key_pem, "key");
+}

@@ -62,10 +62,17 @@ async fn a_guard_is_asked_before_startup_stores_the_first_cluster_ca() {
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };
-    // Read, read again under the lock, and the result of the update that must
-    // not be made. The history entry before it is rolled back.
+    // Read, no recorded encryption key and no doubt about it, read again under
+    // the lock, and the result of the update that must not be made. The history
+    // entry before it is rolled back.
     let db = MockDatabase::new(DatabaseBackend::Postgres)
-        .append_query_results([[row.clone()], [row.clone()], [row]])
+        .append_query_results([
+            vec![row.clone()],
+            Vec::new(),
+            Vec::new(),
+            vec![row.clone()],
+            vec![row],
+        ])
         .append_exec_results([MockExecResult {
             last_insert_id: 1,
             rows_affected: 1,

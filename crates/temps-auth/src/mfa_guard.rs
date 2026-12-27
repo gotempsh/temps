@@ -457,7 +457,23 @@ pub(crate) async fn record_success<C: ConnectionTrait>(
             })?)
         }
     };
-    let upgraded_secret = upgrade_legacy_secret(encryption, &user);
+    let upgraded_secret = match user.mfa_secret.as_deref() {
+        Some(stored) if is_legacy_plaintext_secret(stored) => {
+            let key_is_recorded = temps_config::installation_key_is_recorded(conn, encryption)
+                .await
+                .map_err(|source| MfaGuardError::Database {
+                    operation: "read whether the encryption key is recorded",
+                    user_id,
+                    source,
+                })?;
+            // With another key than the installation's, the second factor would
+            // be gone once the right key is back.
+            key_is_recorded
+                .then(|| upgrade_legacy_secret(encryption, &user))
+                .flatten()
+        }
+        _ => None,
+    };
     if remaining_codes.is_none() && upgraded_secret.is_none() {
         return Ok(user);
     }

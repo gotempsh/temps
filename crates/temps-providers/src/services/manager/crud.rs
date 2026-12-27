@@ -167,6 +167,8 @@ impl ExternalServiceManager {
             request.node_id,
             &parameters,
         );
+        self.check_initial_tls_mode(&request.name, default_tls_mode)
+            .await?;
 
         // Start transaction
         let service = self
