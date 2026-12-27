@@ -12,6 +12,7 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
+futures = { workspace = true }
 arc-swap = { workspace = true }
 async-trait = { workspace = true }
 temps-entities = { path = "../temps-entities" }
@@ -53,7 +54,6 @@ tempfile = { workspace = true }
 wiremock = { workspace = true }
 testcontainers = { workspace = true }
 temps-test-containers = { path = "../temps-test-containers" }
-futures = { workspace = true }
 # `test-util` gives the paused clock that lets a settings guard time out at once.
 tokio = { workspace = true, features = ["test-util"] }
 x509-parser = { workspace = true }

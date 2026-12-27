@@ -100,7 +100,9 @@ impl From<RegistryLoginError> for Problem {
             RegistryLoginError::RegistryTaken { .. } | RegistryLoginError::ProjectTaken { .. } => {
                 (StatusCode::CONFLICT, "Registry Already Has a Login")
             }
-            RegistryLoginError::StaleWrite { .. } | RegistryLoginError::SettingsDiffer { .. } => {
+            RegistryLoginError::StaleWrite { .. }
+            | RegistryLoginError::SettingsDiffer { .. }
+            | RegistryLoginError::KeyNotRecorded => {
                 (StatusCode::CONFLICT, "Registry Login Changed")
             }
             RegistryLoginError::Encryption { .. }

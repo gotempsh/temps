@@ -223,6 +223,11 @@ pub const ENCRYPTED_COLUMNS: &[EncryptedColumn] = &[
                 path: &["headers", ANY_KEY],
                 form: Form::Marked("temps-encrypted-v1:"),
             },
+            // It can carry a token in its query.
+            JsonField {
+                path: &["url"],
+                form: Form::Marked("temps-encrypted-v1:"),
+            },
         ]),
     ),
     whole("project_postgres_logins", "password_encrypted"),

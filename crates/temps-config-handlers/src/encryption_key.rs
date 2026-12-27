@@ -1,0 +1,302 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! `GET /settings/encryption-key`: whether this server runs with the encryption
+//! key its stored secrets were encrypted with, and where it read the key from.
+
+use std::sync::Arc;
+
+use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::get, Json, Router};
+use serde::Serialize;
+use temps_auth::{permission_guard, RequireAuth};
+use temps_config::{ConfigService, InstallationKeyStatus, SecretSource};
+use temps_core::error_builder::ErrorBuilder;
+use temps_core::problemdetails::Problem;
+use tracing::error;
+use utoipa::{OpenApi, ToSchema};
+
+pub struct EncryptionKeyHandlerState {
+    pub config_service: Arc<ConfigService>,
+    pub encryption_service: Arc<temps_core::EncryptionService>,
+}
+
+pub type EncryptionKeyRouterState = Arc<EncryptionKeyHandlerState>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EncryptionKeyState {
+    /// It is on record as the one this installation uses.
+    Confirmed,
+    /// Nothing that is stored shows whether it is the right one.
+    NotConfirmed,
+    /// It does not open the stored secrets, or another one is on record. Temps encrypts nothing on its own
+    /// until the right key is back.
+    DoesNotFit,
+}
+
+/// The encryption key this server runs with. Never the key itself.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct EncryptionKeyResponse {
+    pub state: EncryptionKeyState,
+    /// Where the key is read from: a file, or an environment variable.
+    #[schema(example = "/var/lib/temps/encryption_key")]
+    pub source: Option<String>,
+    /// Since when it does not fit (ISO 8601).
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub since: Option<chrono::DateTime<chrono::Utc>>,
+    /// How many of the secrets it was tried on it opened.
+    pub secrets_opened: i32,
+    /// How many it was tried on, once it did not fit. None when another key is
+    /// on record.
+    pub secrets_tried: i32,
+    /// Some of the columns with secrets it does not open.
+    #[schema(example = json!(["project_mcp_definitions.config"]))]
+    pub unopened: Vec<String>,
+}
+
+impl EncryptionKeyResponse {
+    fn new(status: InstallationKeyStatus, source: Option<SecretSource>) -> Self {
+        let source = source.map(|source| match source {
+            SecretSource::Environment { variable } => variable.to_string(),
+            SecretSource::InjectedFile { path, .. } | SecretSource::DataDir { path } => {
+                path.display().to_string()
+            }
+        });
+        let state = |state| Self {
+            state,
+            source: source.clone(),
+            since: None,
+            secrets_opened: 0,
+            secrets_tried: 0,
+            unopened: Vec::new(),
+        };
+        match status {
+            InstallationKeyStatus::Confirmed => state(EncryptionKeyState::Confirmed),
+            InstallationKeyStatus::NotConfirmed => state(EncryptionKeyState::NotConfirmed),
+            InstallationKeyStatus::DoesNotFit(None) => state(EncryptionKeyState::DoesNotFit),
+            InstallationKeyStatus::DoesNotFit(Some(doubt)) => Self {
+                since: Some(doubt.noted_at),
+                secrets_opened: doubt.values_opened,
+                secrets_tried: doubt.values_tried,
+                unopened: serde_json::from_value(doubt.unopened_columns).unwrap_or_default(),
+                ..state(EncryptionKeyState::DoesNotFit)
+            },
+        }
+    }
+}
+
+#[derive(OpenApi)]
+#[openapi(
+    paths(get_encryption_key),
+    components(schemas(EncryptionKeyResponse, EncryptionKeyState))
+)]
+pub struct EncryptionKeyApiDoc;
+
+pub fn configure_encryption_key_routes() -> Router<EncryptionKeyRouterState> {
+    Router::new().route("/settings/encryption-key", get(get_encryption_key))
+}
+
+/// Get whether the server runs with the right encryption key.
+///
+/// The key is tried on the stored secrets once at every start, before Temps
+/// encrypts anything. While it does not open them, Temps encrypts no stored
+/// value on its own, so putting the original key back loses nothing.
+#[utoipa::path(
+    tag = "Settings",
+    get,
+    path = "/settings/encryption-key",
+    responses(
+        (status = 200, description = "What is known about the encryption key", body = EncryptionKeyResponse),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Insufficient permissions"),
+        (status = 500, description = "It could not be read")
+    ),
+    security(("bearer_auth" = []))
+)]
+async fn get_encryption_key(
+    RequireAuth(auth): RequireAuth,
+    State(state): State<EncryptionKeyRouterState>,
+) -> Result<impl IntoResponse, Problem> {
+    permission_guard!(auth, SettingsRead);
+    let status = state
+        .config_service
+        .encryption_key_status(&state.encryption_service)
+        .await
+        .map_err(|error| {
+            error!(%error, "Failed to read what is known about the encryption key");
+            ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
+                .type_("https://temps.sh/probs/encryption-key-status")
+                .title("Encryption Key Status Unavailable")
+                .detail("What is known about the encryption key could not be read. Try again.")
+                .build()
+        })?;
+    // The status counts, and the start already read the key from there.
+    let source = temps_config::installation_key_source(&state.config_service.data_dir())
+        .unwrap_or_else(|error| {
+            error!(%error, "Failed to find out where the encryption key is read from");
+            None
+        });
+    Ok(Json(EncryptionKeyResponse::new(status, source)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use sea_orm::{DatabaseBackend, IntoMockRow, MockDatabase, MockRow};
+    use std::collections::BTreeMap;
+    use temps_auth::{AuthContext, Permission, Role};
+    use temps_core::key_provider::KeyProvider;
+    use temps_entities::encryption_key_doubts;
+    use tower::ServiceExt;
+
+    fn user() -> temps_entities::users::Model {
+        temps_entities::users::Model {
+            id: 1,
+            name: "Admin".to_string(),
+            email: "admin@example.com".to_string(),
+            password_hash: None,
+            email_verified: true,
+            email_verification_token: None,
+            email_verification_expires: None,
+            password_reset_token: None,
+            password_reset_expires: None,
+            must_change_password: false,
+            deleted_at: None,
+            mfa_secret: None,
+            mfa_enabled: false,
+            mfa_recovery_codes: None,
+            oidc_subject: None,
+            oidc_provider_id: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        }
+    }
+
+    fn admin() -> Option<AuthContext> {
+        Some(AuthContext::new_persisted_session(user(), Role::Admin, 42))
+    }
+
+    /// Asks with a database that answers each query with one of `answers`.
+    async fn ask(answers: Vec<Vec<MockRow>>, auth: Option<AuthContext>) -> (StatusCode, String) {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(answers)
+            .into_connection();
+        let config = temps_config::ServerConfig::new(
+            "127.0.0.1:0".to_string(),
+            "postgresql://test@localhost/test".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+        let app =
+            configure_encryption_key_routes().with_state(Arc::new(EncryptionKeyHandlerState {
+                config_service: Arc::new(ConfigService::new(Arc::new(config), Arc::new(db))),
+                encryption_service: Arc::new(
+                    temps_core::EncryptionService::new(&"1".repeat(64)).unwrap(),
+                ),
+            }));
+        let mut request = Request::builder()
+            .uri("/settings/encryption-key")
+            .body(Body::empty())
+            .unwrap();
+        if let Some(auth) = auth {
+            request.extensions_mut().insert(auth);
+        }
+        let response = app.oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    fn on_record(key_ref: String) -> Vec<MockRow> {
+        vec![BTreeMap::from([("key_ref", sea_orm::Value::from(key_ref))]).into_mock_row()]
+    }
+
+    fn doubt() -> encryption_key_doubts::Model {
+        encryption_key_doubts::Model {
+            id: encryption_key_doubts::ROW_ID,
+            key_refs: serde_json::json!(["local:0123"]),
+            judged_by: serde_json::json!([
+                { "table": "webhooks", "column": "secret", "starts": ["start-of-a-secret"] }
+            ]),
+            unopened_columns: serde_json::json!(["webhooks.secret"]),
+            values_opened: 1,
+            values_tried: 4,
+            noted_at: "2026-01-15T12:30:00Z".parse().unwrap(),
+            last_start_at: "2026-01-16T12:30:00Z".parse().unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_that_does_not_fit_is_reported_with_what_it_does_not_open() {
+        let (status, body) = ask(vec![vec![], vec![doubt().into_mock_row()]], admin()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(answer["state"], "does_not_fit");
+        assert_eq!(answer["since"], "2026-01-15T12:30:00Z");
+        assert_eq!(answer["secrets_opened"], 1);
+        assert_eq!(answer["secrets_tried"], 4);
+        assert_eq!(answer["unopened"], serde_json::json!(["webhooks.secret"]));
+        assert!(!body.contains("start-of-a-secret"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_key_is_confirmed_once_it_is_on_record() {
+        let own = temps_core::EncryptionService::new(&"1".repeat(64)).unwrap();
+        let own = own.local_key_provider().key_ref().to_string();
+        for (answers, expected) in [
+            (vec![on_record(own)], "confirmed"),
+            (vec![vec![], vec![]], "not_confirmed"),
+            (vec![on_record("local:0123".to_string())], "does_not_fit"),
+        ] {
+            let (status, body) = ask(answers, admin()).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(answer["state"], expected);
+            assert_eq!(answer["since"], serde_json::Value::Null);
+        }
+    }
+
+    #[test]
+    fn the_file_that_belongs_there_is_named() {
+        let source = |source| {
+            EncryptionKeyResponse::new(InstallationKeyStatus::Confirmed, Some(source)).source
+        };
+        let path = std::path::PathBuf::from("/data/encryption_key");
+        assert_eq!(
+            source(SecretSource::DataDir { path }).as_deref(),
+            Some("/data/encryption_key")
+        );
+        let variable = "TEMPS_ENCRYPTION_KEY";
+        assert_eq!(
+            source(SecretSource::Environment { variable }).as_deref(),
+            Some(variable)
+        );
+    }
+
+    #[tokio::test]
+    async fn only_who_may_read_the_settings_is_answered() {
+        let (status, _) = ask(vec![], None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let key = AuthContext::new_api_key(
+            user(),
+            None,
+            Some(vec![Permission::ProjectsRead]),
+            "ci".to_string(),
+            7,
+        );
+        let (status, _) = ask(vec![], Some(key)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn a_failing_database_is_a_500_without_its_message() {
+        let (status, body) = ask(vec![], admin()).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(body.contains("Encryption Key Status Unavailable"), "{body}");
+    }
+}

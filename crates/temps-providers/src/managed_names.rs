@@ -663,6 +663,7 @@ pub fn enable_failure_problem(kind: ManagedServiceKind, error: &ExternalServiceE
         | ExternalServiceError::ServiceContainerRestoreConflict { .. }
         | ExternalServiceError::ServiceContainerConflict { .. }
         | ExternalServiceError::AmbiguousServiceName { .. }
+        | ExternalServiceError::EncryptionKeyDoesNotFit { .. }
         | ExternalServiceError::SandboxNamespaceConflict { .. } => error_builder::conflict()
             .title(title)
             .detail(error.to_string())
@@ -824,6 +825,7 @@ pub fn update_failure_problem(kind: ManagedServiceKind, error: &ExternalServiceE
         | ExternalServiceError::InvalidHealthcheck { .. }
         | ExternalServiceError::HealthcheckUnsupported { .. }
         | ExternalServiceError::ContinuousArchiveUnsupported { .. }
+        | ExternalServiceError::EncryptionKeyDoesNotFit { .. }
         | ExternalServiceError::HealthcheckDefaultConflictsWithService { .. }
         | ExternalServiceError::NoSandboxAccessEngine { .. }
         | ExternalServiceError::SandboxAccessUnsupported { .. } => {
