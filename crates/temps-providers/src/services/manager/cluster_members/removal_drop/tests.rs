@@ -484,17 +484,19 @@ impl Cluster {
     /// times. The monitor itself cannot be read here (no server is running),
     /// so nothing but a drop's own answer can confirm it.
     async fn remove(&self, drops: usize, already_admitted: bool, readable: bool) -> Ran {
-        self.remove_writing(drops, already_admitted, readable, &[Some(1); 3])
+        self.remove_writing(drops, already_admitted, readable, &[Some(1); 3], None)
             .await
     }
 
-    /// [`Self::remove`], its writes changing that many rows, or failing.
+    /// [`Self::remove`], its writes changing that many rows, or failing. The
+    /// member's status reads as `stored` after them, if it is read at all.
     async fn remove_writing(
         &self,
         drops: usize,
         already_admitted: bool,
         readable: bool,
         writes: &[Option<u64>],
+        stored: Option<&str>,
     ) -> Ran {
         let node = || vec![self.worker.node.clone()];
         let mut mock = MockDatabase::new(DatabaseBackend::Postgres);
@@ -504,6 +506,12 @@ impl Cluster {
                 // Whether the monitor's node is lost.
                 .append_query_results([node()]);
             mock = self.client_reads(mock);
+        }
+        if let Some(status) = stored {
+            mock = mock.append_query_results([vec![std::collections::BTreeMap::from([(
+                "status",
+                sea_orm::Value::from(status),
+            )])]]);
         }
         // Whether the member's own node is lost.
         mock = self.client_reads(mock.append_query_results([node()]));
@@ -632,26 +640,36 @@ async fn a_refused_removal_deletes_nothing() {
 /// The refusal is all that happened, but the member could not be given its
 /// status back. It is still marked for removal, and later removed without
 /// anyone asking again: the answer says so, and does not read as "nothing
-/// happened". A write that fails once is made again.
+/// happened". A write that fails once is made again. One that went through
+/// and lost its answer leaves nothing for the next try to change: the stored
+/// status tells that apart from a newer removal, which is left as it is.
 #[tokio::test]
 async fn a_refused_removal_that_cannot_be_taken_back_says_so() {
-    for (writes, taken_back) in [
-        (&[None, Some(1)][..], true),
-        (&[None, None, None][..], false),
-        (&[Some(0)][..], false),
+    for (writes, stored, taken_back) in [
+        (&[None, Some(1)][..], None, true),
+        (&[None, Some(0)][..], Some("running"), true),
+        (&[None, None, None][..], Some("running"), true),
+        (&[None, None, None][..], Some("removing"), false),
+        (&[None, None, None][..], None, false),
+        (&[Some(0)][..], Some("removing"), false),
     ] {
         let cluster = Cluster::on_a_worker_answering(|_| NO_ROUTE).await;
-        let ran = cluster.remove_writing(1, false, true, writes).await;
+        let ran = cluster.remove_writing(1, false, true, writes, stored).await;
         assert_eq!(ran.asked, [OPERATION]);
         assert!(!ran.row_deleted);
         match ran.result.unwrap_err() {
             ExternalServiceError::ServiceOperationUnsupported { .. } => {
-                assert!(taken_back, "{writes:?}")
+                assert!(taken_back, "{writes:?} {stored:?}")
             }
             ExternalServiceError::ClusterMemberRemovalIncomplete { reason, .. } => {
-                assert!(!taken_back, "{writes:?}");
+                assert!(!taken_back, "{writes:?} {stored:?}");
                 assert!(reason.contains("Update the node's agent"), "{reason}");
-                assert!(reason.contains("still marked for removal"), "{reason}");
+                // Not claimed when nothing could be read.
+                let marked = match stored {
+                    Some(_) => "is still marked for removal",
+                    None => "may still be marked for removal",
+                };
+                assert!(reason.contains(marked), "{reason}");
             }
             other => panic!("{writes:?}: {other:?}"),
         }

@@ -537,8 +537,9 @@ impl ExternalServiceManager {
     /// changed its earlier status back, unless another request has marked it
     /// for removal since: that one may have begun, so the member stays
     /// `removing`. A member left `removing` is removed later without anyone
-    /// asking again (`finish_member_removals_on_recovered_nodes`), so when its
-    /// status could not be given back, `Err` says that instead of the refusal.
+    /// asking again (`finish_member_removals_on_recovered_nodes`), so when it is
+    /// still marked, or that cannot be read, `Err` says that instead of the
+    /// refusal.
     async fn release_refused_removal(
         &self,
         member: &service_members::Model,
@@ -559,8 +560,36 @@ impl ExternalServiceManager {
                     .exec(self.db.as_ref())
             })
             .await;
-        let why = match released {
-            Ok(released) if released.rows_affected > 0 => return Ok(()),
+        if matches!(&released, Ok(released) if released.rows_affected > 0) {
+            return Ok(());
+        }
+        // The write may have gone through and only its answer been lost: the
+        // try after it then finds nothing to change. The row says which.
+        let stored = RELEASE_RETRY
+            .retry(|| {
+                service_members::Entity::find_by_id(member.id)
+                    .select_only()
+                    .column(service_members::Column::Status)
+                    .into_tuple::<String>()
+                    .one(self.db.as_ref())
+            })
+            .await;
+        if let Ok(status) = &stored {
+            if status.as_deref() != Some(MEMBER_REMOVING_STATUS) {
+                debug!(
+                    service_id = member.service_id,
+                    member_id = member.id,
+                    ?status,
+                    "The refused member is not marked for removal any more"
+                );
+                return Ok(());
+            }
+        }
+        let marked = match &stored {
+            Ok(_) => "is still marked",
+            Err(_) => "may still be marked",
+        };
+        let why = match released.and(stored) {
             Ok(_) => {
                 warn!(
                     service_id = member.service_id,
@@ -576,10 +605,10 @@ impl ExternalServiceManager {
                     member_id = member.id,
                     status = %held.status_before,
                     %error,
-                    "Could not take back the removal of a cluster member; it stays marked as \
-                     being removed"
+                    "Could not take back the removal of a cluster member; it may still be marked \
+                     as being removed"
                 );
-                "the database did not take the change"
+                "the database did not confirm the change"
             }
         };
         Err(ExternalServiceError::ClusterMemberRemovalIncomplete {
@@ -587,8 +616,8 @@ impl ExternalServiceManager {
             member_id: member.id,
             container_name: member.container_name.clone(),
             reason: format!(
-                "{refused}. The removal could not be taken back either ({why}), so the member is \
-                 still marked for removal: Temps can finish it by itself, deleting the member's \
+                "{refused}. The removal could not be taken back either ({why}), so the member \
+                 {marked} for removal: Temps can then finish it by itself, deleting the member's \
                  data, once its cluster's monitor can drop it"
             ),
         })
