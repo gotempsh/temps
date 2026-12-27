@@ -22,6 +22,7 @@ import {
   deleteNotificationProviderMutation as deleteProvider2Mutation,
 } from '@/api/client/@tanstack/react-query.gen'
 import { revealNotificationProviderConfig } from '@/api/client/sdk.gen'
+import type { NotificationProviderResponse } from '@/api/client/types.gen'
 import { ProviderForm } from '@/components/monitoring/ProviderForm'
 import {
   ProviderFormData,
@@ -29,6 +30,7 @@ import {
   telegramConfigFromForm,
 } from '@/components/monitoring/schemas'
 import { useLoadProviderIntoForm } from '@/components/monitoring/provider-form-values'
+import { refreshProviderReads } from '@/components/monitoring/provider-queries'
 import { Button } from '@/components/ui/button'
 import {
   Card,
@@ -43,6 +45,11 @@ import { ArrowLeft, Trash2, TestTube, Loader2 } from 'lucide-react'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { PageHeader } from '@/components/layout/PageContainer'
 import { usePageTitle } from '@/hooks/usePageTitle'
+import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
+import {
+  canChangeProvider,
+  EMAIL_PROVIDER_ADMIN_ONLY,
+} from '@/components/monitoring/account-email'
 
 export function EditNotificationProvider() {
   const { id } = useParams<{ id: string }>()
@@ -50,8 +57,13 @@ export function EditNotificationProvider() {
   const queryClient = useQueryClient()
   const { setBreadcrumbs } = useBreadcrumbs()
   const [showDeleteDialog, setShowDeleteDialog] = useState(false)
+  // Deleting any provider, and any change to an email provider, needs an
+  // instance administrator.
+  const isInstanceAdmin = useIsInstanceAdmin()
 
   usePageTitle('Edit notification provider')
+
+  const providerId = parseInt(id || '0')
 
   // Fetch provider data
   const {
@@ -59,7 +71,7 @@ export function EditNotificationProvider() {
     isLoading,
     error,
   } = useQuery({
-    ...getNotificationProviderOptions({ path: { id: parseInt(id || '0') } }),
+    ...getNotificationProviderOptions({ path: { id: providerId } }),
     enabled: !!id,
   })
 
@@ -114,7 +126,7 @@ export function EditNotificationProvider() {
     },
     onSuccess: () => {
       toast.success('Email provider updated successfully')
-      queryClient.invalidateQueries({ queryKey: ['getNotificationProviders'] })
+      void refreshProviderReads(queryClient, providerId)
       navigate('/settings/notifications')
     },
   })
@@ -126,7 +138,7 @@ export function EditNotificationProvider() {
     },
     onSuccess: () => {
       toast.success('Slack provider updated successfully')
-      queryClient.invalidateQueries({ queryKey: ['getNotificationProviders'] })
+      void refreshProviderReads(queryClient, providerId)
       navigate('/settings/notifications')
     },
   })
@@ -138,7 +150,7 @@ export function EditNotificationProvider() {
     },
     onSuccess: () => {
       toast.success('Webhook provider updated successfully')
-      queryClient.invalidateQueries({ queryKey: ['getNotificationProviders'] })
+      void refreshProviderReads(queryClient, providerId)
       navigate('/settings/notifications')
     },
   })
@@ -152,7 +164,7 @@ export function EditNotificationProvider() {
     },
     onSuccess: () => {
       toast.success('Cloudflare provider updated successfully')
-      queryClient.invalidateQueries({ queryKey: ['getNotificationProviders'] })
+      void refreshProviderReads(queryClient, providerId)
       navigate('/settings/notifications')
     },
   })
@@ -164,7 +176,7 @@ export function EditNotificationProvider() {
     },
     onSuccess: () => {
       toast.success('Telegram provider updated successfully')
-      queryClient.invalidateQueries({ queryKey: ['getNotificationProviders'] })
+      void refreshProviderReads(queryClient, providerId)
       navigate('/settings/notifications')
     },
   })
@@ -184,7 +196,7 @@ export function EditNotificationProvider() {
     },
     onSuccess: () => {
       toast.success('Provider deleted successfully')
-      queryClient.invalidateQueries({ queryKey: ['getNotificationProviders'] })
+      void refreshProviderReads(queryClient, providerId)
       navigate('/settings/notifications')
     },
   })
@@ -339,6 +351,15 @@ export function EditNotificationProvider() {
     )
   }
 
+  if (!canChangeProvider(provider, isInstanceAdmin)) {
+    return (
+      <ReadOnlyEmailProvider
+        provider={provider}
+        onBack={() => navigate('/settings/notifications')}
+      />
+    )
+  }
+
   const isSubmitting =
     updateEmailMutation.isPending ||
     updateSlackMutation.isPending ||
@@ -371,14 +392,16 @@ export function EditNotificationProvider() {
                 <TestTube className="h-4 w-4 mr-2" />
                 Test
               </Button>
-              <Button
-                onClick={() => setShowDeleteDialog(true)}
-                variant="destructive"
-                disabled={deleteMutation.isPending}
-              >
-                <Trash2 className="h-4 w-4 mr-2" />
-                Delete
-              </Button>
+              {isInstanceAdmin && (
+                <Button
+                  onClick={() => setShowDeleteDialog(true)}
+                  variant="destructive"
+                  disabled={deleteMutation.isPending}
+                >
+                  <Trash2 className="h-4 w-4 mr-2" />
+                  Delete
+                </Button>
+              )}
             </>
           }
         />
@@ -414,6 +437,57 @@ export function EditNotificationProvider() {
         isPending={deleteMutation.isPending}
         onConfirm={handleDelete}
       />
+    </div>
+  )
+}
+
+/**
+ * An email provider seen by someone who is not an instance administrator:
+ * every change, test and delete would be refused, so the page shows what the
+ * provider is and who can change it instead of a form that fails on save.
+ */
+function ReadOnlyEmailProvider({
+  provider,
+  onBack,
+}: {
+  provider: NotificationProviderResponse
+  onBack: () => void
+}) {
+  const config = provider.config as { from_address?: unknown } | null
+  const sender =
+    typeof config?.from_address === 'string' ? config.from_address : null
+  return (
+    <div className="w-full min-w-0 space-y-6">
+      <div className="flex items-start gap-4">
+        <Button onClick={onBack} variant="ghost" size="sm">
+          <ArrowLeft className="h-4 w-4 mr-2" />
+          Back
+        </Button>
+        <PageHeader className="min-w-0 flex-1" title={provider.name} />
+      </div>
+      <Alert>
+        <AlertDescription>{EMAIL_PROVIDER_ADMIN_ONLY}.</AlertDescription>
+      </Alert>
+      <Card>
+        <CardContent className="pt-6">
+          <dl className="grid grid-cols-1 gap-4 text-sm sm:grid-cols-3">
+            <div>
+              <dt className="text-muted-foreground">Sender</dt>
+              <dd className="[overflow-wrap:anywhere]">
+                {sender ?? 'Not set'}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-muted-foreground">Status</dt>
+              <dd>{provider.enabled ? 'Enabled' : 'Disabled'}</dd>
+            </div>
+            <div>
+              <dt className="text-muted-foreground">Account emails</dt>
+              <dd>{provider.use_for_account_email ? 'On' : 'Off'}</dd>
+            </div>
+          </dl>
+        </CardContent>
+      </Card>
     </div>
   )
 }

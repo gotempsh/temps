@@ -193,6 +193,75 @@ pub enum NotificationProviderConfigError {
     /// route built from it reads "All notifications -  (provider N)").
     #[error("A notification provider name must not be empty or only whitespace")]
     BlankName,
+
+    /// Only `email` providers can deliver account emails.
+    #[error(
+        "Notification provider {} is a {provider_type} provider: only email providers can be \
+         used for account emails",
+        provider_id.map_or_else(|| "being created".to_string(), |id| id.to_string())
+    )]
+    AccountEmailNeedsEmailProvider {
+        provider_id: Option<i32>,
+        provider_type: String,
+    },
+}
+
+/// Refuse to mark a provider that is not of type `email` for account emails.
+fn ensure_account_email_capable(
+    provider_id: Option<i32>,
+    provider_type: &str,
+) -> std::result::Result<(), NotificationProviderConfigError> {
+    if provider_type != "email" {
+        return Err(
+            NotificationProviderConfigError::AccountEmailNeedsEmailProvider {
+                provider_id,
+                provider_type: provider_type.to_string(),
+            },
+        );
+    }
+    Ok(())
+}
+
+/// Send `message` to its own recipients through the first of `providers`
+/// that delivers it. Not a fan-out: a one-to-one email should arrive once. A
+/// provider that timed out counts as failed even if it may have taken the
+/// message: a second copy is better than a reset link that never comes.
+async fn deliver_to_recipients(
+    providers: &[(i32, EmailProvider)],
+    message: &EmailMessage,
+) -> std::result::Result<(), CoreNotificationError> {
+    // Prefer the HTML body; fall back to the plain-text body so we never
+    // send an empty message.
+    let body = message
+        .html_body
+        .clone()
+        .unwrap_or_else(|| message.body.clone());
+
+    let mut last_err: Option<NotificationError> = None;
+    for (provider_id, provider) in providers {
+        match provider
+            .send_to(
+                &message.to,
+                &message.subject,
+                &body,
+                message.from.as_deref(),
+            )
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                let e = e.for_provider(*provider_id);
+                error!("Transactional email provider {} failed: {}", provider_id, e);
+                last_err = Some(e);
+            }
+        }
+    }
+
+    Err(CoreNotificationError::SendError(
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "All email providers failed".to_string()),
+    ))
 }
 
 /// Shortest delivery timeout a webhook provider may configure. `0` would make
@@ -603,11 +672,16 @@ pub struct ProviderTestOutcome {
     pub message: String,
 }
 
-#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Default, Deserialize, utoipa::ToSchema)]
 pub struct UpdateProviderRequest {
     pub name: Option<String>,
     pub config: Option<serde_json::Value>,
     pub enabled: Option<bool>,
+    /// Mark or unmark the provider for account emails (password reset,
+    /// email verification). Only `email` providers can be marked; callers
+    /// must have checked the principal is an instance administrator.
+    #[serde(default)]
+    pub use_for_account_email: Option<bool>,
 }
 
 impl UpdateProviderRequest {
@@ -2964,7 +3038,66 @@ impl NotificationService {
             .all(self.db.as_ref())
             .await
             .map_err(NotificationError::database("load enabled email providers"))?;
+        self.load_email_providers(records).await
+    }
 
+    /// Enabled `email` providers an administrator marked for account emails
+    /// (password reset, email verification), and no others: whoever runs
+    /// the provider reads the reset link.
+    async fn get_account_email_providers(&self) -> Result<Vec<(i32, EmailProvider)>> {
+        let records = Self::account_email_providers_query()
+            .all(self.db.as_ref())
+            .await
+            .map_err(NotificationError::database(
+                "load the email providers marked for account emails",
+            ))?;
+        self.load_email_providers(records).await
+    }
+
+    /// What decides whether account emails are sent, for the settings page:
+    /// how many email providers exist and which are marked for account
+    /// emails, enabled or not. Read from every provider, not one page.
+    pub async fn account_email_setup(&self) -> Result<AccountEmailSetup> {
+        let email_providers = notification_providers::Entity::find()
+            .filter(notification_providers::Column::ProviderType.eq("email"))
+            .count(self.db.as_ref())
+            .await
+            .map_err(NotificationError::database("count email providers"))?;
+        let marked = notification_providers::Entity::find()
+            .filter(notification_providers::Column::ProviderType.eq("email"))
+            .filter(notification_providers::Column::UseForAccountEmail.eq(true))
+            .order_by_desc(notification_providers::Column::Enabled)
+            .order_by_asc(notification_providers::Column::Id)
+            .limit(ACCOUNT_EMAIL_SETUP_MAX_MARKED)
+            .all(self.db.as_ref())
+            .await
+            .map_err(NotificationError::database(
+                "list providers marked for account emails",
+            ))?;
+        Ok(AccountEmailSetup {
+            email_providers,
+            marked: marked
+                .into_iter()
+                .map(|provider| MarkedAccountEmailProvider {
+                    id: provider.id,
+                    name: provider.name,
+                    enabled: provider.enabled,
+                })
+                .collect(),
+        })
+    }
+
+    fn account_email_providers_query() -> sea_orm::Select<notification_providers::Entity> {
+        notification_providers::Entity::find()
+            .filter(notification_providers::Column::Enabled.eq(true))
+            .filter(notification_providers::Column::ProviderType.eq("email"))
+            .filter(notification_providers::Column::UseForAccountEmail.eq(true))
+    }
+
+    async fn load_email_providers(
+        &self,
+        records: Vec<notification_providers::Model>,
+    ) -> Result<Vec<(i32, EmailProvider)>> {
         let mut providers = Vec::new();
         for record in records {
             let decrypted_config = match self.encryption_service.decrypt_string(&record.config) {
@@ -3343,8 +3476,12 @@ impl NotificationService {
         page: u64,
         page_size: u64,
     ) -> Result<Vec<notification_providers::Model>> {
+        // A stable order, newest first, so consecutive pages neither repeat
+        // nor skip a provider.
         let providers = notification_providers::Entity::find()
             .filter(notification_providers::Column::ProviderType.ne("cloud"))
+            .order_by_desc(notification_providers::Column::CreatedAt)
+            .order_by_desc(notification_providers::Column::Id)
             .paginate(self.db.as_ref(), page_size)
             .fetch_page(temps_core::config::page_index(page))
             .await
@@ -3718,6 +3855,38 @@ impl NotificationService {
         scope: &crate::routing::CatchAllScope,
     ) -> std::result::Result<(notification_providers::Model, bool), NotificationProviderCreateError>
     {
+        self.add_provider_for_account_email(
+            p_name,
+            p_provider_type,
+            p_config,
+            p_enabled,
+            false,
+            scope,
+        )
+        .await
+    }
+
+    /// [`Self::add_provider_scoped`] that may also mark the new provider for
+    /// account emails. Only an `email` provider can be marked; callers must
+    /// have checked the principal is an instance administrator.
+    pub async fn add_provider_for_account_email<T: Serialize>(
+        &self,
+        p_name: String,
+        p_provider_type: String,
+        p_config: T,
+        p_enabled: bool,
+        p_use_for_account_email: bool,
+        scope: &crate::routing::CatchAllScope,
+    ) -> std::result::Result<(notification_providers::Model, bool), NotificationProviderCreateError>
+    {
+        if p_use_for_account_email {
+            ensure_account_email_capable(None, &p_provider_type).map_err(|source| {
+                NotificationProviderCreateError::InvalidConfig {
+                    provider_name: p_name.clone(),
+                    source,
+                }
+            })?;
+        }
         let config_value = serde_json::to_value(&p_config).map_err(|source| {
             NotificationProviderCreateError::Serialization {
                 provider_name: p_name.clone(),
@@ -3782,6 +3951,7 @@ impl NotificationService {
             provider_type: Set(p_provider_type),
             config: Set(encrypted_config),
             enabled: Set(p_enabled),
+            use_for_account_email: Set(p_use_for_account_email),
             created_at: Set(Utc::now()),
             updated_at: Set(Utc::now()),
             ..Default::default()
@@ -3971,6 +4141,12 @@ impl NotificationService {
             }
             if let Some(new_enabled) = update.enabled {
                 active_model.enabled = Set(new_enabled);
+            }
+            if let Some(use_for_account_email) = update.use_for_account_email {
+                if use_for_account_email {
+                    ensure_account_email_capable(Some(provider_id), &provider_type)?;
+                }
+                active_model.use_for_account_email = Set(use_for_account_email);
             }
             active_model.updated_at = Set(Utc::now());
 
@@ -4554,42 +4730,37 @@ impl CoreNotificationService for NotificationService {
             ));
         }
 
-        // Prefer the HTML body; fall back to the plain-text body so we never
-        // send an empty message.
-        let body = message
-            .html_body
-            .clone()
-            .unwrap_or_else(|| message.body.clone());
+        deliver_to_recipients(&providers, &message).await
+    }
 
-        // Try each email provider until one delivers. We don't fan out to
-        // all of them — a transactional message should arrive once. A provider
-        // that timed out counts as failed even if it may have taken the
-        // message: a second copy is better than a reset link that never comes.
-        let mut last_err: Option<NotificationError> = None;
-        for (provider_id, provider) in &providers {
-            match provider
-                .send_to(
-                    &message.to,
-                    &message.subject,
-                    &body,
-                    message.from.as_deref(),
-                )
-                .await
-            {
-                Ok(_) => return Ok(()),
-                Err(e) => {
-                    let e = e.for_provider(*provider_id);
-                    error!("Transactional email provider {} failed: {}", provider_id, e);
-                    last_err = Some(e);
-                }
-            }
+    async fn send_account_email(&self, message: EmailMessage) -> Result<(), CoreNotificationError> {
+        if message.to.is_empty() {
+            return Err(CoreNotificationError::InvalidRecipient(
+                "Account email has no recipients".to_string(),
+            ));
         }
 
-        Err(CoreNotificationError::SendError(
-            last_err
-                .map(|e| e.to_string())
-                .unwrap_or_else(|| "All email providers failed".to_string()),
-        ))
+        let providers = self
+            .get_account_email_providers()
+            .await
+            .map_err(|e| CoreNotificationError::ConfigurationError(e.to_string()))?;
+
+        // No fallback to the other email providers: one that was not marked
+        // may be run by whoever added it.
+        if providers.is_empty() {
+            warn!("Account email not sent: no enabled email provider is marked for account emails");
+            return Err(CoreNotificationError::AccountEmailNotConfigured);
+        }
+
+        deliver_to_recipients(&providers, &message).await
+    }
+
+    async fn is_account_email_configured(&self) -> Result<bool, CoreNotificationError> {
+        let count = Self::account_email_providers_query()
+            .count(self.db.as_ref())
+            .await
+            .map_err(|e| CoreNotificationError::ConfigurationError(e.to_string()))?;
+        Ok(count > 0)
     }
 
     async fn send_account_notice(
@@ -4787,6 +4958,35 @@ pub(crate) fn notification_from_core(notification_data: NotificationData) -> Not
         environment_id: notification_data.environment_id,
         source: notification_data.source,
         extra_sources: notification_data.extra_sources,
+    }
+}
+
+/// At most this many marked providers are listed by
+/// [`NotificationService::account_email_setup`]; an instance marks one or two.
+pub const ACCOUNT_EMAIL_SETUP_MAX_MARKED: u64 = 100;
+
+/// An email provider marked for account emails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkedAccountEmailProvider {
+    pub id: i32,
+    pub name: String,
+    pub enabled: bool,
+}
+
+/// What decides whether account emails are sent: see
+/// [`NotificationService::account_email_setup`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountEmailSetup {
+    /// Email providers of any state.
+    pub email_providers: u64,
+    /// Providers marked for account emails, enabled ones first.
+    pub marked: Vec<MarkedAccountEmailProvider>,
+}
+
+impl AccountEmailSetup {
+    /// Account emails are sent only through a marked provider that is enabled.
+    pub fn configured(&self) -> bool {
+        self.marked.iter().any(|provider| provider.enabled)
     }
 }
 
@@ -6203,6 +6403,236 @@ mod tests {
         let db = provider.db.clone();
         provider.initialize(db).await.unwrap();
         provider
+    }
+
+    fn smtp_provider_config(port: u16) -> serde_json::Value {
+        serde_json::json!({
+            "smtp_host": "127.0.0.1",
+            "smtp_port": port,
+            "username": null,
+            "password": null,
+            "from_address": "temps@example.com",
+            "from_name": null,
+            "to_addresses": ["alerts@example.com"],
+            "tls_mode": "None",
+            "starttls_required": false,
+            "accept_invalid_certs": false
+        })
+    }
+
+    fn reset_message() -> EmailMessage {
+        EmailMessage {
+            to: vec!["admin@example.com".to_string()],
+            subject: "Password Reset Request".to_string(),
+            body: "Your password reset token is: reset-token".to_string(),
+            html_body: None,
+            from: None,
+            reply_to: None,
+        }
+    }
+
+    /// The reported case: a member added an email provider pointing at a
+    /// server they run, next to the administrator's. A password reset for the
+    /// administrator must reach only the provider marked for account emails,
+    /// even though the member's is enabled and older.
+    #[tokio::test]
+    async fn account_email_goes_only_to_the_provider_marked_for_it() {
+        let test_db = test_database_or_skip!();
+        let encryption_service = Arc::new(temps_core::EncryptionService::new_from_password(
+            "account-email-provider-test",
+        ));
+        let service = NotificationService::new(test_db.connection_arc(), encryption_service);
+        let (member_port, member_received) = start_recording_smtp_server().await;
+        let (admin_port, admin_received) = start_recording_smtp_server().await;
+        service
+            .add_provider(
+                "Member SMTP".to_string(),
+                "email".to_string(),
+                smtp_provider_config(member_port),
+                true,
+            )
+            .await
+            .expect("member provider should be created");
+        let (admin, _) = service
+            .add_provider_for_account_email(
+                "Admin SMTP".to_string(),
+                "email".to_string(),
+                smtp_provider_config(admin_port),
+                true,
+                true,
+                &crate::routing::CatchAllScope::Global,
+            )
+            .await
+            .expect("admin provider should be created");
+        assert!(admin.use_for_account_email);
+
+        CoreNotificationService::send_account_email(&service, reset_message())
+            .await
+            .expect("the marked provider delivers the reset");
+
+        assert_eq!(admin_received.lock().unwrap().len(), 1);
+        assert_eq!(
+            member_received.lock().unwrap().len(),
+            0,
+            "an unmarked provider must never receive account email"
+        );
+    }
+
+    /// With no enabled provider marked, account email is refused with a
+    /// typed error before anything is sent, while error-assignment mail
+    /// (the transactional path) still uses any enabled email provider.
+    #[tokio::test]
+    async fn account_email_without_a_marked_provider_is_refused_and_sends_nothing() {
+        let test_db = test_database_or_skip!();
+        let encryption_service = Arc::new(temps_core::EncryptionService::new_from_password(
+            "account-email-provider-test",
+        ));
+        let service = NotificationService::new(test_db.connection_arc(), encryption_service);
+        let (unmarked_port, unmarked_received) = start_recording_smtp_server().await;
+        let (disabled_port, disabled_received) = start_recording_smtp_server().await;
+        service
+            .add_provider(
+                "Unmarked SMTP".to_string(),
+                "email".to_string(),
+                smtp_provider_config(unmarked_port),
+                true,
+            )
+            .await
+            .expect("unmarked provider should be created");
+        // Marked, but disabled: a disabled provider sends nothing.
+        service
+            .add_provider_for_account_email(
+                "Disabled SMTP".to_string(),
+                "email".to_string(),
+                smtp_provider_config(disabled_port),
+                false,
+                true,
+                &crate::routing::CatchAllScope::Global,
+            )
+            .await
+            .expect("disabled provider should be created");
+
+        assert!(
+            !CoreNotificationService::is_account_email_configured(&service)
+                .await
+                .unwrap()
+        );
+        assert!(
+            CoreNotificationService::is_email_provider_configured(&service)
+                .await
+                .unwrap()
+        );
+        let error = CoreNotificationService::send_account_email(&service, reset_message())
+            .await
+            .expect_err("no provider is marked for account emails");
+        assert!(
+            matches!(error, CoreNotificationError::AccountEmailNotConfigured),
+            "{error}"
+        );
+        assert_eq!(unmarked_received.lock().unwrap().len(), 0);
+        assert_eq!(disabled_received.lock().unwrap().len(), 0);
+
+        CoreNotificationService::send_transactional_email(&service, reset_message())
+            .await
+            .expect("transactional mail still uses an enabled email provider");
+        assert_eq!(unmarked_received.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn only_email_providers_can_be_marked_for_account_email() {
+        let test_db = test_database_or_skip!();
+        let encryption_service = Arc::new(temps_core::EncryptionService::new_from_password(
+            "account-email-provider-test",
+        ));
+        let service = NotificationService::new(test_db.connection_arc(), encryption_service);
+        let slack_config = serde_json::json!({
+            "webhook_url": "https://hooks.slack.com/services/T000/B000/XXXX",
+            "channel": null
+        });
+
+        let error = service
+            .add_provider_for_account_email(
+                "Slack".to_string(),
+                "slack".to_string(),
+                slack_config.clone(),
+                true,
+                true,
+                &crate::routing::CatchAllScope::Global,
+            )
+            .await
+            .expect_err("a Slack provider cannot carry account email");
+        assert!(
+            matches!(
+                error,
+                NotificationProviderCreateError::InvalidConfig {
+                    source: NotificationProviderConfigError::AccountEmailNeedsEmailProvider { .. },
+                    ..
+                }
+            ),
+            "{error}"
+        );
+
+        let slack = service
+            .add_provider("Slack".to_string(), "slack".to_string(), slack_config, true)
+            .await
+            .expect("slack provider should be created");
+        let error = service
+            .update_provider(
+                slack.id,
+                UpdateProviderRequest {
+                    use_for_account_email: Some(true),
+                    ..Default::default()
+                }
+                .check_destination()
+                .await,
+            )
+            .await
+            .expect_err("a Slack provider cannot be marked");
+        assert!(
+            matches!(
+                error,
+                NotificationError::InvalidProviderConfig(
+                    NotificationProviderConfigError::AccountEmailNeedsEmailProvider {
+                        provider_id: Some(id),
+                        ..
+                    }
+                ) if id == slack.id
+            ),
+            "{error}"
+        );
+        assert!(
+            !service
+                .get_provider(slack.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .use_for_account_email
+        );
+
+        let email = service
+            .add_provider(
+                "SMTP".to_string(),
+                "email".to_string(),
+                smtp_provider_config(25),
+                true,
+            )
+            .await
+            .expect("email provider should be created");
+        assert!(!email.use_for_account_email, "new providers start unmarked");
+        let marked = service
+            .update_provider(
+                email.id,
+                UpdateProviderRequest {
+                    use_for_account_email: Some(true),
+                    ..Default::default()
+                }
+                .check_destination()
+                .await,
+            )
+            .await
+            .expect("an email provider can be marked")
+            .expect("provider exists");
+        assert!(marked.use_for_account_email);
     }
 
     /// A port nothing listens on, so connections are refused.
@@ -8116,6 +8546,7 @@ mod tests {
                         "timeout_secs": 30
                     })),
                     enabled: None,
+                    use_for_account_email: None,
                 }
                 .check_destination()
                 .await,
@@ -8170,6 +8601,7 @@ mod tests {
                 name: None,
                 config,
                 enabled,
+                use_for_account_email: None,
             };
         let provider = service
             .add_provider(
@@ -8300,6 +8732,7 @@ mod tests {
                         "accept_invalid_certs": false
                     })),
                     enabled: None,
+                    use_for_account_email: None,
                 }
                 .check_destination()
                 .await,
@@ -8379,6 +8812,7 @@ mod tests {
             enabled: true,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
+            use_for_account_email: false,
         }
     }
 
@@ -8812,6 +9246,7 @@ mod tests {
                     name: None,
                     config: None,
                     enabled: Some(true),
+                    use_for_account_email: None,
                 }
                 .check_destination()
                 .await,
@@ -9273,6 +9708,7 @@ mod tests {
                 .encrypt_string(r#"{"url": "https://hooks.example.com/x"}"#)
                 .unwrap(),
             enabled: true,
+            use_for_account_email: false,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
@@ -9284,6 +9720,7 @@ mod tests {
             name: None,
             config: Some(serde_json::json!({ "url": url })),
             enabled: None,
+            use_for_account_email: None,
         };
         let found_this_server = async || {
             update_to("https://localhost/x")
@@ -9361,6 +9798,7 @@ mod tests {
                         "chat_id": "-1001234567890",
                     })),
                     enabled: None,
+                    use_for_account_email: None,
                 }
                 .check_destination()
                 .await,
@@ -9403,6 +9841,7 @@ mod tests {
                     name: Some("Nobody".to_string()),
                     config: None,
                     enabled: None,
+                    use_for_account_email: None,
                 }
                 .check_destination()
                 .await,
@@ -9471,6 +9910,7 @@ mod tests {
                         "message_thread_id": 12,
                     })),
                     enabled: None,
+                    use_for_account_email: None,
                 }
                 .check_destination()
                 .await,
@@ -9495,6 +9935,7 @@ mod tests {
                         "chat_id": "not a chat",
                     })),
                     enabled: None,
+                    use_for_account_email: None,
                 }
                 .check_destination()
                 .await,
@@ -9543,6 +9984,7 @@ mod tests {
                     name: Some("Slack team alerts (renamed)".to_string()),
                     config: None,
                     enabled: None,
+                    use_for_account_email: None,
                 }
                 .check_destination()
                 .await,
@@ -9572,6 +10014,7 @@ mod tests {
                     name: None,
                     config: None,
                     enabled: Some(false),
+                    use_for_account_email: None,
                 }
                 .check_destination()
                 .await,
@@ -9935,6 +10378,7 @@ mod typed_error_tests {
             enabled: true,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            use_for_account_email: false,
         }
     }
 

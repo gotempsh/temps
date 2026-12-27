@@ -182,6 +182,8 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // discover and manage providers without receiving reusable secrets.
     "list_notification_providers",
     "get_notification_provider",
+    // Which provider sends password reset mail: names and on/off states only.
+    "get_account_email_setup",
     "list_notification_routes",
     "get_notification_route",
     // ── Service inventory / status / health / types (NOT params/env) ──

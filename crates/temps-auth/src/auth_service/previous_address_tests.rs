@@ -59,6 +59,10 @@ impl NotificationService for Emails {
             )),
         }
     }
+
+    async fn is_account_email_configured(&self) -> Result<bool, NotificationError> {
+        self.is_email_provider_configured().await
+    }
 }
 
 fn auth_over(providers: Providers) -> (AuthService, Arc<Emails>) {
@@ -110,5 +114,6 @@ async fn without_an_email_provider_the_notice_is_skipped_quietly() {
 async fn mail_features_stay_unavailable_while_the_lookup_fails() {
     let (auth, _emails) = auth_over(Providers::Unreadable);
 
-    assert!(!auth.is_email_configured().await);
+    assert!(auth.is_email_configured().await.is_err());
+    assert!(auth.is_account_email_configured().await.is_err());
 }

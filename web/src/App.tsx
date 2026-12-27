@@ -80,6 +80,7 @@ import {
   PageSkeleton,
 } from './components/layout/AppLoadingScreen'
 import { AcmeContactEmailBanner } from './components/alerts/AcmeContactEmailBanner'
+import { AccountEmailSetupBanner } from './components/alerts/AccountEmailSetupBanner'
 import { ConsoleOpenBanner } from './components/alerts/ConsoleOpenBanner'
 import { UnenforcedRulesBanner } from './components/alerts/UnenforcedRulesBanner'
 import { ControlPlaneReachBanner } from './components/alerts/ControlPlaneReachBanner'
@@ -736,6 +737,9 @@ const FullAppRoutes = () => {
               {/* HTTPS for environment URLs needs a Let's Encrypt contact; asks
               for it inline while on-demand TLS is on and nothing else blocks. */}
               <AcmeContactEmailBanner />
+              {/* Password reset and verification mail need an email provider
+              an administrator marked; shown to administrators until then. */}
+              <AccountEmailSetupBanner />
               {/* A plugin's rule is set and the plugin is not running. */}
               <UnenforcedRulesBanner />
               {/* No allowlist limits who can open the console. */}

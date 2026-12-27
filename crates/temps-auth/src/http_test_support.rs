@@ -168,6 +168,14 @@ pub(crate) fn auth_state(db: Arc<DatabaseConnection>) -> Arc<AuthState> {
     auth_state_with_audit(db, Arc::new(NoopAudit))
 }
 
+/// [`auth_state`] that sends mail through `notifications`.
+pub(crate) fn auth_state_with_notifications(
+    db: Arc<DatabaseConnection>,
+    notifications: temps_core::notifications::DynNotificationService,
+) -> Arc<AuthState> {
+    auth_state_with(db, Arc::new(NoopAudit), notifications)
+}
+
 /// [`auth_state`] whose audit records are kept in `audit`.
 pub(crate) fn recording_auth_state(
     db: Arc<DatabaseConnection>,
