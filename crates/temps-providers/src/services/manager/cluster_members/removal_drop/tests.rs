@@ -597,7 +597,10 @@ async fn a_member_whose_drop_got_no_answer_keeps_its_data() {
     }
 }
 
-/// A drop that never answers is given up at its bound, the same way.
+/// A drop that never answers is given up at its bound, the same way: asked
+/// once, since the bound covers both names. The clock is paused, so it jumps to
+/// that bound as soon as nothing else is left to do. The network goes by real
+/// time, so only a worker that stays silent may be waited for here.
 #[tokio::test(start_paused = true)]
 async fn a_member_whose_drop_never_answers_keeps_its_data() {
     let never = |_| std::future::pending::<Result<MonitorDropOutcome, ExternalServiceError>>();
@@ -608,18 +611,210 @@ async fn a_member_whose_drop_never_answers_keeps_its_data() {
     .await
     .is_err());
 
-    // Its worker is gone altogether: nothing listens at its address.
+    let mut cluster = Cluster::on_a_worker_answering(|_| DONE).await;
+    // Takes the connection and never answers it.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    cluster.worker.node.address = format!("https://{}", silent.local_addr().unwrap());
+    let ran = cluster.remove(1, false, true).await;
+    assert!(
+        matches!(
+            &ran.result,
+            Err(ExternalServiceError::ClusterMemberRemovalIncomplete { reason, .. })
+                if reason.contains("timed out after 20s")
+                    && reason.contains("its data was not deleted")
+        ),
+        "{ran:?}"
+    );
+    assert!(!ran.row_deleted && !ran.status_given_back, "{ran:?}");
+}
+
+/// The worker is gone altogether, nothing listens at its address: asked under
+/// both names, and the member keeps its data.
+#[tokio::test]
+async fn a_member_whose_worker_is_gone_keeps_its_data() {
     let mut cluster = Cluster::on_a_worker_answering(|_| DONE).await;
     cluster.worker.node.address = "https://127.0.0.1:1".to_string();
     let ran = cluster.remove(2, false, true).await;
     assert!(
         matches!(
             &ran.result,
-            Err(ExternalServiceError::ClusterMemberRemovalIncomplete { .. })
+            Err(ExternalServiceError::ClusterMemberRemovalIncomplete { reason, .. })
+                if reason.contains("Failed to reach agent")
+                    && reason.contains("its data was not deleted")
         ),
         "{ran:?}"
     );
     assert!(!ran.row_deleted && ran.asked.is_empty(), "{ran:?}");
+}
+
+/// The console's request ends while the monitor's worker is being asked, and
+/// that worker then refuses. The removal still goes to its end: the member gets
+/// its status back, and nothing deletes it later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_removal_is_taken_back_after_its_caller_left() {
+    let (asked, mut arrived) = tokio::sync::mpsc::channel(1);
+    let (answer_now, answer) = std::sync::mpsc::channel::<()>();
+    let mut cluster = Cluster::on_a_worker_answering(move |_| {
+        asked.try_send(()).unwrap();
+        answer.recv().unwrap();
+        NO_ROUTE
+    })
+    .await;
+    // The member's node is gone, so it may go while the monitor is unreadable:
+    // nothing listens at its port, but the worker's agent answers.
+    cluster.worker.node.private_address = "127.0.0.1".to_string();
+    cluster.monitor.port = Some(1);
+    cluster.member.node_id = Some(4);
+    cluster.member.status = "running".to_string();
+    let mut gone = cluster.worker.node.clone();
+    gone.id = 4;
+    gone.status = "offline".to_string();
+    let others = [9, 10, 11].map(|id| {
+        let mut other = service_member_model(id, id, "replica");
+        other.status = "running".to_string();
+        other
+    });
+    let service = || [vec![cluster.service.clone()]];
+    let members = || {
+        let mut all = vec![cluster.monitor.clone(), cluster.member.clone()];
+        all.extend(others.clone());
+        [all]
+    };
+    let worker = || [vec![cluster.worker.node.clone()]];
+    let gone = || [vec![gone.clone()]];
+    let written = MockExecResult {
+        last_insert_id: 0,
+        rows_affected: 1,
+    };
+    let mock = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results(service())
+        .append_query_results([vec![cluster.member.clone()]])
+        // The request's own read, then the one that decides.
+        .append_query_results(members())
+        .append_query_results(worker())
+        .append_query_results(service())
+        .append_query_results(members())
+        .append_query_results(gone())
+        .append_query_results(gone())
+        .append_query_results(service())
+        .append_query_results(members())
+        .append_query_results(members())
+        .append_query_results(worker())
+        .append_query_results(service())
+        .append_query_results(gone())
+        .append_query_results(gone())
+        // The hold, then the drop.
+        .append_query_results(service())
+        .append_query_results(members())
+        .append_query_results(members())
+        .append_query_results(worker());
+    let db = Arc::new(
+        cluster
+            .client_reads(mock)
+            .append_exec_results([written.clone(), written])
+            .into_connection(),
+    );
+    let manager = mock_service_manager_with_db(db.clone());
+
+    {
+        let mut request = Box::pin(manager.remove_cluster_member(7, 8));
+        tokio::select! {
+            ended = &mut request => panic!("the worker was never asked: {ended:?}"),
+            asked = arrived.recv() => asked.expect("the worker is asked"),
+        }
+        // The client disconnects.
+    }
+    drop(manager);
+    answer_now.send(()).unwrap();
+
+    // The removal holds the database until it has ended.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while Arc::strong_count(&db) > 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the removal ends");
+    let updates: Vec<String> = Arc::try_unwrap(db)
+        .expect("database released")
+        .into_transaction_log()
+        .iter()
+        .flat_map(|transaction| transaction.statements())
+        .filter(|statement| statement.sql.starts_with("UPDATE \"service_members\""))
+        .map(ToString::to_string)
+        .collect();
+    let [marked, given_back] = updates.as_slice() else {
+        panic!("marked, then given back: {updates:?}");
+    };
+    assert!(marked.contains(r#"SET "status" = 'removing'"#), "{marked}");
+    assert!(
+        given_back.contains(r#"SET "status" = 'running'"#),
+        "{given_back}"
+    );
+}
+
+/// On a real database: a health check clears an old drop record of the member,
+/// moving its row's time, between the removal's mark and the refusal. The member
+/// still gets its status back, so the background pass never finds it.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn a_refused_removal_is_taken_back_after_a_health_check_touched_the_row() {
+    let (manager, _test_db) = setup_test_manager_or_skip!();
+    let service_id = insert_cluster_at_auth_version(
+        &manager,
+        "rm-refused",
+        None,
+        &[
+            ("monitor", "running"),
+            ("replica", "running"),
+            ("replica", "running"),
+        ],
+    )
+    .await;
+    let db = manager.db.as_ref();
+    let read = || async {
+        service_members::Entity::find()
+            .filter(service_members::Column::ServiceId.eq(service_id))
+            .filter(service_members::Column::Ordinal.eq(1))
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let member = read().await;
+    let quorum = RemovalQuorum {
+        lost_replacement: None,
+        member_out_of_quorum: true,
+        not_protecting: HashSet::new(),
+        protecting: None,
+        vouched: HashSet::new(),
+    };
+    let held = manager
+        .hold_member_for_removal(service_id, &member, &quorum)
+        .await
+        .unwrap();
+    assert_eq!(read().await.status, MEMBER_REMOVING_STATUS);
+
+    // As `clear_contradicted_drop_marks` writes it.
+    service_members::Entity::update_many()
+        .col_expr(
+            service_members::Column::MonitorDroppedAt,
+            Expr::value(Option::<chrono::DateTime<Utc>>::None),
+        )
+        .col_expr(
+            service_members::Column::UpdatedAt,
+            Expr::value(held.marked_at + chrono::Duration::seconds(3)),
+        )
+        .filter(service_members::Column::Id.eq(member.id))
+        .exec(db)
+        .await
+        .unwrap();
+
+    manager
+        .release_refused_removal(&member, &held, &refused())
+        .await
+        .unwrap();
+    assert_eq!(read().await.status, "running");
 }
 
 /// Refused outright: nothing changed, so the member is given its status back,

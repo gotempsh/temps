@@ -102,9 +102,7 @@ pub(crate) struct HeldRemoval {
     pub already_admitted: bool,
     /// The member's status under the lock, before this removal marked it.
     pub status_before: String,
-    /// The `updated_at` this removal marked the member with. A later request
-    /// for the same member marks it anew, so the row holding it is still this
-    /// removal's alone.
+    /// When this removal marked the member, which its time limit counts from.
     pub marked_at: chrono::DateTime<chrono::Utc>,
 }
 

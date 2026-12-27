@@ -1384,9 +1384,9 @@ impl ExternalServiceManager {
     /// update is a single statement, so it either lands on the live row or
     /// tells the task the member is gone.
     ///
-    /// On a member being removed, `updated_at` is the removal's mark: it is
-    /// left alone, or a removal refused meanwhile could no longer be taken back
-    /// ([`HeldRemoval::marked_at`]).
+    /// On a member being removed, `updated_at` is when the removal marked it
+    /// ([`HeldRemoval::marked_at`]), which its age is told from: it is left
+    /// alone.
     pub(super) async fn claim_provisioning_step(
         &self,
         member_id: i32,
@@ -1742,8 +1742,7 @@ impl ExternalServiceManager {
                     .exec(&txn)
                     .await?;
             }
-            // Whole microseconds, as the column stores it: it is compared with
-            // the row again if this removal has to be taken back.
+            // Whole microseconds, as the column stores it.
             let marked_at = Utc::now().trunc_subsecs(6);
             service_members::Entity::update_many()
                 .col_expr(
@@ -1816,7 +1815,38 @@ impl ExternalServiceManager {
     /// by a fresh read taken right before the member's monitor drop and row
     /// deletion. A node that came back keeps its member, which is refused
     /// with [`ExternalServiceError::DataSafetyRefusal`] and left untouched.
+    ///
+    /// Runs on a task of its own, to its end, also when the caller goes away: a
+    /// request whose client disconnects is dropped where it waits. Between the
+    /// member's mark and a refusal's take-back that would leave it `removing`,
+    /// and it would be deleted later without anyone asking again.
     pub(super) async fn remove_cluster_member_scoped(
+        &self,
+        service_id: i32,
+        member_id: i32,
+        only_on_lost_node: Option<i32>,
+    ) -> Result<ClusterMemberRemoval, ExternalServiceError> {
+        let manager = self.clone();
+        let removal = async move {
+            manager
+                .remove_cluster_member_to_its_end(service_id, member_id, only_on_lost_node)
+                .await
+        };
+        match tokio::spawn(tracing::Instrument::in_current_span(removal)).await {
+            Ok(removed) => removed,
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            // Only when the runtime is shutting down.
+            Err(error) => Err(ExternalServiceError::InternalError {
+                reason: format!(
+                    "The removal of member {member_id} of cluster service {service_id} was cut \
+                     off, because the server is shutting down: {error}"
+                ),
+            }),
+        }
+    }
+
+    /// [`Self::remove_cluster_member_scoped`], which runs it.
+    async fn remove_cluster_member_to_its_end(
         &self,
         service_id: i32,
         member_id: i32,

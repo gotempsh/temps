@@ -717,7 +717,13 @@ pub fn configure_routes() -> Router<Arc<AppState>> {
         .route("/external-services/{id}/members", post(add_cluster_member))
         .route(
             "/external-services/{id}/members/{member_id}",
-            get(get_cluster_member).delete(remove_cluster_member),
+            // A removal goes to its end when the client disconnects, so its
+            // audit entry is written then too.
+            get(get_cluster_member)
+                .delete(remove_cluster_member)
+                .layer(axum::middleware::from_fn(
+                    temps_core::completed_writes::run_writes_to_completion,
+                )),
         )
         .route(
             "/external-services/{id}/members/{member_id}/promote",

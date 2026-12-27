@@ -550,9 +550,11 @@ impl ExternalServiceManager {
     }
 
     /// Give a member held for a removal that was `refused` before anything
-    /// changed its earlier status back, unless another request has marked it
-    /// for removal since: that one may have begun, so the member stays
-    /// `removing`. A member left `removing` is removed later without anyone
+    /// changed its earlier status back. While it reads `removing` it is this
+    /// removal's: no other of it runs meanwhile ([`MemberRemovalClaim`]).
+    /// `updated_at` is no condition, since others may write it at any moment,
+    /// a health check that clears an old drop record for one.
+    /// A member left `removing` is removed later without anyone
     /// asking again (`finish_member_removals_on_recovered_nodes`), so when it is
     /// still marked, or that cannot be read, `Err` says that instead of the
     /// refusal.
@@ -572,7 +574,6 @@ impl ExternalServiceManager {
                     .col_expr(service_members::Column::UpdatedAt, Expr::value(Utc::now()))
                     .filter(service_members::Column::Id.eq(member.id))
                     .filter(service_members::Column::Status.eq(MEMBER_REMOVING_STATUS))
-                    .filter(service_members::Column::UpdatedAt.eq(held.marked_at))
                     .exec(self.db.as_ref())
             })
             .await;
@@ -610,8 +611,7 @@ impl ExternalServiceManager {
                 warn!(
                     service_id = member.service_id,
                     member_id = member.id,
-                    "Left a cluster member as being removed: its row changed since this removal \
-                     marked it"
+                    "A cluster member still reads as being removed after its removal was taken back"
                 );
                 "its row changed meanwhile"
             }

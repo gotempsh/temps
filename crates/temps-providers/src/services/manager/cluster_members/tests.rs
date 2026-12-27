@@ -2561,11 +2561,12 @@ async fn a_removal_the_monitors_worker_refuses_leaves_the_member_as_it_was() {
             "{released:?}"
         );
         for update in released {
-            // Only while the row is still as this removal marked it.
+            // While it reads `removing`, whoever has touched the row since:
+            // a health check moves its time.
             assert!(
                 update.contains("exited")
                     && update.contains(MEMBER_REMOVING_STATUS)
-                    && update.contains("2026-01-02T03:04:05.678901Z"),
+                    && !update.contains("2026-01-02T03:04:05.678901Z"),
                 "{update}"
             );
         }
@@ -2573,8 +2574,8 @@ async fn a_removal_the_monitors_worker_refuses_leaves_the_member_as_it_was() {
 }
 
 /// A provisioning step that lands while the member is being removed leaves the
-/// removal's mark alone. With it moved, a removal refused at that moment could
-/// not be taken back, and the member would be deleted later on its own.
+/// removal's mark alone: a restore tells from its age whether the removal may
+/// still run.
 #[tokio::test]
 async fn a_late_provisioning_step_keeps_a_removals_mark() {
     use sea_orm::{DatabaseBackend, MockDatabase};
