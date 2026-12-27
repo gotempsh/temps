@@ -43,6 +43,8 @@ export function describeState(status: EncryptionStatusResponse): string {
       return 'encrypted with data keys, except for the ones listed'
     case 'data_keys':
       return 'encrypted with data keys'
+    case 'keys_gone':
+      return 'NOT SAVED: the database was restored or replaced while Temps was running and no longer has the data keys. Finish the restore, then restart Temps'
   }
 }
 

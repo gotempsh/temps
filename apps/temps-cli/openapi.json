@@ -95709,7 +95709,8 @@
           "starting",
           "reencrypting",
           "incomplete",
-          "data_keys"
+          "data_keys",
+          "keys_gone"
         ],
         "type": "string"
       },

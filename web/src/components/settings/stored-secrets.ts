@@ -70,6 +70,12 @@ export function storedSecretsSummary(
         title: 'Encrypted with data keys',
         detail: 'The key provider protects the data keys.',
       }
+    case 'keys_gone':
+      return {
+        title: 'Secrets cannot be saved',
+        detail:
+          'The database was restored or replaced while Temps was running, and no longer has the keys that encrypt them. Finish the restore, then restart Temps.',
+      }
   }
 }
 

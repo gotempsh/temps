@@ -67,6 +67,12 @@ describe('storedSecretsSummary', () => {
     )
   })
 
+  test('keys that are gone say what to do', () => {
+    const summary = storedSecretsSummary(status({ state: 'keys_gone' }))
+    expect(summary.title).toContain('cannot be saved')
+    expect(summary.detail).toContain('restart Temps')
+  })
+
   test('work with exceptions is not called done', () => {
     const summary = storedSecretsSummary(status({ state: 'incomplete' }))
     expect(summary.title).toContain('exceptions')

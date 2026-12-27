@@ -46231,7 +46231,7 @@ export type StoredSecretsCheckResponse = {
 /**
  * How far this installation is with sealing its stored secrets with data keys.
  */
-export type StoredSecretsState = 'encryption_key' | 'backing_up' | 'starting' | 'reencrypting' | 'incomplete' | 'data_keys';
+export type StoredSecretsState = 'encryption_key' | 'backing_up' | 'starting' | 'reencrypting' | 'incomplete' | 'data_keys' | 'keys_gone';
 
 export type StreamStructuredOutputRequest = {
     /**
