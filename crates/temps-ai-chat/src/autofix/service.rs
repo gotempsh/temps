@@ -463,9 +463,9 @@ impl AutofixService {
 
     /// Whether the project's incidents work on a copy of its Git repository.
     ///
-    /// Always for a project that deploys from Git only. One that takes other
-    /// sources too is judged by its latest production deployment. When that
-    /// does not say, or there is none yet, a Git project is taken to deploy
+    /// Judged by its latest production deployment, as a Git project can also
+    /// run an image, static files or an upload. When that does not say where
+    /// it came from, or there is none yet, a Git project is taken to deploy
     /// from Git.
     ///
     /// This answers for the project. An incident works on the deployment that
@@ -478,9 +478,6 @@ impl AutofixService {
             return Ok(false);
         }
         let is_git = project.source_type == SourceType::Git;
-        if is_git && !project.allow_alternate_sources.unwrap_or(false) {
-            return Ok(true);
-        }
         let Some(deployment) = self.latest_production_deployment(project.id).await? else {
             return Ok(is_git);
         };

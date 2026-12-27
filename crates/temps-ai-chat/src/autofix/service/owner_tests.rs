@@ -970,17 +970,16 @@ async fn a_flexible_project_needs_repository_read_for_a_repository_deployment() 
 
 const COMMIT: Option<&str> = Some("0123456789abcdef0123456789abcdef01234567");
 
-/// A Git project that also takes other sources is held to what its latest
-/// production deployment came from, and to Git when that is not known.
+/// A Git project is held to what its latest production deployment came from,
+/// and to Git when that is not known. Whether it takes uploads makes no
+/// difference: any Git project can run an image or static files.
 #[tokio::test]
-async fn a_git_project_open_to_other_sources_is_judged_by_its_deployment() {
-    let Some(fixture) =
-        Fixture::new("a_git_project_open_to_other_sources_is_judged_by_its_deployment").await
-    else {
+async fn a_git_project_is_judged_by_its_deployment() {
+    let Some(fixture) = Fixture::new("a_git_project_is_judged_by_its_deployment").await else {
         return;
     };
     let connection_id = fixture.git_connection().await;
-    let accept_other_sources = |accept| {
+    let accept_uploads = |accept| {
         fixture.change_project(move |project| {
             project.git_provider_connection_id = Set(Some(connection_id));
             project.source_type = Set(SourceType::Git);
@@ -997,7 +996,7 @@ async fn a_git_project_open_to_other_sources_is_judged_by_its_deployment() {
             .service
             .update_settings(fixture.project_id, key, settings(Some("propose")))
     };
-    accept_other_sources(true).await;
+    accept_uploads(false).await;
 
     let error = refusal(save().await);
     assert!(
@@ -1011,11 +1010,20 @@ async fn a_git_project_open_to_other_sources_is_judged_by_its_deployment() {
         "deployed from an unknown source: {error}"
     );
 
-    // An image or an upload leaves no repository to copy.
-    fixture
-        .deploy_to_production(None, made_from(SourceType::DockerImage))
-        .await;
-    save().await.expect("an image is running");
+    // An image, static files or an upload leave no repository to copy.
+    for source_type in [SourceType::DockerImage, SourceType::StaticFiles] {
+        fixture
+            .deploy_to_production(None, made_from(source_type))
+            .await;
+        for uploads in [false, true] {
+            accept_uploads(uploads).await;
+            let case = format!("{source_type:?} is running, uploads: {uploads}");
+            save()
+                .await
+                .unwrap_or_else(|error| panic!("{case}: {error}"));
+            assert_eq!(fixture.owner_problem().await, None, "{case}");
+        }
+    }
     fixture
         .deploy_to_production(
             COMMIT,
@@ -1031,11 +1039,9 @@ async fn a_git_project_open_to_other_sources_is_judged_by_its_deployment() {
     set_paused(true).await.expect("pause");
     set_paused(false).await.expect("resume");
 
-    // Without the opt-in the project deploys from Git, whatever is running.
-    accept_other_sources(false).await;
-    refusal(save().await);
-    assert!(fixture.owner_problem().await.is_some());
-    accept_other_sources(true).await;
+    // No longer taking uploads does not change what is running.
+    accept_uploads(false).await;
+    save().await.expect("an upload is still running");
     assert_eq!(fixture.owner_problem().await, None);
 
     // A later deployment from Git: the settings stand and the page warns.
