@@ -721,7 +721,7 @@ async fn a_value_sealed_with_a_data_key_does_not_decide() {
     assert!(sealed.starts_with("tk1:"), "{sealed}");
     // An earlier release takes it for plain, and encrypts it with any key.
     let twice = server.wrong.encrypt_string(&sealed).unwrap();
-    server.mcp_server("new", &[sealed, twice]).await;
+    server.mcp_server("new", &[sealed]).await;
 
     let db = server.database.connection_arc();
     for key in [&server.right, &server.wrong] {
@@ -730,6 +730,19 @@ async fn a_value_sealed_with_a_data_key_does_not_decide() {
         assert!(!server.start(key).await, "it is not recorded unseen");
         assert!(server.doubt().await.is_none());
     }
+
+    // That a key opens the outside of such a value is no proof for it.
+    server.mcp_server("twice", &[twice]).await;
+    assert_eq!(
+        try_installation_key(db.as_ref(), &server.wrong)
+            .await
+            .unwrap(),
+        KeyEvidence::CannotTell
+    );
+    assert!(!server.start(&server.wrong).await);
+    server
+        .run("DELETE FROM project_mcp_definitions WHERE slug = 'twice'")
+        .await;
 
     // One value the key file sealed decides beside them.
     let old = server.right.encrypt_string("value").unwrap();
