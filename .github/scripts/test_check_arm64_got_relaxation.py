@@ -15,6 +15,8 @@ import check_arm64_got_relaxation as checker
 TEXT = 0x10000
 GOT = 0x40000
 VARIABLE = 0x900128
+UNWIND = 0x1000000
+FRAMES = 0x1100000
 NOP = 0xD503201F
 RET = 0xD65F03C0
 
@@ -48,25 +50,46 @@ def b(at, target):
     return 0x14000000 | ((target - at) >> 2 & 0x3FFFFFF)
 
 
-def elf(words, machine=183):
+def unwind_table(functions):
+    """`.eh_frame_hdr` and `.eh_frame` for functions given as (start, end) in words."""
+    rows, frames = b"", b""
+    for start, end in functions:
+        entry, start, size = FRAMES + len(frames), TEXT + 4 * start, 4 * (end - start)
+        rows += struct.pack("<ii", start - UNWIND, entry - UNWIND)
+        frames += struct.pack("<IIiI", 12, 0, start - entry - 8, size)
+    return b"\x01\x1b\x03\x3b" + struct.pack("<iI", 0, len(functions)) + rows, frames
+
+
+def elf(words, machine=183, names_index=5, functions=None):
+    """One function covers all the code unless `functions` says otherwise."""
     code = struct.pack(f"<{len(words)}I", *words)
-    names = b"\0.text\0.got\0.shstrtab\0"
-    names_at = 64 + len(code)
+    table, frames = unwind_table([(0, len(words))] if functions is None else functions)
+    names = b"\0.text\0.got\0.eh_frame_hdr\0.eh_frame\0.shstrtab\0"
+    table_at = 64 + len(code)
+    frames_at = table_at + len(table)
+    names_at = frames_at + len(frames)
     headers_at = names_at + len(names)
     header = b"\x7fELF\x02\x01\x01" + bytes(9)
-    header += struct.pack("<HHIQQQIHHHHHH", 3, machine, 1, 0, 0, headers_at, 0, 64, 0, 0, 64, 4, 3)
+    header += struct.pack(
+        "<HHIQQQIHHHHHH", 3, machine, 1, 0, 0, headers_at, 0, 64, 0, 0, 64, 6, names_index
+    )
 
     def section(name, kind, flags, address, offset, size):
-        return struct.pack("<IIQQQQIIQQ", name, kind, flags, address, offset, size, 0, 0, 4, 0)
+        start = names.index(name + b"\0") if name else 0
+        return struct.pack("<IIQQQQIIQQ", start, kind, flags, address, offset, size, 0, 0, 4, 0)
 
     return (
         header
         + code
+        + table
+        + frames
         + names
-        + section(0, 0, 0, 0, 0, 0)
-        + section(1, 1, 0x6, TEXT, 64, len(code))
-        + section(7, 1, 0x3, GOT, 0, 0x1000)
-        + section(12, 3, 0, 0, names_at, len(names))
+        + section(b"", 0, 0, 0, 0, 0)
+        + section(b".text", 1, 0x6, TEXT, 64, len(code))
+        + section(b".got", 1, 0x3, GOT, 0, 0x1000)
+        + section(b".eh_frame_hdr", 1, 0x2, UNWIND, table_at, len(table))
+        + section(b".eh_frame", 1, 0x2, FRAMES, frames_at, len(frames))
+        + section(b".shstrtab", 3, 0, 0, names_at, len(names))
     )
 
 
@@ -97,8 +120,9 @@ def untouched(at):
 
 class GotRelaxationTests(unittest.TestCase):
     def findings(self, words):
-        read, findings = checker.check(elf(words))
+        read, findings, undecided = checker.check(elf(words))
         self.assertEqual(read, len(words))
+        self.assertEqual(undecided, [])
         return findings
 
     def test_a_jump_into_a_rewritten_pair_is_found(self):
@@ -163,8 +187,90 @@ class GotRelaxationTests(unittest.TestCase):
                 words[1] = reader
                 self.assertEqual(len(self.findings(words)), 1)
 
+    def test_a_page_set_long_before_the_branch_is_found(self):
+        for distance in (254, 255, 256, 5000, 100_000):
+            with self.subTest(distance):
+                join = TEXT + 4 * (distance + 3)
+                words = [adrp(25, TEXT, GOT), *[NOP] * distance]
+                words += [b(TEXT + 4 * len(words), join + 4), RET, *relaxed(join), RET]
+                self.assertEqual(len(self.findings(words)), 1)
+
+    def skipped_pages(self, first, skipped):
+        """Each skipped `adrp` stands closer to the branch than the one that runs."""
+        return [
+            adrp(25, TEXT, first),
+            b(TEXT + 4, TEXT + 16),
+            adrp(25, TEXT + 8, skipped),
+            RET,
+            b(TEXT + 16, TEXT + 24),
+            adrp(25, TEXT + 20, VARIABLE),
+            add(25, VARIABLE),
+            RET,
+        ]
+
+    def test_only_code_that_runs_before_the_branch_counts(self):
+        self.assertEqual(len(self.findings(self.skipped_pages(GOT, VARIABLE))), 1)
+        self.assertEqual(self.findings(self.skipped_pages(VARIABLE, GOT)), [])
+
+    def test_a_wrong_page_on_one_of_two_paths_is_found(self):
+        words = [
+            adrp(25, TEXT, GOT),
+            cbnz(0, TEXT + 4, TEXT + 12),
+            adrp(25, TEXT + 8, VARIABLE),
+            b(TEXT + 12, TEXT + 24),
+            RET,
+            *relaxed(TEXT + 20),
+            RET,
+        ]
+        self.assertEqual(len(self.findings(words)), 1)
+
+    def undecided(self, words, functions=None):
+        _, findings, undecided = checker.check(elf(words, functions=functions))
+        self.assertEqual(findings, [])
+        return [case.branch for case in undecided]
+
+    def test_a_path_with_no_known_start_is_undecided(self):
+        # Nothing sets x25, and only an indirect jump can lead here.
+        words = [RET, b(TEXT + 4, TEXT + 16), RET, *relaxed(TEXT + 12), RET]
+        self.assertEqual(self.undecided(words), [TEXT + 4])
+
+    def test_a_register_never_set_in_the_function_passes(self):
+        words = [NOP, b(TEXT + 4, TEXT + 16), RET, *relaxed(TEXT + 12), RET]
+        self.assertEqual(self.undecided(words), [])
+
+    def test_a_page_from_the_function_before_does_not_count(self):
+        # The first function ends in a call that never returns.
+        words = [adrp(25, TEXT, GOT), 0x94000004, b(TEXT + 8, TEXT + 20), RET, *relaxed(TEXT + 16)]
+        self.assertEqual(self.undecided(words, [(0, 2), (2, 6)]), [])
+
+    def test_a_page_set_before_code_moved_out_of_the_function_is_found(self):
+        words = [adrp(25, TEXT, GOT), b_hi(TEXT + 4, TEXT + 20), *relaxed(TEXT + 8), RET]
+        words += [b(TEXT + 20, TEXT + 12)]
+        _, findings, _ = checker.check(elf(words, functions=[(0, 5), (5, 6)]))
+        self.assertEqual([finding.branch for finding in findings], [TEXT + 20])
+
+    def test_constants_between_functions_are_not_branches(self):
+        # 0x428a2f98 and 0x23ef65cd, from the SHA-512 constants, are no instructions.
+        constant = b(TEXT + 5 * 4, TEXT + 4)
+        words = [*relaxed(TEXT), RET, 0x428A2F98, 0x23EF65CD, constant, NOP]
+        self.assertEqual(self.undecided(words, [(0, 3), (6, 7)]), [])
+
+    def test_code_that_no_function_covers_is_undecided(self):
+        words = [*relaxed(TEXT), RET, NOP, NOP, b(TEXT + 5 * 4, TEXT + 4), NOP]
+        self.assertEqual(self.undecided(words, [(0, 3), (6, 7)]), [TEXT + 20])
+
+    def test_a_path_that_leaves_the_window_is_undecided(self):
+        join = TEXT + 4 * (checker.WINDOW + 12)
+        words = [adrp(25, TEXT, GOT), *[NOP] * (checker.WINDOW + 9)]
+        words += [b(TEXT + 4 * len(words), join + 4), RET, *relaxed(join), RET]
+        self.assertEqual(self.undecided(words), [join - 8])
+
     def test_exit_status_and_message(self):
         cases = [
+            (elf([RET, b(TEXT + 4, TEXT + 16), RET, *relaxed(TEXT + 12)]), 2, "could not be decided"),
+            (elf([NOP], names_index=6), 2, "the section names are missing"),
+            (elf([NOP]).replace(b".eh_frame_hdr", b".other_table_"), 2, "no unwind table"),
+            (elf([NOP]).replace(b"\x01\x1b\x03\x3b", b"\x01\x1b\x03\x3c"), 2, "table encoding"),
             (elf(shared_load(untouched)), 0, "no wrong address"),
             (elf(shared_load(relaxed)), 1, "Link with -Wl,--no-relax"),
             (elf([NOP], machine=62), 2, "not an AArch64 binary"),
