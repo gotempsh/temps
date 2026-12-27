@@ -7,7 +7,7 @@ use clap::Args;
 use futures::StreamExt;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use temps_deployer::{
-    build_protocol::{safe_extract_context, MAX_BUILD_CONTEXT_BYTES},
+    build_protocol::{safe_extract_context, BUILD_PROTOCOL_VERSION_PULL, MAX_BUILD_CONTEXT_BYTES},
     build_verification::ImageDigest,
     runner_protocol::{
         RunnerClaim, RunnerFailure, RunnerResult, RunnerWork, MAX_RUNNER_FAILURE_CHARS,
@@ -89,6 +89,7 @@ impl RunnerCommand {
                 .post(format!("{base}/claim"))
                 .json(&RunnerClaim {
                     identity_token: identity.clone(),
+                    newest_build_version: Some(BUILD_PROTOCOL_VERSION_PULL),
                 })
                 .send()
                 .await?;
@@ -103,7 +104,6 @@ impl RunnerCommand {
             }
             break bounded_json(response, 512 * 1024).await?;
         };
-        work.spec.validate().map_err(anyhow::Error::msg)?;
         let token = work.token.clone();
         let build = build_and_push(&client, &base, &work, self.build_id);
         let keep_lease = async {
@@ -177,6 +177,8 @@ async fn build_and_push(
     work: &RunnerWork,
     id: uuid::Uuid,
 ) -> anyhow::Result<RunnerResult> {
+    // In here, so that a build this runner refuses is reported as failed.
+    work.spec.validate().map_err(anyhow::Error::msg)?;
     let scratch = tempfile::tempdir()?;
     let archive_path = scratch.path().join("context.tar");
     let mut file = tokio::fs::File::create(&archive_path).await?;

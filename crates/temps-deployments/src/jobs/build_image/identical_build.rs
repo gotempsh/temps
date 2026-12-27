@@ -425,6 +425,7 @@ impl BuildImageJob {
             builder,
             registry_mirror_prefix: self.registry_mirror_prefix.as_deref(),
             registry_credentials: registry_credentials.as_deref(),
+            pull_base_images: self.pulls_base_images(),
             cache_from: &self.build_config.cache_from,
             build_args: &self.build_config.build_args,
             buildkit_build_args: &self.build_config.build_args_buildkit,

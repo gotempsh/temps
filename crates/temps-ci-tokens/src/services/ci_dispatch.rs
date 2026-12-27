@@ -16,7 +16,7 @@ use temps_deployer::{
     build_verification::{
         verify_runner_report, DispatchedBuild, ImageDigest, ObservedImage, RunnerReport,
     },
-    runner_protocol::{RunnerResult, RunnerWork},
+    runner_protocol::{RunnerClaim, RunnerResult, RunnerWork},
     BuilderError,
 };
 use uuid::Uuid;
@@ -871,14 +871,16 @@ impl CiDispatchService {
         }
         Ok(())
     }
-    pub async fn claim(&self, id: Uuid, identity: &str) -> Result<RunnerWork, CiError> {
+    pub async fn claim(&self, id: Uuid, claim: &RunnerClaim) -> Result<RunnerWork, CiError> {
         let build = self.get(id).await?;
         if build.state != "dispatched" {
             return Err(build_error(id, "Build is already claimed or terminal"));
         }
         self.assert_live(&build).await?;
         let config = self.build_config(&build)?;
-        let claims = self.verify_identity(id, &config, identity).await;
+        let claims = self
+            .verify_identity(id, &config, &claim.identity_token)
+            .await;
         let run_id = match claims {
             Ok(run_id) => run_id,
             Err(error) => {
@@ -903,6 +905,17 @@ impl CiDispatchService {
             } else {
                 build_error(id, "Runner run identity differs from provider run")
             });
+        }
+        let spec = self.spec(&build)?;
+        if !claim.can_build(&spec) {
+            let reason = format!(
+                "The CI runner is too old for this build: it cannot build version {} of the build \
+                 protocol. Set the CI builder's runner archive to a release as new as this server \
+                 under Settings → Worker Nodes → CI builder, provision it again and redeploy",
+                spec.version
+            );
+            self.fail(id, &reason).await?;
+            return Err(build_error(id, reason));
         }
         let token = format!("tbr_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let hash = hex::encode(Sha256::digest(token.as_bytes()));
@@ -930,7 +943,7 @@ impl CiDispatchService {
         transaction.commit().await?;
         Ok(RunnerWork {
             token,
-            spec: self.spec(&build)?,
+            spec,
             registry_tag: format!("{}:temps-{id}", build.image_repository),
             run_id,
             timeout_seconds: config.limits.build_timeout_seconds,
@@ -1811,6 +1824,12 @@ mod tests {
         header.kid = Some("test-key".into());
         jsonwebtoken::encode(&header, &value, key).unwrap()
     }
+    fn claim(identity_token: String) -> RunnerClaim {
+        RunnerClaim {
+            identity_token,
+            newest_build_version: None,
+        }
+    }
     async fn seed(
         service: &CiDispatchService,
         config: &CiExecutorSettings,
@@ -2062,7 +2081,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let jwt = identity(&config, &key, None);
+        let jwt = claim(identity(&config, &key, None));
         let work = loop {
             match service.claim(id, &jwt).await {
                 Ok(work) => break work,
@@ -2201,11 +2220,49 @@ mod tests {
         assert!(service
             .claim(
                 rejected,
-                &identity(&config, &key, Some(("sub", "untrusted".into())))
+                &claim(identity(&config, &key, Some(("sub", "untrusted".into()))))
             )
             .await
             .is_err());
         assert_eq!(service.get(rejected).await.unwrap().state, "failed");
+        // A build only a newer runner can do fails at once and says why; the
+        // same build is handed to a runner that knows it.
+        for (newest, state) in [(None, "failed"), (Some(3), "running")] {
+            let pulling = seed(&service, &config, "dispatched", None).await;
+            let mut spec = service.spec(&service.get(pulling).await.unwrap()).unwrap();
+            spec.version = 3;
+            spec.pull_base_images = true;
+            let spec = service
+                .encryption
+                .encrypt(&serde_json::to_vec(&spec).unwrap())
+                .unwrap();
+            service
+                .db
+                .execute(statement(
+                    "UPDATE ci_builds SET spec_encrypted = $2 WHERE id = $1",
+                    vec![pulling.into(), spec.into()],
+                ))
+                .await
+                .unwrap();
+            let claimed = service
+                .claim(
+                    pulling,
+                    &RunnerClaim {
+                        identity_token: identity(&config, &key, None),
+                        newest_build_version: newest,
+                    },
+                )
+                .await;
+            assert_eq!(claimed.is_ok(), newest.is_some());
+            let build = service.get(pulling).await.unwrap();
+            assert_eq!(build.state, state);
+            assert_eq!(
+                build
+                    .failure
+                    .is_some_and(|failure| failure.contains("too old for this build")),
+                newest.is_none()
+            );
+        }
         let cancelled = seed(&service, &config, "running", Some(&token)).await;
         conn.execute_unprepared("UPDATE deployments SET state = 'cancelled' WHERE id = 1")
             .await
