@@ -236,7 +236,9 @@ phase by domain. The toggle only fully activates once the domains it covers are 
    / `get_trace` + GenAI trace reads against CH. Verify list + duration sort + keyset.
 3. **Phase 2 — metrics in CH.** `store_metrics`, `query_metrics`, baselines,
    `get_p95_latency`, `get_recent_minute_aggregates` (denormalize deploy/env refs).
-4. **Phase 3 — logs in CH.** `store_logs`, `archive_logs`, `query_logs`.
+4. **Phase 3 — logs in CH (done).** `store_logs`, `query_logs`, `count_logs`,
+   `log_destinations`: see [Phase 3 as built](#phase-3-as-built-logs). `archive_logs`
+   still writes to the configured S3 bucket, whatever the backend.
 5. **Phase 4 — quota source** from CH `system.parts`; wire the toggle to select
    `ClickHouseOtelStorage` once Phases 1–4 cover the telemetry.
 6. **Phase 5 — backfill** existing `otel_*` hypertables into CH (one-shot, batched,
@@ -246,6 +248,89 @@ Until Phases 2–3 land, the toggle can be gated to "spans-in-CH, metrics/logs s
 TimescaleDB" **only if** we accept a temporary internal split during rollout — OR
 we hold the toggle until all telemetry domains are CH-ready. Prefer the latter for
 a clean "all telemetry in one place" guarantee; decide at Phase 1 review.
+
+## Phase 3 as built: logs
+
+Added 2026-12-28. This covers the logs that apps send through OpenTelemetry or
+Sentry and the connections the platform records (`otel_log_events`). Container
+stdout/stderr is a different system ([ADR-047](047-global-logs-clickhouse-line-index.md)).
+
+### Moved, not copied
+
+With ClickHouse on, a new log is written to `log_events`
+(`0010_log_events.sql`) and nowhere else. A failed insert is reported to the
+sender and counted, as for spans; it never falls back to PostgreSQL, which would
+split one stream over two stores by the accident of an outage. Without
+ClickHouse nothing changes.
+
+`log_events` is sorted by `(project_id, timestamp, record_id)`, because every
+read is one project's most recent logs: a page is read backwards from the end and
+stops when it is full. Traces, workloads, releases and body text are found
+through skip indexes. A record with no project has `project_id` 0 and is only
+readable through its workload. Attributes keep their text and their declared
+types in two maps, so no value goes through a lossy conversion. Each row carries
+its `retention_days`, resolved at insert from `otel_logs_days`.
+
+### Old logs stay where they are
+
+Logs from before the switch are not copied. They stay in `otel_log_events` until
+retention removes them, and `ClickHouseOtelStorage` reads both stores meanwhile.
+The alternative, a backfill, needs an operator to run it, doubles the disk for
+its duration and has to be made safe against retention running underneath; the
+old logs are gone after one retention period anyway.
+
+- **Pages** merge the two stores in one order. A first page that is full of rows
+  newer than anything in PostgreSQL does not read PostgreSQL. A deeper page first
+  walks the sort keys of both stores, in bounded memory, to find how many rows
+  each store contributes before it.
+- **Counts** are summed and **outbound connections** are merged by destination.
+  No log is in both stores, so nothing is counted twice.
+- **The end** is detected: once PostgreSQL holds no log, this process never asks
+  it again. The time range it holds is cached for ten minutes.
+
+Turning ClickHouse off again hides what it stored, for logs as for spans and
+metrics. Turning it on again shows both.
+
+### No record twice, no record dropped
+
+PostgreSQL claims an adapter's record identity (`otel_ingest_receipts`) in the
+transaction that inserts the record. ClickHouse cannot join that transaction. A
+claim made before the insert would survive a failed insert and make the retry
+drop the record; a claim made after it would miss a crash in between and store
+the record twice. So there is no claim: as for spans, writing a row twice is
+harmless, because both copies have the same key and are collapsed.
+
+`record_id` is what makes that true for logs, which have no natural key:
+
+| Record | `record_id` | Sent again |
+|---|---|---|
+| With an identity (Sentry envelopes with an event ID) | From the identity | The same row, however much later |
+| Without one (plain OTLP), Temps retries its own insert | From one id per received batch, and the position in it | The same row |
+| Without one, the sender sends the batch again | A new one | Stored again, as in PostgreSQL |
+
+There is one step, so a crash leaves nothing half done: the sender did not get an
+answer and sends the batch again. Merges collapse copies eventually; every read
+collapses them itself (`LIMIT 1 BY` for a page, `FINAL` for counts), so a copy is
+never shown or counted. The timestamp is part of the key, so a repeated record
+must carry the same one; identified records take it from the payload.
+
+For the hour after the switch a sender can repeat a record that PostgreSQL
+stored. Until the last receipt written before the switch has expired, identified
+records are looked up there, read-only, and skipped if present.
+
+A ClickHouse insert that fails is reported to the sender even for plain OTLP.
+PostgreSQL ingest drops such a batch after its own retries and answers success;
+that is not extended to a store an operator may be restarting.
+
+### Other readers
+
+- **Quota** counts `log_events` like the other ClickHouse tables, plus the old
+  PostgreSQL logs while there are any.
+- **The release list** read spans, metrics and logs from PostgreSQL only, and so
+  missed every release seen only in ClickHouse spans or metrics. It now asks
+  `OtelStorage::release_signals`, and adds the result to errors, feedback and
+  check-ins, which are always in PostgreSQL.
+- **Deleting a project** removes no OTel rows on either backend; retention does.
 
 ## Open questions (resolve during Phase 0/1)
 
@@ -259,6 +344,8 @@ a clean "all telemetry in one place" guarantee; decide at Phase 1 review.
    ingest vs fetch separately.
 5. **Quota accuracy** from `system.parts` (per-project byte attribution needs a
    `project_id`-segmented part scan or a per-project size estimate).
+
+Question 3 was settled by a rollout per domain: spans, then metrics, then logs.
 
 ## References
 - [ADR-012: ClickHouse as an external analytics backend](012-clickhouse-analytics-backend.md) — config toggle, CH client, migration runner, Row derive reused here.

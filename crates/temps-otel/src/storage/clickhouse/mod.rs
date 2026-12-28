@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! ClickHouse storage backend for OTel spans.
+//! ClickHouse storage backend for OTel spans, metrics and logs.
 //!
 //! This module provides the ClickHouse client wrapper and the [`ChSpanRow`]
 //! row type that mirrors the DDL in
@@ -17,17 +17,15 @@
 //!   `list_metric_names`, anomaly-detection helpers) also run natively
 //!   against ClickHouse — `store_metrics` writes only to CH, never to the
 //!   inner Postgres store (see the comment above `store_metrics`).
-//! - **Logs** (`store_logs`, `archive_logs`, `query_logs`) and
-//!   **control-row methods** (insights, health summaries) are delegated to
+//! - **Logs** (`store_logs`, `query_logs`, `count_logs`, `log_destinations`)
+//!   are written only to ClickHouse as of Phase 3. Reads also cover the logs
+//!   PostgreSQL still holds from before ClickHouse was turned on; see
+//!   [`logs`]. `archive_logs` (S3) goes through the inner store.
+//! - **Control-row methods** (insights, health summaries) are delegated to
 //!   the inner [`Arc<TimescaleDbStorage>`] unconditionally.
-//! - **Storage quota** (`get_storage_quota`, `check_quota`) is NOT a plain
-//!   delegation: it combines ClickHouse-native byte accounting for
-//!   `spans`/`metrics` (via `system.parts`) with the inner store's
-//!   single-table share of `otel_log_events` — see `get_storage_quota`'s
-//!   doc comment for why summing the inner store's own 3-table
-//!   `get_storage_quota` would be wrong here (it would measure
-//!   near-empty Postgres `otel_spans`/`otel_metrics` tables that a
-//!   ClickHouse-enabled install never writes span/metric rows into).
+//! - **Storage quota** (`get_storage_quota`, `check_quota`) counts the
+//!   ClickHouse bytes of spans, metrics and logs, plus the inner store's
+//!   `otel_log_events` while old logs are left there.
 //!
 //! ## Activation
 //!
@@ -52,6 +50,7 @@
 //! `ORDER BY` clause direction and field name, both derived from fixed enums
 //! (`TraceSortField` / `SortOrder`) with no user-controlled input path.
 
+pub(crate) mod logs;
 pub mod migrations;
 pub mod read_limits;
 
@@ -78,8 +77,9 @@ use crate::storage::{
 use crate::types::{
     GenAiEvent, GenAiSpanDetail, GenAiTraceSummary, HealthSummary, HistogramSummary,
     IngestErrorSummary, Insight, InsightStatus, LogDestination, LogDestinationQuery, LogQuery,
-    LogRecord, MetricAggregation, MetricBucket, MetricPoint, MetricQuery, SpanEvent, SpanKind,
-    SpanRecord, SpanStats, SpanStatsQuery, SpanStatusCode, StorageQuota, TraceQuery, TraceSummary,
+    LogRecord, MetricAggregation, MetricBucket, MetricPoint, MetricQuery, ReleaseSignalQuery,
+    SpanEvent, SpanKind, SpanRecord, SpanStats, SpanStatsQuery, SpanStatusCode, StorageQuota,
+    StoredReleaseSignals, TraceQuery, TraceSummary,
 };
 
 // ── Client configuration ────────────────────────────────────────────────────
@@ -1423,11 +1423,9 @@ pub struct ClickHouseOtelStorage {
     /// Every SELECT goes through this one, so no read depends on the server
     /// profile alone for its memory or time ceiling.
     read: ::clickhouse::Client,
-    /// Postgres/TimescaleDB inner storage for delegation.
-    ///
-    /// All non-span methods and (for now) all span read methods are
-    /// forwarded here verbatim. Phase 1 will replace span read delegation
-    /// with native CH queries one method at a time.
+    /// Postgres/TimescaleDB inner storage: the control rows (insights,
+    /// health summaries), S3 log archival, and the logs stored before
+    /// ClickHouse was turned on.
     inner: Arc<TimescaleDbStorage>,
     /// Resolves the per-project `retention_days` value stamped onto each
     /// ingested span row. The default [`temps_core::FixedRetentionResolver`]
@@ -1444,7 +1442,9 @@ pub struct ClickHouseOtelStorage {
     /// on have not applied; its writes are refused with
     /// [`OtelError::StorageMigrating`] meanwhile. See
     /// [`Self::hold_writes_until_migrated`].
-    writes_held: Arc<[AtomicBool; 3]>,
+    writes_held: Arc<[AtomicBool; WriteTable::COUNT]>,
+    /// What PostgreSQL still knows about logs from before this storage.
+    legacy_logs: logs::LegacyLogs,
 }
 
 /// Refuses [`ClickHouseOtelStorage`] writes, table by table, until the
@@ -1459,7 +1459,7 @@ pub struct ClickHouseOtelStorage {
 /// releases every table, so a panicking runner cannot wedge ingest for good.
 #[derive(Debug)]
 pub struct MigrationWriteHold {
-    writes_held: Arc<[AtomicBool; 3]>,
+    writes_held: Arc<[AtomicBool; WriteTable::COUNT]>,
     applied: std::sync::Mutex<std::collections::HashSet<&'static str>>,
 }
 
@@ -1523,6 +1523,7 @@ impl ClickHouseOtelStorage {
             resolver,
             facet_cache,
             writes_held: Arc::new(std::array::from_fn(|_| AtomicBool::new(false))),
+            legacy_logs: logs::LegacyLogs::default(),
         }
     }
 
@@ -1608,6 +1609,44 @@ impl ClickHouseOtelStorage {
             .await?;
         Ok(SpanStatsEnvironment::Selects((project_id, scope)))
     }
+}
+
+/// The tables a project's quota covers. All are keyed on `project_id` first.
+const QUOTA_TABLES: [WriteTable; 3] = [WriteTable::Spans, WriteTable::Metrics, WriteTable::Logs];
+
+/// One project's share of the bytes on disk of [`QUOTA_TABLES`], with the
+/// project id bound once per table:
+///   table_bytes(active parts) * min(1.0, project_rows / total_rows)
+///
+/// `system.parts` is metadata (no data scan): `bytes_on_disk` sums the
+/// compressed size of the active parts, so merged-away parts are never
+/// counted, and `rows` is the denominator the same way. The project's own
+/// count is a primary-index read of its granules, because every table's key
+/// starts with `project_id`.
+///
+/// ClickHouse infers the sum as nullable from the scalar subqueries, though
+/// the `COALESCE`s make a NULL impossible: it is read as an `Option`.
+fn quota_bytes_sql() -> String {
+    let shares: Vec<String> = QUOTA_TABLES
+        .iter()
+        .map(|table| {
+            let table = table.table_name();
+            let parts = |column: &str| {
+                format!(
+                    "COALESCE((SELECT sum({column}) FROM system.parts \
+                     WHERE database = currentDatabase() AND table = '{table}' AND active = 1), 0)"
+                )
+            };
+            format!(
+                "toUInt64({} * least(1.0, \
+                 toFloat64((SELECT count() FROM {table} WHERE project_id = ?)) / \
+                 greatest(toFloat64({}), 1.0)))",
+                parts("bytes_on_disk"),
+                parts("rows")
+            )
+        })
+        .collect();
+    format!("SELECT {} AS total_bytes", shares.join(" + "))
 }
 
 /// What a span-stats `environment_id` filter selects in ClickHouse.
@@ -3910,13 +3949,21 @@ impl OtelStorage for ClickHouseOtelStorage {
         Ok(rows.into_iter().map(|r| r.label_key).collect())
     }
 
-    // ── Non-span methods — delegate to TimescaleDB unconditionally ───────────
-    // (ADR-016 Phases 2–4 will replace these with CH implementations)
+    // ── Logs — native ClickHouse, see the `logs` module ─────────────────────
 
     async fn store_logs(&self, records: Vec<LogRecord>) -> StorageResult<u64> {
-        self.inner.store_logs(records).await
+        self.insert_logs(uuid::Uuid::new_v4(), &records).await
     }
 
+    async fn store_log_delivery(
+        &self,
+        delivery: uuid::Uuid,
+        records: Vec<LogRecord>,
+    ) -> StorageResult<u64> {
+        self.insert_logs(delivery, &records).await
+    }
+
+    /// The S3 archive, which does not depend on where logs are queried.
     async fn archive_logs(&self, records: Vec<LogRecord>) -> StorageResult<u64> {
         self.inner.archive_logs(records).await
     }
@@ -3944,18 +3991,25 @@ impl OtelStorage for ClickHouseOtelStorage {
     }
 
     async fn query_logs(&self, query: LogQuery) -> StorageResult<Vec<LogRecord>> {
-        self.inner.query_logs(query).await
+        self.read_logs(query).await
     }
 
     async fn count_logs(&self, query: LogQuery) -> StorageResult<u64> {
-        self.inner.count_logs(query).await
+        self.count_log_rows(query).await
     }
 
     async fn log_destinations(
         &self,
         query: LogDestinationQuery,
     ) -> StorageResult<Vec<LogDestination>> {
-        self.inner.log_destinations(query).await
+        self.read_log_destinations(query).await
+    }
+
+    async fn release_signals(
+        &self,
+        query: ReleaseSignalQuery,
+    ) -> StorageResult<Option<StoredReleaseSignals>> {
+        self.read_release_signals(query).await.map(Some)
     }
 
     // ── Cross-project trace refs — native ClickHouse (ADR-027) ──────────────
@@ -4069,23 +4123,11 @@ impl OtelStorage for ClickHouseOtelStorage {
     /// Real per-project storage-quota accounting for a ClickHouse-backed
     /// install.
     ///
-    /// This does NOT delegate wholesale to `self.inner` — `spans` and
-    /// `metrics` are ClickHouse-native (see module doc: `store_spans` /
-    /// `store_metrics` write only to CH), so `self.inner`'s three-table sum
-    /// would measure Postgres tables that ClickHouse-enabled installs never
-    /// write span/metric rows into and silently under-report the real
-    /// volume — the exact "quota inert for CH-backed installs" gap tracked
-    /// as a known limitation until this fix.
-    ///
-    /// Instead: ClickHouse's own `spans`/`metrics` byte volume is computed
-    /// natively here (proportional estimate using `system.parts`, CH's
-    /// chunk-aware equivalent of TimescaleDB's `hypertable_size()`), and
-    /// combined with the ONE domain still genuinely Postgres-owned even
-    /// with CH enabled: `otel_log_events` (`store_logs` / `archive_logs`
-    /// always delegate to `self.inner` — see module doc). That single-table
-    /// share is read via `TimescaleDbStorage::hypertable_bytes_for_project`
-    /// rather than `get_storage_quota`'s 3-table sum, which would double
-    /// count against near-empty `otel_spans`/`otel_metrics` Postgres tables.
+    /// This does NOT delegate to `self.inner`: spans, metrics and logs are
+    /// written only to ClickHouse, so the inner store's sum would measure
+    /// PostgreSQL tables this installation no longer fills. The volume is
+    /// [`quota_bytes_sql`], plus the project's share of `otel_log_events`
+    /// while logs from before ClickHouse was turned on are left there.
     async fn get_storage_quota(&self, project_id: i32) -> StorageResult<StorageQuota> {
         // Quota is opt-in. Mirrors the early-exit in
         // `TimescaleDbStorage::get_storage_quota`: this sits on the ingest
@@ -4103,72 +4145,31 @@ impl OtelStorage for ClickHouseOtelStorage {
             });
         };
 
-        // `total_bytes` comes back as `Nullable(UInt64)`: ClickHouse's type
-        // inference marks the `toUInt64(...) + toUInt64(...)` expression
-        // nullable because it is built from `least`/`greatest` over
-        // aggregate subqueries, even though the `COALESCE(..., 0)`s make a
-        // real NULL impossible here. Modeling it as `Option<u64>` (defaulting
-        // to 0) sidesteps relying on that inference rather than fighting it
-        // with more SQL-side casts.
         #[derive(::clickhouse::Row, Deserialize, Debug)]
         struct ChQuotaBytesRow {
             total_bytes: Option<u64>,
         }
 
-        // Per-table proportional estimate, ClickHouse-native:
-        //   table_bytes(active parts) * min(1.0, project_rows / total_rows)
-        //
-        // `system.parts` is metadata (no data scan): `bytes_on_disk` sums
-        // real compressed on-disk size of active parts (ClickHouse's
-        // equivalent of `hypertable_size()`'s chunk sum — MERGED-away parts
-        // are excluded via `active = 1` so dropped/superseded data is never
-        // double counted), and `rows` sums the row-count denominator the
-        // same way. The per-project numerator (`count() WHERE project_id =
-        // ?`) does scan, but `ORDER BY (project_id, ...)` on both `spans`
-        // and `metrics` (see the migration DDL) makes it a primary-index
-        // read bounded to this project's granules, not a full table scan.
-        const CH_QUOTA_BYTES_SQL: &str = r#"
-            SELECT toUInt64(
-                COALESCE((
-                    SELECT sum(bytes_on_disk) FROM system.parts
-                    WHERE database = currentDatabase() AND table = 'spans' AND active = 1
-                ), 0) *
-                least(1.0, toFloat64((SELECT count() FROM spans WHERE project_id = ?)) /
-                    greatest(toFloat64(COALESCE((
-                        SELECT sum(rows) FROM system.parts
-                        WHERE database = currentDatabase() AND table = 'spans' AND active = 1
-                    ), 0)), 1.0))
-            ) +
-            toUInt64(
-                COALESCE((
-                    SELECT sum(bytes_on_disk) FROM system.parts
-                    WHERE database = currentDatabase() AND table = 'metrics' AND active = 1
-                ), 0) *
-                least(1.0, toFloat64((SELECT count() FROM metrics WHERE project_id = ?)) /
-                    greatest(toFloat64(COALESCE((
-                        SELECT sum(rows) FROM system.parts
-                        WHERE database = currentDatabase() AND table = 'metrics' AND active = 1
-                    ), 0)), 1.0))
-            ) AS total_bytes
-        "#;
-
-        let ch_bytes = self
-            .read
-            .query(CH_QUOTA_BYTES_SQL)
-            .bind(project_id)
-            .bind(project_id)
+        let ch_bytes = QUOTA_TABLES
+            .iter()
+            .fold(self.read.query(&quota_bytes_sql()), |query, _| {
+                query.bind(project_id)
+            })
             .fetch_one::<ChQuotaBytesRow>()
             .await
             .map_err(|e| ch_query_err("get_storage_quota", e))?
             .total_bytes
             .unwrap_or(0);
 
-        // otel_log_events is the one domain still genuinely Postgres-owned
-        // (logs are never dual-written or CH-native — see module doc).
-        let logs_bytes = self
-            .inner
-            .hypertable_bytes_for_project("otel_log_events", project_id)
-            .await?;
+        // Logs from before ClickHouse was turned on count until retention
+        // has removed the last of them.
+        let logs_bytes = if self.has_legacy_logs().await? {
+            self.inner
+                .hypertable_bytes_for_project("otel_log_events", project_id)
+                .await?
+        } else {
+            0
+        };
 
         let total_bytes = ch_bytes.saturating_add(logs_bytes);
         let usage_pct = if limit_bytes > 0 {

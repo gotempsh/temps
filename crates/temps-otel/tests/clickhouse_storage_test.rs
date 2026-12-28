@@ -37,8 +37,8 @@ use temps_otel::storage::clickhouse::{ClickHouseOtelConfig, ClickHouseOtelStorag
 use temps_otel::storage::timescaledb::TimescaleDbStorage;
 use temps_otel::storage::OtelStorage;
 use temps_otel::types::{
-    AggregationTemporality, MetricAggregation, MetricPoint, MetricQuery, MetricType, ResourceInfo,
-    SpanKind, SpanRecord, SpanStatusCode,
+    AggregationTemporality, LogQuery, LogRecord, LogSeverity, MetricAggregation, MetricPoint,
+    MetricQuery, MetricType, ResourceInfo, SpanKind, SpanRecord, SpanStatusCode,
 };
 
 #[derive(::clickhouse::Row, serde::Deserialize)]
@@ -171,8 +171,9 @@ async fn setup() -> Option<(ClickHouseOtelStorage, Box<dyn std::any::Any + Send>
 
 /// Same as [`setup`], but the inner `TimescaleDbStorage` is configured with a
 /// real per-project quota limit (`quota_bytes_per_project`), and its
-/// `MockDatabase` is pre-loaded with `logs_rows` queued responses to
-/// `hypertable_bytes_for_project("otel_log_events", ...)` — one per
+/// `MockDatabase` answers that PostgreSQL still holds logs from before
+/// ClickHouse was turned on (asked once), then has one queued response to
+/// `hypertable_bytes_for_project("otel_log_events", ...)` per
 /// `get_storage_quota`/`check_quota` call the test makes. Used by the
 /// storage-quota regression test below, which needs `get_storage_quota` to
 /// take its real (non-early-exit) path.
@@ -185,7 +186,12 @@ async fn setup_with_quota(
 
     let log_row =
         move || BTreeMap::from([("total_bytes", sea_orm::Value::from(logs_bytes_per_call))]);
+    let old_logs = BTreeMap::from([
+        ("oldest", sea_orm::Value::from(Utc::now())),
+        ("newest", sea_orm::Value::from(Utc::now())),
+    ]);
     let mock_db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![old_logs]])
         .append_query_results(std::iter::repeat_with(move || vec![log_row()]).take(calls))
         .into_connection();
     let inner = Arc::new(TimescaleDbStorage::with_config(
@@ -1665,4 +1671,160 @@ async fn query_metrics_resolves_http_semconv_renames() {
         assert_eq!(buckets.len(), 1, "{key}");
         assert_eq!(buckets[0].value, 4.0, "{key}");
     }
+}
+
+// ── logs ─────────────────────────────────────────────────────────────────
+
+fn log_at(project_id: i32, at: chrono::DateTime<Utc>, body: String) -> LogRecord {
+    LogRecord {
+        ingest_identity: None,
+        project_id: Some(project_id),
+        deployment_id: None,
+        workload: None,
+        resource: ResourceInfo {
+            service_name: "synthetic-api".into(),
+            ..Default::default()
+        },
+        timestamp: at,
+        observed_timestamp: at,
+        severity: LogSeverity::Info,
+        severity_text: "INFO".into(),
+        body,
+        trace_id: None,
+        span_id: None,
+        attributes: BTreeMap::new(),
+        attribute_types: BTreeMap::new(),
+    }
+}
+
+fn logs_of(project_id: i32) -> LogQuery {
+    LogQuery {
+        project_id,
+        ..Default::default()
+    }
+}
+
+/// `otel_logs_days` is stamped on each row, and the table's TTL reads it.
+#[tokio::test]
+async fn logs_expire_after_the_retention_they_were_stored_with() {
+    let days = |logs| temps_core::ObservabilityRetentionSettings {
+        otel_logs_days: logs,
+        ..Default::default()
+    };
+    let Some((storage, resolver, _container)) = setup_with_settings_resolver(&days(5)).await else {
+        return; // Docker unavailable — skip gracefully.
+    };
+    let ten_days_ago = Utc::now() - Duration::days(10);
+    storage
+        .store_logs(vec![log_at(601, ten_days_ago, "short".into())])
+        .await
+        .expect("store_logs");
+    resolver.apply(&days(30));
+    storage
+        .store_logs(vec![log_at(602, ten_days_ago, "long".into())])
+        .await
+        .expect("store_logs");
+
+    storage
+        .ch_client()
+        .query("OPTIMIZE TABLE log_events FINAL")
+        .execute()
+        .await
+        .expect("merge applies the TTL");
+    let rows = storage
+        .ch_client()
+        .query("SELECT project_id, retention_days FROM log_events ORDER BY project_id")
+        .fetch_all::<RetentionRow>()
+        .await
+        .expect("read log retention_days");
+    assert_eq!(
+        rows,
+        [RetentionRow {
+            project_id: 602,
+            retention_days: 30
+        }]
+    );
+}
+
+/// PostgreSQL is asked once whether it holds old logs, and never again when
+/// it holds none: the mock has one answer, and a second question is an error.
+#[tokio::test]
+async fn logs_are_read_without_postgres_once_it_holds_none() {
+    let Some((config, _container)) = start_ch_container().await else {
+        return; // Docker unavailable — skip gracefully.
+    };
+    let mock_db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([Vec::<BTreeMap<&str, sea_orm::Value>>::new()])
+        .into_connection();
+    let storage = ClickHouseOtelStorage::new(
+        config,
+        Arc::new(TimescaleDbStorage::new(Arc::new(mock_db), None)),
+        Arc::new(temps_core::FixedRetentionResolver),
+        None,
+    );
+    let batch = (0..3)
+        .map(|n| log_at(1, Utc::now(), format!("log {n}")))
+        .collect();
+    storage.store_logs(batch).await.expect("store_logs");
+    for _ in 0..3 {
+        assert_eq!(storage.query_logs(logs_of(1)).await.unwrap().len(), 3);
+        assert_eq!(storage.count_logs(logs_of(1)).await.unwrap(), 3);
+        let deeper = LogQuery {
+            offset: Some(2),
+            ..logs_of(1)
+        };
+        assert_eq!(storage.query_logs(deeper).await.unwrap().len(), 1);
+    }
+}
+
+#[derive(::clickhouse::Row, serde::Deserialize)]
+struct ReadRow {
+    read_rows: u64,
+}
+
+/// A page and a text search read a small part of a large table.
+#[tokio::test]
+async fn a_log_page_reads_a_small_part_of_the_table() {
+    const ROWS: u64 = 1_000_000;
+    let Some((storage, _container)) = setup().await else {
+        return; // Docker unavailable — skip gracefully.
+    };
+    let ch = storage.ch_client();
+    ch.query(
+        "INSERT INTO log_events (project_id, service_name, timestamp, observed_timestamp, \
+             severity, severity_text, body, record_id, batch_index, _version, retention_days) \
+         SELECT 1 + number % 2, 'synthetic-api', \
+             now64(6) - toIntervalMillisecond(number) AS at, at, 'INFO', 'INFO', \
+             concat('request ', hex(sipHash64(number)), \
+                    if(number = 700001, ' needle in the haystack', '')), \
+             number, 0, 1, 90 \
+         FROM numbers(1000000)",
+    )
+    .execute()
+    .await
+    .expect("fill log_events");
+
+    let page = storage.query_logs(logs_of(2)).await.unwrap();
+    assert_eq!(page.len(), 100);
+    let search = LogQuery {
+        search: Some("Needle in the haystack".into()),
+        ..logs_of(2)
+    };
+    assert_eq!(storage.query_logs(search).await.unwrap().len(), 1);
+
+    ch.query("SYSTEM FLUSH LOGS").execute().await.unwrap();
+    let read = ch
+        .query(
+            "SELECT read_rows FROM system.query_log \
+             WHERE type = 'QueryFinish' AND query_kind = 'Select' \
+               AND has(tables, concat(currentDatabase(), '.log_events')) \
+             ORDER BY event_time_microseconds",
+        )
+        .fetch_all::<ReadRow>()
+        .await
+        .expect("read query_log");
+    let read: Vec<u64> = read.iter().map(|row| row.read_rows).collect();
+    assert_eq!(read.len(), 2);
+    assert!(read[0] < ROWS / 10, "a page read {} rows", read[0]);
+    assert!(read[1] < ROWS / 5, "a search read {} rows", read[1]);
 }

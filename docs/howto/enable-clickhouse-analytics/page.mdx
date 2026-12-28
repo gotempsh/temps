@@ -123,6 +123,8 @@ unset TEMPS_CLICKHOUSE_PASSWORD
 
 The trait object reverts to the Postgres-backed service on the next boot. The `events_ch_outbox` table keeps populating with new event_ids — operators who later re-enable CH replay history from where they left off (modulo retention).
 
+**Traces, metrics and app logs received while ClickHouse was on are not visible after you turn it off.** They were only ever stored there, and Temps does not copy them back. New ones go to PostgreSQL again, next to whatever it still holds from before. The data in ClickHouse is not deleted: turn ClickHouse on again and it is back, up to its retention, together with the app logs that PostgreSQL stored in between. Traces and metrics that PostgreSQL stored in between are not shown; `temps backfill clickhouse --domain traces` copies the traces.
+
 ## What is on PostgreSQL vs ClickHouse {{ anchor: true, id: 'whats-on-each' }}
 By design, **not all analytics queries move to ClickHouse**. The split:
 
@@ -133,6 +135,13 @@ By design, **not all analytics queries move to ClickHouse**. The split:
 | Funnels (`temps-analytics-funnels`) | PostgreSQL | Currently PG-only |
 | Session replay frames, error tracking, performance metrics | Stays where it is | Not events-shaped |
 | Writes (`record_event`) | PostgreSQL is the system of record | CH is a derived replica |
+| Traces and metrics sent through OpenTelemetry or Sentry | ClickHouse only | High volume, never updated |
+| Logs that apps send through OpenTelemetry or Sentry | ClickHouse only, from the moment it is turned on | High volume, never updated |
+| Container logs (what a container prints) | Object storage or local disk, with a line index in ClickHouse | A separate system: see [ADR-047](https://github.com/gotempsh/temps/blob/main/docs/adr/047-global-logs-clickhouse-line-index.md) |
+
+**Traces, metrics and app logs are moved, not copied.** Unlike analytics events, they have no second copy in PostgreSQL. A write that ClickHouse refuses is reported to the sender, which sends it again; it is never stored in PostgreSQL instead. Include the ClickHouse database in your own backups if you need to keep this data: the backups Temps makes do not contain it.
+
+**App logs from before you turned ClickHouse on stay readable.** They stay in PostgreSQL (`otel_log_events`) and the log explorer, the logs of a trace, outbound connections and the release list show them together with the new ones, until **Settings → Monitoring → OTel log records** removes them. After that, reading logs no longer touches PostgreSQL. Nothing has to be migrated.
 
 This is intentional, not a missing feature. See ADR-012 for the reasoning.
 
@@ -181,6 +190,8 @@ These are documented divergences in the v1 ClickHouse backend. None block typica
 - **`uniq()` is HLL-approximate**. CH's `uniq(visitor_id)` returns within ~1% of the true distinct count, vs Postgres's exact `COUNT(DISTINCT)`. Numbers will not match to the unit when comparing dashboards across backends.
 - **Self-referral filter on `referrer_hostname` is PG-only**. The Postgres property breakdown filters out a project's own custom domains when grouping by referrer; the CH path does not have `project_custom_domains` replicated, so apps will see their own domain in the referrer breakdown. Will be fixed via a CH `Dictionary` in a follow-up.
 - **`Analytics` trait stays on PG**. Visitor / session / journey / page-flow endpoints continue to read from Postgres even when CH is enabled (see [What is on each backend](#whats-on-each)). The only trait that switches is `AnalyticsEvents`.
+- **App logs without an ID can be stored twice when a sender repeats them.** Logs from Sentry SDKs whose envelope has an event ID are recognised and stored once. Plain OpenTelemetry logs carry no ID, so a batch that the exporter sends again after an unclear answer is stored again. This is the same with PostgreSQL.
+- **Deleting a project does not remove its traces, metrics and app logs at once**, on either backend. They can no longer be reached, and retention removes them.
 - **No CH cluster mode (yet)**. The current backend is a single-target HTTP client. Sharded CH clusters work behind a load balancer (CHProxy, ClickHouse Keeper-aware proxy) but Temps doesn't speak to the cluster topology directly. Retention and visitor deletion operate on the configured table and its replicas; independent shards behind a load balancer require operator coordination and are not a cluster-wide erasure guarantee.
 - **Event retention follows Settings → Monitoring → Page views and events** (`analytics_retention.events_days`, 1–3650 days, default 365). It applies to both the PostgreSQL events hypertable and the configured ClickHouse database. The default applies when no event window has been saved; existing saved windows, including 90 days, are preserved. Adjust the window in settings as needed. Events do not support unlimited retention. Temps reconciles the actual ClickHouse table TTL after startup migrations and hourly thereafter, changing it only when it differs. A separate PostgreSQL advisory lock serializes the read/ALTER pair across console, proxy and hourly jobs so concurrent startup does not schedule duplicate TTL materializations. This covers existing installations with the historical 5-year TTL, fresh setup, restarts and later schema migrations. Do not edit migration SQL or maintain a separate manual TTL: reconciliation restores the configured window.
 - **ClickHouse expiry is asynchronous.** The window makes rows eligible for deletion; background TTL materialization and merges remove them later. It is not a guarantee of deletion at an exact time. Changing the TTL also schedules recalculation for existing parts. Large backlogs can take time and disk I/O. TTL read/ALTER permission or connectivity errors are logged and retried; the hourly retention audit records a ClickHouse policy change only after its ALTER succeeds; startup changes are logged. Once accepted, monitor background materialization failures in ClickHouse `system.mutations` and merge health; TTL reconciliation checks the installed policy, not physical erasure. See the [ClickHouse TTL guide](https://clickhouse.com/docs/guides/developer/ttl).

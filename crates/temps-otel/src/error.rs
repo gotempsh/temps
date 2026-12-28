@@ -277,8 +277,10 @@ impl StorageErrorKind {
     /// keyed on the natural identity of a row (`ORDER BY (project_id,
     /// trace_id, span_id)` for spans). A re-sent batch converges to one
     /// canonical row per span, by design — the migration was written that way
-    /// precisely because OTLP exporters retry. So `Network`, `TimedOut` and
-    /// the unclassified `ClickHouseOther` are all retried.
+    /// precisely because OTLP exporters retry. `log_events` rows are keyed on
+    /// the record's identity, or on its place in the delivery being retried
+    /// (`storage/clickhouse/logs`). So `Network`, `TimedOut` and the
+    /// unclassified `ClickHouseOther` are all retried.
     ///
     /// # Postgres/TimescaleDB — NOT idempotent, so only "never sent" retries
     ///
@@ -326,6 +328,23 @@ impl StorageErrorKind {
             // Deterministic: the identical batch reproduces these exactly.
             StorageErrorKind::ClickHouseSchema
             | StorageErrorKind::ClickHouseSerialization
+            | StorageErrorKind::PostgresQuery
+            | StorageErrorKind::Precondition => false,
+        }
+    }
+
+    /// Whether ClickHouse is what failed.
+    pub fn is_clickhouse(&self) -> bool {
+        match self {
+            StorageErrorKind::ClickHouseNetwork
+            | StorageErrorKind::ClickHouseTimeout
+            | StorageErrorKind::ClickHouseSchema
+            | StorageErrorKind::ClickHouseSerialization
+            | StorageErrorKind::ClickHouseOther => true,
+            StorageErrorKind::AdapterCapacity
+            | StorageErrorKind::PostgresConnAcquire
+            | StorageErrorKind::PostgresTransactionAborted
+            | StorageErrorKind::PostgresConn
             | StorageErrorKind::PostgresQuery
             | StorageErrorKind::Precondition => false,
         }

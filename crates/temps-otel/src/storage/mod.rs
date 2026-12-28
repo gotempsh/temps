@@ -20,6 +20,7 @@ pub mod cloud_spans;
 pub mod global_traces;
 pub(crate) mod histogram_window;
 pub(crate) mod label_aliases;
+pub(crate) mod log_merge;
 pub mod receipts;
 pub mod timescaledb;
 /// Retention for `otel_trace_summaries`, following the `otel_spans` retention policy.
@@ -37,8 +38,8 @@ use crate::error::OtelError;
 use crate::types::{
     GenAiEvent, GenAiSpanDetail, GenAiTraceSummary, HealthSummary, IngestErrorSummary, Insight,
     InsightStatus, LogDestination, LogDestinationQuery, LogQuery, LogRecord, MetricBucket,
-    MetricPoint, MetricQuery, SpanRecord, SpanStats, SpanStatsQuery, StorageQuota, TraceQuery,
-    TraceSummary,
+    MetricPoint, MetricQuery, ReleaseSignalQuery, SpanRecord, SpanStats, SpanStatsQuery,
+    StorageQuota, StoredReleaseSignals, TraceQuery, TraceSummary,
 };
 
 /// Result type for storage operations.
@@ -150,10 +151,25 @@ pub trait OtelStorage: Send + Sync {
     /// Returns the number of spans successfully stored.
     async fn store_spans(&self, spans: Vec<SpanRecord>) -> StorageResult<u64>;
 
-    /// Batch-insert log records into the fast-query store (DB).
-    /// Typically only ERROR/WARN records are routed here.
+    /// Batch-insert log records of every severity into the queryable store.
     /// Returns the number of records successfully stored.
     async fn store_logs(&self, records: Vec<LogRecord>) -> StorageResult<u64>;
+
+    /// [`Self::store_logs`] for one attempt at storing a batch. The caller
+    /// makes up `delivery` once per batch and passes the same one, with the
+    /// same records, on every attempt.
+    ///
+    /// A backend that cannot tell whether a failed attempt was stored uses it
+    /// to recognise the records that were (ClickHouse, where the rows of two
+    /// attempts are the same rows). PostgreSQL commits a batch whole or not at
+    /// all and is only asked again when it did not, so the default ignores it.
+    async fn store_log_delivery(
+        &self,
+        _delivery: uuid::Uuid,
+        records: Vec<LogRecord>,
+    ) -> StorageResult<u64> {
+        self.store_logs(records).await
+    }
 
     /// Store log records into the cold archive (S3 as NDJSON).
     /// All severity levels are archived.
@@ -164,7 +180,7 @@ pub trait OtelStorage: Send + Sync {
     //
     // Both methods are backed by Postgres on *every* backend — the
     // ClickHouse implementation delegates to its inner TimescaleDB store,
-    // exactly as it already does for logs, insights and health summaries.
+    // exactly as it already does for insights and health summaries.
     //
     // That is a deliberate choice, not an oversight: the failure being
     // recorded is most often "ClickHouse is unreachable". Writing the record
@@ -307,6 +323,16 @@ pub trait OtelStorage: Send + Sync {
         &self,
         query: LogDestinationQuery,
     ) -> StorageResult<Vec<LogDestination>>;
+
+    /// Logs, spans and metric points per release, from a backend that keeps
+    /// them outside PostgreSQL. `None` means they are all in PostgreSQL,
+    /// where the release list reads them along with its other signals.
+    async fn release_signals(
+        &self,
+        _query: ReleaseSignalQuery,
+    ) -> StorageResult<Option<StoredReleaseSignals>> {
+        Ok(None)
+    }
 
     // ── Cross-project trace refs (ADR-027 Phase 0) ──────────────────
 

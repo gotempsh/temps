@@ -1239,9 +1239,10 @@ impl TempsPlugin for OtelPlugin {
             // ── Storage backend selection ────────────────────────────
             //
             // When all four TEMPS_CLICKHOUSE_* env vars are set,
-            // ClickHouseOtelStorage is the backend for span telemetry.
-            // Non-span methods (metrics, logs, insights, health, quota)
-            // are always delegated to TimescaleDbStorage regardless.
+            // ClickHouseOtelStorage is the backend for spans, metrics and logs.
+            // The mutable control rows (insights, health summaries) stay in
+            // TimescaleDbStorage, which also serves the logs stored before
+            // ClickHouse was turned on until their retention removes them.
             // When ClickHouse is not configured, TimescaleDbStorage is
             // used for everything — the default, unchanged path.
             // The wire-compression mode every ClickHouse client of this process
@@ -1293,8 +1294,8 @@ impl TempsPlugin for OtelPlugin {
                 );
                 // Rows are stamped from the `observability_retention` setting
                 // (loaded before the first insert, refreshed in the
-                // background), so `otel_spans_days` / `otel_metrics_days`
-                // govern ClickHouse as they do TimescaleDB. A plugin (e.g. one
+                // background), so `otel_spans_days`, `otel_metrics_days`
+                // and `otel_logs_days` govern ClickHouse as they do TimescaleDB. A plugin (e.g. one
                 // implementing per-project data retention policies) can still
                 // replace it from `initialize_plugin_services` — see the
                 // `retention_resolver_slot` field doc for why a direct
