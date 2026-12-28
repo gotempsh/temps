@@ -455,9 +455,9 @@ pub fn cluster_major_change_refusal(service_id: i32) -> String {
     format!(
         "Major version upgrades are not supported for PostgreSQL clusters, so service \
          {service_id} was left as it is. To change the major version, create a new service that \
-         runs it, copy the data with pg_dump and pg_restore, then link your projects to the new \
-         service. A backup of the cluster cannot be used for this: it only restores into the \
-         same major version"
+         runs it, copy the data with pg_dump and pg_restore, then unlink your projects from the \
+         cluster, link them to the new service and redeploy them. A backup of the cluster cannot \
+         be used for this: it only restores into the same major version"
     )
 }
 

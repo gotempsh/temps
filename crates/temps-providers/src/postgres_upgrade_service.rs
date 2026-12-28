@@ -1640,7 +1640,14 @@ mod tests {
         let problem = temps_core::problemdetails::Problem::from(error);
         assert_eq!(problem.status_code.as_u16(), 409);
         let detail = format!("{:?}", problem.body);
-        for said in ["not supported", "service 7", "pg_dump", "new service"] {
+        for said in [
+            "not supported",
+            "service 7",
+            "new service",
+            "pg_dump",
+            "unlink your projects from the cluster",
+            "redeploy",
+        ] {
             assert!(detail.contains(said), "{said}: {detail}");
         }
     }

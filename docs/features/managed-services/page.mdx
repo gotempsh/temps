@@ -785,8 +785,12 @@ To move the data to another major version:
    PostgreSQL 18; a standalone service lets you pick the version.
 2. Stop the apps that write to the cluster, then copy each database with
    `pg_dump` and `pg_restore`, using the tools of the newer version.
-3. Link your projects to the new service, check the data, and start the apps.
-4. Keep the cluster until you no longer need it to go back.
+3. Unlink your projects from the cluster, then link them to the new service. A
+   project can have one PostgreSQL service at a time, and unlinking deletes no
+   data.
+4. Redeploy the apps, which gives them the new connection details, and check the
+   data. Starting an existing deployment again would keep the old ones.
+5. Keep the cluster until you no longer need it to go back.
 
 <Note>
   Earlier releases accepted a major upgrade of a cluster, and its first step
