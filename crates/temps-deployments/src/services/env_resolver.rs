@@ -374,6 +374,55 @@ pub(super) fn merge_environment_variable_layers(
 /// merged afterwards and can override these defaults.
 type LinkedServiceVariables = BTreeMap<String, Vec<HashMap<String, String>>>;
 
+/// The project's variables a container in `environment` receives, still
+/// encrypted, by key. Deploys, scheduled jobs, promotions and rollbacks all
+/// select through here, with the precedence the service-template upgrade path
+/// uses: an environment-scoped row overrides an unlinked project-wide one, and
+/// the newest ID wins within a scope. Both the junction-table model and the
+/// older direct environment column remain deployable.
+pub(super) async fn load_effective_environment_variables(
+    db: &DatabaseConnection,
+    project_id: i32,
+    environment: &environments::Model,
+) -> Result<BTreeMap<String, env_vars::Model>, DeploymentEnvResolutionError> {
+    let variables = env_vars::Entity::find()
+        .filter(env_vars::Column::ProjectId.eq(project_id))
+        .all(db)
+        .await
+        .map_err(
+            |source| DeploymentEnvResolutionError::EnvironmentVariablesQuery {
+                project_id,
+                environment_id: environment.id,
+                source,
+            },
+        )?;
+    let variable_ids = variables
+        .iter()
+        .map(|variable| variable.id)
+        .collect::<Vec<_>>();
+    let links = if variable_ids.is_empty() {
+        Vec::new()
+    } else {
+        env_var_environments::Entity::find()
+            .filter(env_var_environments::Column::EnvVarId.is_in(variable_ids))
+            .all(db)
+            .await
+            .map_err(
+                |source| DeploymentEnvResolutionError::EnvironmentVariableBindingsQuery {
+                    project_id,
+                    environment_id: environment.id,
+                    source,
+                },
+            )?
+    };
+    Ok(select_effective_environment_variables(
+        variables,
+        &links,
+        environment.id,
+        environment.is_preview,
+    ))
+}
+
 pub(super) fn select_effective_environment_variables(
     variables: Vec<env_vars::Model>,
     links: &[env_var_environments::Model],
@@ -637,47 +686,9 @@ impl DeploymentEnvResolver {
         // Can be overridden by user-defined environment variables
         env_vars_map.insert("HOST".to_string(), "0.0.0.0".to_string());
 
-        // 1. Resolve project variables with the same precedence used by the
-        // service-template upgrade path: an environment-scoped row overrides
-        // an unlinked global row, and the newest ID wins within a scope. Both
-        // the current junction-table model and the legacy direct environment
-        // column remain deployable.
-        let env_vars_list = env_vars::Entity::find()
-            .filter(env_vars::Column::ProjectId.eq(project.id))
-            .all(self.db.as_ref())
-            .await
-            .map_err(
-                |source| DeploymentEnvResolutionError::EnvironmentVariablesQuery {
-                    project_id: project.id,
-                    environment_id: environment.id,
-                    source,
-                },
-            )?;
-        let env_var_ids = env_vars_list
-            .iter()
-            .map(|variable| variable.id)
-            .collect::<Vec<_>>();
-        let variable_links = if env_var_ids.is_empty() {
-            Vec::new()
-        } else {
-            env_var_environments::Entity::find()
-                .filter(env_var_environments::Column::EnvVarId.is_in(env_var_ids))
-                .all(self.db.as_ref())
-                .await
-                .map_err(|source| {
-                    DeploymentEnvResolutionError::EnvironmentVariableBindingsQuery {
-                        project_id: project.id,
-                        environment_id: environment.id,
-                        source,
-                    }
-                })?
-        };
-        let effective_variables = select_effective_environment_variables(
-            env_vars_list,
-            &variable_links,
-            environment.id,
-            environment.is_preview,
-        );
+        // 1. The project's own variables for this environment.
+        let effective_variables =
+            load_effective_environment_variables(self.db.as_ref(), project.id, environment).await?;
 
         for env_var in effective_variables.into_values() {
             let value = if env_var.is_encrypted {
