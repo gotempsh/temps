@@ -638,6 +638,12 @@ impl ExternalServiceManager {
                     "Retry cleanup: failed to remove the data volume of '{}': {}",
                     member.container_name, volumes
                 ),
+                Ok(RemovedContainer::VolumesNotReported) => warn!(
+                    node_id = ?member.node_id,
+                    "Retry cleanup: removed container '{}', but its node's agent is too old to \
+                     report whether a data volume was left; update the agent",
+                    member.container_name
+                ),
                 Ok(RemovedContainer::NoLocalDaemon) => debug!(
                     container_name = %member.container_name,
                     "Retry cleanup: no local Docker daemon in this process; nothing to remove locally"

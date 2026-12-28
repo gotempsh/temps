@@ -52,6 +52,15 @@ pub(crate) enum MemberStepError {
         node_id: i32,
         volumes: String,
     },
+    #[error(
+        "the container '{container_name}' on node {node_id} is gone, but the node's agent is too \
+         old to say whether its data volume is: no new member is given that name until the agent \
+         is updated and has cleared the volume"
+    )]
+    VolumesNotReported {
+        container_name: String,
+        node_id: i32,
+    },
     #[error("the monitor could not be read: {reason}")]
     MonitorUnreadable { reason: String },
     #[error("the monitor reports it as the primary: trigger a failover first")]

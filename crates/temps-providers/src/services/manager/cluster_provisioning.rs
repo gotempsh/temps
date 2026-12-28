@@ -1152,6 +1152,12 @@ impl ExternalServiceManager {
                             );
                         }
                     }
+                    Ok(RemovedContainer::VolumesNotReported) => warn!(
+                        node_id = ?member.node_id,
+                        "Rollback: removed container '{}', but its node's agent is too old to \
+                         report whether a data volume was left; update the agent",
+                        member.container_name
+                    ),
                     // Nothing local to roll back: the member was never
                     // actually created here.
                     Ok(RemovedContainer::NoLocalDaemon) => debug!(

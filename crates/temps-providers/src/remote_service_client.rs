@@ -533,6 +533,76 @@ impl RemoteServiceClient {
             .await
     }
 
+    /// Docker's ID of the container named `container_name` on the node, for an
+    /// `operation` that is to reach that container and none that takes the name
+    /// later. A request the agent rejects, or one for a container it does not
+    /// have, is typed as `operation`'s own rejection: nothing ran.
+    pub(crate) async fn container_id_for(
+        &self,
+        container_name: &str,
+        operation: &ServiceOperation,
+    ) -> Result<String, ExternalServiceError> {
+        let path = format!("/agent/services/{container_name}/status");
+        let url = format!("{}{}", self.agent_url, path);
+        let request = self.client.get(&url).bearer_auth(&self.token);
+        let response =
+            request
+                .send()
+                .await
+                .map_err(|error| ExternalServiceError::InternalError {
+                    reason: format!(
+                        "Failed to reach agent on node {} at {path}: {}",
+                        self.node_name,
+                        error.without_url()
+                    ),
+                })?;
+        let status = response.status();
+        // The whole answer first: one that broke off says nothing. A bad token
+        // is turned away in plain text, outside the agent's envelope.
+        let body = self.read_agent_response(response, &path).await?;
+        let found = self
+            .parse_agent_response(&body, &path)
+            .and_then(|body| self.agent_data::<RemoteServiceStatus>(status, body, &path))
+            .map_err(|error| self.typed_rejection(status, operation, error))?;
+        found
+            .container_id
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| ExternalServiceError::ServiceOperationRejected {
+                node: self.node_name.clone(),
+                operation: operation.name(),
+                status: reqwest::StatusCode::NOT_FOUND.as_u16(),
+                detail: format!("there is no container '{container_name}' on the node"),
+            })
+    }
+
+    /// `error`, which an agent's answer with `status` to a request for
+    /// `operation` became, typed when asking again would get the same answer.
+    fn typed_rejection(
+        &self,
+        status: reqwest::StatusCode,
+        operation: &ServiceOperation,
+        error: ExternalServiceError,
+    ) -> ExternalServiceError {
+        match error {
+            ExternalServiceError::InternalError { reason }
+                if matches!(
+                    status,
+                    reqwest::StatusCode::BAD_REQUEST
+                        | reqwest::StatusCode::UNAUTHORIZED
+                        | reqwest::StatusCode::NOT_FOUND
+                ) =>
+            {
+                ExternalServiceError::ServiceOperationRejected {
+                    node: self.node_name.clone(),
+                    operation: operation.name(),
+                    status: status.as_u16(),
+                    detail: reason,
+                }
+            }
+            error => error,
+        }
+    }
+
     /// Have the node's agent run `operation` in a service container. The
     /// agent builds the command itself (ADR-135 §5); there is no way to send
     /// it one, so an agent without the operation is a typed refusal and never
@@ -642,28 +712,10 @@ impl RemoteServiceClient {
         if status == reqwest::StatusCode::NOT_FOUND && body.is_empty() {
             return Ok(AgentSupport::Unsupported);
         }
-        let answer = self
-            .parse_agent_response(&body, SERVICE_OPERATION_PATH)
-            .and_then(|body| self.agent_data(status, body, SERVICE_OPERATION_PATH));
-        match answer {
-            // Typed, so nobody asks again for the same answer.
-            Err(ExternalServiceError::InternalError { reason })
-                if matches!(
-                    status,
-                    reqwest::StatusCode::BAD_REQUEST
-                        | reqwest::StatusCode::UNAUTHORIZED
-                        | reqwest::StatusCode::NOT_FOUND
-                ) =>
-            {
-                Err(ExternalServiceError::ServiceOperationRejected {
-                    node: self.node_name.clone(),
-                    operation: operation.name(),
-                    status: status.as_u16(),
-                    detail: reason,
-                })
-            }
-            answer => answer.map(AgentSupport::Supported),
-        }
+        self.parse_agent_response(&body, SERVICE_OPERATION_PATH)
+            .and_then(|body| self.agent_data(status, body, SERVICE_OPERATION_PATH))
+            .map(AgentSupport::Supported)
+            .map_err(|error| self.typed_rejection(status, operation, error))
     }
 
     /// Initialize the provider and provision its per-project resource on the

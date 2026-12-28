@@ -32,6 +32,13 @@ use utoipa::ToSchema;
 
 use crate::is_container_missing;
 
+/// The ID to give for a container that is known to be gone while the ID it had
+/// is not: Docker gives this one to none. The removal then touches no container.
+/// It clears the data volume while the name is free, and leaves it alone once
+/// another container has the name.
+pub const GONE_CONTAINER_ID: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
 /// The agent's route that removes a service container by its identity.
 pub const SERVICE_CONTAINER_ROUTE: &str = "/agent/services/{name}/containers/{container_id}";
 

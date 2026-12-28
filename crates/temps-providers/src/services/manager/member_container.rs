@@ -15,13 +15,20 @@
 //! safe is that nothing else takes the name meanwhile: a member's row holds it,
 //! and so does a clean-up's record ([`ExternalServiceManager::next_member_ordinal`],
 //! [`ExternalServiceManager::new_cluster_ordinals`]).
+//!
+//! An agent from before it reported a data volume it could not remove answers
+//! only that the container is gone. The volume may still be there with the old
+//! member's identity, so its name is not free yet: a record keeps it, with
+//! [`GONE_CONTAINER_ID`], until an updated agent has cleared the volume. That
+//! agent is asked by ID, and the older one never again: by then the name may be
+//! another service's.
 
 use temps_entities::orphaned_service_containers;
-use temps_service_protocol::removal::{self, ContainerRemoval};
+use temps_service_protocol::removal::{self, ContainerRemoval, GONE_CONTAINER_ID};
 use tracing::warn;
 
 use super::cluster_members::MemberStepError;
-use crate::remote_service_client::AgentSupport;
+use crate::remote_service_client::{AgentSupport, Removed};
 use crate::services::ExternalServiceManager;
 
 /// What a removal left of a member's container.
@@ -29,8 +36,31 @@ use crate::services::ExternalServiceManager;
 pub(crate) enum RemovedContainer {
     /// Nothing, or the data volumes named here, each with the reason.
     Gone { volumes_left: Option<String> },
+    /// The container is gone. Its node's agent is too old to say whether a data
+    /// volume is left.
+    VolumesNotReported,
     /// The member is on this host, and this process has no Docker daemon.
     NoLocalDaemon,
+}
+
+impl From<Removed> for RemovedContainer {
+    fn from(removed: Removed) -> Self {
+        match removed {
+            Removed::Completely => Self::Gone { volumes_left: None },
+            Removed::KeepingVolumes(volumes) => Self::Gone {
+                volumes_left: Some(volumes),
+            },
+            Removed::VolumesUnchecked => Self::VolumesNotReported,
+        }
+    }
+}
+
+/// What a clean-up found of a recorded container.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum RecordedRemoval {
+    Reported(ContainerRemoval),
+    /// See [`RemovedContainer::VolumesNotReported`].
+    VolumesNotReported,
 }
 
 /// `id`, unless it is empty, as a create that reported none stored it.
@@ -57,7 +87,7 @@ impl ExternalServiceManager {
         let (removed, place) = if let Some(node_id) = node_id {
             let client = self.get_remote_client(node_id).await?;
             let removed = match container_id {
-                None => client.remove_container_by_name(name).await?,
+                None => return Ok(client.remove_container_by_name(name).await?.into()),
                 Some(id) => match client.remove_container_by_id(name, id).await? {
                     AgentSupport::Supported(removed) => removed,
                     AgentSupport::Unsupported => {
@@ -67,7 +97,7 @@ impl ExternalServiceManager {
                             "The node's agent cannot check which container it removes: asking it \
                              by name. Update the node's agent"
                         );
-                        client.remove_container_by_name(name).await?
+                        return Ok(client.remove_container_by_name(name).await?.into());
                     }
                 },
             };
@@ -96,18 +126,32 @@ impl ExternalServiceManager {
     ///
     /// Nobody asked for this one just now and no member holds its name, so
     /// unlike [`Self::remove_container_of_member`] an agent too old to compare
-    /// the ID is not asked by name: the record waits for its update.
+    /// the ID is not asked by name: the record waits for its update. So does one
+    /// of a container that such an agent removed already ([`GONE_CONTAINER_ID`]).
     pub(super) async fn remove_recorded_container(
         &self,
         orphan: &orphaned_service_containers::Model,
-    ) -> Result<ContainerRemoval, MemberStepError> {
+    ) -> Result<RecordedRemoval, MemberStepError> {
         let client = self.get_remote_client(orphan.node_id).await?;
         let name = &orphan.container_name;
         let Some(id) = known(orphan.container_id.as_deref()) else {
-            return Ok(client.remove_container_by_name(name).await?);
+            return Ok(match client.remove_container_by_name(name).await? {
+                Removed::Completely => {
+                    RecordedRemoval::Reported(ContainerRemoval::Removed { volumes_left: None })
+                }
+                Removed::KeepingVolumes(volumes) => {
+                    RecordedRemoval::Reported(ContainerRemoval::Removed {
+                        volumes_left: Some(volumes),
+                    })
+                }
+                Removed::VolumesUnchecked => RecordedRemoval::VolumesNotReported,
+            });
         };
         match client.remove_container_by_id(name, id).await? {
-            AgentSupport::Supported(removed) => Ok(removed),
+            AgentSupport::Supported(removed) => Ok(RecordedRemoval::Reported(removed)),
+            AgentSupport::Unsupported if id == GONE_CONTAINER_ID => {
+                Ok(RecordedRemoval::VolumesNotReported)
+            }
             AgentSupport::Unsupported => Err(MemberStepError::AgentCannotCompare {
                 node: client.node_name().to_string(),
                 container_name: name.clone(),

@@ -288,6 +288,10 @@ async fn settle_refused_drop(
 pub(crate) enum MemberContainer {
     /// Removed, or never there.
     Gone,
+    /// Removed by an agent too old to say whether its data volume is gone too.
+    /// The member is finished, and its name stays reserved until an updated
+    /// agent has cleared the volume.
+    VolumesNotReported,
     /// On a lost node, which cannot be reached: they are removed when the
     /// node comes back.
     Orphaned,
@@ -731,6 +735,18 @@ impl ExternalServiceManager {
             }) => format!(
                 "its container is gone, but its data volume{place} could not be removed: {volumes}"
             ),
+            Ok(RemovedContainer::VolumesNotReported) => {
+                warn!(
+                    service_id = member.service_id,
+                    member_id = member.id,
+                    node_id = ?member.node_id,
+                    container = %name,
+                    "Removed the cluster member's container, but this node's agent is too old to \
+                     report whether a data volume was left; its name is not given to a new member \
+                     until the agent is updated and has cleared the volume"
+                );
+                return MemberContainer::VolumesNotReported;
+            }
             Ok(RemovedContainer::NoLocalDaemon) => {
                 debug!(
                     service_id = member.service_id,

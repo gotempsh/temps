@@ -44,6 +44,7 @@ use crate::externalsvc::postgres_switchover::fence::{
 use crate::externalsvc::postgres_walg_backup::ownership_repair_command;
 use crate::externalsvc::tcp_probe::{connect_probe_script, probe_env, CONNECT_PROBE_TIMEOUT_SECS};
 use crate::externalsvc::worker_data::s3_credentials;
+use crate::remote_service_client::RemoteServiceClient;
 use crate::services::{ExternalServiceError, ExternalServiceManager};
 
 /// Shell test that exits 0 only if every MariaDB physical PITR tool resolves.
@@ -698,6 +699,20 @@ fn enable_archiving_command(username: &str, database: &str) -> Vec<String> {
     ])
 }
 
+/// The command of `operation`, built for a worker's container too: parameters
+/// its agent would refuse are not sent.
+fn built_operation(
+    container: &str,
+    operation: &ServiceOperation,
+) -> Result<ServiceOperationCommand, ExternalServiceError> {
+    service_operation_command(operation).map_err(|source| {
+        ExternalServiceError::InvalidServiceOperation {
+            container: container.to_string(),
+            source,
+        }
+    })
+}
+
 /// What the exit code of [`ServiceOperation::CheckBackupTools`] says. `None`:
 /// nothing, a signal ended it (128 and up) or Docker has no code for it (-1).
 fn tools_installed(exit_code: i64) -> Option<bool> {
@@ -759,14 +774,50 @@ impl ExternalServiceManager {
         container: &str,
         operation: &ServiceOperation,
     ) -> Result<(i64, String, String), ExternalServiceError> {
-        // Built for a worker too: parameters it would refuse are not sent.
-        let built = service_operation_command(operation).map_err(|source| {
-            ExternalServiceError::InvalidServiceOperation {
-                container: container.to_string(),
-                source,
+        let built = built_operation(container, operation)?;
+        let worker = match node_id {
+            Some(node_id) => Some(self.get_remote_client(node_id).await?),
+            None => None,
+        };
+        self.run_built_operation(worker.as_ref(), container, operation, built)
+            .await
+    }
+
+    /// [`Self::run_service_operation`] in the very container that has the name
+    /// `container_name` now, by Docker's ID of it: a request that is held up on
+    /// its way never reaches one that takes the name meanwhile. `confirm` is
+    /// awaited between the look-up and the request, which its error stops.
+    pub(super) async fn run_operation_in_the_container_found(
+        &self,
+        node_id: Option<i32>,
+        container_name: &str,
+        operation: &ServiceOperation,
+        confirm: impl std::future::Future<Output = Result<(), ExternalServiceError>>,
+    ) -> Result<(i64, String, String), ExternalServiceError> {
+        let built = built_operation(container_name, operation)?;
+        let (worker, container_id) = match node_id {
+            Some(node_id) => {
+                let worker = self.get_remote_client(node_id).await?;
+                let id = worker.container_id_for(container_name, operation).await?;
+                (Some(worker), id)
             }
-        })?;
-        let Some(node_id) = node_id else {
+            None => (None, self.local_container_id(container_name).await?),
+        };
+        confirm.await?;
+        self.run_built_operation(worker.as_ref(), &container_id, operation, built)
+            .await
+    }
+
+    /// Run `operation`, whose command here is `built`, in `container` by the
+    /// agent of `worker`, or on this host.
+    async fn run_built_operation(
+        &self,
+        worker: Option<&RemoteServiceClient>,
+        container: &str,
+        operation: &ServiceOperation,
+        built: ServiceOperationCommand,
+    ) -> Result<(i64, String, String), ExternalServiceError> {
+        let Some(worker) = worker else {
             let environment = built.environment_lines();
             let environment = (!environment.is_empty())
                 .then(|| environment.iter().map(String::as_str).collect::<Vec<_>>());
@@ -779,11 +830,7 @@ impl ExternalServiceManager {
                 )
                 .await;
         };
-        let result = self
-            .get_remote_client(node_id)
-            .await?
-            .run_service_operation(container, operation)
-            .await?;
+        let result = worker.run_service_operation(container, operation).await?;
         Ok((result.exit_code, result.stdout, result.stderr))
     }
 

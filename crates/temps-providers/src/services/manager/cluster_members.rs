@@ -834,9 +834,9 @@ impl ExternalServiceManager {
                 service_id,
                 reason: format!(
                     "its {} members do not fit in the cluster's {CLUSTER_PORT_BLOCK_SIZE} member \
-                     numbers: some are still held by members whose containers were left on lost \
-                     nodes. Bring those nodes back so the containers are removed, or remove the \
-                     nodes from Temps, then try again",
+                     numbers: some are still held by removed members whose container or data volume \
+                     may be left on its node. Bring lost nodes back and update the agents of \
+                     older ones so that is cleared, or remove the nodes from Temps, then try again",
                     members.len(),
                 ),
             });
@@ -1518,6 +1518,16 @@ impl ExternalServiceManager {
                 }
                 true
             }
+            Ok(RemovedContainer::VolumesNotReported) => {
+                warn!(
+                    service_id,
+                    node_id = ?plan.spec.node_id,
+                    container = %plan.container_name,
+                    "Removed the container of a deleted cluster member, but its node's agent is \
+                     too old to report whether a data volume was left; update the agent"
+                );
+                true
+            }
             Ok(RemovedContainer::NoLocalDaemon) => false,
             Err(e) => {
                 error!(
@@ -2051,7 +2061,15 @@ impl ExternalServiceManager {
                 None
             }
             MemberContainer::Orphaned => {
-                self.delete_member_recording_its_container(member).await?;
+                let container_id = member.container_id.as_deref();
+                self.delete_member_recording_its_container(member, container_id)
+                    .await?;
+                None
+            }
+            MemberContainer::VolumesNotReported => {
+                let gone = Some(temps_service_protocol::removal::GONE_CONTAINER_ID);
+                self.delete_member_recording_its_container(member, gone)
+                    .await?;
                 None
             }
             MemberContainer::Kept(reason) => Some(reason.clone()),
@@ -2276,7 +2294,10 @@ impl ExternalServiceManager {
     }
 
     /// The id of container `name` on this server.
-    async fn local_container_id(&self, name: &str) -> Result<String, ExternalServiceError> {
+    pub(super) async fn local_container_id(
+        &self,
+        name: &str,
+    ) -> Result<String, ExternalServiceError> {
         let failed = |reason: String| ExternalServiceError::InternalError { reason };
         self.require_docker()?
             .inspect_container(
@@ -2291,11 +2312,15 @@ impl ExternalServiceManager {
 
     /// [`Self::drop_node_from_monitor`], saying whether the monitor listed
     /// `node_name` at all. For the member of an `orphan`, refused once another
-    /// member holds its name: the monitor's container is looked up before that,
-    /// and the drop goes to that very container, so one a restore creates
-    /// meanwhile under the same name is never asked. A restored cluster runs on
-    /// this server, as the one it replaces did; a monitor on a worker is not
-    /// replaced under its name.
+    /// member holds its name.
+    ///
+    /// The drop goes to the monitor's container as it was found right before, by
+    /// its ID. On a worker it may arrive after the removal gave up on it, when a
+    /// Retry has rebuilt the monitor under the same container name with a new
+    /// member under the dropped one's: that one is never asked. Nor is the one a
+    /// restore creates on this server, whose rows are looked up in between. Only
+    /// a plain drop on this server goes by name: its command is started by this
+    /// very call, or not at all.
     pub(super) async fn drop_node_from_monitor_reporting(
         &self,
         service_id: i32,
@@ -2327,28 +2352,35 @@ impl ExternalServiceManager {
                 });
             }
         }
-        let container = match (orphan, monitor.node_id) {
-            (Some(_), None) => self.local_container_id(&monitor.container_name).await?,
-            _ => monitor.container_name.clone(),
-        };
-        self.orphans_name_is_free(orphan).await?;
         let operation = ServiceOperation::DropClusterNode {
             node_name: node_name.to_string(),
             force: mode == MonitorDrop::Force,
         };
-        let (exit_code, stdout, stderr) = self
-            .run_service_operation(monitor.node_id, &container, &operation)
-            .await
-            .map_err(|error| match monitor.node_id {
-                Some(node_id) if !error.answered_without_running() => {
-                    ExternalServiceError::InternalError {
-                        reason: format!(
-                            "Failed to drop node {node_name} via monitor on node {node_id}: {error}"
-                        ),
-                    }
+        let ran = match (orphan, monitor.node_id) {
+            (None, None) => {
+                self.run_service_operation(None, &monitor.container_name, &operation)
+                    .await
+            }
+            _ => {
+                self.run_operation_in_the_container_found(
+                    monitor.node_id,
+                    &monitor.container_name,
+                    &operation,
+                    self.orphans_name_is_free(orphan),
+                )
+                .await
+            }
+        };
+        let (exit_code, stdout, stderr) = ran.map_err(|error| match monitor.node_id {
+            Some(node_id) if !error.answered_without_running() => {
+                ExternalServiceError::InternalError {
+                    reason: format!(
+                        "Failed to drop node {node_name} via monitor on node {node_id}: {error}"
+                    ),
                 }
-                _ => error,
-            })?;
+            }
+            _ => error,
+        })?;
 
         if exit_code != 0 {
             // Common benign cases: node already dropped, name not found.

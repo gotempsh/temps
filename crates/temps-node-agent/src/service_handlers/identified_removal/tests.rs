@@ -354,6 +354,29 @@ async fn a_volume_the_container_did_not_mount_is_kept() {
     assert!(agent.containers().is_empty() && agent.has_volume());
 }
 
+/// Asked for a container that is known to be gone, whose ID is not: the volume
+/// it left is cleared while the name is free. A container that has the name now
+/// keeps its own.
+#[tokio::test]
+async fn what_a_gone_container_left_is_cleared_only_while_its_name_is_free() {
+    let left = Agent::with("left-behind", None).await;
+    assert_eq!(
+        left.outcome(removal::GONE_CONTAINER_ID).await,
+        ContainerRemoval::Absent { volumes_left: None }
+    );
+    assert!(!left.has_volume());
+
+    let taken = Agent::with("left-and-taken", Some(NEW)).await;
+    assert_eq!(
+        taken.outcome(removal::GONE_CONTAINER_ID).await,
+        ContainerRemoval::Replaced {
+            container_id: NEW.to_string()
+        }
+    );
+    assert!(taken.has_volume());
+    assert_eq!(taken.changes(), Vec::<String>::new());
+}
+
 /// Something else was created with the volume: it is never forced.
 #[tokio::test]
 async fn a_volume_in_use_is_named_and_kept() {

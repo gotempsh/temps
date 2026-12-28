@@ -39,6 +39,11 @@ const BUSY: (&str, &str) = (
 );
 const REMOVED_BY_NAME: (&str, &str) = (
     "200 OK",
+    r#"{"success":true,"data":"removed with its data volumes","error":null}"#,
+);
+/// From an agent too old to say whether a data volume is left.
+const REMOVED_UNCHECKED: (&str, &str) = (
+    "200 OK",
     r#"{"success":true,"data":"removed","error":null}"#,
 );
 const BROKEN: (&str, &str) = (
@@ -105,6 +110,22 @@ async fn a_member_is_removed_by_the_id_temps_knows() {
         "{error:?}"
     );
     assert_eq!(replaced.asked(), [BY_ID], "not asked again by name");
+}
+
+/// An agent that only says that the container is gone is not asked again under
+/// the name, and its answer is not taken for one about the data volume.
+#[tokio::test]
+async fn an_older_agents_removal_leaves_the_volume_open() {
+    let worker = TestWorker::answering(|path| match path {
+        BY_NAME => REMOVED_UNCHECKED,
+        _ => NO_ROUTE,
+    })
+    .await;
+    assert_eq!(
+        remove_member(&worker, Some("01d0")).await.unwrap(),
+        RemovedContainer::VolumesNotReported
+    );
+    assert_eq!(worker.asked(), [BY_ID, BY_NAME]);
 }
 
 /// Without an ID there is only the name to ask by, as there always was.
@@ -230,6 +251,137 @@ async fn a_record_without_an_id_is_cleaned_up_by_name() {
     result.expect("closed");
     assert_eq!(worker.asked(), [BY_NAME]);
     assert_eq!(deletes.len(), 1, "{deletes:?}");
+}
+
+/// An older agent removes the container of a record without an ID, and cannot say
+/// whether the volume went too. The record stays and keeps the name reserved. No
+/// later pass asks under the name again, which may be another service's by then:
+/// only an agent that takes an ID is asked, for the volume alone. Once that one
+/// confirms it, or finds the name taken, the record is closed and the name free.
+#[tokio::test]
+async fn a_name_stays_reserved_until_the_agent_can_say_the_volume_is_gone() {
+    use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, IntoActiveModel};
+    use temps_entities::{nodes, orphaned_service_containers::Entity as Records, settings};
+
+    let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            eprintln!("Skipping: Docker unavailable: {error}");
+            return;
+        }
+        Err(error) => panic!("test database setup failed: {error}"),
+    };
+    let db = test_db.db.clone();
+    let manager = mock_service_manager_with_db(db.clone());
+    // Points node 3 at `worker`, as an update of its agent would.
+    let install = |worker: &TestWorker| {
+        let (node, settings) = (worker.node.clone(), worker.settings.clone());
+        let db = db.clone();
+        async move {
+            db.execute_unprepared("DELETE FROM settings").await.unwrap();
+            let settings = settings.into_active_model().reset_all();
+            settings::Entity::insert(settings)
+                .exec(db.as_ref())
+                .await
+                .expect("settings");
+            let node = node.into_active_model().reset_all();
+            match nodes::Entity::find_by_id(3).one(db.as_ref()).await.unwrap() {
+                Some(_) => node.update(db.as_ref()).await.expect("the node"),
+                None => node.insert(db.as_ref()).await.expect("the node"),
+            };
+        }
+    };
+    let record = || async { Records::find().one(db.as_ref()).await.expect("a read") };
+    let next_ordinal = || async {
+        let mut first = service_member_model(1, 1, "replica");
+        first.container_name = "postgres-orders-1".to_string();
+        manager
+            .next_member_ordinal(7, "orders", &[first])
+            .await
+            .expect("an ordinal")
+    };
+    let gone = format!("{BY_NAME}/containers/{GONE_CONTAINER_ID}");
+
+    for confirmed in [ABSENT, REPLACED] {
+        let older = TestWorker::answering(|path| match path {
+            BY_NAME => REMOVED_UNCHECKED,
+            _ => NO_ROUTE,
+        })
+        .await;
+        install(&older).await;
+        orphan(None)
+            .into_active_model()
+            .reset_all()
+            .insert(db.as_ref())
+            .await
+            .expect("a record");
+        for pass in ["removes the container", "finds the agent as old"] {
+            let left = record().await.expect("still recorded");
+            let error = manager
+                .remove_orphaned_container(&left)
+                .await
+                .expect_err(pass);
+            assert!(
+                matches!(error, MemberStepError::VolumesNotReported { .. }),
+                "{pass}: {error:?}"
+            );
+            assert_eq!(next_ordinal().await, 3, "{pass}: the name is reserved");
+        }
+        assert_eq!(older.asked(), [BY_NAME, gone.as_str()]);
+
+        let updated = TestWorker::answering(move |_| confirmed).await;
+        install(&updated).await;
+        let left = record().await.expect("still recorded");
+        manager
+            .remove_orphaned_container(&left)
+            .await
+            .expect("confirmed");
+        assert_eq!(updated.asked(), [gone.as_str()]);
+        assert_eq!(record().await, None);
+        assert_eq!(next_ordinal().await, 2, "the name is free again");
+    }
+}
+
+/// A record without an ID whose container is gone, while the volume is left or
+/// may be: the next pass asks for the volume, and never again under the name.
+#[tokio::test]
+async fn a_volume_that_may_be_left_is_not_asked_for_by_name() {
+    const KEPT: (&str, &str) = (
+        "200 OK",
+        r#"{"success":true,"data":"removed, but data volumes are left: 'postgres-orders-2_data' (in use)","error":null}"#,
+    );
+    for answer in [KEPT, REMOVED_UNCHECKED] {
+        let worker = TestWorker::answering(move |_| answer).await;
+        let nobody = Vec::<temps_entities::service_members::Model>::new;
+        let mock =
+            MockDatabase::new(DatabaseBackend::Postgres).append_query_results([nobody(), nobody()]);
+        let mock = client_reads(mock, &worker).append_exec_results([MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        }]);
+        let db = Arc::new(mock.into_connection());
+        let manager = mock_service_manager_with_db(db.clone());
+        let error = manager
+            .remove_orphaned_container(&orphan(None))
+            .await
+            .expect_err("kept");
+        assert_eq!(
+            matches!(error, MemberStepError::VolumesLeft { .. }),
+            answer == KEPT,
+            "{error:?}"
+        );
+        assert_eq!(worker.asked(), [BY_NAME]);
+        drop(manager);
+        let log = Arc::try_unwrap(db)
+            .expect("database released")
+            .into_transaction_log();
+        let marked = log
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .map(ToString::to_string)
+            .any(|sql| sql.starts_with("UPDATE") && sql.contains(GONE_CONTAINER_ID));
+        assert!(marked, "{answer:?}: {log:?}");
+    }
 }
 
 /// The volume still has to go, a create is running, or the agent failed: the

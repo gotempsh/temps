@@ -23,6 +23,10 @@
 //! the record is closed, since the one it stands for is gone. An agent too old
 //! to compare keeps the record waiting for its update (`member_container`).
 //!
+//! That holds too for a container that is gone while its agent could not say
+//! whether the data volume is (`MemberContainer::VolumesNotReported`): the
+//! record then stands for the volume alone.
+//!
 //! A recorded name also stays reserved until its container is removed: neither
 //! `add_cluster_member` (`next_member_ordinal`) nor a cluster built from
 //! scratch, a Retry included (`new_cluster_ordinals`), gives it to a new
@@ -42,7 +46,7 @@ use sea_orm::{
 };
 use temps_entities::{nodes, orphaned_service_containers, service_members};
 use temps_providers_postgres::cluster_membership::MonitorDrop;
-use temps_service_protocol::removal::ContainerRemoval;
+use temps_service_protocol::removal::{ContainerRemoval, GONE_CONTAINER_ID};
 use tracing::{info, warn};
 
 use super::cluster_lifecycle::{MemberRemovalClaim, RemovalOf};
@@ -50,6 +54,7 @@ use super::cluster_members::{
     confirm_failed_drop, ordinal_in_name, DropSteps, ForcedDrop, MemberDrop, MemberStepError,
     MonitorListing,
 };
+use super::member_container::{known, RecordedRemoval};
 use super::node_loss::{LOST_NODE_RECOVERY_HEARTBEAT_SECS, NODE_STATUS_OFFLINE};
 use crate::services::{ExternalServiceError, ExternalServiceManager, MEMBER_REMOVING_STATUS};
 
@@ -139,7 +144,8 @@ pub(super) async fn drop_orphan(steps: &impl DropSteps) -> Result<(), MemberStep
 impl ExternalServiceManager {
     /// Delete removed `member`'s row and record its container, on a lost
     /// node, in one transaction: the member is finished, and its container
-    /// is removed once the node comes back.
+    /// is removed once the node comes back. `container_id` is Docker's ID of it,
+    /// or [`GONE_CONTAINER_ID`] when only its data volume may be left.
     ///
     /// A container recorded before under the same name on that node is
     /// recorded afresh, with this member's ID even if that is not known. Two
@@ -151,6 +157,7 @@ impl ExternalServiceManager {
     pub(crate) async fn delete_member_recording_its_container(
         &self,
         member: &service_members::Model,
+        container_id: Option<&str>,
     ) -> Result<(), ExternalServiceError> {
         let Some(node_id) = member.node_id else {
             service_members::Entity::delete_by_id(member.id)
@@ -162,7 +169,7 @@ impl ExternalServiceManager {
         orphaned_service_containers::Entity::insert(orphaned_service_containers::ActiveModel {
             node_id: Set(node_id),
             container_name: Set(member.container_name.clone()),
-            container_id: Set(member.container_id.clone()),
+            container_id: Set(container_id.map(str::to_string)),
             service_id: Set(Some(member.service_id)),
             attempts: Set(0),
             last_error: Set(None),
@@ -254,9 +261,9 @@ impl ExternalServiceManager {
     /// removal. A drop also goes to the monitor's container as it was found
     /// before that look-up, by its id: the restore publishes its rows before it
     /// creates its own monitor, so a drop sent while the name was free cannot
-    /// reach that one, which takes the old one's container name. A Retry can
-    /// rebuild a monitor on a worker, where only its name is asked: the two do
-    /// not run on one cluster at once ([`MemberRemovalClaim`]).
+    /// reach that one, which takes the old one's container name. Nor does one
+    /// sent to a worker reach the monitor a Retry builds there later. The two
+    /// never run on one cluster at once either ([`MemberRemovalClaim`]).
     ///
     /// The member may still be registered: with the monitor down, a removal
     /// on a lost node finishes without its answer. A node that is back has
@@ -288,6 +295,16 @@ impl ExternalServiceManager {
             self.remove_recorded_container(orphan),
         )
         .await?;
+        let removed = match removed {
+            RecordedRemoval::Reported(removed) => removed,
+            RecordedRemoval::VolumesNotReported => {
+                self.record_container_gone(orphan).await?;
+                return Err(MemberStepError::VolumesNotReported {
+                    container_name: orphan.container_name.clone(),
+                    node_id: orphan.node_id,
+                });
+            }
+        };
         match removed {
             ContainerRemoval::Removed { volumes_left: None }
             | ContainerRemoval::Absent { volumes_left: None } => {}
@@ -297,11 +314,14 @@ impl ExternalServiceManager {
             | ContainerRemoval::Absent {
                 volumes_left: Some(volumes),
             } => {
+                if known(orphan.container_id.as_deref()).is_none() {
+                    self.record_container_gone(orphan).await?;
+                }
                 return Err(MemberStepError::VolumesLeft {
                     container_name: orphan.container_name.clone(),
                     node_id: orphan.node_id,
                     volumes,
-                })
+                });
             }
             ContainerRemoval::Replaced { container_id } => info!(
                 node_id = orphan.node_id,
@@ -312,6 +332,24 @@ impl ExternalServiceManager {
             ),
         }
         Ok(self.close_record(orphan).await?)
+    }
+
+    /// Have the record of `orphan`, as it was read, stand for the data volume
+    /// alone: its container was removed, so nothing is asked for by name again.
+    async fn record_container_gone(
+        &self,
+        orphan: &orphaned_service_containers::Model,
+    ) -> Result<(), ExternalServiceError> {
+        orphaned_service_containers::Entity::update_many()
+            .col_expr(
+                orphaned_service_containers::Column::ContainerId,
+                Expr::value(GONE_CONTAINER_ID),
+            )
+            .filter(orphaned_service_containers::Column::Id.eq(orphan.id))
+            .filter(orphaned_service_containers::Column::UpdatedAt.eq(orphan.updated_at))
+            .exec(self.db.as_ref())
+            .await?;
+        Ok(())
     }
 
     /// Delete the record of `orphan`, only as it was read: one written afresh
@@ -618,7 +656,7 @@ mod tests {
             );
             let manager = mock_service_manager_with_db(db.clone());
             manager
-                .delete_member_recording_its_container(&member)
+                .delete_member_recording_its_container(&member, member.container_id.as_deref())
                 .await
                 .expect("recorded");
             drop(manager);
@@ -694,7 +732,7 @@ mod tests {
             async move {
                 let row = row.insert(manager.db.as_ref()).await.expect("a member");
                 manager
-                    .delete_member_recording_its_container(&row)
+                    .delete_member_recording_its_container(&row, row.container_id.as_deref())
                     .await
                     .expect("recorded");
             }
@@ -754,7 +792,7 @@ mod tests {
         );
         let manager = mock_service_manager_with_db(db.clone());
         let error = manager
-            .delete_member_recording_its_container(&member)
+            .delete_member_recording_its_container(&member, member.container_id.as_deref())
             .await
             .expect_err("not recorded");
         assert!(error.to_string().contains("reset"), "{error}");

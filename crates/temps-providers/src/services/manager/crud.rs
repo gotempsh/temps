@@ -1678,6 +1678,13 @@ impl ExternalServiceManager {
                         node_id = ?member.node_id,
                         "Failed to remove the data volume of '{}': {}", member.container_name, volumes
                     ),
+                    Ok(RemovedContainer::VolumesNotReported) => warn!(
+                        service_id,
+                        node_id = ?member.node_id,
+                        "Removed container '{}', but its node's agent is too old to report \
+                         whether a data volume was left; update the agent",
+                        member.container_name
+                    ),
                     // There is nothing local to clean up here: that's
                     // expected (control-plane profile), not a failure.
                     Ok(RemovedContainer::NoLocalDaemon) => debug!(
