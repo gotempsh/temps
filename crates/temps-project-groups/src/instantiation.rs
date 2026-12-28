@@ -1582,9 +1582,18 @@ impl InstantiationEngine {
             };
             let service_type = managed_service_type(&database.database_type)?;
             let name = new_database_name(name.as_deref(), &database.database_type, owner);
+            // The step that creates it does not say more about a taken name.
             self.external_services
                 .check_new_service_name(service_type, &name)
-                .await?;
+                .await
+                .map_err(|error| match error {
+                    temps_providers::ExternalServiceError::ServiceNameConflict { name, .. }
+                    | temps_providers::ExternalServiceError::ServiceNameRestoreConflict {
+                        name,
+                        ..
+                    } => InstantiationError::DatabaseNameTaken { name },
+                    error => error.into(),
+                })?;
         }
         Ok(())
     }
@@ -2092,6 +2101,9 @@ impl InstantiationEngine {
         if let PlannedTarget::NewProject { slug: planned, .. } = &mut plan.target {
             planned.clone_from(&slug);
         }
+        // The databases are named after the slug, which may be another one than
+        // when the request was checked.
+        self.check_database_names(plan).await?;
         let group = self
             .groups
             .create_group(CreateProjectGroupRequest {
@@ -4515,6 +4527,7 @@ services:
             assert_eq!(problem.status_code, 409, "{name:?}");
             let detail = problem.body["detail"].as_str().unwrap_or_default();
             assert!(detail.contains(taken), "{detail}");
+            assert!(!detail.contains("used by service"), "{detail}");
         }
 
         // The same plan, stored meanwhile by a request with the same key, has
@@ -4546,21 +4559,69 @@ services:
         let replayed = check().await.expect("a repetition is no conflict");
         assert_eq!(replayed.map(|found| found.id), Some(stored.id));
 
-        // In a project, the database is named after the project. One that
-        // cannot be read does not make it the template's name.
-        let group = temps_entities::project_groups::ActiveModel {
-            name: Set("Shop".to_string()),
-            slug: Set("shop".to_string()),
-            created_at: Set(Utc::now()),
-            updated_at: Set(Utc::now()),
+        // Another project took the planned slug meanwhile, and the name of the
+        // database under the next one is taken: no project is created.
+        for (name, slug) in [("Shop", "shop"), ("Store", "store")] {
+            temps_entities::project_groups::ActiveModel {
+                name: Set(name.to_string()),
+                slug: Set(slug.to_string()),
+                created_at: Set(Utc::now()),
+                updated_at: Set(Utc::now()),
+                ..Default::default()
+            }
+            .insert(conn.as_ref())
+            .await
+            .expect("insert a project");
+        }
+        temps_entities::external_services::ActiveModel {
+            name: Set("store-2-postgres".to_string()),
+            service_type: Set("postgres".to_string()),
+            status: Set("running".to_string()),
+            topology: Set("standalone".to_string()),
             ..Default::default()
         }
         .insert(conn.as_ref())
         .await
-        .expect("insert a project");
+        .expect("insert a service");
+        plan.target = PlannedTarget::NewProject {
+            name: "Store".to_string(),
+            slug: "store".to_string(),
+        };
+        plan.databases = database(None);
+        engine
+            .check_database_names(&plan)
+            .await
+            .expect("store-postgres is free");
+        let operator = temps_entities::users::Entity::find_by_id(1)
+            .one(conn.as_ref())
+            .await
+            .expect("read the user")
+            .expect("the user");
+        let refused = engine
+            .step_project(
+                &mut plan,
+                &AuthContext::new_session(operator, temps_authz::Role::Admin),
+                &RequestOrigin::default(),
+            )
+            .await
+            .expect_err("store-2-postgres is taken");
+        assert!(
+            refused.to_string().contains("'store-2-postgres'"),
+            "{refused}"
+        );
+        assert_eq!(plan.group_id, None);
+
+        // In a project, the database is named after the project. One that
+        // cannot be read does not make it the template's name.
+        let group = temps_entities::project_groups::Entity::find()
+            .filter(temps_entities::project_groups::Column::Slug.eq("shop"))
+            .one(conn.as_ref())
+            .await
+            .expect("read the project")
+            .expect("the project");
         for (group_id, status, says) in [
             (group.id, 409, "'shop-postgres'"),
-            (group.id + 1, 404, "not found"),
+            (group.id + 100, 404, "not found"),
         ] {
             plan.target = PlannedTarget::ExistingProject { group_id };
             plan.group_id = Some(group_id);
