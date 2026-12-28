@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.0-beta.70] - 2026-12-27
+## [0.1.0-beta.70] - 2026-12-28
 
 ### Added
 
@@ -62,6 +62,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deployments:** Record container commands and terminals in the audit log ([#2704](https://github.com/gotempsh/temps/issues/2704))
 - **providers:** Give an environment its own PostgreSQL login ([#2657](https://github.com/gotempsh/temps/issues/2657))
 - **core:** Let a key in HashiCorp Vault also protect a new installation's data keys (`encryption_key` and its backup are still required) ([#2717](https://github.com/gotempsh/temps/issues/2717))
+- **deployments:** Import uploaded images only under Temps' own name ([#2739](https://github.com/gotempsh/temps/issues/2739))
+- **host-policy:** Run managed-service maintenance as typed operations the worker builds itself ([#2643](https://github.com/gotempsh/temps/issues/2643))
+- **deployments:** Remove names from archives of images uploaded to older versions ([#2745](https://github.com/gotempsh/temps/issues/2745))
+- **deployments:** Make image updates wait for rollbacks, pauses and failover recovery ([#2675](https://github.com/gotempsh/temps/issues/2675))
 
 ### Build
 
@@ -223,6 +227,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **release:** Stop the Linux ARM64 binary crashing with SIGILL on Neoverse N1 ([#2742](https://github.com/gotempsh/temps/issues/2742))
 - **ci:** Remove build output that a changed dependency has replaced ([#2743](https://github.com/gotempsh/temps/issues/2743))
 - **deployments:** Keep monitoring a container that is resumed right after a pause ([#2723](https://github.com/gotempsh/temps/issues/2723))
+- **ci-tokens:** Keep a claimed build running when another runner is refused ([#2746](https://github.com/gotempsh/temps/issues/2746))
+- **config:** Record an encryption key only when it opens every stored secret, and let an administrator keep one ([#2741](https://github.com/gotempsh/temps/issues/2741))
+- **web:** List the selected environment's variables on the Variables page ([#2718](https://github.com/gotempsh/temps/issues/2718))
+- **cli:** Keep the /api prefix when Swagger UI adds its trailing slash ([#2734](https://github.com/gotempsh/temps/issues/2734))
+- **backup:** Stream PostgreSQL restores from S3 without staging them on disk ([#2709](https://github.com/gotempsh/temps/issues/2709))
 
 ### Miscellaneous
 
@@ -244,6 +253,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **scenarios:** Give both workers the same image in the runtime health scenario ([#2692](https://github.com/gotempsh/temps/issues/2692))
 - **cli:** Run the whole CLI test suite on every pull request ([#2713](https://github.com/gotempsh/temps/issues/2713))
 - **e2e:** Make the failover scenario cut the primary off instead of stopping it ([#2738](https://github.com/gotempsh/temps/issues/2738))
+- **web:** Find the email field of the new user form by its role ([#2750](https://github.com/gotempsh/temps/issues/2750))
+- **status-page:** Keep the current time from failing the HTTPS port test ([#2751](https://github.com/gotempsh/temps/issues/2751))
 
 ### Security
 
