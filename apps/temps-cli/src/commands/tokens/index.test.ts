@@ -19,11 +19,17 @@ describe('computeExpiryIso', () => {
 })
 
 test('says which token Temps cannot read', () => {
-  expect(tokenStatus({ is_active: true, unreadable: true })).toBe('unreadable')
-  expect(tokenStatus({ is_active: true, unreadable: false })).toBe('active')
+  const now = Date.parse('2026-12-10T12:00:00Z')
+  const status = (token: { is_active: boolean; unreadable?: boolean; expires_at?: string }) =>
+    tokenStatus({ expires_at: null, ...token }, now)
+  expect(status({ is_active: true, unreadable: true })).toBe('unreadable')
+  expect(status({ is_active: true, unreadable: false })).toBe('active')
   // A server of an earlier version says nothing about it.
-  expect(tokenStatus({ is_active: true })).toBe('active')
-  expect(tokenStatus({ is_active: false, unreadable: true })).toBe('inactive')
+  expect(status({ is_active: true })).toBe('active')
+  expect(status({ is_active: false, unreadable: true })).toBe('inactive')
+  // An expired token does not work, whatever else is said about it.
+  expect(status({ is_active: true, unreadable: true, expires_at: '2026-12-10T11:59:00Z' })).toBe('expired')
+  expect(status({ is_active: true, expires_at: '2026-12-10T12:01:00Z' })).toBe('active')
 })
 
 describe('resolveProjectId', () => {

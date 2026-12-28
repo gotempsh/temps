@@ -219,9 +219,15 @@ export function deploymentTokenDeleteConsequences(
 export function injectedTokenTitle(
   token: InjectedTokenState,
   tokens: readonly InjectedTokenState[] = [],
-  listComplete = true
+  listComplete = true,
+  now: number = Date.now()
 ): string {
-  if (token.unreadable) {
+  // The token may have expired since the list was read.
+  if (
+    token.unreadable &&
+    token.is_active &&
+    !deploymentTokenExpired(token, now)
+  ) {
     return 'The token still works for running deployments. Once the encryption key of this installation is settled, the next deploy that would inject it replaces it. Until then such deploys get no TEMPS_API_TOKEN from Temps.'
   }
   const fallback = hasProjectWideFallback(token, tokens, listComplete)

@@ -104,6 +104,13 @@ test('says that deploys get no token while Temps cannot read the stored one', ()
   expect(injectedTokenTitle(token)).toContain(
     'the next deploy that would inject it replaces it'
   )
+  // It expired after the list was read: it does not work any more.
+  const now = Date.parse('2026-12-10T12:00:00Z')
+  const expired = { ...token, expires_at: '2026-12-10T11:59:00Z' }
+  expect(injectedTokenTitle(expired, [], true, now)).not.toContain(
+    'still works'
+  )
+  expect(injectedTokenNote(expired, now)).toContain('Expired')
   // Its owner stopped it: that is why deploys get none.
   expect(injectedTokenNote({ ...token, is_active: false })).toContain(
     'while this is inactive'
