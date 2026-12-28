@@ -76,11 +76,12 @@ Only names are removed, never an image or a container. Deployments, rollbacks an
 
 Administrators see the removed and the kept names under **Monitoring → Server** or with `bunx @temps-sdk/cli server uploaded-image-names`, and the server log has every name with its image ID.
 
-Three limits:
+Four limits:
 
 - **Archives with several images.** Temps records only the image that was deployed. The names of the other images in such an archive stay. `docker image ls` shows them, and `docker image rm <name>` removes one.
 - **An identical image you loaded yourself.** Docker stores identical images once, with all their names. If you loaded or tagged an image by hand that is identical to an uploaded one, and no container was created from your name, that name is removed as well. The image is still there: `docker tag <image ID> <name>` gives the name back, and Temps does not look at a finished server again.
 - **Chosen tags on some workers.** A worker whose Docker stores images differently from the control plane's can have another ID for the same image. If the image there only has a tag you chose, Temps does not recognize it and the tag stays.
+- **Going back with a restored database.** A database from before the upgrade refers to the chosen tags again, and Docker no longer has them. See [Tags of uploaded images after a rollback](#uploaded-image-tags-after-a-rollback).
 
 ---
 
@@ -494,6 +495,12 @@ The example below is for a `deploy.sh` install (database container `temps-timesc
 5. **Start Temps** and [verify](#verify-the-upgrade). Once you are satisfied, drop the set-aside database: `docker exec temps-timescaledb psql -U temps -d postgres -c 'DROP DATABASE temps_before_rollback'`.
 
 If you upgraded without `--pre-migration-backup`, restore the backup you took yourself in step 4 instead.
+
+### Tags of uploaded images after a rollback {{ anchor: true, id: 'uploaded-image-tags-after-a-rollback' }}
+
+This applies when you restore the database and used to choose tags for uploaded images, which was possible up to version 0.1.0-beta.55. Its deployments refer to those tags again, but the newer release has removed them from Docker.
+
+Containers that are running do not need the tag. To redeploy one of these deployments or roll back to it, first give the image its tag back with `docker tag <image ID> <tag>`, on every server that had it. The server log of the newer release has each removed tag with its image ID. So does the `removed` column of `image_name_cleanups` in the upgraded database you kept aside, so look there before you drop it.
 
 ### Single sign-on after a rollback {{ anchor: true, id: 'single-sign-on-after-a-rollback' }}
 
