@@ -21,6 +21,11 @@ const FAILED: (&str, &str) = (
     r#"{"success":false,"data":null,"error":"no answer from the engine"}"#,
 );
 
+/// No other service has the member's container name.
+fn no_other_service() -> Vec<service_members::Model> {
+    Vec::new()
+}
+
 fn failed(reason: &str) -> ExternalServiceError {
     ExternalServiceError::InternalError {
         reason: reason.to_string(),
@@ -546,8 +551,12 @@ impl Cluster {
                 None => mock.append_query_errors([sea_orm::DbErr::Custom("reset".to_string())]),
             };
         }
-        // Whether the member's own node is lost.
-        mock = self.client_reads(mock.append_query_results([node()]));
+        // Whether the member's own node is lost, and whether another service
+        // has its container name.
+        mock = self.client_reads(
+            mock.append_query_results([node()])
+                .append_query_results([no_other_service()]),
+        );
         for write in writes {
             mock = match write {
                 Some(rows_affected) => mock.append_exec_results([MockExecResult {
@@ -664,7 +673,8 @@ impl Cluster {
         };
         let mock = MockDatabase::new(DatabaseBackend::Postgres)
             // No member under the name on that node, looked up twice.
-            .append_query_results([Vec::<service_members::Model>::new(), vec![]]);
+            .append_query_results([Vec::<service_members::Model>::new(), vec![]])
+            .append_query_results([no_other_service()]);
         let db = Arc::new(
             self.client_reads(mock)
                 .append_exec_results([MockExecResult {
@@ -1080,7 +1090,8 @@ async fn a_member_is_stopped_without_removing_it() {
                 },
             )
             .await;
-        let mut mock = MockDatabase::new(DatabaseBackend::Postgres);
+        let mut mock =
+            MockDatabase::new(DatabaseBackend::Postgres).append_query_results([no_other_service()]);
         for _ in 0..2 {
             mock = cluster.client_reads(mock);
         }

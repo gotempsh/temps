@@ -189,6 +189,15 @@ impl ExternalServiceManager {
         // even when concurrent callers choose different service names.
         self.reserve_imported_container(&name_transaction, container_id, container_name)
             .await?;
+        // The names derived from its own are its too: what is done to it by
+        // name must not reach another service.
+        let mut containers = container_names_of(
+            &request.service_type.to_string(),
+            "standalone",
+            &request.name,
+        );
+        containers.push(container_name.to_string());
+        reserve_container_names(&name_transaction, &request.name, containers, None, None).await?;
 
         let _image = container.config.and_then(|c| c.image).ok_or_else(|| {
             ExternalServiceError::InternalError {

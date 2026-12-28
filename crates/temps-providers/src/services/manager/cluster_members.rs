@@ -774,7 +774,8 @@ impl ExternalServiceManager {
     /// pending, whether that member's add succeeds or fails. The reservation
     /// and the member row's deletion commit together, so a concurrent add
     /// sees one or the other. A record an in-place restore released from the
-    /// service (`precreate_cluster_members`) reserves its name all the same.
+    /// service (`precreate_cluster_members`) reserves its name all the same,
+    /// and so does another service that has the name.
     pub(crate) async fn next_member_ordinal(
         &self,
         service_id: i32,
@@ -783,7 +784,7 @@ impl ExternalServiceManager {
     ) -> Result<i32, ExternalServiceError> {
         let used: std::collections::BTreeSet<i32> =
             existing_members.iter().map(|m| m.ordinal).collect();
-        let reserved: HashSet<String> = orphaned_service_containers::Entity::find()
+        let mut reserved: HashSet<String> = orphaned_service_containers::Entity::find()
             .filter(
                 orphaned_service_containers::Column::ServiceId
                     .eq(service_id)
@@ -794,6 +795,15 @@ impl ExternalServiceManager {
             .into_iter()
             .map(|orphan| orphan.container_name)
             .collect();
+        // Another service may have one of the names since before that was
+        // refused. The next ordinal does as well.
+        let names = container_names_of("postgres", "cluster", service_name);
+        reserved.extend(
+            container_name_holders(self.db.as_ref(), &names, Some(service_id), None)
+                .await?
+                .into_iter()
+                .map(|holder| holder.container),
+        );
         Ok(lowest_free_ordinal(&used, &reserved, |ordinal| {
             temps_providers_core::externalsvc::naming::postgres_cluster_member_container_name(
                 service_name,
@@ -2179,7 +2189,17 @@ impl ExternalServiceManager {
             }
         };
         let (mut removal, container) = match (&dropped, lost_node) {
-            (_, Some(lost)) => self.leave_container_on_lost_node(member, lost),
+            (_, Some(lost)) => {
+                match self.others_name_on_same_node(member.into()).await {
+                    // It has none there to come back for.
+                    Ok(Some(_)) => (ClusterMemberRemoval::default(), MemberContainer::Gone),
+                    Ok(None) => self.leave_container_on_lost_node(member, lost),
+                    Err(error) => (
+                        ClusterMemberRemoval::default(),
+                        MemberContainer::Kept(error.to_string()),
+                    ),
+                }
+            }
             (Ok(dropped), None) => {
                 let container = self.remove_member_container(member, dropped).await;
                 (ClusterMemberRemoval::default(), container)

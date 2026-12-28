@@ -27,6 +27,21 @@ pub(super) enum PublishedHostPorts {
     Unknown,
 }
 
+/// Reserve the container names `service` gets as `name`. Resending the name it
+/// has is not a rename: one that shares a container name with another service
+/// since before that was refused stays editable.
+async fn reserve_renamed_containers(
+    txn: &sea_orm::DatabaseTransaction,
+    service: &external_services::Model,
+    name: &str,
+) -> Result<(), ExternalServiceError> {
+    if name == service.name {
+        return Ok(());
+    }
+    let containers = container_names_of(&service.service_type, &service.topology, name);
+    Ok(reserve_container_names(txn, name, containers, Some(service.id), None).await?)
+}
+
 impl ExternalServiceManager {
     /// A service's parameters as the encrypted JSON its `config` column
     /// stores.
@@ -546,9 +561,10 @@ impl ExternalServiceManager {
     /// back before this returns, so callers can go on to Docker work.
     pub(super) async fn ensure_service_name_available(
         &self,
-        service_id: i32,
+        service: &external_services::Model,
         name: &str,
     ) -> Result<(), ExternalServiceError> {
+        let service_id = service.id;
         let txn = begin_bounded_transaction(
             &self.db,
             service_id,
@@ -556,7 +572,11 @@ impl ExternalServiceManager {
             SERVICE_LOCK_TIMEOUT,
         )
         .await?;
-        if let Err(error) = reserve_service_name(&txn, name, Some(service_id)).await {
+        let reserved = async {
+            reserve_service_name(&txn, name, Some(service_id)).await?;
+            reserve_renamed_containers(&txn, service, name).await
+        };
+        if let Err(error) = reserved.await {
             let error = lock_timeout_or_database_error(
                 service_id,
                 "checking the new name of",
@@ -583,6 +603,9 @@ impl ExternalServiceManager {
             .one(txn)
             .await?
             .ok_or(ExternalServiceError::ServiceNotFound { id: service_id })?;
+        if let sea_orm::ActiveValue::Set(name) = &active.name {
+            reserve_renamed_containers(txn, &current, name).await?;
+        }
         let parse =
             |encrypted: &str| -> Result<HashMap<String, serde_json::Value>, ExternalServiceError> {
                 let json = self

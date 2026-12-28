@@ -22,6 +22,7 @@
 
 use super::*;
 use crate::remote_service_client::RemovedData;
+use crate::services::manager::member_ownership::{MemberName, MemberRemains};
 use crate::services::manager::member_watch::MemberContainerState;
 use crate::services::manager::node_loss::LostNode;
 use temps_core::retry::RetryConfig;
@@ -39,6 +40,12 @@ const RELEASE_RETRY: RetryConfig = RetryConfig {
 /// names. What deleting the member's data requires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DroppedFromMonitor(());
+
+#[cfg(test)]
+impl DroppedFromMonitor {
+    /// For a test of what follows the drop.
+    pub(crate) const FOR_TESTS: Self = Self(());
+}
 
 /// Why a member is not known to be dropped from the monitor.
 #[derive(Debug)]
@@ -335,6 +342,7 @@ pub(crate) struct MemberDrop<'a> {
     service: &'a external_services::Model,
     node_id: Option<i32>,
     container_name: &'a str,
+    container_id: Option<&'a str>,
     legacy_name: String,
     /// The record of a member whose row is gone. Nothing then keeps its name
     /// from a cluster restored meanwhile, so it is looked up again before
@@ -353,6 +361,7 @@ impl<'a> MemberDrop<'a> {
             service,
             node_id: member.node_id,
             container_name: &member.container_name,
+            container_id: MemberName::from(member).container_id,
             legacy_name: format!("node-{}", member.ordinal),
             orphan: None,
         }
@@ -375,6 +384,7 @@ impl<'a> MemberDrop<'a> {
             service,
             node_id: Some(orphan.node_id),
             container_name: &orphan.container_name,
+            container_id: None,
             legacy_name,
             orphan: Some(orphan),
         }
@@ -392,6 +402,19 @@ impl DropSteps for MemberDrop<'_> {
 
     async fn stop_container(&self) -> Result<(), MemberStepError> {
         self.manager.orphans_name_is_free(self.orphan).await?;
+        if let Some(orphan) = self.orphan {
+            self.manager.orphans_container_is_its_own(orphan).await?;
+        } else {
+            let name = MemberName {
+                service_id: Some(self.service.id),
+                node_id: self.node_id,
+                container_name: self.container_name,
+                container_id: self.container_id,
+            };
+            if let MemberRemains::NotTheMembers(_) = self.manager.member_remains(name).await? {
+                return Ok(());
+            }
+        }
         let stop = async {
             if let Some(node_id) = self.node_id {
                 self.manager
@@ -703,6 +726,15 @@ impl ExternalServiceManager {
         _dropped: &DroppedFromMonitor,
     ) -> MemberContainer {
         let service_id = member.service_id;
+        let volume_too = match self.member_remains(member.into()).await {
+            Ok(MemberRemains::ContainerAndVolume) => true,
+            Ok(MemberRemains::ContainerOnly(reason)) => {
+                warn!(service_id, member_id = member.id, %reason, "Keeping a volume");
+                false
+            }
+            Ok(MemberRemains::NotTheMembers(_)) => return MemberContainer::Gone,
+            Err(error) => return MemberContainer::Kept(error.to_string()),
+        };
         if let Some(node_id) = member.node_id {
             // Remote: dispatch to the worker's agent, within a bound.
             let removed = within(
@@ -782,6 +814,9 @@ impl ExternalServiceManager {
                 "its container '{}' could not be removed: {}",
                 member.container_name, reason
             ));
+        }
+        if !volume_too {
+            return MemberContainer::Gone;
         }
         let volume_name = format!("{}_data", member.container_name);
         let removed = docker

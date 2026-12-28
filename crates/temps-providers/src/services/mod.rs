@@ -19,6 +19,7 @@ use temps_core::EncryptionService;
 pub(crate) mod cluster_state;
 pub(crate) use cluster_state::FAILOVER_WITHOUT_WRITER;
 mod cluster_topology;
+mod container_names;
 mod engine_selection;
 mod healthcheck_defaults;
 mod manager;
@@ -44,6 +45,8 @@ mod types;
 
 pub use cluster_state::*;
 pub(crate) use cluster_topology::*;
+pub use container_names::reserve_restored_service_containers;
+pub(crate) use container_names::*;
 use engine_selection::{EngineKind, EngineSelection};
 pub use healthcheck_defaults::*;
 pub use manager::in_place_cluster_restore_refusal;

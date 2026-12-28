@@ -4507,16 +4507,25 @@ async fn reserve_restore_service_name(
     name: &str,
     owning_run: Option<i32>,
 ) -> Result<(), RestoreError> {
-    use temps_providers::services::ServiceIdentityReservationError as E;
     temps_providers::services::reserve_service_identity(txn, name, None, owning_run)
         .await
-        .map_err(|error| match error {
-            E::Database(error) => RestoreError::Database(error),
-            E::Registered { .. } | E::Restoring { .. } => RestoreError::ServiceNameConflict {
+        .map_err(|error| restore_name_error(name, error))
+}
+
+fn restore_name_error(
+    name: &str,
+    error: temps_providers::services::ServiceIdentityReservationError,
+) -> RestoreError {
+    use temps_providers::services::ServiceIdentityReservationError as E;
+    match error {
+        E::Database(error) => RestoreError::Database(error),
+        E::Registered { .. } | E::Restoring { .. } | E::ContainerNameTaken { .. } => {
+            RestoreError::ServiceNameConflict {
                 name: name.to_string(),
                 reason: error.to_string(),
-            },
-        })
+            }
+        }
+    }
 }
 
 /// Only a `completed` backup may be restored. `deleting` keeps its own error
@@ -4549,6 +4558,20 @@ async fn lock_and_insert_restore_run(
         &run_active.target_service_name
     {
         reserve_restore_service_name(transaction, name, None).await?;
+        let source = temps_entities::external_services::Entity::find_by_id(target_service_id)
+            .one(transaction)
+            .await?
+            .ok_or(RestoreError::ServiceNotFound {
+                service_id: target_service_id,
+            })?;
+        temps_providers::services::reserve_restored_service_containers(
+            transaction,
+            &source.service_type,
+            name,
+            None,
+        )
+        .await
+        .map_err(|error| restore_name_error(name, error))?;
     }
     if let Some(backup_id) = resolved_backup_id {
         let backup = temps_entities::backups::Entity::find_by_id(backup_id)
@@ -9284,6 +9307,39 @@ mod tests {
         )
         .await
         .expect("new-service restore alongside an in-place one");
+        // Not under a name whose container a cluster's member would have.
+        temps_entities::external_services::ActiveModel {
+            name: Set("archive".to_string()),
+            service_type: Set("postgres".to_string()),
+            status: Set("running".to_string()),
+            topology: Set("cluster".to_string()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("insert a cluster");
+        let error = insert_restore_run(
+            db.as_ref(),
+            new_run(
+                service.id,
+                backup.id,
+                user.id,
+                "new_service",
+                Some("archive-1"),
+            ),
+            Some(backup.id),
+            service.id,
+            false,
+        )
+        .await
+        .expect_err("the cluster has the container name");
+        assert!(
+            matches!(&error, RestoreError::ServiceNameConflict { name, .. } if name == "archive-1"),
+            "{error:?}"
+        );
+        let message = error.to_string();
+        assert!(message.contains("'archive'"), "{message}");
+        assert!(message.contains("Choose another name"), "{message}");
 
         // A destructive restore onto a service that is receiving imported
         // data is refused under the same lock imports take.

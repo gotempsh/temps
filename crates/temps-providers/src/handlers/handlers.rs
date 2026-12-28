@@ -196,6 +196,7 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
         E::ServiceNameConflict { .. }
         | E::ServiceNameRestoreConflict { .. }
         | E::ServiceContainerRestoreConflict { .. }
+        | E::ServiceContainerNameConflict { .. }
         | E::AmbiguousServiceName { .. }
         | E::ServiceResourceConflict { .. }
         | E::ServiceContainerConflict { .. }
@@ -275,6 +276,7 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
         E::ServiceNameConflict { .. }
         | E::ServiceNameRestoreConflict { .. }
         | E::ServiceContainerRestoreConflict { .. }
+        | E::ServiceContainerNameConflict { .. }
         | E::AmbiguousServiceName { .. }
         | E::ServiceResourceConflict { .. }
         | E::ServiceContainerConflict { .. } => Some(
@@ -416,6 +418,7 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         E::ServiceNameConflict { .. }
         | E::ServiceNameRestoreConflict { .. }
         | E::ServiceContainerRestoreConflict { .. }
+        | E::ServiceContainerNameConflict { .. }
         | E::AmbiguousServiceName { .. }
         | E::ServiceResourceConflict { .. }
         | E::ServiceContainerConflict { .. }
@@ -5482,6 +5485,34 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Choose a unique name"));
+    }
+
+    /// The operator reads which service has the name, and what to do.
+    #[test]
+    fn a_taken_container_name_is_a_conflict_that_names_both_services() {
+        use crate::services::{ContainerNameOwner, ServiceIdentityReservationError};
+        let error = crate::services::ExternalServiceError::from(
+            ServiceIdentityReservationError::ContainerNameTaken {
+                name: "orders".to_string(),
+                container: "postgres-orders-1".to_string(),
+                owner: ContainerNameOwner::Service {
+                    id: 7,
+                    name: "orders-1".to_string(),
+                },
+            },
+        );
+        for problem in [
+            external_service_problem(&error, "fallback".to_string()),
+            cluster_operation_problem(&error, "retry cluster"),
+        ] {
+            assert_eq!(problem.status_code, StatusCode::CONFLICT);
+            assert_eq!(problem.body["error_code"], "SERVICE_NAME_CONFLICT");
+            assert_eq!(
+                problem.body["detail"],
+                "Service 'orders' would use the Docker container name 'postgres-orders-1', which \
+                 belongs to service 'orders-1' (id 7). Choose another name."
+            );
+        }
     }
 
     /// Reported: re-pointing an HA cluster's archive source answered 500.

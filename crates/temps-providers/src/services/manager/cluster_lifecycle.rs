@@ -3,6 +3,7 @@
 
 //! Cluster start/stop claims, role reconcilers and cluster retry.
 
+use super::member_ownership::MemberRemains;
 use crate::services::*;
 use chrono::Utc;
 use sea_orm::{
@@ -568,6 +569,7 @@ impl ExternalServiceManager {
         // Before tearing anything down: a member list that cannot fit would
         // only fail again after the leftover members were removed.
         validate_cluster_member_count(&service.name, effective_members.len())?;
+        Self::refuse_taken_member_names(lock, &service, &effective_members).await?;
 
         // Update status to "creating" and clear previous error
         let mut service_update: external_services::ActiveModel = service.into();
@@ -618,6 +620,23 @@ impl ExternalServiceManager {
         lock.commit().await?;
 
         for member in &leftover_members {
+            let volume_too = match self.member_remains(member.into()).await {
+                Ok(MemberRemains::ContainerAndVolume) => true,
+                Ok(MemberRemains::ContainerOnly(reason)) => {
+                    warn!(service_id, member_id = member.id, %reason, "Retry cleanup: keeping a volume");
+                    false
+                }
+                Ok(MemberRemains::NotTheMembers(_)) => continue,
+                Err(error) => {
+                    warn!(
+                        service_id,
+                        member_id = member.id,
+                        %error,
+                        "Retry cleanup: leaving a member's container"
+                    );
+                    continue;
+                }
+            };
             // Try to remove the container (ignore errors — it may not exist)
             if let Some(node_id) = member.node_id {
                 if let Ok(client) = self.get_remote_client(node_id).await {
@@ -640,13 +659,15 @@ impl ExternalServiceManager {
                     .await;
 
                 // Also remove the volume
-                let volume_name = format!("{}_data", member.container_name);
-                let _ = docker
-                    .remove_volume(
-                        &volume_name,
-                        None::<bollard::query_parameters::RemoveVolumeOptions>,
-                    )
-                    .await;
+                if volume_too {
+                    let volume_name = format!("{}_data", member.container_name);
+                    let _ = docker
+                        .remove_volume(
+                            &volume_name,
+                            None::<bollard::query_parameters::RemoveVolumeOptions>,
+                        )
+                        .await;
+                }
             } else {
                 debug!(
                     container_name = %member.container_name,
@@ -1357,6 +1378,20 @@ impl ExternalServiceManager {
         member: &service_members::Model,
         action: ClusterLifecycleAction,
     ) -> Result<(), String> {
+        // A member that never got a container has a name that may be another
+        // service's: there is nothing of it to stop, nor to start.
+        if member.container_id.is_none() {
+            match self.member_remains(member.into()).await {
+                Ok(MemberRemains::NotTheMembers(reason)) => {
+                    return match action {
+                        ClusterLifecycleAction::Stop => Ok(()),
+                        ClusterLifecycleAction::Start => Err(reason),
+                    };
+                }
+                Ok(MemberRemains::ContainerAndVolume | MemberRemains::ContainerOnly(_)) => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        }
         if let Some(node_id) = member.node_id {
             let client = self
                 .get_remote_client(node_id)

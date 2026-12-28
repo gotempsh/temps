@@ -661,6 +661,7 @@ pub fn enable_failure_problem(kind: ManagedServiceKind, error: &ExternalServiceE
         ExternalServiceError::ServiceNameConflict { .. }
         | ExternalServiceError::ServiceNameRestoreConflict { .. }
         | ExternalServiceError::ServiceContainerRestoreConflict { .. }
+        | ExternalServiceError::ServiceContainerNameConflict { .. }
         | ExternalServiceError::ServiceContainerConflict { .. }
         | ExternalServiceError::AmbiguousServiceName { .. }
         | ExternalServiceError::EncryptionKeyDoesNotFit { .. }
@@ -768,6 +769,7 @@ pub fn update_failure_problem(kind: ManagedServiceKind, error: &ExternalServiceE
         | ExternalServiceError::ServiceNameConflict { .. }
         | ExternalServiceError::ServiceNameRestoreConflict { .. }
         | ExternalServiceError::ServiceContainerRestoreConflict { .. }
+        | ExternalServiceError::ServiceContainerNameConflict { .. }
         | ExternalServiceError::ServiceContainerConflict { .. }
         | ExternalServiceError::AmbiguousServiceName { .. }
         | ExternalServiceError::SandboxNamespaceConflict { .. }
