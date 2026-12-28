@@ -408,6 +408,21 @@ impl OtelError {
         }
     }
 
+    /// Whether the same request may succeed a little later, so it is answered
+    /// with 503 rather than 500.
+    ///
+    /// The difference matters to OTLP exporters: they send a batch again after
+    /// a 503, and drop it after a 500. So only a failure that can pass is a
+    /// 503, and only one that leaves nothing stored twice if the batch comes
+    /// again, or that OTLP accepts as a possible duplicate
+    /// ([`StorageErrorKind::is_transient`]).
+    pub fn is_unavailable(&self) -> bool {
+        matches!(
+            self,
+            OtelError::IngestSaturated { .. } | OtelError::StorageMigrating { .. }
+        ) || self.is_transient()
+    }
+
     /// Whether this error is a transient failure that a bounded retry could
     /// plausibly recover from.
     ///

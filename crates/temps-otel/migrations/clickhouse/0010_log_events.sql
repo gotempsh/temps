@@ -14,14 +14,15 @@
 --     completes the row's identity for deduplication (below).
 --
 --   ENGINE = ReplacingMergeTree(_version)
---     A record sent twice has the same key, so re-sending a batch whose
+--     A row written twice has the same key, so repeating an insert whose
 --     outcome is unknown cannot store it twice. record_id is
 --       - the first 16 bytes of the adapter's identity digest, for a record
 --         that has one (Sentry): the same record re-sent, now or later, is
 --         the same row
 --       - otherwise a random id for this delivery plus the record's position
---         in it: the retries of one delivery are the same rows, and two
---         identical log lines sent separately stay two rows
+--         in it: the retries of one insert are the same rows, and two
+--         identical log lines sent separately stay two rows. So does a batch
+--         an exporter sends again
 --     Merges run in the background, so reads deduplicate too (FINAL, or
 --     LIMIT 1 BY record_id on the newest-first page).
 --

@@ -143,6 +143,17 @@ impl From<OtelError> for Problem {
                     .with_title("Metric Alert Rule Not Found")
                     .with_detail(error.to_string())
             }
+            // Also what every read answers while its store cannot be reached.
+            OtelError::Storage { .. } | OtelError::Database(_) if error.is_unavailable() => {
+                // OTLP exporters send the batch again after a 503 and drop it
+                // after a 500. The cause stays in the server log, as below.
+                error!(error = %error, "OTel storage unavailable");
+                problemdetails::new(StatusCode::SERVICE_UNAVAILABLE)
+                    .with_title("OTel Storage Unavailable")
+                    .with_detail(
+                        "The telemetry store is unavailable right now. Try again in a moment.",
+                    )
+            }
             OtelError::Storage { .. }
             | OtelError::Database(_)
             | OtelError::S3 { .. }
@@ -1083,6 +1094,7 @@ async fn do_ingest_logs(
         (status = 413, description = "Storage quota exceeded", body = ProblemDetails),
         (status = 429, description = "Rate limit exceeded", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Ingest is saturated or the telemetry store is unavailable; send the batch again", body = ProblemDetails),
     ),
     security(("api_key" = []))
 )]
@@ -1118,6 +1130,7 @@ pub async fn ingest_metrics(
         (status = 413, description = "Storage quota exceeded", body = ProblemDetails),
         (status = 429, description = "Rate limit exceeded", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Ingest is saturated or the telemetry store is unavailable; send the batch again", body = ProblemDetails),
     ),
     security(("api_key" = []))
 )]
@@ -1154,6 +1167,7 @@ pub async fn ingest_traces(
         (status = 413, description = "Storage quota exceeded", body = ProblemDetails),
         (status = 429, description = "Rate limit exceeded", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Ingest is saturated or the telemetry store is unavailable; send the batch again", body = ProblemDetails),
     ),
     security(("api_key" = []))
 )]
@@ -1205,6 +1219,7 @@ type IngestPathParams = (i32, i32, i32);
         (status = 413, description = "Storage quota exceeded", body = ProblemDetails),
         (status = 429, description = "Rate limit exceeded", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Ingest is saturated or the telemetry store is unavailable; send the batch again", body = ProblemDetails),
     ),
     security(("api_key" = []))
 )]
@@ -1244,6 +1259,7 @@ pub async fn ingest_metrics_by_path(
         (status = 413, description = "Storage quota exceeded", body = ProblemDetails),
         (status = 429, description = "Rate limit exceeded", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Ingest is saturated or the telemetry store is unavailable; send the batch again", body = ProblemDetails),
     ),
     security(("api_key" = []))
 )]
@@ -1283,6 +1299,7 @@ pub async fn ingest_traces_by_path(
         (status = 413, description = "Storage quota exceeded", body = ProblemDetails),
         (status = 429, description = "Rate limit exceeded", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Ingest is saturated or the telemetry store is unavailable; send the batch again", body = ProblemDetails),
     ),
     security(("api_key" = []))
 )]
@@ -1302,6 +1319,9 @@ pub async fn ingest_logs_by_path(
     }
     result
 }
+
+#[cfg(test)]
+mod storage_failure_tests;
 
 #[cfg(test)]
 mod tests {

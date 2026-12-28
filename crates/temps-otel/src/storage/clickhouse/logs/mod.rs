@@ -14,12 +14,14 @@
 //! writing it twice harmless ([`record_ids`]), and there is only one step, so
 //! there is no state a crash can leave half done:
 //!
-//! - the insert failed, or its outcome is unknown: the caller sends the batch
-//!   again, and rows that had arrived are replaced by equal ones
-//! - the insert succeeded and the sender did not hear it: a record with an
-//!   identity is the same row when the sender sends it again, however much
-//!   later. A record without one (plain OTLP) has nothing to recognise it by,
-//!   and is stored again, as it was in PostgreSQL
+//! - an insert failed, or its outcome is unknown: `OtelService` tries again
+//!   under the same delivery id, and rows that had arrived are replaced by
+//!   equal ones
+//! - the sender sends the batch again, because it got no answer or a 503: a
+//!   record with an identity is the same row, however much later. A record
+//!   without one (plain OTLP) has nothing to recognise it by. It is stored
+//!   again if it had arrived the first time, which nobody knows when an
+//!   attempt timed out
 //!
 //! Merges collapse equal rows in the background, so every read collapses them
 //! itself and never shows or counts one twice. The one precondition is that a

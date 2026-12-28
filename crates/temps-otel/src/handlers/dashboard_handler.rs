@@ -122,6 +122,7 @@ pub struct OtelDashboardsResponse {
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Storage unavailable, try again", body = ProblemDetails),
     ),
     security(("bearer_auth" = []))
 )]
@@ -154,6 +155,7 @@ pub async fn list_dashboards(
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Storage unavailable, try again", body = ProblemDetails),
     ),
     security(("bearer_auth" = []))
 )]
@@ -206,6 +208,7 @@ pub async fn create_dashboard(
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 404, description = "Dashboard not found", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Storage unavailable, try again", body = ProblemDetails),
     ),
     security(("bearer_auth" = []))
 )]
@@ -239,6 +242,7 @@ pub async fn get_dashboard(
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 404, description = "Dashboard not found", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Storage unavailable, try again", body = ProblemDetails),
     ),
     security(("bearer_auth" = []))
 )]
@@ -289,6 +293,7 @@ pub async fn update_dashboard(
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 404, description = "Dashboard not found", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Storage unavailable, try again", body = ProblemDetails),
     ),
     security(("bearer_auth" = []))
 )]

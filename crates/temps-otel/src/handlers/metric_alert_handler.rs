@@ -382,6 +382,7 @@ async fn firing_series_entries(state: &OtelAppState, rule_id: i32) -> Vec<Firing
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Storage unavailable, try again", body = ProblemDetails),
     ),
     security(("bearer_auth" = []))
 )]
@@ -424,6 +425,7 @@ pub async fn list_alerts(
         (status = 404, description = "Project not found", body = ProblemDetails),
         (status = 409, description = "Project already holds the maximum number of metric alert rules", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Storage unavailable, try again", body = ProblemDetails),
     ),
     security(("bearer_auth" = []))
 )]
@@ -493,6 +495,7 @@ pub async fn create_alert(
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 404, description = "Alert rule not found", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Storage unavailable, try again", body = ProblemDetails),
     ),
     security(("bearer_auth" = []))
 )]
@@ -529,6 +532,7 @@ pub async fn get_alert(
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 404, description = "Alert rule not found", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Storage unavailable, try again", body = ProblemDetails),
     ),
     security(("bearer_auth" = []))
 )]
@@ -609,6 +613,7 @@ pub async fn update_alert(
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 404, description = "Alert rule not found", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Storage unavailable, try again", body = ProblemDetails),
     ),
     security(("bearer_auth" = []))
 )]
@@ -676,6 +681,7 @@ pub async fn delete_alert(
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails),
+        (status = 503, description = "Storage unavailable, try again", body = ProblemDetails),
     ),
     security(("bearer_auth" = []))
 )]

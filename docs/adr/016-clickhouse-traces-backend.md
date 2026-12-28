@@ -309,24 +309,54 @@ harmless, because both copies have the same key and are collapsed.
 |---|---|---|
 | With an identity (Sentry envelopes with an event ID) | From the identity | The same row, however much later |
 | Without one (plain OTLP), Temps retries its own insert | From one id per received batch, and the position in it | The same row |
-| Without one, the sender sends the batch again | A new one | Stored again, as in PostgreSQL |
+| Without one, the exporter sends the batch again | A new one | Stored again, as in PostgreSQL |
 
-There is one step, so a crash leaves nothing half done: the sender did not get an
-answer and sends the batch again. Merges collapse copies eventually; every read
-collapses them itself (`LIMIT 1 BY` for a page, `FINAL` for counts), so a copy is
-never shown or counted. The timestamp is part of the key, so a repeated record
+These are two different repeats. Temps's own, up to three attempts at one
+insert, never store a record twice, even when an attempt timed out and its
+outcome is unknown. An exporter that sends a plain OTLP batch again starts a new
+delivery, which nothing ties to the first. If an attempt of the first was stored
+without Temps hearing it, the records are stored, shown and counted twice. That
+can happen when the exporter gets no answer, as with PostgreSQL, and also after
+the 503 described below, when one of the attempts timed out, or when only part of
+a batch of more than 10,000 records was stored. OTLP accepts possible duplicates
+in exchange for not losing data, and so does this design: the alternative is to
+drop a batch whenever its outcome is unknown.
+
+There is one step, so a crash leaves nothing half done: rows are stored or they
+are not. Merges collapse rows with the same key eventually; every read collapses
+them itself (`LIMIT 1 BY` for a page, `FINAL` for counts), so such a copy is never
+shown or counted. The timestamp is part of the key, so a repeated record
 must carry the same one; identified records take it from the payload.
 
 For the hour after the switch a sender can repeat a record that PostgreSQL
 stored. Until the last receipt written before the switch has expired, identified
 records are looked up there, read-only, and skipped if present.
 
-A ClickHouse insert that fails is reported to the sender even for plain OTLP,
-and the batch is not archived to S3, where every repeat would add a copy. The
-connections the platform records are, because nobody repeats them; that includes
-the ones refused while a migration runs.
-PostgreSQL ingest drops such a batch after its own retries and answers success;
-that is not extended to a store an operator may be restarting.
+A ClickHouse insert that fails is reported to the sender even for plain OTLP.
+What happens to the batch depends on whether the sender repeats it. OTLP/HTTP
+exporters do after a 503, and must not after a 500:
+
+| Failure | Plain OTLP is answered | Archived to S3 |
+|---|---|---|
+| ClickHouse unreachable, timed out, or failed without a clear cause | 503, sent again | No: every repeat would add a copy |
+| A migration is still running | 503, sent again | No |
+| The rows do not fit the table, or cannot be encoded | 500, not sent again | Yes |
+
+Whoever does not repeat a batch has it archived after any failure: the platform,
+for the connections it records, and Sentry SDKs, whose
+[guidelines](https://develop.sentry.dev/sdk/foundations/transport/) advise
+against sending an event again after an error, 503 included. An exporter stops repeating after a limit
+of its own; what it then drops is lost, as for spans and metrics.
+
+The archive is best effort. It exists only with S3 storage configured, a failed
+upload is only logged, and records without a project (`project_id` 0, the
+connections of a workload that belongs to none) are never archived. Such a record
+is lost when its insert fails.
+
+Spans and metrics are answered by the same rule, and are never archived.
+PostgreSQL ingest of logs drops a failed batch after its own retries, archives it
+and answers success; that is not extended to a store an operator may be
+restarting.
 
 ### Other readers
 
