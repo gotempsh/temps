@@ -100,7 +100,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Test the quiet-logs analyzer
         run: python3 scripts/first-run/test_check_quiet_logs.py
@@ -129,7 +129,7 @@ jobs:
       actions: read
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # find-reusable-binary.py walks main's first-parent history.
           fetch-depth: 20
@@ -147,7 +147,7 @@ jobs:
         id: reuse-download
         if: steps.reuse.outputs.sha == github.sha && steps.reuse.outputs.run-id != ''
         continue-on-error: true
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ steps.reuse.outputs.artifact-name }}
           path: ci-prebuilt
@@ -181,11 +181,11 @@ jobs:
 
       - name: Set up Docker Buildx
         if: steps.binary-source.outputs.reused != 'true'
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Build toolchain image (GHA layer cache, read-only)
         if: steps.binary-source.outputs.reused != 'true'
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           target: toolchain
@@ -197,7 +197,7 @@ jobs:
 
       - name: Restore cargo target dir (musl, fast profile)
         if: steps.binary-source.outputs.reused != 'true'
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ci-build-cache
           key: temps-musl-fast-${{ hashFiles('Cargo.lock', 'Dockerfile') }}
@@ -236,7 +236,7 @@ jobs:
           file ci-prebuilt/temps
 
       - name: Upload temps binary
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: first-run-temps-binary
           path: ci-prebuilt/temps
@@ -271,7 +271,7 @@ jobs:
           sudo docker image prune --all --force
 
       - name: Checkout code
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The suite a release was built with is the one that matches it.
           # Empty (no release tag) is the default: the commit of this run.
@@ -300,13 +300,13 @@ jobs:
 
       - name: Download temps binary
         if: needs.build-binary.result == 'success'
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: first-run-temps-binary
           path: ci-prebuilt
 
       - name: Install Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: latest
           no-cache: ${{ github.ref != 'refs/heads/main' }}
@@ -356,7 +356,7 @@ jobs:
 
       - name: Upload reports and server log
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: first-run-reports
           path: |
@@ -408,16 +408,16 @@ jobs:
       WARN_PER_HOUR: ${{ inputs.warn_per_hour || '12' }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download temps binary
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: first-run-temps-binary
           path: ci-prebuilt
 
       - name: Install Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: latest
           no-cache: ${{ github.ref != 'refs/heads/main' }}
@@ -455,7 +455,7 @@ jobs:
 
       - name: Upload reports and server log
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: quiet-logs-reports
           path: |
