@@ -95,7 +95,7 @@ export function extentLabel(
     case 'this_computer':
       return onServer
         ? 'Reachable on this computer'
-        : 'Reachable on the server only'
+        : 'Reachable on the server only. This computer was not checked'
     default:
       return null
   }
