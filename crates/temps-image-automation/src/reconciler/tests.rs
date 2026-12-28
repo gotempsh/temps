@@ -1285,6 +1285,62 @@ async fn a_scan_does_not_deploy_an_image_that_may_not_run_there() {
     assert_eq!(h.queue.image_jobs().len(), 1);
 }
 
+/// The check is told that a scan chose the image and what the source follows.
+/// Its answer shows on the source like any other refusal.
+#[tokio::test]
+async fn a_source_says_why_what_it_follows_is_not_deployed() {
+    struct NothingFollowed;
+
+    #[async_trait::async_trait]
+    impl temps_core::WorkloadSourceGate for NothingFollowed {
+        async fn check(
+            &self,
+            _: temps_core::WorkloadSourceScope,
+            _: &[temps_core::WorkloadSource],
+        ) -> Result<temps_core::GateDecision, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(temps_core::GateDecision::Allow)
+        }
+
+        async fn check_followed_image(
+            &self,
+            scope: temps_core::WorkloadSourceScope,
+            image: &temps_core::FollowedImage,
+        ) -> Result<temps_core::GateDecision, Box<dyn std::error::Error + Send + Sync>> {
+            assert_eq!(scope.project_id, Some(PROJECT));
+            assert_eq!(scope.environment_id, Some(ENVIRONMENT));
+            assert!(image.reference.ends_with(&digest('a')), "{image:?}");
+            Ok(temps_core::GateDecision::Block {
+                reason: format!("Name a digest instead of following {}", image.follows),
+            })
+        }
+    }
+
+    let Some(test) = database().await else { return };
+    let h = harness_gated_by(
+        test.connection_arc(),
+        ScriptedRegistry::serving("latest", &digest('a')),
+        RecordingQueue::new(),
+        temps_core::WorkloadSources::gated_by(Arc::new(NothingFollowed)),
+    );
+    let source = saved_source(&h.sources).await;
+    let reason = format!(
+        "Name a digest instead of following {}/{}:latest",
+        source.registry_host, source.repository
+    );
+
+    let outcome = h.reconciler.scan(&source).await;
+    assert!(
+        matches!(&outcome, ScanOutcome::Failed { message } if message.contains(&reason)),
+        "{outcome:?}"
+    );
+    assert!(h.queue.image_jobs().is_empty());
+    let stored = reload(&h.db, source.id).await;
+    assert_eq!(stored.last_attempted_digest, None);
+    assert!(stored
+        .last_scan_error
+        .is_some_and(|error| error.contains(&reason)));
+}
+
 /// A source saved while its project could be deployed stays when the project
 /// no longer can. Its scans then fail with that reason whatever the registry
 /// answers, also when it answers what was already deployed or nothing that

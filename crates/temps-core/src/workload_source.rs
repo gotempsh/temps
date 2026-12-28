@@ -13,6 +13,7 @@
 //! that needs the image itself has to look at it on the host that runs it.
 
 use std::fmt;
+use std::future::Future;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -73,6 +74,17 @@ pub enum WorkloadSource {
     UnlistedBaseImages { reason: String },
 }
 
+/// An image nobody named: an image source found it by scanning a registry for
+/// what the reference it follows points to now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FollowedImage {
+    /// The image as Docker will be given it, with the digest the scan found.
+    pub reference: String,
+    /// What the source follows, with the tag the scan selected:
+    /// `registry/repository:tag`.
+    pub follows: String,
+}
+
 /// Who is asking, as far as it is known. A rule of the whole server applies
 /// with neither.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -96,6 +108,19 @@ pub trait WorkloadSourceGate: Send + Sync {
         scope: WorkloadSourceScope,
         sources: &[WorkloadSource],
     ) -> Result<GateDecision, BoxError>;
+
+    /// May an image run that a scan chose, and not a person? Asked after
+    /// [`Self::check`] accepted the image itself, for the deployment the scan
+    /// asks for and for every rollback or promotion of it. An image a person
+    /// named is never asked about here. A gate that does not care who chose an
+    /// image leaves this as it is.
+    async fn check_followed_image(
+        &self,
+        _scope: WorkloadSourceScope,
+        _image: &FollowedImage,
+    ) -> Result<GateDecision, BoxError> {
+        Ok(GateDecision::Allow)
+    }
 }
 
 /// A decision that needs nothing but the question.
@@ -210,7 +235,33 @@ impl WorkloadSources {
         let Some(gate) = self.gate.get().filter(|_| !sources.is_empty()) else {
             return Ok(());
         };
-        let answer = tokio::time::timeout(CHECK_TIMEOUT, gate.check(scope, sources))
+        Self::answer(scope, gate.check(scope, sources), hide).await
+    }
+
+    /// May `image`, which a scan chose, run? [`Self::check`] is asked about
+    /// the image itself first.
+    pub async fn check_followed_image(
+        &self,
+        scope: WorkloadSourceScope,
+        image: &FollowedImage,
+    ) -> Result<(), WorkloadSourceError> {
+        let Some(gate) = self.gate.get() else {
+            return Ok(());
+        };
+        Self::answer(
+            scope,
+            gate.check_followed_image(scope, image),
+            str::to_string,
+        )
+        .await
+    }
+
+    async fn answer(
+        scope: WorkloadSourceScope,
+        question: impl Future<Output = Result<GateDecision, BoxError>>,
+        hide: impl Fn(&str) -> String,
+    ) -> Result<(), WorkloadSourceError> {
+        let answer = tokio::time::timeout(CHECK_TIMEOUT, question)
             .await
             .unwrap_or_else(|_| {
                 Err(format!(
@@ -321,6 +372,60 @@ mod tests {
         assert_eq!(
             Problem::from(refused).status_code,
             StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    /// A gate that says nothing about who chose an image accepts what a scan
+    /// chose; one that does is asked with what the source follows.
+    #[tokio::test]
+    async fn a_gate_may_care_that_a_scan_chose_the_image() {
+        struct NoScans;
+
+        #[async_trait]
+        impl WorkloadSourceGate for NoScans {
+            async fn check(
+                &self,
+                _: WorkloadSourceScope,
+                _: &[WorkloadSource],
+            ) -> Result<GateDecision, BoxError> {
+                Ok(GateDecision::Allow)
+            }
+
+            async fn check_followed_image(
+                &self,
+                scope: WorkloadSourceScope,
+                image: &FollowedImage,
+            ) -> Result<GateDecision, BoxError> {
+                Ok(GateDecision::Block {
+                    reason: format!("{:?} follows {}", scope.environment_id, image.follows),
+                })
+            }
+        }
+
+        let scope = WorkloadSourceScope {
+            project_id: Some(1),
+            environment_id: Some(2),
+        };
+        let image = FollowedImage {
+            reference: "registry.example.com/app@sha256:0".to_string(),
+            follows: "registry.example.com/app:main".to_string(),
+        };
+        for sources in [
+            WorkloadSources::default(),
+            WorkloadSources::gated_by(Arc::new(NoUploads)),
+        ] {
+            sources
+                .check_followed_image(scope, &image)
+                .await
+                .expect("no rule about scans");
+        }
+        let refused = WorkloadSources::gated_by(Arc::new(NoScans))
+            .check_followed_image(scope, &image)
+            .await
+            .expect_err("scans are refused");
+        assert_eq!(
+            refused.to_string(),
+            "Some(2) follows registry.example.com/app:main"
         );
     }
 

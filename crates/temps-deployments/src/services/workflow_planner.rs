@@ -1453,8 +1453,13 @@ impl WorkflowPlanner {
                 .iter()
                 .map(|job| (job.job_type.as_str(), job.job_config.as_ref())),
         );
-        super::deployment_sources::check_deployment(&self.workload_sources, &deployment, &sources)
-            .await?;
+        super::deployment_sources::check_deployment(
+            &self.workload_sources,
+            self.db.as_ref(),
+            &deployment,
+            &sources,
+        )
+        .await?;
 
         debug!(
             "🔧 Creating {} jobs for deployment {}",
@@ -5809,6 +5814,82 @@ mod tests {
                 .all(db.as_ref())
                 .await?;
             assert!(jobs.is_empty(), "case {index}");
+        }
+        Ok(())
+    }
+
+    /// An image a scan chose is refused by a rule about scans, whichever way it
+    /// is deployed; one a person named is not.
+    #[tokio::test]
+    async fn an_image_a_scan_chose_gets_no_job_where_scans_may_not_choose(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::services::services::workload_source_tests::{NothingFollowed, PINNED, TAG};
+        use sea_orm::PaginatorTrait;
+        use temps_entities::source_type::SourceType;
+
+        let test_db = TestDatabase::with_migrations().await?;
+        let db = test_db.connection_arc();
+        let planner = WorkflowPlanner::new(
+            db.clone(),
+            Arc::new(LogService::new(std::env::temp_dir())),
+            create_test_external_service_manager(db.clone()),
+            create_test_config_service(db.clone()),
+            create_test_dsn_service(db.clone()),
+            create_test_encryption_service(),
+        )
+        .with_workload_sources(temps_core::WorkloadSources::gated_by(Arc::new(
+            NothingFollowed,
+        )));
+        let (_, _, first) = create_test_project(db.as_ref(), Preset::Dockerfile).await?;
+        for (slug, context, refused) in [
+            (
+                "scanned",
+                serde_json::json!({"trigger": "image_automation", "image_tag": "main"}),
+                true,
+            ),
+            (
+                "by-hand",
+                serde_json::json!({"trigger": "remote_deploy"}),
+                false,
+            ),
+        ] {
+            let deployment = deployments::ActiveModel {
+                project_id: Set(first.project_id),
+                environment_id: Set(first.environment_id),
+                slug: Set(slug.to_string()),
+                state: Set("pending".to_string()),
+                metadata: Set(Some(deployments::DeploymentMetadata {
+                    external_image_ref: Some(PINNED.to_string()),
+                    deployment_source_type: Some(SourceType::DockerImage),
+                    ..Default::default()
+                })),
+                context_vars: Set(Some(context)),
+                created_at: Set(Utc::now()),
+                updated_at: Set(Utc::now()),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await?;
+            let outcome = planner
+                .create_deployment_jobs(
+                    deployment.id,
+                    temps_core::docker_socket_grant::DeployCaller::Platform,
+                )
+                .await;
+            if !refused {
+                outcome.map_err(|error| format!("{slug}: {error}"))?;
+                continue;
+            }
+            let error = outcome.expect_err("must be refused").to_string();
+            assert!(
+                error.contains(&format!("{PINNED} follows {TAG}")),
+                "{error}"
+            );
+            let jobs = deployment_jobs::Entity::find()
+                .filter(deployment_jobs::Column::DeploymentId.eq(deployment.id))
+                .count(db.as_ref())
+                .await?;
+            assert_eq!(jobs, 0);
         }
         Ok(())
     }

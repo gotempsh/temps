@@ -6,22 +6,33 @@
 //! approval in between), and once more for a Compose stack, whose images are
 //! known only after its file is resolved.
 
+use std::collections::HashSet;
+
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use temps_core::{
-    ImageRole, WorkloadSource, WorkloadSourceError, WorkloadSourceScope, WorkloadSources,
+    FollowedImage, ImageRole, WorkloadSource, WorkloadSourceError, WorkloadSourceScope,
+    WorkloadSources,
 };
+use temps_database::DbConnection;
 use temps_deployer::compose::CheckedComposeConfiguration;
 use temps_entities::deployments;
+
+use super::image_trigger_context::IMAGE_SCAN_TRIGGER;
+use super::services::DeploymentError;
 
 /// `context_vars` key naming the deployment whose running workload this one
 /// moves to another node. Written only by the server.
 pub(crate) const CONTINUES_DEPLOYMENT_KEY: &str = "continues_deployment_id";
+
+/// `context_vars` key naming the deployment a failover brings back.
+const RECOVERY_OF_DEPLOYMENT_KEY: &str = "recovery_of_deployment_id";
 
 /// Whether `deployment` moves what is already running because its node is
 /// drained or lost. Nobody asked for anything new then, and a rule turned on
 /// since must not take the workload down.
 pub(crate) fn moves_running_workload(deployment: &deployments::Model) -> bool {
     deployment.context_vars.as_ref().is_some_and(|context| {
-        [CONTINUES_DEPLOYMENT_KEY, "recovery_of_deployment_id"]
+        [CONTINUES_DEPLOYMENT_KEY, RECOVERY_OF_DEPLOYMENT_KEY]
             .into_iter()
             .any(|key| context.get(key).is_some_and(|id| id.is_i64()))
     })
@@ -62,6 +73,7 @@ fn pulled_image(config: Option<&serde_json::Value>) -> WorkloadSource {
 /// May `deployment` come from `sources`?
 pub(crate) async fn check_deployment(
     gate: &WorkloadSources,
+    db: &DbConnection,
     deployment: &deployments::Model,
     sources: &[WorkloadSource],
 ) -> Result<(), WorkloadSourceError> {
@@ -72,7 +84,120 @@ pub(crate) async fn check_deployment(
         project_id: Some(deployment.project_id),
         environment_id: Some(deployment.environment_id),
     };
-    gate.check(scope, sources).await
+    gate.check(scope, sources).await?;
+    for source in sources {
+        if let WorkloadSource::Image { reference, .. } = source {
+            check_who_chose(gate, db, scope, deployment, reference).await?;
+        }
+    }
+    Ok(())
+}
+
+/// May `reference`, the registry image `deployment` runs, be used in `scope`
+/// as far as it matters whether a person or a scan chose it?
+pub(crate) async fn check_who_chose(
+    gate: &WorkloadSources,
+    db: &DbConnection,
+    scope: WorkloadSourceScope,
+    deployment: &deployments::Model,
+    reference: &str,
+) -> Result<(), WorkloadSourceError> {
+    if !gate.has_gate() {
+        return Ok(());
+    }
+    let follows = followed_reference(db, deployment).await.map_err(|error| {
+        tracing::error!(
+            project_id = deployment.project_id,
+            deployment_id = deployment.id,
+            %error,
+            "Could not tell whether a scan chose the image of a deployment; refusing it"
+        );
+        WorkloadSourceError::CheckFailed {
+            source: Box::new(error),
+        }
+    })?;
+    match follows {
+        Some(follows) => {
+            let image = FollowedImage {
+                reference: reference.to_string(),
+                follows,
+            };
+            gate.check_followed_image(scope, &image).await
+        }
+        None => Ok(()),
+    }
+}
+
+/// What the image source followed whose scan chose the image of `deployment`,
+/// or `None` when a person did. A rollback, a promotion and a move to another
+/// node run an image that was chosen for an earlier deployment, which each of
+/// them names.
+async fn followed_reference(
+    db: &DbConnection,
+    deployment: &deployments::Model,
+) -> Result<Option<String>, DeploymentError> {
+    let mut current = deployment.clone();
+    let mut visited = HashSet::from([current.id]);
+    loop {
+        let context = current.context_vars.as_ref();
+        // What was asked for: `image_name` is written again when it is ready.
+        let requested = current
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.external_image_ref.as_deref())
+            .or(current.image_name.as_deref());
+        if let Some(follows) = scanned_reference(context, requested) {
+            return Ok(Some(follows));
+        }
+        let Some(source_id) = earlier_deployment(context) else {
+            return Ok(None);
+        };
+        if !visited.insert(source_id) {
+            return Err(DeploymentError::AssetOriginCycle {
+                project_id: deployment.project_id,
+                deployment_id: deployment.id,
+                source_deployment_id: source_id,
+            });
+        }
+        current = deployments::Entity::find_by_id(source_id)
+            .filter(deployments::Column::ProjectId.eq(deployment.project_id))
+            .one(db)
+            .await?
+            .ok_or(DeploymentError::AssetOriginNotFound {
+                project_id: deployment.project_id,
+                deployment_id: deployment.id,
+                source_deployment_id: source_id,
+            })?;
+    }
+}
+
+/// The deployment whose image one with this context runs again.
+fn earlier_deployment(context: Option<&serde_json::Value>) -> Option<i32> {
+    [
+        "source_deployment_id",
+        CONTINUES_DEPLOYMENT_KEY,
+        RECOVERY_OF_DEPLOYMENT_KEY,
+    ]
+    .into_iter()
+    .find_map(|key| context?.get(key)?.as_i64())
+    .and_then(|id| i32::try_from(id).ok())
+}
+
+/// `registry/repository:tag` when a scan asked for the deployment with this
+/// context. `image` is what it asked for, `registry/repository@digest`.
+fn scanned_reference(context: Option<&serde_json::Value>, image: Option<&str>) -> Option<String> {
+    let context = context?;
+    if context.get("trigger")?.as_str()? != IMAGE_SCAN_TRIGGER {
+        return None;
+    }
+    let image = image.unwrap_or_default();
+    let repository = image.split_once('@').map_or(image, |(name, _)| name);
+    Some(
+        match context.get("image_tag").and_then(|tag| tag.as_str()) {
+            Some(tag) => format!("{repository}:{tag}"),
+            None => repository.to_string(),
+        },
+    )
 }
 
 /// May every image a checked Compose configuration pulls be used, and may the
@@ -161,6 +286,28 @@ mod tests {
         }
         assert!(planner.contains("job_type: \"PullExternalImageJob\""));
         assert!(sources_of_jobs([("DeployStaticBundleJob", None)]).is_empty());
+    }
+
+    #[test]
+    fn a_scan_is_told_by_what_its_deployment_recorded() {
+        let pinned = Some("registry.example.com:5000/team/app@sha256:0");
+        let scan = json!({"trigger": IMAGE_SCAN_TRIGGER, "image_tag": "v1.4.0"});
+        assert_eq!(
+            scanned_reference(Some(&scan), pinned).as_deref(),
+            Some("registry.example.com:5000/team/app:v1.4.0")
+        );
+        // Still a scan when the tag is not on record.
+        assert_eq!(
+            scanned_reference(Some(&json!({"trigger": IMAGE_SCAN_TRIGGER})), pinned).as_deref(),
+            Some("registry.example.com:5000/team/app")
+        );
+        for by_a_person in [
+            None,
+            Some(json!({})),
+            Some(json!({"trigger": "remote_deploy", "image_tag": "v1.4.0"})),
+        ] {
+            assert_eq!(scanned_reference(by_a_person.as_ref(), pinned), None);
+        }
     }
 
     #[test]

@@ -375,7 +375,11 @@ impl ImageReconciler {
             return Err(error);
         }
         // Released too, so the digest is deployed once it may be.
-        if let Err(error) = self.sources.refuse_disallowed(source, &image_ref).await {
+        if let Err(error) = self
+            .sources
+            .refuse_disallowed(source, &image_ref, &resolved.tag)
+            .await
+        {
             undo("the image may not be deployed there").await;
             return Err(error);
         }

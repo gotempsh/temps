@@ -671,12 +671,17 @@ impl WorkflowExecutionService {
                 .iter()
                 .map(|job| (job.job_type.as_str(), job.job_config.as_ref())),
         );
-        check_deployment(&self.workload_sources, deployment, &sources)
-            .await
-            .map_err(|source| WorkflowExecutionError::SourceRefused {
-                deployment_id: deployment.id,
-                source,
-            })
+        check_deployment(
+            &self.workload_sources,
+            self.db.as_ref(),
+            deployment,
+            &sources,
+        )
+        .await
+        .map_err(|source| WorkflowExecutionError::SourceRefused {
+            deployment_id: deployment.id,
+            source,
+        })
     }
 
     /// Set the audit sink used for deploy-path security events (ADR 045).
@@ -5482,6 +5487,54 @@ pub(crate) mod tests {
             .all(db.as_ref())
             .await?;
         assert!(waiting.is_empty(), "{waiting:?}");
+        Ok(())
+    }
+
+    /// A rule about scans that was turned on after the planning holds too.
+    #[tokio::test]
+    async fn an_image_a_scan_chose_does_not_start_where_scans_may_not_choose(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::services::services::workload_source_tests::{NothingFollowed, PINNED, TAG};
+
+        let test_db = TestDatabase::with_migrations().await?;
+        let db = test_db.connection_arc();
+        let (_project, _environment, deployment) = create_test_data(&db).await?;
+        let id = deployment.id;
+        let mut deployment: deployments::ActiveModel = deployment.into();
+        deployment.metadata = Set(Some(deployments::DeploymentMetadata {
+            external_image_ref: Some(PINNED.to_string()),
+            ..Default::default()
+        }));
+        deployment.context_vars = Set(Some(
+            serde_json::json!({"trigger": "image_automation", "image_tag": "main"}),
+        ));
+        deployment.update(db.as_ref()).await?;
+        deployment_jobs::ActiveModel {
+            deployment_id: Set(id),
+            job_id: Set("pull".to_string()),
+            job_type: Set("PullExternalImageJob".to_string()),
+            name: Set("Pull".to_string()),
+            status: Set(JobStatus::Pending),
+            log_id: Set(format!("deployment-{id}-job-pull")),
+            job_config: Set(Some(serde_json::json!({"image_ref": PINNED}))),
+            execution_order: Set(Some(0)),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await?;
+        let mut service = service_with_docker_handle(db.clone(), disabled_docker_handle()).await?;
+        service.workload_sources = temps_core::WorkloadSources::gated_by(Arc::new(NothingFollowed));
+
+        let error = service
+            .execute_deployment_workflow(id)
+            .await
+            .expect_err("the deployment must not start");
+
+        assert!(
+            matches!(&error, WorkflowExecutionError::SourceRefused { source, .. }
+                if source.to_string().contains(&format!("{PINNED} follows {TAG}"))),
+            "{error:?}"
+        );
         Ok(())
     }
 
