@@ -779,36 +779,51 @@ a new image is set with **Edit** or **Upgrade**). Nothing is stopped, backed up 
 changed. A cluster's backups do not help here either: they only restore into the
 same major version.
 
-To move the data to another major version, as an instance administrator:
+To move to another major version, as an instance administrator:
 
-1. Create a new service that runs the version you want. New clusters run
-   PostgreSQL 18; a standalone service lets you pick the version.
-2. For every project linked to the cluster, write down its database setting (one
-   per environment, one per project, or a custom name) and its variable aliases.
-   Unlinking forgets both.
-3. Stop the apps that write to the cluster. Then copy each database, as the
-   administrator and with the tools of the newer version, into a database of the
-   same name on the new service. `--no-owner --no-acl` leaves out the owners and
-   grants, whose logins the new server does not have. For a database `app`, with
-   each server's administrator URL without a database name:
+1. Create a new service on that version. A standalone service lets you pick it;
+   new clusters run PostgreSQL 18.
+2. For every project linked to the cluster, write down its database setting and
+   its variable aliases. Unlinking forgets them.
+3. Stop the apps, and anything else that writes to the cluster.
+4. Copy each database that `\l` lists, except the templates, to one of the same
+   name. Use the tools of the newer version, and the administrator login of each
+   service. For a database `app`:
 
    ```bash
-   pg_dump --format=custom --no-owner --no-acl --file=app.dump "$CLUSTER_URL/app"
-   createdb --maintenance-db="$NEW_URL/postgres" app
-   pg_restore --no-owner --no-acl --exit-on-error --dbname="$NEW_URL/app" app.dump
+   OLD=postgresql://USER:PASSWORD@CLUSTER_PRIMARY:PORT
+   NEW=postgresql://USER:PASSWORD@NEW_SERVICE:PORT
+
+   psql "$OLD/postgres" -c '\l'
+   createdb --maintenance-db="$NEW/postgres" app
+   pg_dump --format=custom --no-owner --no-acl --file=app.dump "$OLD/app"
+   pg_restore --no-owner --no-acl --exit-on-error --dbname="$NEW/app" app.dump
    ```
 
-   Grant other logins you created yourself their access again.
-4. Unlink the projects from the cluster, then link them to the new service with
-   the settings from step 2. A project can have one PostgreSQL service at a time,
-   and unlinking deletes no data. Only clusters set `POSTGRES_PRIMARY_URL`: on a
-   standalone service, point an alias or an app that reads it to `POSTGRES_URL`.
-5. For a project that has a [PostgreSQL login of its own](/docs/howto/set-up-managed-services#limit-database-access),
-   turn that setting off and on again, so that it takes over the copied
-   databases, and check with **Check databases** that each one is ready.
-6. Redeploy the apps, which gives them the new connection details, and check the
-   data. Starting an existing deployment again would keep the old ones.
-7. Keep the cluster until you no longer need it to go back.
+   Skip `createdb` for a database the new service already has: `postgres`, and
+   the one it was created with. No other command may end with an error. Logins,
+   grants and `ALTER DATABASE … SET` settings are not copied: add those you made
+   yourself again.
+5. Unlink each project from the cluster and link it to the new service with the
+   settings from step 2. Only clusters set `POSTGRES_PRIMARY_URL`: on a standalone
+   service, use `POSTGRES_URL` instead, in aliases too.
+6. Where a project uses a [login of its own](/docs/howto/set-up-managed-services#limit-database-access),
+   turn that setting off, save, turn it on and save again. Do the same for each
+   environment that has its own. This lets the login take over the copied
+   databases.
+7. Check each project before you redeploy it:
+
+   ```bash
+   bunx @temps-sdk/cli projects preview-postgres-login --project my-app
+   ```
+
+   Every database must be `ready`, or `unsupported` on PostgreSQL 15. `new` means
+   that no copy has that name, and the app would start with an empty one.
+   `blocked` comes with its reason, and only stops a project or environment that
+   uses its own login.
+8. Redeploy every environment and check that the apps show their data. Keep the
+   cluster until then: linking it again goes back, without what was written to
+   the new service in the meantime.
 
 <Note>
   Earlier releases accepted a major upgrade of a cluster, and its first step

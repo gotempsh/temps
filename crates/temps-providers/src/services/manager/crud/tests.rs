@@ -101,25 +101,20 @@ fn image_change_db(
 /// changes an image. Both are refused before anything is saved or stopped.
 #[tokio::test]
 async fn an_image_of_another_major_version_is_refused_for_a_cluster() {
-    for (stored, asked) in [
-        (
-            serde_json::json!({"docker_image": "gotempsh/postgres-walg:17-bookworm"}),
-            "18",
-        ),
-        (
-            serde_json::json!({"docker_image": "gotempsh/postgres-walg:18-bookworm"}),
-            "17",
-        ),
-        // Without an image of its own it runs the default one.
-        (serde_json::json!({}), "17"),
+    // The members run PostgreSQL 18, also when an earlier edit stored an image
+    // of another version, or one that names none.
+    for stored in [
+        serde_json::json!({"docker_image": "gotempsh/postgres-walg:18-bookworm"}),
+        serde_json::json!({"docker_image": "gotempsh/postgres-walg:16-bookworm"}),
+        serde_json::json!({"docker_image": "gotempsh/postgres-walg:latest"}),
+        serde_json::json!({}),
     ] {
         let mut cluster = encrypted_service_model(7, stored);
         cluster.topology = "cluster".to_string();
         for by_edit in [true, false] {
             let db = image_change_db(&cluster, by_edit);
             let manager = control_plane_manager_with_db(db.clone());
-            let image = format!("gotempsh/postgres-walg:{asked}-bookworm");
-            let error = change_image(&manager, by_edit, &image)
+            let error = change_image(&manager, by_edit, "gotempsh/postgres-walg:17-bookworm")
                 .await
                 .expect_err("the major version of a cluster stays");
             assert!(
@@ -149,32 +144,29 @@ async fn an_image_of_another_major_version_is_refused_for_a_cluster() {
 /// a standalone service, which has its own checks.
 #[test]
 fn only_a_clusters_major_version_is_held() {
-    let stored = HashMap::from([(
-        "docker_image".to_string(),
-        serde_json::json!("gotempsh/postgres-walg:17-bookworm"),
-    )]);
     for (topology, image, refused) in [
-        ("cluster", "gotempsh/postgres-walg:17.6-bookworm", false),
-        ("cluster", "timescale/timescaledb-ha:pg17", false),
+        ("cluster", "gotempsh/postgres-walg:18.2-bookworm", false),
+        ("cluster", "timescale/timescaledb-ha:pg18", false),
         (
             "cluster",
-            "gotempsh/postgres-walg:17-bookworm@sha256:18aa",
+            "gotempsh/postgres-walg:18-bookworm@sha256:17aa",
             false,
         ),
         // No version to compare, so nothing says that it changes.
         ("cluster", "registry.example:5000/postgres-walg", false),
-        ("cluster", "gotempsh/postgres-walg:18-bookworm", true),
+        ("cluster", "gotempsh/postgres-walg:17-bookworm", true),
         (
             "cluster",
-            "gotempsh/postgres-walg:18-bookworm@sha256:17aa",
+            "gotempsh/postgres-walg:17-bookworm@sha256:18aa",
             true,
         ),
-        ("standalone", "gotempsh/postgres-walg:18-bookworm", false),
+        ("cluster", "gotempsh/postgres-walg:19-bookworm", true),
+        ("standalone", "gotempsh/postgres-walg:17-bookworm", false),
     ] {
         let mut service = encrypted_service_model(7, serde_json::json!({}));
         service.topology = topology.to_string();
         assert_eq!(
-            refuse_cluster_major_change(&service, &stored, image).is_err(),
+            refuse_cluster_major_change(&service, image).is_err(),
             refused,
             "{topology} {image}"
         );
