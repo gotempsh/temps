@@ -35,16 +35,6 @@ use super::workflow_planner::SecretsResolverSlot;
 #[derive(Debug, Error)]
 pub enum DeploymentEnvResolutionError {
     #[error(
-        "Failed to query environment-variable bindings for project {project_id}, environment {environment_id}: {source}"
-    )]
-    EnvironmentVariableBindingsQuery {
-        project_id: i32,
-        environment_id: i32,
-        #[source]
-        source: DbErr,
-    },
-
-    #[error(
         "Failed to query environment variables for project {project_id}, environment {environment_id}: {source}"
     )]
     EnvironmentVariablesQuery {
@@ -385,8 +375,11 @@ pub(super) async fn load_effective_environment_variables(
     project_id: i32,
     environment: &environments::Model,
 ) -> Result<BTreeMap<String, env_vars::Model>, DeploymentEnvResolutionError> {
-    let variables = env_vars::Entity::find()
+    // One query, so a variable is never seen without its links: one deleted
+    // or moved between two reads would look project-wide.
+    let (variables, links): (Vec<_>, Vec<_>) = env_vars::Entity::find()
         .filter(env_vars::Column::ProjectId.eq(project_id))
+        .find_with_related(env_var_environments::Entity)
         .all(db)
         .await
         .map_err(
@@ -395,26 +388,10 @@ pub(super) async fn load_effective_environment_variables(
                 environment_id: environment.id,
                 source,
             },
-        )?;
-    let variable_ids = variables
-        .iter()
-        .map(|variable| variable.id)
-        .collect::<Vec<_>>();
-    let links = if variable_ids.is_empty() {
-        Vec::new()
-    } else {
-        env_var_environments::Entity::find()
-            .filter(env_var_environments::Column::EnvVarId.is_in(variable_ids))
-            .all(db)
-            .await
-            .map_err(
-                |source| DeploymentEnvResolutionError::EnvironmentVariableBindingsQuery {
-                    project_id,
-                    environment_id: environment.id,
-                    source,
-                },
-            )?
-    };
+        )?
+        .into_iter()
+        .unzip();
+    let links = links.into_iter().flatten().collect::<Vec<_>>();
     Ok(select_effective_environment_variables(
         variables,
         &links,
@@ -1057,10 +1034,11 @@ mod tests {
     use super::{
         apply_cron_secret, apply_deployment_owned_variables, apply_managed_service_bindings,
         apply_otel_exporter_headers, apply_secrets_manager_layer, cron_secret,
-        insert_deployment_token, merge_environment_variable_layers,
-        merge_managed_service_environment, otel_exporter_headers, otlp_endpoint,
-        select_effective_environment_variables, without_deployment_token,
-        DeploymentEnvResolutionError, InjectedDeploymentToken, CRON_SECRET_ENV,
+        insert_deployment_token, load_effective_environment_variables,
+        merge_environment_variable_layers, merge_managed_service_environment,
+        otel_exporter_headers, otlp_endpoint, select_effective_environment_variables,
+        without_deployment_token, DeploymentEnvResolutionError, InjectedDeploymentToken,
+        CRON_SECRET_ENV,
     };
     use crate::services::deployment_token_service::{
         DeploymentTokenForDeploy, DeploymentTokenServiceError, IssuedDeploymentToken,
@@ -1318,6 +1296,43 @@ mod tests {
         assert_eq!(selected["SHARED"].value, "production");
         assert_eq!(selected["LEGACY_DIRECT"].value, "legacy");
         assert!(!selected.contains_key("PREVIEW_ONLY"));
+    }
+
+    /// Read in two queries, a staging-only secret deleted between them would
+    /// come back without its link, and so look project-wide.
+    #[tokio::test]
+    async fn variables_and_their_links_are_read_in_one_query() {
+        let now = chrono::Utc::now();
+        let staging_secret = temps_entities::env_vars::Model {
+            id: 1,
+            project_id: 7,
+            environment_id: None,
+            key: "STAGING_SECRET".to_string(),
+            value: "secret".to_string(),
+            created_at: now,
+            updated_at: now,
+            include_in_preview: false,
+            is_encrypted: false,
+            is_secret: true,
+            secret_suggestion_dismissed_at: None,
+        };
+        let staging_link = temps_entities::env_var_environments::Model {
+            id: 1,
+            env_var_id: 1,
+            environment_id: 21,
+            created_at: now,
+        };
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![(staging_secret, staging_link)]])
+            .into_connection();
+        let production = crate::test_utils::environment_row(20, 7, "production");
+
+        let selected = load_effective_environment_variables(&db, 7, &production)
+            .await
+            .expect("one query is enough");
+
+        assert!(selected.is_empty(), "{:?}", selected.keys());
+        assert_eq!(db.into_transaction_log().len(), 1);
     }
 
     #[test]
