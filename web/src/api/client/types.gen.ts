@@ -17585,6 +17585,25 @@ export type EnableWireguardMeshRequest = {
  */
 export type EncryptionKeyResponse = {
     /**
+     * Whether an administrator can keep it although it does not fit. Not when
+     * another key is on record.
+     */
+    can_be_kept: boolean;
+    /**
+     * The fingerprint of the key, which keeping it asks for.
+     */
+    key: string;
+    /**
+     * Some of the places with values nobody can judge: they may not be encrypted
+     * at all, or are outside the database.
+     */
+    not_judged: Array<string>;
+    /**
+     * Whether new secrets are refused: it opens none of those people entered, or
+     * another key was put on record while this server ran.
+     */
+    refuses_secrets: boolean;
+    /**
      * How many of the secrets it was tried on it opened.
      */
     secrets_opened: number;
@@ -17601,6 +17620,12 @@ export type EncryptionKeyResponse = {
      * Where the key is read from: a file, or an environment variable.
      */
     source?: string | null;
+    /**
+     * Whether another key is on record and an operator started the server in
+     * spite of that, with `--start-with-unopened-data-keys`. What is saved is
+     * then encrypted with this key.
+     */
+    started_in_spite_of_the_record: boolean;
     state: EncryptionKeyState;
     /**
      * Some of the columns with secrets it does not open.
@@ -26165,6 +26190,14 @@ export type JourneySession = {
      * UTM source parameter
      */
     utm_source?: string | null;
+};
+
+export type KeepEncryptionKeyRequest = {
+    /**
+     * The fingerprint of the key that was shown (`key`). Another one means that
+     * the server's key changed since.
+     */
+    key: string;
 };
 
 /**
@@ -65168,6 +65201,10 @@ export type VerifyStepUpErrors = {
      */
     403: unknown;
     /**
+     * The stored second factor does not open with the server's encryption key
+     */
+    409: unknown;
+    /**
      * MFA setup required
      */
     428: unknown;
@@ -65238,6 +65275,10 @@ export type VerifyMfaChallengeErrors = {
      * Invalid MFA code
      */
     401: unknown;
+    /**
+     * The stored second factor does not open with the server's encryption key
+     */
+    409: unknown;
     /**
      * Second factor locked after repeated wrong codes
      */
@@ -121452,6 +121493,45 @@ export type GetEncryptionKeyResponses = {
 };
 
 export type GetEncryptionKeyResponse = GetEncryptionKeyResponses[keyof GetEncryptionKeyResponses];
+
+export type KeepEncryptionKeyData = {
+    body: KeepEncryptionKeyRequest;
+    path?: never;
+    query?: never;
+    url: '/settings/encryption-key/keep';
+};
+
+export type KeepEncryptionKeyErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not an instance administrator, or an API key or token instead of a person
+     */
+    403: unknown;
+    /**
+     * The server runs with another key than the one named, a key is on record already, or this one is not in doubt; nothing was changed
+     */
+    409: unknown;
+    /**
+     * A recent second factor is needed
+     */
+    428: unknown;
+    /**
+     * The key could not be recorded; nothing was changed
+     */
+    500: unknown;
+};
+
+export type KeepEncryptionKeyResponses = {
+    /**
+     * The key is on record
+     */
+    200: EncryptionKeyResponse;
+};
+
+export type KeepEncryptionKeyResponse = KeepEncryptionKeyResponses[keyof KeepEncryptionKeyResponses];
 
 export type ListEnrollmentTokensData = {
     body?: never;

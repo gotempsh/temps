@@ -279,3 +279,46 @@ async fn an_unreadable_rule_fails_the_action() {
         .expect_err("an unreadable rule must not read as off");
     assert_eq!(error.action, "create_api_key");
 }
+
+/// Nobody can undo it, so no setting lets a key or a person without a second
+/// factor do it. None is read either: the database here has the session only.
+#[tokio::test]
+async fn keeping_an_encryption_key_needs_a_person_with_a_second_factor() {
+    let ask = |principal: SensitiveActionPrincipal, confirmed| async move {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![super::tests::session(confirmed)]])
+            .into_connection();
+        DefaultSensitiveActionAuthorizer::new(Arc::new(db))
+            .authorize(&SensitiveAction::KeepEncryptionKey, &principal)
+            .await
+            .unwrap()
+    };
+    let minute = chrono::Duration::minutes(1);
+    for principal in every_principal() {
+        let answer = ask(principal.clone(), None).await;
+        match &principal {
+            SensitiveActionPrincipal::UserSession { mfa_enabled, .. } => assert_eq!(
+                answer,
+                SensitiveActionDecision::RequireVerification {
+                    mfa_setup_required: !mfa_enabled,
+                }
+            ),
+            SensitiveActionPrincipal::ApiKey { .. }
+            | SensitiveActionPrincipal::CliToken { .. }
+            | SensitiveActionPrincipal::DeploymentToken { .. }
+            | SensitiveActionPrincipal::Unattended { .. } => assert!(
+                matches!(answer, SensitiveActionDecision::Deny { .. }),
+                "{principal:?}: {answer:?}"
+            ),
+        }
+    }
+    let person = || browser_principal(true);
+    assert_eq!(
+        ask(person(), Some(Utc::now() + minute)).await,
+        SensitiveActionDecision::Allow
+    );
+    assert!(matches!(
+        ask(person(), Some(Utc::now() - minute)).await,
+        SensitiveActionDecision::RequireVerification { .. }
+    ));
+}

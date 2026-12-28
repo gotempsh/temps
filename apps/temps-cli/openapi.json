@@ -36027,6 +36027,29 @@
       "EncryptionKeyResponse": {
         "description": "The encryption key this server runs with. Never the key itself.",
         "properties": {
+          "can_be_kept": {
+            "description": "Whether an administrator can keep it although it does not fit. Not when\nanother key is on record.",
+            "type": "boolean"
+          },
+          "key": {
+            "description": "The fingerprint of the key, which keeping it asks for.",
+            "example": "local:0123456789abcdef",
+            "type": "string"
+          },
+          "not_judged": {
+            "description": "Some of the places with values nobody can judge: they may not be encrypted\nat all, or are outside the database.",
+            "example": [
+              "git_providers.auth_config"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "refuses_secrets": {
+            "description": "Whether new secrets are refused: it opens none of those people entered, or\nanother key was put on record while this server ran.",
+            "type": "boolean"
+          },
           "secrets_opened": {
             "description": "How many of the secrets it was tried on it opened.",
             "format": "int32",
@@ -36053,6 +36076,10 @@
               "null"
             ]
           },
+          "started_in_spite_of_the_record": {
+            "description": "Whether another key is on record and an operator started the server in\nspite of that, with `--start-with-unopened-data-keys`. What is saved is\nthen encrypted with this key.",
+            "type": "boolean"
+          },
           "state": {
             "$ref": "#/components/schemas/EncryptionKeyState"
           },
@@ -36069,9 +36096,14 @@
         },
         "required": [
           "state",
+          "key",
+          "can_be_kept",
+          "refuses_secrets",
+          "started_in_spite_of_the_record",
           "secrets_opened",
           "secrets_tried",
-          "unopened"
+          "unopened",
+          "not_judged"
         ],
         "type": "object"
       },
@@ -54856,6 +54888,20 @@
           "is_bounced",
           "is_engaged",
           "events"
+        ],
+        "type": "object"
+      },
+      "KeepEncryptionKeyRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "description": "The fingerprint of the key that was shown (`key`). Another one means that\nthe server's key changed since.",
+            "example": "local:0123456789abcdef",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key"
         ],
         "type": "object"
       },
@@ -131769,6 +131815,9 @@
           "403": {
             "description": "Browser session required"
           },
+          "409": {
+            "description": "The stored second factor does not open with the server's encryption key"
+          },
           "428": {
             "description": "MFA setup required"
           },
@@ -131848,6 +131897,9 @@
           },
           "401": {
             "description": "Invalid MFA code"
+          },
+          "409": {
+            "description": "The stored second factor does not open with the server's encryption key"
           },
           "429": {
             "description": "Second factor locked after repeated wrong codes"
@@ -222850,6 +222902,58 @@
           }
         ],
         "summary": "Get whether the server runs with the right encryption key.",
+        "tags": [
+          "Settings"
+        ]
+      }
+    },
+    "/settings/encryption-key/keep": {
+      "post": {
+        "description": "For when the original key is lost. The key goes on record as the one of this\ninstallation, and the server saves secrets again. No stored value changes:\nwhat the key does not open has to be entered again. A server with another key\nfile does not start any more. It never replaces a key that is on record.\n\nOnly for an instance administrator who is signed in to the console and\nconfirmed a second factor a moment ago. The audit entry is part of the\ndecision: without one, nothing changes.",
+        "operationId": "keep_encryption_key",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/KeepEncryptionKeyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EncryptionKeyResponse"
+                }
+              }
+            },
+            "description": "The key is on record"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Not an instance administrator, or an API key or token instead of a person"
+          },
+          "409": {
+            "description": "The server runs with another key than the one named, a key is on record already, or this one is not in doubt; nothing was changed"
+          },
+          "428": {
+            "description": "A recent second factor is needed"
+          },
+          "500": {
+            "description": "The key could not be recorded; nothing was changed"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Keep this server's encryption key although it does not fit.",
         "tags": [
           "Settings"
         ]
