@@ -348,6 +348,7 @@ mod tests {
                 container: Some("helper".to_string()),
             }]),
             kept_count: 1,
+            pending: RemovedNames(Vec::new()),
             created_at: now,
             updated_at: now,
         };

@@ -16,8 +16,10 @@
 //! deployments refer to it. On the control plane the image first gets Temps'
 //! own name for the project and environment of each such deployment, and the
 //! deployments refer to that one from then on. The chosen name is then treated
-//! like any other. A deployment that has not finished keeps its name, and the
-//! servers that have it are looked at again.
+//! like any other, but only by the next attempt: a rollback or a promotion that
+//! read the chosen name just before has its own deployment by then. A deployment
+//! that has not finished keeps its name, and the servers that have it are looked
+//! at again.
 //!
 //! A name stays when
 //!
@@ -35,7 +37,8 @@
 //!
 //! What was removed and kept is logged name by name and kept in
 //! `image_name_cleanups` for administrators. A server that could not be
-//! reached, or where something failed, is tried again until it is done.
+//! reached, or where something failed, is tried again until it is done. What a
+//! server is asked to remove is stored first, so a lost answer loses no name.
 //! Nothing here delays or stops the start of the server.
 //!
 //! Two limits, also in the documentation: of an archive with several images
@@ -251,6 +254,9 @@ struct Outcome {
     kept: Vec<KeptName>,
     /// Names to try again, with the reason.
     left: Vec<(String, String)>,
+    /// Names the server was asked to remove and did not answer for. `None`
+    /// leaves what is stored.
+    pending: Option<Vec<RemovedName>>,
 }
 
 /// A deployment that refers to an image by a name.
@@ -403,6 +409,7 @@ impl UploadedImageNamesService {
             }
         };
         let mut all_done = true;
+        let mut freed = HashSet::new();
         // It comes first, and until it is done it can still give an image its
         // own name and with that free a chosen one on the workers.
         let mut control_plane_open = servers
@@ -417,6 +424,7 @@ impl UploadedImageNamesService {
                         host.as_ref(),
                         &in_use,
                         control_plane_open,
+                        &mut freed,
                         &mut outcome,
                     )
                     .await
@@ -501,12 +509,14 @@ impl UploadedImageNamesService {
             .collect())
     }
 
+    /// `freed` has the names deployments were moved away from in this attempt.
     async fn look_at(
         &self,
         server: &ImageNameServer,
         host: &dyn ImageNameHost,
         in_use: &HashMap<String, KeptReason>,
         control_plane_open: bool,
+        freed: &mut HashSet<String>,
         outcome: &mut Outcome,
     ) -> Result<(), UploadedImageNamesError> {
         let failed = |operation| {
@@ -516,6 +526,7 @@ impl UploadedImageNamesService {
                 source,
             }
         };
+        self.settle_pending(server, host, outcome).await?;
         let mut seen: HashSet<String> = HashSet::new();
         let mut after = String::new();
         loop {
@@ -527,18 +538,29 @@ impl UploadedImageNamesService {
             images.retain(|image| seen.insert(image.image_id.clone()));
             let mut recorded = self.recorded(&images).await?;
             if server.node_id == CONTROL_PLANE_NODE_ID
-                && self.use_own_names(&server.name, host, &recorded).await?
+                && self
+                    .use_own_names(&server.name, host, &recorded, freed)
+                    .await?
             {
                 recorded = self.recorded(&images).await?;
             }
             let candidates = self
-                .decide(images, &recorded, in_use, control_plane_open, outcome)
+                .decide(
+                    images,
+                    &recorded,
+                    in_use,
+                    control_plane_open,
+                    freed,
+                    outcome,
+                )
                 .await?;
             for batch in candidates.chunks(MAX_IMAGE_NAMES_BATCH) {
+                self.ask(server.node_id, batch, outcome).await?;
                 let answers = host
                     .remove_names(batch)
                     .await
                     .map_err(failed("remove names of uploaded images"))?;
+                outcome.pending = Some(Vec::new());
                 for (name, answer) in batch.iter().zip(answers) {
                     let ImageName { name, image_id, .. } = name.clone();
                     match answer {
@@ -573,8 +595,94 @@ impl UploadedImageNamesService {
         }
     }
 
+    /// Store the names a server is asked to remove, before it is. With them the
+    /// names this attempt removed already: they are recorded when it ends, which
+    /// a stopped server never gets to.
+    async fn ask(
+        &self,
+        node_id: i32,
+        batch: &[ImageName],
+        outcome: &mut Outcome,
+    ) -> Result<(), UploadedImageNamesError> {
+        let operation = "record what is about to be removed";
+        let batch: Vec<RemovedName> = batch
+            .iter()
+            .map(|name| RemovedName {
+                name: name.name.clone(),
+                image_id: name.image_id.clone(),
+            })
+            .collect();
+        let pending: Vec<&RemovedName> = outcome.removed.iter().chain(&batch).collect();
+        let pending = serde_json::to_value(pending)
+            .map_err(|error| database(operation)(DbErr::Json(error.to_string())))?;
+        self.db
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                r#"
+                INSERT INTO image_name_cleanups (node_id, pending)
+                VALUES ($1, $2)
+                ON CONFLICT (node_id) DO UPDATE SET
+                    pending = EXCLUDED.pending,
+                    updated_at = now()
+                "#,
+                [node_id.into(), pending.into()],
+            ))
+            .await
+            .map_err(database(operation))?;
+        outcome.pending = Some(batch);
+        Ok(())
+    }
+
+    /// Note as removed what an earlier attempt asked for and did not hear about,
+    /// as far as it is gone. What is still there is looked at like any other.
+    async fn settle_pending(
+        &self,
+        server: &ImageNameServer,
+        host: &dyn ImageNameHost,
+        outcome: &mut Outcome,
+    ) -> Result<(), UploadedImageNamesError> {
+        let pending = image_name_cleanups::Entity::find_by_id(server.node_id)
+            .one(self.db.as_ref())
+            .await
+            .map_err(database("read what was about to be removed"))?
+            .map(|row| row.pending.0)
+            .unwrap_or_default();
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<String> = pending
+            .iter()
+            .map(|name| name.image_id.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut there: HashSet<(String, String)> = HashSet::new();
+        for ids in ids.chunks(MAX_IMAGE_NAMES_BATCH) {
+            let images = host.names_of_uploads(ids).await.map_err(|source| {
+                UploadedImageNamesError::Host {
+                    server: server.name.clone(),
+                    operation: "list the names of uploaded images",
+                    source,
+                }
+            })?;
+            for image in images {
+                for name in image.names {
+                    there.insert((image.image_id.clone(), name));
+                }
+            }
+        }
+        outcome.removed.extend(
+            pending
+                .into_iter()
+                .filter(|name| !there.contains(&(name.image_id.clone(), name.name.clone()))),
+        );
+        outcome.pending = Some(Vec::new());
+        Ok(())
+    }
+
     /// Give each uploaded image Temps' own name for the deployments that refer
-    /// to it by another, and let them refer to that one. Whether any did.
+    /// to it by another, and let them refer to that one. Whether any did; the
+    /// names they had are added to `freed`.
     ///
     /// The image has its new name before a deployment refers to it, so both
     /// work at any moment. A deployment that has not finished still works with
@@ -584,6 +692,7 @@ impl UploadedImageNamesService {
         server: &str,
         host: &dyn ImageNameHost,
         recorded: &HashMap<String, Recorded>,
+        freed: &mut HashSet<String>,
     ) -> Result<bool, UploadedImageNamesError> {
         let mut changed = false;
         for (image_id, record) in recorded {
@@ -642,6 +751,7 @@ impl UploadedImageNamesService {
                     .rows_affected();
                 if deployments > 0 {
                     changed = true;
+                    freed.insert(canonical_image_reference(name));
                     info!(
                         project_id,
                         environment_id,
@@ -660,13 +770,15 @@ impl UploadedImageNamesService {
     /// The names that can go. The ones that stay are noted in `outcome`,
     /// except Temps' own. A name an upload was deployed by is noted to be
     /// looked at again as long as its deployments can still get Temps' own
-    /// name: they have not finished, or the control plane is not done.
+    /// name: they have not finished, or the control plane is not done. So is one
+    /// in `freed`: a rollback that read it before can still be about to use it.
     async fn decide(
         &self,
         images: Vec<NamedImage>,
         recorded: &HashMap<String, Recorded>,
         in_use: &HashMap<String, KeptReason>,
         control_plane_open: bool,
+        freed: &HashSet<String>,
         outcome: &mut Outcome,
     ) -> Result<Vec<ImageName>, UploadedImageNamesError> {
         let nothing = Recorded::default();
@@ -694,6 +806,10 @@ impl UploadedImageNamesService {
                     if let Some(reason) = waits_for {
                         outcome.left.push((name.clone(), reason.to_string()));
                     }
+                    Some(KeptReason::Deployment)
+                } else if freed.contains(&canonical) {
+                    let reason = "its deployments were given Temps' own name just now";
+                    outcome.left.push((name.clone(), reason.to_string()));
                     Some(KeptReason::Deployment)
                 } else if record.has_plugin_claim() {
                     Some(KeptReason::Plugin)
@@ -968,14 +1084,21 @@ impl UploadedImageNamesService {
         let json = |value: Result<serde_json::Value, serde_json::Error>| {
             value.map_err(|error| database(operation)(DbErr::Json(error.to_string())))
         };
+        let pending = outcome
+            .pending
+            .as_ref()
+            .map(|names| json(serde_json::to_value(names)))
+            .transpose()?;
         let count = |names: usize| i32::try_from(names).unwrap_or(i32::MAX);
         self.db
             .execute(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 r#"
                 INSERT INTO image_name_cleanups AS done
-                    (node_id, completed_at, last_error, removed, removed_count, kept, kept_count)
-                VALUES ($1, CASE WHEN $2::text IS NULL THEN now() END, $2, $3, $4, $5, $6)
+                    (node_id, completed_at, last_error, removed, removed_count, kept, kept_count,
+                     pending)
+                VALUES ($1, CASE WHEN $2::text IS NULL THEN now() END, $2, $3, $4, $5, $6,
+                        COALESCE($8::jsonb, '[]'::jsonb))
                 ON CONFLICT (node_id) DO UPDATE SET
                     completed_at = EXCLUDED.completed_at,
                     last_error = EXCLUDED.last_error,
@@ -985,6 +1108,7 @@ impl UploadedImageNamesService {
                     removed_count = done.removed_count + EXCLUDED.removed_count,
                     kept = EXCLUDED.kept,
                     kept_count = EXCLUDED.kept_count,
+                    pending = COALESCE($8::jsonb, done.pending),
                     updated_at = now()
                 "#,
                 [
@@ -995,6 +1119,7 @@ impl UploadedImageNamesService {
                     json(serde_json::to_value(KeptNames(kept)))?.into(),
                     count(outcome.kept.len()).into(),
                     format!("$[0 to {}]", MAX_STORED_NAMES - 1).into(),
+                    pending.into(),
                 ],
             ))
             .await

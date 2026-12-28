@@ -27,6 +27,10 @@ pub struct Model {
     #[sea_orm(column_type = "JsonBinary")]
     pub kept: KeptNames,
     pub kept_count: i32,
+    /// Names the server was asked to remove without an answer that is recorded.
+    /// The next attempt looks which of them are gone.
+    #[sea_orm(column_type = "JsonBinary")]
+    pub pending: RemovedNames,
     pub created_at: DBDateTime,
     pub updated_at: DBDateTime,
 }

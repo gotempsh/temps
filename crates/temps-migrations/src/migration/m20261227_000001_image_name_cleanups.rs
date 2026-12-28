@@ -30,6 +30,7 @@ impl MigrationTrait for Migration {
                      removed_count integer NOT NULL DEFAULT 0,
                      kept jsonb NOT NULL DEFAULT '[]'::jsonb,
                      kept_count integer NOT NULL DEFAULT 0,
+                     pending jsonb NOT NULL DEFAULT '[]'::jsonb,
                      created_at timestamptz NOT NULL DEFAULT now(),
                      updated_at timestamptz NOT NULL DEFAULT now()
                  )",

@@ -65,7 +65,7 @@ single file from the repository fails to deploy.
 
 An uploaded image has one name in Docker, the one Temps gives it (`temps.internal/...`). Images uploaded to an older version can also carry the names that were in their archive. After the upgrade, Temps looks once at each server, the control plane and every worker, and removes those names from the images it has recorded as uploaded. This runs in the background, about a minute after the start. A server that cannot be reached or where something fails is tried again until it is done.
 
-Up to version 0.1.0-beta.55 an upload could also be stored under a tag you chose. Such an image gets a name from Temps that belongs to its project and environment, its deployments refer to that name from then on, and the chosen tag is removed. The deployment's image is shown under the new name.
+Up to version 0.1.0-beta.55 an upload could also be stored under a tag you chose. Such an image gets a name from Temps that belongs to its project and environment, its deployments refer to that name from then on, and the chosen tag is removed at the next look, about ten minutes later. The deployment's image is shown under the new name.
 
 Only names are removed, never an image or a container. Deployments, rollbacks and running containers keep working. A name stays when something may use it:
 

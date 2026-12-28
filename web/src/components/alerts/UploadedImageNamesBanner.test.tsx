@@ -8,7 +8,11 @@ import type { ReactNode } from 'react'
 import { MemoryRouter } from 'react-router'
 import { listUploadedImageNamesQueryKey } from '@/api/client/@tanstack/react-query.gen'
 import { client as apiClient } from '@/api/client/client.gen'
-import type { ServerImageNamesResponse } from '@/api/client/types.gen'
+import type {
+  DockerDiskUsage,
+  DockerDiskUsageCategory,
+  ServerImageNamesResponse,
+} from '@/api/client/types.gen'
 import { ServerMonitoring } from '@/components/monitoring/ServerMonitoring'
 import { UploadedImageNamesCard } from '@/components/monitoring/UploadedImageNamesCard'
 import { AuthContext } from '@/contexts/AuthContext-shared'
@@ -52,6 +56,22 @@ const away: ServerImageNamesResponse = {
   removed: [],
   kept_count: 0,
   kept: [],
+}
+
+const nothing: DockerDiskUsageCategory = {
+  active_count: 0,
+  reclaimable_bytes: 0,
+  size_bytes: 0,
+  total_count: 0,
+}
+
+const diskUsage: DockerDiskUsage = {
+  build_cache: nothing,
+  collected_at: '2026-12-27T12:00:00Z',
+  containers: nothing,
+  images: nothing,
+  total_bytes: 0,
+  volumes: nothing,
 }
 
 function show(
@@ -190,14 +210,15 @@ test('the server page lists the names also without a metrics store', async () =>
     const { pathname } = new URL(
       input instanceof Request ? input.url : String(input)
     )
-    const metrics = pathname.includes('/metrics')
-    return new Response(
-      JSON.stringify(metrics ? { title: 'Metrics unavailable' } : []),
-      {
-        status: metrics ? 503 : 200,
+    const answer = (status: number, body: unknown) =>
+      new Response(JSON.stringify(body), {
+        status,
         headers: { 'content-type': 'application/json' },
-      }
-    )
+      })
+    if (pathname.includes('/metrics')) {
+      return answer(503, { title: 'Metrics unavailable' })
+    }
+    return answer(200, pathname.endsWith('/docker-disk-usage') ? diskUsage : [])
   }) as typeof fetch
   const view = show(<ServerMonitoring />, [done])
   await view.findByText('Metric collection is not set up')

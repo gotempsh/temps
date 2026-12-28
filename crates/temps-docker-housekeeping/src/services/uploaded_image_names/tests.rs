@@ -32,6 +32,16 @@ struct Daemon {
     refused: Mutex<HashSet<String>>,
     /// Docker gives no names now.
     unnamed: Mutex<bool>,
+    /// The connection is lost once the names are removed, before the answer.
+    loses_answers: Mutex<bool>,
+    /// The images cannot be listed now.
+    unlisted: Mutex<bool>,
+}
+
+fn unreachable_docker() -> ImageNameHostError {
+    ImageNameHostError::Offline {
+        node: "Docker".to_string(),
+    }
 }
 
 impl Daemon {
@@ -63,6 +73,9 @@ impl ImageNameHost for Daemon {
         &self,
         image_ids: &[String],
     ) -> Result<Vec<NamedImage>, ImageNameHostError> {
+        if *self.unlisted.lock().unwrap() {
+            return Err(unreachable_docker());
+        }
         let images = self.images.lock().unwrap();
         Ok(images
             .iter()
@@ -81,9 +94,7 @@ impl ImageNameHost for Daemon {
         environment_id: i32,
     ) -> Result<String, ImageNameHostError> {
         if *self.unnamed.lock().unwrap() {
-            return Err(ImageNameHostError::Offline {
-                node: "Docker".to_string(),
-            });
+            return Err(unreachable_docker());
         }
         let name = own_name(image_id, project_id, environment_id);
         let mut images = self.images.lock().unwrap();
@@ -101,7 +112,7 @@ impl ImageNameHost for Daemon {
     ) -> Result<Vec<NameRemoval>, ImageNameHostError> {
         let mut images = self.images.lock().unwrap();
         let refused = self.refused.lock().unwrap();
-        Ok(names
+        let answers = names
             .iter()
             .map(|name| {
                 if let Some(container) = self.used.get(&name.name) {
@@ -121,7 +132,11 @@ impl ImageNameHost for Daemon {
                 }
                 NameRemoval::Removed
             })
-            .collect())
+            .collect();
+        if *self.loses_answers.lock().unwrap() {
+            return Err(unreachable_docker());
+        }
+        Ok(answers)
     }
 }
 
@@ -441,6 +456,12 @@ async fn an_uploaded_image_keeps_only_names_in_use() -> TestResult {
     });
     let service = setup.service(&daemon);
 
+    // The chosen names go once nothing can have read them just before.
+    assert!(!service.look_at_servers().await?);
+    assert_eq!(
+        daemon.names("sha256:bb"),
+        ["shop/web:3".to_string(), setup.own_name("sha256:bb")]
+    );
     assert!(service.look_at_servers().await?);
 
     assert_eq!(
@@ -533,6 +554,7 @@ async fn the_images_of_other_projects_keep_their_names() -> TestResult {
     ]));
 
     let service = setup.service(&daemon);
+    assert!(!service.look_at_servers().await?);
     assert!(service.look_at_servers().await?);
 
     let mine = setup.own_name("sha256:aa");
@@ -590,6 +612,7 @@ async fn an_unfinished_deployment_keeps_the_name_it_started_with() -> TestResult
 
     db.execute_unprepared("UPDATE deployments SET state = 'deployed'")
         .await?;
+    assert!(!service.look_at_servers().await?);
     assert!(service.look_at_servers().await?);
     assert_eq!(daemon.names("sha256:aa"), std::slice::from_ref(&own));
     let references = setup.references(setup.project).await?;
@@ -638,7 +661,12 @@ async fn a_worker_waits_for_the_control_plane() -> TestResult {
     let error = waiting.last_error.expect("why it is not done");
     assert!(error.contains("the control plane is not done"), "{error}");
 
+    // Its deployments leave the name in this attempt, so it stays everywhere.
     *local.unnamed.lock().unwrap() = false;
+    assert!(!service.look_at_servers().await?);
+    assert_eq!(worker.names("sha256:aa"), ["web:1"]);
+    assert_eq!(of_worker().await?.completed_at, None);
+
     assert!(service.look_at_servers().await?);
     let own = setup.own_name("sha256:aa");
     assert_eq!(local.names("sha256:aa"), std::slice::from_ref(&own));
@@ -727,6 +755,96 @@ async fn a_failed_removal_is_tried_again() -> TestResult {
     Ok(())
 }
 
+/// A rollback reads the name of its target, and creates its own deployment a
+/// moment later. The name it read is still there for it, on every server.
+#[tokio::test]
+async fn a_rollback_that_read_the_chosen_name_still_finds_it() -> TestResult {
+    let Some(setup) = Setup::new().await? else {
+        return Ok(());
+    };
+    setup
+        .deploy("web:1", uploaded("web:1", "sha256:aa"))
+        .await?;
+    setup.worker(3).await?;
+    let [local, worker] =
+        [(); 2].map(|()| Arc::new(Daemon::with(&[("sha256:aa", &["web:1", "node:22"])])));
+    *setup.workers.0.lock().unwrap() = vec![(3, Some(worker.clone()))];
+    let service = setup.service(&local);
+    let own = setup.own_name("sha256:aa");
+    let has_chosen_name =
+        || [&local, &worker].map(|daemon| daemon.names("sha256:aa").contains(&"web:1".to_string()));
+
+    // It read `web:1` before this, and stores its deployment after it.
+    assert!(!service.look_at_servers().await?);
+    assert_eq!(has_chosen_name(), [true, true]);
+    let error = service.results(None).await?.remove(0).cleanup.last_error;
+    let error = error.expect("why it is not done");
+    assert!(error.contains("just now"), "{error}");
+    setup
+        .deploy("web:1", uploaded("web:1", "sha256:aa"))
+        .await?;
+    let db = setup.db.connection_arc();
+    db.execute_unprepared("UPDATE deployments SET state = 'pending' WHERE image_name = 'web:1'")
+        .await?;
+
+    assert!(!service.look_at_servers().await?);
+    assert_eq!(has_chosen_name(), [true, true]);
+
+    db.execute_unprepared("UPDATE deployments SET state = 'deployed'")
+        .await?;
+    assert!(!service.look_at_servers().await?);
+    assert!(service.look_at_servers().await?);
+    assert_eq!(has_chosen_name(), [false, false]);
+    let row = ("deployed".to_string(), own.clone(), own);
+    assert_eq!(setup.references(setup.project).await?, [row.clone(), row]);
+    Ok(())
+}
+
+/// A server can remove names and be gone before it answers. They are listed
+/// once it can be asked again, and one it did not get to is removed then.
+#[tokio::test]
+async fn names_are_listed_although_the_answer_was_lost() -> TestResult {
+    let Some(setup) = Setup::new().await? else {
+        return Ok(());
+    };
+    setup.deploy(UPLOAD, uploaded(UPLOAD, "sha256:aa")).await?;
+    let daemon = Arc::new(Daemon::with(&[("sha256:aa", &[UPLOAD, "a:1", "b:1"])]));
+    daemon.refused.lock().unwrap().insert("b:1".to_string());
+    *daemon.loses_answers.lock().unwrap() = true;
+    let service = setup.service(&daemon);
+    let cleanup = || async {
+        let mut results = service.results(None).await?;
+        Ok::<_, UploadedImageNamesError>(results.remove(0).cleanup)
+    };
+    let name = |name: &str| RemovedName {
+        name: name.to_string(),
+        image_id: "sha256:aa".to_string(),
+    };
+
+    assert!(!service.look_at_servers().await?);
+    assert_eq!(daemon.names("sha256:aa"), [UPLOAD, "b:1"]);
+    let lost = cleanup().await?;
+    assert_eq!((lost.completed_at, lost.removed_count), (None, 0));
+    assert_eq!(lost.pending.0, [name("a:1"), name("b:1")]);
+
+    // Still away: what was asked for stays noted.
+    *daemon.unlisted.lock().unwrap() = true;
+    assert!(!service.look_at_servers().await?);
+    assert_eq!(cleanup().await?.pending, lost.pending);
+
+    *daemon.unlisted.lock().unwrap() = false;
+    *daemon.loses_answers.lock().unwrap() = false;
+    daemon.refused.lock().unwrap().clear();
+    assert!(service.look_at_servers().await?);
+    let done = cleanup().await?;
+    assert!(done.completed_at.is_some());
+    assert_eq!(done.removed.0, [name("a:1"), name("b:1")]);
+    assert_eq!(done.removed_count, 2);
+    assert_eq!(done.pending.0, []);
+    assert_eq!(daemon.names("sha256:aa"), [UPLOAD]);
+    Ok(())
+}
+
 /// The list has a limit over all attempts; the count has every name.
 #[tokio::test]
 async fn the_list_of_removed_names_has_a_limit() -> TestResult {
@@ -774,6 +892,7 @@ async fn every_worker_is_looked_at_when_it_can_be_reached() -> TestResult {
     let service = setup.service(&local);
 
     assert!(!service.look_at_servers().await?);
+    assert!(!service.look_at_servers().await?);
     assert_eq!(
         local.names("sha256:aa"),
         [UPLOAD.to_string(), setup.own_name("sha256:aa")]
@@ -792,7 +911,7 @@ async fn every_worker_is_looked_at_when_it_can_be_reached() -> TestResult {
     );
     assert_eq!(
         of(4).cleanup.removed.0,
-        ["shop/web:3", "node:22"].map(|name| RemovedName {
+        ["node:22", "shop/web:3"].map(|name| RemovedName {
             name: name.to_string(),
             image_id: "sha256:other-id".to_string()
         })
@@ -972,6 +1091,7 @@ async fn names_go_from_a_real_docker_daemon() -> TestResult {
     create(deployed.clone(), chosen.clone(), labels).await?;
 
     let service = setup.service_on(Arc::new(Real(docker.clone())));
+    let first = service.look_at_servers().await;
     let done = service.look_at_servers().await;
     let left = docker.inspect_image(&image_id).await;
     let own = setup.own_name(&image_id);
@@ -986,6 +1106,7 @@ async fn names_go_from_a_real_docker_daemon() -> TestResult {
         let _ = docker.remove_image(name, Some(options), None).await;
     }
 
+    assert!(!first?, "the chosen name waits for the next attempt");
     assert!(done?);
     let mut left = left?.repo_tags.unwrap_or_default();
     left.sort();
