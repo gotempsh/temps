@@ -518,7 +518,7 @@ impl ExternalServiceManager {
         clippy::too_many_arguments,
         reason = "one caller, each argument a distinct step input"
     )]
-    async fn replace_cluster_with_staged(
+    pub(super) async fn replace_cluster_with_staged(
         &self,
         service: &external_services::Model,
         docker: &bollard::Docker,
@@ -532,6 +532,13 @@ impl ExternalServiceManager {
         gate.begin_target_writes().await.map_err(|cancelled| {
             restore_failed(service, step::BEGIN_WRITES, cancelled, OUTCOME_UNTOUCHED)
         })?;
+
+        // Before the claim: while it cannot be told whose a container is, the
+        // cluster stays as it is.
+        let remains = self
+            .remains_by_member(service.id, members)
+            .await
+            .map_err(|error| restore_failed(service, step::TEARDOWN, error, OUTCOME_UNTOUCHED))?;
 
         // ---- teardown: the only destructive step ----
         // Staging may have taken hours with the service `running`: claim it
@@ -547,7 +554,7 @@ impl ExternalServiceManager {
             "Restore: removing the cluster's members to rebuild it on the staged backup"
         );
         if let Err(error) = self
-            .tear_down_cluster_for_restore(service, docker, &members)
+            .tear_down_cluster_for_restore(service, docker, &members, &remains)
             .await
         {
             return Err(self
@@ -709,19 +716,24 @@ impl ExternalServiceManager {
     /// Remove every member of `service` (DNS records, container, data
     /// volume), keeping their rows: the rebuild replaces them in one
     /// transaction, and until then they are the layout a rerun restores.
+    /// `remains` says for each member what of it is there to remove.
     pub(super) async fn tear_down_cluster_for_restore(
         &self,
         service: &external_services::Model,
         docker: &bollard::Docker,
         members: &[service_members::Model],
+        remains: &HashMap<i32, MemberRemains>,
     ) -> Result<(), ExternalServiceError> {
         self.stop_role_reconciler(service.id).await;
-        // All of them before the first is removed.
-        let mut remains = Vec::with_capacity(members.len());
         for m in members {
-            remains.push(self.member_remains(m.into()).await?);
-        }
-        for (m, remains) in members.iter().zip(remains) {
+            let Some(remains) = remains.get(&m.id) else {
+                return Err(ExternalServiceError::InternalError {
+                    reason: format!(
+                        "member '{}' (id {}) joined the cluster after the restore looked at it",
+                        m.container_name, m.id
+                    ),
+                });
+            };
             // DNS first, so consumers see NXDOMAIN rather than a stale address.
             if let Err(error) = self
                 .dns_registry

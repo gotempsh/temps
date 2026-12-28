@@ -559,6 +559,27 @@ impl ExternalServiceManager {
     /// Refuse a service name that is already taken or reserved, without
     /// keeping any lock: the check runs in a short transaction that is rolled
     /// back before this returns, so callers can go on to Docker work.
+    /// Refuses `name` for a new standalone service as creating it would. For a
+    /// caller that has more to create first: nothing is kept reserved.
+    pub async fn check_new_service_name(
+        &self,
+        service_type: crate::externalsvc::ServiceType,
+        name: &str,
+    ) -> Result<(), ExternalServiceError> {
+        let txn = sea_orm::TransactionTrait::begin(self.db.as_ref()).await?;
+        let reserved = async {
+            reserve_service_name(&txn, name, None).await?;
+            let containers = container_names_of(&service_type.to_string(), "standalone", name);
+            reserve_container_names(&txn, name, containers, None, None).await?;
+            Ok::<_, ExternalServiceError>(())
+        };
+        if let Err(error) = reserved.await {
+            return Err(rollback_before_error(txn, error).await);
+        }
+        txn.rollback().await?;
+        Ok(())
+    }
+
     pub(super) async fn ensure_service_name_available(
         &self,
         service: &external_services::Model,

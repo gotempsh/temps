@@ -1503,6 +1503,22 @@ pub struct RequestOrigin {
     pub instantiation_id: Option<i32>,
 }
 
+fn managed_service_type(
+    database_type: &str,
+) -> Result<temps_providers::externalsvc::ServiceType, InstantiationError> {
+    temps_providers::externalsvc::ServiceType::from_str(database_type).map_err(|error| {
+        InstantiationError::Validation {
+            message: error.to_string(),
+        }
+    })
+}
+
+/// The name of a database that is created for `owner`, the slug of a project
+/// or template, unless the caller chose one.
+fn new_database_name(chosen: Option<&str>, database_type: &str, owner: &str) -> String {
+    chosen.map_or_else(|| format!("{owner}-{database_type}"), str::to_string)
+}
+
 #[allow(clippy::too_many_arguments)]
 impl InstantiationEngine {
     pub fn new(
@@ -1547,6 +1563,28 @@ impl InstantiationEngine {
                     .await
                     .map_err(Problem::from)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Is the name of every database `plan` creates free, and the container
+    /// name with it? Asked at the same time as [`Self::check_sources`]: a run
+    /// that finds out later leaves the project it created behind.
+    pub async fn check_database_names(
+        &self,
+        plan: &InstantiationPlan,
+    ) -> Result<(), InstantiationError> {
+        let group_slug = self.group_slug(plan).await;
+        let owner = group_slug.as_deref().unwrap_or(&plan.template.slug);
+        for database in &plan.databases {
+            let DatabaseChoice::Create { name } = &database.choice else {
+                continue;
+            };
+            let service_type = managed_service_type(&database.database_type)?;
+            let name = new_database_name(name.as_deref(), &database.database_type, owner);
+            self.external_services
+                .check_new_service_name(service_type, &name)
+                .await?;
         }
         Ok(())
     }
@@ -2365,16 +2403,12 @@ impl InstantiationEngine {
         let DatabaseChoice::Create { name } = &database.choice else {
             return Ok(());
         };
-        let service_type = temps_providers::externalsvc::ServiceType::from_str(database_type)
-            .map_err(|error| InstantiationError::Validation {
-                message: error.to_string(),
-            })?;
-        let name = name.clone().unwrap_or_else(|| {
-            format!(
-                "{}-{database_type}",
-                group_slug.unwrap_or_else(|| plan.template.slug.clone())
-            )
-        });
+        let service_type = managed_service_type(database_type)?;
+        let name = new_database_name(
+            name.as_deref(),
+            database_type,
+            group_slug.as_deref().unwrap_or(&plan.template.slug),
+        );
         // Resume after a crash between creating the database and recording
         // it: one with this name, of this type, made since this began by the
         // same user is ours.
@@ -4378,6 +4412,82 @@ services:
         for before in handlers.split(stored).take(2) {
             let last = before.trim_end().lines().rev().nth(1).unwrap_or_default();
             assert_eq!(last.trim(), "state.engine.check_sources(&plan).await?;");
+        }
+        // Only a template creates databases.
+        let template = handlers.split(stored).next().unwrap_or_default();
+        assert!(template.contains("state.engine.check_database_names(&plan).await?;"));
+    }
+
+    /// A taken name is known before a project is created that a failed run
+    /// would leave behind: a chosen one, a derived one, and one that is free
+    /// itself but whose container another service has.
+    #[tokio::test]
+    async fn a_taken_database_name_refuses_the_plan() {
+        let Ok(db) = temps_test_utils::TestDatabase::with_migrations().await else {
+            eprintln!("Docker/TimescaleDB unavailable, skipping database name test");
+            return;
+        };
+        let conn = db.connection_arc();
+        let Some((project_service, git)) =
+            crate::repository::tests::project_service(conn.clone()).await
+        else {
+            eprintln!("Docker client unavailable, skipping database name test");
+            return;
+        };
+        let Some(engine) = test_engine(&conn, project_service, git) else {
+            eprintln!("Docker client unavailable, skipping database name test");
+            return;
+        };
+        for (name, topology) in [("orders", "cluster"), ("stack-app-postgres", "standalone")] {
+            temps_entities::external_services::ActiveModel {
+                name: Set(name.to_string()),
+                service_type: Set("postgres".to_string()),
+                status: Set("running".to_string()),
+                topology: Set(topology.to_string()),
+                ..Default::default()
+            }
+            .insert(conn.as_ref())
+            .await
+            .expect("insert a service");
+        }
+        let template: ProjectTemplate = yaml_serde::from_str(STACK_APP).expect("template");
+        let services = planned(&template);
+        let mut plan = InstantiationPlan {
+            template,
+            carries_release: true,
+            provenance: None,
+            target: PlannedTarget::NoProject,
+            fork: None,
+            repository: None,
+            follow_repository: false,
+            databases: Vec::new(),
+            services,
+            storage_claim_ids: Vec::new(),
+            group_id: None,
+            steps: Vec::new(),
+        };
+        for (name, owner) in [
+            (Some("reports"), None),
+            (Some("orders-1"), Some("'orders'")),
+            (Some("orders"), Some("'orders'")),
+            (None, Some("'stack-app-postgres'")),
+        ] {
+            plan.databases = vec![PlannedDatabase {
+                database_type: "postgres".to_string(),
+                choice: DatabaseChoice::Create {
+                    name: name.map(str::to_string),
+                },
+                service_id: None,
+            }];
+            let checked = engine.check_database_names(&plan).await;
+            let Some(owner) = owner else {
+                checked.expect("the name is free");
+                continue;
+            };
+            let problem = Problem::from(checked.expect_err("the name is taken"));
+            assert_eq!(problem.status_code, 409, "{name:?}");
+            let detail = problem.body["detail"].as_str().unwrap_or_default();
+            assert!(detail.contains(owner), "{detail}");
         }
     }
 

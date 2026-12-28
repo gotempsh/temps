@@ -229029,7 +229029,7 @@
             "description": "Template or project not found"
           },
           "409": {
-            "description": "The idempotency key was used for a different request"
+            "description": "The idempotency key was used for a different request, or the name of a database to create, or its container, belongs to another service; nothing was created"
           },
           "422": {
             "content": {

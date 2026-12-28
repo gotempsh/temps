@@ -21,7 +21,9 @@ use temps_entities::{
 };
 
 use super::super::cluster_members::{DroppedFromMonitor, MemberContainer};
+use super::super::cluster_restore::{RestoreSeed, OUTCOME_UNTOUCHED};
 use super::*;
+use crate::externalsvc::postgres_cluster_walg_restore::StagedClusterBackup;
 use crate::externalsvc::ServiceType;
 use crate::services::test_support::worker::TestWorker;
 
@@ -449,6 +451,103 @@ async fn deleting_a_service_leaves_the_cluster_member_with_its_name_alone() {
     assert_eq!(host.members_of(cluster.id).await.len(), 2);
 }
 
+/// Nor its data, while its container is gone for now.
+#[tokio::test]
+async fn deleting_a_service_leaves_the_data_of_a_member_without_its_container() {
+    let Some(host) = Installation::new("deleting a service beside a member's data").await else {
+        return;
+    };
+    let standalone = host.service("orders-1", "standalone", "failed").await;
+    host.failed_cluster(1).await;
+    host.know_container(SHARED, "member-id").await;
+    host.docker
+        .respond(Method::GET, "/containers/json", 200, json!([]));
+    host.docker.respond(
+        Method::DELETE,
+        &format!("/volumes/{SHARED}_data"),
+        204,
+        serde_json::Value::Null,
+    );
+
+    host.manager
+        .delete_service(standalone.id)
+        .await
+        .expect("the service is deleted");
+
+    assert_eq!(host.changes_to(SHARED), Vec::<String>::new());
+}
+
+/// While it cannot be told whose a container is, a cluster is neither deleted
+/// nor torn down: both can be repeated.
+#[tokio::test]
+async fn a_cluster_stays_whole_while_a_containers_owner_cannot_be_read() {
+    let Some(host) = Installation::new("an unreadable container").await else {
+        return;
+    };
+    host.container("postgres-orders-monitor", "monitor-id", "postgres-cluster");
+    host.docker.respond(
+        Method::GET,
+        &format!("/containers/{SHARED}/json"),
+        500,
+        json!({ "message": "the daemon is busy" }),
+    );
+    let cluster = host.failed_cluster(1).await;
+    let members = host.members_of(cluster.id).await;
+
+    let refused = host
+        .manager
+        .delete_service(cluster.id)
+        .await
+        .expect_err("the owner is not known");
+    assert!(refused.to_string().contains("was not deleted"), "{refused}");
+    let seed = RestoreSeed {
+        ordinal: 1,
+        container_name: SHARED.to_string(),
+        staged: StagedClusterBackup {
+            volume: "staged".to_string(),
+            system_identifier: "7400000000000000001".to_string(),
+            databases: Vec::new(),
+        },
+    };
+    let specs = ["monitor", "replica"].map(|role| ClusterMemberRequest {
+        role: role.to_string(),
+        node_id: None,
+    });
+    let refused = host
+        .manager
+        .replace_cluster_with_staged(
+            &cluster,
+            &host.docker.docker(),
+            &members,
+            &specs,
+            seed,
+            &HashMap::new(),
+            &crate::externalsvc::NoopRestoreGate,
+        )
+        .await
+        .expect_err("the owner is not known");
+    assert!(
+        matches!(
+            &refused,
+            ExternalServiceError::ClusterRestoreFailed { outcome, .. } if outcome == OUTCOME_UNTOUCHED
+        ),
+        "{refused:?}"
+    );
+
+    let kept = host.find(cluster.id).await.expect("the cluster");
+    assert_eq!(kept.updated_at, cluster.updated_at);
+    assert_eq!(host.members_of(cluster.id).await.len(), 2);
+    assert_eq!(host.changes_to("postgres-orders"), Vec::<String>::new());
+
+    host.container(SHARED, "member-id", "postgres-cluster");
+    host.manager
+        .delete_service(cluster.id)
+        .await
+        .expect("deleting it again works");
+    assert!(host.find(cluster.id).await.is_none());
+    assert_eq!(host.changes_to(SHARED).len(), 2);
+}
+
 const REMOTE_CONTAINER: (&str, &str) = (
     "200 OK",
     r#"{"success":true,"data":{"container_name":"x","container_id":"standalone-id","running":true,"health":null},"error":null}"#,
@@ -566,8 +665,13 @@ async fn a_restores_teardown_leaves_the_service_with_a_members_name_alone() {
     let cluster = host.failed_cluster(1).await;
     let members = host.members_of(cluster.id).await;
 
+    let remains = host
+        .manager
+        .remains_by_member(cluster.id, &members)
+        .await
+        .expect("whose the containers are");
     host.manager
-        .tear_down_cluster_for_restore(&cluster, &host.docker.docker(), &members)
+        .tear_down_cluster_for_restore(&cluster, &host.docker.docker(), &members, &remains)
         .await
         .expect("the cluster is torn down");
 
@@ -604,7 +708,32 @@ async fn a_recorded_clean_up_leaves_the_service_with_the_name_alone() {
         .expect_err("the name is another service's");
 
     assert!(kept.to_string().contains("'orders-1'"), "{kept}");
-    assert_eq!(worker.asked(), Vec::<String>::new());
+    let only_read = ["/agent/services/postgres-orders-1/status"];
+    assert_eq!(worker.asked(), only_read);
+
+    // Nor if the service runs here, and the worker is this very machine.
+    external_services::Entity::update_many()
+        .col_expr(
+            external_services::Column::NodeId,
+            Expr::value(Option::<i32>::None),
+        )
+        .exec(host.db())
+        .await
+        .expect("place the service here");
+    host.container(SHARED, "standalone-id", "postgres");
+    host.manager
+        .remove_orphaned_container(&orphan)
+        .await
+        .expect_err("it is the same container");
+    assert_eq!(worker.asked().len(), 2);
+
+    // A container of the same name on another machine is no reason to keep it.
+    host.container(SHARED, "another-id", "postgres");
+    host.manager
+        .remove_orphaned_container(&orphan)
+        .await
+        .expect("the removed member's container is removed");
+    assert_eq!(worker.asked()[3], "/agent/services/postgres-orders-1");
 }
 
 /// Deleting a built-in service also removes the container it had under an

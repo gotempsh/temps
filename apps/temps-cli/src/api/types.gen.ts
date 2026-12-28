@@ -125062,7 +125062,7 @@ export type InstantiateTemplateErrors = {
      */
     404: unknown;
     /**
-     * The idempotency key was used for a different request
+     * The idempotency key was used for a different request, or the name of a database to create, or its container, belongs to another service; nothing was created
      */
     409: unknown;
     /**

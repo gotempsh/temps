@@ -619,8 +619,15 @@ impl ExternalServiceManager {
         };
         lock.commit().await?;
 
-        for member in &leftover_members {
-            let volume_too = match self.member_remains(member.into()).await {
+        let remains = match self.remains_of_members(service_id, &leftover_members).await {
+            Ok(remains) => remains,
+            Err(error) => {
+                warn!(service_id, %error, "Retry cleanup: leaving the members' containers");
+                Vec::new()
+            }
+        };
+        for (member, remains) in leftover_members.iter().zip(remains) {
+            let volume_too = match remains {
                 Ok(MemberRemains::ContainerAndVolume) => true,
                 Ok(MemberRemains::ContainerOnly(reason)) => {
                     warn!(service_id, member_id = member.id, %reason, "Retry cleanup: keeping a volume");

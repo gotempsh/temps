@@ -14,6 +14,8 @@
 //! the id of. It is still cleaned up: no other service has its name, and on
 //! this server it carries the label every member's container is created with.
 
+use std::collections::HashMap;
+
 use temps_entities::{external_services, service_members};
 use temps_providers_core::externalsvc::naming::{
     postgres_cluster_member_container_name, postgres_cluster_monitor_container_name,
@@ -82,6 +84,29 @@ fn holders_named(holders: &[ContainerNameHolder]) -> String {
     let mut names: Vec<String> = holders.iter().map(|h| h.owner.to_string()).collect();
     names.dedup();
     names.join(" and ")
+}
+
+fn holders_of(holders: &[ContainerNameHolder], container: &str) -> Vec<ContainerNameHolder> {
+    holders
+        .iter()
+        .filter(|holder| holder.container == container)
+        .cloned()
+        .collect()
+}
+
+/// The one of `others` that has the name of `member` on its node, if the member
+/// is not known to have had a container there.
+fn owner_on_node<'a>(
+    member: MemberName<'_>,
+    others: &'a [ContainerNameHolder],
+) -> Option<&'a ContainerNameOwner> {
+    if member.container_id.is_some() {
+        return None;
+    }
+    others
+        .iter()
+        .find(|holder| holder.node_id == member.node_id)
+        .map(|holder| &holder.owner)
 }
 
 /// Decide from what was `found` under the name of `member` and the `holders`
@@ -253,13 +278,110 @@ impl ExternalServiceManager {
         &self,
         member: MemberName<'_>,
     ) -> Result<MemberRemains, ExternalServiceError> {
+        let others = self
+            .others_with_container(member.container_name, member.service_id)
+            .await?;
+        self.remains_beside(member, others).await
+    }
+
+    /// [`Self::member_remains`] of each of the `members` of cluster
+    /// `service_id`, in their order, with one query for all of them.
+    pub(super) async fn remains_of_members(
+        &self,
+        service_id: i32,
+        members: &[service_members::Model],
+    ) -> Result<Vec<Result<MemberRemains, ExternalServiceError>>, ExternalServiceError> {
+        let others = self.others_with_members_names(service_id, members).await?;
+        let mut remains = Vec::with_capacity(members.len());
+        for member in members {
+            let others = holders_of(&others, &member.container_name);
+            remains.push(self.remains_beside(member.into(), others).await);
+        }
+        Ok(remains)
+    }
+
+    /// [`Self::member_remains`] of all `members` of cluster `service_id`, by the
+    /// member's id. `Err` while it cannot be told of one of them.
+    pub(super) async fn remains_by_member(
+        &self,
+        service_id: i32,
+        members: &[service_members::Model],
+    ) -> Result<HashMap<i32, MemberRemains>, ExternalServiceError> {
+        let remains = self.remains_of_members(service_id, members).await?;
+        members
+            .iter()
+            .zip(remains)
+            .map(|(member, remains)| Ok((member.id, remains?)))
+            .collect()
+    }
+
+    /// What the deletion of cluster `service_id` may remove of each of its
+    /// `members`, in their order. Asked while the cluster still has its rows:
+    /// `Err` refuses the deletion, which can then be repeated.
+    ///
+    /// Nothing can be asked on a node that `is_lost`. There a member without a
+    /// known container has none, if another service has its name.
+    pub(super) async fn remains_to_delete(
+        &self,
+        service_id: i32,
+        members: &[service_members::Model],
+        is_lost: impl Fn(i32) -> bool,
+    ) -> Result<Vec<MemberRemains>, ExternalServiceError> {
+        let others = self.others_with_members_names(service_id, members).await?;
+        let mut remains = Vec::with_capacity(members.len());
+        for member in members {
+            let others = holders_of(&others, &member.container_name);
+            let of_member = if member.node_id.is_some_and(&is_lost) {
+                match owner_on_node(member.into(), &others) {
+                    None => MemberRemains::ContainerAndVolume,
+                    Some(owner) => {
+                        info!(
+                            service_id,
+                            member_id = member.id,
+                            container = %member.container_name,
+                            %owner,
+                            "The member has no container on its lost node: the name is another \
+                             service's"
+                        );
+                        MemberRemains::NotTheMembers(owner.to_string())
+                    }
+                }
+            } else {
+                self.remains_beside(member.into(), others)
+                    .await
+                    .map_err(|error| ExternalServiceError::DeletionFailed {
+                        id: service_id,
+                        reason: format!("{error}. The cluster was not deleted; delete it again"),
+                    })?
+            };
+            remains.push(of_member);
+        }
+        Ok(remains)
+    }
+
+    async fn others_with_members_names(
+        &self,
+        service_id: i32,
+        members: &[service_members::Model],
+    ) -> Result<Vec<ContainerNameHolder>, ExternalServiceError> {
+        let names: Vec<String> = members.iter().map(|m| m.container_name.clone()).collect();
+        let mut holders =
+            container_name_holders(self.db.as_ref(), &names, Some(service_id), None).await?;
+        holders.retain(ContainerNameHolder::may_have_a_container);
+        Ok(holders)
+    }
+
+    async fn remains_beside(
+        &self,
+        member: MemberName<'_>,
+        others: Vec<ContainerNameHolder>,
+    ) -> Result<MemberRemains, ExternalServiceError> {
         let MemberName {
             service_id,
             node_id,
             container_name: name,
             ..
         } = member;
-        let others = self.others_with_container(name, service_id).await?;
         // A worker does not report labels, so without another service that has
         // the name there is nothing to ask it.
         if node_id.is_some() && others.is_empty() {
@@ -301,20 +423,38 @@ impl ExternalServiceManager {
         &self,
         member: MemberName<'_>,
     ) -> Result<Option<ContainerNameOwner>, ExternalServiceError> {
-        if member.container_id.is_some() {
+        let others = self
+            .others_with_container(member.container_name, member.service_id)
+            .await?;
+        Ok(owner_on_node(member, &others).cloned())
+    }
+
+    /// The service that has the container `name` a removed member of
+    /// `service_id` left on worker `node_id`, which can be asked again.
+    pub(super) async fn owner_of_left_container(
+        &self,
+        service_id: Option<i32>,
+        node_id: i32,
+        name: &str,
+    ) -> Result<Option<ContainerNameOwner>, ExternalServiceError> {
+        let others = self.others_with_container(name, service_id).await?;
+        if others.is_empty() {
             return Ok(None);
         }
+        let node_id = Some(node_id);
+        let found = self.container_under(node_id, name).await?;
         Ok(self
-            .others_with_container(member.container_name, member.service_id)
-            .await?
+            .on_the_same_machine(others, node_id, name, found.as_ref())
+            .await
             .into_iter()
-            .find(|holder| holder.node_id == member.node_id)
+            .next()
             .map(|holder| holder.owner))
     }
 
     /// The cluster whose member the container `name` of standalone service
     /// `service` really is. The other way round: a cluster that was there
-    /// first, and a service that never got its container.
+    /// first, and a service that never got its container. The data of a member
+    /// whose container is gone for now is still the member's.
     pub(super) async fn cluster_with_container_of(
         &self,
         service: &external_services::Model,
@@ -325,16 +465,17 @@ impl ExternalServiceManager {
         if members.is_empty() {
             return Ok(None);
         }
-        let Some(found) = self.container_under(service.node_id, name).await? else {
-            return Ok(None);
-        };
+        let found = self.container_under(service.node_id, name).await?;
         Ok(self
-            .on_the_same_machine(members, service.node_id, name, Some(&found))
+            .on_the_same_machine(members, service.node_id, name, found.as_ref())
             .await
             .into_iter()
-            .find(|member| {
-                found.labelled_as_member == Some(true)
-                    || (member.container_id.is_some() && member.container_id == found.id)
+            .find(|member| match &found {
+                None => member.container_id.is_some(),
+                Some(found) => {
+                    found.labelled_as_member == Some(true)
+                        || (member.container_id.is_some() && member.container_id == found.id)
+                }
             })
             .map(|member| member.owner))
     }

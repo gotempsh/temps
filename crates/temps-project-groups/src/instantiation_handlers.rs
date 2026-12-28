@@ -173,7 +173,9 @@ impl From<InstantiationError> for Problem {
             InstantiationError::ExternalService(source)
                 if matches!(
                     source.as_ref(),
-                    temps_providers::ExternalServiceError::ServiceContainerNameConflict { .. }
+                    temps_providers::ExternalServiceError::ServiceNameConflict { .. }
+                        | temps_providers::ExternalServiceError::ServiceNameRestoreConflict { .. }
+                        | temps_providers::ExternalServiceError::ServiceContainerNameConflict { .. }
                 ) =>
             {
                 instantiation_problem(StatusCode::CONFLICT, "Name Already In Use", &error)
@@ -408,7 +410,7 @@ async fn plan_service_slugs(
         (status = 400, description = "Invalid request"),
         (status = 403, description = "Insufficient permissions, or a reserved slug only an instance admin may claim"),
         (status = 404, description = "Template or project not found"),
-        (status = 409, description = "The idempotency key was used for a different request"),
+        (status = 409, description = "The idempotency key was used for a different request, or the name of a database to create, or its container, belongs to another service; nothing was created"),
         (status = 428, description = "A reserved slug requires a recently MFA-verified session"),
         (status = 422, description = "A plugin does not allow the source of one of the services; nothing was created", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
     ),
@@ -733,6 +735,7 @@ pub async fn instantiate_template(
     validate_plan_variables(&plan, &secrets)?;
 
     let key = request.idempotency_key.trim();
+    state.engine.check_database_names(&plan).await?;
     state.engine.check_sources(&plan).await?;
     let (status, response) = store_or_replay(
         &state,

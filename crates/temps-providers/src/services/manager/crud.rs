@@ -1406,6 +1406,9 @@ impl ExternalServiceManager {
         let service_node_lost = service
             .node_id
             .and_then(|node_id| lost_nodes.get(&node_id).cloned());
+        let member_remains = self
+            .remains_to_delete(service_id, &members, |id| lost_nodes.contains_key(&id))
+            .await?;
 
         // Credentials minted for a linked project must not outlive its link
         // (see `unlink_service_from_project`): revoke them before anything is
@@ -1645,42 +1648,15 @@ impl ExternalServiceManager {
             );
             let mut errors = Vec::new();
 
-            for member in &members {
+            for (member, remains) in members.iter().zip(member_remains) {
                 let lost_node = member.node_id.and_then(|id| lost_nodes.get(&id));
-                let volume_too = if lost_node.is_some() {
-                    // Nothing can be asked there: what is left is recorded.
-                    match self.others_name_on_same_node(member.into()).await {
-                        Ok(None) => true,
-                        Ok(Some(owner)) => {
-                            info!(
-                                service_id,
-                                member_id = member.id,
-                                container = %member.container_name,
-                                %owner,
-                                "The member has no container on its lost node: the name is \
-                                 another service's"
-                            );
-                            continue;
-                        }
-                        Err(error) => {
-                            errors.push(error.to_string());
-                            continue;
-                        }
+                let volume_too = match remains {
+                    MemberRemains::ContainerAndVolume => true,
+                    MemberRemains::ContainerOnly(reason) => {
+                        warn!(service_id, member_id = member.id, %reason, "Keeping a volume");
+                        false
                     }
-                } else {
-                    match self.member_remains(member.into()).await {
-                        Ok(MemberRemains::ContainerAndVolume) => true,
-                        Ok(MemberRemains::ContainerOnly(reason)) => {
-                            warn!(service_id, member_id = member.id, %reason, "Keeping a volume");
-                            false
-                        }
-                        Ok(MemberRemains::NotTheMembers(_)) => continue,
-                        Err(error) => {
-                            error!(service_id, member_id = member.id, %error, "Leaving a member's container");
-                            errors.push(error.to_string());
-                            continue;
-                        }
-                    }
+                    MemberRemains::NotTheMembers(_) => continue,
                 };
                 if let Some(node_id) = member.node_id {
                     // An offline node's agent would only time out: record

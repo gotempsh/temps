@@ -43,7 +43,6 @@ use super::cluster_members::{
     confirm_failed_drop, ordinal_in_name, DropSteps, ForcedDrop, MemberDrop, MemberStepError,
     MonitorListing,
 };
-use super::member_ownership::MemberName;
 use super::node_loss::{LOST_NODE_RECOVERY_HEARTBEAT_SECS, NODE_STATUS_OFFLINE};
 use crate::remote_service_client::RemovedData;
 use crate::services::{ExternalServiceError, ExternalServiceManager, MEMBER_REMOVING_STATUS};
@@ -294,19 +293,16 @@ impl ExternalServiceManager {
         Ok(())
     }
 
-    /// `Err`, naming it, while a service without members has the container name
-    /// of `orphan` on its node: what is there then is that service's.
+    /// `Err`, naming it, while another service has the container of `orphan` on
+    /// its node: what is there then is that service's.
     pub(crate) async fn orphans_container_is_its_own(
         &self,
         orphan: &orphaned_service_containers::Model,
     ) -> Result<(), ExternalServiceError> {
-        let name = MemberName {
-            service_id: orphan.service_id,
-            node_id: Some(orphan.node_id),
-            container_name: &orphan.container_name,
-            container_id: None,
-        };
-        match self.others_name_on_same_node(name).await? {
+        let owner = self
+            .owner_of_left_container(orphan.service_id, orphan.node_id, &orphan.container_name)
+            .await?;
+        match owner {
             None => Ok(()),
             Some(owner) => Err(ExternalServiceError::InternalError {
                 reason: format!(
