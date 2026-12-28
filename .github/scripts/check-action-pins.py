@@ -78,6 +78,9 @@ def main(root: Path = ROOT) -> int:
         for path in sorted((github / directory).rglob("*"))
         if path.suffix in {".yml", ".yaml"}
     ]
+    if not files:
+        print(f"No workflow or action files under {github}, so nothing was checked.", file=sys.stderr)
+        return 1
     problems = [problem for path in files for problem in file_problems(path)]
     if problems:
         print("Name every action by a commit, `owner/action@<full SHA> # <version>`:", file=sys.stderr)

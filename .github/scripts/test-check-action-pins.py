@@ -96,6 +96,11 @@ class ActionPinTests(unittest.TestCase):
         )
         self.assertEqual((code, errors), (0, ""))
 
+    def test_finding_no_workflow_files_fails(self) -> None:
+        code, errors = self.check("  - uses: owner/action@v1", path="elsewhere/ci.yml")
+        self.assertEqual(code, 1)
+        self.assertIn("nothing was checked", errors)
+
     def test_a_step_after_a_script_is_read_again(self) -> None:
         for step in ("  - uses: owner/action@v1", "    uses: owner/action@v1"):
             with self.subTest(step=step):
