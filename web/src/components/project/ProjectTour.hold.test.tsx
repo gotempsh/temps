@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { act, cleanup, render } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router'
 import { installBrowserWindow } from '@/test/dom'
+import { setProjectTourActive } from '@/lib/project-tour'
 import { ProjectTour } from './ProjectTour'
 
 installBrowserWindow()
@@ -18,6 +19,8 @@ beforeEach(() => {
 })
 afterEach(() => {
   cleanup()
+  // Shared by every test in the process.
+  setProjectTourActive(false)
   window.localStorage.clear()
   happyDom?.setURL('http://localhost/')
 })
