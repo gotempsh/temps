@@ -164,6 +164,12 @@ impl From<BackupError> for Problem {
                 .with_title("Backup Schedule Targets Changed")
                 .with_detail(error.to_string()),
 
+            BackupError::ClusterBackupUnsupported { .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_title("Cluster Backup Not Supported Here")
+                    .with_detail(error.to_string())
+            }
+
             BackupError::Unsupported(_) => problemdetails::new(StatusCode::CONFLICT)
                 .with_title("Backup Cannot Be Safely Deleted")
                 .with_detail(error.to_string()),
@@ -357,6 +363,7 @@ fn internal_failure_summary(error: &BackupError) -> (&'static str, &'static str)
         | BackupError::Schedule(_)
         | BackupError::NotFound { .. }
         | BackupError::Unsupported(_)
+        | BackupError::ClusterBackupUnsupported { .. }
         | BackupError::AlreadyInFlight { .. }
         | BackupError::ScheduleRunAlreadyInFlight { .. }
         | BackupError::BackupNotTerminal { .. }

@@ -914,12 +914,20 @@ export type AddressReachability = {
      * The custom domain row, for a custom domain.
      */
     custom_domain_id?: number | null;
+    extent?: ReachExtent | null;
     /**
      * What the check noticed on an address that is reachable anyway
      * (ADR 070 D4). A `warning` is a problem and is also said in
      * `reason`; an `info` note is not.
      */
     findings?: Array<ReachFinding>;
+    internal?: InternalReach | null;
+    /**
+     * When it stopped being open from the internet, for an address that
+     * was and that DNS now points inside a network. It may open there
+     * (`internal`), and is still a break for its visitors.
+     */
+    lost_internet_at?: string | null;
     /**
      * For a private address: the network it is reachable from, `Tailscale`
      * or the range (ADR 064 D7).
@@ -14183,9 +14191,12 @@ export type DeploymentEnvironmentResponse = {
      * Why nobody can reach the environment; set only when Temps is sure.
      */
     no_address_reason?: string | null;
+    primary_extent?: ReachExtent | null;
     /**
      * The environment's primary address as a URL. `null` while it is not
-     * known, or when nobody can reach the environment.
+     * known, or when nobody can reach the environment. One that opens only
+     * on this server's network, or on the computer Temps runs on, is given
+     * too: `primary_extent` says so.
      */
     primary_url?: string | null;
     /**
@@ -23825,6 +23836,20 @@ export type ImageRuntimeConfig = {
 };
 
 /**
+ * A deployment an image source asked for.
+ */
+export type ImageSourceDeploymentResponse = {
+    deployment_id: number;
+    digest?: string | null;
+    /**
+     * The deployment's state now (`pending`, `running`, `completed`,
+     * `failed`, ...).
+     */
+    state: string;
+    tag?: string | null;
+};
+
+/**
  * An environment's image source and the state of its last scan.
  */
 export type ImageSourceResponse = {
@@ -23848,14 +23873,18 @@ export type ImageSourceResponse = {
      * only when the registry resolves to a different digest.
      */
     last_attempted_tag?: string | null;
+    last_deployed?: ImageSourceDeploymentResponse | null;
+    last_deployment?: ImageSourceDeploymentResponse | null;
+    last_failed?: ImageSourceDeploymentResponse | null;
     last_scan_at?: string | null;
     /**
-     * Why the last scan failed.
+     * Why the last scan failed, or what the image waits for.
      */
     last_scan_error?: string | null;
     /**
-     * `ok`, `no_match` (the registry was read and no tag qualifies) or
-     * `failed`. Absent before the first scan.
+     * `ok`, `no_match` (the registry was read and no tag qualifies), `held`
+     * (there is an image to deploy and it waits) or `failed`. Absent before
+     * the first scan.
      */
     last_scan_status?: string | null;
     last_seen_digest?: string | null;
@@ -23864,6 +23893,12 @@ export type ImageSourceResponse = {
      */
     last_seen_tag?: string | null;
     next_scan_at: string;
+    /**
+     * `rollback` when Temps paused the source because its protected or
+     * production environment was rolled back. Absent when a person paused
+     * it, and while it is not paused.
+     */
+    pause_reason?: string | null;
     paused: boolean;
     policy: PolicyKind;
     project_id: number;
@@ -25693,6 +25728,22 @@ export type InternalProxyState = {
 };
 
 /**
+ * An address opened from this server, the way a visitor on its network
+ * would: its DNS answer, the listener, the certificate and the app's own
+ * answer. It does not say whether another network or a VPN client gets in.
+ */
+export type InternalReach = {
+    action?: ReachAction | null;
+    extent?: ReachExtent | null;
+    reason: string;
+    state: InternalState;
+    /**
+     * The URL it opened at, when it did.
+     */
+    url?: string | null;
+};
+
+/**
  * Whether a worker's port-80 redirect is in place.
  */
 export type InternalRedirectState = 'installed' | 'missing' | 'unsupported';
@@ -25701,6 +25752,11 @@ export type InternalRedirectState = 'installed' | 'missing' | 'unsupported';
  * How a worker serves port 80 of its bridge address (ADR-098 D5).
  */
 export type InternalRoutingMode = 'redirect' | 'direct' | 'down';
+
+/**
+ * What opening an address from this server found.
+ */
+export type InternalState = 'reachable' | 'not_reachable' | 'not_checked';
 
 /**
  * One CIDR in a policy, in canonical form (network address, explicit prefix).
@@ -33812,7 +33868,12 @@ export type PrimaryAddress = {
      * The hostname, without a scheme.
      */
     address: string;
+    extent?: ReachExtent | null;
     kind: AddressKind;
+    /**
+     * The URL Temps opened it at, for an address checked from this server.
+     */
+    url?: string | null;
     /**
      * How traffic gets in, as ADR 064 D3 names it (`tunnel:<name>`,
      * `direct:<node>`, `private:<node>`).
@@ -36703,9 +36764,11 @@ export type PutImageSourceRequest = {
      */
     interval_seconds?: number | null;
     /**
-     * Keep the configuration but stop scanning.
+     * Keep the configuration but stop scanning. When left out, a source
+     * stays paused or running as it is and a new one starts running, so
+     * editing a source that was paused after a rollback does not resume it.
      */
-    paused?: boolean;
+    paused?: boolean | null;
     policy: PolicyKind;
     /**
      * Version requirement. Required for policy `semver`, refused otherwise.
@@ -36899,6 +36962,12 @@ export type ReachAction = {
 export type ReachAudience = 'public' | 'private';
 
 /**
+ * How far away someone can be and still open an address, as far as Temps
+ * has checked. Ordered: a later value includes the earlier ones.
+ */
+export type ReachExtent = 'this_computer' | 'network' | 'internet';
+
+/**
  * Something about an address that visitors can still reach.
  */
 export type ReachFinding = {
@@ -36921,6 +36990,18 @@ export type ReachState = 'reachable' | 'not_reachable' | 'checking' | 'unknown';
  * only opens on this computer is left out once the environment has another.
  */
 export type ReachSummary = {
+    extent?: ReachExtent | null;
+    /**
+     * How many of `total` are not counted in `reachable` but do open on
+     * this server's network or on the computer Temps runs on.
+     */
+    internal?: number;
+    /**
+     * One of the addresses was open from the internet and no longer is,
+     * because DNS now points it inside a network. It is a break for its
+     * visitors, even while `extent` says it opens on that network.
+     */
+    lost_internet?: boolean;
     /**
      * How many of `total` are reachable.
      */
@@ -75445,9 +75526,9 @@ export type StartPgUpgradeErrors = {
      */
     403: ProblemDetails;
     /**
-     * An upgrade is already running for this service
+     * An upgrade is already running for this service, the service is a PostgreSQL cluster, whose major version cannot be upgraded, or this server has no Docker; nothing was changed
      */
-    409: unknown;
+    409: ProblemDetails;
     /**
      * No default S3 source configured
      */
@@ -75648,6 +75729,10 @@ export type RetryPgUpgradeErrors = {
      * Not found
      */
     404: unknown;
+    /**
+     * The service is a PostgreSQL cluster, whose major version cannot be upgraded, or this server has no Docker; nothing was changed
+     */
+    409: ProblemDetails;
     /**
      * Internal error
      */

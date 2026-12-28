@@ -315,7 +315,7 @@ impl EnvironmentAddressService {
             .gather(&scope.project, &scope.environment, &settings.preview_domain)
             .await?;
         let directs = reach.directs(&settings).await;
-        let addresses = reach
+        let mut addresses = reach
             .judge(
                 environment_id,
                 &gathered.addresses,
@@ -342,6 +342,13 @@ impl EnvironmentAddressService {
                 &addresses,
             )
             .await;
+        // After the judgment is recorded, so a break it just confirmed counts.
+        super::transitions::mark_lost_internet(
+            reach.deps.db.as_ref(),
+            environment_id,
+            &mut addresses,
+        )
+        .await;
         let summary = summarize(&addresses);
         let primary = primary_address(&addresses);
         let no_address = if primary.is_none() {

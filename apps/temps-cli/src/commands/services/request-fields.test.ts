@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, test } from 'bun:test'
+import { Command } from 'commander'
+import { registerServicesEndpoints } from './endpoints.js'
 import { failureHint, linkDatabaseFields, registerServicesCommands, servicePlacement } from './index.js'
 import { restoreLocation } from './restore.js'
 import { runWithApi } from '../../lib/mock-api.js'
@@ -28,6 +30,37 @@ describe('services create placement', () => {
     expect(() => servicePlacement({ member: ['primary'] })).toThrow(/--member needs --topology cluster/)
     expect(() => servicePlacement({ topology: 'cluster', member: ['leader@1'] })).toThrow(/the role must be one of monitor, primary, replica/)
     expect(() => servicePlacement({ topology: 'cluster', member: ['primary@x'] })).toThrow(/--member primary@x/)
+  })
+})
+
+describe('services pg-upgrade', () => {
+  const reason =
+    'Major version upgrades are not supported for PostgreSQL clusters, so service 9 was left as it is. ' +
+    'To change the major version, create a new service that runs it'
+  const refused = () =>
+    Response.json({ title: 'Cluster Major Upgrade Not Supported', status: 409, detail: reason }, { status: 409 })
+
+  test('start and retry print why a cluster was refused and what to do instead', async () => {
+    const start = await runWithApi(
+      registerServicesEndpoints,
+      ['services', 'pg-upgrade', 'start', '9', '--from-version', '17', '--to-version', '18', '--from-image', 'pg:17', '--to-image', 'pg:18'],
+      { 'POST /external-services/9/upgrades': refused() },
+    )
+    expect(start.requests).toEqual(['POST /external-services/9/upgrades'])
+    expect(start.error?.message).toContain(reason)
+
+    const retry = await runWithApi(registerServicesEndpoints, ['services', 'pg-upgrade', 'retry', '9', '4'], {
+      'POST /external-services/9/upgrades/4/retry': refused(),
+    })
+    expect(retry.requests).toEqual(['POST /external-services/9/upgrades/4/retry'])
+    expect(retry.error?.message).toContain(reason)
+  })
+
+  test('the help says that clusters are not supported', () => {
+    let command = new Command()
+    registerServicesEndpoints(command)
+    for (const word of ['services', 'pg-upgrade', 'start']) command = command.commands.find((c) => c.name() === word)!
+    expect(command.description()).toContain('clusters are not supported')
   })
 })
 

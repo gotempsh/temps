@@ -72,63 +72,60 @@ pub(super) fn duplicate_key(
     }
 }
 
-/// Refuse to create the deployment of a scan's request that was overtaken,
-/// or whose `environment`, which the caller has locked, needs a second person
-/// by now: `Err(ImageAttemptSuperseded)`, which the caller settles as done
-/// without a deployment. A request keyed by anything else is not looked at.
-pub(super) async fn refuse_superseded(
-    transaction: &DatabaseTransaction,
+/// Refuse to create the deployment of a scan's request with
+/// `ImageAttemptSuperseded`, which the caller settles as done without a
+/// deployment, or give `transaction` back to create it in. A request keyed by
+/// anything else is not looked at.
+///
+/// The request was overtaken and its image is not wanted any more; or
+/// `environment`, which the caller has locked, needs a second person by now;
+/// or the image has to wait for something in the environment. In the last
+/// case the attempt is given back, so that a later scan asks for it again:
+/// a refusal therefore commits the transaction.
+pub(super) async fn refuse(
+    transaction: DatabaseTransaction,
     environment: &environments::Model,
     key: &DeploymentDuplicateKey,
-) -> Result<(), JobProcessorError> {
+) -> Result<DatabaseTransaction, JobProcessorError> {
     let DeploymentDuplicateKey::ImageAttempt(trigger) = key else {
-        return Ok(());
+        return Ok(transaction);
     };
     let (project_id, environment_id) = (environment.project_id, environment.id);
-    let failed =
-        |operation: &'static str, error: DbErr| JobProcessorError::DeploymentCreationFailed {
+    let failed = |operation| {
+        move |error: DbErr| JobProcessorError::DeploymentCreationFailed {
             project_id,
             environment_id,
             operation,
             reason: error.to_string(),
-        };
-    let mut reason = superseded_reason(transaction, project_id, environment_id, trigger)
+        }
+    };
+    let Some(reason) = refusal_reason(&transaction, environment, trigger)
         .await
-        .map_err(|error| failed("check the image source's latest attempt for", error))?;
-    // Nobody is behind a scan who could have asked for an approval (ADR-136).
-    // The attempt stays unsettled, so a later scan says so on the source, and
-    // deploys the image once approvals or the protection are off.
-    if reason.is_none() {
-        reason = match refuse_unasked(transaction, environment).await {
-            Ok(()) => None,
-            Err(refused @ DeploymentInsertError::NeedsSecondPerson { .. }) => {
-                Some(refused.to_string())
-            }
-            Err(DeploymentInsertError::Database { source, .. }) => {
-                return Err(failed("read the approval settings before creating", source));
-            }
-        };
-    }
-    match reason {
-        Some(reason) => Err(JobProcessorError::ImageAttemptSuperseded {
-            project_id,
-            environment_id,
-            source_id: trigger.source_id,
-            attempt: trigger.attempt,
-            reason,
-        }),
-        None => Ok(()),
-    }
+        .map_err(failed("check the image source's latest attempt for"))?
+    else {
+        return Ok(transaction);
+    };
+    transaction
+        .commit()
+        .await
+        .map_err(failed("finish refusing"))?;
+    Err(JobProcessorError::ImageAttemptSuperseded {
+        project_id,
+        environment_id,
+        source_id: trigger.source_id,
+        attempt: trigger.attempt,
+        reason,
+    })
 }
 
 /// Why the deployment of `trigger`'s attempt must not be created, or `None`
 /// when it may.
-async fn superseded_reason(
+async fn refusal_reason(
     transaction: &DatabaseTransaction,
-    project_id: i32,
-    environment_id: i32,
+    environment: &environments::Model,
     trigger: &ImageAutomationTrigger,
 ) -> Result<Option<String>, DbErr> {
+    let (project_id, environment_id) = (environment.project_id, environment.id);
     let Some(source) = sources::Entity::find_by_id(trigger.source_id)
         .lock_exclusive()
         .one(transaction)
@@ -156,13 +153,46 @@ async fn superseded_reason(
                 source.last_attempted_digest.as_deref().unwrap_or("unknown")
             ),
             None => format!(
-                "image source {} was pointed at something else or asked to redeploy",
+                "image source {} was pointed at something else or asked to redeploy, or its \
+                 environment was rolled back",
                 source.id
             ),
         }));
     }
 
-    // One deployment per attempt, however often its request is delivered.
+    if let Some(reason) =
+        already_deployed(transaction, project_id, environment_id, trigger, &source).await?
+    {
+        return Ok(Some(reason));
+    }
+    // Nobody is behind a scan who could have asked for an approval (ADR-136).
+    // The attempt stays unsettled, so a later scan says so on the source, and
+    // deploys the image once approvals or the protection are off.
+    match refuse_unasked(transaction, environment).await {
+        Ok(()) => {}
+        Err(refused @ DeploymentInsertError::NeedsSecondPerson { .. }) => {
+            return Ok(Some(refused.to_string()));
+        }
+        Err(DeploymentInsertError::Database { source, .. }) => return Err(source),
+    }
+    // Read with the environment locked and no pause in progress, so what is
+    // found here is still true when the deployment is created.
+    let hold = sources::deployment_hold(transaction, &source).await?;
+    if let Some(reason) = &hold {
+        give_back(transaction, trigger, reason).await?;
+    }
+    Ok(hold)
+}
+
+/// One deployment per attempt, however often its request is delivered: why
+/// this delivery needs none, if so.
+async fn already_deployed(
+    transaction: &DatabaseTransaction,
+    project_id: i32,
+    environment_id: i32,
+    trigger: &ImageAutomationTrigger,
+    source: &sources::Model,
+) -> Result<Option<String>, DbErr> {
     let Some(existing) = deployments::Entity::find()
         .filter(deployments::Column::ProjectId.eq(project_id))
         .filter(deployments::Column::EnvironmentId.eq(environment_id))
@@ -181,8 +211,7 @@ async fn superseded_reason(
     // being planned: the request stands, unless something newer took effect
     // on the environment since. Creating the new deployment cancels the one
     // left behind, like any other deployment still on its way.
-    if !is_restart_interrupted_durable_deployment(&existing) && !left_unplanned(&existing, &source)
-    {
+    if !is_restart_interrupted_durable_deployment(&existing) && !left_unplanned(&existing, source) {
         return Ok(Some(format!(
             "deployment {} ({}) was already created for it",
             existing.id, existing.state
@@ -192,6 +221,14 @@ async fn superseded_reason(
         .filter(deployments::Column::ProjectId.eq(project_id))
         .filter(deployments::Column::EnvironmentId.eq(environment_id))
         .filter(deployments::Column::State.is_in(SUPERSEDING_STATES))
+        // A failover recovery of what ran before that deployment put back
+        // the older image and did not replace this one: it is waited for
+        // while it runs (`deployment_hold`), and then the request stands.
+        .filter(Expr::cust_with_values(
+            "NOT (coalesce(context_vars ->> 'trigger', '') = 'failover_recovery' \
+               AND coalesce((context_vars ->> 'recovery_of_deployment_id')::bigint, $1) < $1)",
+            [i64::from(existing.id)],
+        ))
         .filter(
             Condition::any()
                 .add(deployments::Column::CreatedAt.gt(existing.created_at))
@@ -212,6 +249,34 @@ async fn superseded_reason(
             existing.id
         )
     }))
+}
+
+/// The attempt's image has to wait: forget the attempt, as if the scan had
+/// not recorded it, and show what it waits for.
+async fn give_back(
+    transaction: &DatabaseTransaction,
+    trigger: &ImageAutomationTrigger,
+    reason: &str,
+) -> Result<(), DbErr> {
+    let never = || Expr::value(None::<chrono::DateTime<chrono::Utc>>);
+    sources::hold(sources::Entity::update_many(), reason)
+        .col_expr(
+            sources::Column::LastAttemptedTag,
+            Expr::value(None::<String>),
+        )
+        .col_expr(
+            sources::Column::LastAttemptedDigest,
+            Expr::value(None::<String>),
+        )
+        .col_expr(sources::Column::LastAttemptedAt, never())
+        .col_expr(sources::Column::LastAttemptSeq, Expr::value(None::<i64>))
+        .col_expr(sources::Column::LastAttemptSettledAt, never())
+        .col_expr(sources::Column::LastAttemptResentAt, never())
+        .filter(sources::Column::Id.eq(trigger.source_id))
+        .filter(sources::Column::LastAttemptSeq.eq(trigger.attempt))
+        .exec(transaction)
+        .await?;
+    Ok(())
 }
 
 /// Whether `deployment`, the one of `source`'s latest attempt, was created
@@ -497,8 +562,76 @@ mod tests {
         }
     }
 
-    /// The same without a database server: the refusal comes from the locked
-    /// environment and the settings read under that lock.
+    /// The request of an attempt is still in the queue when its environment
+    /// is rolled back. Until the rollback is admitted to run, the request
+    /// waits for it like for any other deployment on its way, and nothing
+    /// else changes. After that it is never deployed, whenever it arrives.
+    #[tokio::test]
+    async fn a_request_that_arrives_around_a_rollback_is_not_deployed() {
+        for arrives_before_admission in [true, false] {
+            let Some((_test, db)) = following(Some(5)).await else {
+                return;
+            };
+            db.execute_unprepared(&format!(
+                "UPDATE environments SET name = 'qa', slug = 'qa' WHERE id = {ENVIRONMENT}; \
+                 UPDATE environment_image_sources \
+                     SET last_seen_tag = 'latest', last_seen_digest = '{}'",
+                digest('b')
+            ))
+            .await
+            .unwrap();
+            let now = chrono::Utc::now();
+            let rollback = deployments::ActiveModel {
+                project_id: Set(PROJECT),
+                environment_id: Set(ENVIRONMENT),
+                slug: Set("shop-rollback".to_string()),
+                state: Set("pending".to_string()),
+                metadata: Set(Some(deployments::DeploymentMetadata {
+                    is_rollback: true,
+                    ..Default::default()
+                })),
+                created_at: Set(now),
+                updated_at: Set(now),
+                ..Default::default()
+            };
+            let rollback = deployments::Entity::insert(rollback)
+                .exec(db.as_ref())
+                .await
+                .unwrap()
+                .last_insert_id;
+
+            if arrives_before_admission {
+                let reason = superseded(deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await);
+                assert!(
+                    reason.contains(&format!("Deployment {rollback} ")),
+                    "{reason}"
+                );
+            } else {
+                assert_eq!(source(&db).await.last_attempt_seq, Some(5));
+            }
+
+            assert!(
+                JobProcessorService::try_admit_deployment(&db, None, rollback)
+                    .await
+                    .unwrap()
+            );
+
+            let stopped = source(&db).await;
+            assert!(!stopped.paused, "nobody depends on this environment");
+            assert_eq!(stopped.last_attempt_seq, None);
+            assert_eq!(
+                stopped.last_attempted_digest,
+                Some(digest('b')),
+                "a later scan does not ask for the image again"
+            );
+            let reason = superseded(deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await);
+            assert!(reason.contains("rolled back"), "{reason}");
+            assert_eq!(all(&db).await.len(), 1, "only the rollback");
+        }
+    }
+
+    /// The second-person check without a database server: the refusal comes
+    /// from the locked environment and the settings read under that lock.
     #[tokio::test]
     async fn a_scan_is_refused_on_the_locked_environment_while_approvals_are_on() {
         let settings = |enabled| temps_entities::approval_settings::Model {
@@ -523,6 +656,7 @@ mod tests {
             tag_pattern: None,
             interval_seconds: 300,
             paused: false,
+            pause_reason: None,
             generation: 0,
             claim_seq: 5,
             next_scan_at: now,
@@ -552,11 +686,13 @@ mod tests {
                 .append_query_results([vec![source.clone()]])
                 .append_query_results([Vec::<deployments::Model>::new()])
                 .append_query_results([vec![settings(approvals)]])
+                // Nothing in the environment to wait for.
+                .append_query_results([Vec::<deployments::Model>::new()])
                 .into_connection();
             let transaction = db.begin().await.unwrap();
 
-            let answer = super::refuse_superseded(
-                &transaction,
+            let answer = super::refuse(
+                transaction,
                 &protected,
                 &DeploymentDuplicateKey::ImageAttempt(trigger(5, 'b')),
             )
@@ -566,8 +702,9 @@ mod tests {
                 Err(JobProcessorError::ImageAttemptSuperseded { reason, .. }) if approvals => {
                     assert!(reason.contains("nobody approved"), "{reason}");
                 }
-                Ok(()) if !approvals => {}
-                other => panic!("approvals on: {approvals}, got {other:?}"),
+                Ok(_) if !approvals => {}
+                Ok(_) => panic!("nobody approved this deployment"),
+                Err(error) => panic!("approvals on: {approvals}, got {error:?}"),
             }
         }
     }
@@ -969,6 +1106,203 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, deployment.id);
         assert_eq!(rows[0].state, "pending");
+    }
+
+    /// Deployment `id` in `state`, made `age` (an SQL interval) ago, with one
+    /// planned job. `context` is its trigger context.
+    async fn deployment(
+        db: &DatabaseConnection,
+        id: i32,
+        state: &str,
+        age: &str,
+        context: serde_json::Value,
+    ) {
+        db.execute_unprepared(&format!(
+            "INSERT INTO deployments (id, project_id, environment_id, slug, state, metadata, \
+                 context_vars, image_name, created_at, updated_at) \
+             VALUES ({id}, {PROJECT}, {ENVIRONMENT}, 'shop-{id}', '{state}', '{{}}'::jsonb, \
+                 '{context}'::jsonb, 'ghcr.io/org/app:manual', now() - interval '{age}', now()); \
+             {}",
+            job_of(id)
+        ))
+        .await
+        .expect("insert a deployment");
+    }
+
+    async fn runs(db: &DatabaseConnection, id: i32) {
+        db.execute_unprepared(&format!(
+            "UPDATE environments SET current_deployment_id = {id} WHERE id = {ENVIRONMENT}"
+        ))
+        .await
+        .expect("make a deployment the current one");
+    }
+
+    async fn state_of(db: &DatabaseConnection, id: i32) -> String {
+        deployments::Entity::find_by_id(id)
+            .one(db)
+            .await
+            .expect("load a deployment")
+            .expect("the deployment exists")
+            .state
+    }
+
+    /// The attempt was given back, so a later scan asks for it again, soon.
+    async fn assert_asked_for_again_later(db: &DatabaseConnection, why: &str) {
+        let source = source(db).await;
+        assert_eq!(source.last_attempt_seq, None);
+        assert_eq!(source.last_attempted_digest, None);
+        assert_eq!(source.last_scan_status.as_deref(), Some("held"));
+        let reason = source.last_scan_error.expect("the reason is shown");
+        assert!(reason.contains(why), "{reason}");
+        assert!(
+            source.next_scan_at <= chrono::Utc::now() + chrono::Duration::minutes(6),
+            "next scan at {}",
+            source.next_scan_at
+        );
+    }
+
+    /// An operator pauses the environment at the moment its queued update is
+    /// turned into a deployment. A pause holds the lifecycle lock while it
+    /// writes and stops containers, so the consumer waits for it and then
+    /// sees the environment paused: nothing is created over it.
+    #[tokio::test]
+    async fn a_pause_in_progress_is_waited_for_and_nothing_is_deployed_over_it() {
+        let Some((_test, db)) = following(Some(5)).await else {
+            return;
+        };
+        deployment(&db, 8400, "completed", "1 hour", serde_json::json!({})).await;
+        runs(&db, 8400).await;
+        db.execute_unprepared(
+            "UPDATE environment_image_sources SET next_scan_at = now() + interval '1 day'",
+        )
+        .await
+        .unwrap();
+        let pausing =
+            crate::jobs::mark_deployment_complete::environment_lifecycle_lock(ENVIRONMENT)
+                .lock_owned()
+                .await;
+
+        let delivery = tokio::spawn({
+            let db = db.clone();
+            async move { deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await }
+        });
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            !delivery.is_finished(),
+            "the consumer decided while a pause was in progress"
+        );
+        db.execute_unprepared("UPDATE deployments SET state = 'paused' WHERE id = 8400")
+            .await
+            .unwrap();
+        drop(pausing);
+
+        let reason = superseded(delivery.await.expect("delivery task"));
+        assert!(reason.contains("8400"), "{reason}");
+        assert_eq!(all(&db).await.len(), 1, "a deployment was created");
+        assert_asked_for_again_later(&db, "paused").await;
+    }
+
+    /// A node went away and the environment is being recovered on another
+    /// one when an update's request arrives, for the first time or replayed
+    /// after a restart cut its deployment short. Creating the update would
+    /// cancel the recovery, and an update that then fails would leave the
+    /// environment with nothing running: the recovery finishes first.
+    #[tokio::test]
+    async fn a_failover_recovery_in_progress_is_not_cancelled_by_an_update() {
+        for replayed in [false, true] {
+            let Some((_test, db)) = following(Some(5)).await else {
+                return;
+            };
+            deployment(&db, 8400, "completed", "1 day", serde_json::json!({})).await;
+            runs(&db, 8400).await;
+            if replayed {
+                let interrupted = created(deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await);
+                created_ago(&db, interrupted.id, "10 minutes").await;
+                db.execute_unprepared(&format!(
+                    "UPDATE deployments SET id = 8410, state = 'cancelled', \
+                         cancelled_reason = '{SERVER_RESTART_CANCELLED_REASON}' WHERE id = {}",
+                    interrupted.id
+                ))
+                .await
+                .unwrap();
+            }
+            let recovery = serde_json::json!({
+                "trigger": "failover_recovery", "recovery_of_deployment_id": 8400,
+            });
+            deployment(&db, 8411, "running", "1 minute", recovery).await;
+            let before = all(&db).await.len();
+
+            let reason = superseded(deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await);
+
+            assert!(reason.contains("8411"), "replayed {replayed}: {reason}");
+            assert_eq!(state_of(&db, 8411).await, "running", "replayed {replayed}");
+            assert_eq!(all(&db).await.len(), before);
+            assert_asked_for_again_later(&db, "8411").await;
+        }
+    }
+
+    /// The recovery finished before the interrupted update's request came
+    /// back. It put back what ran before the update, so the update is still
+    /// wanted. A recovery of something newer than the update is not that.
+    #[tokio::test]
+    async fn an_update_cut_short_before_a_recovery_is_deployed_after_it() {
+        let Some((_test, db)) = following(Some(5)).await else {
+            return;
+        };
+        deployment(&db, 8400, "stopped", "1 day", serde_json::json!({})).await;
+        let interrupted = created(deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await);
+        created_ago(&db, interrupted.id, "10 minutes").await;
+        db.execute_unprepared(&format!(
+            "UPDATE deployments SET id = 8410, state = 'cancelled', \
+                 cancelled_reason = '{SERVER_RESTART_CANCELLED_REASON}' WHERE id = {}",
+            interrupted.id
+        ))
+        .await
+        .unwrap();
+        let recovery = |of: i32| serde_json::json!({"trigger": "failover_recovery", "recovery_of_deployment_id": of});
+        deployment(&db, 8411, "completed", "1 minute", recovery(8420)).await;
+        runs(&db, 8411).await;
+        let reason = superseded(deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await);
+        assert!(reason.contains("8411 replaced"), "{reason}");
+
+        db.execute_unprepared(&format!(
+            "UPDATE deployments SET context_vars = '{}'::jsonb WHERE id = 8411",
+            recovery(8400)
+        ))
+        .await
+        .unwrap();
+        created(deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await);
+        assert_eq!(state_of(&db, 8411).await, "completed");
+    }
+
+    /// Somebody's own deployment is on its way: the update waits for it. The
+    /// source's earlier update is not somebody else's, and is replaced. A
+    /// deployment that was created and never planned runs nothing and is not
+    /// waited for.
+    #[tokio::test]
+    async fn an_update_waits_for_other_work_and_replaces_only_its_own() {
+        let Some((_test, db)) = following(Some(5)).await else {
+            return;
+        };
+        deployment(&db, 8401, "running", "1 minute", serde_json::json!({})).await;
+        let reason = superseded(deliver(&db, ENVIRONMENT, &trigger(5, 'b')).await);
+        assert!(reason.contains("8401"), "{reason}");
+        assert_eq!(state_of(&db, 8401).await, "running");
+        assert_asked_for_again_later(&db, "8401").await;
+
+        db.execute_unprepared(&format!(
+            "UPDATE environment_image_sources SET last_attempt_seq = 6; \
+             UPDATE deployments SET context_vars = '{{\"image_source_id\": {SOURCE}, \
+                 \"image_attempt\": 5}}'::jsonb WHERE id = 8401; \
+             INSERT INTO deployments (id, project_id, environment_id, slug, state, metadata, \
+                 created_at, updated_at) \
+             VALUES (8402, {PROJECT}, {ENVIRONMENT}, 'shop-left', 'pending', '{{}}'::jsonb, \
+                 now() - interval '10 minutes', now())"
+        ))
+        .await
+        .unwrap();
+        created(deliver(&db, ENVIRONMENT, &trigger(6, 'b')).await);
+        assert_eq!(state_of(&db, 8401).await, "cancelled");
     }
 
     #[test]
