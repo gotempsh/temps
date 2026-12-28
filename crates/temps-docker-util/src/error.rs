@@ -133,6 +133,14 @@ pub enum DockerUtilError {
         source: DockerError,
     },
 
+    /// The daemon did not read, give or remove a name of an image.
+    #[error("Failed to {operation} '{name}': {source}")]
+    ImageNaming {
+        operation: &'static str,
+        name: String,
+        source: DockerError,
+    },
+
     /// Docker's answer to an image listing is not the JSON array of images
     /// its API documents (`reason` says how), so nothing is listed from it.
     #[error("Docker's image listing is not a JSON array of images (at byte {offset}): {reason}")]
@@ -154,8 +162,9 @@ pub enum DockerUtilError {
     )]
     ImageListingEntryTooLarge { offset: u64, max_bytes: usize },
 
-    /// More images were passed to one removal call than it accepts.
-    #[error("Refusing to remove {requested} images in one call; at most {max} are accepted")]
+    /// More images, or names of images, were passed to one call than it
+    /// accepts.
+    #[error("Refusing {requested} images in one call; at most {max} are accepted")]
     ImageBatchTooLarge { requested: usize, max: usize },
 
     /// The Docker daemon rejected or aborted an upload.
@@ -184,6 +193,7 @@ impl DockerUtilError {
             | Self::PullFailed { source, .. }
             | Self::Network { source, .. }
             | Self::OwnContainerInspect { source, .. }
+            | Self::ImageNaming { source, .. }
             | Self::ImageInventory { source, .. } => Ok(source),
             other @ (Self::ExecTimedOut { .. }
             | Self::ImageBatchTooLarge { .. }
@@ -212,6 +222,7 @@ impl DockerUtilError {
             | Self::PullFailed { source, .. }
             | Self::Network { source, .. }
             | Self::OwnContainerInspect { source, .. }
+            | Self::ImageNaming { source, .. }
             | Self::ImageInventory { source, .. } => source.to_string(),
             Self::PullStalled { idle_secs, .. } => {
                 format!("no progress from the Docker daemon for {idle_secs}s")

@@ -16,10 +16,20 @@
 //! check skips an imported service, whose container is the operator's, and a
 //! worker's agent does not run it: those containers need recreating by hand.
 //!
+//! Recreating is only advised when the container's own data directory and
+//! mounts show that a new one would see the same data ([`CarryOver`]). Many
+//! containers created on a worker keep their data outside the service's
+//! volume: for those, and whenever it could not be checked, there is no
+//! `action`, and `reason` says to leave the container and move the data.
+//! Start on the control plane never loses data either way: it goes through
+//! `recreate_guard`, which refuses such a replacement and starts the existing
+//! container unchanged.
+//!
 //! This is read from `docker inspect`, never by running anything in the
 //! container, and it changes nothing: the operator decides when to recreate
 //! the container.
 
+use crate::externalsvc::postgres::postgres_volume_names;
 use crate::remote_service_client::{
     AgentSupport, ContainerDnsConfig, ContainerResolver, ServiceContainerRuntime,
 };
@@ -28,9 +38,13 @@ use chrono::{DateTime, Utc};
 use sea_orm::EntityTrait;
 use serde::{Deserialize, Serialize};
 use temps_entities::{external_services, nodes, s3_sources, settings};
+use temps_service_protocol::ContainerStorage;
 use tracing::warn;
 use utoipa::ToSchema;
 
+use super::data_carry_over::{
+    carry_over, AdvisedContainer, CarryOver, DataLocation, ExpectedStorage,
+};
 use super::runtime_limits::{agent_too_old, no_local_docker_reason, MemberContainer};
 use super::s3_reach::ContainerS3Endpoint;
 
@@ -65,6 +79,10 @@ pub enum ClusterDnsReadiness {
 
 /// What the operator can do about a container that cannot resolve overlay
 /// names. Nothing is done on their behalf.
+// Given only when the data was checked to survive it. "Leave it and move the
+// data" has no value here: clients from before it would not know it (the CLI
+// spreads `undefined` for one), while all of them print `reason` when there
+// is no action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ClusterDnsAction {
@@ -140,7 +158,11 @@ impl ServiceHost {
 /// What reading a container's resolver settings found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ContainerDnsReading {
-    Reported(ContainerDnsConfig),
+    Reported {
+        dns: ContainerDnsConfig,
+        /// `None` when the node's agent does not report it.
+        storage: Option<ContainerStorage>,
+    },
     /// No container has this name on its node.
     Missing,
     /// The settings could not be read; the reason.
@@ -161,33 +183,144 @@ pub(crate) struct ClusterDnsFacts {
     pub cluster_dns_enabled: bool,
     pub container_name: Option<String>,
     pub reading: ContainerDnsReading,
+    /// Whether a new container would see this one's data. Only used for a
+    /// container that lacks the resolver.
+    pub data: CarryOver,
 }
 
-/// The reason given when a container was created before cluster DNS.
-pub(crate) fn created_before_reason(service_name: &str, host: &ServiceHost) -> String {
-    format!(
-        "Service {service_name} on {} was created before cluster DNS was enabled there, so its \
-         container cannot resolve overlay addresses (*.temps.local) and its backups cannot reach \
-         an object store on another node. Recreating the container fixes it; restarting does \
-         not, because Docker keeps a container's resolver until the container is replaced. \
-         Temps cannot recreate this container for you yet: a new container that mounts the \
-         service's existing data volume keeps its data, while deleting the service deletes it",
-        host.phrase()
-    )
+impl ClusterDnsFacts {
+    /// What the data must be on, for messages. The name is the one Temps
+    /// gives the service's volume, not one read from the container.
+    fn data_volume_phrase(&self) -> String {
+        if self.imported {
+            "a named volume or a host directory".to_string()
+        } else {
+            format!(
+                "the service's volume '{}'",
+                postgres_volume_names(&self.service_name)[0]
+            )
+        }
+    }
+
+    fn check_data_first(&self, why: &str) -> String {
+        AdvisedContainer {
+            name: self.container_name.as_deref().unwrap_or("CONTAINER"),
+            host: &self.host.phrase(),
+            on_worker: matches!(self.host, ServiceHost::Worker { .. }),
+        }
+        .check_first(why, &self.data_volume_phrase())
+    }
+
+    fn leave_and_move(&self, location: DataLocation) -> String {
+        AdvisedContainer {
+            name: self.container_name.as_deref().unwrap_or("CONTAINER"),
+            host: &self.host.phrase(),
+            on_worker: matches!(self.host, ServiceHost::Worker { .. }),
+        }
+        .leave_and_move(location)
+    }
 }
 
-/// The reason given for a control-plane container without the resolver.
-pub(crate) fn control_plane_reason(service_name: &str) -> String {
-    format!(
-        "Service {service_name} on the control plane was created before it was given the \
-         cluster resolver (before cluster DNS was enabled, or before Temps gave PostgreSQL \
-         containers on the control plane the resolver), so its container cannot resolve overlay \
-         addresses (*.temps.local) and its backups cannot reach an object store on another node. \
-         Stop and Start the service to recreate the container (data is kept): Start recreates a \
-         container that lacks the resolver, with the same data volume. Restarting the container \
-         alone does not, because Docker keeps a container's resolver until the container is \
-         replaced"
-    )
+/// The reason and the action for a worker's container without the resolver.
+/// Temps does not recreate it there, so the operator would do it by hand.
+fn worker_advice(facts: &ClusterDnsFacts) -> (String, Option<ClusterDnsAction>) {
+    let problem = format!(
+        "Service {} on {} was created before cluster DNS was enabled there, so its container \
+         cannot resolve overlay addresses (*.temps.local) and its backups cannot reach an object \
+         store on another node.",
+        facts.service_name,
+        facts.host.phrase()
+    );
+    match &facts.data {
+        CarryOver::Kept => (
+            format!(
+                "{problem} Recreating the container fixes it; restarting does not, because Docker \
+                 keeps a container's resolver until the container is replaced. Temps cannot \
+                 recreate this container for you yet: its data is on the service's volume, so a \
+                 new container that mounts the service's existing data volume at the same path, \
+                 with the same PGDATA, keeps its data, while deleting the service deletes it"
+            ),
+            Some(ClusterDnsAction::RecreateContainer),
+        ),
+        CarryOver::NotKept(location) => (
+            format!("{problem} {}", facts.leave_and_move(*location)),
+            None,
+        ),
+        CarryOver::Unchecked(why) => (format!("{problem} {}", facts.check_data_first(why)), None),
+    }
+}
+
+/// The reason and the action for a control-plane container without the
+/// resolver. Start replaces it only through the recreate guard, so Stop and
+/// Start never loses data; whether it fixes anything depends on the guard.
+fn control_plane_advice(facts: &ClusterDnsFacts) -> (String, Option<ClusterDnsAction>) {
+    let problem = format!(
+        "Service {} on the control plane was created before it was given the cluster resolver \
+         (before cluster DNS was enabled, or before Temps gave PostgreSQL containers on the \
+         control plane the resolver), so its container cannot resolve overlay addresses \
+         (*.temps.local) and its backups cannot reach an object store on another node.",
+        facts.service_name
+    );
+    match &facts.data {
+        CarryOver::Kept => (
+            format!(
+                "{problem} Stop and Start the service to recreate the container (data is kept): \
+                 Start recreates a container that lacks the resolver, with the same data volume. \
+                 Restarting the container alone does not, because Docker keeps a container's \
+                 resolver until the container is replaced"
+            ),
+            Some(ClusterDnsAction::StopAndStartService),
+        ),
+        CarryOver::NotKept(location) => (
+            format!(
+                "{problem} Stopping and starting the service does not fix it: Start leaves this \
+                 container in place, because a new one would not see its data. {}",
+                facts.leave_and_move(*location)
+            ),
+            None,
+        ),
+        CarryOver::Unchecked(why) => (
+            format!(
+                "{problem} Stopping and starting the service checks again: Start replaces the \
+                 container only when the new one would see the same data, and otherwise starts \
+                 this one unchanged. {}",
+                facts.check_data_first(why)
+            ),
+            None,
+        ),
+    }
+}
+
+/// The reason and the action for an imported container on the control plane
+/// without the resolver: Start only restarts it, so the operator recreates it.
+fn imported_advice(facts: &ClusterDnsFacts) -> (String, Option<ClusterDnsAction>) {
+    let container = facts
+        .container_name
+        .as_deref()
+        .map_or_else(String::new, |name| format!(" '{name}'"));
+    let problem = format!(
+        "Service {} on the control plane was imported from a container{container} that has no \
+         cluster resolver, so it cannot resolve overlay addresses (*.temps.local) and its backups \
+         cannot reach an object store on another node. Temps does not recreate an imported \
+         container, and stopping and starting the service only restarts it, which keeps its \
+         resolver.",
+        facts.service_name
+    );
+    match &facts.data {
+        CarryOver::Kept => (
+            format!(
+                "{problem} Recreate the container yourself with the control plane's cluster \
+                 resolver as its DNS server and temps.local as its search domain, mounting its \
+                 existing data volume at the same path, with the same PGDATA, to keep the data"
+            ),
+            Some(ClusterDnsAction::RecreateContainer),
+        ),
+        CarryOver::NotKept(location) => (
+            format!("{problem} {}", facts.leave_and_move(*location)),
+            None,
+        ),
+        CarryOver::Unchecked(why) => (format!("{problem} {}", facts.check_data_first(why)), None),
+    }
 }
 
 /// The reason given for a container whose nameservers Temps did not set:
@@ -206,21 +339,6 @@ pub(crate) fn custom_resolver_reason(
          container",
         host.phrase(),
         servers.join(", ")
-    )
-}
-
-/// The reason given for an imported container on the control plane without
-/// the resolver: Start only restarts it, so the operator recreates it.
-pub(crate) fn imported_reason(service_name: &str, container: Option<&str>) -> String {
-    let container = container.map_or_else(String::new, |name| format!(" '{name}'"));
-    format!(
-        "Service {service_name} on the control plane was imported from a container{container} \
-         that has no cluster resolver, so it cannot resolve overlay addresses (*.temps.local) and \
-         its backups cannot reach an object store on another node. Temps does not recreate an \
-         imported container, and stopping and starting the service only restarts it, which keeps \
-         its resolver. Recreate the container yourself with the control plane's cluster resolver \
-         as its DNS server and temps.local as its search domain, mounting its existing data \
-         volume to keep the data"
     )
 }
 
@@ -261,38 +379,36 @@ pub(crate) fn assess_cluster_dns(
         )
     } else {
         match &facts.reading {
-            ContainerDnsReading::Reported(dns) if dns.resolver() == ContainerResolver::Cluster => {
+            ContainerDnsReading::Reported { dns, .. }
+                if dns.resolver() == ContainerResolver::Cluster =>
+            {
                 (ClusterDnsReadiness::Ready, None, None)
             }
-            ContainerDnsReading::Reported(dns) if dns.resolver() == ContainerResolver::Custom => (
-                ClusterDnsReadiness::Unknown,
-                Some(custom_resolver_reason(
-                    &facts.service_name,
-                    &facts.host,
-                    &dns.servers,
-                )),
-                None,
-            ),
-            ContainerDnsReading::Reported(_) => match facts.host {
-                ServiceHost::ControlPlane if facts.imported => (
-                    ClusterDnsReadiness::CreatedBeforeClusterDns,
-                    Some(imported_reason(
+            ContainerDnsReading::Reported { dns, .. }
+                if dns.resolver() == ContainerResolver::Custom =>
+            {
+                (
+                    ClusterDnsReadiness::Unknown,
+                    Some(custom_resolver_reason(
                         &facts.service_name,
-                        facts.container_name.as_deref(),
+                        &facts.host,
+                        &dns.servers,
                     )),
-                    Some(ClusterDnsAction::RecreateContainer),
-                ),
-                ServiceHost::ControlPlane => (
+                    None,
+                )
+            }
+            ContainerDnsReading::Reported { .. } => {
+                let (reason, action) = match facts.host {
+                    ServiceHost::ControlPlane if facts.imported => imported_advice(&facts),
+                    ServiceHost::ControlPlane => control_plane_advice(&facts),
+                    ServiceHost::Worker { .. } => worker_advice(&facts),
+                };
+                (
                     ClusterDnsReadiness::CreatedBeforeClusterDns,
-                    Some(control_plane_reason(&facts.service_name)),
-                    Some(ClusterDnsAction::StopAndStartService),
-                ),
-                ServiceHost::Worker { .. } => (
-                    ClusterDnsReadiness::CreatedBeforeClusterDns,
-                    Some(created_before_reason(&facts.service_name, &facts.host)),
-                    Some(ClusterDnsAction::RecreateContainer),
-                ),
-            },
+                    Some(reason),
+                    action,
+                )
+            }
             ContainerDnsReading::Missing => (
                 ClusterDnsReadiness::Unknown,
                 Some(format!(
@@ -307,9 +423,10 @@ pub(crate) fn assess_cluster_dns(
             ContainerDnsReading::Unreadable(why) => (
                 ClusterDnsReadiness::Unknown,
                 Some(format!(
-                    "The resolver of service {} on {} could not be read: {why}",
+                    "The resolver of service {} on {} could not be read: {why}. {}",
                     facts.service_name,
-                    facts.host.phrase()
+                    facts.host.phrase(),
+                    facts.check_data_first("the container could not be read")
                 )),
                 None,
             ),
@@ -351,6 +468,25 @@ pub(crate) fn overlay_blocker(
         | ClusterDnsReadiness::NotNeeded
         | ClusterDnsReadiness::Ready
         | ClusterDnsReadiness::Unknown => None,
+    }
+}
+
+/// What the recreate guard's check means for the advice. A refusal wins over
+/// what the mounts say. Without one the mounts still decide: the check also
+/// passes when it had no replacement to compare. Its error is not repeated,
+/// because it can name paths read from the container's environment. Pure.
+fn after_guard(located: CarryOver, checked: Result<(), ExternalServiceError>) -> CarryOver {
+    match (checked, located) {
+        (Ok(()), located) => located,
+        (Err(ExternalServiceError::DataSafetyRefusal { .. }), CarryOver::NotKept(location)) => {
+            CarryOver::NotKept(location)
+        }
+        (Err(ExternalServiceError::DataSafetyRefusal { .. }), _) => {
+            CarryOver::NotKept(DataLocation::OtherPlace)
+        }
+        (Err(_), _) => {
+            CarryOver::Unchecked("checking what a new container would mount failed".to_string())
+        }
     }
 }
 
@@ -436,15 +572,63 @@ impl ExternalServiceManager {
         };
         match runtime {
             Ok(runtime) if !runtime.found => ContainerDnsReading::Missing,
-            Ok(runtime) => ContainerDnsReading::Reported(runtime.dns.unwrap_or_default()),
+            Ok(runtime) => ContainerDnsReading::Reported {
+                dns: runtime.dns.unwrap_or_default(),
+                storage: runtime.storage,
+            },
             Err(reason) => ContainerDnsReading::Unreadable(reason),
         }
     }
 
+    /// Whether a new container of `service` would see the data of the one
+    /// `reading` describes. Asked only for a container that lacks the
+    /// resolver, the only one anybody is told to recreate.
+    async fn data_carry_over(
+        &self,
+        service: &external_services::Model,
+        host: &ServiceHost,
+        imported: bool,
+        reading: &ContainerDnsReading,
+    ) -> CarryOver {
+        let ContainerDnsReading::Reported { dns, storage } = reading else {
+            return CarryOver::Unchecked("the container could not be read".to_string());
+        };
+        if dns.resolver() != ContainerResolver::DockerEmbedded {
+            return CarryOver::Unchecked("it was not checked".to_string());
+        }
+        let [volume] = postgres_volume_names(&service.name);
+        let located = carry_over(
+            storage.as_ref(),
+            if imported {
+                ExpectedStorage::OperatorMounts
+            } else {
+                ExpectedStorage::ServiceVolume(&volume)
+            },
+            || match host {
+                ServiceHost::ControlPlane => "its mounts were not reported".to_string(),
+                ServiceHost::Worker { node_id, name } => {
+                    agent_too_old(name, *node_id, "a container's data directory and mounts")
+                }
+            },
+        );
+        if imported || *host != ServiceHost::ControlPlane {
+            return located;
+        }
+        // Start on the control plane decides with the recreate guard, which
+        // checks more than the mounts: ask it the question Start will ask.
+        let check = async {
+            let parameters = self.get_service_parameters(service.id).await?;
+            self.ensure_recreate_keeps_data(service, &parameters, "giving it the cluster resolver")
+                .await
+        };
+        after_guard(located, check.await)
+    }
+
     /// Whether service `service_id`'s container can resolve overlay names
     /// (`*.temps.local`), and if not, why and what fixes it. Reads the
-    /// container's `HostConfig` with one inspect on its node; changes
-    /// nothing.
+    /// container's resolver, data directory and mounts with one inspect on
+    /// its node (on the control plane also the recreate guard's read-only
+    /// check, when the resolver is missing); changes nothing.
     pub async fn service_cluster_dns_status(
         &self,
         service_id: i32,
@@ -481,6 +665,9 @@ impl ExternalServiceManager {
         } else {
             (None, ContainerDnsReading::Missing)
         };
+        let data = self
+            .data_carry_over(&service, &host, imported, &reading)
+            .await;
         Ok(assess_cluster_dns(
             ClusterDnsFacts {
                 service_id,
@@ -492,6 +679,7 @@ impl ExternalServiceManager {
                 cluster_dns_enabled,
                 container_name,
                 reading,
+                data,
             },
             Utc::now(),
         ))
@@ -572,7 +760,17 @@ mod tests {
             cluster_dns_enabled: true,
             container_name: Some("postgres-orders-db".to_string()),
             reading,
+            data: CarryOver::Kept,
         }
+    }
+
+    fn reported(dns: ContainerDnsConfig) -> ContainerDnsReading {
+        ContainerDnsReading::Reported { dns, storage: None }
+    }
+
+    /// A container without the cluster resolver.
+    fn stale() -> ContainerDnsReading {
+        reported(ContainerDnsConfig::default())
     }
 
     fn wired() -> ContainerDnsConfig {
@@ -584,10 +782,7 @@ mod tests {
 
     #[test]
     fn a_container_with_the_cluster_resolver_is_ready() {
-        let status = assess_cluster_dns(
-            facts(worker(), ContainerDnsReading::Reported(wired())),
-            at(),
-        );
+        let status = assess_cluster_dns(facts(worker(), reported(wired())), at());
         assert!(status.cluster_dns_ready);
         assert_eq!(status.state, ClusterDnsReadiness::Ready);
         assert_eq!(status.reason, None);
@@ -598,13 +793,7 @@ mod tests {
 
     #[test]
     fn a_worker_container_without_the_resolver_was_created_before_cluster_dns() {
-        let status = assess_cluster_dns(
-            facts(
-                worker(),
-                ContainerDnsReading::Reported(ContainerDnsConfig::default()),
-            ),
-            at(),
-        );
+        let status = assess_cluster_dns(facts(worker(), stale()), at());
         assert!(!status.cluster_dns_ready);
         assert_eq!(status.state, ClusterDnsReadiness::CreatedBeforeClusterDns);
         assert_eq!(status.action, Some(ClusterDnsAction::RecreateContainer));
@@ -621,7 +810,10 @@ mod tests {
         );
         assert!(reason.contains("restarting does not"), "{reason}");
         assert!(
-            reason.contains("existing data volume keeps its data"),
+            reason.contains(
+                "mounts the service's existing data volume at the same path, with the same \
+                 PGDATA, keeps its data"
+            ),
             "{reason}"
         );
         assert!(
@@ -635,13 +827,7 @@ mod tests {
     /// a worker's, and Stop then Start is what fixes it.
     #[test]
     fn a_control_plane_container_without_the_resolver_is_fixed_by_stop_and_start() {
-        let status = assess_cluster_dns(
-            facts(
-                ServiceHost::ControlPlane,
-                ContainerDnsReading::Reported(ContainerDnsConfig::default()),
-            ),
-            at(),
-        );
+        let status = assess_cluster_dns(facts(ServiceHost::ControlPlane, stale()), at());
         assert!(!status.cluster_dns_ready);
         assert_eq!(status.state, ClusterDnsReadiness::CreatedBeforeClusterDns);
         assert_eq!(status.action, Some(ClusterDnsAction::StopAndStartService));
@@ -673,10 +859,7 @@ mod tests {
     /// database without fixing DNS. The operator is told to recreate it.
     #[test]
     fn an_imported_control_plane_container_is_recreated_by_the_operator() {
-        let mut imported = facts(
-            ServiceHost::ControlPlane,
-            ContainerDnsReading::Reported(ContainerDnsConfig::default()),
-        );
+        let mut imported = facts(ServiceHost::ControlPlane, stale());
         imported.imported = true;
         imported.container_name = Some("operator-db".to_string());
         let status = assess_cluster_dns(imported, at());
@@ -695,7 +878,8 @@ mod tests {
             "{reason}"
         );
         assert!(
-            reason.contains("Recreate the container yourself"),
+            reason.contains("Recreate the container yourself")
+                && reason.contains("existing data volume at the same path"),
             "{reason}"
         );
         assert!(
@@ -710,10 +894,7 @@ mod tests {
 
     #[test]
     fn cluster_dns_off_is_not_a_warning() {
-        let mut off = facts(
-            worker(),
-            ContainerDnsReading::Reported(ContainerDnsConfig::default()),
-        );
+        let mut off = facts(worker(), stale());
         off.cluster_dns_enabled = false;
         let status = assess_cluster_dns(off, at());
         assert_eq!(status.state, ClusterDnsReadiness::Disabled);
@@ -738,10 +919,7 @@ mod tests {
 
     #[test]
     fn an_engine_that_backs_up_from_the_control_plane_needs_no_overlay_address() {
-        let mut redis = facts(
-            worker(),
-            ContainerDnsReading::Reported(ContainerDnsConfig::default()),
-        );
+        let mut redis = facts(worker(), stale());
         redis.backs_up_from_container = false;
         let status = assess_cluster_dns(redis, at());
         assert_eq!(status.state, ClusterDnsReadiness::NotNeeded);
@@ -763,13 +941,7 @@ mod tests {
 
     #[test]
     fn a_stale_container_blocks_an_overlay_backup_with_the_actionable_message() {
-        let status = assess_cluster_dns(
-            facts(
-                worker(),
-                ContainerDnsReading::Reported(ContainerDnsConfig::default()),
-            ),
-            at(),
-        );
+        let status = assess_cluster_dns(facts(worker(), stale()), at());
         let error = overlay_blocker(&status, "http://archive.temps.local:9000")
             .expect("a stale container is refused");
         let message = error.to_string();
@@ -794,10 +966,7 @@ mod tests {
 
     #[test]
     fn a_ready_container_does_not_block() {
-        let status = assess_cluster_dns(
-            facts(worker(), ContainerDnsReading::Reported(wired())),
-            at(),
-        );
+        let status = assess_cluster_dns(facts(worker(), reported(wired())), at());
         assert!(overlay_blocker(&status, "http://archive.temps.local:9000").is_none());
     }
 
@@ -812,10 +981,7 @@ mod tests {
             search: Vec::new(),
         };
         for imported in [true, false] {
-            let mut facts = facts(
-                ServiceHost::ControlPlane,
-                ContainerDnsReading::Reported(custom.clone()),
-            );
+            let mut facts = facts(ServiceHost::ControlPlane, reported(custom.clone()));
             facts.imported = imported;
             let status = assess_cluster_dns(facts, at());
             assert!(!status.cluster_dns_ready);
@@ -836,21 +1002,14 @@ mod tests {
             assert!(overlay_blocker(&status, "http://archive.temps.local:9000").is_none());
         }
 
-        let on_worker =
-            assess_cluster_dns(facts(worker(), ContainerDnsReading::Reported(custom)), at());
+        let on_worker = assess_cluster_dns(facts(worker(), reported(custom)), at());
         assert_eq!(on_worker.state, ClusterDnsReadiness::Unknown);
         assert!(overlay_blocker(&on_worker, "http://archive.temps.local:9000").is_none());
     }
 
     #[test]
     fn the_status_serializes_with_snake_case_states() {
-        let status = assess_cluster_dns(
-            facts(
-                worker(),
-                ContainerDnsReading::Reported(ContainerDnsConfig::default()),
-            ),
-            at(),
-        );
+        let status = assess_cluster_dns(facts(worker(), stale()), at());
         let json = serde_json::to_value(&status).expect("serializes");
         assert_eq!(json["state"], "created_before_cluster_dns");
         assert_eq!(json["action"], "recreate_container");
@@ -858,5 +1017,337 @@ mod tests {
         assert_eq!(json["cluster_dns_enabled"], true);
         assert_eq!(json["node_name"], "worker-b");
         assert_eq!(json["checked_at"], "2026-12-05T10:00:00Z");
+    }
+
+    /// A worker's answer for its container, as JSON on the wire.
+    fn agent_answer(storage: serde_json::Value) -> ContainerDnsReading {
+        let mut answer = serde_json::json!({
+            "found": true,
+            "status": "running",
+            "dns": {"servers": [], "search": []},
+        });
+        if !storage.is_null() {
+            answer["storage"] = storage;
+        }
+        let runtime: ServiceContainerRuntime =
+            serde_json::from_value(answer).expect("the answer parses");
+        ContainerDnsReading::Reported {
+            dns: runtime.dns.expect("the agent reports the resolver"),
+            storage: runtime.storage,
+        }
+    }
+
+    fn inspected(env: &[&str], mounts: serde_json::Value) -> ContainerDnsReading {
+        let info: bollard::models::ContainerInspectResponse =
+            serde_json::from_value(serde_json::json!({
+                "Config": {"Env": env, "Cmd": ["postgres", "-c", "archive_mode=off"]},
+                "HostConfig": {},
+                "Mounts": mounts,
+            }))
+            .expect("an inspect response");
+        let runtime =
+            serde_json::to_value(ServiceContainerRuntime::from_inspect(&info)).expect("serializes");
+        agent_answer(runtime["storage"].clone())
+    }
+
+    fn service(name: &str) -> external_services::Model {
+        crate::externalsvc::test_utils::create_mock_external_service(
+            name.to_string(),
+            "postgres",
+            "18",
+        )
+    }
+
+    fn manager() -> std::sync::Arc<ExternalServiceManager> {
+        let db = std::sync::Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        std::sync::Arc::new(ExternalServiceManager::new_with_handle(
+            db.clone(),
+            std::sync::Arc::new(temps_core::EncryptionService::new_from_password(
+                "cluster-dns-readiness-test",
+            )),
+            std::sync::Arc::new(temps_core::DockerHandle::disabled(
+                "control-plane",
+                "cluster DNS readiness test",
+            )),
+            true,
+            std::sync::Arc::new(temps_dns::DnsRegistry::new(db)),
+        ))
+    }
+
+    /// The whole decision for a worker's (or an imported) container, from
+    /// what was read to what the operator is told.
+    async fn advised(
+        host: ServiceHost,
+        imported: bool,
+        reading: ContainerDnsReading,
+    ) -> ServiceClusterDnsStatus {
+        let data = manager()
+            .data_carry_over(&service("orders-db"), &host, imported, &reading)
+            .await;
+        assess_cluster_dns(
+            ClusterDnsFacts {
+                imported,
+                data,
+                ..facts(host, reading)
+            },
+            at(),
+        )
+    }
+
+    /// Nothing in the answer sends the operator to a new container.
+    fn assert_never_promises(status: &ServiceClusterDnsStatus) -> String {
+        let reason = status.reason.clone().expect("a reason is given");
+        for promise in [
+            "keeps its data",
+            "data is kept",
+            "to keep the data",
+            "Recreating the container fixes it",
+            "Recreate the container yourself",
+        ] {
+            assert!(!reason.contains(promise), "'{promise}' in: {reason}");
+        }
+        assert_eq!(status.action, None, "{reason}");
+        assert!(
+            reason.contains("Do not remove or recreate this container"),
+            "{reason}"
+        );
+        for step in [
+            "docker exec postgres-orders-db sh -c 'pg_dumpall --no-role-passwords -U \
+             \"${POSTGRES_USER:-postgres}\"' > dump.sql",
+            "docker exec -i postgres-NEW_NAME sh -c 'psql -U \"${POSTGRES_USER:-postgres}\" -d \
+             postgres' < dump.sql",
+            "Only then remove the old service",
+        ] {
+            assert!(reason.contains(step), "'{step}' not in: {reason}");
+        }
+        reason
+    }
+
+    /// Every worker image whose data is outside the service's volume.
+    #[tokio::test]
+    async fn a_worker_container_with_its_data_elsewhere_is_never_told_to_be_recreated() {
+        let service_volume = serde_json::json!({
+            "Type": "volume", "Name": "postgres-orders-db_data", "Destination": "/var/lib/postgresql",
+        });
+        let anonymous = serde_json::json!({
+            "Type": "volume",
+            "Name": "b6ce574e279c9e98f9caa8c2579e8137d1e89071426e4a900cf26b360a641b2c",
+            "Destination": "/var/lib/postgresql/data",
+        });
+        let named = serde_json::json!({
+            "Type": "volume", "Name": "shop-archive", "Destination": "/var/lib/postgresql/data",
+        });
+        for (case, pgdata, mounts, expected) in [
+            (
+                "timescaledb-ha, timescaledb-walg",
+                "PGDATA=/home/postgres/pgdata/data",
+                serde_json::json!([service_volume]),
+                "in the container's own filesystem",
+            ),
+            (
+                "PostgreSQL and pgvector 15 to 17, postgres:17-alpine",
+                "PGDATA=/var/lib/postgresql/data",
+                serde_json::json!([service_volume, anonymous]),
+                "on an anonymous volume",
+            ),
+            (
+                "a named volume over the data directory",
+                "PGDATA=/var/lib/postgresql/data",
+                serde_json::json!([service_volume, named]),
+                "on other storage",
+            ),
+            (
+                "no mounts",
+                "PGDATA=/var/lib/postgresql/18/docker",
+                serde_json::json!([]),
+                "in the container's own filesystem",
+            ),
+        ] {
+            let status = advised(
+                worker(),
+                false,
+                inspected(&[pgdata, "POSTGRES_PASSWORD=hunter2"], mounts),
+            )
+            .await;
+            assert_eq!(
+                status.state,
+                ClusterDnsReadiness::CreatedBeforeClusterDns,
+                "{case}"
+            );
+            let reason = assert_never_promises(&status);
+            assert!(reason.contains(expected), "{case}: {reason}");
+            assert!(
+                reason.contains("removing or recreating the container loses the data"),
+                "{case}: {reason}"
+            );
+            assert!(
+                reason.contains("A restart does not lose the data"),
+                "{case}: {reason}"
+            );
+            assert!(
+                reason.contains("Dump it now, on node worker-b"),
+                "{case}: {reason}"
+            );
+            // The reason becomes a stored and logged backup error.
+            for read in ["hunter2", "/home/postgres", "b6ce574e", "shop-archive"] {
+                assert!(!reason.contains(read), "{case}: '{read}' in {reason}");
+            }
+            let error = overlay_blocker(&status, "http://archive.temps.local:9000")
+                .expect("its overlay backups are still refused")
+                .to_string();
+            assert!(error.contains("Do not remove or recreate"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_worker_container_with_its_data_on_the_service_volume_keeps_the_advice() {
+        for pgdata in [
+            "PGDATA=/var/lib/postgresql/18/docker",
+            "PGDATA=/var/lib/postgresql/17/docker",
+        ] {
+            let status = advised(
+                worker(),
+                false,
+                inspected(
+                    &[pgdata],
+                    serde_json::json!([{
+                        "Type": "volume",
+                        "Name": "postgres-orders-db_data",
+                        "Destination": "/var/lib/postgresql",
+                    }]),
+                ),
+            )
+            .await;
+            assert_eq!(status.action, Some(ClusterDnsAction::RecreateContainer));
+            let reason = status.reason.expect("a reason is given");
+            assert!(
+                reason.contains("Recreating the container fixes it"),
+                "{reason}"
+            );
+            assert!(reason.contains("keeps its data"), "{reason}");
+        }
+    }
+
+    /// An agent that reports the resolver but not yet the storage.
+    #[tokio::test]
+    async fn an_older_agent_is_unchecked_and_says_how_to_check() {
+        let status = advised(worker(), false, agent_answer(serde_json::Value::Null)).await;
+        let reason = assert_never_promises(&status);
+        for part in [
+            "could not be checked whether its data is on the service's volume \
+             'postgres-orders-db_data'",
+            "the agent on node worker-b (id 3) does not report a container's data directory and mounts",
+            "docker exec postgres-orders-db printenv PGDATA",
+            "docker inspect --format '{{range .Mounts}}{{.Type}} {{.Name}} \
+             {{.Destination}}{{println}}{{end}}' postgres-orders-db",
+        ] {
+            assert!(reason.contains(part), "'{part}' not in: {reason}");
+        }
+        // A new agent whose container sets no PGDATA is just as unknown.
+        let status = advised(worker(), false, inspected(&[], serde_json::json!([]))).await;
+        assert!(assert_never_promises(&status).contains("sets no PGDATA"));
+    }
+
+    #[tokio::test]
+    async fn a_container_that_could_not_be_inspected_warns_too() {
+        let status = advised(
+            worker(),
+            false,
+            ContainerDnsReading::Unreadable("the agent on node worker-b is too old".to_string()),
+        )
+        .await;
+        assert_eq!(status.state, ClusterDnsReadiness::Unknown);
+        let reason = assert_never_promises(&status);
+        assert!(
+            reason.starts_with(
+                "The resolver of service orders-db on node worker-b could not be read: the agent \
+                 on node worker-b is too old. Do not remove or recreate this container yet"
+            ),
+            "{reason}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_imported_container_is_only_recreated_when_its_data_is_on_a_mount() {
+        let imported = |mounts| {
+            advised(
+                ServiceHost::ControlPlane,
+                true,
+                inspected(&["PGDATA=/var/lib/postgresql/data"], mounts),
+            )
+        };
+        let kept = imported(serde_json::json!([
+            {"Type": "volume", "Name": "shop_db", "Destination": "/var/lib/postgresql/data"},
+        ]))
+        .await;
+        assert_eq!(kept.action, Some(ClusterDnsAction::RecreateContainer));
+
+        let lost = imported(serde_json::json!([])).await;
+        let reason = assert_never_promises(&lost);
+        assert!(
+            reason.contains("in the container's own filesystem"),
+            "{reason}"
+        );
+        assert!(
+            !reason.contains("worker node"),
+            "it runs on the control plane: {reason}"
+        );
+    }
+
+    /// Start on the control plane goes through the recreate guard. When the
+    /// guard would refuse, Start leaves the container as it is: no data is
+    /// lost, but the service is not fixed either.
+    #[test]
+    fn a_control_plane_container_the_guard_would_refuse_is_not_sent_to_stop_and_start() {
+        let refused = || {
+            Err(ExternalServiceError::DataSafetyRefusal {
+                service_id: 12,
+                name: "orders-db".to_string(),
+                reason: "its data directory /secret/path is not on any mount".to_string(),
+            })
+        };
+        let failed = || {
+            Err(ExternalServiceError::DockerError {
+                id: 12,
+                reason: "/secret/path".to_string(),
+            })
+        };
+        let layer = CarryOver::NotKept(DataLocation::ContainerLayer);
+        assert_eq!(after_guard(CarryOver::Kept, Ok(())), CarryOver::Kept);
+        assert_eq!(
+            after_guard(layer.clone(), Ok(())),
+            layer,
+            "a check with nothing to compare does not overrule the mounts"
+        );
+        assert_eq!(after_guard(layer.clone(), refused()), layer);
+        assert_eq!(
+            after_guard(CarryOver::Kept, refused()),
+            CarryOver::NotKept(DataLocation::OtherPlace)
+        );
+
+        for data in [
+            after_guard(layer, refused()),
+            after_guard(CarryOver::Kept, refused()),
+            after_guard(CarryOver::Kept, failed()),
+        ] {
+            let unchecked = matches!(data, CarryOver::Unchecked(_));
+            let status = assess_cluster_dns(
+                ClusterDnsFacts {
+                    data,
+                    ..facts(ServiceHost::ControlPlane, stale())
+                },
+                at(),
+            );
+            let reason = assert_never_promises(&status);
+            assert!(!reason.contains("/secret/path"), "{reason}");
+            let start = if unchecked {
+                "Start replaces the container only when the new one would see the same data"
+            } else {
+                "Start leaves this container in place"
+            };
+            assert!(reason.contains(start), "{reason}");
+        }
     }
 }

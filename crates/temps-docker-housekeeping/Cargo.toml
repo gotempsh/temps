@@ -5,7 +5,7 @@
 name = "temps-docker-housekeeping"
 version.workspace = true
 edition.workspace = true
-description = "Docker housekeeping on hosts Temps manages: scheduled image, build cache, orphaned project image and asset cleanup, and the Docker disk usage report"
+description = "Docker housekeeping on hosts Temps manages: scheduled image, build cache, orphaned project image and asset cleanup, one name for uploaded images, and the Docker disk usage report"
 license.workspace = true
 authors.workspace = true
 repository.workspace = true

@@ -14,8 +14,6 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::WorkerS3Destination;
-
 /// The agent route that runs one [`ServiceOperation`].
 pub const SERVICE_OPERATION_PATH: &str = "/agent/services/operation";
 
@@ -86,20 +84,6 @@ pub enum ServiceOperation {
     },
     /// Set the managed superuser's stored password again.
     RepairClusterSuperuser {
-        username: String,
-        password: String,
-        database: String,
-    },
-    /// Write the member's WAL-G settings file.
-    WriteWalgSettings {
-        destination: WorkerS3Destination,
-        /// `s3://bucket/path` of the WAL-G repository.
-        walg_prefix: String,
-    },
-    /// Push a base backup with the settings [`Self::WriteWalgSettings`] wrote.
-    PushClusterBaseBackup {},
-    /// Point the primary's `archive_command` at WAL-G.
-    EnableClusterWalArchiving {
         username: String,
         password: String,
         database: String,
@@ -208,16 +192,13 @@ pub enum ServiceOperation {
 
 impl ServiceOperation {
     /// Every operation's wire name.
-    pub const NAMES: [&'static str; 27] = [
+    pub const NAMES: [&'static str; 24] = [
         "check_backup_tools",
         "check_s3_reach",
         "list_postgres_databases",
         "drop_cluster_node",
         "upgrade_cluster_auth",
         "repair_cluster_superuser",
-        "write_walg_settings",
-        "push_cluster_base_backup",
-        "enable_cluster_wal_archiving",
         "read_served_certificate",
         "use_managed_certificate",
         "use_self_signed_certificate",
@@ -248,9 +229,6 @@ impl ServiceOperation {
             Self::DropClusterNode { .. } => "drop_cluster_node",
             Self::UpgradeClusterAuth { .. } => "upgrade_cluster_auth",
             Self::RepairClusterSuperuser { .. } => "repair_cluster_superuser",
-            Self::WriteWalgSettings { .. } => "write_walg_settings",
-            Self::PushClusterBaseBackup {} => "push_cluster_base_backup",
-            Self::EnableClusterWalArchiving { .. } => "enable_cluster_wal_archiving",
             Self::ReadServedCertificate {} => "read_served_certificate",
             Self::UseManagedCertificate { .. } => "use_managed_certificate",
             Self::UseSelfSignedCertificate {} => "use_self_signed_certificate",
@@ -393,24 +371,6 @@ mod tests {
                 password: secret(),
                 database: text(),
             },
-            ServiceOperation::WriteWalgSettings {
-                destination: WorkerS3Destination {
-                    bucket: text(),
-                    region: text(),
-                    endpoint: None,
-                    force_path_style: false,
-                    access_key_id: secret(),
-                    secret_access_key: secret(),
-                    session_token: Some(secret()),
-                },
-                walg_prefix: "s3://app/walg".into(),
-            },
-            ServiceOperation::PushClusterBaseBackup {},
-            ServiceOperation::EnableClusterWalArchiving {
-                username: text(),
-                password: secret(),
-                database: text(),
-            },
             ServiceOperation::ReadServedCertificate {},
             ServiceOperation::UseManagedCertificate {
                 certificate_pem: text(),
@@ -544,8 +504,8 @@ mod tests {
     fn an_unknown_or_mistyped_field_is_refused_without_quoting_it() {
         for (wire, operation) in [
             (
-                serde_json::json!({"name": "push_cluster_base_backup", "command": "s3cr3t-marker"}),
-                "push_cluster_base_backup",
+                serde_json::json!({"name": "read_served_certificate", "command": "s3cr3t-marker"}),
+                "read_served_certificate",
             ),
             (
                 serde_json::json!({

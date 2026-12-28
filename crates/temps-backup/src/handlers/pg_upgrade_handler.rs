@@ -177,7 +177,7 @@ pub struct PgUpgradeLogResponse {
         (status = 400, description = "Invalid request"),
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
-        (status = 409, description = "An upgrade is already running for this service"),
+        (status = 409, description = "An upgrade is already running for this service, the service is a PostgreSQL cluster, whose major version cannot be upgraded, or this server has no Docker; nothing was changed", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 412, description = "No default S3 source configured"),
         (status = 422, description = "A plugin does not allow this image for a managed service; nothing was changed", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal error")
@@ -322,6 +322,7 @@ async fn get_pg_upgrade(
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 404, description = "Not found"),
+        (status = 409, description = "The service is a PostgreSQL cluster, whose major version cannot be upgraded, or this server has no Docker; nothing was changed", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal error")
     ),
     security(("bearer_auth" = []))
@@ -586,7 +587,7 @@ mod tests {
     use temps_core::{AuditLogger, AuditOperation, ProjectAccessChecker};
     use temps_entities::{postgres_major_upgrades, project_services, users};
 
-    use crate::handlers::test_support::{test_state, RecordingAuditLogger};
+    use crate::handlers::test_support::{postgres_cluster, test_state, RecordingAuditLogger};
 
     struct FailingAuditLogger {
         called: Arc<AtomicBool>,
@@ -837,6 +838,72 @@ mod tests {
             Err(problem) => problem,
         };
         assert_eq!(problem.into_response().status(), StatusCode::NOT_FOUND);
+    }
+
+    /// Starting and retrying a major upgrade of a cluster answer with the
+    /// reason and what to do instead, and nothing is audited as done.
+    #[tokio::test]
+    async fn a_cluster_answers_409_with_the_reason_and_the_alternative() {
+        let (service_id, upgrade_id) = (17, 31);
+        for retry in [false, true] {
+            let mut mock = MockDatabase::new(DatabaseBackend::Postgres);
+            if retry {
+                // Read by the ownership check, then by the service.
+                mock = mock
+                    .append_query_results(vec![vec![upgrade(upgrade_id, service_id)]])
+                    .append_query_results(vec![vec![upgrade(upgrade_id, service_id)]]);
+            }
+            let db = Arc::new(
+                mock.append_query_results(vec![vec![postgres_cluster(service_id)]])
+                    .into_connection(),
+            );
+            let recorder = Arc::new(RecordingAuditLogger::default());
+            let state = State(test_state(db, recorder.clone(), None));
+            let auth = RequireAuth(test_user_auth(Role::Admin));
+            let result = if retry {
+                retry_pg_upgrade(
+                    auth,
+                    state,
+                    Extension(metadata()),
+                    Path((service_id, upgrade_id)),
+                )
+                .await
+                .map(IntoResponse::into_response)
+            } else {
+                let request = StartPgUpgradeRequest {
+                    from_version: "16".to_string(),
+                    to_version: "17".to_string(),
+                    from_image: "postgres:16-bookworm".to_string(),
+                    to_image: "postgres:17-bookworm".to_string(),
+                };
+                start_pg_upgrade(
+                    auth,
+                    state,
+                    Extension(metadata()),
+                    Path(service_id),
+                    Json(request),
+                )
+                .await
+                .map(IntoResponse::into_response)
+            };
+            let response = result
+                .expect_err("a cluster is not upgraded")
+                .into_response();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert_eq!(
+                response.headers()[axum::http::header::CONTENT_TYPE],
+                "application/problem+json"
+            );
+            let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .expect("the problem's body");
+            let problem: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+            assert_eq!(problem["title"], "Cluster Major Upgrade Not Supported");
+            let detail = problem["detail"].as_str().expect("a detail");
+            assert!(detail.contains("service 17"), "{detail}");
+            assert!(detail.contains("pg_dump"), "{detail}");
+            assert!(recorder.operations.lock().expect("not poisoned").is_empty());
+        }
     }
 
     #[tokio::test]

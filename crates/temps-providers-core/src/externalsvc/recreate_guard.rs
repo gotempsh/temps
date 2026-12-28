@@ -55,6 +55,7 @@ use bollard::query_parameters::{
 };
 use bollard::Docker;
 use futures::StreamExt;
+use temps_service_protocol::container_storage::postgres_command_data_dir;
 use tracing::{error, info, warn};
 
 /// Seconds a stopping database gets to shut down cleanly before Docker
@@ -121,7 +122,7 @@ impl ManagedEngine {
             // Docker merges the image's ENV into the container's, so PGDATA
             // is present whenever either set it. The fallback is the
             // historical default of every official image before PostgreSQL 18.
-            ManagedEngine::Postgres => pg_cmd_data_dir(cmd)
+            ManagedEngine::Postgres => postgres_command_data_dir(cmd)
                 .or_else(|| env_value(env, "PGDATA"))
                 .unwrap_or_else(|| "/var/lib/postgresql/data".into()),
             ManagedEngine::Redis => flag_value(cmd, "--dir").unwrap_or_else(|| "/data".to_string()),
@@ -1947,7 +1948,7 @@ async fn read_small_file(docker: &Docker, container: &str, path: &str) -> Option
 }
 
 /// Docker names anonymous volumes with 64 lowercase hex characters.
-fn is_anonymous_volume_name(name: &str) -> bool {
+pub fn is_anonymous_volume_name(name: &str) -> bool {
     name.len() == 64
         && name
             .bytes()
@@ -1959,35 +1960,6 @@ fn env_value(env: &[String], key: &str) -> Option<String> {
         .rev()
         .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('=').map(str::to_string))
         .filter(|v| !v.is_empty())
-}
-
-/// A data directory given on a PostgreSQL command line, which outranks
-/// `PGDATA`: `-D dir`, `-Ddir`, `--pgdata=dir`, `-c data_directory=dir`.
-fn pg_cmd_data_dir(cmd: &[String]) -> Option<String> {
-    let mut found = None;
-    let mut iter = cmd.iter().peekable();
-    while let Some(arg) = iter.next() {
-        let value = if arg == "-D" || arg == "--pgdata" {
-            iter.next().cloned()
-        } else if let Some(v) = arg.strip_prefix("--pgdata=") {
-            Some(v.to_string())
-        } else if let Some(v) = arg.strip_prefix("-D").filter(|v| !v.is_empty()) {
-            Some(v.to_string())
-        } else if arg == "-c" {
-            iter.peek()
-                .and_then(|next| next.strip_prefix("data_directory="))
-                .map(|v| v.trim_matches(['\'', '"']).to_string())
-        } else {
-            arg.strip_prefix("--data_directory=")
-                .or_else(|| arg.strip_prefix("--data-directory="))
-                .map(|v| v.to_string())
-        };
-        if let Some(v) = value.filter(|v| v.starts_with('/')) {
-            // The last occurrence wins, as it does for PostgreSQL.
-            found = Some(v);
-        }
-    }
-    found
 }
 
 /// `--flag value` or `--flag=value`.
@@ -2016,7 +1988,7 @@ pub fn normalize_path(path: &str) -> String {
 }
 
 /// `path` relative to `base` when `base` is `path` or one of its ancestors.
-fn path_within(path: &str, base: &str) -> Option<String> {
+pub fn path_within(path: &str, base: &str) -> Option<String> {
     let path = normalize_path(path);
     let base = normalize_path(base);
     if base == "/" {

@@ -51,6 +51,8 @@ pub struct ImageSourceSnapshot {
     pub tag_pattern: Option<String>,
     pub interval_seconds: i32,
     pub paused: bool,
+    /// `rollback` when Temps paused it, absent when a person did.
+    pub pause_reason: Option<String>,
 }
 
 impl From<&temps_entities::environment_image_sources::Model> for ImageSourceSnapshot {
@@ -63,6 +65,7 @@ impl From<&temps_entities::environment_image_sources::Model> for ImageSourceSnap
             tag_pattern: source.tag_pattern.clone(),
             interval_seconds: source.interval_seconds,
             paused: source.paused,
+            pause_reason: source.pause_reason.clone(),
         }
     }
 }

@@ -8,8 +8,8 @@
 use std::net::IpAddr;
 
 use temps_core::environment_address::{
-    AddressKind, PreviewDomainStatus, PrimaryAddress, ReachabilityFix, ReachabilityFixKind,
-    ReachabilityWarning,
+    AddressKind, PreviewDomainStatus, PrimaryAddress, ReachExtent, ReachabilityFix,
+    ReachabilityFixKind, ReachabilityWarning,
 };
 use temps_core::worker_ingress::{address_scope, AddressScope};
 
@@ -45,11 +45,25 @@ fn kind_of(address: &AddressReachability) -> AddressKind {
     }
 }
 
+/// The best address that is not reachable for the people it is for, but
+/// that Temps opened from its own server: one on the network before one that
+/// opens only on this computer, then D4's order.
+pub(super) fn best_internal(
+    addresses: &[AddressReachability],
+) -> Option<(ReachExtent, &AddressReachability)> {
+    addresses
+        .iter()
+        .filter(|a| a.state != ReachState::Reachable)
+        .filter_map(|a| Some((a.reach_extent()?, a)))
+        .min_by_key(|(extent, a)| (std::cmp::Reverse(*extent), rank(a)))
+}
+
 /// D4: the first reachable address, custom domains first, then a tunnel
 /// environment host, the generated host and a private address. Among equals
-/// the order the addresses were gathered in decides.
+/// the order the addresses were gathered in decides. With none of those, an
+/// address that opens from this server: it is the one that works.
 pub fn primary_address(addresses: &[AddressReachability]) -> Option<PrimaryAddress> {
-    addresses
+    let reachable = addresses
         .iter()
         .filter(|a| a.state == ReachState::Reachable)
         .min_by_key(|a| rank(a))
@@ -57,7 +71,23 @@ pub fn primary_address(addresses: &[AddressReachability]) -> Option<PrimaryAddre
             address: a.address.clone(),
             kind: kind_of(a),
             way_in: a.way_in.clone(),
+            extent: a.reach_extent(),
+            url: None,
+        });
+    reachable.or_else(|| {
+        best_internal(addresses).map(|(extent, a)| PrimaryAddress {
+            address: a.address.clone(),
+            // Whatever it was made as, only people on this network open it.
+            kind: AddressKind::Private,
+            way_in: None,
+            extent: Some(extent),
+            url: a
+                .internal
+                .as_ref()
+                .and_then(|internal| internal.url.as_deref())
+                .map(|url| url.trim_end_matches('/').to_string()),
         })
+    })
 }
 
 /// D4: why the environment has no address, only when reachability is sure
@@ -65,10 +95,13 @@ pub fn primary_address(addresses: &[AddressReachability]) -> Option<PrimaryAddre
 /// address is being set up, when Temps cannot tell, or when a way in that
 /// was set up broke (a tunnel in error, a failed direct check, a custom
 /// domain whose record went away), there is no reason: the monitor keeps
-/// probing, so an outage is recorded as one, and the open button stays.
+/// probing, so an outage is recorded as one, and the open button stays. Nor
+/// is there one while an address opens from this server: it has an address,
+/// only not a public one.
 pub fn no_address_reason(addresses: &[AddressReachability]) -> Option<String> {
     if overall_state(addresses) != ReachState::NotReachable
         || !addresses.iter().all(|a| a.nothing_set_up)
+        || best_internal(addresses).is_some()
     {
         return None;
     }
@@ -154,7 +187,8 @@ pub fn preview_domain_status(
         .all(|ip| address_scope(*ip) != AddressScope::Public)
     {
         format!(
-            "*.{domain} points at {}, a private address nobody on the internet can reach.",
+            "*.{domain} points at {}, a private address: nobody on the internet can reach \
+             the apps under it, and Temps has not checked here whether they open on that network.",
             ip_list(ips)
         )
     } else {
@@ -298,6 +332,9 @@ mod tests {
             nothing_set_up: state == ReachState::NotReachable,
             findings: Vec::new(),
             private_dns: None,
+            internal: None,
+            extent: None,
+            lost_internet_at: None,
         }
     }
 
@@ -387,6 +424,60 @@ mod tests {
             );
         }
         assert!(no_address_reason(&[]).is_some());
+    }
+
+    /// `address`, opened from this server at `url`.
+    fn opened(mut address: AddressReachability, extent: ReachExtent) -> AddressReachability {
+        address.internal = Some(crate::reachability::model::InternalReach {
+            state: crate::reachability::model::InternalState::Reachable,
+            extent: Some(extent),
+            url: Some(format!("http://{}:8080/", address.address)),
+            reason: String::new(),
+            action: None,
+        });
+        address
+    }
+
+    /// An address that opens from this server is the environment's address
+    /// while none is public, with who can open it and the URL that worked.
+    /// There is then no "no address", so no warning about it either.
+    #[test]
+    fn an_address_that_opens_inside_is_the_address_while_none_is_public() {
+        use AddressSource::*;
+        use ReachState::*;
+        let local = opened(
+            public("app.localho.st", Generated, NotReachable),
+            ReachExtent::ThisComputer,
+        );
+        let lan = opened(
+            public("app.internal.example", CustomDomain, Unknown),
+            ReachExtent::Network,
+        );
+        let web = public("app.example.org", Generated, Reachable);
+
+        let primary = primary_address(std::slice::from_ref(&local)).expect("primary");
+        assert_eq!(primary.kind, AddressKind::Private);
+        assert_eq!(primary.extent, Some(ReachExtent::ThisComputer));
+        assert_eq!(primary.url.as_deref(), Some("http://app.localho.st:8080"));
+        assert_eq!(no_address_reason(std::slice::from_ref(&local)), None);
+
+        let primary = primary_address(&[local.clone(), lan.clone()]).expect("primary");
+        assert_eq!(primary.address, "app.internal.example");
+        assert_eq!(primary.extent, Some(ReachExtent::Network));
+
+        let primary = primary_address(&[local.clone(), lan.clone(), web]).expect("primary");
+        assert_eq!(primary.address, "app.example.org");
+        assert_eq!(primary.extent, Some(ReachExtent::Internet));
+        assert_eq!(primary.url, None);
+
+        assert_eq!(
+            super::super::compute::summary(&[lan], true, "production", &[]),
+            "Opens on this server's network at app.internal.example"
+        );
+        assert_eq!(
+            super::super::compute::summary(&[local], true, "production", &[]),
+            "Opens on the computer Temps runs on, at app.localho.st"
+        );
     }
 
     fn judged(
@@ -554,6 +645,18 @@ mod tests {
             status("apps.example.com", resolves("10.0.0.4"), &[]),
             NoWayIn
         );
+        // What was not opened is not said to open.
+        let (_, private) = preview_domain_status(
+            &PreviewDomainFacts {
+                preview_domain: "apps.example.com",
+                probe: resolves("10.0.0.4"),
+                tunnel_zones: &[],
+            },
+            &[direct(&["203.0.113.10"])],
+        );
+        assert!(private.contains("nobody on the internet"), "{private}");
+        assert!(private.contains("has not checked"), "{private}");
+        assert!(!private.contains("can open"), "{private}");
         // Resolving under a running tunnel's zone: the tunnel serves it.
         assert_eq!(
             status(

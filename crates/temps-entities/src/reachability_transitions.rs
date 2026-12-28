@@ -33,6 +33,12 @@ pub struct Model {
     /// Why, in the words the Domains page shows.
     pub reason: String,
     pub at: DBDateTime,
+    /// Who the address was open to when it was last judged reachable, as
+    /// `temps_core::environment_address::ReachExtent` names it. The row of
+    /// a break keeps who the address was open to before it. `None` on a row
+    /// written before this was recorded, and for an address that was never
+    /// judged reachable.
+    pub extent: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
