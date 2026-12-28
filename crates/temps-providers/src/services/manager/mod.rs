@@ -25,6 +25,8 @@ mod image_source;
 #[cfg(test)]
 pub(crate) use healthcheck::HEALTHCHECK_REGISTRY_TEST_LOCK;
 pub(crate) use healthcheck::{HEALTHCHECK_CHANNEL, HEALTHCHECK_WRITES};
+#[cfg(all(test, feature = "docker-tests"))]
+pub(crate) use member_ownership::member_labels;
 mod import;
 mod interrupted_creations;
 mod lifecycle;
