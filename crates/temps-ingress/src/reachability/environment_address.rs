@@ -702,6 +702,126 @@ mod tests {
             .is_none());
     }
 
+    struct NoAlarms;
+
+    #[async_trait]
+    impl super::super::transitions::RouteAlarms for NoAlarms {
+        async fn open(
+            &self,
+            _: &super::super::transitions::TransitionScope,
+            _: &str,
+            _: &str,
+            _: bool,
+        ) -> Result<bool, super::super::transitions::TransitionError> {
+            Ok(true)
+        }
+        async fn close(
+            &self,
+            _: i32,
+            _: i32,
+        ) -> Result<(), super::super::transitions::TransitionError> {
+            Ok(())
+        }
+        async fn close_if_deleted(
+            &self,
+            _: i32,
+            _: i32,
+        ) -> Result<(), super::super::transitions::TransitionError> {
+            Ok(())
+        }
+        async fn close_of_deleted_environments(
+            &self,
+        ) -> Result<usize, super::super::transitions::TransitionError> {
+            Ok(0)
+        }
+    }
+
+    struct NoMail;
+
+    #[async_trait]
+    impl NotificationService for NoMail {
+        async fn send_email(
+            &self,
+            _: temps_core::notifications::EmailMessage,
+        ) -> Result<(), temps_core::notifications::NotificationError> {
+            Ok(())
+        }
+        async fn send_notification(
+            &self,
+            _: NotificationData,
+        ) -> Result<(), temps_core::notifications::NotificationError> {
+            Ok(())
+        }
+        async fn is_configured(
+            &self,
+        ) -> Result<bool, temps_core::notifications::NotificationError> {
+            Ok(false)
+        }
+    }
+
+    /// A new preview domain renames every environment: what was judged about
+    /// the old name is not given out for the new one, however young it is.
+    #[tokio::test]
+    async fn an_address_judged_under_another_preview_domain_is_not_given_out() {
+        use super::super::service::tests::{reachability_service, seed_environment};
+        let Some((test_db, reachability)) =
+            reachability_service("an_address_judged_under_another_preview_domain").await
+        else {
+            return;
+        };
+        let (project_id, environment_id) = seed_environment(test_db.db.as_ref(), "renamed").await;
+        let config = reachability.deps.config.clone();
+        let rename = |domain: &'static str| {
+            let config = config.clone();
+            async move {
+                let mut settings = (*config.settings().await.expect("settings")).clone();
+                settings.preview_domain = domain.into();
+                config.update_settings(settings).await.expect("saved");
+                config.settings().await.expect("read again");
+            }
+        };
+        let service = EnvironmentAddressService::new(
+            Arc::new(reachability),
+            Arc::new(NoMail),
+            Arc::new(ReachabilityTransitions::new(
+                test_db.connection_arc(),
+                Arc::new(NoAlarms),
+            )),
+        );
+        const JUDGED: &str = "Judged under the first name.";
+        let judged = EnvironmentAddress {
+            environment_id,
+            primary: None,
+            no_address_reason: Some(JUDGED.into()),
+            warning: None,
+            reach: None,
+        };
+
+        rename("first.invalid").await;
+        service
+            .cache
+            .remember(&judged, "first.invalid", Instant::now());
+        let kept = service.address(project_id, environment_id).await;
+        assert_eq!(
+            kept.expect("an address").no_address_reason.as_deref(),
+            Some(JUDGED)
+        );
+        assert!(service.cached(environment_id).is_some());
+
+        rename("second.invalid").await;
+        assert!(service.cached(environment_id).is_none());
+        let renamed = service.address(project_id, environment_id).await;
+        assert_ne!(
+            renamed.expect("an address").no_address_reason.as_deref(),
+            Some(JUDGED)
+        );
+        // Judged again, and kept under the name it now has.
+        let kept = service
+            .cache
+            .within(environment_id, ADDRESS_TTL, Some("second.invalid"));
+        assert!(kept.is_some());
+    }
+
     #[tokio::test]
     async fn judgments_of_one_environment_take_turns_and_others_do_not_wait() {
         let turns = Turns::default();

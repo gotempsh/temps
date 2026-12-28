@@ -135,7 +135,7 @@ fn a_failed_stop_names_its_resource_once() {
 /// A real service on its own database, with no network and no Docker
 /// behind it: enough for undo and decide on journals that only touch
 /// the database.
-async fn reachability_service(
+pub(in crate::reachability) async fn reachability_service(
     test_name: &str,
 ) -> Option<(temps_test_utils::TestDatabase, ReachabilityService)> {
     reachability_service_on(test_name, "127.0.0.1:0", None).await
@@ -223,7 +223,10 @@ async fn seed_run(
 }
 
 /// A project named `slug` and its production environment.
-pub(super) async fn seed_environment(db: &sea_orm::DatabaseConnection, slug: &str) -> (i32, i32) {
+pub(in crate::reachability) async fn seed_environment(
+    db: &sea_orm::DatabaseConnection,
+    slug: &str,
+) -> (i32, i32) {
     use sea_orm::{ActiveModelTrait, Set};
     let now = Utc::now();
     let project = projects::ActiveModel {
