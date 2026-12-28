@@ -53,6 +53,7 @@ import { RestoredDatabasesPanel } from '@/components/storage/RestoredDatabasesPa
 import { ServiceHealthcheckCard } from '@/components/storage/ServiceHealthcheckCard'
 import { ResponsivePagination } from '@/components/ui/responsive-pagination'
 import { MajorUpgradeDialog } from '@/components/storage/MajorUpgradeDialog'
+import { MajorUpgradeMenuItem } from '@/components/storage/MajorUpgradeMenuItem'
 import {
   ServiceHealthBadge,
   ServiceHealthCard,
@@ -1052,16 +1053,10 @@ export function ServiceDetail() {
                     Migrate data from another S3 service…
                   </DropdownMenuItem>
                 ) : null}
-                {service.service.service_type === 'postgres' &&
-                service.service.node_id == null ? (
-                  <DropdownMenuItem
-                    className="min-h-12 sm:min-h-8"
-                    onClick={() => setIsMajorUpgradeDialogOpen(true)}
-                  >
-                    <ArrowUpCircle className="h-4 w-4 mr-2" />
-                    Major Version Upgrade…
-                  </DropdownMenuItem>
-                ) : null}
+                <MajorUpgradeMenuItem
+                  service={service.service}
+                  onSelect={() => setIsMajorUpgradeDialogOpen(true)}
+                />
                 <DropdownMenuSeparator />
                 <DropdownMenuItem
                   onClick={handleServiceAction}

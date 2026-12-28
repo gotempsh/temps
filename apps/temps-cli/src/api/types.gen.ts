@@ -75337,9 +75337,9 @@ export type StartPgUpgradeErrors = {
      */
     403: ProblemDetails;
     /**
-     * An upgrade is already running for this service
+     * An upgrade is already running for this service, or the service is a PostgreSQL cluster, whose major version cannot be upgraded (then nothing was changed)
      */
-    409: unknown;
+    409: ProblemDetails;
     /**
      * No default S3 source configured
      */
@@ -75540,6 +75540,10 @@ export type RetryPgUpgradeErrors = {
      * Not found
      */
     404: unknown;
+    /**
+     * The service is a PostgreSQL cluster, whose major version cannot be upgraded; nothing was changed
+     */
+    409: ProblemDetails;
     /**
      * Internal error
      */

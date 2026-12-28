@@ -5,6 +5,7 @@
 
 use super::persistence::PublishedHostPorts;
 use super::remote::expected_remote_container_name;
+use crate::externalsvc::postgres_upgrade::{changes_major_version, cluster_major_change_refusal};
 use crate::externalsvc::{
     legacy_managed_instance_names, ExternalService, ManagedS3BackendKind,
     ManagedS3BackendSelection, ServiceConfig, ServiceType,
@@ -61,6 +62,27 @@ struct CreationPlan {
     /// The request's parameters with environment overrides normalized, before
     /// optional values are generated.
     parameters: std::collections::HashMap<String, serde_json::Value>,
+}
+
+/// Refuse changing the image of cluster `service` to one of another PostgreSQL
+/// major version, whichever request asks for it. `stored` are its parameters
+/// before the request; without an image of its own it runs the default one.
+fn refuse_cluster_major_change(
+    service: &external_services::Model,
+    stored: &HashMap<String, serde_json::Value>,
+    image: &str,
+) -> Result<(), ExternalServiceError> {
+    let current = stored
+        .get("docker_image")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(crate::externalsvc::postgres_cluster::DEFAULT_CLUSTER_IMAGE);
+    if service.topology == "cluster" && changes_major_version(current, image) {
+        return Err(ExternalServiceError::UpgradeRejected {
+            id: service.id,
+            reason: cluster_major_change_refusal(service.id),
+        });
+    }
+    Ok(())
 }
 
 impl ExternalServiceManager {
@@ -913,6 +935,7 @@ impl ExternalServiceManager {
         }
         self.ensure_unambiguous_service_name(&service).await?;
         let old_parameters = self.get_service_parameters(service_id).await?;
+        refuse_cluster_major_change(&service, &old_parameters, &new_docker_image)?;
         self.check_service_image(
             &Self::update_strategy_key(&service.service_type, &old_parameters),
             &new_docker_image,
@@ -1126,6 +1149,9 @@ impl ExternalServiceManager {
         // or stopping the service when that container would not see the
         // current one's data (#1415).
         if existing_params.get("docker_image") != previous_image.as_ref() {
+            if let Some(image) = existing_params.get("docker_image").and_then(|v| v.as_str()) {
+                refuse_cluster_major_change(&service, &stored_params, image)?;
+            }
             self.check_image_parameter(&strategy_key, &existing_params)
                 .await?;
             self.ensure_recreate_keeps_data(&service, &existing_params, "changing its image")

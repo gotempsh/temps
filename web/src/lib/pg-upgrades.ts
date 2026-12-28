@@ -15,6 +15,13 @@ import { dataOrThrow } from './api-problem'
  * client as well.
  */
 
+/** Why a cluster offers no major upgrade, and what to do instead. */
+export const CLUSTER_MAJOR_UPGRADE_REASON =
+  'Not available for clusters. Create a new service on the version you want and copy the data with pg_dump.'
+
+export const CLUSTER_MAJOR_UPGRADE_DOCS_URL =
+  'https://temps.sh/docs/features/managed-services#cluster-major-version'
+
 export interface PgUpgrade {
   id: number
   service_id: number

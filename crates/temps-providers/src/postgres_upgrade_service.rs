@@ -26,8 +26,8 @@ use temps_entities::{external_services, postgres_major_upgrades};
 use uuid::Uuid;
 
 use crate::externalsvc::postgres_upgrade::{
-    phase, status, validate_image_transition, PostgresContainerLifecycle, PostgresUpgradeError,
-    PostgresUpgradeOrchestrator, PreUpgradeBackupProvider,
+    phase, refuse_cluster, status, validate_image_transition, PostgresContainerLifecycle,
+    PostgresUpgradeError, PostgresUpgradeOrchestrator, PreUpgradeBackupProvider,
 };
 
 fn validate_configured_source_image(
@@ -135,6 +135,9 @@ impl PostgresUpgradeService {
             .ok_or(PostgresUpgradeError::NotFound {
                 upgrade_id: req.service_id,
             })?;
+        // First: the answer for a cluster does not depend on where it runs or
+        // on what the request names.
+        refuse_cluster(&svc)?;
         // The migration creates and removes containers on this server's
         // Docker. A database on a worker node has none here: running it
         // would start an empty server beside the real one.
@@ -378,11 +381,18 @@ impl PostgresUpgradeService {
         &self,
         upgrade_id: i32,
     ) -> Result<postgres_major_upgrades::Model, PostgresUpgradeError> {
-        let docker = self.docker_handle.require()?;
         let row = postgres_major_upgrades::Entity::find_by_id(upgrade_id)
             .one(self.db.as_ref())
             .await?
             .ok_or(PostgresUpgradeError::NotFound { upgrade_id })?;
+        // An attempt from before clusters were refused must not go on.
+        if let Some(service) = external_services::Entity::find_by_id(row.service_id)
+            .one(self.db.as_ref())
+            .await?
+        {
+            refuse_cluster(&service)?;
+        }
+        let docker = self.docker_handle.require()?;
 
         if row.status != status::FAILED && row.status != status::CANCELLED {
             return Err(PostgresUpgradeError::InvalidVersionTransition {
@@ -654,7 +664,8 @@ impl PostgresUpgradeService {
 fn pg_upgrade_failure_code(error: &PostgresUpgradeError) -> OperationFailureCode {
     match error {
         PostgresUpgradeError::InvalidVersionTransition { .. }
-        | PostgresUpgradeError::OsFamilyMismatch { .. } => OperationFailureCode::UnsupportedVersion,
+        | PostgresUpgradeError::OsFamilyMismatch { .. }
+        | PostgresUpgradeError::ClusterService { .. } => OperationFailureCode::UnsupportedVersion,
         PostgresUpgradeError::UnsupportedImage { .. }
         | PostgresUpgradeError::SourceImageMismatch { .. }
         | PostgresUpgradeError::WrongServiceType { .. }
@@ -1532,6 +1543,215 @@ mod tests {
             1,
             "only the service lookup: {statements:?}"
         );
+    }
+
+    /// Nothing of a cluster may be asked for, backed up, stopped or replaced.
+    struct UntouchedCluster;
+
+    #[async_trait]
+    impl PreUpgradeBackupProvider for UntouchedCluster {
+        async fn default_s3_source_id(&self, service_id: i32) -> Result<Option<i32>, String> {
+            panic!("no backup of cluster {service_id} may be prepared")
+        }
+        async fn create_pre_upgrade_backup(
+            &self,
+            service_id: i32,
+            _: i32,
+            _: i32,
+        ) -> Result<i32, String> {
+            panic!("cluster {service_id} must not be backed up")
+        }
+    }
+
+    #[async_trait]
+    impl PostgresContainerLifecycle for UntouchedCluster {
+        async fn check_target_image(
+            &self,
+            image: &str,
+        ) -> Result<(), temps_core::WorkloadSourceError> {
+            panic!("{image} must not be asked about")
+        }
+        async fn container_name(&self, service_id: i32) -> Result<String, String> {
+            panic!("cluster {service_id} has no container of its own")
+        }
+        async fn connection_params(&self, service_id: i32) -> Result<PostgresConnection, String> {
+            panic!("cluster {service_id} must not be connected to")
+        }
+        async fn docker_image(&self, service_id: i32) -> Result<String, String> {
+            panic!("the image of cluster {service_id} does not matter")
+        }
+        async fn stop_and_remove(&self, service_id: i32) -> Result<(), String> {
+            panic!("cluster {service_id} must keep running")
+        }
+        async fn create_and_start(&self, service_id: i32, _: &str) -> Result<(), String> {
+            panic!("cluster {service_id} must not get a container")
+        }
+        async fn set_docker_image(&self, service_id: i32, _: &str) -> Result<(), String> {
+            panic!("cluster {service_id} must keep its image")
+        }
+    }
+
+    fn untouched_cluster_service(
+        db: &Arc<DatabaseConnection>,
+        logs: &tempfile::TempDir,
+    ) -> PostgresUpgradeService {
+        PostgresUpgradeService::new(
+            db.clone(),
+            Arc::new(DockerHandle::available(Arc::new(
+                bollard::Docker::connect_with_http(
+                    "http://127.0.0.1:1",
+                    1,
+                    bollard::API_DEFAULT_VERSION,
+                )
+                .expect("a lazily connecting client"),
+            ))),
+            Arc::new(UntouchedCluster),
+            Arc::new(UntouchedCluster),
+            Arc::new(LogService::new(logs.path().to_path_buf())),
+        )
+    }
+
+    fn cluster_row() -> external_services::Model {
+        external_services::Model {
+            topology: "cluster".to_string(),
+            ..postgres_row(None, None)
+        }
+    }
+
+    /// Every statement run on `db`, once nothing else holds it.
+    fn statements_of(db: Arc<DatabaseConnection>) -> Vec<String> {
+        Arc::try_unwrap(db)
+            .expect("the service released the database")
+            .into_transaction_log()
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .map(|statement| statement.sql.clone())
+            .collect()
+    }
+
+    fn assert_refused_as_a_cluster(error: PostgresUpgradeError) {
+        assert!(
+            matches!(
+                error,
+                PostgresUpgradeError::ClusterService { service_id: 7 }
+            ),
+            "{error}"
+        );
+        let problem = temps_core::problemdetails::Problem::from(error);
+        assert_eq!(problem.status_code.as_u16(), 409);
+        let detail = format!("{:?}", problem.body);
+        for said in ["not supported", "service 7", "pg_dump", "new service"] {
+            assert!(detail.contains(said), "{said}: {detail}");
+        }
+    }
+
+    /// A cluster has no single container to migrate. It is refused right after
+    /// the service is read, wherever it runs and with or without Docker.
+    #[tokio::test]
+    async fn a_major_upgrade_of_a_cluster_is_refused_before_anything_is_touched() {
+        for on_node in [None, Some(3)] {
+            let cluster = external_services::Model {
+                node_id: on_node,
+                ..cluster_row()
+            };
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results(vec![vec![cluster]])
+                    .into_connection(),
+            );
+            let logs = tempfile::tempdir().expect("create log tempdir");
+            let service = untouched_cluster_service(&db, &logs);
+            let error = service
+                .start_major_upgrade(sample_request())
+                .await
+                .expect_err("a cluster must not enter the migration");
+            assert_refused_as_a_cluster(error);
+            drop(service);
+            let statements = statements_of(db);
+            assert_eq!(statements.len(), 1, "only the lookup: {statements:?}");
+        }
+    }
+
+    /// An attempt recorded before clusters were refused does not go on: not
+    /// when it is retried, and not when a restart finds it still running.
+    #[tokio::test]
+    async fn an_earlier_attempt_on_a_cluster_is_neither_retried_nor_resumed() {
+        for (row_status, retried) in [(status::FAILED, true), (status::RUNNING, false)] {
+            let row = postgres_major_upgrades::Model {
+                status: row_status.to_string(),
+                phase: phase::SNAPSHOT.to_string(),
+                ..sample_upgrade(31, 7, chrono::Utc::now())
+            };
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results(vec![vec![row]])
+                    .append_query_results(vec![vec![cluster_row()]])
+                    .into_connection(),
+            );
+            let logs = tempfile::tempdir().expect("create log tempdir");
+            let service = untouched_cluster_service(&db, &logs);
+            let error = if retried {
+                service.retry_major_upgrade(31).await.map(|_| ())
+            } else {
+                PostgresUpgradeOrchestrator::new(
+                    db.clone(),
+                    service.docker_handle.require().expect("a Docker client"),
+                    service.backup_provider.clone(),
+                    service.lifecycle.clone(),
+                    service.log_service.clone(),
+                )
+                .run(31)
+                .await
+            }
+            .expect_err("the attempt must not go on");
+            assert_refused_as_a_cluster(error);
+            drop(service);
+            let statements = statements_of(db);
+            assert_eq!(statements.len(), 2, "only the lookups: {statements:?}");
+        }
+    }
+
+    /// A standalone service is still upgraded, and a failed upgrade of one is
+    /// still retried.
+    #[tokio::test]
+    async fn a_standalone_service_is_still_upgraded_and_retried() {
+        let pending = postgres_major_upgrades::Model {
+            status: status::PENDING.to_string(),
+            phase: phase::PRE_BACKUP.to_string(),
+            ..sample_upgrade(31, 7, chrono::Utc::now())
+        };
+        let failed = postgres_major_upgrades::Model {
+            status: status::FAILED.to_string(),
+            ..pending.clone()
+        };
+        let logs = tempfile::tempdir().expect("create log tempdir");
+
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![postgres_row(None, None)]])
+                // No other upgrade is active.
+                .append_query_results(vec![Vec::<postgres_major_upgrades::Model>::new()])
+                .append_query_results(vec![vec![pending.clone()]])
+                .into_connection(),
+        );
+        let started = build_read_service(db, logs.path().to_path_buf())
+            .start_major_upgrade(sample_request())
+            .await
+            .expect("a standalone service is upgraded");
+        assert_eq!(started.status, status::PENDING);
+
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![failed]])
+                .append_query_results(vec![vec![postgres_row(None, None)]])
+                .append_query_results(vec![vec![pending]])
+                .into_connection(),
+        );
+        let retried = build_read_service(db, logs.path().to_path_buf())
+            .retry_major_upgrade(31)
+            .await
+            .expect("a failed upgrade of a standalone service is retried");
+        assert_eq!(retried.status, status::PENDING);
     }
 
     struct NoDefaultSourceProvider;

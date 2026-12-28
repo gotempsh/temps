@@ -29,7 +29,7 @@ use bollard::Docker;
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, DatabaseConnection, EntityTrait};
 use temps_core::telemetry::{NoopTelemetryReporter, TelemetryReporter};
 use temps_deployment_logs::LogService;
-use temps_entities::postgres_major_upgrades;
+use temps_entities::{external_services, postgres_major_upgrades};
 use thiserror::Error;
 
 use super::postgres::{project_login::ProjectLoginAccess, shell_escape, validate_pg_username};
@@ -174,6 +174,9 @@ pub enum PostgresUpgradeError {
          into it"
     )]
     WorkerNodeService { service_id: i32, node_id: i32 },
+
+    #[error("{}", cluster_major_change_refusal(*.service_id))]
+    ClusterService { service_id: i32 },
 
     #[error(
         "Cannot upgrade service {service_id} from {from_image} to {to_image}: OS family mismatch ({from_os} -> {to_os}). Cross-OS-family upgrades are unsupported."
@@ -445,6 +448,39 @@ pub(crate) fn postgres_major_from_tag(tag: &str) -> Option<u32> {
         .ok()
 }
 
+/// Why the major version of cluster `service_id` is not changed, and what to do
+/// instead. A cluster's backups are physical, so they cannot carry its data
+/// into another major version.
+pub fn cluster_major_change_refusal(service_id: i32) -> String {
+    format!(
+        "Major version upgrades are not supported for PostgreSQL clusters, so service \
+         {service_id} was left as it is. To change the major version, create a new service that \
+         runs it, copy the data with pg_dump and pg_restore, then link your projects to the new \
+         service. A backup of the cluster cannot be used for this: it only restores into the \
+         same major version"
+    )
+}
+
+/// Refuse a major upgrade of a cluster: the migration replaces the one
+/// container of a standalone service, which a cluster does not have.
+pub fn refuse_cluster(service: &external_services::Model) -> Result<(), PostgresUpgradeError> {
+    if service.topology == "cluster" {
+        return Err(PostgresUpgradeError::ClusterService {
+            service_id: service.id,
+        });
+    }
+    Ok(())
+}
+
+/// Whether going from image `from` to image `to` changes the PostgreSQL major
+/// version. `false` when either tag names none.
+pub fn changes_major_version(from: &str, to: &str) -> bool {
+    match (image_major_version(from), image_major_version(to)) {
+        (Some(from), Some(to)) => from != to,
+        _ => false,
+    }
+}
+
 /// Validate every image/version invariant needed before an upgrade row may
 /// execute. This is shared by request validation, retry/resumption, and
 /// rollback so legacy or manually modified rows cannot bypass the checks.
@@ -675,6 +711,15 @@ impl PostgresUpgradeOrchestrator {
     ///   4. On error, marks status=`failed`, stores `error_message`, returns
     pub async fn run(&self, upgrade_id: i32) -> Result<(), PostgresUpgradeError> {
         let mut row = self.load_upgrade(upgrade_id).await?;
+
+        // An upgrade a restart resumes was started before clusters were
+        // refused, and reaches no other check.
+        if let Some(service) = external_services::Entity::find_by_id(row.service_id)
+            .one(self.db.as_ref())
+            .await?
+        {
+            refuse_cluster(&service)?;
+        }
 
         // Defense in depth for retries and boot-time resumption: legacy or
         // manually modified rows must satisfy the same invariants as requests.
@@ -2448,6 +2493,12 @@ impl From<PostgresUpgradeError> for temps_core::problemdetails::Problem {
             PostgresUpgradeError::WorkerNodeService { .. } => {
                 problemdetails::new(StatusCode::CONFLICT)
                     .with_title("Service Runs On A Worker Node")
+                    .with_detail(error.to_string())
+            }
+
+            PostgresUpgradeError::ClusterService { .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_title("Cluster Major Upgrade Not Supported")
                     .with_detail(error.to_string())
             }
 

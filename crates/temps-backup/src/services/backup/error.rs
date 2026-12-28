@@ -69,6 +69,18 @@ pub enum BackupError {
     #[error("Notification error: {0}")]
     NotificationError(String),
 
+    /// The inline service backup was asked for a cluster, whose backups only
+    /// the cluster engine takes. Refused before anything is recorded.
+    #[error(
+        "Service '{service_name}' (id {service_id}) is a cluster, which cannot be backed up as \
+         part of another operation. Nothing was backed up; run a backup from the service's page \
+         or on a schedule"
+    )]
+    ClusterBackupUnsupported {
+        service_id: i32,
+        service_name: String,
+    },
+
     /// A backup job for the same engine + target is already in flight.
     ///
     /// Returned by `run_schedule_now` when the runner's concurrency guard fires.

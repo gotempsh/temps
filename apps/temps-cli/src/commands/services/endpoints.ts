@@ -431,7 +431,7 @@ export function registerServicesEndpoints(program: Command): void {
 
   endpoint(group, startPgUpgrade, {
     name: "pg-upgrade start",
-    description: "Start a new PostgreSQL major-version upgrade for a service",
+    description: "Start a new PostgreSQL major-version upgrade for a standalone service (clusters are not supported)",
     path: { service_id: 'int' },
     body: {
       from_image: 'string!',
