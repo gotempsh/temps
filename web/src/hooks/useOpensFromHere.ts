@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { getEnvironment } from '@/api/client'
 import { useQuery } from '@tanstack/react-query'
 
 const TIMEOUT_MS = 6_000
@@ -44,17 +45,40 @@ export async function askBrowser(url: string): Promise<true | null> {
   }
 }
 
+/** The environment an address belongs to. */
+export interface AskedEnvironment {
+  projectId: number
+  environmentId: number
+}
+
+/**
+ * Whether asking would start nothing: an environment that sleeps when idle
+ * wakes for any request, this one included. One whose state cannot be read
+ * is left alone.
+ */
+async function isAwake({ projectId, environmentId }: AskedEnvironment) {
+  const { data } = await getEnvironment({
+    path: { project_id: projectId, env_id: environmentId },
+  })
+  return data?.sleeping === false
+}
+
 /**
  * Whether an app's address opens from where the user sits. The server can
  * only check from itself; this asks the browser that will follow the link.
  * Any answer at all counts (the app's own errors are not about the
- * address), and nothing of it is read. `undefined` while it is not known.
+ * address), and nothing of it is read. `undefined` while it is not known,
+ * and while the app is asleep: only a visitor wakes it.
  */
-export function useOpensFromHere(url: string | null): boolean | undefined {
+export function useOpensFromHere(
+  url: string | null,
+  environment: AskedEnvironment
+): boolean | undefined {
   const query = useQuery({
     queryKey: ['opens-from-here', url],
     enabled: url !== null && canAsk(url),
-    queryFn: () => askBrowser(url ?? ''),
+    queryFn: async () =>
+      (await isAwake(environment)) ? askBrowser(url ?? '') : null,
     // A route that was just published can take a moment.
     retry: 2,
     retryDelay: 1_000,

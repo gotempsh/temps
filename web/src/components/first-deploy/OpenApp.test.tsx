@@ -43,11 +43,16 @@ const deployment = (primary_url: string, primary_extent: string) =>
   ({
     id: 9,
     project_id: 7,
+    environment_id: 3,
     is_current: true,
     status: 'completed',
     url: 'hello-1.localho.st',
     environment: { id: 3, primary_url, primary_extent, domains: [primary_url] },
   }) as unknown as DeploymentResponse
+
+const AWAKE = {
+  'GET /projects/7/environments/3': () => jsonResponse({ sleeping: false }),
+}
 
 const newClient = () =>
   new QueryClient({
@@ -81,7 +86,7 @@ function show(
 
 test('on the server itself the localho.st link is offered: it opens there', async () => {
   browserAt('http://localhost:8080/')
-  mockApi({})
+  mockApi(AWAKE)
   const view = show(deployment(LOCAL, 'this_computer'))
   expect(
     view.getByRole('link', { name: /Open app/ }).getAttribute('href')
@@ -135,7 +140,7 @@ test('someone who cannot change the instance is told who can', async () => {
 
 test('a network link the browser cannot open comes with what to do about it', async () => {
   browserAt('http://192.168.1.20:8080/')
-  mockApi({})
+  mockApi(AWAKE)
   answers = false
   const view = show(deployment(NETWORK, 'network'))
   expect(view.getByRole('link', { name: /Open app/ })).toBeTruthy()
@@ -148,7 +153,7 @@ test('a network link the browser cannot open comes with what to do about it', as
 
 test('a link that opens says how far it reaches', async () => {
   browserAt('http://192.168.1.20:8080/')
-  mockApi({})
+  mockApi(AWAKE)
   const view = show(deployment(NETWORK, 'network'))
   await waitFor(() => expect(asked).toEqual([NETWORK]))
   expect(view.getByText('Reachable on your network')).toBeTruthy()
@@ -157,7 +162,7 @@ test('a link that opens says how far it reaches', async () => {
 
 test('an app that opened and no longer does says so after the next check', async () => {
   browserAt('http://192.168.1.20:8080/')
-  mockApi({})
+  mockApi(AWAKE)
   const client = newClient()
   const view = show(deployment(NETWORK, 'network'), 'admin', client)
   await waitFor(() =>
@@ -168,4 +173,32 @@ test('an app that opened and no longer does says so after the next check', async
   answers = false
   void client.invalidateQueries({ queryKey: ['opens-from-here', NETWORK] })
   await view.findByText(/could not open it/, undefined, { timeout: 4_000 })
+})
+
+test('an app that is asleep is not woken by the check, and is asked once it runs', async () => {
+  browserAt('http://192.168.1.20:8080/')
+  let sleeping: boolean | undefined = true
+  const api = mockApi({
+    'GET /projects/7/environments/3': () =>
+      sleeping === undefined
+        ? jsonResponse({ title: 'Unavailable' }, 503)
+        : jsonResponse({ sleeping }),
+  })
+  const client = newClient()
+  const key = ['opens-from-here', NETWORK]
+  const view = show(deployment(NETWORK, 'network'), 'admin', client)
+  await waitFor(() => expect(client.getQueryData(key)).toBeNull())
+  expect(api.called('GET', '/projects/7/environments/3')).toBe(true)
+  expect(view.getByRole('link', { name: /Open app/ })).toBeTruthy()
+
+  // Nor when it cannot be told whether it sleeps.
+  sleeping = undefined
+  await client.refetchQueries({ queryKey: key })
+  expect(asked).toEqual([])
+  expect(view.queryByText(/could not open it/)).toBeNull()
+
+  sleeping = false
+  await client.refetchQueries({ queryKey: key })
+  expect(asked).toEqual([NETWORK])
+  expect(client.getQueryData(key)).toBe(true)
 })

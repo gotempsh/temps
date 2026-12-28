@@ -29,7 +29,10 @@ export function OpenApp({
   projectSlug: string
 }) {
   const url = resolvePrimaryUrl(deployment)
-  const opens = useOpensFromHere(url)
+  const opens = useOpensFromHere(url, {
+    projectId: deployment.project_id,
+    environmentId: deployment.environment_id,
+  })
 
   if (!url) {
     const environment = deployment.environment
