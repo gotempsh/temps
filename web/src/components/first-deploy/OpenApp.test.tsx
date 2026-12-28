@@ -111,6 +111,11 @@ test('from another computer no dead link is offered, but one click names apps on
     name: 'Use network address',
   })
   expect(view.queryByRole('link', { name: /Open app/ })).toBeNull()
+  // This browser may still be the server's own, opened at its IP address.
+  expect(
+    view.getByRole('link', { name: 'open it here' }).getAttribute('href')
+  ).toBe(LOCAL)
+  expect(view.container.textContent).not.toContain('not on this one')
   expect(view.getByText('192-168-1-20.sslip.io')).toBeTruthy()
   expect(view.container.textContent).toContain('for anyone on your network')
   fireEvent.click(button)

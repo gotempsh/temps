@@ -4,6 +4,7 @@
 import { Button } from '@temps-sdk/ds'
 import { useNetworkAddress } from '@/hooks/useNetworkAddress'
 import { networkScopeNote } from '@/lib/app-network-address'
+import { displayUrl } from '@/lib/deployment-url'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Link } from 'react-router'
 import { toast } from 'sonner'
@@ -15,18 +16,38 @@ import { toast } from 'sonner'
  * address is not known gets the exact thing to do.
  */
 export function NetworkAddressOffer({
-  localAddress,
+  localUrl,
   onlyFix = false,
 }: {
-  /** The address that opens on the server only, as shown to the user. */
-  localAddress?: string
+  /**
+   * The app's own URL, which opens on the server only. It stays a link: a
+   * browser on the server that opened the console at the server's IP address
+   * looks like one on another computer.
+   */
+  localUrl?: string
   /** Render nothing when there is no address to offer in one click. */
   onlyFix?: boolean
 }) {
   const { isPending, isAdmin, address, apply, isApplying } = useNetworkAddress()
   if (onlyFix && !address) return null
   if (isPending) return <Skeleton className="h-9 w-64 max-w-full" />
-  const problem = `${localAddress ? `${localAddress} opens` : 'Your apps open'} only on the computer Temps runs on, not on this one.`
+  const problem = localUrl ? (
+    <>
+      {displayUrl(localUrl)} opens only on the computer Temps runs on. If you
+      are on it,{' '}
+      <a
+        href={localUrl}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="underline underline-offset-4"
+      >
+        open it here
+      </a>
+      .
+    </>
+  ) : (
+    'Your apps open only on the computer Temps runs on.'
+  )
 
   if (!address)
     return (

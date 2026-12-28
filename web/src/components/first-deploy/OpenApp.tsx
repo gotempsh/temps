@@ -7,6 +7,7 @@ import { CopyButton } from '@/components/ui/copy-button'
 import { useOpensFromHere } from '@/hooks/useOpensFromHere'
 import {
   displayUrl,
+  normalizeUrl,
   opensOnServerOnly,
   resolvePrimaryUrl,
 } from '@/lib/deployment-url'
@@ -36,7 +37,7 @@ export function OpenApp({
       const local = environment.primary_url ?? environment.domains?.[0]
       return (
         <NetworkAddressOffer
-          localAddress={local ? displayUrl(local) : undefined}
+          localUrl={(local && normalizeUrl(local)) || undefined}
         />
       )
     }
