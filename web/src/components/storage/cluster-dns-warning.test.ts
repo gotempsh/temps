@@ -43,6 +43,7 @@ describe('clusterDnsWarning', () => {
     expect(warning?.remedy).toContain('Recreate the container')
     expect(warning?.remedy).toContain('restarting keeps the old resolver')
     expect(warning?.remedy).toContain('existing data volume')
+    expect(warning?.remedy).toContain('with the same PGDATA')
     // The same action covers an imported container, which deleting the
     // service only forgets: what deleting does is the server's reason to say.
     expect(warning?.remedy).not.toContain('deleting the service')
@@ -77,6 +78,31 @@ describe('clusterDnsWarning', () => {
     )
     expect(warning?.detail).toBe('why')
     expect(warning?.remedy).toBeNull()
+  })
+
+  // Only the server knows whether it checked where the data is (an older one
+  // does not), so the console's own text never promises that it is kept. The
+  // server names no action when a new container would not see the data.
+  test('never promises that the data is kept, nor sends to a new container one whose data is elsewhere', () => {
+    const promise = /data is kept|keeps? (the|its) data/
+    const stale = {
+      cluster_dns_ready: false,
+      state: 'created_before_cluster_dns' as const,
+    }
+    const safe = clusterDnsWarning(
+      status({ ...stale, reason: 'why', action: 'recreate_container' })
+    )
+    expect(safe?.remedy).not.toMatch(promise)
+    expect(safe?.remedy).toContain('Dump the database first')
+
+    const reason =
+      "Do not remove or recreate this container: its data is not on the service's volume but in the container's own filesystem"
+    for (const action of [null, undefined]) {
+      const warning = clusterDnsWarning(status({ ...stale, reason, action }))
+      expect(warning?.detail).toBe(reason)
+      expect(warning?.remedy).toBeNull()
+      expect(JSON.stringify(warning)).not.toMatch(promise)
+    }
   })
 
   test('nothing is shown when ready, off, not needed, unknown or not loaded', () => {
