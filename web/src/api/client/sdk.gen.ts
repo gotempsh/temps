@@ -5158,8 +5158,17 @@ export const addClusterMember = <ThrowOnError extends boolean = false>(options: 
  *
  * Refuses to remove the monitor (singleton), the current primary
  * (failover first), or any member if the cluster would drop below the
- * 2-data-member quorum required for HA. Stops + removes the container,
- * deletes the row, and drops the Tier-2 DNS record.
+ * 2-data-member quorum required for HA. Drops it from the failover monitor,
+ * then removes its container and data, deletes the row, and drops the
+ * Tier-2 DNS record. Until the monitor confirms the drop its data is kept.
+ *
+ * If the member's node is offline, its container and data are left there. They
+ * are removed once the node is back and the monitor no longer lists the member;
+ * if the node is deleted before that, they stay on the host and may be the newest
+ * data: delete them by hand only once the monitor answers and no longer lists the
+ * member, or once the whole service is deleted. If the monitor cannot be read
+ * either, a first request still removes the member (204) without its confirmation,
+ * and a repeat of an unfinished one answers 409.
  */
 export const removeClusterMember = <ThrowOnError extends boolean = false>(options: Options<RemoveClusterMemberData, ThrowOnError>): RequestResult<RemoveClusterMemberResponses, RemoveClusterMemberErrors, ThrowOnError> => (options.client ?? client).delete<RemoveClusterMemberResponses, RemoveClusterMemberErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
