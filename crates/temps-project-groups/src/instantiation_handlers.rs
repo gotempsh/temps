@@ -170,6 +170,14 @@ impl From<InstantiationError> for Problem {
             | InstantiationError::RouteTaken { .. } => {
                 instantiation_problem(StatusCode::CONFLICT, "Name Already In Use", &error)
             }
+            InstantiationError::ExternalService(source)
+                if matches!(
+                    source.as_ref(),
+                    temps_providers::ExternalServiceError::ServiceContainerNameConflict { .. }
+                ) =>
+            {
+                instantiation_problem(StatusCode::CONFLICT, "Name Already In Use", &error)
+            }
             InstantiationError::ServiceProjectDeleted { .. }
             | InstantiationError::ServiceProjectUninitialized { .. } => {
                 instantiation_problem(StatusCode::CONFLICT, "Instantiation Cannot Resume", &error)
@@ -1200,6 +1208,29 @@ mod tests {
             }),
         });
         assert_eq!(problem.status_code, StatusCode::CONFLICT);
+    }
+
+    /// The database's name is free, but its container is another service's.
+    #[test]
+    fn a_taken_container_name_is_a_conflict_that_says_what_to_do() {
+        let refused: temps_providers::ExternalServiceError =
+            temps_providers::ServiceIdentityReservationError::ContainerNameTaken {
+                name: "orders-1".into(),
+                container: "postgres-orders-1".into(),
+                owner: temps_providers::ContainerNameOwner::Service {
+                    id: 7,
+                    name: "orders".into(),
+                },
+            }
+            .into();
+        let problem = Problem::from(InstantiationError::StepFailed {
+            step: "database".into(),
+            source: Box::new(refused.into()),
+        });
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("service 'orders' (id 7)"), "{detail}");
+        assert!(detail.contains("Choose another name"), "{detail}");
     }
 
     #[test]

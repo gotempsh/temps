@@ -5050,6 +5050,13 @@ mod tests {
             StatusCode::CONFLICT
         );
         assert_eq!(
+            status(ProjectError::ManagedServiceContainerNameTaken {
+                project_name: "shop".into(),
+                reason: "another service has it".into(),
+            }),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
             status(ProjectError::ManagedServiceCreationFailed {
                 project_id: 4,
                 service_name: "shop-db".into(),

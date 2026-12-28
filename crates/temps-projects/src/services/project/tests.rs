@@ -10339,6 +10339,33 @@ fn a_managed_service_name_taken_by_a_racing_request_is_a_conflict() {
         "{failed:?}"
     );
 
+    // Another name, but the same container.
+    let clash = super::create::managed_service_creation_error(
+        12,
+        "shop",
+        "shop-1",
+        temps_providers::ServiceIdentityReservationError::ContainerNameTaken {
+            name: "shop-1".to_string(),
+            container: "postgres-shop-1".to_string(),
+            owner: temps_providers::ContainerNameOwner::Service {
+                id: 40,
+                name: "shop".to_string(),
+            },
+        }
+        .into(),
+    );
+    assert!(
+        matches!(
+            &clash,
+            ProjectError::ManagedServiceContainerNameTaken { .. }
+        ),
+        "{clash:?}"
+    );
+    let message = clash.to_string();
+    for part in ["'shop-1'", "service 'shop' (id 40)", "Choose another name"] {
+        assert!(message.contains(part), "{message}");
+    }
+
     // The answer of the check, if it only comes now.
     let refused = super::create::managed_service_creation_error(
         12,

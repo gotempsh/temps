@@ -650,6 +650,16 @@ pub enum ProjectError {
         existing_service_id: i32,
     },
 
+    /// Another service has the container a new project's managed service would
+    /// take, under a name of its own. The project and every service created
+    /// for it were removed.
+    #[error("Managed service for project '{project_name}' cannot be created: {reason}")]
+    ManagedServiceContainerNameTaken {
+        project_name: String,
+        /// Names both services, and says to choose another name.
+        reason: String,
+    },
+
     /// Creating a managed service for a new project failed. The project and
     /// every service created for it were removed.
     #[error(
