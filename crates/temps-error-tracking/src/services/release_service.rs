@@ -224,7 +224,7 @@ pub(crate) fn telemetry_over(
 }
 
 #[cfg(test)]
-mod clickhouse_tests;
+pub(crate) mod clickhouse_tests;
 
 #[cfg(test)]
 mod tests {

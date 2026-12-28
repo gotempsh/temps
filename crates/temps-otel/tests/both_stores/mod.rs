@@ -19,7 +19,8 @@ use temps_otel::storage::clickhouse::{migrations, ClickHouseOtelConfig, ClickHou
 use temps_otel::storage::timescaledb::TimescaleDbStorage;
 use temps_otel::storage::OtelStorage;
 use temps_otel::types::{
-    IngestIdentity, LogDestinationQuery, LogQuery, LogRecord, LogSeverity, ResourceInfo,
+    IngestIdentity, LogDestinationQuery, LogQuery, LogRecord, LogSeverity, ReleaseSignalQuery,
+    ResourceInfo,
 };
 use temps_workload::{WorkloadKind, WorkloadRef};
 use uuid::Uuid;
@@ -1067,4 +1068,80 @@ async fn old_logs_count_until_retention_removes_them() {
         .await
         .unwrap();
     assert_eq!(restarted.count_logs(scoped(1)).await.unwrap(), 500);
+}
+
+/// Before its migration has run there is no `log_events`. The quota still counts
+/// everything else, and reads of logs say "try again", not that they are broken.
+#[tokio::test]
+async fn a_missing_log_table_hides_no_usage_and_is_not_a_server_error() {
+    let Some(stores) = Stores::start("26.2.5").await else {
+        return;
+    };
+    stores
+        .postgres
+        .store_logs(vec![log(1, origin(), "old")])
+        .await
+        .unwrap();
+    let points: Vec<_> = (0..200)
+        .map(|n| {
+            let mut point = temps_otel::types::MetricPoint::skeleton(
+                1,
+                None,
+                ResourceInfo::default(),
+                format!("synthetic.metric.{n}"),
+                temps_otel::types::MetricType::Gauge,
+                "1".into(),
+                Utc::now(),
+                BTreeMap::new(),
+            );
+            point.value = Some(f64::from(n));
+            point
+        })
+        .collect();
+    stores.clickhouse().store_metrics(points).await.unwrap();
+    stores.execute_pg("ANALYZE otel_log_events").await;
+    let bytes = |storage: ClickHouseOtelStorage| async move {
+        storage.get_storage_quota(1).await.unwrap().total_bytes
+    };
+    let used = bytes(stores.clickhouse()).await;
+    assert!(used > 0);
+
+    // Every start holds writes for a moment, also when nothing is missing.
+    let storage = stores.clickhouse();
+    let hold = storage.hold_writes_until_migrated();
+    assert_eq!(bytes(storage).await, used);
+    drop(hold);
+
+    stores.execute_ch("DROP TABLE log_events SYNC").await;
+    let storage = stores.clickhouse();
+    let hold = storage.hold_writes_until_migrated();
+    assert_eq!(bytes(storage).await, used);
+    drop(hold);
+
+    let storage = stores.clickhouse();
+    let _hold = storage.hold_writes_until_migrated();
+    let from = origin() - Duration::days(1);
+    let destinations = LogDestinationQuery {
+        workload: WorkloadRef::new(WorkloadKind::Sandbox, 9),
+        start_time: from,
+        limit: 10,
+    };
+    let releases = ReleaseSignalQuery {
+        project_id: 1,
+        release: None,
+        start_time: from,
+        end_time: Utc::now(),
+    };
+    for (read, error) in [
+        ("logs", storage.query_logs(scoped(1)).await.err()),
+        ("count", storage.count_logs(scoped(1)).await.err()),
+        (
+            "destinations",
+            storage.log_destinations(destinations).await.err(),
+        ),
+        ("releases", storage.release_signals(releases).await.err()),
+    ] {
+        let error = error.unwrap_or_else(|| panic!("{read}: answered without its table"));
+        assert!(error.is_unavailable(), "{read}: {error:?}");
+    }
 }

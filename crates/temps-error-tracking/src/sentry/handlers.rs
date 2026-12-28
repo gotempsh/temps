@@ -2215,6 +2215,8 @@ mod tests {
     use temps_entities::preset::Preset;
     use temps_test_utils::TestDatabase;
 
+    mod clickhouse_logs;
+
     struct ConformanceNotifications;
     #[async_trait::async_trait]
     impl temps_core::notifications::NotificationService for ConformanceNotifications {

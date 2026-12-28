@@ -353,6 +353,12 @@ upload is only logged, and records without a project (`project_id` 0, the
 connections of a workload that belongs to none) are never archived. Such a record
 is lost when its insert fails.
 
+A project's quota, if one is set, is read before any of this, and a batch is
+refused while it cannot be read, so that an outage does not let a full project
+write more. A Sentry envelope or a platform record refused there is lost. A
+table that a pending migration has yet to create is no such case: it holds
+nothing, and is left out of the sum.
+
 Spans and metrics are answered by the same rule, and are never archived.
 PostgreSQL ingest of logs drops a failed batch after its own retries, archives it
 and answers success; that is not extended to a store an operator may be

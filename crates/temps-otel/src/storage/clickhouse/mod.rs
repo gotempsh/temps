@@ -1563,6 +1563,36 @@ impl ClickHouseOtelStorage {
         Ok(())
     }
 
+    /// The [`QUOTA_TABLES`] that exist. A query that names a table its migration
+    /// has not created yet fails, and the quota is read before every batch, so
+    /// one missing table would refuse all telemetry. Such a table holds nothing
+    /// to count.
+    ///
+    /// ClickHouse is asked only while writes to one of them are held. Being held
+    /// is not enough to leave one out: every table is for a moment at each
+    /// start, and a full project would then look empty.
+    async fn quota_tables(&self) -> StorageResult<Vec<WriteTable>> {
+        let held = |table: &WriteTable| self.writes_held[table.index()].load(Ordering::Acquire);
+        if !QUOTA_TABLES.iter().any(held) {
+            return Ok(QUOTA_TABLES.to_vec());
+        }
+
+        #[derive(::clickhouse::Row, Deserialize)]
+        struct ChTableName {
+            name: String,
+        }
+        let existing = self
+            .read
+            .query("SELECT name FROM system.tables WHERE database = currentDatabase()")
+            .fetch_all::<ChTableName>()
+            .await
+            .map_err(|e| ch_query_err("get_storage_quota", e))?;
+        Ok(QUOTA_TABLES
+            .into_iter()
+            .filter(|table| existing.iter().any(|row| row.name == table.table_name()))
+            .collect())
+    }
+
     /// What selects `environment_id`'s spans in `project_id`, resolved
     /// from Postgres through the inner store, or `None` when the query has
     /// no environment filter. Spans in ClickHouse carry no environment id,
@@ -1614,8 +1644,8 @@ impl ClickHouseOtelStorage {
 /// The tables a project's quota covers. All are keyed on `project_id` first.
 const QUOTA_TABLES: [WriteTable; 3] = [WriteTable::Spans, WriteTable::Metrics, WriteTable::Logs];
 
-/// One project's share of the bytes on disk of [`QUOTA_TABLES`], with the
-/// project id bound once per table:
+/// One project's share of the bytes on disk of `tables`, with the project id
+/// bound once per table:
 ///   table_bytes(active parts) * min(1.0, project_rows / total_rows)
 ///
 /// `system.parts` is metadata (no data scan): `bytes_on_disk` sums the
@@ -1626,8 +1656,8 @@ const QUOTA_TABLES: [WriteTable; 3] = [WriteTable::Spans, WriteTable::Metrics, W
 ///
 /// ClickHouse infers the sum as nullable from the scalar subqueries, though
 /// the `COALESCE`s make a NULL impossible: it is read as an `Option`.
-fn quota_bytes_sql() -> String {
-    let shares: Vec<String> = QUOTA_TABLES
+fn quota_bytes_sql(tables: &[WriteTable]) -> String {
+    let shares: Vec<String> = tables
         .iter()
         .map(|table| {
             let table = table.table_name();
@@ -4150,16 +4180,21 @@ impl OtelStorage for ClickHouseOtelStorage {
             total_bytes: Option<u64>,
         }
 
-        let ch_bytes = QUOTA_TABLES
-            .iter()
-            .fold(self.read.query(&quota_bytes_sql()), |query, _| {
-                query.bind(project_id)
-            })
-            .fetch_one::<ChQuotaBytesRow>()
-            .await
-            .map_err(|e| ch_query_err("get_storage_quota", e))?
-            .total_bytes
-            .unwrap_or(0);
+        let tables = self.quota_tables().await?;
+        let ch_bytes = if tables.is_empty() {
+            0
+        } else {
+            tables
+                .iter()
+                .fold(self.read.query(&quota_bytes_sql(&tables)), |query, _| {
+                    query.bind(project_id)
+                })
+                .fetch_one::<ChQuotaBytesRow>()
+                .await
+                .map_err(|e| ch_query_err("get_storage_quota", e))?
+                .total_bytes
+                .unwrap_or(0)
+        };
 
         // Logs from before ClickHouse was turned on count until retention
         // has removed the last of them.

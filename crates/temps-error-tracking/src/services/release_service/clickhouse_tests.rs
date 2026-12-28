@@ -19,7 +19,7 @@ use temps_otel::types::{
 const DATABASE: &str = "temps_release_test";
 
 /// A real ClickHouse with the OTel schema, or `None` without Docker.
-async fn clickhouse() -> Option<(ClickHouseOtelConfig, Box<dyn std::any::Any + Send>)> {
+pub(crate) async fn clickhouse() -> Option<(ClickHouseOtelConfig, Box<dyn std::any::Any + Send>)> {
     use temps_test_containers::TestContainerExt;
     use testcontainers::{
         core::{wait::HttpWaitStrategy, ContainerPort, WaitFor},
