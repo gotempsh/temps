@@ -4841,7 +4841,8 @@ mod tests {
         let request = request.to_ascii_lowercase();
         assert!(request.starts_with("get / http/1.1"), "{request}");
         assert!(request.contains("host: proj-env-1.localho.st"), "{request}");
-        assert!(!request.contains("8443"), "{request}");
+        // With the colon: the signed probe header has the current time in it.
+        assert!(!request.contains(":8443"), "{request}");
         // Signed, so the proxy answers with the app, not its HTTPS redirect.
         assert!(
             request.contains(temps_core::probe_auth::HEADER),
