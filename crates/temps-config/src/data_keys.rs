@@ -74,7 +74,7 @@ pub enum DataKeyError {
 
     #[error(
         "the database has no usable installation id (table encryption_installation), so its data \
-         keys cannot be opened"
+         keys cannot be opened. Restore its row from a backup"
     )]
     NoInstallationId,
 
@@ -143,9 +143,9 @@ pub enum DataKeyError {
 
     #[error(
         "nothing was saved: a key this server encrypts secrets with, or its wrapped form, was \
-         deleted or changed in the database. Restore the rows of encryption_data_keys and \
-         encryption_data_key_wraps from a backup. Do not restart Temps before that: it still has \
-         the keys, and goes on by itself when the rows are back"
+         deleted or changed in the database. Restore the rows of encryption_installation, \
+         encryption_data_keys and encryption_data_key_wraps from a backup. Do not restart Temps \
+         before that: it still has the keys, and goes on by itself when the rows are back"
     )]
     KeysDamaged,
 
@@ -306,6 +306,9 @@ impl DataKeys {
         if self.is_recorded(self.db.as_ref()).await? {
             return Ok(false);
         }
+        // Every database has the row from its migrations on. Without it, the rows of
+        // the keys can be gone too, and nothing would say that they were there.
+        installation_id(self.db.as_ref()).await?;
         refuse_unasked_move(self.db.as_ref(), self.provider.as_ref()).await?;
         let judgement = judge(self.db.as_ref(), &self.encryption)
             .await

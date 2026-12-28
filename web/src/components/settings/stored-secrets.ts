@@ -80,7 +80,7 @@ export function storedSecretsSummary(
       return {
         title: 'Secrets cannot be saved',
         detail:
-          'A key that encrypts them was deleted or changed in the database. Restore encryption_data_keys and encryption_data_key_wraps from a backup. Do not restart Temps before that: it still has the keys.',
+          'A key that encrypts them was deleted or changed in the database. Restore encryption_installation, encryption_data_keys and encryption_data_key_wraps from a backup. Do not restart Temps before that: it still has the keys.',
       }
   }
 }

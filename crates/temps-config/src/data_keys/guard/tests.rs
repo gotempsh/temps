@@ -561,3 +561,71 @@ async fn nothing_is_saved_while_the_wrapped_keys_are_gone() {
     let restarted = Server::start(&db).await;
     assert_eq!(restarted.read(&salt(&db, "2026-01-03").await), "b");
 }
+
+/// The keys, their wrapped forms and the row that says that they are in use are
+/// all gone. That looks like a database from before data keys, but every start
+/// needs the row, so nobody is told to restart.
+#[tokio::test]
+async fn a_restart_is_not_advised_when_the_installation_is_gone_too() {
+    let Some(database) = migrated().await else {
+        return;
+    };
+    let db = database.connection_arc();
+    let server = Server::start(&db).await;
+    server.save(&db, "2026-01-01", "a").await.expect("saved");
+    let tables = [
+        "encryption_installation",
+        "encryption_data_keys",
+        "encryption_data_key_wraps",
+    ];
+    for table in tables {
+        sql(
+            db.as_ref(),
+            &format!("CREATE TABLE backup_{table} AS SELECT * FROM {table}"),
+        )
+        .await;
+    }
+    for table in tables {
+        sql(db.as_ref(), &format!("DELETE FROM {table}")).await;
+    }
+
+    assert!(!server.keys.look_for_keys().await.expect("it looks"));
+    let missing = server.keys.missing().expect("something is");
+    assert!(matches!(missing, DataKeyError::KeysDamaged), "{missing}");
+    let refused = server
+        .save(&db, "2026-01-02", "b")
+        .await
+        .expect_err("nothing is sealed");
+    for text in [missing.to_string(), refused] {
+        assert!(text.contains("encryption_installation"), "{text}");
+        assert!(text.contains("o not restart Temps before that"), "{text}");
+        assert!(!text.contains("then restart"), "{text}");
+    }
+    // What the advice is about: no start would succeed.
+    let encryption = Arc::new(EncryptionService::new(KEY).expect("a valid key"));
+    let provider = Arc::new(encryption.local_key_provider());
+    let start = DataKeys::new(db.clone(), encryption.clone(), provider);
+    let error = start
+        .ensure_derivation_key()
+        .await
+        .expect_err("a start needs the row");
+    assert!(
+        error.to_string().contains("Restore its row from a backup"),
+        "{error}"
+    );
+
+    // The rows are all it takes.
+    for table in tables {
+        sql(
+            db.as_ref(),
+            &format!("INSERT INTO {table} SELECT * FROM backup_{table}"),
+        )
+        .await;
+    }
+    assert!(server.keys.look_for_keys().await.expect("it looks"));
+    server
+        .save(&db, "2026-01-02", "b")
+        .await
+        .expect("it goes on");
+    assert_eq!(server.read(&salt(&db, "2026-01-01").await), "a");
+}

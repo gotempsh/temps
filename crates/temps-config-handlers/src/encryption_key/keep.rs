@@ -101,6 +101,7 @@ fn problem(error: KeepKeyError) -> Problem {
         KeepKeyError::AnotherKeySeen { .. } => refused("Encryption Key Changed"),
         KeepKeyError::OnRecord { .. } => refused("Encryption Key On Record"),
         KeepKeyError::NotInDoubt { .. } => refused("Encryption Key Not In Doubt"),
+        KeepKeyError::DataKeysDoNotOpen { .. } => refused("Data Keys Do Not Open"),
         KeepKeyError::Audit(_) | KeepKeyError::DataKey(_) => {
             error!(%error, "Failed to keep the encryption key");
             ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)

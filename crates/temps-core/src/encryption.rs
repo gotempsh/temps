@@ -107,8 +107,9 @@ pub enum EncryptionError {
 
     #[error(
         "Nothing was saved: a key this server encrypts secrets with, or its wrapped form, was \
-         deleted or changed in the database. Restore the rows of encryption_data_keys and \
-         encryption_data_key_wraps from a backup, and do not restart Temps before that"
+         deleted or changed in the database. Restore the rows of encryption_installation, \
+         encryption_data_keys and encryption_data_key_wraps from a backup, and do not restart \
+         Temps before that"
     )]
     DataKeysDamaged,
 

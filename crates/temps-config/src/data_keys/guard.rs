@@ -241,7 +241,8 @@ async fn have_tables(db: &impl ConnectionTrait) -> Result<bool, DbErr> {
 
 /// Keys of this process are not in the database: whether it does without them, or
 /// lacks them. It lacks them when it says that data keys seal, and has no key with
-/// a wrapped form for one of their purposes: then no start would succeed.
+/// a wrapped form for one of their purposes, or when the row that says it is gone,
+/// which every database has from its migrations on: then no start would succeed.
 pub(crate) async fn what_is_missing(db: &impl ConnectionTrait) -> Result<StoredDataKeys, DbErr> {
     if !have_tables(db).await? {
         return Ok(StoredDataKeys::Gone);
@@ -258,7 +259,7 @@ pub(crate) async fn what_is_missing(db: &impl ConnectionTrait) -> Result<StoredD
             [(KeyPurpose::ALL.len() as i64).into()],
         ))
         .await?
-        .map_or(Ok(false), |row| row.try_get::<bool>("", "answer"))?;
+        .map_or(Ok(true), |row| row.try_get::<bool>("", "answer"))?;
     Ok(if lacks {
         StoredDataKeys::Damaged
     } else {
@@ -284,8 +285,8 @@ pub(crate) fn note(encryption: &EncryptionService, stored: StoredDataKeys) {
         StoredDataKeys::Damaged => error!(
             "A key this server encrypts secrets with, or its wrapped form, was deleted or changed \
              in the database. No secret is saved from now on, because nobody could read it after \
-             the next start. Restore the rows of encryption_data_keys and \
-             encryption_data_key_wraps from a backup. Do not restart Temps before that: it still \
+             the next start. Restore the rows of encryption_installation, encryption_data_keys \
+             and encryption_data_key_wraps from a backup. Do not restart Temps before that: it still \
              has the keys, and goes on by itself when the rows are back"
         ),
     }

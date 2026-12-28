@@ -220,6 +220,8 @@ pub async fn run(
         warn!(%error, "The stored values could not be looked over again; that is done tomorrow");
     }
     let mut guarded: Option<tokio::time::Instant> = None;
+    // Said once, not every minute.
+    let mut rests = false;
     loop {
         // The tables of a program outside core may be made after the start.
         if guarded.is_none_or(|last| last.elapsed() >= IDLE) {
@@ -234,7 +236,27 @@ pub async fn run(
             }
         }
         let started = tokio::time::Instant::now();
-        let pause = match step(db.as_ref(), &encryption, REST_FACTOR).await {
+        let done = step(db.as_ref(), &encryption, REST_FACTOR).await;
+        match &done {
+            Ok(Step::NotStarted) if !rests => {
+                rests = is_interrupted(db.as_ref()).await.unwrap_or(false);
+                if rests {
+                    warn!(
+                        "Encrypting stored values again rests: this server does not have the \
+                         keys of this installation, or its encryption key is not on record as \
+                         the right one. Nothing is lost, every value stays as it is, and the \
+                         work goes on by itself once that is clear"
+                    );
+                }
+            }
+            Ok(Step::NotStarted) | Err(_) => {}
+            Ok(Step::Worked | Step::PassEnded | Step::Finished | Step::Incomplete | Step::Busy) => {
+                if std::mem::take(&mut rests) {
+                    info!("Encrypting stored values again goes on");
+                }
+            }
+        }
+        let pause = match done {
             Ok(Step::NotStarted | Step::Finished | Step::Incomplete | Step::Busy) => IDLE,
             Ok(Step::PassEnded) => BETWEEN_PASSES,
             Ok(Step::Worked) => (started.elapsed() * REST_FACTOR).max(Duration::from_millis(50)),
@@ -409,6 +431,14 @@ async fn stop_without_keys(
     }
     note(encryption, what_is_missing(db).await.map_err(failed)?);
     Err(ReencryptionError::KeysGone)
+}
+
+/// Whether the work has begun and is not finished.
+async fn is_interrupted(db: &impl ConnectionTrait) -> Result<bool, DbErr> {
+    let row = encryption_installation::Entity::find_by_id(encryption_installation::ROW_ID)
+        .one(db)
+        .await?;
+    Ok(row.is_some_and(|row| row.reencryption_pass > 0 && row.reencrypted_at.is_none()))
 }
 
 /// How far it has got; `None` before it starts.
@@ -1501,3 +1531,5 @@ fn resealed(
 mod tests;
 #[cfg(test)]
 mod typed_texts_tests;
+#[cfg(test)]
+mod unclear_key_tests;
