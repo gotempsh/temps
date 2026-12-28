@@ -25,11 +25,22 @@ use tracing::{info, warn};
 use crate::externalsvc::ServiceType;
 use crate::services::*;
 
-/// The label values a cluster member's container is created with on this
-/// server (`create_local_cluster_member`).
 const TYPE_LABEL: &str = "sh.temps.service.type";
 const NAME_LABEL: &str = "sh.temps.service.name";
 const MEMBER_TYPE: &str = "postgres-cluster";
+
+/// The labels a cluster member's container is created with on this server.
+/// Every version that has clusters has set them.
+pub(crate) fn member_labels(container_name: &str) -> HashMap<String, String> {
+    [
+        ("sh.temps.managed", "true"),
+        ("sh.temps.service", "true"),
+        (TYPE_LABEL, MEMBER_TYPE),
+        (NAME_LABEL, container_name),
+    ]
+    .map(|(key, value)| (key.to_string(), value.to_string()))
+    .into()
+}
 
 /// What a clean-up of a member may remove by the member's name.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -589,6 +589,9 @@ mod docker {
                 bollard::models::ContainerCreateBody {
                     image: Some(IMAGE.to_string()),
                     cmd: Some(vec!["sleep".to_string(), "300".to_string()]),
+                    labels: Some(crate::services::manager::member_ownership::member_labels(
+                        name,
+                    )),
                     ..Default::default()
                 },
             )
