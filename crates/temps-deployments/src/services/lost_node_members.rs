@@ -10,7 +10,7 @@ use std::sync::Arc;
 use temps_nodes::services::hosted_services::{
     LostNodeMembers, MemberRetirementError, RetiredMember,
 };
-use temps_providers::{ExternalServiceManager, RetiredClusterMember};
+use temps_providers::{ExternalServiceManager, LostMemberRetirementStopped, RetiredClusterMember};
 
 /// [`LostNodeMembers`] backed by the external service manager.
 pub struct ManagedLostNodeMembers {
@@ -32,6 +32,16 @@ fn retired_member(retired: RetiredClusterMember) -> RetiredMember {
     }
 }
 
+fn retirement_error(node_id: i32, stopped: LostMemberRetirementStopped) -> MemberRetirementError {
+    MemberRetirementError {
+        node_id,
+        reason: stopped.to_string(),
+        member_kept: stopped.member_kept(),
+        refusal: stopped.refusal().map(Box::new),
+        retired: stopped.retired.into_iter().map(retired_member).collect(),
+    }
+}
+
 #[async_trait::async_trait]
 impl LostNodeMembers for ManagedLostNodeMembers {
     async fn retire_members_on_lost_node(
@@ -42,12 +52,7 @@ impl LostNodeMembers for ManagedLostNodeMembers {
             .retire_members_on_lost_node(node_id)
             .await
             .map(|retired| retired.into_iter().map(retired_member).collect())
-            .map_err(|stopped| MemberRetirementError {
-                node_id,
-                reason: stopped.to_string(),
-                member_kept: stopped.member_kept(),
-                retired: stopped.retired.into_iter().map(retired_member).collect(),
-            })
+            .map_err(|stopped| retirement_error(node_id, stopped))
     }
 }
 
@@ -73,5 +78,33 @@ mod tests {
                 monitor_drop_error: Some("monitor unreachable".to_string()),
             }
         );
+    }
+
+    /// The refusal of the node that runs the cluster's monitor reaches the node
+    /// API with its status, next to the members already retired.
+    #[test]
+    fn a_refusal_of_the_monitors_node_is_passed_on() {
+        let error = retirement_error(
+            4,
+            LostMemberRetirementStopped {
+                retired: vec![RetiredClusterMember {
+                    service_id: 7,
+                    service_name: "orders".to_string(),
+                    member_id: 8,
+                    container_name: "orders-node-2".to_string(),
+                    monitor_drop_error: None,
+                }],
+                error: temps_providers::ExternalServiceError::ServiceOperationUnsupported {
+                    node: "worker-b".to_string(),
+                    operation: "drop_cluster_node",
+                },
+            },
+        );
+        assert!(error.member_kept);
+        assert_eq!(error.retired.len(), 1);
+        assert!(error.reason.contains("worker-b"), "{}", error.reason);
+        let refusal = error.refusal.expect("the refusal");
+        assert_eq!(refusal.status_code.as_u16(), 409);
+        assert_eq!(refusal.body["error_code"], "NODE_AGENT_UPDATE_REQUIRED");
     }
 }

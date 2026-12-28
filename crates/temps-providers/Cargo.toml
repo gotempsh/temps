@@ -19,6 +19,7 @@ temps-config = { path = "../temps-config" }
 temps-core = { path = "../temps-core" }
 temps-service-protocol = { path = "../temps-service-protocol" }
 temps-entities = { path = "../temps-entities" }
+temps-host-policy = { path = "../temps-host-policy" }
 temps-deployment-logs = { path = "../temps-deployment-logs" }
 temps-providers-core = { path = "../temps-providers-core" }
 temps-providers-postgres = { path = "../temps-providers-postgres" }
@@ -83,6 +84,9 @@ temps-migrations = { path = "../temps-migrations" }
 temps-nodes = { path = "../temps-nodes" }
 # Router-level 401 tests (`ServiceExt::oneshot`).
 tower = { workspace = true }
+# A fake worker the manager reaches as it does a real one: over mTLS.
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
 
 [lints]
 workspace = true
