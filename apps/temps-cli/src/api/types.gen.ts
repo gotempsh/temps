@@ -26087,6 +26087,28 @@ export type KeepEncryptionKeyRequest = {
 export type KeepSandbox = 'workspace' | 'chat';
 
 /**
+ * A name that stayed because something may use it.
+ */
+export type KeptImageName = {
+    /**
+     * The container that was created from the name.
+     */
+    container?: string | null;
+    image_id: string;
+    name: string;
+    reason: KeptImageNameReason;
+};
+
+/**
+ * `deployment`: a deployment still refers to the image by this name.
+ * `plugin`: a plugin handed the same image to Temps. `build`: Temps built an
+ * image under this name. `service`: a managed service is configured with it.
+ * `temps`: Temps' own images or settings use it. `container`: a container was
+ * created from it.
+ */
+export type KeptImageNameReason = 'deployment' | 'plugin' | 'build' | 'service' | 'temps' | 'container';
+
+/**
  * Where the control plane read the installation key from.
  */
 export type KeyMaterialLocation = 'data_directory' | 'injected_file' | 'environment' | 'unknown';
@@ -37843,6 +37865,11 @@ export type RemoveNodeResponse = {
     retired_members?: Array<string>;
 };
 
+export type RemovedImageName = {
+    image_id: string;
+    name: string;
+};
+
 export type RenameApplicationRequest = {
     /**
      * New name shown for the application. Trimmed; 1 to 200 characters.
@@ -41704,6 +41731,36 @@ export type SeriesStateEntry = {
      * The value the rule evaluated for this series this tick.
      */
     value: number;
+};
+
+export type ServerImageNamesResponse = {
+    /**
+     * When the server was done (ISO 8601). Absent while it is tried again.
+     */
+    completed_at?: string | null;
+    kept: Array<KeptImageName>;
+    /**
+     * How many names were kept, listed in `kept` likewise.
+     */
+    kept_count: number;
+    /**
+     * Why the last attempt did not finish.
+     */
+    last_error?: string | null;
+    /**
+     * 0 is the control plane.
+     */
+    node_id: number;
+    /**
+     * Name of the worker, absent for the control plane.
+     */
+    node_name?: string | null;
+    removed: Array<RemovedImageName>;
+    /**
+     * How many names were removed. `removed` lists at most the first
+     * hundreds; the server log has all.
+     */
+    removed_count: number;
 };
 
 /**
@@ -50466,6 +50523,17 @@ export type UploadFileForm = {
      * Must be `batch`.
      */
     purpose: string;
+};
+
+/**
+ * What was done about names of uploaded images that Temps did not give.
+ */
+export type UploadedImageNamesResponse = {
+    /**
+     * One entry per server that was looked at. Empty shortly after an
+     * upgrade.
+     */
+    servers: Array<ServerImageNamesResponse>;
 };
 
 export type UpsertAgentRequest = {
@@ -68215,6 +68283,46 @@ export type LookupDnsARecordsResponses = {
 };
 
 export type LookupDnsARecordsResponse = LookupDnsARecordsResponses[keyof LookupDnsARecordsResponses];
+
+export type ListUploadedImageNamesData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Only this server. 0 is the control plane.
+         */
+        node_id?: number;
+    };
+    url: '/docker/uploaded-image-names';
+};
+
+export type ListUploadedImageNamesErrors = {
+    /**
+     * The server ID is not a number
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not an instance administrator
+     */
+    403: unknown;
+    /**
+     * The result could not be read
+     */
+    500: unknown;
+};
+
+export type ListUploadedImageNamesResponses = {
+    /**
+     * What was done on each server
+     */
+    200: UploadedImageNamesResponse;
+};
+
+export type ListUploadedImageNamesResponse = ListUploadedImageNamesResponses[keyof ListUploadedImageNamesResponses];
 
 export type ListDomainsData = {
     body?: never;

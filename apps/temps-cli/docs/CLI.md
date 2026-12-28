@@ -11266,6 +11266,7 @@ Resource usage of the machine running the Temps control plane (what /monitoring/
 - `reporting` - Whether each worker reports metrics, and why not
 - `disk-health` - Latest software RAID and drive SMART health for a node
 - `alert-rules` - CPU, memory and disk alerts on a node
+- `uploaded-image-names` - Names Temps removed from uploaded images after an upgrade or kept, per server (instance administrators)
 - `docker-disk-usage` (`df`) - Docker disk usage by images, containers, volumes and build cache (docker system df) on the control-plane host
 
 ### `server status`
@@ -11389,6 +11390,17 @@ Delete a node's resource alert
 |------|-------------|---------|----------|
 | `--node <id>` | Node ID (0 = control plane) | `0` | No |
 | `-y, --yes` | Do not ask for confirmation | - | No |
+
+### `server uploaded-image-names`
+
+Names Temps removed from uploaded images after an upgrade or kept, per server (instance administrators)
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--node <id>` | Only this server (0 = control plane) | - | No |
+| `--json` | Output in JSON format | - | No |
 
 ### `server docker-disk-usage` (alias: `df`)
 

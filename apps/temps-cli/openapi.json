@@ -54913,6 +54913,46 @@
         ],
         "type": "string"
       },
+      "KeptImageName": {
+        "description": "A name that stayed because something may use it.",
+        "properties": {
+          "container": {
+            "description": "The container that was created from the name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "image_id": {
+            "type": "string"
+          },
+          "name": {
+            "example": "app:1.2",
+            "type": "string"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/KeptImageNameReason"
+          }
+        },
+        "required": [
+          "name",
+          "image_id",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "KeptImageNameReason": {
+        "description": "`deployment`: a deployment still refers to the image by this name.\n`plugin`: a plugin handed the same image to Temps. `build`: Temps built an\nimage under this name. `service`: a managed service is configured with it.\n`temps`: Temps' own images or settings use it. `container`: a container was\ncreated from it.",
+        "enum": [
+          "deployment",
+          "plugin",
+          "build",
+          "service",
+          "temps",
+          "container"
+        ],
+        "type": "string"
+      },
       "KeyMaterialLocation": {
         "description": "Where the control plane read the installation key from.",
         "enum": [
@@ -79225,6 +79265,22 @@
         ],
         "type": "object"
       },
+      "RemovedImageName": {
+        "properties": {
+          "image_id": {
+            "type": "string"
+          },
+          "name": {
+            "example": "app:1.2",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "image_id"
+        ],
+        "type": "object"
+      },
       "RenameApplicationRequest": {
         "properties": {
           "name": {
@@ -87564,6 +87620,67 @@
         "required": [
           "state",
           "value"
+        ],
+        "type": "object"
+      },
+      "ServerImageNamesResponse": {
+        "properties": {
+          "completed_at": {
+            "description": "When the server was done (ISO 8601). Absent while it is tried again.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kept": {
+            "items": {
+              "$ref": "#/components/schemas/KeptImageName"
+            },
+            "type": "array"
+          },
+          "kept_count": {
+            "description": "How many names were kept, listed in `kept` likewise.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "last_error": {
+            "description": "Why the last attempt did not finish.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "node_id": {
+            "description": "0 is the control plane.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "node_name": {
+            "description": "Name of the worker, absent for the control plane.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "removed": {
+            "items": {
+              "$ref": "#/components/schemas/RemovedImageName"
+            },
+            "type": "array"
+          },
+          "removed_count": {
+            "description": "How many names were removed. `removed` lists at most the first\nhundreds; the server log has all.",
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "node_id",
+          "removed_count",
+          "removed",
+          "kept_count",
+          "kept"
         ],
         "type": "object"
       },
@@ -106098,6 +106215,22 @@
         "required": [
           "file",
           "purpose"
+        ],
+        "type": "object"
+      },
+      "UploadedImageNamesResponse": {
+        "description": "What was done about names of uploaded images that Temps did not give.",
+        "properties": {
+          "servers": {
+            "description": "One entry per server that was looked at. Empty shortly after an\nupgrade.",
+            "items": {
+              "$ref": "#/components/schemas/ServerImageNamesResponse"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "servers"
         ],
         "type": "object"
       },
@@ -138413,6 +138546,57 @@
         "summary": "Lookup DNS A records for a domain",
         "tags": [
           "DNS"
+        ]
+      }
+    },
+    "/docker/uploaded-image-names": {
+      "get": {
+        "description": "An uploaded image has one name, the one Temps gives it. Images uploaded to\nan older version can have further names; each server is looked at once and\nthey are removed, unless something may use them. The names are those of\nevery project, so only an instance administrator can read them.",
+        "operationId": "list_uploaded_image_names",
+        "parameters": [
+          {
+            "description": "Only this server. 0 is the control plane.",
+            "in": "query",
+            "name": "node_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadedImageNamesResponse"
+                }
+              }
+            },
+            "description": "What was done on each server"
+          },
+          "400": {
+            "description": "The server ID is not a number"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Not an instance administrator"
+          },
+          "500": {
+            "description": "The result could not be read"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Names of uploaded images that Temps removed or kept, per server.",
+        "tags": [
+          "Nodes"
         ]
       }
     },
