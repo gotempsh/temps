@@ -368,81 +368,7 @@ async fn build_labelled_unique_image(
     label: &str,
     value: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    commit_unique_image(docker, tag, [(label, value)]).await
-}
-
-/// Creates the image `tag` with its own ID and `extra_labels`, as
-/// [`build_labelled_unique_image`] explains.
-async fn commit_unique_image<'a>(
-    docker: &Docker,
-    tag: &str,
-    extra_labels: impl IntoIterator<Item = (&'a str, &'a str)>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    use bollard::models::{ContainerConfig, ContainerCreateBody};
-    use bollard::query_parameters::{CommitContainerOptionsBuilder, CreateContainerOptionsBuilder};
-
-    let (repo, version) = tag
-        .rsplit_once(':')
-        .ok_or_else(|| format!("{tag} has no tag after a ':'"))?;
-    // The nonce gives every image its own ID, as a per-deployment build has.
-    let mut labels = std::collections::HashMap::from([(
-        "sh.temps.test.nonce".to_string(),
-        uuid::Uuid::new_v4().to_string(),
-    )]);
-    labels.extend(
-        extra_labels
-            .into_iter()
-            .map(|(key, value)| (key.to_string(), value.to_string())),
-    );
-    let source = crate::test_support::unique_name("image-source");
-    docker
-        .create_container(
-            Some(CreateContainerOptionsBuilder::new().name(&source).build()),
-            ContainerCreateBody {
-                image: Some(crate::test_support::TEST_IMAGE.to_string()),
-                cmd: Some(vec!["true".to_string()]),
-                labels: Some(labels.clone()),
-                ..Default::default()
-            },
-        )
-        .await?;
-    let committed = docker
-        .commit_container(
-            CommitContainerOptionsBuilder::new()
-                .container(&source)
-                .repo(repo)
-                .tag(version)
-                .build(),
-            ContainerConfig {
-                labels: Some(labels),
-                ..Default::default()
-            },
-        )
-        .await;
-    let _ = docker
-        .remove_container(
-            &source,
-            Some(bollard::query_parameters::RemoveContainerOptions {
-                force: true,
-                ..Default::default()
-            }),
-        )
-        .await;
-    committed?;
-    Ok(())
-}
-
-async fn force_remove_image(docker: &Docker, tag: &str) {
-    let _ = docker
-        .remove_image(
-            tag,
-            Some(RemoveImageOptions {
-                force: true,
-                ..Default::default()
-            }),
-            None,
-        )
-        .await;
+    crate::test_support::commit_unique_image(docker, tag, [(label, value)]).await
 }
 
 /// Against a real daemon: an unused image goes, one a stopped container
@@ -551,7 +477,7 @@ async fn removes_only_unused_images_on_a_real_daemon() {
     // Clean up only what this test created, before asserting.
     crate::test_support::remove_container(&docker, &holder).await;
     for tag in [&unused, &in_use, &unrelated, &retagged, &retag, &foreign] {
-        force_remove_image(&docker, tag).await;
+        crate::test_support::force_remove_image(&docker, tag).await;
     }
 
     let Some(outcomes) = outcomes else {
@@ -617,7 +543,7 @@ async fn lists_only_labelled_images_with_their_usage_on_a_real_daemon() {
     let build = |tag: String, owner: String| {
         let docker = docker.clone();
         async move {
-            commit_unique_image(
+            crate::test_support::commit_unique_image(
                 &docker,
                 &tag,
                 [
@@ -670,7 +596,7 @@ async fn lists_only_labelled_images_with_their_usage_on_a_real_daemon() {
 
     crate::test_support::remove_container(&docker, &holder).await;
     for tag in [&free, &held, &other] {
-        force_remove_image(&docker, tag).await;
+        crate::test_support::force_remove_image(&docker, tag).await;
     }
 
     if let Err(reason) = prepared {
@@ -796,15 +722,15 @@ async fn unlabelled_images_are_kept_while_another_owner_shares_the_daemon() {
     let kept = docker.inspect_image(&unlabelled).await.is_ok();
     remove_container(their_container).await;
     remove_container(our_container).await;
-    force_remove_image(&docker, &theirs).await;
-    force_remove_image(&docker, &ours).await;
+    crate::test_support::force_remove_image(&docker, &theirs).await;
+    crate::test_support::force_remove_image(&docker, &ours).await;
     let once_alone = if prepared.is_ok() {
         Some(remove_unused_images(&docker, std::slice::from_ref(&request)).await)
     } else {
         None
     };
     let removed = docker.inspect_image(&unlabelled).await.is_err();
-    force_remove_image(&docker, &unlabelled).await;
+    crate::test_support::force_remove_image(&docker, &unlabelled).await;
 
     if let Err(error) = prepared {
         panic!("preparing the shared-host test failed: {error}");

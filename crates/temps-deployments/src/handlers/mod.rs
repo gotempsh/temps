@@ -6,6 +6,7 @@ pub use temps_nodes::handlers::cluster_dns;
 pub use temps_nodes::handlers::cluster_network;
 pub mod compose_check;
 pub use temps_docker_housekeeping::handlers::docker_disk_usage;
+pub use temps_docker_housekeeping::handlers::uploaded_image_names;
 pub use temps_nodes::handlers::compose_placement;
 pub mod container_exec;
 pub mod crons;
