@@ -45,6 +45,7 @@ test('the primary address is shown and opened', () => {
   )
   expect(html).toContain('href="https://shop-production.tunnel.example.com"')
   expect(html).toContain('Open site')
+  expect(html).not.toContain('See addresses')
 })
 
 test('an environment nobody can reach shows why, and no URL to open', () => {
@@ -60,6 +61,10 @@ test('an environment nobody can reach shows why, and no URL to open', () => {
   expect(html).not.toContain('href="https://shop.example.com"')
   expect(html).not.toContain('localho.st:8080')
   expect(html).toMatch(/<button[^>]*disabled[^>]*>Open site/)
+  // The Domains tab says what to do about it.
+  expect(html).toMatch(
+    /<a[^>]*href="\/projects\/shop\/domains"[^>]*>See addresses/
+  )
 })
 
 test('public Compose service URLs are hidden too when nobody can reach the environment', () => {
