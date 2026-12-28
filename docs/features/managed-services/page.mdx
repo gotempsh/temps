@@ -782,10 +782,13 @@ same major version.
 To move to another major version, as an instance administrator:
 
 1. Create a new service on that version. A standalone service lets you pick it;
-   new clusters run PostgreSQL 18.
+   new clusters run PostgreSQL 18. Projects and environments with a
+   [login of their own](/docs/howto/set-up-managed-services#limit-database-access)
+   need PostgreSQL 16 or newer.
 2. For every project linked to the cluster, write down its database setting and
    its variable aliases. Unlinking forgets them.
-3. Stop the apps, and anything else that writes to the cluster.
+3. Turn off automatic deployments of these projects and let running deployments
+   finish. Then stop the apps, and anything else that writes to the cluster.
 4. Copy each database that `\l` lists, except the templates, to one of the same
    name. Use the tools of the newer version, and the administrator login of each
    service. For a database `app`:
@@ -807,23 +810,25 @@ To move to another major version, as an instance administrator:
 5. Unlink each project from the cluster and link it to the new service with the
    settings from step 2. Only clusters set `POSTGRES_PRIMARY_URL`: on a standalone
    service, use `POSTGRES_URL` instead, in aliases too.
-6. Where a project uses a [login of its own](/docs/howto/set-up-managed-services#limit-database-access),
-   turn that setting off, save, turn it on and save again. Do the same for each
-   environment that has its own. This lets the login take over the copied
-   databases.
+6. Where a project uses a login of its own, turn that setting off, save, turn it
+   on and save again. Do the same for each environment that has its own. This
+   lets the login take over the copied databases.
 7. Check each project before you redeploy it:
 
    ```bash
    bunx @temps-sdk/cli projects preview-postgres-login --project my-app
    ```
 
-   Every database must be `ready`, or `unsupported` on PostgreSQL 15. `new` means
-   that no copy has that name, and the app would start with an empty one.
-   `blocked` comes with its reason, and only stops a project or environment that
-   uses its own login.
-8. Redeploy every environment and check that the apps show their data. Keep the
-   cluster until then: linking it again goes back, without what was written to
-   the new service in the meantime.
+   Every database must be `ready`. `new` means that no copy has that name, and
+   the app would start with an empty one. `blocked` comes with its reason, and
+   only stops a project or environment that uses its own login. PostgreSQL 15 has
+   no such logins and always answers `unsupported`: compare the names yourself.
+8. Redeploy every environment, check that the apps show their data, and turn
+   automatic deployments on again.
+
+Keep the cluster until then. To go back, stop the apps and repeat steps 5 to 8
+from the new service to the cluster. What was written to the new service in the
+meantime is not in the cluster.
 
 <Note>
   Earlier releases accepted a major upgrade of a cluster, and its first step
