@@ -539,12 +539,16 @@ pub(crate) fn standing(
     after: &BTreeMap<String, Recorded>,
     seen: &BTreeMap<String, Seen>,
 ) -> Episode {
-    let Some((address, _)) = after.iter().find(|(_, recorded)| recorded.broke()) else {
+    let Some((address, broken)) = after.iter().find(|(_, recorded)| recorded.broke()) else {
         return Episode::Closed;
     };
     let reason = match seen.get(address) {
         Some(Seen::Settled { reason, .. } | Seen::NothingSetUp { reason }) => reason.clone(),
-        Some(Seen::Inside { reason, .. }) => moved_inside(address, reason),
+        Some(Seen::Inside { reason, .. }) if broken.broke_for_the_internet() => {
+            moved_inside(address, reason)
+        }
+        // It only ever opened inside: nothing was lost for the internet.
+        Some(Seen::Inside { reason, .. }) => reason.clone(),
         Some(Seen::Undecided) | None => format!("{address} was reachable and no longer is."),
     };
     Episode::Opened {
