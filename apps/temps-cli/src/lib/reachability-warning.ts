@@ -149,12 +149,13 @@ export function environmentReachUrl(
   if (best === own) return mainUrl
   // A tunnel, a CDN or another proxy in front answers over HTTPS, which is how
   // the server asked it. So does a custom domain that is open from the
-  // internet: another server than the environment's own link may answer it.
-  // Everything else is served by the same listener as that link, at its scheme
-  // and port.
+  // internet, unless the HTTPS listener of the environment's own link serves
+  // it: a worker has ports of its own. Everything else is served by the same
+  // listener as that link, at its scheme and port.
+  const sameHttpsListener = best.way_in === 'direct:control-plane' && /^https:/i.test(mainUrl)
   const overHttps =
     best.source === 'tunnel_host' ||
-    (extent === 'internet' && best.source === 'custom_domain') ||
+    (extent === 'internet' && best.source === 'custom_domain' && !sameHttpsListener) ||
     /^(tunnel|cdn|forwarded)(:|$)/.test(best.way_in ?? '')
   return overHttps ? `https://${best.address}` : onListenerOf(mainUrl, best.address)
 }

@@ -111,6 +111,15 @@ describe('environmentAccess', () => {
       expect(url({ ...web, ...inFront } as AddressReachability, 'http://shop.localho.st:8080')).toBe(
         'https://shop.example.com'
       )
+    // Served by this server's own HTTPS listener, it is on that port.
+    const main = 'https://shop.apps.example.com:8443'
+    const custom = { ...web, source: 'custom_domain' }
+    const at = (way_in: string, link = main) =>
+      url({ ...custom, way_in } as AddressReachability, link)
+    expect(at('direct:control-plane')).toBe('https://shop.example.com:8443')
+    expect(at('direct:edge-1')).toBe('https://shop.example.com')
+    expect(at('cdn:cloudflare')).toBe('https://shop.example.com')
+    expect(at('direct:control-plane', 'http://shop.localho.st:8080')).toBe('https://shop.example.com')
   })
 
   test('the stored URL stays while it reaches as far as any, or nothing is known', () => {
