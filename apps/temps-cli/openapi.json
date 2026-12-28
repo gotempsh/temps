@@ -186363,7 +186363,7 @@
             "description": "The project, or the requested environment or deployment in it, was not found"
           },
           "409": {
-            "description": "Token with this name already exists"
+            "description": "Token with this name already exists, or the encryption key this installation runs with does not fit its stored values; nothing was created"
           },
           "428": {
             "description": "This installation asks for the second factor before a token is created; nothing was created"
@@ -186615,6 +186615,9 @@
           },
           "404": {
             "description": "Deployment token not found"
+          },
+          "409": {
+            "description": "The encryption key this installation runs with does not fit its stored values; the token was not changed"
           },
           "500": {
             "description": "Internal server error"

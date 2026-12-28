@@ -98750,7 +98750,7 @@ export type CreateDeploymentTokenErrors = {
      */
     404: unknown;
     /**
-     * Token with this name already exists
+     * Token with this name already exists, or the encryption key this installation runs with does not fit its stored values; nothing was created
      */
     409: unknown;
     /**
@@ -98945,6 +98945,10 @@ export type RotateDeploymentTokenErrors = {
      * Deployment token not found
      */
     404: unknown;
+    /**
+     * The encryption key this installation runs with does not fit its stored values; the token was not changed
+     */
+    409: unknown;
     /**
      * Internal server error
      */
