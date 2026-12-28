@@ -149,9 +149,19 @@ async fn followed_reference(
         if let Some(follows) = scanned_reference(context, requested) {
             return Ok(Some(follows));
         }
-        let Some(source_id) = earlier_deployment(context) else {
+        let Some(source) = earlier_deployment(context) else {
             return Ok(None);
         };
+        let source_id = source
+            .as_i64()
+            .and_then(|id| i32::try_from(id).ok())
+            .ok_or_else(|| {
+                DeploymentError::InvalidDeploymentState(format!(
+                    "Deployment {} of project {} runs the image of deployment {source}, which is \
+                     not a deployment id",
+                    current.id, deployment.project_id
+                ))
+            })?;
         if !visited.insert(source_id) {
             return Err(DeploymentError::AssetOriginCycle {
                 project_id: deployment.project_id,
@@ -172,15 +182,14 @@ async fn followed_reference(
 }
 
 /// The deployment whose image one with this context runs again.
-fn earlier_deployment(context: Option<&serde_json::Value>) -> Option<i32> {
+fn earlier_deployment(context: Option<&serde_json::Value>) -> Option<&serde_json::Value> {
     [
         "source_deployment_id",
         CONTINUES_DEPLOYMENT_KEY,
         RECOVERY_OF_DEPLOYMENT_KEY,
     ]
     .into_iter()
-    .find_map(|key| context?.get(key)?.as_i64())
-    .and_then(|id| i32::try_from(id).ok())
+    .find_map(|key| context?.get(key).filter(|id| !id.is_null()))
 }
 
 /// `registry/repository:tag` when a scan asked for the deployment with this
@@ -358,6 +367,17 @@ mod tests {
             );
             assert!(!refused.to_string().contains(cause), "{refused}");
         }
+        for not_an_id in [json!("6"), json!(i64::from(i32::MAX) + 1)] {
+            let unreadable = deployment(7, json!({"source_deployment_id": not_an_id}));
+            check_deployment(&accepts, &mock().into_connection(), &unreadable, &image)
+                .await
+                .expect_err("names no deployment");
+        }
+        // As a deployment that moves nothing records it.
+        let by_a_person = deployment(7, json!({CONTINUES_DEPLOYMENT_KEY: null}));
+        check_deployment(&accepts, &mock().into_connection(), &by_a_person, &image)
+            .await
+            .expect("chosen by a person");
 
         // Nothing is read when nobody asks.
         let unread = mock().into_connection();

@@ -5494,9 +5494,13 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_image_a_scan_chose_does_not_start_where_scans_may_not_choose(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        use crate::services::services::workload_source_tests::{NothingFollowed, PINNED, TAG};
+        use crate::services::services::workload_source_tests::{
+            database, NothingFollowed, PINNED, TAG,
+        };
 
-        let test_db = TestDatabase::with_migrations().await?;
+        let Some(test_db) = database().await? else {
+            return Ok(());
+        };
         let db = test_db.connection_arc();
         let (_project, _environment, deployment) = create_test_data(&db).await?;
         let id = deployment.id;

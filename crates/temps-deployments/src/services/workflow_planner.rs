@@ -5823,11 +5823,15 @@ mod tests {
     #[tokio::test]
     async fn an_image_a_scan_chose_gets_no_job_where_scans_may_not_choose(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        use crate::services::services::workload_source_tests::{NothingFollowed, PINNED, TAG};
+        use crate::services::services::workload_source_tests::{
+            database, NothingFollowed, PINNED, TAG,
+        };
         use sea_orm::PaginatorTrait;
         use temps_entities::source_type::SourceType;
 
-        let test_db = TestDatabase::with_migrations().await?;
+        let Some(test_db) = database().await? else {
+            return Ok(());
+        };
         let db = test_db.connection_arc();
         let planner = WorkflowPlanner::new(
             db.clone(),

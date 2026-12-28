@@ -85,7 +85,7 @@ fn assert_refused(error: &DeploymentError, source: &str) {
 }
 
 /// `None`, said out loud, where no database can be started.
-async fn database() -> Result<Option<TestDatabase>, Box<dyn std::error::Error>> {
+pub(crate) async fn database() -> Result<Option<TestDatabase>, Box<dyn std::error::Error>> {
     match TestDatabase::with_migrations().await {
         Ok(database) => Ok(Some(database)),
         Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
