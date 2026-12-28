@@ -163,6 +163,10 @@ pub async fn save_revision(
     Ok(())
 }
 
+/// The reason recorded while nothing may monitor a container: it says that the
+/// times of its row are from before that.
+const INACTIVE: &str = "monitoring_inactive";
+
 #[derive(Clone, Debug, FromQueryResult)]
 struct Placement {
     id: Uuid,
@@ -186,6 +190,8 @@ struct Placement {
     lease_until: Option<DateTime<Utc>>,
     current: bool,
     monitoring: bool,
+    /// Why the state is what it is. [`INACTIVE`] until monitoring starts again.
+    reason: String,
     epoch: i64,
     terminal: bool,
     accounting_due: bool,
@@ -531,6 +537,32 @@ impl RuntimeHealthService {
         Ok(())
     }
 
+    /// Starts the clock of lost monitoring again for the rows that are wanted
+    /// again, such as after a wake-up. A resume does it with its policy change.
+    /// Nothing could be observed in between, so that time does not count.
+    ///
+    /// Silence from before that did not end counts for up to 60 of the 120
+    /// seconds, or a node that stays silent would never be noticed in an
+    /// environment that is awake for less than that each time. It is what lies
+    /// between the end of the last lease and the time monitoring became
+    /// inactive. A node that answers gets a new lease in its first round, and
+    /// then has the whole time to report. A lease that still runs is left as it
+    /// is: the node may be probing under it.
+    async fn restart_clock(&self, rows: &[Placement], term: i64) -> Result<(), RuntimeHealthError> {
+        let wanted = rows
+            .iter()
+            .filter(|row| row.current && row.monitoring && row.reason == INACTIVE)
+            .map(|row| row.id)
+            .collect::<Vec<_>>();
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        let wanted = serde_json::to_value(wanted)
+            .map_err(|_| RuntimeHealthError::Configuration { deployment_id: 0 })?;
+        self.db.execute(sql("UPDATE runtime_health_assignments SET reason='not_checked',valid_until=clock_timestamp(),lease_until=CASE WHEN lease_until>clock_timestamp() THEN lease_until ELSE clock_timestamp()-LEAST(GREATEST(valid_until-lease_until,interval '0'),interval '60 seconds') END,unknown_since=clock_timestamp()-LEAST(GREATEST(valid_until-unknown_since,interval '0'),interval '60 seconds') WHERE id IN (SELECT value::uuid FROM jsonb_array_elements_text($1)) AND reason=$4 AND EXISTS(SELECT 1 FROM runtime_health_coordinator WHERE owner=$2 AND term=$3 AND expires_at>clock_timestamp())",vec![wanted.into(),self.coordinator.into(),term.into(),INACTIVE.into()])).await.map_err(|e| db_error("restart monitoring that was inactive",e))?;
+        Ok(())
+    }
+
     /// Claims a batch in one write and keeps the rows it got. Pending completion
     /// revisions remain pending; they must never be retired or probed before
     /// activation. A row rescheduled since it was read is left as it is: it is
@@ -580,6 +612,7 @@ impl RuntimeHealthService {
         changed: &mut std::collections::BTreeSet<i32>,
     ) -> Result<(), RuntimeHealthError> {
         self.end_reporting(&rows, term).await?;
+        self.restart_clock(&rows, term).await?;
         let rows = self.claim_batch(rows, term).await?;
         if rows.iter().all(|row| !row.current && !row.terminal) {
             return Ok(());
@@ -2547,7 +2580,9 @@ impl RuntimeHealthService {
         }
         let ids = serde_json::to_value(ids)
             .map_err(|_| RuntimeHealthError::Configuration { deployment_id: 0 })?;
-        let rows=AlarmCandidate::find_by_statement(sql("SELECT a.id,r.configuration,a.state,COALESCE(a.valid_until>clock_timestamp() AND a.lease_until>clock_timestamp(),FALSE) AS fresh,((a.state='unknown' AND a.reason IN ('runtime_unavailable','unauthorized','endpoint_unavailable','identity_mismatch','cancelled','authorization_failed') AND a.unknown_since<clock_timestamp()-interval '120 seconds') OR COALESCE(LEAST(a.valid_until,a.lease_until),a.activated_at,a.created_at)<clock_timestamp()-interval '120 seconds') AS lost,(a.retired_at IS NOT NULL OR e.current_deployment_id IS DISTINCT FROM r.deployment_id OR d.state NOT IN ('completed','deployed') OR c.deleted_at IS NOT NULL OR c.status IS NOT DISTINCT FROM 'stopped' OR p.is_deleted OR NOT COALESCE(h.enabled,TRUE) OR COALESCE(h.paused,FALSE) OR e.sleeping OR r.configuration->>'unavailable_reason' IS NOT NULL) AS inactive,a.failure_streak,a.recovery_streak,a.alarm_state,a.monitoring_lost FROM runtime_health_assignments a JOIN runtime_health_revisions r ON r.id=a.revision_id JOIN deployment_containers c ON c.id=a.container_record_id JOIN environments e ON e.id=r.environment_id JOIN deployments d ON d.id=r.deployment_id JOIN projects p ON p.id=r.project_id LEFT JOIN runtime_health_environments h ON h.environment_id=e.id WHERE a.id IN (SELECT value::uuid FROM jsonb_array_elements_text($1)) ORDER BY a.id FOR UPDATE OF a",vec![ids.into()])).all(&transaction).await.map_err(|e| db_error("load runtime alarm transitions",e))?;
+        // A row that is still marked inactive has the times from before that. When
+        // it is wanted again it is due, and the next round starts its clock.
+        let rows=AlarmCandidate::find_by_statement(sql("SELECT a.id,r.configuration,a.state,COALESCE(a.valid_until>clock_timestamp() AND a.lease_until>clock_timestamp(),FALSE) AS fresh,((a.state='unknown' AND a.reason IN ('runtime_unavailable','unauthorized','endpoint_unavailable','identity_mismatch','cancelled','authorization_failed') AND a.unknown_since<clock_timestamp()-interval '120 seconds') OR (a.reason<>$2 AND COALESCE(LEAST(a.valid_until,a.lease_until),a.activated_at,a.created_at)<clock_timestamp()-interval '120 seconds')) AS lost,(a.retired_at IS NOT NULL OR e.current_deployment_id IS DISTINCT FROM r.deployment_id OR d.state NOT IN ('completed','deployed') OR c.deleted_at IS NOT NULL OR c.status IS NOT DISTINCT FROM 'stopped' OR p.is_deleted OR NOT COALESCE(h.enabled,TRUE) OR COALESCE(h.paused,FALSE) OR e.sleeping OR r.configuration->>'unavailable_reason' IS NOT NULL) AS inactive,a.failure_streak,a.recovery_streak,a.alarm_state,a.monitoring_lost FROM runtime_health_assignments a JOIN runtime_health_revisions r ON r.id=a.revision_id JOIN deployment_containers c ON c.id=a.container_record_id JOIN environments e ON e.id=r.environment_id JOIN deployments d ON d.id=r.deployment_id JOIN projects p ON p.id=r.project_id LEFT JOIN runtime_health_environments h ON h.environment_id=e.id WHERE a.id IN (SELECT value::uuid FROM jsonb_array_elements_text($1)) ORDER BY a.id FOR UPDATE OF a",vec![ids.into(),INACTIVE.into()])).all(&transaction).await.map_err(|e| db_error("load runtime alarm transitions",e))?;
         for row in rows {
             let config: EffectiveProbeRevision = serde_json::from_value(row.configuration)
                 .map_err(|_| RuntimeHealthError::Configuration { deployment_id: 0 })?;
