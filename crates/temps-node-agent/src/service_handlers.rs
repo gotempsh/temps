@@ -1384,9 +1384,10 @@ pub async fn remove_service(
     State(state): State<Arc<AgentState>>,
     Path(name): Path<String>,
 ) -> impl IntoResponse {
-    // Held until the volumes are gone. A create that holds it does not keep the
-    // container from being removed, only its volumes. That container may be the
-    // one it just created, so such a removal ends with its caller.
+    // Held until the volumes are gone, or not at all: a removal that began beside
+    // a create never takes it later. That create does not keep the container from
+    // being removed, only its volumes. The container may be the one it just
+    // created, so such a removal ends with its caller.
     let claim = CreateInProgress::claim(&name);
     let owns_the_name = claim.is_some();
     let removal = remove_whatever_has_the_name(state, name.clone(), claim);
@@ -1516,17 +1517,17 @@ async fn remove_whatever_has_the_name(
     // the previous member's `pg_autoctl.cfg` and masquerades as the old
     // identity, which deadlocks the monitor's view of the cluster.
     //
-    // Only with the claim: a create that holds it may be about to mount them,
-    // and until it has, Docker would let them go.
+    // Only with the claim this removal began with. A create that held it then
+    // may be about to mount them, and until it has, Docker would let them go.
     //
     // The container is gone, so this is a success either way, and the answer
     // names a volume that is still there. The control plane then keeps a
     // cluster member it was removing, and its retry takes the absent path
     // above. Nothing is left to retry the removal of a deleted service with.
-    let Some(_claim) = claim.or_else(|| CreateInProgress::claim(&name)) else {
+    let Some(_claim) = claim else {
         let kept: Vec<String> = volume_names.iter().map(|v| format!("'{v}'")).collect();
         let kept = format!(
-            "{} (a create for this name is running and may use them)",
+            "{} (a create for this name was running and may use them)",
             kept.join(", ")
         );
         tracing::warn!(service = %name, volumes = %kept, "Service data volumes were kept");

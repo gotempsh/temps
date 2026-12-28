@@ -460,6 +460,60 @@ async fn a_removal_by_name_leaves_the_volume_to_a_create() {
     assert!(!agent.has_volume());
 }
 
+/// A removal that began beside a create ends with its caller, so it could not hold
+/// the name until the volume is gone. It never takes the claim when the create
+/// ends first, whether or not it found a container: the volume is left to the
+/// next removal.
+#[tokio::test]
+async fn a_removal_that_began_beside_a_create_clears_no_volume() {
+    for (name, id) in [("late-claim", Some(OLD)), ("late-claim-absent", None)] {
+        let agent = Agent::with(name, id).await;
+        let path = format!("/agent/services/{name}");
+        let answered = Arc::new(tokio::sync::Notify::new());
+        {
+            let mut host = agent.host.lock().unwrap();
+            // Its last answer before the volume's turn.
+            if id.is_some() {
+                host.hold_removal = Some(answered.clone());
+            } else {
+                host.hold_look_up = Some(answered.clone());
+            }
+        }
+        let create = CreateInProgress::claim(name).expect("free");
+        let request = Request::delete(&path).body(Body::empty()).unwrap();
+        let removal = tokio::spawn(agent.router.clone().oneshot(request));
+        let last = if id.is_some() { "DELETE" } else { "GET" };
+        let reached = || {
+            let host = agent.host.lock().unwrap();
+            host.asked.iter().any(|asked| asked.starts_with(last))
+        };
+        for _ in 0..500 {
+            if reached() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(reached(), "{name}");
+        drop(create);
+        agent.host.lock().unwrap().hold_look_up = None;
+        answered.notify_one();
+
+        let expected = if id.is_some() {
+            StatusCode::OK
+        } else {
+            StatusCode::CONFLICT
+        };
+        assert_eq!(removal.await.unwrap().unwrap().status(), expected, "{name}");
+        assert!(
+            agent.containers().is_empty() && agent.has_volume(),
+            "{name}"
+        );
+        let (status, body) = agent.delete(&path).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!agent.has_volume(), "{name}");
+    }
+}
+
 /// The container a removal finds beside a create may be the one that create just
 /// made. Such a removal ends with its caller: it does not go on to remove a
 /// container, and then its data, that a create has reported meanwhile.

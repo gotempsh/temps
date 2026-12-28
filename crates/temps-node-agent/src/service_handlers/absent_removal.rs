@@ -28,11 +28,12 @@ pub(super) fn container_already_absent(error: &bollard::errors::Error) -> bool {
 /// Its data volume is cleared too, so a member re-added under the same
 /// name starts from a fresh volume, never on a surviving `pg_autoctl.cfg`
 /// with the old member's identity. That is done holding the name's create
-/// claim ([`CreateInProgress`]; `claim`, when the removal has it already), the
-/// one every create of `name` takes for its whole run, and only once the
-/// container is confirmed still absent under it: a create running now refuses
-/// the removal (409, retry), and a create that finished meanwhile owns the
-/// volume, which is left alone. A volume that cannot be removed fails the
+/// claim ([`CreateInProgress`]), the one every create of `name` takes for its
+/// whole run, and only once the container is confirmed still absent under it: a
+/// create that finished before owns the volume, which is left alone. Without
+/// the `claim`, which a create had when the removal began, it is refused (409,
+/// retry): that removal ends with its caller, and could not hold the name until
+/// the volume is gone. A volume that cannot be removed fails the
 /// removal, so it is not reported
 /// complete while the old identity survives.
 pub(super) async fn remove_absent_service_volumes(
@@ -41,12 +42,12 @@ pub(super) async fn remove_absent_service_volumes(
     volume_names: std::collections::HashSet<String>,
     claim: Option<CreateInProgress>,
 ) -> axum::response::Response {
-    let Some(_claim) = claim.or_else(|| CreateInProgress::claim(name)) else {
-        tracing::warn!(service = %name, "Refusing to clear an absent service's volumes: a create for this name is running");
+    let Some(_claim) = claim else {
+        tracing::warn!(service = %name, "Refusing to clear an absent service's volumes: a create for this name was running");
         return error_response(
             StatusCode::CONFLICT,
             format!(
-                "Service '{}' has no container, but a create for this name is running on this \
+                "Service '{}' has no container, but a create for this name was running on this \
                  node, so its data volume cannot be cleared now; retry the removal",
                 name
             ),
