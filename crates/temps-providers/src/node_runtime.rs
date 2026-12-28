@@ -467,6 +467,10 @@ impl AdmittedWorkload for AdmittedPlan {
         }
         .map_err(engine_error)
     }
+
+    async fn replacement_settled(&self) {
+        externalsvc::recreate_guard::recreate_settled(&self.0.container_name).await;
+    }
 }
 
 #[cfg(test)]

@@ -77,21 +77,21 @@ async fn remove_if_still_the_same(
         .into_response();
     };
     tracing::info!(service = %name, %container_id, "Removing service container by its ID");
-    match removal::remove_service_container(docker, &name, Some(&container_id)).await {
+    // Only once this request has removed the container, and at once: any other
+    // stop on record under the name may be of the one that has it next.
+    let forget = || state.lifecycle_fence.forget(&name);
+    match removal::remove_service_container(docker, &name, Some(&container_id), forget).await {
         Ok(outcome) => {
-            match &outcome {
-                ContainerRemoval::Removed { .. } => state.lifecycle_fence.forget(&name),
-                // Nothing was removed: a container that has the name now, or
-                // is about to, may own the fence's stop record.
-                ContainerRemoval::Absent { .. } => {}
-                ContainerRemoval::Replaced {
-                    container_id: found,
-                } => tracing::warn!(
+            if let ContainerRemoval::Replaced {
+                container_id: found,
+            } = &outcome
+            {
+                tracing::warn!(
                     service = %name,
                     expected = %container_id,
                     found = %found,
                     "Service container was not removed: its name belongs to another container now"
-                ),
+                );
             }
             ok_response(outcome).into_response()
         }

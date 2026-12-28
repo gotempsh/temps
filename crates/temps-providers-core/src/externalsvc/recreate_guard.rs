@@ -1175,6 +1175,12 @@ fn container_lock(container_name: &str) -> std::sync::Arc<tokio::sync::Mutex<()>
         .clone()
 }
 
+/// Wait until no recreate of `container_name` is running in this process, nor
+/// the [`PendingRollback`] of one that was abandoned.
+pub async fn recreate_settled(container_name: &str) {
+    drop(container_lock(container_name).lock_owned().await);
+}
+
 async fn recreate_locked<F, Fut, E>(
     request: RecreateRequest<'_>,
     create: F,
@@ -2057,6 +2063,19 @@ mod tests {
             running: true,
             restart_policy: None,
         }
+    }
+
+    /// The turn is held by a running recreate, and by the rollback of an
+    /// abandoned one.
+    #[tokio::test]
+    async fn a_recreate_is_settled_once_its_turn_is_over() {
+        let turn = container_lock("postgres-settled").lock_owned().await;
+        let settled = tokio::spawn(recreate_settled("postgres-settled"));
+        recreate_settled("postgres-other").await;
+        tokio::task::yield_now().await;
+        assert!(!settled.is_finished());
+        drop(turn);
+        settled.await.expect("settled");
     }
 
     fn volume(name: &str, destination: &str) -> ObservedMount {

@@ -152,12 +152,16 @@ async fn look_up(docker: &Docker, reference: &str) -> Result<Option<Found>, Remo
 /// Without `expected_id` (Temps never learned it) the container that has the
 /// name now is the one removed.
 ///
+/// `container_removed` is called once this has removed the container, before it
+/// clears the volumes.
+///
 /// Can be repeated: one that stopped halfway finds no container the next time
 /// and clears the volume.
 pub async fn remove_service_container(
     docker: &Docker,
     container_name: &str,
     expected_id: Option<&str>,
+    container_removed: impl FnOnce(),
 ) -> Result<ContainerRemoval, RemovalError> {
     let data_volume = format!("{container_name}_data");
     let found = look_up(docker, container_name).await?;
@@ -191,6 +195,9 @@ pub async fn remove_service_container(
                     })
                 }
             };
+            if !already_gone {
+                container_removed();
+            }
             if expected_id.is_none() {
                 found.volumes.insert(data_volume);
             }

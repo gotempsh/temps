@@ -39,6 +39,8 @@ struct Host {
     broken: bool,
     /// The answer to a container's removal waits for this.
     hold_removal: Option<Arc<tokio::sync::Notify>>,
+    /// The same for a volume's removal.
+    hold_volume: Option<Arc<tokio::sync::Notify>>,
     /// Whether a create could take this name while a volume was removed.
     watched_name: String,
     name_was_free: bool,
@@ -47,9 +49,14 @@ struct Host {
 /// The daemon, which can keep the caller waiting for an answer to a removal it
 /// has carried out.
 async fn docker(host: State<Arc<Mutex<Host>>>, method: Method, uri: Uri) -> Response {
-    let hold = (method == Method::DELETE && uri.path().contains("/containers/"))
-        .then(|| host.lock().unwrap().hold_removal.clone())
-        .flatten();
+    let hold = {
+        let host = host.lock().unwrap();
+        match uri.path() {
+            _ if method != Method::DELETE => None,
+            path if path.contains("/containers/") => host.hold_removal.clone(),
+            _ => host.hold_volume.clone(),
+        }
+    };
     let answer = answer(&host, method, uri);
     if let Some(hold) = hold {
         hold.notified().await;
@@ -463,6 +470,55 @@ async fn a_removal_whose_caller_hangs_up_is_finished() {
         );
         assert!(!agent.has_volume(), "{name}");
     }
+}
+
+/// A stop that arrives while the volume is cleared is not of the container that
+/// was removed: it still refuses the starts from before it.
+#[tokio::test]
+async fn a_stop_during_the_volumes_removal_is_kept() {
+    for (name, by_id) in [("stop-kept-by-id", true), ("stop-kept-by-name", false)] {
+        let agent = Agent::with(name, Some(OLD)).await;
+        let cleared = Arc::new(tokio::sync::Notify::new());
+        agent.host.lock().unwrap().hold_volume = Some(cleared.clone());
+        let path = if by_id {
+            removal::service_container_path(name, OLD)
+        } else {
+            format!("/agent/services/{name}")
+        };
+        let request = Request::delete(path).body(Body::empty()).unwrap();
+        let removal = tokio::spawn(agent.router.clone().oneshot(request));
+        for _ in 0..500 {
+            if !agent.has_volume() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(!agent.has_volume(), "{name}: the volume is being removed");
+        let fence = &agent.state.lifecycle_fence;
+        fence.record_stop(name, Some(9)).await;
+        cleared.notify_one();
+        assert_eq!(removal.await.unwrap().unwrap().status(), StatusCode::OK);
+        assert!(fence.admit_start(name, Some(1)).await.is_err(), "{name}");
+    }
+}
+
+/// A stop that names the container by its ID is ordered with the starts that
+/// name it by its name.
+#[tokio::test]
+async fn a_stop_by_id_refuses_an_older_start_by_name() {
+    const ID: &str = "01d001d001d001d001d001d001d001d001d001d001d001d001d001d001d001d0";
+    let agent = Agent::with("stopped-by-id", Some(ID)).await;
+    let order = |issued_at_ms| {
+        axum::extract::Query(super::super::LifecycleOrder {
+            issued_at_ms: Some(issued_at_ms),
+        })
+    };
+    let state = || State(agent.state.clone());
+    let path = |reference: &str| axum::extract::Path(reference.to_string());
+    let stopped = super::super::stop_service(state(), path(ID), order(9)).await;
+    assert_eq!(stopped.into_response().status(), StatusCode::OK);
+    let start = super::super::start_service(state(), path("stopped-by-id"), order(1)).await;
+    assert_eq!(start.into_response().status(), StatusCode::CONFLICT);
 }
 
 #[tokio::test]

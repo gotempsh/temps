@@ -37,6 +37,14 @@ struct AdmittedStub {
     container: &'static str,
     volume: &'static str,
     attached: Arc<Mutex<Vec<Option<String>>>>,
+    replacement: Option<Arc<HungReplacement>>,
+}
+
+/// A replacement that never ends by itself, and is settled when a test says so.
+#[derive(Default)]
+pub(crate) struct HungReplacement {
+    pub(crate) started: tokio::sync::Notify,
+    pub(crate) settled: tokio::sync::Notify,
 }
 
 impl AdmittedStub {
@@ -84,7 +92,16 @@ impl AdmittedWorkload for AdmittedStub {
         _after_create: temps_service_protocol::AfterCreate<'_>,
     ) -> Result<(), NodeServiceError> {
         self.attach(node);
+        if let Some(replacement) = &self.replacement {
+            replacement.started.notify_one();
+            std::future::pending::<()>().await;
+        }
         Err(not_available("replace"))
+    }
+    async fn replacement_settled(&self) {
+        if let Some(replacement) = &self.replacement {
+            replacement.settled.notified().await;
+        }
     }
 }
 
@@ -96,6 +113,8 @@ pub(crate) struct StubRuntime {
     pub(crate) admitted: Mutex<Vec<serde_json::Value>>,
     /// The network each admitted database was created or recreated on.
     pub(crate) attached: Arc<Mutex<Vec<Option<String>>>>,
+    /// When set, a replacement of an admitted database hangs.
+    pub(crate) replacement: Option<Arc<HungReplacement>>,
     /// The published address each runtime provisioning was given.
     pub(crate) provisioned_through: Mutex<Vec<Option<std::net::IpAddr>>>,
     /// The WAL-G base backups asked for, with the attachment a recreate
@@ -208,6 +227,7 @@ impl NodeServiceRuntime for StubRuntime {
                 container,
                 volume,
                 attached: Arc::clone(&self.attached),
+                replacement: self.replacement.clone(),
             })),
         }
     }

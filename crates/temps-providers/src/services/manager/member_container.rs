@@ -111,7 +111,8 @@ impl ExternalServiceManager {
             let Some(docker) = self.docker.get() else {
                 return Ok(RemovedContainer::NoLocalDaemon);
             };
-            let removed = removal::remove_service_container(docker, name, container_id).await?;
+            let removed =
+                removal::remove_service_container(docker, name, container_id, || {}).await?;
             (removed, "this server".to_string())
         };
         match removed {

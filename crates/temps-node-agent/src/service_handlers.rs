@@ -36,7 +36,7 @@ use crate::{
     ServiceExecRequest, ServiceExecResponse, ServiceRestoreRequest, ServiceStatus,
 };
 use temps_service_protocol::{
-    removal, NodeAttachment, NodeServiceError, ProvisionRuntimeEnvRequest,
+    removal, AdmittedWorkload, NodeAttachment, NodeServiceError, ProvisionRuntimeEnvRequest,
     RemoteHealthProbeRequest, RemoteHealthProbeResponse, RemoteRuntimeEnvRequest,
     RemoteRuntimeEnvResponse, WorkloadCreateBody,
 };
@@ -226,6 +226,8 @@ async fn ensure_service_network<'a>(
 mod absent_removal;
 use absent_removal::{container_already_absent, remove_absent_service_volumes};
 mod attachments;
+mod create_claim;
+use create_claim::{create_refused, CreateInProgress, WorkloadCreateInProgress};
 pub mod identified_removal;
 pub(crate) use attachments::managed_networks;
 pub mod operation;
@@ -761,52 +763,6 @@ impl CallerWatch {
     }
 }
 
-/// Names of the services with a create, or a removal, running on this agent.
-/// Entries live only while it runs, so the set holds at most one per request
-/// in flight.
-static CREATES_IN_PROGRESS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashSet<String>>,
-> = std::sync::LazyLock::new(Default::default);
-
-/// This agent's claim on creating one service name; released on drop, on
-/// every path out of the create. A removal holds it as well, so that no create
-/// takes the name and its data volume between its check and its last delete.
-struct CreateInProgress(String);
-
-impl CreateInProgress {
-    /// The claim on `name`, or `None` while another request holds it.
-    fn claim(name: &str) -> Option<Self> {
-        let mut names = CREATES_IN_PROGRESS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        names
-            .insert(name.to_string())
-            .then(|| Self(name.to_string()))
-    }
-}
-
-/// The answer to a create of `name` while another request holds its claim.
-fn create_refused(name: &str) -> axum::response::Response {
-    tracing::warn!(service = %name, "Refusing a service create: a create or removal for this name is still running");
-    error_response(
-        StatusCode::CONFLICT,
-        format!(
-            "A create or removal for service '{name}' is still running on this node (an earlier \
-             attempt may be undoing itself); retry in a moment"
-        ),
-    )
-    .into_response()
-}
-
-impl Drop for CreateInProgress {
-    fn drop(&mut self) {
-        CREATES_IN_PROGRESS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.0);
-    }
-}
-
 /// Whether the container named `name` was made by create attempt `attempt`.
 async fn made_by_attempt(docker: &bollard::Docker, name: &str, attempt: &str) -> bool {
     match docker
@@ -1009,8 +965,8 @@ pub async fn create_service_workload(
     };
     // Admission runs on both sides: a request is never trusted to have
     // been admitted by its sender.
-    let plan = match state.service_runtime.admit_workload(request.plan) {
-        Ok(plan) => plan,
+    let plan: Arc<dyn AdmittedWorkload> = match state.service_runtime.admit_workload(request.plan) {
+        Ok(plan) => plan.into(),
         Err(e @ NodeServiceError::MalformedPlan { .. }) => {
             tracing::warn!(service = %request.service_name, error = %e, "Refused a malformed database workload plan");
             return error_response(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response();
@@ -1035,9 +991,10 @@ pub async fn create_service_workload(
     // removal still clearing the old container's data volume would otherwise
     // race this create for it, and the new database could start on the old
     // one's data.
-    let Some(_in_progress) = CreateInProgress::claim(&container_name) else {
+    let Some(claim) = CreateInProgress::claim(&container_name) else {
         return create_refused(&container_name);
     };
+    let mut in_progress = WorkloadCreateInProgress::new(claim);
     tracing::info!(
         service = %request.service_name,
         container = %container_name,
@@ -1115,14 +1072,18 @@ pub async fn create_service_workload(
     });
 
     let created = if request.replace_existing {
-        plan.replace(
-            docker,
-            &request.service_name,
-            &request.secrets,
-            &node,
-            attach_overlay,
-        )
-        .await
+        in_progress.replacing = Some(Arc::clone(&plan));
+        let replaced = plan
+            .replace(
+                docker,
+                &request.service_name,
+                &request.secrets,
+                &node,
+                attach_overlay,
+            )
+            .await;
+        in_progress.replacing = None;
+        replaced
     } else {
         plan.create(docker, &request.secrets, &node, attach_overlay)
             .await
@@ -1282,9 +1243,10 @@ pub async fn stop_service(
     // Recorded before the stop, after any start of this container in
     // progress here: a start issued before this stop and arriving later
     // is refused (see `crate::lifecycle_fence`).
+    let started_as = name_of_container(state.docker.as_ref(), &name).await;
     state
         .lifecycle_fence
-        .record_stop(&name, order.issued_at_ms)
+        .record_stop(&started_as, order.issued_at_ms)
         .await;
 
     let docker = match state.docker.as_ref() {
@@ -1320,6 +1282,23 @@ pub async fn stop_service(
             .into_response()
         }
     }
+}
+
+/// The name of the container `reference` stands for. A stop can name a container
+/// by Docker's full ID, to reach that one and no other, while a start of it comes
+/// under its name: both have to be ordered under the same one.
+async fn name_of_container(docker: Option<&bollard::Docker>, reference: &str) -> String {
+    let is_id = reference.len() == 64 && reference.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if let Some(docker) = docker.filter(|_| is_id) {
+        let found = docker
+            .inspect_container(reference, None::<InspectContainerOptions>)
+            .await;
+        // A failure is left to the stop that follows, which reports it.
+        if let Some(name) = found.ok().and_then(|container| container.name) {
+            return name.trim_start_matches('/').to_string();
+        }
+    }
+    reference.to_string()
 }
 
 /// Start a stopped service container.
@@ -4711,6 +4690,67 @@ mod failed_create_cleanup_tests {
                 "the claim outlived the create"
             );
         }
+        server.abort();
+    }
+
+    /// A recreate whose caller hung up puts the original container back on a task
+    /// of its own. No other create or removal gets the name before that has
+    /// ended.
+    #[tokio::test]
+    async fn an_abandoned_recreate_keeps_the_name_until_it_is_undone() {
+        use axum::response::IntoResponse;
+        const NAME: &str = "postgres-orders-undone";
+        let daemon = std::sync::Arc::new(StubDaemon::new(
+            Pull::Succeed,
+            ContainerCreate::Created,
+            false,
+        ));
+        let (state, server) = agent_on(&daemon).await;
+        let replacement = std::sync::Arc::new(crate::test_engines::HungReplacement::default());
+        let state = crate::test_engines::agent_state_with_docker(
+            std::sync::Arc::new(crate::test_engines::StubRuntime {
+                admission: crate::test_engines::Admission::Admitted {
+                    container: NAME,
+                    volume: "postgres-orders-undone_data",
+                },
+                replacement: Some(replacement.clone()),
+                ..Default::default()
+            }),
+            crate::test_engines::plugin_builder(),
+            state.docker.clone().expect("the stub daemon's client"),
+        );
+        let body = temps_service_protocol::WorkloadCreateBody {
+            service_name: "orders-undone".to_string(),
+            plan: serde_json::json!({}),
+            secrets: Default::default(),
+            network: None,
+            replace_existing: true,
+            overlay: None,
+        };
+        let recreate = tokio::spawn(async move {
+            super::create_service_workload(axum::extract::State(state), axum::Json(body))
+                .await
+                .into_response()
+        });
+        let patience = std::time::Duration::from_secs(5);
+        tokio::time::timeout(patience, replacement.started.notified())
+            .await
+            .expect("the original is being replaced");
+        recreate.abort();
+        assert!(recreate.await.unwrap_err().is_cancelled());
+        assert!(
+            super::CreateInProgress::claim(NAME).is_none(),
+            "the name is free while the original is put back"
+        );
+
+        replacement.settled.notify_one();
+        tokio::time::timeout(patience, async {
+            while super::CreateInProgress::claim(NAME).is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the name is given up once that has ended");
         server.abort();
     }
 
