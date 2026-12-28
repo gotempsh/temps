@@ -48,9 +48,11 @@ impl LoadBalancer {
         // Record activity for on-demand idle tracking. A request that
         // will be answered 503 (no live upstream) is not activity: it must
         // not keep an environment with dead containers from idling to
-        // sleep, after which the next request wakes it cleanly.
+        // sleep, after which the next request wakes it cleanly. Nor is Temps
+        // looking whether the address opens, which it does every minute.
         if let Some(ref on_demand) = self.on_demand_manager {
-            if !project_ctx.upstream_unavailable {
+            let looking = Self::asks_as_visitor(session) && self.authenticated_probe(session);
+            if !project_ctx.upstream_unavailable && !looking {
                 on_demand.record_activity(project_ctx.environment.id);
             }
         }

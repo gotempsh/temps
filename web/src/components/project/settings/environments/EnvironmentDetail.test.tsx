@@ -648,3 +648,46 @@ test('a failed refresh after a save keeps the settings and an unsaved edit', asy
       .getAttribute('aria-checked')
   ).toBe('true')
 })
+
+test('renaming the subdomain asks again how far the address reaches', async () => {
+  let name = 'app-production'
+  mockApi({
+    'PATCH /projects/3/environments/7/subdomain': async (request) => {
+      name = ((await request.json()) as { subdomain: string }).subdomain
+      return jsonResponse({
+        ...environment,
+        subdomain: name,
+        main_url: `https://${name}.example.test`,
+      })
+    },
+    'GET /projects/3/environments/7/reachability': () =>
+      jsonResponse({
+        deployed: true,
+        state: 'reachable',
+        summary: `Public at ${name}.example.test`,
+        addresses: [
+          {
+            address: `${name}.example.test`,
+            audience: 'public',
+            source: 'generated',
+            state: 'reachable',
+            reason: '',
+            findings: [],
+          },
+        ],
+      }),
+  })
+  const view = renderDetail(environment)
+  await view.findByRole('link', { name: /app-production\.example\.test/ })
+
+  const field = view.getByRole('textbox', { name: 'Subdomain' })
+  fireEvent.change(field, { target: { value: 'shop' } })
+  await act(async () => {
+    fireEvent.submit(field.closest('form')!)
+  })
+
+  await view.findByRole('link', { name: /shop\.example\.test/ })
+  expect(
+    view.queryByRole('link', { name: /app-production\.example\.test/ })
+  ).toBeNull()
+})

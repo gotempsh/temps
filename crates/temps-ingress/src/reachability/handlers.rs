@@ -33,10 +33,11 @@ use super::edge_rules::{EdgeRulePurpose, HttpPolicy};
 use super::model::{
     ActionKind, AddressAudience, AddressReachability, AddressSource, ApplyRequest, Audience,
     AudienceChoice, DecideRequest, Decision, DnsRecordState, EnvironmentReachability, FindingKind,
-    FindingLevel, Intent, JournalEntry, JournalState, PlanBlocked, PlanOption, PlanOptionKind,
-    PlanRequest, PlanStep, PlannedRecord, PreviousChoice, PrivateDns, ReachAction, ReachFinding,
-    ReachState, ReachabilityChoices, ReachabilityPlan, ResumeRequest, RunResource, RunState,
-    RunStep, RunStepStatus, RunView, ServiceDefinition, StepKind, UndoResult, WayInChoice,
+    FindingLevel, Intent, InternalReach, InternalState, JournalEntry, JournalState, PlanBlocked,
+    PlanOption, PlanOptionKind, PlanRequest, PlanStep, PlannedRecord, PreviousChoice, PrivateDns,
+    ReachAction, ReachFinding, ReachState, ReachabilityChoices, ReachabilityPlan, ResumeRequest,
+    RunResource, RunState, RunStep, RunStepStatus, RunView, ServiceDefinition, StepKind,
+    UndoResult, WayInChoice,
 };
 use super::plan::permissions_for;
 use super::service::{Decided, ReachabilityService};
@@ -76,6 +77,9 @@ pub struct ReachabilityAppState {
         ActionKind,
         ReachFinding,
         PrivateDns,
+        InternalReach,
+        InternalState,
+        temps_core::environment_address::ReachExtent,
         FindingKind,
         FindingLevel,
         EdgeRulePurpose,

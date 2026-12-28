@@ -178,7 +178,7 @@ pub async fn probe(host: &str, key: &str) -> ForwardProbe {
 /// Every cause under an error, as one line, without the error's own
 /// message: a failed request names the URL it was for, and a host can be
 /// called anything, `certificate-status.example.com` included.
-fn causes(error: &dyn std::error::Error) -> String {
+pub(super) fn causes(error: &dyn std::error::Error) -> String {
     let mut text = String::new();
     let mut source = error.source();
     while let Some(cause) = source {
@@ -285,6 +285,9 @@ mod tests {
             network: None,
             nothing_set_up: false,
             private_dns: None,
+            internal: None,
+            extent: None,
+            lost_internet_at: None,
             findings: Vec::new(),
         }
     }
