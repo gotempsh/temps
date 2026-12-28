@@ -88,7 +88,7 @@ test.describe('user creation', () => {
 
     await page.goto('/settings/users/new')
     await page.getByLabel('Name').fill('Alex Morgan')
-    await page.getByLabel('Email').fill('alex@example.com')
+    await page.getByRole('textbox', { name: 'Email' }).fill('alex@example.com')
     await page
       .getByRole('button', { name: 'Generate a secure temporary password' })
       .click()
