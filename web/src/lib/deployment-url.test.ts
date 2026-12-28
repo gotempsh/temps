@@ -4,7 +4,9 @@
 import { describe, expect, test } from 'bun:test'
 import type { DeploymentResponse } from '@/api/client'
 import {
+  buildUrlEntries,
   displayUrl,
+  opensOnServerOnly,
   resolvePrimaryUrl,
   resolveStableLink,
   resolveStableUrl,
@@ -322,5 +324,85 @@ describe('displayUrl', () => {
 
   test('leaves a bare hostname untouched', () => {
     expect(displayUrl('app.example.com')).toBe('app.example.com')
+  })
+})
+
+describe('an address that opens only on the server', () => {
+  const at = (environment: Partial<DeploymentResponse['environment']>) =>
+    deployment({ is_current: true, environment })
+
+  test('is told apart by what the server checked, and by its name before that', () => {
+    const local = { primary_url: 'http://app.localho.st:8080' }
+    expect(opensOnServerOnly(at(local), false)).toBe(true)
+    expect(opensOnServerOnly(at(local), true)).toBe(false)
+    expect(
+      opensOnServerOnly(
+        at({
+          primary_url: 'http://app.example.internal',
+          primary_extent: 'this_computer',
+        }),
+        false
+      )
+    ).toBe(true)
+    expect(
+      opensOnServerOnly(
+        at({
+          primary_url: 'http://app.example.internal',
+          primary_extent: 'network',
+        }),
+        false
+      )
+    ).toBe(false)
+  })
+
+  test('is not offered as the link from another computer', () => {
+    const local = at({
+      primary_url: 'http://app.localho.st:8080',
+      primary_extent: 'this_computer',
+    })
+    local.url = 'http://app-1.localho.st:8080'
+    expect(resolvePrimaryUrl(local, false)).toBeNull()
+    expect(resolvePrimaryUrl(local, true)).toBe('http://app.localho.st:8080')
+    // One for the network still is, whatever the build's own host.
+    const lan = at({
+      primary_url: 'http://app.example.internal',
+      primary_extent: 'network',
+    })
+    lan.url = 'http://app-1.localho.st:8080'
+    expect(resolvePrimaryUrl(lan, false)).toBe('http://app.example.internal')
+  })
+})
+
+describe('buildUrlEntries', () => {
+  // A custom domain whose DNS points at the server's own loopback: only the
+  // backend knows, the name says nothing.
+  const onServerOnly = deployment({
+    is_current: true,
+    environment: {
+      primary_url: 'http://shop.example.com:8080',
+      primary_extent: 'this_computer',
+      domains: ['http://shop.example.com:8080', 'https://app.example.com'],
+      service_urls: [
+        { service: 'web', port: 80, url: 'http://shop.example.com:8080' },
+        { service: 'api', port: 81, url: 'https://api.example.com' },
+      ],
+    } as never,
+  })
+  const urls = (onServer: boolean) =>
+    buildUrlEntries(onServerOnly, null, onServer).map((entry) => entry.url)
+
+  test('leaves out an address that opens on the server only', () => {
+    expect(urls(false)).toEqual([
+      'https://app.example.com',
+      'https://api.example.com',
+    ])
+  })
+
+  test('lists it for someone at the server', () => {
+    expect(urls(true)).toEqual([
+      'http://shop.example.com:8080',
+      'https://app.example.com',
+      'https://api.example.com',
+    ])
   })
 })

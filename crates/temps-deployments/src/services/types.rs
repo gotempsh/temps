@@ -76,6 +76,8 @@ pub struct DeploymentEnvironment {
     /// The primary address as a URL; `None` while it is unknown or there is
     /// none.
     pub primary_url: Option<String>,
+    /// Who can open the primary address, as far as Temps checked.
+    pub primary_extent: Option<temps_core::environment_address::ReachExtent>,
     /// Why nobody can reach the environment, when reachability is sure.
     pub no_address_reason: Option<String>,
     /// ADR 068 D5, for the environment's current deployment.

@@ -1199,7 +1199,7 @@ fn require_mfa_for_admins_round_trips_through_json() {
 }
 
 /// The stored name is what the trigger on `projects` reads
-/// (`m20261228_000002`). Settings saved before it existed give new projects no
+/// (`m20261228_000003`). Settings saved before it existed give new projects no
 /// access, as that trigger does.
 #[test]
 fn the_default_deployment_api_access_is_none_and_stored_by_name() {

@@ -227,15 +227,22 @@ mod tests {
             eprintln!("Skipping deployment API access upgrade test: Docker unavailable");
             return;
         }
-        let test = temps_test_utils::TestDatabase::new().await.unwrap();
-        let db = test.connection_arc();
-        let before = crate::Migrator::migrations()
-            .iter()
-            .position(|migration| migration.name() == Migration.name())
-            .unwrap();
-        crate::Migrator::up(db.as_ref(), Some(before as u32))
+        // A database of its own, taken back to where the previous release left
+        // it: a schema beside other tests' shares their extensions.
+        let test = temps_test_utils::TestDatabase::with_migrations()
             .await
             .unwrap();
+        let db = test.connection_arc();
+        Migration
+            .down(&SchemaManager::new(db.as_ref()))
+            .await
+            .unwrap();
+        db.execute_unprepared(&format!(
+            "DELETE FROM seaql_migrations WHERE version = '{}';",
+            Migration.name()
+        ))
+        .await
+        .unwrap();
         let add_project = |id: i32| {
             format!(
                 "INSERT INTO projects (id, name, repo_name, repo_owner, directory, main_branch,

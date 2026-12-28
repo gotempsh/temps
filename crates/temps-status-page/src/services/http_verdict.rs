@@ -251,6 +251,7 @@ fn judge_temps(code: u16, source: Option<ResponseSource>, attempts: u32) -> Verd
             retry: true,
             ..gate_in_front_of_an_outage("it has no running container that can be reached")
         },
+        Some(ResponseSource::Asleep) => unverified(code, "the environment is asleep"),
         _ if code >= 500 => failing("major_outage", "the application could not be reached"),
         Some(ResponseSource::AccessRules) => unverified(code, "an access rule refused the check"),
         Some(ResponseSource::RateLimit) => unverified(code, "a rate limit refused the check"),
@@ -435,7 +436,11 @@ mod tests {
                 assert_ne!(verdict.status, "operational", "{source:?} HTTP {code}");
                 assert_eq!(verdict.http_status, None, "{source:?} HTTP {code}");
                 assert!(verdict.message.is_some());
-                if code >= 500 {
+                if source == ResponseSource::Asleep {
+                    // Asleep is no outage: its next visitor wakes it.
+                    assert_eq!(verdict.status, UNVERIFIED_STATUS, "HTTP {code}");
+                    assert!(!verdict.retry, "HTTP {code}");
+                } else if code >= 500 {
                     assert_ne!(
                         verdict.status, UNVERIFIED_STATUS,
                         "{source:?} HTTP {code}: an outage stays one"
