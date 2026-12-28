@@ -500,7 +500,18 @@ If you upgraded without `--pre-migration-backup`, restore the backup you took yo
 
 This applies when you restore the database and used to choose tags for uploaded images, which was possible up to version 0.1.0-beta.55. Its deployments refer to those tags again, but the newer release has removed them from Docker.
 
-Containers that are running do not need the tag. To redeploy one of these deployments or roll back to it, first give the image its tag back with `docker tag <image ID> <tag>`, on every server that had it. The server log of the newer release has each removed tag with its image ID. So does the `removed` column of `image_name_cleanups` in the upgraded database you kept aside, so look there before you drop it.
+Containers that are running do not need the tag. To redeploy one of these deployments or roll back to it, first give the image its tag back with `docker tag <image ID> <tag>`, on every server that had it.
+
+The server log of the newer release has each removed tag with its image ID. The upgraded database you kept aside lists them too, up to 200 for each server. Step 4 closed it to connections, so open it first, and read the list before you drop it:
+
+```bash
+docker exec temps-timescaledb psql -U temps -d postgres \
+  -c 'ALTER DATABASE temps_before_rollback WITH ALLOW_CONNECTIONS true'
+docker exec temps-timescaledb psql -U temps -d temps_before_rollback \
+  -c "SELECT node_id, tag ->> 'name' AS tag, tag ->> 'image_id' AS image_id FROM image_name_cleanups, jsonb_array_elements(removed) AS tag ORDER BY node_id"
+```
+
+`node_id` 0 is the control plane, and any other number is the ID of a worker.
 
 ### Single sign-on after a rollback {{ anchor: true, id: 'single-sign-on-after-a-rollback' }}
 
