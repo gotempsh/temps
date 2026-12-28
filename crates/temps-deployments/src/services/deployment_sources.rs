@@ -264,7 +264,11 @@ fn sources_of_stack(checked: &CheckedComposeConfiguration) -> Vec<WorkloadSource
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use sea_orm::{DatabaseBackend, DbErr, MockDatabase};
     use serde_json::json;
+    use temps_core::GateDecision;
 
     use super::*;
 
@@ -308,6 +312,59 @@ mod tests {
         ] {
             assert_eq!(scanned_reference(by_a_person.as_ref(), pinned), None);
         }
+    }
+
+    fn deployment(id: i32, context: serde_json::Value) -> deployments::Model {
+        serde_json::from_value(json!({
+            "id": id, "project_id": 1, "environment_id": 2, "slug": format!("app-{id}"),
+            "state": "pending", "context_vars": context, "docker_socket_mounted": false,
+            "created_at": chrono::Utc::now(), "updated_at": chrono::Utc::now(),
+        }))
+        .expect("a deployment")
+    }
+
+    /// Who chose the image is on an earlier deployment that cannot be read:
+    /// not knowing it refuses, also when the check itself would accept.
+    #[tokio::test]
+    async fn an_image_is_refused_when_nobody_can_tell_who_chose_it() {
+        let accepts =
+            WorkloadSources::gated_by(Arc::new(|_: WorkloadSourceScope, _: &[WorkloadSource]| {
+                GateDecision::Allow
+            }));
+        let image = [WorkloadSource::Image {
+            reference: "registry.example.com/app@sha256:0".to_string(),
+            role: ImageRole::Application,
+        }];
+        let rollback = deployment(7, json!({"trigger": "rollback", "source_deployment_id": 6}));
+        let mock = || MockDatabase::new(DatabaseBackend::Postgres);
+        let not_there = mock().append_query_results([Vec::<deployments::Model>::new()]);
+        let names_each_other = mock().append_query_results([vec![deployment(
+            6,
+            json!({"trigger": "rollback", "source_deployment_id": 7}),
+        )]]);
+        let failing = mock().append_query_errors([DbErr::Custom("connection reset".to_string())]);
+        for (db, cause) in [
+            (not_there, "AssetOriginNotFound"),
+            (names_each_other, "AssetOriginCycle"),
+            (failing, "connection reset"),
+        ] {
+            let refused = check_deployment(&accepts, &db.into_connection(), &rollback, &image)
+                .await
+                .expect_err(cause);
+            assert!(
+                matches!(&refused, WorkloadSourceError::CheckFailed { source }
+                    if format!("{source:?}").contains(cause)),
+                "{cause}: {refused:?}"
+            );
+            assert!(!refused.to_string().contains(cause), "{refused}");
+        }
+
+        // Nothing is read when nobody asks.
+        let unread = mock().into_connection();
+        check_deployment(&WorkloadSources::default(), &unread, &rollback, &image)
+            .await
+            .expect("no check");
+        assert!(unread.into_transaction_log().is_empty());
     }
 
     #[test]
