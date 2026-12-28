@@ -5,7 +5,7 @@
 name = "temps-docker-util"
 version.workspace = true
 edition.workspace = true
-description = "Docker helpers shared across crates: capped exec capture, image pull with progress, ensure-network, streamed tar upload and in-use-safe image removal"
+description = "Docker helpers shared across crates: capped exec capture, image pull with progress, ensure-network, streamed tar upload, image archives with one name and in-use-safe image removal"
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
@@ -15,6 +15,7 @@ homepage.workspace = true
 bollard = { workspace = true }
 bytes = { workspace = true }
 serde = { workspace = true }
+flate2 = { workspace = true }
 futures = { workspace = true }
 http = { workspace = true }
 percent-encoding = { workspace = true }
@@ -22,7 +23,8 @@ serde_json = { workspace = true }
 tar = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
-tokio-util = { workspace = true }
+tokio-util = { workspace = true, features = ["io", "io-util"] }
+zstd = { workspace = true }
 
 [dev-dependencies]
 http-body-util = { workspace = true }

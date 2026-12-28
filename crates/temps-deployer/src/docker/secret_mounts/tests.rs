@@ -48,6 +48,7 @@ impl SecretBuildFixture {
         cache_from: Vec<String>,
     ) -> BuildRequest {
         BuildRequest {
+            pull_base_images: false,
             labels: Default::default(),
             registry_credentials: Default::default(),
             build_secrets: crate::BuildSecrets::new(
@@ -517,6 +518,7 @@ fn oversized_build_secret_is_refused_by_name_without_its_value() {
 #[test]
 fn frontend_options_keep_the_dockerfile_path_arguments_and_platform() {
     let request = BuildRequest {
+        pull_base_images: false,
         labels: Default::default(),
         registry_credentials: Default::default(),
         build_secrets: Default::default(),
@@ -561,6 +563,7 @@ fn frontend_options_keep_the_dockerfile_path_arguments_and_platform() {
 #[test]
 fn secret_mount_builds_carry_the_ownership_labels() {
     let request = BuildRequest {
+        pull_base_images: false,
         labels: HashMap::from([
             ("sh.temps.image.project_id".to_string(), "7".to_string()),
             ("built-by".to_string(), "someone-else".to_string()),
@@ -588,11 +591,41 @@ fn secret_mount_builds_carry_the_ownership_labels() {
     assert!(!rendered.contains("someone-else"), "{rendered}");
 }
 
+/// This solve takes the wish for fresh base images its own way.
+#[test]
+fn secret_mount_builds_can_insist_on_fresh_base_images() {
+    for pull in [true, false] {
+        let request = BuildRequest {
+            pull_base_images: pull,
+            labels: HashMap::new(),
+            registry_credentials: Default::default(),
+            build_secrets: Default::default(),
+            cache_from: Vec::new(),
+            image_name: "app:latest".into(),
+            context_path: PathBuf::from("/tmp/context"),
+            dockerfile_path: None,
+            build_args: HashMap::new(),
+            build_args_buildkit: HashMap::new(),
+            platform: None,
+            log_path: PathBuf::from("/tmp/build.log"),
+        };
+        let options = format!(
+            "{:?}",
+            secret_mount_frontend_options(&request, "linux/amd64", &[], None)
+        );
+        assert!(
+            options.contains(&format!("image_resolve_mode: {pull}")),
+            "{options}"
+        );
+    }
+}
+
 /// A secret-mount build maps `host.docker.internal` like every other build,
 /// to the host gateway's address, which is all this solve accepts.
 #[test]
 fn secret_mount_builds_map_the_host_gateway() {
     let request = BuildRequest {
+        pull_base_images: false,
         labels: HashMap::new(),
         registry_credentials: Default::default(),
         build_secrets: Default::default(),

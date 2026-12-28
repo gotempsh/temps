@@ -13660,7 +13660,7 @@ async fn test_reachability_transition_extent_starts_empty_and_reverses() -> anyh
         "postgresql://postgres:postgres@localhost:{port}/postgres"
     ))
     .await?;
-    let target = "m20261227_000001_reachability_transition_extent";
+    let target = "m20261228_000002_reachability_transition_extent";
     let before = Migrator::migrations()
         .iter()
         .position(|m| m.name() == target)
@@ -16705,5 +16705,113 @@ async fn env_var_reencryption_round_trip(
     );
     Migrator::up(db, None).await?;
     assert_ne!(functions().await?, original);
+    Ok(())
+}
+
+/// The upgrade marks no provider for account emails, not even an enabled
+/// `email` one that already existed: who added it is unknown, so an
+/// administrator chooses. New rows default to unmarked, and `down` removes
+/// the column and keeps the rows.
+#[tokio::test]
+async fn test_account_email_flag_starts_unset_for_every_provider() -> anyhow::Result<()> {
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            // Only a missing Docker skips the test; any other startup failure
+            // is a broken setup and must stay visible.
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping account email migration test: Docker unavailable");
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let name = "m20261226_000001_notification_provider_account_email";
+    let before = Migrator::migrations().len() as u32 - steps_back_to(name);
+    Migrator::up(&db, Some(before)).await?;
+    db.execute_unprepared(
+        "INSERT INTO notification_providers (id, name, provider_type, config, enabled, \
+         created_at, updated_at) VALUES \
+         (9101, 'enabled email', 'email', 'x', true, now(), now()), \
+         (9102, 'disabled email', 'email', 'x', false, now(), now()), \
+         (9103, 'slack', 'slack', 'x', true, now(), now())",
+    )
+    .await?;
+
+    Migrator::up(&db, Some(1)).await?;
+    let flags = |id: i32| {
+        let db = &db;
+        async move {
+            db.query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                format!("SELECT use_for_account_email FROM notification_providers WHERE id = {id}"),
+            ))
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("notification provider {id} is missing"))?
+            .try_get::<bool>("", "use_for_account_email")
+            .map_err(anyhow::Error::from)
+        }
+    };
+    assert!(
+        !flags(9101).await?,
+        "an existing enabled email provider is not trusted for account emails"
+    );
+    assert!(
+        !flags(9102).await?,
+        "a disabled email provider is not marked"
+    );
+    assert!(!flags(9103).await?, "a non-email provider is never marked");
+    db.execute_unprepared(
+        "INSERT INTO notification_providers (id, name, provider_type, config, enabled, \
+         created_at, updated_at) VALUES (9104, 'new email', 'email', 'x', true, now(), now())",
+    )
+    .await?;
+    assert!(
+        !flags(9104).await?,
+        "a provider added after the upgrade starts unmarked"
+    );
+
+    Migrator::down(&db, Some(1)).await?;
+    let columns = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT column_name FROM information_schema.columns \
+             WHERE table_name = 'notification_providers' \
+             AND column_name = 'use_for_account_email'"
+                .to_string(),
+        ))
+        .await?;
+    assert!(columns.is_empty(), "down must remove use_for_account_email");
+    let survivors = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT id FROM notification_providers WHERE id BETWEEN 9101 AND 9104".to_string(),
+        ))
+        .await?;
+    assert_eq!(survivors.len(), 4, "down must keep the providers");
     Ok(())
 }

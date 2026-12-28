@@ -383,6 +383,16 @@ async fn migration_backfills_and_reverses_provider_specific_routes() {
     Migrator::down(test_db.db.as_ref(), Some(migrations_to_remove))
         .await
         .expect("notification routes migration should roll down before legacy data is seeded");
+    // The current entity also reads `use_for_account_email`, which a later
+    // migration adds; give this mid-history schema that column so the model
+    // can write and read it. The routes migration never touches it.
+    sea_orm::ConnectionTrait::execute_unprepared(
+        test_db.db.as_ref(),
+        "ALTER TABLE notification_providers \
+         ADD COLUMN IF NOT EXISTS use_for_account_email boolean NOT NULL DEFAULT false",
+    )
+    .await
+    .expect("the account-email column should be added to the legacy schema");
 
     let now = Utc::now();
     let slack = notification_providers::ActiveModel {
@@ -494,13 +504,16 @@ async fn migration_backfills_and_reverses_provider_specific_routes() {
     assert!(join_down_error
         .to_string()
         .contains("notification_route_providers"));
-    assert_eq!(
-        notification_providers::Entity::find()
-            .count(test_db.db.as_ref())
-            .await
-            .expect("legacy providers must remain after route migration rollback"),
-        3
-    );
+    // Counted by primary key alone: the rollback also removed columns the
+    // current entity reads.
+    let remaining: Vec<i32> = notification_providers::Entity::find()
+        .select_only()
+        .column(notification_providers::Column::Id)
+        .into_tuple()
+        .all(test_db.db.as_ref())
+        .await
+        .expect("legacy providers must remain after route migration rollback");
+    assert_eq!(remaining.len(), 3);
 
     test_db.cleanup().await;
 }
@@ -2135,6 +2148,7 @@ async fn an_older_binary_never_delivers_through_a_scoped_providers_starting_rout
                 name: Some("renamed-hook".to_string()),
                 config: None,
                 enabled: None,
+                use_for_account_email: None,
             }
             .check_destination()
             .await,
@@ -2265,6 +2279,7 @@ async fn a_provider_change_waits_for_a_route_save_in_progress_and_refuses() {
                         name: None,
                         config: None,
                         enabled: Some(false),
+                        use_for_account_email: None,
                     }
                     .check_destination()
                     .await;
@@ -2304,6 +2319,7 @@ async fn a_provider_change_waits_for_a_route_save_in_progress_and_refuses() {
                 name: None,
                 config: None,
                 enabled: Some(false),
+                use_for_account_email: None,
             }
             .check_destination()
             .await,

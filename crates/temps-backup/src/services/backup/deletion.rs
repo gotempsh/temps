@@ -119,6 +119,23 @@ fn orphan_cleanup_replaces_missing_container(
         )
 }
 
+/// Whether `backup` was recorded as failed without an engine ever running (see
+/// [`NEVER_RAN_KEY`]), so deleting it is deleting its rows. `deleting` is that
+/// same backup on a repeat of a deletion that was cut short.
+fn backup_never_ran(
+    metadata: &serde_json::Value,
+    backup: &Backup,
+    children: &[temps_entities::external_service_backups::Model],
+) -> bool {
+    metadata
+        .get(NEVER_RAN_KEY)
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+        && matches!(backup.state.as_str(), "failed" | "deleting")
+        && backup.s3_location.is_empty()
+        && children.iter().all(|child| child.s3_location.is_empty())
+}
+
 impl BackupService {
     pub async fn delete_backup(&self, backup_id: &str) -> Result<(Backup, u64), BackupError> {
         info!(backup_id, "Deleting backup");
@@ -188,11 +205,16 @@ impl BackupService {
             .and_then(serde_json::Value::as_str)
             .unwrap_or("unknown");
 
-        let is_walg = matches!(engine, "postgres_walg" | "postgres_cluster")
-            || backup.s3_location.trim_end_matches('/').ends_with("/walg")
-            || children
-                .iter()
-                .any(|child| child.s3_location.trim_end_matches('/').ends_with("/walg"));
+        // Recorded as failed because its worker gave no answer to the tool
+        // check: no engine ran, so there is no snapshot whose identity must be
+        // proven. A row that names a location is not taken at its word.
+        let never_ran = backup_never_ran(&metadata, &backup, &children);
+        let is_walg = !never_ran
+            && (matches!(engine, "postgres_walg" | "postgres_cluster")
+                || backup.s3_location.trim_end_matches('/').ends_with("/walg")
+                || children
+                    .iter()
+                    .any(|child| child.s3_location.trim_end_matches('/').ends_with("/walg")));
         let mut prefixes = HashSet::new();
         let walg_plan = if is_walg {
             let target = validated_walg_target(&metadata, &backup.backup_id)?;
@@ -270,7 +292,7 @@ impl BackupService {
                     &backup.backup_id,
                 )?);
             }
-            if prefixes.is_empty() && backup.state != "failed" {
+            if prefixes.is_empty() && backup.state != "failed" && !never_ran {
                 // A `failed` backup never finished uploading, so there is
                 // nothing on remote storage to attribute — safe to fall
                 // through and delete only the bookkeeping rows below.
@@ -716,10 +738,66 @@ mod tests {
         // external_service_backups row. Retention cleanup must still be
         // able to delete this bookkeeping row instead of hard-failing with
         // "no attributable remote artifact" forever.
-        let failed_backup = temps_entities::backups::Model {
+        let deleted_objects = delete_failed(failed_backup(), Vec::new())
+            .await
+            .expect("a failed backup with no remote artifact must still be deletable");
+        assert_eq!(
+            deleted_objects, 0,
+            "nothing was ever uploaded, so nothing should be deleted remotely"
+        );
+    }
+
+    /// A backup recorded as failed because its worker gave no answer to the tool
+    /// check has no WAL-G identity and never had a snapshot: it is deletable by
+    /// hand and by retention, also when an earlier deletion was cut short. A
+    /// failed WAL-G backup without that record, or one that names a location,
+    /// still has to prove which snapshot is its own.
+    #[tokio::test]
+    async fn a_walg_backup_that_never_ran_is_deletable() {
+        let marked = r#"{"engine":"postgres_walg","external_service_id":7,"never_ran":true}"#;
+        let unmarked = r#"{"engine":"postgres_walg","external_service_id":7}"#;
+        let walg = |metadata: &str, state: &str| temps_entities::backups::Model {
+            metadata: metadata.to_string(),
+            state: state.to_string(),
+            ..failed_backup()
+        };
+        let child = || temps_entities::external_service_backups::Model {
+            state: "failed".to_string(),
+            s3_location: String::new(),
+            ..make_external_service_backup(1, 55, 7)
+        };
+        for state in ["failed", "deleting"] {
+            let deleted = delete_failed(walg(marked, state), vec![child()]).await;
+            assert_eq!(deleted.expect("only its rows exist"), 0, "{state}");
+        }
+
+        let mut uploaded = walg(marked, "failed");
+        uploaded.s3_location = "s3://test-bucket/backups/external_services/walg".to_string();
+        let child_uploaded = temps_entities::external_service_backups::Model {
+            s3_location: "s3://test-bucket/backups/external_services/walg".to_string(),
+            ..child()
+        };
+        for (backup, children) in [
+            (walg(unmarked, "failed"), vec![child()]),
+            (uploaded, vec![child()]),
+            (walg(marked, "failed"), vec![child_uploaded]),
+        ] {
+            let error = delete_failed(backup, children)
+                .await
+                .expect_err("its snapshot is not proven");
+            assert!(
+                matches!(&error, BackupError::Unsupported(reason) | BackupError::Validation(reason)
+                    if reason.contains("WAL-G")),
+                "{error:?}"
+            );
+        }
+    }
+
+    fn failed_backup() -> temps_entities::backups::Model {
+        temps_entities::backups::Model {
             id: 55,
             name: "failed-backup".to_string(),
-            backup_id: "failed-backup-uuid".to_string(),
+            backup_id: "0f9e3c4a-6b1d-4c2e-9a7f-5d8b2e1c3a40".to_string(),
             schedule_id: Some(9),
             backup_type: "full".to_string(),
             state: "failed".to_string(),
@@ -728,7 +806,7 @@ mod tests {
             size_bytes: None,
             file_count: None,
             s3_source_id: 1,
-            s3_location: "".to_string(),
+            s3_location: String::new(),
             error_message: Some("upload failed".to_string()),
             metadata: "{}".to_string(),
             checksum: None,
@@ -737,8 +815,15 @@ mod tests {
             expires_at: None,
             tags: "[]".to_string(),
             schedule_run_id: None,
-        };
+        }
+    }
 
+    /// Delete `backup`, whose child rows are `children`: how many remote objects
+    /// went with it.
+    async fn delete_failed(
+        backup: temps_entities::backups::Model,
+        children: Vec<temps_entities::external_service_backups::Model>,
+    ) -> Result<u64, BackupError> {
         let mut count_row = std::collections::BTreeMap::new();
         count_row.insert("num_items".to_string(), sea_orm::Value::BigInt(Some(0)));
 
@@ -770,24 +855,22 @@ mod tests {
 
         let deleting_backup = temps_entities::backups::Model {
             state: "deleting".to_string(),
-            ..failed_backup.clone()
+            ..backup.clone()
         };
 
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
                 // Phase one: lock + fetch the backup row.
-                .append_query_results(vec![vec![failed_backup.clone()]])
+                .append_query_results(vec![vec![backup.clone()]])
                 // restore_runs count
                 .append_query_results(vec![vec![count_row]])
                 // s3_sources lookup
                 .append_query_results(vec![vec![s3_source.clone()]])
-                // external_service_backups children (none — the upload never got that far)
-                .append_query_results(vec![
-                    Vec::<temps_entities::external_service_backups::Model>::new(),
-                ])
-                // state -> "deleting" (UPDATE ... RETURNING)
+                .append_query_results(vec![children])
+                // state -> "deleting" (UPDATE ... RETURNING), unless it is
+                // already, and then phase two: re-lock the tombstone before
+                // deleting.
                 .append_query_results(vec![vec![deleting_backup.clone()]])
-                // Phase two: re-lock the tombstone before deleting.
                 .append_query_results(vec![vec![deleting_backup]])
                 // Final DB row deletion.
                 .append_exec_results(vec![MockExecResult {
@@ -798,13 +881,9 @@ mod tests {
         );
         let service = build_service_for_mock(db).expect("mock service should construct");
 
-        let (_, deleted_objects) = service
-            .delete_backup_model(failed_backup)
+        service
+            .delete_backup_model(backup)
             .await
-            .expect("a failed backup with no remote artifact must still be deletable");
-        assert_eq!(
-            deleted_objects, 0,
-            "nothing was ever uploaded, so nothing should be deleted remotely"
-        );
+            .map(|(_, deleted_objects)| deleted_objects)
     }
 }

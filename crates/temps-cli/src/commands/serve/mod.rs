@@ -923,13 +923,14 @@ impl ServeCommand {
                 &storage_identity,
             ))?;
         }
-        // A successor writes nothing until it is released (ADR-130), so the
-        // process it replaces, or the next ordinary start, stores this key.
+        // A successor writes nothing until it is released (ADR-130), and does
+        // this then, before anything else.
+        let keys_after_handoff = data_keys.clone();
         if !handoff_gates.is_successor() {
             rt.block_on(server_keys.ensure_derivation_key(&data_keys))?;
             rt.block_on(server_keys.audit(&crate::commands::recovery::audit_logger(db.clone())));
         }
-        rt.spawn(data_keys.keep_open());
+        rt.spawn(data_keys.clone().keep_open());
         // From this point onward runtime behavior follows only the durable
         // database binding. The environment value above was consumed solely
         // to bootstrap or authenticate adoption/replacement.
@@ -1867,6 +1868,7 @@ impl ServeCommand {
             config: serve_config.clone(),
             cookie_crypto: cookie_crypto.clone(),
             encryption_service: encryption_service.clone(),
+            data_keys: Arc::new(data_keys.clone()),
             route_table: route_table.clone(),
             runtime_context: runtime_context.clone(),
             queue: queue.clone(),
@@ -2078,8 +2080,16 @@ impl ServeCommand {
                         }
                     }
                 };
-                match self_update::handoff::run_successor(&paths, &gates, at_the_socket, serving)
-                    .await
+                let first_writes =
+                    server_keys.ensure_derivation_key_after_handoff(keys_after_handoff);
+                match self_update::handoff::run_successor(
+                    &paths,
+                    &gates,
+                    at_the_socket,
+                    first_writes,
+                    serving,
+                )
+                .await
                 {
                     Ok(()) => {
                         // The previous process wrote the attempt record on its

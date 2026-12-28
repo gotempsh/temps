@@ -21,8 +21,9 @@ use std::sync::Arc;
 
 use crate::exec_timeout::{
     completed_exec_exit_code, exec_start_was_rejected, monitor_exec_until_stopped,
-    resolve_container_id, resolve_exec_container_id, run_exec_with_deadline, ExecCleanupGuard,
-    ExecCompletionError, ExecDeadlineOutcome,
+    resolve_container_id, resolve_exec_container_id, run_exec_with_cleanup_mode,
+    run_exec_with_deadline, ExecCleanupGuard, ExecCleanupMode, ExecCompletionError,
+    ExecDeadlineOutcome,
 };
 use crate::handlers::{
     captured_error_response, captured_ok_response, container_identity_error_status,
@@ -35,9 +36,9 @@ use crate::{
     ServiceExecRequest, ServiceExecResponse, ServiceRestoreRequest, ServiceStatus,
 };
 use temps_service_protocol::{
-    NodeAttachment, NodeServiceError, ProvisionRuntimeEnvRequest, RemoteHealthProbeRequest,
-    RemoteHealthProbeResponse, RemoteRuntimeEnvRequest, RemoteRuntimeEnvResponse,
-    WorkloadCreateBody,
+    removal, NodeAttachment, NodeServiceError, ProvisionRuntimeEnvRequest,
+    RemoteHealthProbeRequest, RemoteHealthProbeResponse, RemoteRuntimeEnvRequest,
+    RemoteRuntimeEnvResponse, WorkloadCreateBody,
 };
 
 const SERVICE_EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
@@ -223,12 +224,15 @@ async fn ensure_service_network<'a>(
 }
 
 mod absent_removal;
-use absent_removal::{container_already_absent, remove_absent_service_volumes};
+use absent_removal::{clear_volumes, container_already_absent, remove_absent_service_volumes};
 mod attachments;
 pub(crate) use attachments::managed_networks;
+pub mod operation;
 mod overlay_address;
 pub(crate) use overlay_address::attach_to_overlay_if_present;
 use overlay_address::{created_as_managed_service, extract_overlay_ip};
+mod s3_env;
+use s3_env::{build_s3_env, build_s3_restore_env};
 mod started_container;
 use started_container::{assigned_host_port, started_container_id, started_host_port};
 
@@ -1377,7 +1381,7 @@ pub async fn start_service(
     path = "/agent/services/{name}",
     params(("name" = String, Path, description = "Service container name")),
     responses(
-        (status = 200, description = "Service removed, or it was already absent (its data volume cleared)", body = AgentResponse<String>),
+        (status = 200, description = "Service removed, or it was already absent (its data volume cleared). A removal that could not clear a data volume names it", body = AgentResponse<String>),
         (status = 409, description = "The container is absent and a create for this name is running; retry"),
         (status = 401, description = "Unauthorized"),
         (status = 500, description = "Remove failed")
@@ -1474,36 +1478,15 @@ pub async fn remove_service(
     // the previous member's `pg_autoctl.cfg` and masquerades as the old
     // identity, which deadlocks the monitor's view of the cluster.
     //
-    // Best-effort: a "volume in use" failure here usually means another
-    // container still mounts it (shouldn't happen, but harmless to log
-    // and continue).
-    for volume_name in volume_names {
-        match docker
-            .remove_volume(
-                &volume_name,
-                None::<bollard::query_parameters::RemoveVolumeOptions>,
-            )
-            .await
-        {
-            Ok(()) => {
-                tracing::info!(volume = %volume_name, "Service data volume removed");
-            }
-            Err(bollard::errors::Error::DockerResponseServerError {
-                status_code: 404, ..
-            }) => {
-                tracing::debug!(volume = %volume_name, "Service data volume already absent");
-            }
-            Err(e) => {
-                tracing::warn!(
-                    volume = %volume_name,
-                    "Failed to remove service data volume; cluster may inherit stale state on re-add: {}",
-                    e
-                );
-            }
-        }
-    }
-
-    ok_response("removed".to_string()).into_response()
+    // The container is gone, so this is a success either way, and the answer
+    // names a volume that is still there. The control plane then keeps a
+    // cluster member it was removing, and its retry takes the absent path
+    // above. Nothing is left to retry the removal of a deleted service with.
+    let answer = match clear_volumes(docker, &name, volume_names).await {
+        Ok(()) => removal::REMOVED.to_string(),
+        Err(left) => removal::removed_keeping_volumes(&left.to_string()),
+    };
+    ok_response(answer).into_response()
 }
 
 /// Get service container status.
@@ -1615,7 +1598,10 @@ pub async fn service_status(
 
 /// Execute a command inside a service container.
 ///
-/// Used by the control plane for operations like pg_dump, redis-cli BGSAVE, etc.
+/// Only for control planes from before [`operation::service_operation`]: they
+/// send a whole command line, which this node cannot tell from an arbitrary
+/// one, so it is refused outright while the host policy denies
+/// `container_exec` (ADR-135 §5).
 #[utoipa::path(
     tag = "Services",
     post,
@@ -1624,6 +1610,7 @@ pub async fn service_status(
     responses(
         (status = 200, description = "Command executed", body = AgentResponse<ServiceExecResponse>),
         (status = 401, description = "Unauthorized"),
+        (status = 403, description = "This worker's host policy denies commands in containers"),
         (status = 404, description = "Service container not found"),
         (status = 409, description = "Container identity changed before exec start"),
         (status = 429, description = "Exec or capture capacity exhausted"),
@@ -1654,20 +1641,55 @@ pub async fn service_exec(
             .into_response();
         }
     };
-    let cleanup_container_id = match resolve_container_id(docker, &request.container_name).await {
-        Ok(container_id) => container_id,
-        Err(error) => {
-            return error_response(
+    match resolve_service_container(docker, &request.container_name).await {
+        Ok(container_id) => {
+            run_in_service_container(
+                docker,
+                &limits,
+                container_id,
+                request,
+                ExecCleanupMode::Restart,
+            )
+            .await
+        }
+        Err(response) => response,
+    }
+}
+
+/// The canonical ID of service container `container_name`, or the answer that
+/// says why there is none.
+#[allow(
+    clippy::result_large_err,
+    reason = "the error is the response itself, returned as it is"
+)]
+async fn resolve_service_container(
+    docker: &bollard::Docker,
+    container_name: &str,
+) -> Result<String, axum::response::Response> {
+    resolve_container_id(docker, container_name)
+        .await
+        .map_err(|error| {
+            error_response(
                 container_identity_error_status(&error),
                 format!(
-                    "Failed to resolve service container '{}' before exec: {error}",
-                    request.container_name
+                    "Failed to resolve service container '{container_name}' before exec: {error}"
                 ),
             )
-            .into_response();
-        }
-    };
+            .into_response()
+        })
+}
 
+/// Run `request`'s command in the container it names, already resolved to
+/// `cleanup_container_id`, within this agent's exec limits and deadline.
+/// `cleanup` is what becomes of the container when the end of an attached
+/// command is not known.
+async fn run_in_service_container(
+    docker: &bollard::Docker,
+    limits: &Arc<AgentResourceLimits>,
+    cleanup_container_id: String,
+    request: ServiceExecRequest,
+    cleanup: ExecCleanupMode,
+) -> axum::response::Response {
     use bollard::exec::{CreateExecOptions, StartExecOptions};
 
     let env_strings: Vec<String> = request
@@ -1680,7 +1702,7 @@ pub async fn service_exec(
     let cmd_refs: Vec<&str> = request.command.iter().map(|s| &s[..]).collect();
 
     let (operation_permit, container_permit, capture_permit) = if request.detach {
-        match try_acquire_exec_lifecycle_permits(&limits, &cleanup_container_id) {
+        match try_acquire_exec_lifecycle_permits(limits, &cleanup_container_id) {
             Ok(permits) => (permits.operation, permits.container, None),
             Err(ExecAdmissionError::OperationsExhausted) => {
                 return error_response(
@@ -1714,7 +1736,7 @@ pub async fn service_exec(
             }
         }
     } else {
-        match try_acquire_attached_exec_permits(&limits, &cleanup_container_id) {
+        match try_acquire_attached_exec_permits(limits, &cleanup_container_id) {
             Ok(permits) => (permits.operation, permits.container, Some(permits.capture)),
             Err(ExecAdmissionError::OperationsExhausted) => {
                 return error_response(
@@ -1867,13 +1889,15 @@ pub async fn service_exec(
         capture_permit,
         operation_permit,
         container_permit,
-    );
+    )
+    .with_cleanup_mode(cleanup);
 
-    let (output, response_permit) = match run_exec_with_deadline(
+    let (output, response_permit) = match run_exec_with_cleanup_mode(
         docker,
         &exec_create.id,
         &cleanup_container_id,
         SERVICE_EXEC_TIMEOUT,
+        cleanup,
         capture_exec_output(docker, &exec_create.id, SERVICE_EXEC_CAPTURE_LIMITS),
     )
     .await
@@ -1900,7 +1924,7 @@ pub async fn service_exec(
                 cleanup_guard.disarm();
             }
             let cleanup_note = if cleanup_scheduled {
-                "its container restart was scheduled to stop any ambiguous command workload"
+                cleanup.after_lost_result()
             } else {
                 "Docker definitively rejected the command before it started; its container was not restarted"
             };
@@ -1918,8 +1942,9 @@ pub async fn service_exec(
             return error_response(
                 StatusCode::GATEWAY_TIMEOUT,
                 format!(
-                    "Command in '{}' exceeded the 5-minute worker deadline; its container was restarted to stop the complete command workload",
-                    request.container_name
+                    "Command in '{}' exceeded the 5-minute worker deadline; {}",
+                    request.container_name,
+                    cleanup.after_deadline()
                 ),
             )
             .into_response();
@@ -1928,8 +1953,9 @@ pub async fn service_exec(
             return error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!(
-                    "Command in '{}' exceeded the 5-minute worker deadline, but the worker could not restart its container to stop the complete workload: {error}",
-                    request.container_name
+                    "Command in '{}' exceeded the 5-minute worker deadline, {}: {error}",
+                    request.container_name,
+                    cleanup.after_failed_cleanup()
                 ),
             )
             .into_response();
@@ -2965,71 +2991,6 @@ pub async fn restore_service(
         }),
         response_permit,
     )
-}
-
-/// Build S3 environment variables for backup commands (WAL-G, etc.)
-fn build_s3_env(request: &ServiceBackupRequest) -> HashMap<String, String> {
-    let mut env = HashMap::new();
-    env.insert(
-        "AWS_ACCESS_KEY_ID".to_string(),
-        request.s3.access_key_id.clone(),
-    );
-    env.insert(
-        "AWS_SECRET_ACCESS_KEY".to_string(),
-        request.s3.secret_key.clone(),
-    );
-    env.insert("AWS_REGION".to_string(), request.s3.region.clone());
-    env.insert(
-        "WALG_S3_PREFIX".to_string(),
-        format!("s3://{}/{}", request.s3.bucket_name, request.s3_path),
-    );
-    if let Some(ref endpoint) = request.s3.endpoint {
-        env.insert(
-            "AWS_ENDPOINT".to_string(),
-            temps_core::s3_endpoint::endpoint_url(endpoint),
-        );
-    }
-    if request.s3.force_path_style
-        || request
-            .s3
-            .endpoint
-            .as_deref()
-            .is_some_and(temps_core::s3_endpoint::endpoint_host_is_ip_literal)
-    {
-        env.insert("AWS_S3_FORCE_PATH_STYLE".to_string(), "true".to_string());
-    }
-    env
-}
-
-/// Build S3 environment variables for restore commands.
-fn build_s3_restore_env(request: &ServiceRestoreRequest) -> HashMap<String, String> {
-    let mut env = HashMap::new();
-    env.insert(
-        "AWS_ACCESS_KEY_ID".to_string(),
-        request.s3.access_key_id.clone(),
-    );
-    env.insert(
-        "AWS_SECRET_ACCESS_KEY".to_string(),
-        request.s3.secret_key.clone(),
-    );
-    env.insert("AWS_REGION".to_string(), request.s3.region.clone());
-    env.insert("WALG_S3_PREFIX".to_string(), request.s3_location.clone());
-    if let Some(ref endpoint) = request.s3.endpoint {
-        env.insert(
-            "AWS_ENDPOINT".to_string(),
-            temps_core::s3_endpoint::endpoint_url(endpoint),
-        );
-    }
-    if request.s3.force_path_style
-        || request
-            .s3
-            .endpoint
-            .as_deref()
-            .is_some_and(temps_core::s3_endpoint::endpoint_host_is_ip_literal)
-    {
-        env.insert("AWS_S3_FORCE_PATH_STYLE".to_string(), "true".to_string());
-    }
-    env
 }
 
 /// Start a service container. Docker does not reserve a stopped

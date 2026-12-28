@@ -12,6 +12,7 @@ use std::sync::Arc;
 pub mod keys;
 mod project_keys;
 pub mod provider;
+pub mod saves;
 pub mod stored;
 
 const NONCE_LENGTH: usize = 12;
@@ -75,6 +76,22 @@ pub enum EncryptionError {
          with is not the one that protects the data keys"
     )]
     UnknownDataKey { key_id: keys::KeyId },
+
+    #[error(
+        "Nothing was saved: this server's encryption key opens none of the secrets that were \
+         entered before, so it is probably not the one they were encrypted with. Put the original \
+         encryption_key file back and restart Temps. If that key is lost, keep this one: an \
+         instance administrator does that in the notice at the top of the console, or `temps \
+         encryption-key keep` on the server"
+    )]
+    KeyDoesNotFit,
+
+    #[error(
+        "Nothing was saved: while this server was running, another encryption key than its own \
+         was put on record as the one of this installation. Give this server that encryption_key \
+         file and restart it"
+    )]
+    AnotherKeyIsOnRecord,
 
     #[error("The id of the key that encrypted this value cannot be read")]
     MalformedKeyId,
@@ -195,6 +212,8 @@ pub struct EncryptionService {
     master_key: Arc<[u8; 32]>,
     /// The data keys opened so far; empty until they are loaded.
     ring: arc_swap::ArcSwap<keys::KeyRing>,
+    /// What may be encrypted, as a [`saves::Saves`].
+    saves: std::sync::atomic::AtomicU8,
 }
 
 impl std::fmt::Debug for EncryptionService {
@@ -235,6 +254,7 @@ impl EncryptionService {
         Ok(Self {
             master_key: Arc::new(key),
             ring: arc_swap::ArcSwap::default(),
+            saves: std::sync::atomic::AtomicU8::default(),
         })
     }
 
@@ -258,6 +278,7 @@ impl EncryptionService {
         Self {
             master_key: Arc::new(key),
             ring: arc_swap::ArcSwap::default(),
+            saves: std::sync::atomic::AtomicU8::default(),
         }
     }
 
@@ -355,9 +376,12 @@ impl EncryptionService {
         })
     }
 
-    /// Encrypts data using AES-256-GCM
+    /// Encrypts a value somebody entered with AES-256-GCM, unless the key does
+    /// not fit ([`saves`]). For what Temps makes itself, use
+    /// [`EncryptionService::made_by_temps`].
     /// Returns base64 encoded string containing nonce + ciphertext
     pub fn encrypt(&self, data: &[u8]) -> Result<String, EncryptionError> {
+        self.refuse_entered()?;
         self.encrypt_with_aad(data, &[])
     }
 
@@ -381,6 +405,7 @@ impl EncryptionService {
         data: &[u8],
         associated_data: &[u8],
     ) -> Result<String, EncryptionError> {
+        self.refuse_any()?;
         keys::seal_with(&self.master_key, data, associated_data)
     }
 

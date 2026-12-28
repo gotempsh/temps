@@ -7,6 +7,7 @@ import {
   emailStatusOptions,
   loginMutation,
 } from '@/api/client/@tanstack/react-query.gen'
+import { offerPasswordReset } from '@/lib/account-email-status'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertCircle } from 'lucide-react'
 import { useMemo } from 'react'
@@ -120,9 +121,7 @@ export const Login = () => {
           onSubmit={handleSubmit}
           isLoading={login.isPending}
           oidcProviders={emailStatus?.oidc_providers ?? []}
-          passwordResetAvailable={
-            emailStatus?.password_reset_available ?? false
-          }
+          passwordResetAvailable={offerPasswordReset(emailStatus)}
         />
       </div>
     </div>
