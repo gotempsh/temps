@@ -214,6 +214,29 @@ test('a network link the browser cannot open comes with what to do about it', as
   )
 })
 
+test('an address nobody can open is explained instead of linked', async () => {
+  browserAt('http://192.168.1.20:8080/')
+  mockApi(AWAKE)
+  const address = 'https://hello-production.apps.example.com'
+  const current = {
+    ...deployment(address, ''),
+    url: 'https://hello-1.apps.example.com',
+  }
+  current.environment = {
+    ...current.environment,
+    primary_url: null,
+    primary_extent: null,
+    domains: [address],
+    no_address_reason: 'No DNS record exists yet.',
+  } as unknown as DeploymentResponse['environment']
+  const view = show(current)
+  expect(view.container.textContent).toContain('No DNS record exists yet.')
+  expect(view.queryByRole('link', { name: /Open app/ })).toBeNull()
+  expect(view.container.textContent).not.toContain('apps.example.com')
+  expect(view.getByRole('link', { name: 'Add domain' })).toBeTruthy()
+  expect(asked).toEqual([])
+})
+
 test('a link that opens says how far it reaches', async () => {
   browserAt('http://192.168.1.20:8080/')
   mockApi(AWAKE)

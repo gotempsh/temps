@@ -28,7 +28,11 @@ export function OpenApp({
   deployment: DeploymentResponse
   projectSlug: string
 }) {
-  const url = resolvePrimaryUrl(deployment)
+  // Set only when no address opens for anyone. The deployment's own address is
+  // under the same names, so it is no way around it.
+  const url = deployment.environment.no_address_reason
+    ? null
+    : resolvePrimaryUrl(deployment)
   const opens = useOpensFromHere(url, {
     projectId: deployment.project_id,
     environmentId: deployment.environment_id,
