@@ -13,7 +13,9 @@ Rules, for every `uses:` in .github/workflows and .github/actions:
 - another repository's action or reusable workflow is named by its full
   commit SHA, with a comment that says which version or branch it is;
 - a Docker image is named by its digest;
-- a path in this repository (`./`) needs neither.
+- a path in this repository needs neither, but must be under .github/workflows
+  or .github/actions, and no link may lead out of them, so that what it names
+  is read here too.
 
 The files are read line by line, without a YAML parser, which the standard
 library does not have. A `uses:` written in any other way than `uses: <action>`
@@ -37,7 +39,8 @@ BLOCK_SCALAR = re.compile(r"^(\s*(?:-\s+)*)[^\s#].*:\s+(?:[&!]\S+\s+)*[|>][-+0-9
 
 def problem_with(reference: str, comment: str | None) -> str | None:
     if reference.startswith("./"):
-        return None
+        inside = re.match(r"\./\.github/(?:workflows|actions)/", reference) and ".." not in reference.split("/")
+        return None if inside else "is outside .github/workflows and .github/actions, where it would not be checked"
     if reference.startswith("docker://"):
         if re.search(r"@sha256:[0-9a-f]{64}$", reference):
             return None
@@ -72,16 +75,18 @@ def file_problems(path: Path) -> list[str]:
 
 def main(root: Path = ROOT) -> int:
     github = root / ".github"
-    files = [
-        path
-        for directory in ("workflows", "actions")
-        for path in sorted((github / directory).rglob("*"))
-        if path.suffix in {".yml", ".yaml"}
-    ]
+    roots = [github / "workflows", github / "actions"]
+    paths = roots + [path for root_dir in roots for path in sorted(root_dir.rglob("*"))]
+    files = [path for path in paths if path.suffix in {".yml", ".yaml"}]
     if not files:
         print(f"No workflow or action files under {github}, so nothing was checked.", file=sys.stderr)
         return 1
-    problems = [problem for path in files for problem in file_problems(path)]
+    problems = [
+        f"{path.relative_to(root)} is a link, and what a linked directory holds would not be checked"
+        for path in [github, *paths]
+        if path.is_symlink()
+    ]
+    problems += [problem for path in files if not path.is_symlink() for problem in file_problems(path)]
     if problems:
         print("Name every action by a commit, `owner/action@<full SHA> # <version>`:", file=sys.stderr)
         for problem in problems:
