@@ -79,7 +79,7 @@ fn put_request() -> PutImageSourceRequest {
         semver_range: None,
         tag_pattern: None,
         interval_seconds: None,
-        paused: false,
+        paused: Some(false),
         version: None,
     }
 }

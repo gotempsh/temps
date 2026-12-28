@@ -67,8 +67,9 @@ pub struct SharedNetwork {
 /// sent, so a worker that denies exec refuses exec health checks too, and a
 /// deployment on it needs an HTTP, TCP or process check instead. Grouping the
 /// routes under one `route_layer` keeps a new exec route from being added
-/// without the gate. The managed-service exec route is not in this group yet;
-/// see ADR-135 "Not implemented".
+/// without the gate. The managed-service exec route is in the group because it
+/// runs the command line it is sent; maintenance goes through
+/// [`service_handlers::operation::service_operation`].
 fn container_exec_routes(
     exec_gate: crate::host_policy_gate::HostPolicyGate,
 ) -> Router<Arc<AgentState>> {
@@ -85,10 +86,33 @@ fn container_exec_routes(
             "/agent/containers/{id}/terminal",
             get(handlers::terminal_container),
         )
+        .route("/agent/services/exec", post(service_handlers::service_exec))
         .route_layer(axum::middleware::from_fn_with_state(
             exec_gate,
             crate::host_policy_gate::refuse_when_denied,
         ))
+}
+
+/// What the control plane asks of a worker's images when it frees disk space:
+/// which it owns, which names an upload left, and the removal of either.
+fn image_cleanup_routes() -> Router<Arc<AgentState>> {
+    Router::new()
+        .route(
+            temps_deployer::remote::REMOVE_IMAGES_PATH,
+            post(handlers::remove_images),
+        )
+        .route(
+            temps_deployer::remote::LIST_OWNED_IMAGES_PATH,
+            post(handlers::list_owned_images),
+        )
+        .route(
+            temps_deployer::remote::UPLOADED_IMAGE_NAMES_PATH,
+            post(handlers::uploaded_image_names),
+        )
+        .route(
+            temps_deployer::remote::REMOVE_IMAGE_NAMES_PATH,
+            post(handlers::remove_image_names),
+        )
 }
 
 /// Build the agent Axum router with authentication middleware.
@@ -196,7 +220,7 @@ pub fn build_router(
             "/agent/containers/{id}/start",
             post(handlers::start_container),
         )
-        .merge(container_exec_routes(exec_gate))
+        .merge(container_exec_routes(exec_gate.clone()))
         .route("/agent/containers/{id}", delete(handlers::remove_container))
         .route(
             "/agent/containers/{id}/logs",
@@ -249,14 +273,7 @@ pub fn build_router(
         )
         .route("/agent/images/scan", post(crate::build_handler::scan_image))
         .route("/agent/images/{name}/exists", get(handlers::image_exists))
-        .route(
-            temps_deployer::remote::REMOVE_IMAGES_PATH,
-            post(handlers::remove_images),
-        )
-        .route(
-            temps_deployer::remote::LIST_OWNED_IMAGES_PATH,
-            post(handlers::list_owned_images),
-        )
+        .merge(image_cleanup_routes())
         .route("/agent/health", get(handlers::health_check))
         // Service management routes
         .route("/agent/services", post(service_handlers::create_service))
@@ -277,10 +294,22 @@ pub fn build_router(
             "/agent/services/{name}/status",
             get(service_handlers::service_status),
         )
-        // Not behind the container_exec gate (ADR-135 "Not implemented"):
-        // managed-service maintenance runs here, and nothing the worker can
-        // check yet proves which containers are managed services.
-        .route("/agent/services/exec", post(service_handlers::service_exec))
+        // Not behind the container_exec gate as a whole: the agent builds
+        // the command of each operation itself, and the handler checks the
+        // container when the policy denies the capability (ADR-135 §5).
+        .route(
+            temps_service_protocol::SERVICE_OPERATION_PATH,
+            post(service_handlers::operation::service_operation)
+                .layer(axum::Extension(exec_gate.clone()))
+                // This path is also `/agent/services/{name}` of a service whose
+                // container is called `operation`, which has to stay removable.
+                .delete(|state| {
+                    service_handlers::remove_service(
+                        state,
+                        axum::extract::Path("operation".to_string()),
+                    )
+                }),
+        )
         // ADR-055 Phase 4: databases created from their workload spec.
         .route(
             "/agent/services/workload",
@@ -2574,6 +2603,29 @@ pub(crate) mod tests {
         request.body(axum::body::Body::from(body)).unwrap()
     }
 
+    /// The operation route shares its path with a service whose container is
+    /// called `operation`: removing that service still reaches the removal.
+    #[tokio::test]
+    async fn a_service_called_operation_can_still_be_removed() {
+        use tower::ServiceExt;
+        let token = test_agent_config(false).token;
+        let mut answers = Vec::new();
+        for name in ["operation", "orders"] {
+            let request = axum::http::Request::delete(format!("/agent/services/{name}"))
+                .header("authorization", format!("Bearer {token}"))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = sealed_test_app(None).oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            answers.push((status, body));
+        }
+        assert_ne!(answers[0].0, axum::http::StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(answers[0], answers[1]);
+    }
+
     #[tokio::test]
     async fn sealed_requests_are_authenticated_then_opened_then_handled_on_every_router() {
         use axum::http::StatusCode;
@@ -2586,6 +2638,7 @@ pub(crate) mod tests {
             "/agent/v2/containers/deploy",
             "/agent/services",
             "/agent/services/exec",
+            "/agent/services/operation",
             "/agent/services/workload",
             "/agent/services/wal-health",
             "/agent/services/data-backup",
@@ -3091,6 +3144,13 @@ pub(crate) mod tests {
                 command.clone(),
             ),
             terminal(),
+            // A control plane from before the typed operations sends a whole
+            // command line here; the worker cannot tell it from any other.
+            post_json(
+                "/agent/services/exec",
+                Some("secret"),
+                br#"{"container_name":"abc","command":["sh","-c","true"]}"#.to_vec(),
+            ),
         ];
         for request in requests {
             let path = request.uri().path().to_string();
@@ -3106,20 +3166,6 @@ pub(crate) mod tests {
             );
         }
 
-        // The managed-service exec route stays outside the gate (ADR-135 "Not
-        // implemented"): refusing it would turn backup tool detection into a
-        // silent fallback to logical dumps. Pinned so it is not regrouped.
-        let response = denying
-            .clone()
-            .oneshot(post_json(
-                "/agent/services/exec",
-                Some("secret"),
-                br#"{"container_name":"abc","command":["sh","-c","true"]}"#.to_vec(),
-            ))
-            .await
-            .unwrap();
-        assert_ne!(response.status().as_u16(), 403);
-
         // Without the denial the probe route reaches its handler: whatever it
         // answers without a container runtime, it is not the policy's 403.
         let response = app(temps_host_policy::LocalHostPolicy::unrestricted())
@@ -3131,6 +3177,85 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_ne!(response.status().as_u16(), 403);
+    }
+
+    /// Both routes for the names of uploaded images are documented, refuse
+    /// callers without the agent token, and take a limited batch.
+    #[tokio::test]
+    async fn uploaded_image_name_routes_are_behind_agent_auth_and_bounded() {
+        use temps_deployer::remote::{
+            RemoveImageNamesRequest, UploadedImageNamesRequest, REMOVE_IMAGE_NAMES_PATH,
+            UPLOADED_IMAGE_NAMES_PATH,
+        };
+        use tower::ServiceExt;
+        let remote = Arc::new(
+            temps_deployer::remote::RemoteNodeDeployer::new(
+                "http://127.0.0.1:9".into(),
+                "unused".into(),
+                "no-io".into(),
+            )
+            .unwrap(),
+        );
+        let app = build_router(
+            remote.clone(),
+            remote,
+            None,
+            &test_agent_config(false),
+            SharedNetwork {
+                overlay_bridge_address: Default::default(),
+                overlay_peers: Default::default(),
+                host_bind_address: Arc::new(std::sync::RwLock::new("127.0.0.1".into())),
+                dns_policy: temps_node_dns::open_dns_policy_slot(),
+                node_endpoint: Default::default(),
+            },
+            Default::default(),
+            AgentEngines {
+                service_runtime: crate::test_engines::service_runtime(),
+                plugin_builder: crate::test_engines::plugin_builder(),
+            },
+            temps_host_policy::LocalHostPolicy::unrestricted(),
+        );
+        let list = |count: usize| {
+            serde_json::to_vec(&UploadedImageNamesRequest {
+                image_ids: vec!["sha256:aa".to_string(); count],
+            })
+            .unwrap()
+        };
+        let remove = |count: usize| {
+            serde_json::to_vec(&RemoveImageNamesRequest {
+                names: vec![
+                    temps_deployer::ImageName {
+                        name: "app:1".to_string(),
+                        image_id: "sha256:aa".to_string(),
+                        deployments: Vec::new(),
+                    };
+                    count
+                ],
+            })
+            .unwrap()
+        };
+        let too_many = temps_deployer::MAX_IMAGE_NAMES_BATCH + 1;
+        for (route, one, excess) in [
+            (UPLOADED_IMAGE_NAMES_PATH, list(1), list(too_many)),
+            (REMOVE_IMAGE_NAMES_PATH, remove(1), remove(too_many)),
+        ] {
+            assert!(AgentApiDoc::openapi().paths.paths.contains_key(route));
+            for (token, body, status) in [
+                (None, &one, 401),
+                (Some("wrong"), &one, 401),
+                (Some("secret"), &excess, 400),
+                // The runtime behind this agent cannot be reached: the call
+                // fails rather than answering that there is nothing.
+                (Some("secret"), &one, 500),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(post_json(route, token, body.clone()))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status().as_u16(), status, "{route} {token:?}");
+            }
+        }
     }
 
     /// The image removal route exists, is documented, refuses callers

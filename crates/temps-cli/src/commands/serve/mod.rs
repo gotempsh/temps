@@ -930,7 +930,7 @@ impl ServeCommand {
             rt.block_on(server_keys.ensure_derivation_key(&data_keys))?;
             rt.block_on(server_keys.audit(&crate::commands::recovery::audit_logger(db.clone())));
         }
-        rt.spawn(data_keys.keep_open());
+        rt.spawn(data_keys.clone().keep_open());
         // From this point onward runtime behavior follows only the durable
         // database binding. The environment value above was consumed solely
         // to bootstrap or authenticate adoption/replacement.
@@ -1868,6 +1868,7 @@ impl ServeCommand {
             config: serve_config.clone(),
             cookie_crypto: cookie_crypto.clone(),
             encryption_service: encryption_service.clone(),
+            data_keys: Arc::new(data_keys.clone()),
             route_table: route_table.clone(),
             runtime_context: runtime_context.clone(),
             queue: queue.clone(),

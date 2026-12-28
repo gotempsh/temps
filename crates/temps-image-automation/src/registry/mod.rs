@@ -10,6 +10,7 @@
 
 mod challenge;
 mod http;
+mod token_cache;
 
 use std::fmt;
 

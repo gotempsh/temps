@@ -254,9 +254,17 @@ async fn a_value_encrypted_twice_does_not_vouch_for_the_key() {
         );
         assert_eq!(stored(&db, id).await, plain);
 
-        // The installation goes on with that key, and the value is given up.
+        // Without the value nothing shows any more that there was another key, and
+        // still only a person decides that the installation goes on with this one.
         service.delete_global_mcp("twice").await.unwrap();
         start_with(&db.connection_arc(), &wrong).await;
+        assert!(service.encrypt_legacy_mcp_configs().await.is_err());
+        let provider = std::sync::Arc::new(wrong.local_key_provider());
+        let keys =
+            temps_config::data_keys::DataKeys::new(db.connection_arc(), wrong.clone(), provider);
+        keys.keep_key(&keys.own_key(), |_, _| Box::pin(async { Ok(()) }))
+            .await
+            .unwrap();
         let summary = service.encrypt_legacy_mcp_configs().await.unwrap();
         assert_eq!((summary.encrypted, summary.unreadable), (1, 0), "{path}");
     }

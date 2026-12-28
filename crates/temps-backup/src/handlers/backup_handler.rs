@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use crate::engines::dispatch::ResolveEngineError;
+use crate::engines::dispatch::{rejected_check, ResolveEngineError};
 use crate::handlers::audit::{
     AuditContext, BackupCancelledAudit, BackupDeletedAudit, BackupRetentionCleanupAudit,
     BackupRunAudit, BackupScheduleCreatedAudit, BackupScheduleDeletedAudit,
@@ -62,6 +62,45 @@ impl From<ResolveEngineError> for Problem {
                     .with_title("Docker Unavailable")
                     .with_detail(error.to_string())
             }
+            // A refusal is the answer every endpoint gives for it, with what
+            // it stopped here. A rejected request (this server's token, a
+            // container the node does not have) needs someone to look at the
+            // node, not a retry. Anything else can pass. The last two can name
+            // the agent's address, so they are logged and not returned.
+            ResolveEngineError::WorkerCheckFailed {
+                service_id,
+                node_id,
+                ref source,
+                ..
+            } => match (
+                temps_providers::service_operation_refused(source),
+                rejected_check(source),
+            ) {
+                (Some(refused), _) => refused.with_detail(error.to_string()),
+                (None, Some(reason)) => {
+                    warn!(service_id, node_id, error = %source, "worker rejected the backup tool check");
+                    problemdetails::new(StatusCode::CONFLICT)
+                        .with_title("Backup Check Rejected By Node")
+                        .with_detail(format!(
+                            "The backup tools of service {service_id} could not be checked on \
+                             worker node {node_id}, and nothing was started: {reason}"
+                        ))
+                        .with_value("error_code", "NODE_REJECTED_BACKUP_CHECK")
+                }
+                (None, None) => {
+                    warn!(service_id, node_id, error = %source, "worker gave no answer to the backup tool check");
+                    temporarily_unavailable_problem(
+                        format!(
+                            "The backup tools of service {service_id} could not be checked on \
+                             worker node {node_id}, which decides the kind of backup. Nothing was \
+                             started. Check that the node and the service are running, then retry"
+                        ),
+                        SERVICE_CONTAINER_RETRY_AFTER_SECS,
+                    )
+                }
+            }
+            .with_value("service_id", service_id)
+            .with_value("node_id", node_id),
         }
     }
 }
@@ -172,6 +211,18 @@ impl From<BackupError> for Problem {
                     .with_value("service_id", service_id)
                     .with_detail(error.to_string())
             }
+
+            // The same answer every endpoint gives for a refused operation.
+            BackupError::ServiceOperationRefused {
+                service_id,
+                ref source,
+            } => temps_providers::service_operation_refused(source)
+                .unwrap_or_else(|| {
+                    problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                        .with_title("Service Check Failed")
+                })
+                .with_value("service_id", service_id)
+                .with_detail(error.to_string()),
 
             // The runtime's message names containers and hosts: log it, and
             // tell the client which service was busy and when to retry.
@@ -317,6 +368,7 @@ fn internal_failure_summary(error: &BackupError) -> (&'static str, &'static str)
         | BackupError::TemporarilyUnavailable { .. }
         | BackupError::ServiceContainerUnavailable { .. }
         | BackupError::ServiceClusterDnsUnavailable { .. }
+        | BackupError::ServiceOperationRefused { .. }
         | BackupError::Forbidden { .. } => {
             ("internal", "The backup operation could not be completed")
         }
@@ -2168,9 +2220,10 @@ async fn set_default_s3_source(
     responses(
         (status = 200, description = "Connection test result", body = S3ConnectionTestResponse),
         (status = 401, description = "Unauthorized", body = ProblemDetails),
-        (status = 403, description = "Insufficient permissions", body = ProblemDetails),
+        (status = 403, description = "Insufficient permissions, or the service's worker node denies the check in its host policy (code host_policy_denied)", body = ProblemDetails),
         (status = 400, description = "The service cannot be checked from (not PostgreSQL, a cluster, or local workloads are disabled)", body = ProblemDetails),
         (status = 404, description = "S3 source or service not found", body = ProblemDetails),
+        (status = 409, description = "The agent of the service's worker node is too old for the check from the container (error_code NODE_AGENT_UPDATE_REQUIRED), or the container cannot resolve the cluster's addresses and must be recreated: the check from the container did not run", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails)
     ),
     security(("bearer_auth" = []))
@@ -3706,9 +3759,10 @@ async fn update_backup_schedule(
         (status = 202, description = "Backup enqueued for async execution", body = ExternalServiceBackupResponse),
         (status = 400, description = "Invalid request", body = ProblemDetails),
         (status = 401, description = "Unauthorized", body = ProblemDetails),
-        (status = 403, description = "Insufficient permissions", body = ProblemDetails),
+        (status = 403, description = "Insufficient permissions, or the service's worker node denies the check in its host policy (code host_policy_denied)", body = ProblemDetails),
         (status = 404, description = "External service or S3 source not found", body = ProblemDetails),
-        (status = 409, description = "The backup would restart the database and `confirm_restart` was not true (error_code RESTART_CONFIRMATION_REQUIRED); nothing was started", body = ProblemDetails),
+        (status = 409, description = "The backup would restart the database and `confirm_restart` was not true (error_code RESTART_CONFIRMATION_REQUIRED), or the agent of the service's worker node is too old for the check (error_code NODE_AGENT_UPDATE_REQUIRED) or rejected it, for example because it no longer accepts this server's token (error_code NODE_REJECTED_BACKUP_CHECK); nothing was started", body = ProblemDetails),
+        (status = 503, description = "The backup tools could not be checked on the service's worker node (nothing was started), or the database is temporarily unavailable; retry", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails)
     ),
     security(
@@ -3763,7 +3817,7 @@ async fn run_external_service_backup(
     // agent, and needs none.
     let engine_key = app_state
         .backup_service
-        .resolve_engine_key(&service)
+        .resolve_engine_key_for_request(&service)
         .await
         .map_err(|e| {
             error!(service_id = id, error = %e, "run_external_service_backup: engine resolution failed");
@@ -3870,8 +3924,10 @@ async fn run_external_service_backup(
     responses(
         (status = 200, description = "What a backup run would do", body = ExternalServiceBackupPreflightResponse),
         (status = 401, description = "Unauthorized", body = ProblemDetails),
-        (status = 403, description = "Insufficient permissions", body = ProblemDetails),
+        (status = 403, description = "Insufficient permissions, or the service's worker node denies the check in its host policy (code host_policy_denied)", body = ProblemDetails),
         (status = 404, description = "External service not found", body = ProblemDetails),
+        (status = 409, description = "The agent of the service's worker node is too old for the check (error_code NODE_AGENT_UPDATE_REQUIRED) or rejected it, for example because it no longer accepts this server's token (error_code NODE_REJECTED_BACKUP_CHECK); nothing was checked", body = ProblemDetails),
+        (status = 503, description = "The backup tools could not be checked on the service's worker node, or the database is temporarily unavailable; retry", body = ProblemDetails),
         (status = 500, description = "Internal server error", body = ProblemDetails)
     ),
     params(("id" = i32, Path, description = "External service ID")),
@@ -3901,7 +3957,7 @@ async fn external_service_backup_preflight(
         .map_err(Problem::from)?;
     let engine_key = app_state
         .backup_service
-        .resolve_engine_key(&service)
+        .resolve_engine_key_for_request(&service)
         .await
         .map_err(Problem::from)?;
     let reason = app_state
@@ -4017,6 +4073,9 @@ fn audit_context(auth: &temps_auth::AuthContext, metadata: &RequestMetadata) -> 
         user_agent: metadata.user_agent.clone(),
     }
 }
+
+#[cfg(test)]
+mod worker_check_tests;
 
 #[cfg(test)]
 mod tests {

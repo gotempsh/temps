@@ -2824,6 +2824,7 @@ impl BuildImageJob {
             }
 
             let build_request = BuildRequest {
+                pull_base_images: self.pulls_base_images(),
                 labels: temps_docker_housekeeping::services::image_ownership::labels_for_tag(
                     &self.build_config.image_labels,
                     &tag,
@@ -3240,6 +3241,7 @@ impl BuildImageJob {
         }
         let request = temps_deployer::BuildRequestWithCallback {
             request: BuildRequest {
+                pull_base_images: self.pulls_base_images(),
                 labels: temps_docker_housekeeping::services::image_ownership::labels_for_tag(
                     &self.build_config.image_labels,
                     &tag,
@@ -6919,6 +6921,34 @@ mod tests {
         for shown in [error.to_string(), log] {
             assert!(shown.contains("registry.example.com/***/base:1"), "{shown}");
             assert!(!shown.contains("synthetic-secret-1725"), "{shown}");
+        }
+    }
+
+    /// The check judged names, so a build must get what the registry has under
+    /// them. Without a check nothing changes: a server may have no registry.
+    #[tokio::test]
+    async fn base_images_are_pulled_when_they_are_checked() {
+        let allowed = temps_core::WorkloadSources::gated_by(Arc::new(
+            |_: temps_core::WorkloadSourceScope, _: &[temps_core::WorkloadSource]| {
+                temps_core::GateDecision::Allow
+            },
+        ));
+        for (gate, pulls) in [(allowed, true), (Default::default(), false)] {
+            let (_dir, repo, context, _logs) = worker_checkout(&[("Dockerfile", "FROM node:22\n")]);
+            let builder = Arc::new(RecordingImageBuilder::default());
+            let job = BuildImageJobBuilder::new()
+                .job_id("build".into())
+                .download_job_id("download_repo".into())
+                .image_tag("custom:local".into())
+                .preset(StoredPreset::Dockerfile)
+                .base_image_gate(gate, Default::default())
+                .build(builder.clone())
+                .unwrap();
+            // The recording builder's image is not there to inspect.
+            drop(job.build_image(&repo, &context).await);
+            let requests = builder.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].pull_base_images, pulls);
         }
     }
 
