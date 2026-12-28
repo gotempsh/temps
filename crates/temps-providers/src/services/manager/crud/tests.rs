@@ -3484,6 +3484,29 @@ fn a_delete_refused_for_an_active_restore_revokes_nothing_first() {
     assert!(locked_check > 0);
 }
 
+/// Whose the containers under the service's names are is asked while a failed
+/// answer still leaves the service to delete again.
+#[test]
+fn a_delete_asks_whose_the_containers_are_before_it_changes_anything() {
+    let source = include_str!("../crud.rs");
+    let start = source
+        .find("async fn delete_service_inner(")
+        .expect("delete_service_inner exists");
+    let body = &source[start..];
+    let revocation = body
+        .find(".revoke_managed_s3_credentials(")
+        .expect("the delete revokes linked projects' credentials");
+    for question in [
+        ".remains_to_delete(",
+        ".containers_of_clusters(",
+        ".local_instance_is_anothers(",
+    ] {
+        assert_eq!(body.matches(question).count(), 1, "{question}");
+        let asked = body.find(question).expect("it is asked");
+        assert!(asked < revocation, "{question}");
+    }
+}
+
 fn standalone_request(
     service_type: ServiceType,
     parameters: serde_json::Value,

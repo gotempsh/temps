@@ -1454,6 +1454,19 @@ impl ExternalServiceManager {
             Vec::new()
         };
 
+        // The older names whose containers go as well, further down.
+        let mut legacy_names = Vec::new();
+        if service.node_id.is_none() && imported_container.is_none() {
+            for name in legacy_managed_instance_names(&service.name, service_type_enum) {
+                if !self
+                    .local_instance_is_anothers(service_type_enum, &name, service_id)
+                    .await?
+                {
+                    legacy_names.push(name);
+                }
+            }
+        }
+
         // Credentials minted for a linked project must not outlive its link
         // (see `unlink_service_from_project`): revoke them before anything is
         // removed. Revocation is not undone when a later step fails, but it
@@ -1867,40 +1880,27 @@ impl ExternalServiceManager {
         // Best-effort. A missing legacy container is the normal case on any
         // install created after the fix, and a Docker hiccup here must not
         // turn an otherwise successful delete into a 500.
-        if service.node_id.is_none() && imported_container.is_none() {
-            for legacy_name in legacy_managed_instance_names(&service.name, service_type_enum) {
-                match self
-                    .local_instance_is_anothers(service_type_enum, &legacy_name, service_id)
-                    .await
-                {
-                    Ok(false) => {}
-                    Ok(true) => continue,
-                    Err(error) => {
-                        warn!(service_id, legacy_name, %error, "Skipping legacy container cleanup");
-                        continue;
-                    }
-                }
-                match self.create_service_instance(legacy_name.clone(), service_type_enum) {
-                    Ok(instance) => match instance.remove().await {
-                        Ok(()) => info!(
-                            service_id,
-                            legacy_name,
-                            "Removed duplicate container left behind by the earlier managed-service naming split"
-                        ),
-                        Err(e) => debug!(
-                            service_id,
-                            legacy_name,
-                            error = %e,
-                            "No legacy duplicate container to remove (expected on installs created after the naming fix)"
-                        ),
-                    },
+        for legacy_name in legacy_names {
+            match self.create_service_instance(legacy_name.clone(), service_type_enum) {
+                Ok(instance) => match instance.remove().await {
+                    Ok(()) => info!(
+                        service_id,
+                        legacy_name,
+                        "Removed duplicate container left behind by the earlier managed-service naming split"
+                    ),
                     Err(e) => debug!(
                         service_id,
                         legacy_name,
                         error = %e,
-                        "Skipping legacy container cleanup (Docker unavailable or disabled)"
+                        "No legacy duplicate container to remove (expected on installs created after the naming fix)"
                     ),
-                }
+                },
+                Err(e) => debug!(
+                    service_id,
+                    legacy_name,
+                    error = %e,
+                    "Skipping legacy container cleanup (Docker unavailable or disabled)"
+                ),
             }
         }
 
