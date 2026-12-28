@@ -1914,6 +1914,31 @@ async fn a_new_cluster_leaves_out_the_names_a_clean_up_has_reserved() {
     );
 }
 
+/// The monitor's name does not follow its number, so it cannot step aside: it
+/// is refused on the node that still has an earlier one, and on no other.
+#[tokio::test]
+async fn a_monitor_is_not_placed_where_an_earlier_one_may_be_left() {
+    use sea_orm::{DatabaseBackend, MockDatabase};
+    let place = |node_id: Option<i32>| async move {
+        // On node 4.
+        let reserved = reserved_names(&["postgres-orders-monitor".to_string()]);
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([reserved])
+            .into_connection();
+        let members = [member("monitor", node_id), member("primary", Some(4))];
+        ExternalServiceManager::new_cluster_ordinals(&db, 7, "orders", &members).await
+    };
+    let error = place(Some(4)).await.expect_err("still to be removed");
+    assert!(
+        matches!(&error, ExternalServiceError::ParameterValidationFailed { service_id: 7, reason }
+            if reason.contains("node 4") && reason.contains("postgres-orders-monitor")),
+        "{error:?}"
+    );
+    for elsewhere in [None, Some(3)] {
+        assert_eq!(place(elsewhere).await.unwrap(), [0, 1]);
+    }
+}
+
 /// A Retry that no name is left for says so before it removes anything: its
 /// claim is taken back, and the members of the failed attempt stay.
 #[tokio::test]

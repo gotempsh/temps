@@ -798,7 +798,8 @@ impl ExternalServiceManager {
     /// a data member never takes a name a pending clean-up has reserved (see
     /// [`Self::next_member_ordinal`]). The cluster is then built without waiting
     /// for a lost node, and the clean-up still finds only the removed member's
-    /// container under the name.
+    /// container under the name. The monitor has no other name to take: it is
+    /// refused on a node that has its name reserved.
     ///
     /// A record is only acted on once it is
     /// [`PENDING_REMOVAL_RETRY_AFTER_SECS`] old, so one written after this read
@@ -811,7 +812,30 @@ impl ExternalServiceManager {
         service_name: &str,
         members: &[ClusterMemberRequest],
     ) -> Result<Vec<i32>, ExternalServiceError> {
-        let reserved = reserved_member_names(conn, service_id).await?;
+        let containers = reserved_member_containers(conn, service_id).await?;
+        // The monitor has one name whatever its number, so a container left
+        // under it is only avoided on another node.
+        let monitor = format!("postgres-{service_name}-monitor");
+        for member in members
+            .iter()
+            .filter(|member| is_role_monitor(&member.role))
+        {
+            let taken = containers.iter().find(|(node_id, container_name)| {
+                member.node_id == Some(*node_id) && *container_name == monitor
+            });
+            if let Some((node_id, _)) = taken {
+                return Err(ExternalServiceError::ParameterValidationFailed {
+                    service_id,
+                    reason: format!(
+                        "the monitor cannot go to node {node_id}: container '{monitor}' of an \
+                         earlier cluster, or its data, is still to be removed there. That happens \
+                         by itself within minutes of the node being back with an up-to-date agent; \
+                         until then place the monitor on another node"
+                    ),
+                });
+            }
+        }
+        let reserved: HashSet<String> = containers.into_iter().map(|(_, name)| name).collect();
         let mut next = 0;
         let mut ordinals = Vec::with_capacity(members.len());
         for member in members {
@@ -2471,6 +2495,18 @@ async fn reserved_member_names<C: sea_orm::ConnectionTrait>(
     conn: &C,
     service_id: i32,
 ) -> Result<HashSet<String>, ExternalServiceError> {
+    Ok(reserved_member_containers(conn, service_id)
+        .await?
+        .into_iter()
+        .map(|(_, container_name)| container_name)
+        .collect())
+}
+
+/// [`reserved_member_names`], each with the node its container is on.
+async fn reserved_member_containers<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    service_id: i32,
+) -> Result<Vec<(i32, String)>, ExternalServiceError> {
     Ok(orphaned_service_containers::Entity::find()
         .filter(
             orphaned_service_containers::Column::ServiceId
@@ -2480,7 +2516,7 @@ async fn reserved_member_names<C: sea_orm::ConnectionTrait>(
         .all(conn)
         .await?
         .into_iter()
-        .map(|orphan| orphan.container_name)
+        .map(|orphan| (orphan.node_id, orphan.container_name))
         .collect())
 }
 

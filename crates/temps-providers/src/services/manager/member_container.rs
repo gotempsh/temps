@@ -76,7 +76,8 @@ impl ExternalServiceManager {
     ///
     /// An agent too old to compare is asked by name. This is for a member whose
     /// row holds the name, or did until this very request: an operator's removal
-    /// has to work before every worker is updated.
+    /// has to work before every worker is updated. Not for one whose container
+    /// is gone already ([`GONE_CONTAINER_ID`]).
     pub(crate) async fn remove_container_of_member(
         &self,
         node_id: Option<i32>,
@@ -90,6 +91,10 @@ impl ExternalServiceManager {
                 None => return Ok(client.remove_container_by_name(name).await?.into()),
                 Some(id) => match client.remove_container_by_id(name, id).await? {
                     AgentSupport::Supported(removed) => removed,
+                    // Its container is gone already, so the name is not its own.
+                    AgentSupport::Unsupported if id == GONE_CONTAINER_ID => {
+                        return Ok(RemovedContainer::VolumesNotReported)
+                    }
                     AgentSupport::Unsupported => {
                         warn!(
                             node = %client.node_name(),

@@ -47,6 +47,7 @@ mod readiness;
 mod remote;
 mod restore_network;
 mod restored_databases;
+mod retry_cleanup;
 mod runtime_limits;
 mod s3_reach;
 mod server_tls;

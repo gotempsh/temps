@@ -36,7 +36,9 @@
 //! An in-place restore removes the cluster the recorded member belonged to,
 //! monitor and data, and builds another. The transaction that writes the new
 //! members releases the service's records (`service_id` becomes `None`, as when
-//! the service is deleted): no monitor is left to ask about them.
+//! the service is deleted): no monitor is left to ask about them. A Retry that
+//! leaves a worker it cannot clear writes such records itself (`retry_cleanup`),
+//! the monitor's container among them.
 
 use chrono::{DateTime, Utc};
 use sea_orm::sea_query::{Expr, OnConflict};
@@ -159,18 +161,33 @@ impl ExternalServiceManager {
         member: &service_members::Model,
         container_id: Option<&str>,
     ) -> Result<(), ExternalServiceError> {
+        let txn = self.db.begin().await?;
+        Self::record_left_container(&txn, member, container_id, Some(member.service_id)).await?;
+        service_members::Entity::delete_by_id(member.id)
+            .exec(&txn)
+            .await?;
+        txn.commit().await?;
+        Ok(())
+    }
+
+    /// Record that the container of `member`, known as `container_id`, is left
+    /// on its worker: see [`Self::delete_member_recording_its_container`].
+    /// `service_id` is the cluster whose monitor may still list it, if any. A
+    /// member on this host gets no record.
+    pub(super) async fn record_left_container<C: sea_orm::ConnectionTrait>(
+        conn: &C,
+        member: &service_members::Model,
+        container_id: Option<&str>,
+        service_id: Option<i32>,
+    ) -> Result<(), ExternalServiceError> {
         let Some(node_id) = member.node_id else {
-            service_members::Entity::delete_by_id(member.id)
-                .exec(self.db.as_ref())
-                .await?;
             return Ok(());
         };
-        let txn = self.db.begin().await?;
         orphaned_service_containers::Entity::insert(orphaned_service_containers::ActiveModel {
             node_id: Set(node_id),
             container_name: Set(member.container_name.clone()),
             container_id: Set(container_id.map(str::to_string)),
-            service_id: Set(Some(member.service_id)),
+            service_id: Set(service_id),
             attempts: Set(0),
             last_error: Set(None),
             created_at: Set(Utc::now()),
@@ -191,12 +208,8 @@ impl ExternalServiceManager {
             ])
             .to_owned(),
         )
-        .exec(&txn)
+        .exec(conn)
         .await?;
-        service_members::Entity::delete_by_id(member.id)
-            .exec(&txn)
-            .await?;
-        txn.commit().await?;
         Ok(())
     }
 
