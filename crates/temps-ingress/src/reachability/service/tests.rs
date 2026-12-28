@@ -138,12 +138,22 @@ fn a_failed_stop_names_its_resource_once() {
 async fn reachability_service(
     test_name: &str,
 ) -> Option<(temps_test_utils::TestDatabase, ReachabilityService)> {
+    reachability_service_on(test_name, "127.0.0.1:0", None).await
+}
+
+/// The same, with the proxy listening at `address` and, for HTTPS, at
+/// `tls_address`.
+pub(super) async fn reachability_service_on(
+    test_name: &str,
+    address: &str,
+    tls_address: Option<&str>,
+) -> Option<(temps_test_utils::TestDatabase, ReachabilityService)> {
     let (test_db, domains) = domains_test_service(test_name).await?;
     let db = test_db.connection_arc();
     let server = temps_config::ServerConfig::new(
-        "127.0.0.1:0".to_string(),
+        address.to_string(),
         test_db.database_url.clone(),
-        None,
+        tls_address.map(str::to_string),
         None,
     )
     .expect("server config");
@@ -184,12 +194,20 @@ async fn reachability_service(
     Some((test_db, ReachabilityService::new(deps)))
 }
 
+/// A server behind a NAT: no public address, one on its own network.
 struct NoPublicAddress;
+
+/// What its network interface has.
+pub(super) const INTERFACE: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 20));
 
 #[async_trait]
 impl temps_core::server_public_address::ServerPublicAddress for NoPublicAddress {
     async fn detected_public_ip(&self) -> Option<IpAddr> {
         None
+    }
+
+    fn own_addresses(&self) -> Vec<IpAddr> {
+        vec![INTERFACE]
     }
 }
 
@@ -205,7 +223,7 @@ async fn seed_run(
 }
 
 /// A project named `slug` and its production environment.
-async fn seed_environment(db: &sea_orm::DatabaseConnection, slug: &str) -> (i32, i32) {
+pub(super) async fn seed_environment(db: &sea_orm::DatabaseConnection, slug: &str) -> (i32, i32) {
     use sea_orm::{ActiveModelTrait, Set};
     let now = Utc::now();
     let project = projects::ActiveModel {
