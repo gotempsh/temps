@@ -186,7 +186,14 @@ impl ExternalServiceManager {
         let txn = self.db.begin().await?;
         let replaced = async {
             for left in to_record {
-                Self::record_left_container(&txn, left.member, left.container_id, None).await?;
+                Self::record_left_container(
+                    &txn,
+                    left.member.node_id,
+                    &left.member.container_name,
+                    left.container_id,
+                    None,
+                )
+                .await?;
             }
             service_members::Entity::delete_many()
                 .filter(service_members::Column::ServiceId.eq(service_id))

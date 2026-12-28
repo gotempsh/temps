@@ -162,7 +162,14 @@ impl ExternalServiceManager {
         container_id: Option<&str>,
     ) -> Result<(), ExternalServiceError> {
         let txn = self.db.begin().await?;
-        Self::record_left_container(&txn, member, container_id, Some(member.service_id)).await?;
+        Self::record_left_container(
+            &txn,
+            member.node_id,
+            &member.container_name,
+            container_id,
+            Some(member.service_id),
+        )
+        .await?;
         service_members::Entity::delete_by_id(member.id)
             .exec(&txn)
             .await?;
@@ -170,22 +177,24 @@ impl ExternalServiceManager {
         Ok(())
     }
 
-    /// Record that the container of `member`, known as `container_id`, is left
-    /// on its worker: see [`Self::delete_member_recording_its_container`].
-    /// `service_id` is the cluster whose monitor may still list it, if any. A
-    /// member on this host gets no record.
+    /// Record that a member's container `container_name`, known as
+    /// `container_id`, is left on worker `node_id`: see
+    /// [`Self::delete_member_recording_its_container`]. `service_id` is the
+    /// cluster whose monitor may still list it, if any. A member on this host
+    /// gets no record.
     pub(super) async fn record_left_container<C: sea_orm::ConnectionTrait>(
         conn: &C,
-        member: &service_members::Model,
+        node_id: Option<i32>,
+        container_name: &str,
         container_id: Option<&str>,
         service_id: Option<i32>,
     ) -> Result<(), ExternalServiceError> {
-        let Some(node_id) = member.node_id else {
+        let Some(node_id) = node_id else {
             return Ok(());
         };
         orphaned_service_containers::Entity::insert(orphaned_service_containers::ActiveModel {
             node_id: Set(node_id),
-            container_name: Set(member.container_name.clone()),
+            container_name: Set(container_name.to_string()),
             container_id: Set(container_id.map(str::to_string)),
             service_id: Set(service_id),
             attempts: Set(0),

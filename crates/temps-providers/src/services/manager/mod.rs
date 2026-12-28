@@ -16,6 +16,7 @@ mod cluster_provisioning;
 mod cluster_restore;
 mod cluster_superuser;
 mod crud;
+mod deleted_members;
 mod env_overrides;
 mod env_vars;
 mod environment_postgres_login;

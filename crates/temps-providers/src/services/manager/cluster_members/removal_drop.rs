@@ -434,13 +434,18 @@ impl DropSteps for MemberDrop<'_> {
         .await;
         let Err(reason) = stopped else { return Ok(()) };
         // Docker and the agent answer an error for a container that is
-        // already stopped or gone, which is all that is asked for here.
+        // already stopped or gone, which is all that is asked for here. A stop
+        // by ID is only settled by one that is gone: an agent that could not
+        // look up its name put no stop on record, so an older start of a
+        // container that is merely not running could still run it.
+        let by_id = self.container != self.container_name;
         match self
             .manager
             .observe_container(self.node_id, self.container)
             .await
         {
-            MemberContainerState::NotRunning { .. } | MemberContainerState::Missing => Ok(()),
+            MemberContainerState::Missing => Ok(()),
+            MemberContainerState::NotRunning { .. } if !by_id => Ok(()),
             _ => Err(reason),
         }
     }

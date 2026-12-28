@@ -226,6 +226,82 @@ async fn provisioning_a_deleted_member_creates_nothing() {
     );
 }
 
+/// The same on a worker that cannot remove the data volume: no row holds the
+/// name, so the volume is recorded before the name goes to another member.
+#[tokio::test]
+async fn a_volume_left_of_a_member_deleted_while_it_was_created_is_recorded() {
+    use crate::services::test_worker::TestWorker;
+    use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
+
+    let worker = TestWorker::answering(|path| {
+        if path == "/agent/services" {
+            (
+                "200 OK",
+                r#"{"success":true,"data":{"container_id":"01d0","container_name":"postgres-orders-3","host_port":6073},"error":null}"#,
+            )
+        } else {
+            (
+                "200 OK",
+                r#"{"success":true,"data":{"outcome":"removed","volumes_left":"in use"},"error":null}"#,
+            )
+        }
+    })
+    .await;
+    let wrote = |rows_affected| MockExecResult {
+        last_insert_id: 0,
+        rows_affected,
+    };
+    let none = || Vec::<std::collections::BTreeMap<String, sea_orm::Value>>::new();
+    let recorded = temps_entities::orphaned_service_containers::Model {
+        id: 5,
+        node_id: 3,
+        container_name: "postgres-orders-3".to_string(),
+        container_id: None,
+        service_id: None,
+        attempts: 0,
+        last_error: None,
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+    };
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            // The step is claimed; the row is gone once the container runs.
+            .append_exec_results([wrote(1), wrote(0)])
+            .append_query_results([vec![worker.node.clone()]])
+            .append_query_results([vec![worker.settings.clone()]])
+            // The addresses in use on the node.
+            .append_query_results([none()])
+            .append_query_results([vec![worker.node.clone()]])
+            .append_query_results([vec![worker.settings.clone()]])
+            .append_query_results([vec![recorded]])
+            .into_connection(),
+    );
+    let mut plan = local_member_plan("postgres-orders-3");
+    plan.spec.node_id = Some(3);
+    let manager = Arc::new(mock_service_manager_with_db(db.clone()));
+    manager.clone().complete_add_cluster_member(8, plan).await;
+    drop(manager);
+
+    let asked = worker.asked();
+    assert_eq!(
+        asked,
+        [
+            "/agent/services",
+            "/agent/services/postgres-orders-3/containers/01d0"
+        ]
+    );
+    let log = Arc::try_unwrap(db)
+        .expect("manager released the database")
+        .into_transaction_log();
+    let last = log.last().expect("statements").statements()[0].to_string();
+    assert!(
+        last.starts_with(r#"INSERT INTO "orphaned_service_containers""#),
+        "{log:?}"
+    );
+    let gone = temps_service_protocol::removal::GONE_CONTAINER_ID;
+    assert!(last.contains("'postgres-orders-3'") && last.contains(gone));
+}
+
 /// #1385: a container that provisioning created after its member was
 /// deleted is removed together with its data volume, instead of being
 /// left running (`unless-stopped`) and crash-looping. Skips without

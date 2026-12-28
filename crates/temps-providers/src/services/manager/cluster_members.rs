@@ -1312,8 +1312,18 @@ impl ExternalServiceManager {
                     "Cluster member was deleted while its container was being created; \
                      removing the container and its volume"
                 );
-                self.discard_member_container(&plan, Some(&container_id))
+                let removed = self
+                    .discard_member_container(&plan, Some(&container_id))
                     .await;
+                if let Some(removed) = removed {
+                    self.reserve_name_of_left_volume(
+                        plan.spec.node_id,
+                        &plan.container_name,
+                        false,
+                        &removed,
+                    )
+                    .await;
+                }
                 return;
             }
             Ok(_) => {}
@@ -1493,10 +1503,10 @@ impl ExternalServiceManager {
     ) {
         // Forced only once its container is gone: a container still
         // running could otherwise keep serving while the monitor forgets it.
-        let mode = if self
+        let removed = self
             .discard_member_container(plan, Some(container_id))
-            .await
-        {
+            .await;
+        let mode = if removed.is_some_and(|removed| removed != RemovedContainer::NoLocalDaemon) {
             MonitorDrop::Force
         } else {
             MonitorDrop::Graceful
@@ -1519,18 +1529,18 @@ impl ExternalServiceManager {
 
     /// Remove the container `container_id` (and its data volume) that
     /// provisioning created for a member whose row is gone. Best effort,
-    /// logged: there is no row left to record a failure on. Whether the
-    /// container is known gone (removed, or already absent).
+    /// logged: there is no row left to record a failure on. What it left,
+    /// or `None` when it failed.
     async fn discard_member_container(
         &self,
         plan: &AddMemberPlan,
         container_id: Option<&str>,
-    ) -> bool {
+    ) -> Option<RemovedContainer> {
         let service_id = plan.service_id;
         let removed = self
             .remove_container_of_member(plan.spec.node_id, &plan.container_name, container_id)
             .await;
-        match removed {
+        match &removed {
             Ok(RemovedContainer::Gone { volumes_left }) => {
                 if let Some(volumes) = volumes_left {
                     warn!(
@@ -1540,30 +1550,24 @@ impl ExternalServiceManager {
                          is left: {volumes}"
                     );
                 }
-                true
             }
-            Ok(RemovedContainer::VolumesNotReported) => {
-                warn!(
-                    service_id,
-                    node_id = ?plan.spec.node_id,
-                    container = %plan.container_name,
-                    "Removed the container of a deleted cluster member, but its node's agent is \
-                     too old to report whether a data volume was left; update the agent"
-                );
-                true
-            }
-            Ok(RemovedContainer::NoLocalDaemon) => false,
-            Err(e) => {
-                error!(
-                    service_id,
-                    node_id = ?plan.spec.node_id,
-                    container = %plan.container_name,
-                    error = %e,
-                    "Failed to remove the container of a deleted cluster member"
-                );
-                false
-            }
+            Ok(RemovedContainer::VolumesNotReported) => warn!(
+                service_id,
+                node_id = ?plan.spec.node_id,
+                container = %plan.container_name,
+                "Removed the container of a deleted cluster member, but its node's agent is too \
+                 old to report whether a data volume was left; update the agent"
+            ),
+            Ok(RemovedContainer::NoLocalDaemon) => {}
+            Err(e) => error!(
+                service_id,
+                node_id = ?plan.spec.node_id,
+                container = %plan.container_name,
+                error = %e,
+                "Failed to remove the container of a deleted cluster member"
+            ),
         }
+        removed.ok()
     }
 
     /// Mark the member as failed and stash the error message so the UI

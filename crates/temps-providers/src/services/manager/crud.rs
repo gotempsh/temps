@@ -3,7 +3,6 @@
 
 //! Create, read, list, update and delete of managed services.
 
-use super::member_container::RemovedContainer;
 use super::persistence::PublishedHostPorts;
 use super::remote::expected_remote_container_name;
 use crate::externalsvc::postgres_cluster::DEFAULT_CLUSTER_IMAGE;
@@ -1659,77 +1658,14 @@ impl ExternalServiceManager {
                 members.len(),
                 service_id
             );
-            let mut errors = Vec::new();
-
-            for member in &members {
-                if let Some(node_id) = member.node_id {
-                    // An offline node's agent would only time out: record
-                    // the member's container as left on it instead.
-                    if let Some(lost) = lost_nodes.get(&node_id).cloned() {
-                        warn!(
-                            service_id,
-                            member_id = member.id,
-                            node_id,
-                            node_name = %lost.node_name,
-                            container = %member.container_name,
-                            "Node is offline; not removing the cluster member's container, \
-                             recording it as orphaned"
-                        );
-                        deletion.orphaned_containers.push(OrphanedServiceContainer {
-                            node_id,
-                            node_name: lost.node_name,
-                            container_name: member.container_name.clone(),
-                            legacy_container_name: None,
-                        });
-                        continue;
-                    }
-                }
-                let removed = self
-                    .remove_container_of_member(
-                        member.node_id,
-                        &member.container_name,
-                        member.container_id.as_deref(),
-                    )
-                    .await;
-                match removed {
-                    Ok(RemovedContainer::Gone { volumes_left: None }) => {}
-                    Ok(RemovedContainer::Gone {
-                        volumes_left: Some(volumes),
-                    }) => warn!(
-                        service_id,
-                        node_id = ?member.node_id,
-                        "Failed to remove the data volume of '{}': {}", member.container_name, volumes
-                    ),
-                    Ok(RemovedContainer::VolumesNotReported) => warn!(
-                        service_id,
-                        node_id = ?member.node_id,
-                        "Removed container '{}', but its node's agent is too old to report \
-                         whether a data volume was left; update the agent",
-                        member.container_name
-                    ),
-                    // There is nothing local to clean up here: that's
-                    // expected (control-plane profile), not a failure.
-                    Ok(RemovedContainer::NoLocalDaemon) => debug!(
-                        container_name = %member.container_name,
-                        "No local Docker daemon in this process; skipping local cleanup for member"
-                    ),
-                    Err(e) => {
-                        let msg = match member.node_id {
-                            Some(node_id) => format!(
-                                "Failed to remove remote container '{}' on node {}: {}",
-                                member.container_name, node_id, e
-                            ),
-                            None => format!(
-                                "Failed to remove local container '{}': {}",
-                                member.container_name, e
-                            ),
-                        };
-                        error!("{}", msg);
-                        errors.push(msg);
-                    }
-                }
-            }
-
+            let errors = self
+                .remove_containers_of_deleted_members(
+                    service_id,
+                    &members,
+                    &lost_nodes,
+                    &mut deletion,
+                )
+                .await;
             if !errors.is_empty() {
                 return Err(ExternalServiceError::DeletionFailed {
                     id: service_id,

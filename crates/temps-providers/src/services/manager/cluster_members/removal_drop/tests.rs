@@ -1487,6 +1487,60 @@ async fn a_clean_up_stops_the_container_that_was_recorded() {
     }
 }
 
+/// A worker that failed to stop a container named by its ID may have put no stop
+/// on record, so an older start could still run one that is merely not running:
+/// its drop is not forced then. One that is gone cannot run again, and a stop by
+/// name is on record before Docker is asked.
+#[tokio::test]
+async fn a_failed_stop_by_id_is_settled_only_by_a_container_that_is_gone() {
+    const FAILED: (&str, &str) = (
+        "500 Internal Server Error",
+        r#"{"success":false,"data":null,"error":"could not look up the name"}"#,
+    );
+    const EXITED: (&str, &str) = (
+        "200 OK",
+        r#"{"success":true,"data":{"container_name":"cluster-member-3","container_id":"01d0","running":false,"health":null,"state":"exited"},"error":null}"#,
+    );
+    const MISSING: (&str, &str) = (
+        "200 OK",
+        r#"{"success":true,"data":{"container_name":"cluster-member-3","container_id":null,"running":false,"health":null},"error":null}"#,
+    );
+    for (container_id, observed, settled) in [
+        (Some("01d0"), EXITED, false),
+        (Some("01d0"), MISSING, true),
+        (None, EXITED, true),
+    ] {
+        let cluster = Cluster::on_a_worker_answering(move |path| {
+            if path.contains("/stop") {
+                FAILED
+            } else {
+                observed
+            }
+        })
+        .await;
+        let orphan = orphaned_service_containers::Model {
+            id: 5,
+            node_id: 3,
+            container_name: cluster.member.container_name.clone(),
+            container_id: container_id.map(str::to_string),
+            service_id: Some(7),
+            attempts: 0,
+            last_error: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let mock = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([Vec::<service_members::Model>::new()]);
+        let mock = cluster.client_reads(cluster.client_reads(mock));
+        let manager = mock_service_manager_with_db(Arc::new(mock.into_connection()));
+        let stopped = MemberDrop::of_orphan(&manager, &cluster.service, &orphan)
+            .stop_container()
+            .await;
+        assert_eq!(stopped.is_ok(), settled, "{container_id:?}: {stopped:?}");
+        assert_eq!(cluster.worker.asked().len(), 2, "stopped, then observed");
+    }
+}
+
 /// An in-place restore releases the containers its cluster's removed members left
 /// on lost nodes: their monitor is gone, and the new one may list a restored
 /// member elsewhere under the same name. The container is removed from its node,
