@@ -644,6 +644,7 @@ impl CiDispatchService {
         let spec_bytes = serde_json::to_vec(&spec).map_err(|e| build_error(id, e.to_string()))?;
         let encrypted = self
             .encryption
+            .made_by_temps()
             .encrypt(&spec_bytes)
             .map_err(|_| build_error(id, "Cannot encrypt build specification"))?;
         tokio::fs::create_dir_all(&self.root)
@@ -655,6 +656,7 @@ impl CiDispatchService {
             .map_err(|_| build_error(id, "Cannot encode executor configuration"))?;
         let executor_encrypted = self
             .encryption
+            .made_by_temps()
             .encrypt(&config_bytes)
             .map_err(|_| build_error(id, "Cannot encrypt pinned executor configuration"))?;
         let transaction = self.db.begin().await.map_err(CiError::from)?;

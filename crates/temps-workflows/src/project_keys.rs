@@ -156,6 +156,117 @@ mod tests {
         assert!(stored.encrypted.as_ref().unwrap().starts_with("pk1:"));
     }
 
+    /// The check of the encryption key opens each of these values, so it knows
+    /// what they are sealed with besides the key.
+    #[tokio::test]
+    async fn every_payload_shows_whether_the_encryption_key_fits() {
+        let Some(env) = crate::test_support::test_environment("judged by payloads").await else {
+            return;
+        };
+        let own = crate::payload::tests::encryption();
+        let other = EncryptionService::new(&"b".repeat(64)).unwrap();
+        let codec = PayloadCodec::new(own.clone(), None);
+        let run_id = Uuid::new_v4();
+        let of_run = PayloadScope {
+            project_id: env.project_id,
+            environment_id: env.environment_id,
+            run_id,
+        };
+        let of_event = PayloadScope {
+            run_id: Uuid::nil(),
+            ..of_run
+        };
+        // The length of a name counts its bytes.
+        let (name, key) = ("bezahlt-\u{e4}", "a|b");
+        let event = PayloadField::Event {
+            name: name.to_string(),
+            key: key.to_string(),
+        };
+        env.conn
+            .execute(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "WITH run AS (INSERT INTO workflow_runs (id, project_id, environment_id, \
+                 workflow_name, status) VALUES ($1, $2, $3, 'w', 'completed') RETURNING id), \
+                 step AS (INSERT INTO workflow_steps (run_id, sequence, name, kind, status, \
+                 lease_token) SELECT id, 7, 's', 'step', 'completed', 1 FROM run) \
+                 INSERT INTO workflow_events (project_id, environment_id, name, event_key, source) \
+                 VALUES ($2, $3, $4, $5, 'api')",
+                [
+                    run_id.into(),
+                    env.project_id.into(),
+                    env.environment_id.into(),
+                    name.into(),
+                    key.into(),
+                ],
+            ))
+            .await
+            .unwrap();
+        let settings = WorkflowSettings::default();
+        let set = |table: &'static str, column: &'static str, sealed: Option<String>| {
+            env.conn.execute(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                format!("UPDATE {table} SET {column} = $1"),
+                [sealed.into()],
+            ))
+        };
+        for (table, column, scope, field) in [
+            (
+                "workflow_runs",
+                "input_encrypted",
+                of_run,
+                PayloadField::RunInput,
+            ),
+            (
+                "workflow_runs",
+                "output_encrypted",
+                of_run,
+                PayloadField::RunOutput,
+            ),
+            (
+                "workflow_runs",
+                "error_encrypted",
+                of_run,
+                PayloadField::RunError,
+            ),
+            (
+                "workflow_steps",
+                "result_encrypted",
+                of_run,
+                PayloadField::StepResult(7),
+            ),
+            (
+                "workflow_steps",
+                "error_encrypted",
+                of_run,
+                PayloadField::StepError(7),
+            ),
+            ("workflow_events", "payload_encrypted", of_event, event),
+        ] {
+            let sealed = codec
+                .seal(&scope, &field, &json!({"sample": 1}), 1, &settings)
+                .await
+                .unwrap();
+            set(table, column, sealed.encrypted).await.unwrap();
+            let judged = temps_config::try_installation_key(env.conn.as_ref(), &own).await;
+            assert_eq!(
+                judged.unwrap(),
+                temps_config::KeyEvidence::Opens,
+                "{table}.{column}"
+            );
+            let judged = temps_config::try_installation_key(env.conn.as_ref(), &other).await;
+            assert_eq!(
+                judged.unwrap(),
+                temps_config::KeyEvidence::Unclear(temps_config::Unclear {
+                    opened: 0,
+                    tried: 1,
+                    columns: vec![format!("{table}.{column}")],
+                    not_judged: Vec::new(),
+                })
+            );
+            set(table, column, None).await.unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn project_keys_survive_restart_but_not_shredding_and_legacy_payloads_still_open() {
         let Some(env) = crate::test_support::test_environment("project keys").await else {

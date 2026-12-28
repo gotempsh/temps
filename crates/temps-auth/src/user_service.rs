@@ -195,6 +195,10 @@ pub enum UserServiceError {
     #[error("MFA error: {0}")]
     Mfa(String),
 
+    /// No code can be checked against it, so trying another one does not help.
+    #[error("The stored second factor of user {user_id} cannot be read: {reason}")]
+    MfaSecretUnreadable { user_id: i32, reason: String },
+
     #[error("Invalid MFA code")]
     InvalidMfaCode,
 
@@ -334,8 +338,10 @@ impl From<crate::mfa_guard::MfaGuardError> for UserServiceError {
             crate::mfa_guard::MfaGuardError::Database { .. } => UserServiceError::Database {
                 reason: error.to_string(),
             },
-            crate::mfa_guard::MfaGuardError::InvalidSecret { .. }
-            | crate::mfa_guard::MfaGuardError::InvalidRecoveryCodes { .. } => {
+            crate::mfa_guard::MfaGuardError::InvalidSecret { user_id, reason } => {
+                UserServiceError::MfaSecretUnreadable { user_id, reason }
+            }
+            crate::mfa_guard::MfaGuardError::InvalidRecoveryCodes { .. } => {
                 UserServiceError::Mfa(error.to_string())
             }
             crate::mfa_guard::MfaGuardError::VerifierUnavailable { .. }

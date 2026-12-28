@@ -269,6 +269,20 @@ pub(crate) fn service_data_dir(
     }
 }
 
+/// The data directory a host command works with: the one that is named, then the
+/// one of the server that uses `database`, then `~/.temps`.
+pub(crate) fn data_dir(
+    named: Option<PathBuf>,
+    database: &ResolvedDatabaseUrl,
+) -> anyhow::Result<PathBuf> {
+    match named {
+        Some(dir) => Ok(dir),
+        None => service_data_dir(database)?
+            .or_else(|| dirs::home_dir().map(|home| home.join(".temps")))
+            .ok_or_else(|| anyhow::anyhow!("could not determine the Temps data directory")),
+    }
+}
+
 /// An encryption key, and for the installed server's where it was read from.
 pub(crate) struct ServerKey {
     value: String,
@@ -290,6 +304,11 @@ impl std::fmt::Debug for ServerKey {
 }
 
 impl ServerKey {
+    /// Where the key was read from, never the key.
+    pub(crate) fn origin(&self) -> &str {
+        &self.origin
+    }
+
     /// Which key was used and from which environment, never the key.
     pub(crate) fn notice(&self) -> Option<&str> {
         self.notice.as_deref()

@@ -36,6 +36,8 @@ async function encryptionKeyAction(options: { json?: boolean }): Promise<void> {
   }
   newline()
   show(key)
+  // A server of an earlier release does not say which.
+  if (key.key) keyValue('Key', key.key)
   if (key.source) keyValue('Read from', key.source)
   newline()
 }
@@ -46,15 +48,32 @@ function show(key: EncryptionKeyResponse): void {
     return
   }
   if (key.state === 'not_confirmed') {
-    info('Nothing that is stored shows yet whether this is the right encryption key')
+    info('The server has not judged its encryption key yet')
+    return
+  }
+  if (key.started_in_spite_of_the_record) {
+    warning(
+      'The server was started with --start-with-unopened-data-keys although another encryption key is on record. ' +
+        `New secrets are encrypted with the key in ${key.source ?? 'its encryption_key file'}, and the key on record ` +
+        'does not open them. Put the original key back there and restart Temps',
+    )
     return
   }
   const opened = key.secrets_tried > 0 ? `: it opened ${key.secrets_opened} of ${key.secrets_tried}` : ''
+  // It can be the right one, with a few secrets of a key lost long ago.
+  const isUnclear = key.can_be_kept && !key.refuses_secrets
   warning(
-    `The encryption key does not fit the stored secrets${opened}. ` +
-      'Nothing stored was changed. Put the original key back and restart Temps' +
-      (key.secrets_tried > 0 ? '. If it is lost, enter the secrets again' : ''),
+    (isUnclear ? 'This may not be the right encryption key' : 'The encryption key does not fit the stored secrets') +
+      `${opened}. Nothing stored was changed${key.refuses_secrets ? ', and new secrets are not saved' : ''}. ` +
+      (isUnclear ? 'If another key belongs there, put it back' : 'Put the original key back') +
+      ' and restart Temps' +
+      (key.can_be_kept
+        ? `. If ${isUnclear ? 'not' : 'it is lost'}, an instance administrator can keep this one: in the notice at ` +
+          'the top of the console, or with `temps encryption-key keep` on the server'
+        : ''),
   )
   if (key.since) keyValue('Since', key.since)
   if (key.unopened.length > 0) keyValue('Not opened', key.unopened.join(', '))
+  // Nor this.
+  if (key.not_judged?.length > 0) keyValue('Not judged', key.not_judged.join(', '))
 }
