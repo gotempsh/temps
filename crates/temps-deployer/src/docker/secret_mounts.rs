@@ -109,7 +109,9 @@ fn secret_mount_frontend_options(
         .as_ref()
         .and_then(|path| path.strip_prefix(&request.context_path).ok())
         .unwrap_or_else(|| Path::new("Dockerfile"));
-    let mut options = ImageBuildFrontendOptions::builder().dockerfile(dockerfile);
+    let mut options = ImageBuildFrontendOptions::builder()
+        .dockerfile(dockerfile)
+        .pull(request.pull_base_images);
     // The same labels as a build without secrets: ownership labels included,
     // so the orphan sweep can still recognise the image. Sorted, so the same
     // request always renders the same options.

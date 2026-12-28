@@ -17,6 +17,10 @@ use crate::service::CloudService;
 /// instance is actually using could expire.
 const ROTATION_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
+/// How long after startup the first renewal runs. Waiting a whole interval
+/// would let a server that restarts more often than that never renew.
+const FIRST_ROTATION_DELAY: Duration = Duration::from_secs(2 * 60);
+
 /// Keep the Cloud-managed `s3_sources` credential from ever going stale.
 ///
 /// Enrollment provisions it once; without this loop, a linked instance would
@@ -25,6 +29,7 @@ const ROTATION_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 /// action of theirs to point at.
 pub async fn run(service: Arc<CloudService>, mut cancel: watch::Receiver<bool>) {
     info!("Cloud backup credential rotation started");
+    let mut wait = FIRST_ROTATION_DELAY;
     loop {
         tokio::select! {
             changed = cancel.changed() => {
@@ -37,7 +42,8 @@ pub async fn run(service: Arc<CloudService>, mut cancel: watch::Receiver<bool>) 
                     return;
                 }
             }
-            _ = tokio::time::sleep(ROTATION_INTERVAL) => {
+            _ = tokio::time::sleep(wait) => {
+                wait = ROTATION_INTERVAL;
                 if !service.link().is_linked() {
                     debug!("Cloud is not linked; skipping backup credential rotation tick");
                     continue;

@@ -102,14 +102,15 @@ async fn an_admitted_replica_runs_the_image_that_was_checked_not_its_tag() {
 
 #[tokio::test]
 async fn a_refused_or_failed_check_creates_nothing() {
-    for (answer, reason) in [
+    for (answer, reason, refused) in [
         (
             Ok(ImageAdmissionDecision::Refuse {
                 reason: "not signed".to_string(),
             }),
             "not signed",
+            true,
         ),
-        (Err("the check broke"), "the check broke"),
+        (Err("the check broke"), "the check broke", false),
     ] {
         let admission = ScriptedAdmission::answering(answer);
         let deployer = Arc::new(ScriptedDeployer::default());
@@ -120,7 +121,13 @@ async fn a_refused_or_failed_check_creates_nothing() {
             .await
             .expect_err("the replica must be refused");
 
-        assert!(execution_message(error).contains(reason));
+        // Only a refusal is an answer about the image.
+        assert_eq!(
+            matches!(error, WorkflowError::ImageRefused { .. }),
+            refused,
+            "{error:?}"
+        );
+        assert!(error.detail().contains(reason));
         assert_nothing_created(&job, &deployer);
     }
 }

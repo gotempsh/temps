@@ -5009,6 +5009,7 @@ Manage notification providers (Slack, Email, Webhook, Telegram, etc.)
 - `create-webhook-provider` - Create a new Webhook notification provider
 - `update-webhook-provider` - Update a Webhook notification provider
 - `reveal-provider-config` - Reveal notification provider config
+- `account-email` - Show which email provider sends password reset and verification emails, and what is missing
 
 ### `notifications list` (alias: `ls`)
 
@@ -5082,6 +5083,8 @@ Update a notification provider
 | `--bot-token <token>` | Bot token from @BotFather (for telegram) (a secret: agents use `--bot-token-file` or `--bot-token-stdin`, never this flag) | - | No |
 | `--chat-id <id>` | Chat ID, e.g. -1001234567890 or @channelname (for telegram) | - | No |
 | `--topic-id <id>` | Forum topic ID (for telegram; empty string clears it) | - | No |
+| `--use-for-account-email` | Send password reset and email verification through this email provider (administrators only) | - | No |
+| `--no-use-for-account-email` | Stop sending account emails through this email provider (administrators only) | - | No |
 | `--json` | Output in JSON format | - | No |
 | `-y, --yes` | Skip confirmation prompts | - | No |
 | `--webhook-url-file <path>` | Read the Slack webhook URL from a file (- reads stdin) instead of --webhook-url | - | No |
@@ -5311,6 +5314,8 @@ Create a new Email notification provider
 | `--enabled` | Body field enabled | - | No |
 | `--no-enabled` | Set enabled to false | - | No |
 | `--name <value>` | Body field name [required] | - | No |
+| `--use-for-account-email` | Send password reset and email verification through this provider (administrators only) | - | No |
+| `--no-use-for-account-email` | Set use_for_account_email to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -5356,6 +5361,16 @@ Reveal notification provider config
 **Run by the person, not the agent.** It prints a credential, or a link that leads to one, which belongs in their own terminal and never in an agent session.
 
 **Usage:** `notifications reveal-provider-config <id> <field> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `notifications account-email`
+
+Show which email provider sends password reset and verification emails, and what is missing
 
 **Options:**
 
@@ -7000,6 +7015,7 @@ Manage platform settings
 - `public-ingress` - Show where third parties (webhooks, email tracking) call back into Temps, and whether it is reachable
 - `refresh-routes` - Rebuild the proxy route table now instead of waiting for the next change
 - `weekly-digest` - Generate and send the weekly digest now
+- `encryption-key` - Show whether the server runs with the encryption key its stored secrets need
 - `outbound` - List every address this server contacts and what stops it, or make the server private
 - `unenforced-rules` - List rules that are set on this server while the plugin that enforces them is not running
 - `onboarding` - Onboarding commands
@@ -7205,6 +7221,16 @@ Rebuild the proxy route table now instead of waiting for the next change
 ### `settings weekly-digest`
 
 Generate and send the weekly digest now
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `settings encryption-key`
+
+Show whether the server runs with the encryption key its stored secrets need
 
 **Options:**
 
@@ -17066,7 +17092,7 @@ Search collected logs across every project and database you can access
 - `global-capabilities` - Global log capabilities
 - `global-facets-attrs` - Global log facets attrs
 - `global-histogram` - Global log histogram
-- `ingest` - Ingest newline-delimited JSON log lines with a log ingest key
+- `ingest` - Ingest newline-delimited JSON log lines with a log ingest key. If the server fails while storing them, the lines before the failure are kept, and sending the input again stores those twice. Keep a copy of what you pipe in
 - `ingest-budget` - The ingestion budget and the containers dropping lines over it, for the warnings on the log views
 - `tail` - Live tail logs via Server-Sent Events
 - `purge` - Purge all logs for a project before a given timestamp
@@ -17480,7 +17506,7 @@ Global log histogram
 
 ### `logs ingest`
 
-Ingest newline-delimited JSON log lines with a log ingest key
+Ingest newline-delimited JSON log lines with a log ingest key. If the server fails while storing them, the lines before the failure are kept, and sending the input again stores those twice. Keep a copy of what you pipe in
 
 **Options:**
 

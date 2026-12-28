@@ -4,6 +4,7 @@
 //! `ExternalServiceManager` methods, grouped by concern. Each submodule adds
 //! an `impl ExternalServiceManager` block.
 
+mod archive_key;
 mod archive_target;
 mod backup_support;
 mod cluster_auth;
@@ -56,6 +57,7 @@ mod unwritable_primary;
 pub(crate) use health::{monitor_report_from_rows, MONITOR_NODES_QUERY};
 mod switchover;
 mod wal_health;
+mod worker_update;
 
 pub use archive_target::{ArchiveTargetTestError, ArchiveTargetTestOutcome};
 pub use cluster_dns_readiness::{ClusterDnsAction, ClusterDnsReadiness, ServiceClusterDnsStatus};

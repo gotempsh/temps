@@ -21,8 +21,8 @@ use temps_core::problemdetails::{Problem, ProblemDetails};
 use temps_core::RequestMetadata;
 use temps_providers::externalsvc::{ExternalService, ServiceType};
 use temps_providers::managed_names::{
-    enable_failure_problem, get_managed_service, ManagedContainerNameSettings, ManagedServiceKind,
-    UpdateManagedContainerName,
+    enable_failure_problem, get_managed_service, update_failure_problem,
+    ManagedContainerNameSettings, ManagedServiceKind, UpdateManagedContainerName,
 };
 use temps_providers::{CreateExternalServiceRequest, UpdateExternalServiceRequest};
 use tracing::{error, info};
@@ -801,6 +801,7 @@ pub async fn blob_enable(
         (status = 200, description = "Blob service updated", body = UpdateBlobResponse),
         (status = 401, description = "Unauthorized"),
         (status = 404, description = "Blob service not enabled"),
+        (status = 409, description = "The service runs on a worker node and the change needs a new container; nothing was changed", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -873,9 +874,7 @@ pub async fn blob_update(
         .await
         .map_err(|e| {
             error!("Failed to update Blob service: {}", e);
-            temps_core::problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("Failed to Update Blob Service")
-                .with_detail(format!("Could not update S3/Blob service: {}", e))
+            update_failure_problem(ManagedServiceKind::Blob, &e)
         })?;
 
     // Get updated docker image from service details

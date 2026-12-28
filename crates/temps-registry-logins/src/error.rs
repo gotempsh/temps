@@ -67,6 +67,12 @@ pub enum RegistryLoginError {
         source: EncryptionError,
     },
 
+    #[error(
+        "The registry login of the settings was left as it is: this server's encryption key was \
+         not seen to open what is already encrypted in the database"
+    )]
+    KeyNotRecorded,
+
     #[error("Could not {operation} the registry login in the settings: {source}")]
     Settings {
         operation: &'static str,

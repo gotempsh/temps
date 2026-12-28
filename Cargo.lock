@@ -13958,6 +13958,7 @@ version = "0.1.0-beta.69"
 dependencies = [
  "bollard",
  "bytes",
+ "flate2",
  "futures",
  "http 1.6.0",
  "http-body-util",
@@ -13971,6 +13972,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "uuid",
+ "zstd 0.14.5",
 ]
 
 [[package]]
@@ -15240,6 +15242,7 @@ dependencies = [
  "reqwest 0.12.28",
  "rustls",
  "rustls-pemfile",
+ "sea-orm 1.1.20",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -15251,6 +15254,7 @@ dependencies = [
  "temps-connector-pins",
  "temps-core",
  "temps-deployer",
+ "temps-dns",
  "temps-docker-capture",
  "temps-docker-util",
  "temps-entities",
@@ -15264,6 +15268,7 @@ dependencies = [
  "temps-sandbox-providers",
  "temps-service-protocol",
  "temps-shield",
+ "temps-test-utils",
  "temps-uptime-probe",
  "temps-vulnerability-scanner",
  "temps-wireguard",
@@ -16709,6 +16714,7 @@ dependencies = [
  "sqlx 0.8.6",
  "tempfile",
  "temps-authz",
+ "temps-config",
  "temps-core",
  "temps-entities",
  "temps-migrations",

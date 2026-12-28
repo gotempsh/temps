@@ -151,6 +151,16 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
                 .value("service_id", *service_id)
                 .build(),
         ),
+        // The settings need a new container and the service runs on a worker
+        // node: a 409 naming them, with nothing stored or stopped.
+        E::WorkerContainerFixed { service_id, .. } => Some(
+            conflict()
+                .title("Change Needs A New Container")
+                .detail(error.to_string())
+                .value("error_code", "WORKER_CONTAINER_FIXED")
+                .value("service_id", *service_id)
+                .build(),
+        ),
         // A database that belongs to the other side (a sandbox's to a
         // deployment, or the reverse) was left untouched: a 409 naming the
         // database and what to rename or remove.
@@ -160,6 +170,15 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
                 .detail(error.to_string())
                 .value("error_code", "SANDBOX_NAMESPACE_CONFLICT")
                 .value("service_id", *service_id)
+                .build(),
+        ),
+        // Nothing was made with a key that is not the installation's: a 409
+        // saying what to do.
+        E::EncryptionKeyDoesNotFit { .. } => Some(
+            conflict()
+                .title("Encryption Key Does Not Fit")
+                .detail(error.to_string())
+                .value("error_code", "ENCRYPTION_KEY_DOES_NOT_FIT")
                 .build(),
         ),
         // Archiving the service cannot be set up (an HA cluster): a 409
@@ -280,6 +299,7 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
         | E::ArchiveSourceDesynced { .. }
         | E::ParameterValidationFailed { .. }
         | E::DataSafetyRefusal { .. }
+        | E::WorkerContainerFixed { .. }
         | E::ClusterDnsUnavailable { .. }
         | E::StartFailed { .. }
         | E::ClusterRestoreFailed { .. }
@@ -306,6 +326,7 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
         | E::InvalidHealthcheck { .. }
         | E::HealthcheckUnsupported { .. }
         | E::ContinuousArchiveUnsupported { .. }
+        | E::EncryptionKeyDoesNotFit { .. }
         | E::HealthcheckDefaultConflictsWithService { .. }
         | E::ClusterMemberProvisioning { .. }
         | E::ClusterNotSettled { .. }
@@ -407,6 +428,7 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         | E::ArchiveSourceDesynced { .. }
         | E::ParameterValidationFailed { .. }
         | E::DataSafetyRefusal { .. }
+        | E::WorkerContainerFixed { .. }
         | E::StartFailed { .. }
         | E::ClusterRestoreFailed { .. }
         | E::UpgradeInProgress { .. }
@@ -426,6 +448,7 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         | E::InvalidHealthcheck { .. }
         | E::HealthcheckUnsupported { .. }
         | E::ContinuousArchiveUnsupported { .. }
+        | E::EncryptionKeyDoesNotFit { .. }
         | E::HealthcheckDefaultConflictsWithService { .. }
         | E::Engine { .. } => return None,
     };
@@ -974,7 +997,7 @@ fn refuse_assistant_supplied_secrets(
     responses(
         (status = 201, description = "Service created successfully", body = ExternalServiceInfo),
         (status = 400, description = "Invalid request"),
-        (status = 409, description = "Service name, container, or volumes are already owned by another service or an active restore"),
+        (status = 409, description = "Service name, container, or volumes are already owned by another service or an active restore, or this server's encryption key does not open the stored secrets, so the service can get no TLS certificate; nothing was created"),
         (status = 422, description = "A plugin does not allow this image for a managed service; nothing was changed", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error")
     )
@@ -1372,7 +1395,7 @@ async fn rollback_unlinked_service(
         (status = 200, description = "Service updated successfully", body = ExternalServiceInfo),
         (status = 400, description = "Invalid request"),
         (status = 404, description = "Service not found"),
-        (status = 409, description = "A major upgrade is in progress, or duplicate service names prevent safe resource control"),
+        (status = 409, description = "A major upgrade is in progress, duplicate service names prevent safe resource control, or the service runs on a worker node and the change needs a new container (then nothing was changed)"),
         (status = 422, description = "A plugin does not allow this image for a managed service; nothing was changed", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error")
     ),
@@ -5387,6 +5410,19 @@ mod tests {
         let detail = problem.body["detail"].as_str().unwrap_or_default();
         assert!(detail.contains("'orders'"), "{detail}");
         assert!(detail.contains("HA cluster"), "{detail}");
+    }
+
+    #[test]
+    fn a_service_that_can_get_no_certificate_is_a_conflict() {
+        let error = crate::services::ExternalServiceError::EncryptionKeyDoesNotFit {
+            name: "orders".to_string(),
+            reason: crate::managed_tls::ManagedTlsError::KeyDoesNotFit.to_string(),
+        };
+        let problem = external_service_problem(&error, "fallback".to_string());
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("'orders'"), "{detail}");
+        assert!(detail.contains("encryption_key file"), "{detail}");
     }
 
     #[test]

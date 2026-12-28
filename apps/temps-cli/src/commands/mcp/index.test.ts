@@ -1153,6 +1153,9 @@ test('of two accounts on one instance, the one in use is the one a key is made w
     await program.parseAsync(['mcp', 'add', 'cursor', '--url', url, '-y'], { from: 'user' })
     expect(setup).toHaveBeenCalledWith(url, 'key-of-second')
   } finally {
+    // The probe above finds no MCP server, which fails the command; left set, it
+    // would fail the whole test run.
+    process.exitCode = 0
     setup.mockRestore()
     spies.forEach((spy) => spy.mockRestore())
   }

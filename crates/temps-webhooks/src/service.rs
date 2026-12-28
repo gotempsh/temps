@@ -80,6 +80,24 @@ pub enum WebhookError {
     },
 }
 
+/// The stored signing secret of a webhook could not be used. Written into the
+/// delivery history, so it says what to do.
+#[derive(Error, Debug)]
+#[error(
+    "Not sent: the signing secret stored for webhook {webhook_id} does not open with this server's \
+     encryption key ({reason}), and an unsigned request would not show that it comes from Temps. \
+     Save a new secret for this webhook, or restore the encryption key, then run \
+     `bunx @temps-sdk/cli webhooks deliveries retry --project-id {project_id} \
+     --webhook-id {webhook_id} --delivery-id {delivery_id}`"
+)]
+struct UnreadableSecret {
+    project_id: i32,
+    webhook_id: i32,
+    /// The history row of this attempt, which a retry is asked for by.
+    delivery_id: i32,
+    reason: String,
+}
+
 /// Longest webhook URL accepted, in characters. Far above any real endpoint,
 /// and keeps one row from holding an unbounded string.
 pub const MAX_WEBHOOK_URL_CHARS: usize = 2048;
@@ -109,6 +127,10 @@ pub struct WebhookDeliveryResult {
     /// Id of the history row recording this specific attempt. `0` when the
     /// attempt could not be recorded.
     pub attempt_id: i32,
+    /// A request to the webhook's URL was made. `false` when the attempt ended
+    /// before that: it could not be recorded, the signing secret does not open,
+    /// or the URL is refused.
+    pub sent: bool,
     pub success: bool,
     pub status_code: Option<u16>,
     // SECURITY: response_body field removed to prevent data exfiltration via SSRF
@@ -118,9 +140,9 @@ pub struct WebhookDeliveryResult {
     /// The history row for this attempt as persisted (`None` when recording failed).
     pub record: Option<temps_entities::webhook_deliveries::Model>,
     /// Why the attempt is not (fully) recorded. `Some` with `attempt_id == 0`
-    /// means the history row could not be inserted and nothing was sent;
-    /// `Some` with a non-zero `attempt_id` means the request *was* sent but
-    /// its outcome could not be saved, so history still shows it as pending.
+    /// means the history row could not be inserted; `Some` with a non-zero
+    /// `attempt_id` means its outcome could not be saved, so history still
+    /// shows it as pending.
     pub recording_error: Option<String>,
 }
 
@@ -518,25 +540,6 @@ impl WebhookService {
     ) -> WebhookDeliveryResult {
         let timestamp = Utc::now().timestamp().to_string();
 
-        // Generate signature if secret is configured
-        let signature = if let Some(encrypted_secret) = &webhook.secret {
-            match self.encryption_service.decrypt(encrypted_secret) {
-                Ok(secret_bytes) => match String::from_utf8(secret_bytes) {
-                    Ok(secret) => Some(self.generate_signature(&secret, &timestamp, &payload)),
-                    Err(e) => {
-                        error!("Failed to convert secret to string: {}", e);
-                        None
-                    }
-                },
-                Err(e) => {
-                    error!("Failed to decrypt webhook secret: {}", e);
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
         // Record this attempt. A retry reuses the delivery's identity; a first
         // attempt learns its own identity from the inserted row below.
         let delivery = temps_entities::webhook_deliveries::ActiveModel {
@@ -560,6 +563,7 @@ impl WebhookService {
                     webhook_id: webhook.id,
                     delivery_id: slot.delivery_id.unwrap_or(0),
                     attempt_id: 0,
+                    sent: false,
                     success: false,
                     status_code: None,
                     error_message: Some(format!("Failed to create delivery record: {}", e)),
@@ -572,47 +576,56 @@ impl WebhookService {
         };
         let stable_delivery_id = delivery_record.stable_delivery_id();
 
-        // Build a delivery client pinned to the validated IP (SSRF/rebinding
-        // guard). A re-validation failure aborts the send and is recorded as a
-        // failed delivery rather than silently connecting to an internal target.
-        let (success, status_code, error_message) =
-            match self.delivery_client_for(&webhook.url).await {
-                Err(e) => (false, None, Some(e.to_string())),
-                Ok(http_client) => {
-                    // Send HTTP request
-                    let mut request_builder = http_client
-                        .post(&webhook.url)
-                        .header("Content-Type", "application/json");
-                    for (name, value) in delivery_headers(
-                        event_type,
-                        stable_delivery_id,
-                        slot.attempt_number,
-                        &timestamp,
-                    ) {
-                        request_builder = request_builder.header(name, value);
+        // Sign first: a webhook with a secret is never sent without a
+        // signature. Then build a delivery client pinned to the validated IP
+        // (SSRF/rebinding guard). If either fails, nothing is sent and the
+        // attempt is recorded as failed with the reason.
+        let prepared = match self.signature_for(webhook, delivery_record.id, &timestamp, &payload) {
+            Ok(signature) => self
+                .delivery_client_for(&webhook.url)
+                .await
+                .map(|http_client| (http_client, signature))
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        let sent = prepared.is_ok();
+        let (success, status_code, error_message) = match prepared {
+            Err(reason) => (false, None, Some(reason)),
+            Ok((http_client, signature)) => {
+                // Send HTTP request
+                let mut request_builder = http_client
+                    .post(&webhook.url)
+                    .header("Content-Type", "application/json");
+                for (name, value) in delivery_headers(
+                    event_type,
+                    stable_delivery_id,
+                    slot.attempt_number,
+                    &timestamp,
+                ) {
+                    request_builder = request_builder.header(name, value);
+                }
+
+                if let Some(sig) = &signature {
+                    request_builder = request_builder.header("X-Webhook-Signature", sig);
+                }
+
+                let response = request_builder.body(payload).send().await;
+
+                match response {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        // SECURITY: Do NOT store response body to prevent data exfiltration via SSRF
+                        // Response bodies could contain sensitive data from internal services
+                        let is_success = status.is_success();
+                        (is_success, Some(status.as_u16()), None)
                     }
-
-                    if let Some(sig) = &signature {
-                        request_builder = request_builder.header("X-Webhook-Signature", sig);
-                    }
-
-                    let response = request_builder.body(payload).send().await;
-
-                    match response {
-                        Ok(resp) => {
-                            let status = resp.status();
-                            // SECURITY: Do NOT store response body to prevent data exfiltration via SSRF
-                            // Response bodies could contain sensitive data from internal services
-                            let is_success = status.is_success();
-                            (is_success, Some(status.as_u16()), None)
-                        }
-                        Err(e) => {
-                            let error_msg = Self::format_webhook_error(&e, &webhook.url);
-                            (false, None, Some(error_msg))
-                        }
+                    Err(e) => {
+                        let error_msg = Self::format_webhook_error(&e, &webhook.url);
+                        (false, None, Some(error_msg))
                     }
                 }
-            };
+            }
+        };
 
         // Update delivery record with result
         let delivered_at = Utc::now();
@@ -625,8 +638,7 @@ impl WebhookService {
         delivery_update.success = Set(success);
         delivery_update.delivered_at = Set(Some(delivered_at));
 
-        // The request has been sent either way. If its outcome cannot be
-        // saved, say so rather than presenting an in-memory copy as history
+        // If the outcome of the attempt cannot be saved, say so rather than presenting an in-memory copy as history
         // that a reload would not show.
         let (record, recording_error) = match delivery_update.update(self.db.as_ref()).await {
             Ok(updated) => (Some(updated), None),
@@ -655,6 +667,7 @@ impl WebhookService {
             webhook_id: webhook.id,
             delivery_id: stable_delivery_id,
             attempt_id: delivery_record.id,
+            sent,
             success,
             status_code,
             error_message,
@@ -663,6 +676,30 @@ impl WebhookService {
             record,
             recording_error,
         }
+    }
+
+    /// The signature of a request to `webhook`, or `None` for one without a
+    /// secret.
+    fn signature_for(
+        &self,
+        webhook: &temps_entities::webhooks::Model,
+        delivery_id: i32,
+        timestamp: &str,
+        payload: &str,
+    ) -> Result<Option<String>, UnreadableSecret> {
+        let Some(stored) = &webhook.secret else {
+            return Ok(None);
+        };
+        let secret = self
+            .encryption_service
+            .decrypt_string(stored)
+            .map_err(|e| UnreadableSecret {
+                project_id: webhook.project_id,
+                webhook_id: webhook.id,
+                delivery_id,
+                reason: e.to_string(),
+            })?;
+        Ok(Some(self.generate_signature(&secret, timestamp, payload)))
     }
 
     /// Generate HMAC-SHA256 signature for webhook payload
@@ -1512,6 +1549,101 @@ mod tests {
         );
     }
 
+    /// A webhook with a secret is never sent without a signature. The attempt
+    /// is in the history as failed, with the reason.
+    #[tokio::test]
+    async fn a_webhook_whose_secret_does_not_open_is_not_sent() {
+        let (addr, received) = spawn_receiver(vec![200]).await;
+        let payload = r#"{"id":"event-1"}"#;
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![attempt_row(5, 10, None, 1, payload, false)]])
+                .append_query_results(vec![vec![attempt_row(5, 10, Some(5), 1, payload, false)]])
+                .into_connection(),
+        );
+        let service = service_with_db(db.clone());
+        let mut webhook = webhook_at(addr);
+        webhook.secret = Some(
+            temps_core::EncryptionService::new(&"1".repeat(64))
+                .unwrap()
+                .encrypt_string("signing-secret")
+                .unwrap(),
+        );
+
+        let result = service
+            .send_attempt(
+                &webhook,
+                "deployment.succeeded",
+                "event-1",
+                payload.to_string(),
+                AttemptSlot::first(),
+            )
+            .await;
+
+        assert!(!result.sent);
+        assert!(!result.success);
+        assert_eq!(result.status_code, None);
+        let reason = result.error_message.expect("a reason");
+        assert!(
+            reason.contains("signing secret stored for webhook 10 does not open"),
+            "{reason}"
+        );
+        // The console shows this but has no retry of its own.
+        let command = format!(
+            "`bunx @temps-sdk/cli webhooks deliveries retry --project-id {} --webhook-id 10 \
+             --delivery-id 5`",
+            webhook.project_id
+        );
+        assert!(reason.contains(&command), "{reason}");
+        assert!(!received.is_finished(), "nothing was sent");
+        received.abort();
+
+        drop(service);
+        let log = Arc::try_unwrap(db).unwrap().into_transaction_log();
+        let sql = statements(&log);
+        assert_eq!(sql.len(), 2, "insert + result update: {sql:?}");
+        let recorded = format!("{:?}", log[1].statements()[0].values);
+        assert!(recorded.contains("does not open"), "{recorded}");
+        assert!(recorded.contains("Bool(Some(false))"), "{recorded}");
+    }
+
+    /// With a secret that opens the request is signed; without one it goes out
+    /// unsigned, as the webhook was set up.
+    #[tokio::test]
+    async fn only_a_webhook_without_a_secret_is_sent_unsigned() {
+        for secret in [Some("signing-secret"), None] {
+            let (addr, received) = spawn_receiver(vec![200]).await;
+            let payload = r#"{"id":"event-1"}"#;
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results(vec![vec![attempt_row(5, 10, None, 1, payload, false)]])
+                    .append_query_results(vec![vec![attempt_row(5, 10, Some(5), 1, payload, true)]])
+                    .into_connection(),
+            );
+            let service = service_with_db(db);
+            let mut webhook = webhook_at(addr);
+            webhook.secret =
+                secret.map(|value| service.encryption_service.encrypt_string(value).unwrap());
+
+            let result = service
+                .send_attempt(
+                    &webhook,
+                    "deployment.succeeded",
+                    "event-1",
+                    payload.to_string(),
+                    AttemptSlot::first(),
+                )
+                .await;
+
+            assert!(result.success, "{result:?}");
+            let headers = &received.await.unwrap()[0].headers;
+            let expected = secret.map(|value| {
+                service.generate_signature(value, &headers["x-webhook-timestamp"], payload)
+            });
+            assert_eq!(headers.get("x-webhook-signature"), expected.as_ref());
+        }
+    }
+
     #[tokio::test]
     async fn manual_retry_is_the_next_attempt_of_the_same_delivery() {
         let (addr, received) = spawn_receiver(vec![200]).await;
@@ -1602,10 +1734,8 @@ mod tests {
             result.record.is_none(),
             "an unsaved copy must not be returned"
         );
-        assert_ne!(
-            result.attempt_id, 0,
-            "the attempt row exists, so it was sent"
-        );
+        assert_ne!(result.attempt_id, 0, "the attempt row exists");
+        assert!(result.sent);
         let reason = result.recording_error.expect("recording failure reported");
         assert!(reason.contains("database went away"), "{reason}");
     }

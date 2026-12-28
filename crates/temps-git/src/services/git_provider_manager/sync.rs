@@ -391,13 +391,8 @@ impl GitProviderManager {
                 })?;
                 let expires_at = expires_at.with_timezone(&chrono::Utc);
 
-                self.update_connection_tokens(
-                    &connection,
-                    access.token.clone(),
-                    None,
-                    Some(expires_at),
-                )
-                .await?;
+                self.store_installation_token(&connection, access.token.clone(), expires_at)
+                    .await?;
             }
 
             access.token

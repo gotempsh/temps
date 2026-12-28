@@ -274,6 +274,10 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
         &["dismiss_unenforced_rule"],
     ),
     (
+        "names the file the encryption key is read from; the console banner, the CLI and `temps doctor` tell the operator what to do",
+        &["get_encryption_key"],
+    ),
+    (
         "the first-run record is the operator's own progress through the welcome flow, which the console writes",
         &["update_onboarding"],
     ),

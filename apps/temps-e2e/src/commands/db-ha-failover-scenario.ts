@@ -36,14 +36,14 @@
  *      redeploy is needed across a failover
  *   5. write 5 real rows through `/probe`, confirming the app is genuinely
  *      writing to the elected primary
- *   6. `docker stop` the primary's container -- a real, ungraceful-from-the-
- *      cluster's-perspective outage, not an API call. (`docker stop`, not
- *      `kill`: every cluster member's `HostConfig.RestartPolicy` is
- *      `unless-stopped`, so the Docker daemon itself would silently
- *      resurrect a `kill`ed container in place before pg_auto_failover's
- *      monitor ever declares it unhealthy, masking whether real failover
- *      happened at all. `docker stop` is the one signal Docker treats as an
- *      explicit stop and won't auto-restart.)
+ *   6. cut the primary's container off its Docker networks -- what the loss
+ *      of its host looks like to the rest of the cluster. Not `docker stop`
+ *      or `docker kill`: Docker restarts a killed member, and Temps starts a
+ *      stopped one again within one health check (`member_watch.rs`), so
+ *      the primary may be back before the monitor gives up on it. That is a
+ *      correct recovery without a failover, and this scenario has to see a
+ *      failover. A container that is cut off still runs, so nothing
+ *      restarts it.
  *   7. poll cluster-health until a DIFFERENT node reports a writable-primary
  *      state -- proves the monitor actually promoted the surviving replica,
  *      not just that the old primary's row went stale
@@ -63,8 +63,8 @@
  *      count) -- the write actually landed, not just that the HTTP call
  *      returned 200
  *  10. teardown (deployment, project, service -- `delete_service` removes
- *      cluster containers by name regardless of running state, so the
- *      stopped ex-primary is cleaned up too) unless `--keep`
+ *      cluster containers by name whatever their state, so the ex-primary
+ *      is cleaned up too) unless `--keep`
  *
  * Real platform bug found and fixed while building this (see
  * `PgAutoFailoverState::is_primary()` in
@@ -107,7 +107,7 @@ import {
   makeRunId,
   sleep,
   pollUntil,
-  runDockerContainerCommand,
+  cutContainerOffNetwork,
   dockerContainerStatus,
 } from '../lib/flows.ts'
 import { buildHaProbeImage, PROBE_APP_HEALTH_PATH } from '../lib/probe-app.ts'
@@ -141,7 +141,9 @@ interface DbHaFailoverScenarioResult {
 }
 
 async function hitProbe(url: string, headers: Record<string, string>): Promise<number> {
-  const res = await fetch(`${url.replace(/\/+$/, '')}/probe`, { headers })
+  // Bounded, so that a request stuck on a connection to the node that was cut
+  // off is given up and tried again.
+  const res = await fetch(`${url.replace(/\/+$/, '')}/probe`, { headers, signal: AbortSignal.timeout(15_000) })
   if (res.status !== 200) throw new Error(`GET /probe returned HTTP ${res.status}`)
   const body = (await res.json()) as { count: number }
   return body.count
@@ -369,14 +371,14 @@ export async function dbHaFailoverScenarioCommand(opts: DbHaFailoverScenarioOpti
     })
     log(`  pre-failover count=${preFailoverCount}`)
 
-    await step(`docker stop the primary container (${originalPrimary}) -- simulates a real outage`, async () => {
-      const res = await runDockerContainerCommand('stop', originalPrimary!)
-      if (res.code !== 0) {
-        throw new Error(`docker stop ${originalPrimary} failed (exit ${res.code}): ${res.stderr.trim()}`)
-      }
+    await step(`cut the primary container (${originalPrimary}) off its networks -- simulates losing its host`, async () => {
+      await cutContainerOffNetwork(originalPrimary!)
       const status = await dockerContainerStatus(originalPrimary!)
-      if (status === 'running') {
-        throw new Error(`docker stop ${originalPrimary} returned 0 but container still reports status="running"`)
+      if (status !== 'running') {
+        throw new Error(
+          `container ${originalPrimary} reports status="${status}" after it was cut off, expected "running": ` +
+            `a member that is not running is started again, which can end the outage without a failover`,
+        )
       }
     })
 
@@ -451,8 +453,8 @@ export async function dbHaFailoverScenarioCommand(opts: DbHaFailoverScenarioOpti
         // primary state. Verified live that it doesn't -- `reported_state`
         // is the monitor's last-heard-from value for that node
         // (`ClusterMemberHealth.reported_state`'s own doc comment: "Doesn't
-        // change when the node stops phoning home"), and a `docker stop`ped
-        // node can't un-report itself. The monitor has nothing further to
+        // change when the node stops phoning home"), and a node that is cut
+        // off can't un-report itself. The monitor has nothing further to
         // do with a dead node's OWN row once it has promoted the survivor,
         // so it can legitimately sit at a stale `primary` indefinitely.
         // `ServiceMemberInfo` (unlike `ClusterMemberHealth`) carries no
@@ -475,7 +477,7 @@ export async function dbHaFailoverScenarioCommand(opts: DbHaFailoverScenarioOpti
           try {
             postFailoverCount = await hitProbe(target.url, target.headers)
             writesRecoveredMs = performance.now() - recoveryStart
-            log(`    ...write recovered, count=${postFailoverCount} (${(writesRecoveredMs / 1000).toFixed(1)}s after stop)`)
+            log(`    ...write recovered, count=${postFailoverCount} (${(writesRecoveredMs / 1000).toFixed(1)}s after the promotion)`)
             return
           } catch (e) {
             lastErr = e as Error
@@ -484,7 +486,7 @@ export async function dbHaFailoverScenarioCommand(opts: DbHaFailoverScenarioOpti
           }
         }
         throw new Error(
-          `writes did not recover within ${Math.round(failoverTimeoutMs / 1000)}s of stopping the primary ` +
+          `writes did not recover within ${Math.round(failoverTimeoutMs / 1000)}s of the promotion ` +
             `(last error: ${lastErr?.message})`,
         )
       },

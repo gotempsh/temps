@@ -71,6 +71,17 @@ pub enum ProjectGroupError {
         key: String,
     },
 
+    #[error(
+        "The stored value of variable '{key}' of project group {group_id} cannot be read: \
+         {reason}. Enter it again, or start the server with the encryption key it was encrypted \
+         with"
+    )]
+    ValueUnreadable {
+        group_id: i32,
+        key: String,
+        reason: String,
+    },
+
     #[error("Could not encrypt or decrypt variable '{key}' of project group {group_id}: {reason}")]
     Encryption {
         group_id: i32,
@@ -405,6 +416,10 @@ impl From<ProjectGroupError> for Problem {
                     .with_detail(error.to_string())
             }
 
+            ProjectGroupError::ValueUnreadable { .. } => problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Stored Value Cannot Be Read")
+                .with_detail(error.to_string()),
+
             ProjectGroupError::Encryption { .. } | ProjectGroupError::Internal { .. } => {
                 tracing::error!(error = %error, "project groups: internal failure");
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
@@ -418,6 +433,21 @@ impl From<ProjectGroupError> for Problem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_value_the_key_does_not_open_is_a_conflict_that_says_what_to_do() {
+        let problem = Problem::from(ProjectGroupError::ValueUnreadable {
+            group_id: 7,
+            key: "API_TOKEN".to_string(),
+            reason: "the key does not open it".to_string(),
+        });
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        let body = serde_json::to_string(&problem.body).unwrap();
+        assert!(
+            body.contains("API_TOKEN") && body.contains("Enter it again"),
+            "{body}"
+        );
+    }
 
     #[test]
     fn unauthorized_followers_are_a_conflict_that_counts_but_does_not_name_them() {

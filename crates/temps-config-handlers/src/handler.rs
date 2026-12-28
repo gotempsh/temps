@@ -2150,6 +2150,12 @@ fn cluster_ca_problem(error: temps_config::cluster_ca::ClusterCaError, token: &s
             return refused;
         }
     }
+    if let temps_config::cluster_ca::ClusterCaError::KeyDoubted = &error {
+        return ErrorBuilder::new(StatusCode::CONFLICT)
+            .title("Encryption Key Does Not Fit")
+            .detail(format!("The {token} was not created. {error}."))
+            .build();
+    }
     error!(%error, "Failed to initialize the cluster CA before creating the {token}");
     ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)
         .title("Cluster CA Initialization Failed")
@@ -2170,6 +2176,7 @@ fn cluster_ca_problem(error: temps_config::cluster_ca::ClusterCaError, token: &s
         (status = 200, description = "Enrollment token minted", body = MintEnrollmentTokenResponse),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions"),
+        (status = 409, description = "The server's encryption key does not fit the stored secrets, or the settings change it needs was refused; no token was created"),
         (status = 428, description = "This installation asks for the second factor before a machine can be let in; nothing was created"),
         (status = 500, description = "Internal server error")
     ),
@@ -5129,6 +5136,7 @@ impl AuditOperation for JoinTokenRevokedAudit {
         (status = 200, description = "Join token generated", body = GenerateJoinTokenResponse),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions"),
+        (status = 409, description = "The server's encryption key does not fit the stored secrets, or the settings change it needs was refused; no token was created"),
         (status = 428, description = "This installation asks for the second factor before a machine can be let in; nothing was created"),
         (status = 500, description = "Internal server error")
     ),
@@ -6153,6 +6161,12 @@ pub(crate) mod tests {
         let problem = cluster_ca_problem(refused, "join token");
         assert_eq!(problem.status_code, StatusCode::CONFLICT);
         assert_eq!(problem.body["detail"], "Not on this instance.");
+
+        let problem = cluster_ca_problem(ClusterCaError::KeyDoubted, "join token");
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        assert!(problem.body["detail"]
+            .to_string()
+            .contains("original encryption_key file"));
 
         let failed = ClusterCaError::Pki("10.0.0.1 is unreachable".to_string());
         let problem = cluster_ca_problem(failed, "join token");

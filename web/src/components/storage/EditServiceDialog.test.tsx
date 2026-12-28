@@ -67,3 +67,62 @@ test('an unsaved edit never carries over to another service', async () => {
     ).toBe('300')
   )
 })
+
+function openEditor(
+  target: ExternalServiceInfo,
+  properties: Record<string, object>,
+  currentParameters: Record<string, string>
+) {
+  mockApi({
+    [`GET /external-services/types/${target.service_type}/parameters`]: () =>
+      jsonResponse({ properties }),
+  })
+  render(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      <EditServiceDialog
+        open
+        onOpenChange={() => {}}
+        service={target}
+        currentParameters={currentParameters}
+        onSuccess={() => {}}
+      />
+    </QueryClientProvider>
+  )
+}
+const text = { type: 'string' }
+const env = { type: 'object', additionalProperties: { type: 'string' } }
+
+test('a service on a worker node offers only settings that keep its container', async () => {
+  openEditor(
+    { ...service(3, 'orders-db'), node_id: 4 },
+    { port: text, docker_image: text, ssl_mode: text, env },
+    { port: '5432', docker_image: 'postgres:18', ssl_mode: 'disable' }
+  )
+  await screen.findByLabelText('ssl_mode')
+  expect(screen.queryByLabelText('port')).toBeNull()
+  expect(screen.queryByText('docker_image')).toBeNull()
+  expect(screen.getByText(/runs on a worker node, where Temps/)).toBeTruthy()
+  expect(
+    (
+      screen.getByLabelText(
+        'Container environment overrides'
+      ) as HTMLTextAreaElement
+    ).disabled
+  ).toBe(true)
+  expect(screen.getByRole('button', { name: 'Save' })).toBeTruthy()
+})
+
+test('nothing can be saved for a worker service without such settings', async () => {
+  openEditor(
+    { ...service(5, 'cache'), service_type: 'redis', node_id: 4 },
+    { port: text, docker_image: text },
+    { port: '6379', docker_image: 'redis:7' }
+  )
+  await screen.findByText(/runs on a worker node, where Temps/)
+  expect(screen.queryByRole('button', { name: 'Save' })).toBeNull()
+  expect(screen.queryByLabelText('port')).toBeNull()
+})
