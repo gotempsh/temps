@@ -189,7 +189,10 @@ export function environmentReachLabel(
 ): string | null {
   const best = widestExtent(addresses)
   const label = extentLabel(best, onServer)
-  if (best !== 'internet' && addresses.some((address) => address.lost_internet_at))
+  const lost = addresses.some((address) => address.lost_internet_at)
+  if (lost && best === 'internet')
+    return `${label}, but one of its addresses is no longer open from the internet`
+  if (lost)
     return label
       ? `Not reachable from the internet any more. ${label}`
       : 'Not reachable from the internet any more'
