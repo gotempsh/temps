@@ -162,12 +162,15 @@ reason, where it was `unknown` for lack of a check.
   is not recorded: it raises nothing and is no outage on a status page.
 - **The check cannot be aimed.** It asks only for hostnames already attached
   to the environment, connects only to this server's own loopback, private and
-  CGNAT addresses, with the name pinned to the address that was judged. The
-  ports are a fixed list: the ones Temps serves, the external URL's, which an
+  CGNAT addresses, with the name pinned to the address that was judged. What
+  the edge target and the external URL resolve to counts as this server's own:
+  behind a NAT or in a container its interfaces do not list that address. An
+  administrator sets both, and when one names a load balancer in front of this
+  server, that is the machine asked, as a visitor would. The ports are a fixed list: the ones Temps serves, the external URL's, which an
   administrator set, and 80 and 443. It sends `HEAD`, follows no redirect (one
   to HTTPS on the same host only defers to that URL when it is on the list),
-  and reports a fixed reason, never what answered. A project member learns
-  nothing about other machines.
+  and reports a fixed reason, never what answered. A project member cannot
+  point it at a machine an administrator did not name.
 - **The check only looks.** It is not activity, so it does not keep an
   on-demand environment awake, and it does not wake one that is asleep: the
   proxy answers the signed probe `asleep`, and the last answer stands.

@@ -292,10 +292,17 @@ pub(crate) fn seen(addresses: &[AddressReachability], deployed: bool) -> BTreeMa
                     extent: a.reach_extent(),
                 },
                 ReachState::NotReachable if a.nothing_set_up && !deployed => return None,
-                _ if a.private_dns.is_some() || a.reach_extent().is_some() => Seen::Inside {
-                    opens: a.reach_extent().is_some(),
-                    reason: a.reason.clone(),
-                },
+                // `internal` too when that check failed or did not run: a
+                // name at loopback has no private network to say it by.
+                _ if a.private_dns.is_some()
+                    || a.reach_extent().is_some()
+                    || a.internal.is_some() =>
+                {
+                    Seen::Inside {
+                        opens: a.reach_extent().is_some(),
+                        reason: a.reason.clone(),
+                    }
+                }
                 ReachState::NotReachable if a.nothing_set_up => Seen::NothingSetUp {
                     reason: a.reason.clone(),
                 },

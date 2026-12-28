@@ -83,6 +83,20 @@ fn opens_on_this_computer(name: &str) -> AddressReachability {
     local
 }
 
+/// A custom hostname at the server's own loopback, where it does not open or
+/// was not asked.
+fn silent_on_this_computer(name: &str, state: InternalState) -> AddressReachability {
+    let mut local = broken(name);
+    local.internal = Some(InternalReach {
+        state,
+        extent: Some(ReachExtent::ThisComputer),
+        url: None,
+        reason: String::new(),
+        action: None,
+    });
+    local
+}
+
 fn scope() -> TransitionScope {
     TransitionScope {
         project_id: 3,
@@ -475,6 +489,8 @@ fn an_address_that_was_only_ever_internal_is_not_recorded() {
         inside("a.example.com", true),
         inside("a.example.com", false),
         opens_on_this_computer("a.localho.st"),
+        silent_on_this_computer("a.example.com", InternalState::NotReachable),
+        silent_on_this_computer("a.example.com", InternalState::NotChecked),
     ] {
         let plan = plan(&BTreeMap::new(), &judged(&[address]), |_| true);
         assert!(plan.changes.is_empty());
@@ -486,9 +502,13 @@ fn an_address_that_was_only_ever_internal_is_not_recorded() {
 /// are locked out, so it is a break even while it opens on the network.
 #[test]
 fn a_public_address_moved_inside_breaks_even_while_it_opens_there() {
-    for opens in [true, false] {
+    for moved in [
+        inside("a.example.com", true),
+        inside("a.example.com", false),
+        silent_on_this_computer("a.example.com", InternalState::NotReachable),
+    ] {
         let before = recorded(&[("a.example.com", None, true)]);
-        let judgment = judged(&[inside("a.example.com", opens)]);
+        let judgment = judged(&[moved]);
         let first = plan(&before, &judgment, |_| false);
         assert!(first.changes.is_empty(), "a break is confirmed first");
         assert_eq!(first.unconfirmed, vec!["a.example.com".to_string()]);
