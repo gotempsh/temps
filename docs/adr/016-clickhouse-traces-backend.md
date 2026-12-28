@@ -281,15 +281,17 @@ old logs are gone after one retention period anyway.
 
 - **Pages** merge the two stores in one order. A first page that is full of rows
   newer than anything in PostgreSQL does not read PostgreSQL. A deeper page first
-  walks the sort keys of both stores, in bounded memory, to find how many rows
-  each store contributes before it.
+  walks the sort keys of both stores, in bounded memory. That names the
+  ClickHouse rows of the page, so logs that arrive meanwhile do not shift it.
 - **Counts** are summed and **outbound connections** are merged by destination.
   No log is in both stores, so nothing is counted twice.
 - **The end** is detected: once PostgreSQL holds no log, this process never asks
   it again. The time range it holds is cached for ten minutes.
 
 Turning ClickHouse off again hides what it stored, for logs as for spans and
-metrics. Turning it on again shows both.
+metrics. Turning it on again shows both. An identified record that a sender
+repeats across that moment is stored in PostgreSQL again, which does not look in
+ClickHouse, and is then in both.
 
 ### No record twice, no record dropped
 
@@ -318,7 +320,9 @@ For the hour after the switch a sender can repeat a record that PostgreSQL
 stored. Until the last receipt written before the switch has expired, identified
 records are looked up there, read-only, and skipped if present.
 
-A ClickHouse insert that fails is reported to the sender even for plain OTLP.
+A ClickHouse insert that fails is reported to the sender even for plain OTLP,
+and the batch is not archived to S3, where every repeat would add a copy. The
+connections the platform records are, because nobody repeats them.
 PostgreSQL ingest drops such a batch after its own retries and answers success;
 that is not extended to a store an operator may be restarting.
 
@@ -329,8 +333,15 @@ that is not extended to a store an operator may be restarting.
 - **The release list** read spans, metrics and logs from PostgreSQL only, and so
   missed every release seen only in ClickHouse spans or metrics. It now asks
   `OtelStorage::release_signals`, and adds the result to errors, feedback and
-  check-ins, which are always in PostgreSQL.
+  check-ins, which are always in PostgreSQL. Spans and metric points from before
+  the switch are counted in PostgreSQL for as long as it holds any. A span that
+  `temps backfill clickhouse` copied is in both, and its copy is recognised by
+  `_version`, which the backfill sets to the span's own start: it is left out
+  until PostgreSQL no longer covers that time.
 - **Deleting a project** removes no OTel rows on either backend; retention does.
+  Until then instance administrators can read them by project ID.
+- **Shortening `otel_logs_days`** applies to rows received afterwards, as for
+  spans and metrics. The settings page says so.
 
 ## Open questions (resolve during Phase 0/1)
 

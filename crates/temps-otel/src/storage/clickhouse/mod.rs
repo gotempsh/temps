@@ -342,6 +342,7 @@ pub struct ChSpanRow {
     /// Set to the current Unix millisecond timestamp at ingest time so that
     /// OTLP retries of the same span converge to one canonical row via
     /// ReplacingMergeTree (highest _version wins).
+    /// A row copied from PostgreSQL has [`Self::copied_version`] instead.
     pub _version: u64,
 
     // ── Retention ───────────────────────────────────────────────────────────
@@ -404,6 +405,14 @@ impl From<&SpanRecord> for ChSpanRow {
 }
 
 impl ChSpanRow {
+    /// The `_version` of a row that `temps backfill clickhouse` copies from
+    /// PostgreSQL: its own start, so that copying it again changes nothing and
+    /// a row that ingest wrote wins. Ingest stamps the time of arrival, so
+    /// this also tells a copy from a span that is only here.
+    pub fn copied_version(start_time_millis: i64) -> u64 {
+        start_time_millis as u64
+    }
+
     /// Build a [`ChSpanRow`] from a [`SpanRecord`], populating facet slot
     /// columns from a pre-inverted `slot -> key` lookup.
     ///

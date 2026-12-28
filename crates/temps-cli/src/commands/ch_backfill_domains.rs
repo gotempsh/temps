@@ -723,7 +723,8 @@ mod traces {
             facet_attr_19: None,
             facet_attr_20: None,
             // Source start_time ms as the dedup version — stable across re-runs.
-            _version: r.start_time.timestamp_millis() as u64,
+            // It also tells the release list which rows are copies.
+            _version: ChSpanRow::copied_version(r.start_time.timestamp_millis()),
             retention_days: temps_core::RetentionTable::Spans.default_days(),
         }
     }

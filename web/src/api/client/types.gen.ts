@@ -117314,6 +117314,10 @@ export type ListTelemetryReleasesErrors = {
      * Project and telemetry permissions required
      */
     403: unknown;
+    /**
+     * The store of spans, metrics and logs cannot be read right now
+     */
+    503: unknown;
 };
 
 export type ListTelemetryReleasesResponses = {

@@ -39,7 +39,7 @@ pub struct ReleaseQuery {
     pub page_size: Option<u64>,
 }
 
-#[utoipa::path(get,path="/projects/{project_id}/telemetry-releases",params(("project_id"=i32,Path),ReleaseQuery),responses((status=200,body=TelemetryReleasePage),(status=400,description="Invalid release query"),(status=401,description="Authentication required"),(status=403,description="Project and telemetry permissions required")),tag="releases")]
+#[utoipa::path(get,path="/projects/{project_id}/telemetry-releases",params(("project_id"=i32,Path),ReleaseQuery),responses((status=200,body=TelemetryReleasePage),(status=400,description="Invalid release query"),(status=401,description="Authentication required"),(status=403,description="Project and telemetry permissions required"),(status=503,description="The store of spans, metrics and logs cannot be read right now")),tag="releases")]
 pub async fn list_telemetry_releases(
     State(state): State<Arc<ReleaseState>>,
     RequireAuth(auth): RequireAuth,

@@ -215916,6 +215916,9 @@
           },
           "403": {
             "description": "Project and telemetry permissions required"
+          },
+          "503": {
+            "description": "The store of spans, metrics and logs cannot be read right now"
           }
         },
         "tags": [

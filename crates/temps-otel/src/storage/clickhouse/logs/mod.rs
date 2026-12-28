@@ -28,7 +28,9 @@
 //!
 //! For the hour after ClickHouse is turned on, a sender may repeat a record
 //! that PostgreSQL stored. Its receipt is still there, and is checked
-//! ([`LegacyLogs`]).
+//! ([`LegacyLogs`]). The other direction is not covered: PostgreSQL alone does
+//! not look in ClickHouse, so a record repeated just after ClickHouse is turned
+//! off is stored there again, and shown twice once both are read.
 
 mod filter;
 mod legacy;
@@ -132,9 +134,19 @@ struct LogRow {
     workload_id: Option<i64>,
 }
 
+/// The table's sort key, which names one record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LogRowId {
+    project_id: i32,
+    timestamp: i64,
+    record_id: u128,
+}
+
 #[derive(::clickhouse::Row, Deserialize)]
 struct LogKeyRow {
+    project_id: i32,
     timestamp: i64,
+    record_id: u128,
     order_time: Option<String>,
     order_seq: Option<String>,
 }
@@ -451,24 +463,60 @@ impl ClickHouseOtelStorage {
         Ok(rows.into_iter().map(LogRecord::from).collect())
     }
 
-    /// The order keys of the first `limit` rows, in page order.
+    /// The rows `ids`, in page order.
+    async fn log_rows(&self, ids: &[LogRowId]) -> StorageResult<Vec<LogRecord>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT {LOG_COLUMNS} FROM log_events \
+             WHERE (project_id, timestamp, record_id) IN (\
+                 SELECT toInt32(id.1), fromUnixTimestamp64Micro(toInt64(id.2), 'UTC'), \
+                        toUInt128(id.3) \
+                 FROM (SELECT arrayJoin(arrayZip(?, ?, ?)) AS id)) \
+             {PAGE_ORDER_SQL}"
+        );
+        let projects: Vec<i32> = ids.iter().map(|id| id.project_id).collect();
+        let timestamps: Vec<i64> = ids.iter().map(|id| id.timestamp).collect();
+        let records: Vec<String> = ids.iter().map(|id| id.record_id.to_string()).collect();
+        let rows = self
+            .read
+            .query(&sql)
+            .bind(projects)
+            .bind(timestamps)
+            .bind(records)
+            .fetch_all::<LogRow>()
+            .await
+            .map_err(|error| ch_query_err("query_logs (rows of the page)", error))?;
+        Ok(rows.into_iter().map(LogRecord::from).collect())
+    }
+
+    /// The order keys and ids of the first `limit` rows, in page order.
     fn log_keys(
         &self,
         filter: &LogFilterSql,
         limit: u64,
-    ) -> StorageResult<RowStream<'static, LogOrderKey>> {
+    ) -> StorageResult<RowStream<'static, (LogOrderKey, LogRowId)>> {
         let sql = format!(
-            "SELECT timestamp, order_time, order_seq FROM log_events WHERE {} \
+            "SELECT project_id, timestamp, record_id, order_time, order_seq FROM log_events WHERE {} \
              {PAGE_ORDER_SQL} LIMIT ?",
             filter.sql
         );
         stream_rows::<LogKeyRow, _>(
             "query_logs (page position)",
             bind_all(self.read.query(&sql), filter.binds.clone()).bind(limit),
-            |row| LogOrderKey {
-                timestamp_micros: row.timestamp,
-                sentry_time: row.order_time,
-                sentry_sequence: row.order_seq,
+            |row| {
+                let id = LogRowId {
+                    project_id: row.project_id,
+                    timestamp: row.timestamp,
+                    record_id: row.record_id,
+                };
+                let key = LogOrderKey {
+                    timestamp_micros: row.timestamp,
+                    sentry_time: row.order_time,
+                    sentry_sequence: row.order_seq,
+                };
+                (key, id)
             },
         )
     }
@@ -513,7 +561,7 @@ impl ClickHouseOtelStorage {
                 .inner
                 .split_log_page(&query, keys, offset, limit)
                 .await?;
-            let new = self.log_page(&filter, split.new_limit, split.new_offset);
+            let new = self.log_rows(&split.new_rows);
             let old = async {
                 match split.old_limit {
                     0 => Ok(Vec::new()),

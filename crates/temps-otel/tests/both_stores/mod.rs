@@ -47,6 +47,11 @@ impl Stores {
         let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
             Ok(test_db) => test_db,
             Err(error) => {
+                let error = format!("{error:#}");
+                assert!(
+                    temps_test_utils::is_container_runtime_unavailable(&error),
+                    "TimescaleDB did not start: {error}"
+                );
                 eprintln!("Skipping: no TimescaleDB for the test ({error})");
                 return None;
             }
@@ -267,13 +272,17 @@ async fn bodies(storage: &dyn OtelStorage, query: LogQuery) -> Vec<String> {
 
 /// Numbers at the edge of what PostgreSQL's `numeric` holds, and spellings a
 /// parser may miss. ClickHouse must read the text the same way.
-const EDGE_NUMBERS: [&str; 18] = [
+const EDGE_NUMBERS: [&str; 22] = [
     "1e131071",
     "1e131072",
     "-1e131071",
     "1e-16383",
     "1e-16384",
     "0e999999999",
+    "0e1000000000",
+    "0e1073741823",
+    "0e1073741824",
+    "0e9999999999",
     "0e-16384",
     "1e00000000000000000002",
     "1e99999999999999999999",

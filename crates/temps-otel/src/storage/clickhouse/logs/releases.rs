@@ -4,17 +4,24 @@
 //! The ClickHouse half of the release list: how many logs, spans and metric
 //! points each release sent. The other signals are in PostgreSQL, which adds
 //! them all up (`ReleaseService` in `temps-error-tracking`).
+//!
+//! PostgreSQL may also hold spans, metric points and logs from before
+//! ClickHouse was turned on, and counts those itself. Only spans can be in
+//! both: `temps backfill clickhouse` copies them. A copy is left out here for
+//! as long as PostgreSQL has the span, and counted once it is the only one.
 
 use serde::Deserialize;
 
 use super::super::{bind_all, ch_query_err, ChBind, ClickHouseOtelStorage};
 use super::{from_micros, with_final_settings};
 use crate::storage::StorageResult;
-use crate::types::{ReleaseSignalQuery, ReleaseSignals, StoredReleaseSignals};
+use crate::types::{ReleaseSignalQuery, ReleaseSignals, SignalsInPostgres, StoredReleaseSignals};
+use crate::OtelError;
 
-/// Releases returned, the most recently seen first. They are bound into one
-/// PostgreSQL statement, and a page of the list never reaches this deep.
-const MAX_RELEASES: u64 = 10_000;
+/// Releases added up at most: they are held in memory and bound into one
+/// PostgreSQL statement. A query with more is refused, because leaving some
+/// out would make the counts and the total wrong.
+const MAX_RELEASES: usize = 10_000;
 
 const MAX_EXECUTION_SECS: &str = "10";
 
@@ -30,6 +37,13 @@ struct ReleaseRow {
     example_log_trace_id: Option<String>,
     example_metric_name: Option<String>,
 }
+
+/// Spans, without the copies of the ones PostgreSQL still has: a copy
+/// ([`ChSpanRow::copied_version`]) that starts between its oldest and newest.
+const SPANS_NOT_IN_POSTGRES: &str = "(SELECT * FROM spans \
+     WHERE NOT (_version = toUInt64(toUnixTimestamp64Milli(start_time)) \
+       AND start_time >= fromUnixTimestamp64Milli(?) \
+       AND start_time <= fromUnixTimestamp64Milli(?)))";
 
 /// One table's releases. `counts` and `examples` are the columns after the
 /// times, in [`ReleaseRow`]'s order.
@@ -59,14 +73,21 @@ impl ClickHouseOtelStorage {
         &self,
         query: ReleaseSignalQuery,
     ) -> StorageResult<StoredReleaseSignals> {
-        let postgres_holds_logs = self
+        let old_logs = self
             .legacy_logs_for(Some(query.start_time), Some(query.end_time))
-            .await?
-            .is_some();
+            .await?;
+        let old_signals = self
+            .legacy_signals_for(query.project_id, query.start_time, query.end_time)
+            .await?;
+        let in_postgres = SignalsInPostgres {
+            logs: old_logs.is_some(),
+            spans: old_signals.spans.is_some(),
+            metric_points: old_signals.metrics,
+        };
         if query.project_id <= 0 {
             return Ok(StoredReleaseSignals {
                 releases: Vec::new(),
-                postgres_holds_logs,
+                in_postgres,
             });
         }
         let one_release = query.release.is_some();
@@ -84,7 +105,10 @@ impl ClickHouseOtelStorage {
                 one_release,
             ),
             signal_sql(
-                "spans",
+                match old_signals.spans {
+                    Some(_) => SPANS_NOT_IN_POSTGRES,
+                    None => "spans",
+                },
                 "start_time",
                 "0 AS logs, count() AS spans, 0 AS metric_points",
                 "toNullable(min(trace_id)) AS example_trace_id, \
@@ -110,28 +134,45 @@ impl ClickHouseOtelStorage {
                     min(signal.example_trace_id) AS example_trace_id, \
                     min(signal.example_log_trace_id) AS example_log_trace_id, \
                     min(signal.example_metric_name) AS example_metric_name \
-             FROM ({}) AS signal GROUP BY release \
-             ORDER BY last_seen DESC, release LIMIT {MAX_RELEASES}",
-            signals.join(" UNION ALL ")
+             FROM ({}) AS signal GROUP BY release LIMIT {}",
+            signals.join(" UNION ALL "),
+            MAX_RELEASES + 1
         );
         let mut binds = Vec::new();
-        for _ in &signals {
+        for sql in &signals {
+            if let Some((oldest, newest)) = old_signals
+                .spans
+                .filter(|_| sql.contains(SPANS_NOT_IN_POSTGRES))
+            {
+                binds.push(ChBind::I64(oldest.timestamp_millis()));
+                binds.push(ChBind::I64(newest.timestamp_millis()));
+            }
             binds.push(ChBind::I32(query.project_id));
             binds.push(ChBind::I64(query.start_time.timestamp_micros()));
             binds.push(ChBind::I64(query.end_time.timestamp_micros()));
             binds.extend(query.release.clone().map(ChBind::Str));
         }
-        let releases = with_final_settings(bind_all(self.read.query(&sql), binds))
-            .with_setting("max_execution_time", MAX_EXECUTION_SECS)
-            .fetch_all::<ReleaseRow>()
-            .await
-            .map_err(|error| ch_query_err("release_signals", error))?
-            .into_iter()
-            .map(ReleaseSignals::from)
-            .collect();
+        let releases: Vec<ReleaseSignals> =
+            with_final_settings(bind_all(self.read.query(&sql), binds))
+                .with_setting("max_execution_time", MAX_EXECUTION_SECS)
+                .fetch_all::<ReleaseRow>()
+                .await
+                .map_err(|error| ch_query_err("release_signals", error))?
+                .into_iter()
+                .map(ReleaseSignals::from)
+                .collect();
+        if releases.len() > MAX_RELEASES {
+            return Err(OtelError::Validation {
+                message: format!(
+                    "Project {} received telemetry from more than {MAX_RELEASES} releases in \
+                     this period. Ask for fewer days or for one release.",
+                    query.project_id
+                ),
+            });
+        }
         Ok(StoredReleaseSignals {
             releases,
-            postgres_holds_logs,
+            in_postgres,
         })
     }
 }

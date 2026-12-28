@@ -31,9 +31,12 @@ const EXPONENT_OFFSET: i64 = 5_000_000;
 const MAX_INTEGER_DIGITS: i64 = 131_072;
 const MAX_FRACTION_DIGITS: i64 = 16_383;
 
-/// An exponent with more digits than this, leading zeros aside, is outside
-/// those limits whatever it is applied to.
-const MAX_EXPONENT_DIGITS: usize = 9;
+/// The largest exponent PostgreSQL reads, whatever it is applied to: a zero
+/// may carry one far outside the limits above.
+const MAX_EXPONENT: i64 = 1_073_741_823;
+
+/// The digits of [`MAX_EXPONENT`].
+const MAX_EXPONENT_DIGITS: usize = 10;
 
 /// The sort key of `text`, or `None` when it is not a plain decimal number
 /// (optional sign, digits with an optional point, optional exponent) that a
@@ -100,7 +103,10 @@ fn parse_exponent(text: &str) -> Option<i64> {
     } else if digits.len() > MAX_EXPONENT_DIGITS {
         return None;
     } else {
-        digits.parse().ok()?
+        digits
+            .parse()
+            .ok()
+            .filter(|size: &i64| *size <= MAX_EXPONENT)?
     };
     Some(if negative { -size } else { size })
 }
@@ -125,7 +131,7 @@ pub(crate) fn sort_key_sql(text: &str) -> String {
          arrayMap((m, e) -> \
          arrayMap((p, d) -> \
          arrayMap(s -> \
-         arrayMap((n, x) -> multiIf(\
+         arrayMap((n, x) -> multiIf(abs(e) > {MAX_EXPONENT}, NULL, \
          if(p = 0, 0, toInt64(length(m)) - p) - e > {MAX_FRACTION_DIGITS}, NULL, \
          n = '', '1', \
          x > {MAX_INTEGER_DIGITS}, NULL, \
@@ -221,6 +227,7 @@ mod tests {
             ("1e-16383", "1e-16384"),
             ("1.5e-16382", "1.5e-16383"),
             ("0e999999999", "0e-16384"),
+            ("0e1073741823", "0e1073741824"),
         ] {
             assert!(sort_key(held).is_some(), "{held}");
             assert_eq!(sort_key(not_held), None, "{not_held}");

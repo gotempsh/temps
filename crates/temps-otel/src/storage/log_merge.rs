@@ -28,45 +28,49 @@ pub(crate) struct LogOrderKey {
     pub sentry_sequence: Option<String>,
 }
 
-/// Which rows of each store make up a page. A page is a contiguous run of the
-/// merged order, so each store's part of it is a contiguous run of its own.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct PageSplit {
-    pub new_offset: u64,
-    pub new_limit: u64,
+/// Which rows of each store make up a page. The `new` store still receives
+/// rows, which moves every later position, so its rows are named. Nothing is
+/// added to the `old` one, whose part of the page is a run of positions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PageSplit<R> {
+    pub new_rows: Vec<R>,
     pub old_offset: u64,
     pub old_limit: u64,
 }
 
 /// Find the page `offset`, `limit` of the merged order. Rows that tie go
-/// `new` store first.
-pub(crate) async fn split_page(
-    mut new: RowStream<'_, LogOrderKey>,
+/// `new` store first. Holds one page of row names.
+pub(crate) async fn split_page<R: Send>(
+    mut new: RowStream<'_, (LogOrderKey, R)>,
     mut old: RowStream<'_, LogOrderKey>,
     offset: u64,
     limit: u64,
-) -> StorageResult<PageSplit> {
-    let mut split = PageSplit::default();
+) -> StorageResult<PageSplit<R>> {
+    let mut split = PageSplit {
+        new_rows: Vec::new(),
+        old_offset: 0,
+        old_limit: 0,
+    };
     let mut next_new = new.next().await.transpose()?;
     let mut next_old = old.next().await.transpose()?;
     for position in 0..offset.saturating_add(limit) {
-        let take_new = match (&next_new, &next_old) {
-            (None, None) => break,
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            (Some(new), Some(old)) => new >= old,
-        };
         let on_page = position >= offset;
-        let count = match (take_new, on_page) {
-            (true, true) => &mut split.new_limit,
-            (true, false) => &mut split.new_offset,
-            (false, true) => &mut split.old_limit,
-            (false, false) => &mut split.old_offset,
+        let from_new = match (&next_new, &next_old) {
+            (None, None) => break,
+            (Some((new, _)), Some(old)) if new < old => None,
+            _ => next_new.take(),
         };
-        *count += 1;
-        if take_new {
+        if let Some((_, row)) = from_new {
+            if on_page {
+                split.new_rows.push(row);
+            }
             next_new = new.next().await.transpose()?;
         } else {
+            if on_page {
+                split.old_limit += 1;
+            } else {
+                split.old_offset += 1;
+            }
             next_old = old.next().await.transpose()?;
         }
     }
@@ -270,23 +274,24 @@ mod tests {
         for limit in 1..=5u64 {
             for offset in 0..=14u64 {
                 let split = split_page(
-                    rows(new.iter().map(|t| at(*t)).collect()),
+                    rows(new.iter().map(|t| at(*t)).zip(0..).collect()),
                     rows(old.iter().map(|t| at(*t)).collect()),
                     offset,
                     limit,
                 )
                 .await
                 .unwrap();
-                let part = |all: &[i64], name: &str, skip: u64, take: u64| {
-                    all.iter()
-                        .skip(skip as usize)
-                        .take(take as usize)
-                        .map(|t| record(*t, &format!("{name} {t}")))
-                        .collect::<Vec<_>>()
-                };
                 let page: Vec<String> = merge_pages(
-                    part(&new, "new", split.new_offset, split.new_limit),
-                    part(&old, "old", split.old_offset, split.old_limit),
+                    split
+                        .new_rows
+                        .iter()
+                        .map(|row: &usize| record(new[*row], &format!("new {}", new[*row])))
+                        .collect(),
+                    old.iter()
+                        .skip(split.old_offset as usize)
+                        .take(split.old_limit as usize)
+                        .map(|t| record(*t, &format!("old {t}")))
+                        .collect(),
                     limit as usize,
                     key_of,
                 )

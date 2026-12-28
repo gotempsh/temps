@@ -8,7 +8,9 @@ use super::*;
 use sea_orm::{ActiveModelTrait, Set};
 use std::collections::BTreeMap;
 use temps_entities::projects;
-use temps_otel::storage::clickhouse::{migrations, ClickHouseOtelConfig, ClickHouseOtelStorage};
+use temps_otel::storage::clickhouse::{
+    migrations, ChSpanRow, ClickHouseOtelConfig, ClickHouseOtelStorage,
+};
 use temps_otel::storage::timescaledb::TimescaleDbStorage;
 use temps_otel::storage::OtelStorage;
 use temps_otel::types::{
@@ -173,19 +175,28 @@ struct Stores {
     test_db: temps_test_utils::TestDatabase,
     postgres: Arc<TimescaleDbStorage>,
     clickhouse: Arc<ClickHouseOtelStorage>,
+    config: ClickHouseOtelConfig,
     _container: Box<dyn std::any::Any + Send>,
 }
 
 impl Stores {
     async fn start() -> Option<Self> {
-        let Ok(test_db) = temps_test_utils::TestDatabase::with_migrations().await else {
-            eprintln!("Skipping: Docker-backed TestDatabase unavailable");
-            return None;
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(test_db) => test_db,
+            Err(error) => {
+                let error = format!("{error:#}");
+                assert!(
+                    temps_test_utils::is_container_runtime_unavailable(&error),
+                    "TimescaleDB did not start: {error}"
+                );
+                eprintln!("Skipping: no TimescaleDB for the test ({error})");
+                return None;
+            }
         };
         let (config, container) = clickhouse().await?;
         let postgres = Arc::new(TimescaleDbStorage::new(test_db.connection_arc(), None));
         let clickhouse = Arc::new(ClickHouseOtelStorage::new(
-            config,
+            config.clone(),
             postgres.clone(),
             Arc::new(temps_core::FixedRetentionResolver),
             None,
@@ -194,6 +205,7 @@ impl Stores {
             test_db,
             postgres,
             clickhouse,
+            config,
             _container: container,
         })
     }
@@ -273,6 +285,16 @@ async fn releases_seen_only_in_clickhouse_telemetry_are_listed() {
     assert_eq!((second.total, second.items.len()), (3, 1));
 }
 
+/// As `temps backfill clickhouse --domain traces` writes it.
+async fn backfill_span(config: &ClickHouseOtelConfig, span: &SpanRecord) {
+    let mut row = ChSpanRow::from_span_with_facets(span, &[None; 20]);
+    row._version = ChSpanRow::copied_version(row.start_time);
+    let client = config.client();
+    let mut insert = client.insert::<ChSpanRow>("spans").await.unwrap();
+    insert.write(&row).await.unwrap();
+    insert.end().await.unwrap();
+}
+
 #[tokio::test]
 async fn one_release_adds_up_across_old_and_new_stores_without_counting_copies() {
     let Some(stores) = Stores::start().await else {
@@ -280,8 +302,14 @@ async fn one_release_adds_up_across_old_and_new_stores_without_counting_copies()
     };
     let db = stores.test_db.connection_arc();
     let project_id = project(db.as_ref()).await;
-    // From before ClickHouse was turned on: two logs, which only PostgreSQL
-    // has, and a span that the backfill copied to ClickHouse.
+    let neighbour = project(db.as_ref()).await;
+    let days_ago = |days: i64, mut span: SpanRecord| {
+        span.start_time -= Duration::days(days);
+        span.end_time = span.start_time;
+        span
+    };
+    // From before ClickHouse was turned on, and only in PostgreSQL: two logs,
+    // a metric point and a span, and a release nothing newer was sent for.
     stores
         .postgres
         .store_logs(vec![
@@ -290,27 +318,128 @@ async fn one_release_adds_up_across_old_and_new_stores_without_counting_copies()
         ])
         .await
         .unwrap();
-    let copied = span(project_id, "v1", 1);
     stores
         .postgres
-        .store_spans(vec![copied.clone()])
+        .store_metrics(vec![metric(project_id, "v1"), metric(neighbour, "v1")])
         .await
         .unwrap();
-    stores.clickhouse.store_spans(vec![copied]).await.unwrap();
+    // In both: a span the backfill copied. Another copy is all that is left
+    // of a span that retention has already removed from PostgreSQL.
+    let copied = days_ago(2, span(project_id, "v1", 1));
     stores
-        .clickhouse
+        .postgres
+        .store_spans(vec![
+            copied.clone(),
+            days_ago(1, span(project_id, "v1", 2)),
+            days_ago(1, span(project_id, "v0", 3)),
+            days_ago(1, span(neighbour, "v1", 4)),
+        ])
+        .await
+        .unwrap();
+    backfill_span(&stores.config, &copied).await;
+    backfill_span(&stores.config, &days_ago(5, span(project_id, "v1", 5))).await;
+    // Since then: one of each, only in ClickHouse.
+    let clickhouse = &stores.clickhouse;
+    clickhouse
+        .store_spans(vec![span(project_id, "v1", 6)])
+        .await
+        .unwrap();
+    clickhouse
+        .store_metrics(vec![metric(project_id, "v1")])
+        .await
+        .unwrap();
+    clickhouse
         .store_logs(vec![log(project_id, "v1", Duration::zero())])
         .await
         .unwrap();
 
-    let page = stores
-        .releases()
-        .list(project_id, None, 7, 1, 20)
+    let service = stores.releases();
+    let counts = |page: &TelemetryReleasePage| -> Vec<_> {
+        page.items
+            .iter()
+            .map(|r| (r.release.clone(), r.logs, r.spans, r.metric_points))
+            .collect()
+    };
+    let page = service.list(project_id, None, 7, 1, 20).await.unwrap();
+    assert_eq!(page.total, 2);
+    assert_eq!(
+        counts(&page),
+        [("v1".to_string(), 3, 4, 2), ("v0".to_string(), 0, 1, 0)]
+    );
+    assert!(page.items[0].first_seen < Utc::now() - Duration::hours(119));
+    assert!(page.items[0].last_seen > Utc::now() - Duration::hours(1));
+
+    // Retention empties PostgreSQL: the copies are now the only ones and
+    // count, and PostgreSQL is not read for these signals any more.
+    for table in ["otel_spans", "otel_metrics"] {
+        db.execute_unprepared(&format!("DELETE FROM {table}"))
+            .await
+            .unwrap();
+    }
+    let page = service.list(project_id, None, 7, 1, 20).await.unwrap();
+    assert_eq!(counts(&page), [("v1".to_string(), 3, 3, 1)]);
+    stores
+        .postgres
+        .store_metrics(vec![metric(project_id, "v1")])
         .await
         .unwrap();
-    assert_eq!(page.total, 1);
-    let release = &page.items[0];
-    assert_eq!((release.logs, release.spans), (3, 1));
-    assert!(release.first_seen < Utc::now() - Duration::hours(47));
-    assert!(release.last_seen > Utc::now() - Duration::hours(1));
+    let page = service.list(project_id, None, 7, 1, 20).await.unwrap();
+    assert_eq!(counts(&page), [("v1".to_string(), 3, 3, 1)]);
+}
+
+#[tokio::test]
+async fn too_many_releases_are_refused_rather_than_cut_off() {
+    let Some(stores) = Stores::start().await else {
+        return;
+    };
+    let db = stores.test_db.connection_arc();
+    let project_id = project(db.as_ref()).await;
+    let add = |from: u32, count: u32| {
+        stores
+            .config
+            .client()
+            .query(&format!(
+                "INSERT INTO spans (project_id, trace_id, span_id, service_name, \
+                 service_version, start_time) SELECT {project_id}, toString(number), \
+                 toString(number), 'synthetic-api', concat('r', toString(number)), now64(3) \
+                 FROM numbers({from}, {count})"
+            ))
+            .execute()
+    };
+    add(0, 10_000).await.unwrap();
+    let service = stores.releases();
+    let page = service.list(project_id, None, 7, 1, 20).await.unwrap();
+    assert_eq!((page.total, page.items.len()), (10_000, 20));
+
+    add(10_000, 1).await.unwrap();
+    match service.list(project_id, None, 7, 1, 20).await {
+        Err(ErrorTrackingError::Validation(message)) => {
+            assert!(message.contains("fewer days"), "{message}")
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    // One release can still be looked up.
+    let one = service
+        .list(project_id, Some("r7".into()), 7, 1, 20)
+        .await
+        .unwrap();
+    assert_eq!(one.total, 1);
+}
+
+/// The cause of a failed read names the store. A client is told what to do.
+#[test]
+fn an_unreadable_store_is_a_503_that_does_not_show_the_cause() {
+    use axum::response::IntoResponse;
+    let error = || ErrorTrackingError::ReleaseTelemetryUnavailable {
+        project_id: 7,
+        source: OtelError::Validation {
+            message: "table synthetic_table on synthetic-host".into(),
+        },
+    };
+    let problem = temps_core::problemdetails::Problem::from(error());
+    let shown = format!("{:?}", problem.body);
+    assert!(shown.contains("project 7"), "{shown}");
+    assert!(!shown.contains("synthetic"), "{shown}");
+    assert_eq!(problem.status_code.as_u16(), 503);
+    assert_eq!(error().into_response().status().as_u16(), 503);
 }

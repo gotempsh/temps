@@ -26,6 +26,17 @@ use crate::storage::OtelStorage;
 use crate::types::*;
 use temps_entities::cloud_telemetry_fidelity::CloudTelemetryFidelity;
 
+/// Who handed a batch of logs over, which decides what a failure means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogSender {
+    /// An OTLP exporter, which repeats a batch it is told has failed.
+    Exporter,
+    /// A compatibility transport, which must hear whether it was stored.
+    Adapter,
+    /// The platform. Hears it too, and does not repeat the batch.
+    Platform,
+}
+
 /// Core OTel service that orchestrates ingest and storage.
 pub struct OtelService {
     storage: Arc<dyn OtelStorage>,
@@ -1079,14 +1090,15 @@ impl OtelService {
     /// With logs in PostgreSQL the native transport acknowledges receipt even
     /// if the DB fails; adapters requiring durable confirmation use
     /// `ingest_logs_confirmed`. With logs in ClickHouse a failure is returned
-    /// to the sender, as for spans and metrics.
+    /// to the sender, as for spans and metrics, and the batch is not archived:
+    /// it is when the sender's next attempt succeeds.
     ///
     /// Records come from workloads: any attribute in the platform-only
     /// namespace ([`crate::platform_logs`]) is removed first, so a workload
     /// cannot pass its own records off as platform-observed.
     pub async fn ingest_logs(&self, mut records: Vec<LogRecord>) -> Result<u64, OtelError> {
         Self::strip_workload_claims(&mut records);
-        self.ingest_logs_inner(records, false).await
+        self.ingest_logs_inner(records, LogSender::Exporter).await
     }
 
     /// Ingest records the platform itself observed (the egress proxy's
@@ -1094,7 +1106,7 @@ impl OtelService {
     /// must confirm the batch, so the caller can tell its source that it
     /// was not stored. Never call this with records a workload supplied.
     pub async fn ingest_platform_logs(&self, records: Vec<LogRecord>) -> Result<u64, OtelError> {
-        self.ingest_logs_inner(records, true).await
+        self.ingest_logs_inner(records, LogSender::Platform).await
     }
 
     fn strip_workload_claims(records: &mut [LogRecord]) {
@@ -1110,19 +1122,19 @@ impl OtelService {
 
     /// Require queryable storage confirmation, using the same retry, archival,
     /// routing and diagnostics as native ingestion. Compatibility transports must
-    /// not acknowledge a dropped batch as stored. Archival is still attempted.
+    /// not acknowledge a dropped batch as stored.
     pub async fn ingest_logs_confirmed(
         &self,
         mut records: Vec<LogRecord>,
     ) -> Result<u64, OtelError> {
         Self::strip_workload_claims(&mut records);
-        self.ingest_logs_inner(records, true).await
+        self.ingest_logs_inner(records, LogSender::Adapter).await
     }
 
     async fn ingest_logs_inner(
         &self,
         records: Vec<LogRecord>,
-        require_confirmation: bool,
+        sender: LogSender,
     ) -> Result<u64, OtelError> {
         let count = records.len() as u64;
         let unidentified = records
@@ -1178,6 +1190,18 @@ impl OtelService {
             }
         }
 
+        // ClickHouse recognises a batch it is sent again, so the sender is told
+        // that it failed, as it is for spans and metrics. It is not archived
+        // either: every repeat would add another copy. Nobody repeats what the
+        // platform observed, so that is.
+        if let (LogSender::Exporter | LogSender::Adapter, Err(OtelError::Storage { kind, .. })) =
+            (sender, &db_result)
+        {
+            if kind.is_clickhouse() {
+                return db_result;
+            }
+        }
+
         // Archive all records to S3
         match self.storage.archive_logs(records).await {
             Ok(archived) => {
@@ -1191,11 +1215,8 @@ impl OtelService {
             }
         }
 
-        // ClickHouse recognises a batch it is sent again, so the sender is told
-        // that it failed, as it is for spans and metrics.
-        let sender_may_resend =
-            matches!(&db_result, Err(OtelError::Storage { kind, .. }) if kind.is_clickhouse());
-        if require_confirmation || sender_may_resend {
+        // Only an exporter is told that a batch PostgreSQL lost was received.
+        if sender != LogSender::Exporter {
             let stored = db_result?;
             // Atomic native storage may confirm fewer NEW rows when adapter
             // identities already exist. Every unidentified record must still
@@ -1581,10 +1602,12 @@ mod tests {
             span_id: None,
             attributes: Default::default(),
         };
-        for (kind, attempts, succeeds) in [
-            (StorageErrorKind::ClickHouseSchema, None, false),
-            (StorageErrorKind::ClickHouseNetwork, Some(1), true),
-            (StorageErrorKind::ClickHouseNetwork, None, false),
+        // A batch ClickHouse refused comes again, and is archived then.
+        for (kind, attempts, succeeds, archived) in [
+            (StorageErrorKind::ClickHouseSchema, None, false, 0),
+            (StorageErrorKind::ClickHouseNetwork, Some(1), true, 1),
+            (StorageErrorKind::ClickHouseNetwork, None, false, 0),
+            (StorageErrorKind::PostgresQuery, None, false, 1),
         ] {
             let mock = MockOtelStorage::new();
             *mock.fail_store_logs.lock().unwrap() = Some("synthetic storage failure".into());
@@ -1593,7 +1616,7 @@ mod tests {
             let (svc, storage) = make_service(mock);
             let result = svc.ingest_logs_confirmed(vec![log.clone()]).await;
             assert_eq!(result.is_ok(), succeeds);
-            assert_eq!(storage.stored_archived_logs().len(), 1);
+            assert_eq!(storage.stored_archived_logs().len(), archived);
             assert_eq!(storage.stored_logs().len(), usize::from(succeeds));
             assert_eq!(svc.pipeline_stats().logs_received, 1);
             assert_eq!(svc.pipeline_stats().logs_stored_db, u64::from(succeeds));
@@ -2464,11 +2487,13 @@ mod tests {
     async fn platform_logs_report_a_failed_store() {
         let mock = MockOtelStorage::new();
         mock.fail_store_logs_fatally("schema mismatch");
-        let (svc, _storage) = make_service(mock);
+        let (svc, storage) = make_service(mock);
         assert!(svc
             .ingest_platform_logs(vec![platform_log("observed")])
             .await
             .is_err());
+        // Nobody sends it again, so the archive is its only chance.
+        assert_eq!(storage.stored_archived_logs().len(), 1);
     }
 
     /// With logs in ClickHouse a failed write is reported as it is for spans:
@@ -2493,6 +2518,12 @@ mod tests {
         let recorded = svc.recent_ingest_errors(20).await.unwrap();
         assert_eq!(recorded[0].error_class, "clickhouse_schema");
         assert!(storage.stored_logs().is_empty());
+
+        // Every repeat of the batch would leave another copy in the archive.
+        let again = svc.ingest_logs(vec![platform_log("one")]).await;
+        assert!(again.is_err());
+        assert!(storage.stored_archived_logs().is_empty());
+        assert_eq!(svc.pipeline_stats().logs_stored_s3, 0);
     }
 
     /// Every attempt at one batch names the same delivery, and the next batch

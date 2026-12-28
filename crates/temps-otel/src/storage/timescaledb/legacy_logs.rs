@@ -3,7 +3,8 @@
 
 //! Reads of the logs still in PostgreSQL on an installation that now stores
 //! logs in ClickHouse. `ClickHouseOtelStorage` merges them with its own until
-//! retention has removed the last one (ADR-016, phase 3).
+//! retention has removed the last one (ADR-016, phase 3). The release list
+//! also needs to know which old spans and metric points are left.
 
 use std::collections::HashSet;
 
@@ -33,6 +34,17 @@ pub(crate) struct LegacyLogBounds {
     pub newest: DateTime<Utc>,
 }
 
+/// The spans and metric points PostgreSQL still holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct LegacySignals {
+    /// Of any project, at any time.
+    pub any_left: bool,
+    /// Start of the oldest and the newest span asked for.
+    pub spans: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    /// Whether there is a metric point asked for.
+    pub metrics: bool,
+}
+
 impl TimescaleDbStorage {
     /// `None` when no log is stored in PostgreSQL. Both ends are index reads
     /// of one row, whatever the table holds.
@@ -53,6 +65,44 @@ impl TimescaleDbStorage {
         Ok(oldest
             .zip(newest)
             .map(|(oldest, newest)| LegacyLogBounds { oldest, newest }))
+    }
+
+    /// Which spans and metric points of the project and time range are still
+    /// in PostgreSQL. Index reads of a few rows.
+    pub(crate) async fn legacy_signals(
+        &self,
+        project_id: i32,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> StorageResult<LegacySignals> {
+        let row = self
+            .db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT EXISTS(SELECT 1 FROM otel_spans) AS any_span, \
+                        EXISTS(SELECT 1 FROM otel_metrics) AS any_metric, \
+                        (SELECT start_time FROM otel_spans \
+                          WHERE project_id = $1 AND start_time BETWEEN $2 AND $3 \
+                          ORDER BY start_time ASC LIMIT 1) AS oldest_span, \
+                        (SELECT start_time FROM otel_spans \
+                          WHERE project_id = $1 AND start_time BETWEEN $2 AND $3 \
+                          ORDER BY start_time DESC LIMIT 1) AS newest_span, \
+                        EXISTS(SELECT 1 FROM otel_metrics \
+                          WHERE project_id = $1 AND timestamp BETWEEN $2 AND $3) AS metrics",
+                [project_id.into(), start.into(), end.into()],
+            ))
+            .await?;
+        let Some(row) = row else {
+            return Ok(LegacySignals::default());
+        };
+        let oldest: Option<DateTime<Utc>> = row.try_get("", "oldest_span")?;
+        let newest: Option<DateTime<Utc>> = row.try_get("", "newest_span")?;
+        Ok(LegacySignals {
+            any_left: row.try_get::<bool>("", "any_span")?
+                || row.try_get::<bool>("", "any_metric")?,
+            spans: oldest.zip(newest),
+            metrics: row.try_get("", "metrics")?,
+        })
     }
 
     /// When the last retry receipt of a log stored in PostgreSQL expires, or
@@ -105,13 +155,13 @@ impl TimescaleDbStorage {
     /// Which rows of each store make up the page `offset`, `limit` of the
     /// logs `query` matches in either, given the ClickHouse rows' keys in page
     /// order. See [`split_page`].
-    pub(crate) async fn split_log_page(
+    pub(crate) async fn split_log_page<R: Send>(
         &self,
         query: &LogQuery,
-        clickhouse: RowStream<'_, LogOrderKey>,
+        clickhouse: RowStream<'_, (LogOrderKey, R)>,
         offset: u64,
         limit: u64,
-    ) -> StorageResult<PageSplit> {
+    ) -> StorageResult<PageSplit<R>> {
         let (where_sql, mut values, next_param) = log_filter(query)?;
         let rows = i64::try_from(offset.saturating_add(limit)).unwrap_or(i64::MAX);
         values.push(rows.into());
