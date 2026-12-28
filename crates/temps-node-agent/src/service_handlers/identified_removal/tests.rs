@@ -429,8 +429,34 @@ async fn a_removal_and_a_create_never_share_the_name() {
     );
 }
 
-/// The expected container still exists under another name. It is not gone, so
-/// no answer may say so, whether or not something else has its old name.
+/// A create that holds the name may be about to mount the volume, and Docker
+/// does not protect one that no container was created with yet. A removal by name
+/// takes the container, keeps the volume and says so. Asked again once the create
+/// has ended, it clears it.
+#[tokio::test]
+async fn a_removal_by_name_leaves_the_volume_to_a_create() {
+    let agent = Agent::with("left-to-create", Some(OLD)).await;
+    let path = "/agent/services/left-to-create";
+    let create = CreateInProgress::claim("left-to-create").expect("free");
+    let (status, body) = agent.delete(path).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let left = removal::volumes_kept(body["data"].as_str().unwrap());
+    assert!(
+        left.is_some_and(|left| left.contains("left-to-create_data")),
+        "{body}"
+    );
+    assert!(agent.containers().is_empty() && agent.has_volume());
+    assert!(
+        CreateInProgress::claim("left-to-create").is_none(),
+        "still the create's"
+    );
+
+    drop(create);
+    let (status, body) = agent.delete(path).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!agent.has_volume());
+}
+
 /// A caller that hangs up once the container is gone leaves no data volume behind
 /// under a free name: the removal keeps the name until it has cleared it.
 #[tokio::test]
@@ -521,6 +547,36 @@ async fn a_stop_by_id_refuses_an_older_start_by_name() {
     assert_eq!(start.into_response().status(), StatusCode::CONFLICT);
 }
 
+/// A stop by ID that cannot be ordered with the starts is not carried out and
+/// not answered as one that was: asked again, it is both.
+#[tokio::test]
+async fn a_stop_by_id_whose_name_is_unknown_is_refused() {
+    const ID: &str = "02d002d002d002d002d002d002d002d002d002d002d002d002d002d002d002d0";
+    let agent = Agent::with("unknown-name", Some(ID)).await;
+    let stop = || async {
+        let order = super::super::LifecycleOrder {
+            issued_at_ms: Some(9),
+        };
+        let (state, path) = (State(agent.state.clone()), axum::extract::Path(ID.into()));
+        super::super::stop_service(state, path, axum::extract::Query(order))
+            .await
+            .into_response()
+            .status()
+    };
+    let fence = &agent.state.lifecycle_fence;
+
+    agent.host.lock().unwrap().broken = true;
+    assert_eq!(stop().await, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(agent.changes(), Vec::<String>::new());
+
+    agent.host.lock().unwrap().broken = false;
+    assert_eq!(stop().await, StatusCode::OK);
+    assert_eq!(agent.changes(), [format!("POST containers/{ID}/stop")]);
+    assert!(fence.admit_start("unknown-name", Some(1)).await.is_err());
+}
+
+/// The expected container still exists under another name. It is not gone, so
+/// no answer may say so, whether or not something else has its old name.
 #[tokio::test]
 async fn a_renamed_container_is_reported_and_kept() {
     let agent = Agent::with("renamed", Some(OLD)).await;

@@ -226,7 +226,9 @@ async fn ensure_service_network<'a>(
 mod absent_removal;
 use absent_removal::{container_already_absent, remove_absent_service_volumes};
 mod attachments;
+mod container_name;
 mod create_claim;
+use container_name::name_of_container;
 use create_claim::{create_refused, CreateInProgress, WorkloadCreateInProgress};
 pub mod identified_removal;
 pub(crate) use attachments::managed_networks;
@@ -1240,15 +1242,6 @@ pub async fn stop_service(
     Query(order): Query<LifecycleOrder>,
 ) -> impl IntoResponse {
     tracing::info!(service = %name, issued_at_ms = ?order.issued_at_ms, "Stopping service container");
-    // Recorded before the stop, after any start of this container in
-    // progress here: a start issued before this stop and arriving later
-    // is refused (see `crate::lifecycle_fence`).
-    let started_as = name_of_container(state.docker.as_ref(), &name).await;
-    state
-        .lifecycle_fence
-        .record_stop(&started_as, order.issued_at_ms)
-        .await;
-
     let docker = match state.docker.as_ref() {
         Some(d) => d,
         None => {
@@ -1259,6 +1252,27 @@ pub async fn stop_service(
             .into_response();
         }
     };
+
+    // Recorded before the stop, after any start of this container in
+    // progress here: a start issued before this stop and arriving later
+    // is refused (see `crate::lifecycle_fence`). A stop that cannot be
+    // recorded under the name starts use is not carried out: answering
+    // success would leave such a start free to undo it.
+    let started_as = match name_of_container(docker, &name).await {
+        Ok(started_as) => started_as,
+        Err(error) => {
+            tracing::error!(service = %name, %error, "Service was not stopped: its container's name is not known");
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to stop service '{name}': {error}"),
+            )
+            .into_response();
+        }
+    };
+    state
+        .lifecycle_fence
+        .record_stop(&started_as, order.issued_at_ms)
+        .await;
 
     match docker
         .stop_container(&name, None::<StopContainerOptions>)
@@ -1282,23 +1296,6 @@ pub async fn stop_service(
             .into_response()
         }
     }
-}
-
-/// The name of the container `reference` stands for. A stop can name a container
-/// by Docker's full ID, to reach that one and no other, while a start of it comes
-/// under its name: both have to be ordered under the same one.
-async fn name_of_container(docker: Option<&bollard::Docker>, reference: &str) -> String {
-    let is_id = reference.len() == 64 && reference.bytes().all(|byte| byte.is_ascii_hexdigit());
-    if let Some(docker) = docker.filter(|_| is_id) {
-        let found = docker
-            .inspect_container(reference, None::<InspectContainerOptions>)
-            .await;
-        // A failure is left to the stop that follows, which reports it.
-        if let Some(name) = found.ok().and_then(|container| container.name) {
-            return name.trim_start_matches('/').to_string();
-        }
-    }
-    reference.to_string()
 }
 
 /// Start a stopped service container.
@@ -1426,8 +1423,8 @@ async fn remove_whatever_has_the_name(
         }
     };
 
-    // Held until the volumes are gone, unless a create holds it: its container
-    // is then the one this request removes.
+    // Held until the volumes are gone. A create that holds it does not keep the
+    // container from being removed, only its volumes (below).
     let claim = CreateInProgress::claim(&name);
 
     // Capture the actual named volumes before removing the container. Volume
@@ -1512,10 +1509,22 @@ async fn remove_whatever_has_the_name(
     // the previous member's `pg_autoctl.cfg` and masquerades as the old
     // identity, which deadlocks the monitor's view of the cluster.
     //
+    // Only with the claim: a create that holds it may be about to mount them,
+    // and until it has, Docker would let them go.
+    //
     // The container is gone, so this is a success either way, and the answer
     // names a volume that is still there. The control plane then keeps a
     // cluster member it was removing, and its retry takes the absent path
     // above. Nothing is left to retry the removal of a deleted service with.
+    let Some(_claim) = claim.or_else(|| CreateInProgress::claim(&name)) else {
+        let kept: Vec<String> = volume_names.iter().map(|v| format!("'{v}'")).collect();
+        let kept = format!(
+            "{} (a create for this name is running and may use them)",
+            kept.join(", ")
+        );
+        tracing::warn!(service = %name, volumes = %kept, "Service data volumes were kept");
+        return ok_response(removal::removed_keeping_volumes(&kept)).into_response();
+    };
     let answer = match removal::clear_volumes(docker, &name, volume_names).await {
         Ok(()) => removal::REMOVED.to_string(),
         Err(left) => removal::removed_keeping_volumes(&left.to_string()),
