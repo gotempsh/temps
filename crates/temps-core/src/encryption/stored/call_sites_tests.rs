@@ -404,6 +404,7 @@ const OTHERS: &[(&str, &str)] = &[
     ("temps-core/src/encryption.rs", SERVICE),
     ("temps-core/src/encryption/keys.rs", SERVICE),
     ("temps-core/src/encryption/project_keys.rs", SERVICE),
+    ("temps-core/src/encryption/saves.rs", SERVICE),
     ("temps-core/src/preview_grant.rs", COOKIE),
     ("temps-core/src/sealed_request.rs", RECIPIENT),
     ("temps-external-plugins/src/actor.rs", COOKIE),
@@ -676,6 +677,10 @@ const ASK_FOR_THE_KEY: &[(&str, &str)] = &[
         "installation_key_is_recorded(",
     ),
     (
+        "temps-ci-tokens/src/services/deployment_token_service/api_access.rs",
+        "replaceable_values(",
+    ),
+    (
         "temps-cli/src/commands/cloud_telemetry_backfill.rs",
         "installation_key_is_recorded(",
     ),
@@ -685,10 +690,7 @@ const ASK_FOR_THE_KEY: &[(&str, &str)] = &[
         "temps-config/src/cluster_ca.rs",
         "encryption_key_is_doubted(",
     ),
-    (
-        "temps-domains/src/tls/repository.rs",
-        "installation_key_is_recorded(",
-    ),
+    ("temps-domains/src/tls/repository.rs", "replaceable_values("),
     (
         "temps-environments/src/services/env_var_encryption_backfill.rs",
         "installation_key_is_recorded(",
@@ -757,7 +759,7 @@ const CALLS: &[(&str, usize)] = &[
     ("temps-dns/src/services/domain_delivery.rs", 1),
     ("temps-dns/src/services/provider_service.rs", 2),
     ("temps-domains/src/domain_service.rs", 2),
-    ("temps-domains/src/tls/repository.rs", 1),
+    ("temps-domains/src/tls/repository.rs", 2),
     ("temps-email/src/services/provider_service.rs", 2),
     ("temps-entities/src/s3_sources.rs", 3),
     (
@@ -831,6 +833,48 @@ const CALLS: &[(&str, usize)] = &[
     ("temps-workflows/src/payload.rs", 1),
     ("temps-workflows/src/project_keys.rs", 1),
 ];
+
+/// Files that encrypt what Temps makes itself, also with a key that opens none
+/// of the secrets people entered ([`crate::saves::MadeByTemps`]). None of them may
+/// write a column people enter secrets into this way: those show whether the key
+/// is the right one, and a value of that key would speak for it.
+const MADE_BY_TEMPS: &[(&str, usize)] = &[
+    ("temps-ai-chat/src/sensitive.rs", 1),
+    ("temps-analytics/src/cookieless.rs", 1),
+    ("temps-auth/src/approvals/service/mod.rs", 2),
+    ("temps-auth/src/cli_device_handler.rs", 1),
+    ("temps-backup/src/services/restore.rs", 1),
+    ("temps-ci-tokens/src/services/ci_dispatch.rs", 2),
+    (
+        "temps-ci-tokens/src/services/deployment_token_service/mod.rs",
+        5,
+    ),
+    ("temps-deployments/src/services/sensitive_envelope.rs", 1),
+    ("temps-domains/src/domain_service.rs", 2),
+    ("temps-domains/src/tls/repository.rs", 1),
+    ("temps-service-access/src/authority/mod.rs", 1),
+];
+
+#[test]
+fn a_new_call_for_what_temps_makes_itself_is_looked_at() {
+    let found: Vec<(String, usize)> = sources()
+        .into_iter()
+        .map(|(file, code)| {
+            let calls = code.matches(".made_by_temps()").count();
+            (file, calls)
+        })
+        .filter(|(_, calls)| *calls > 0)
+        .collect();
+    let listed: Vec<(String, usize)> = MADE_BY_TEMPS
+        .iter()
+        .map(|(file, calls)| (file.to_string(), *calls))
+        .collect();
+    assert_eq!(
+        found, listed,
+        "`made_by_temps` is for values nobody entered, that can be made again. If the new call \
+         is for one, correct MADE_BY_TEMPS"
+    );
+}
 
 const LOOK_AT_IT: &str = "If the new call runs without someone entering the value, and what it \
                           seals is stored already or has to last, first ask \

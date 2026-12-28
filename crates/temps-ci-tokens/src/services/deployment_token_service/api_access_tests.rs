@@ -505,3 +505,52 @@ async fn used_features_are_the_projects_own() {
     let access = service.deployment_api_access(project.id).await.unwrap();
     assert_eq!(access.used_features, [DeploymentApiFeature::Flags]);
 }
+
+/// A telemetry token stored with a key that is lost is not a dead end: the next
+/// deployment gets a new one, and running ones go on sending with theirs.
+#[tokio::test]
+async fn a_telemetry_token_nothing_reads_any_more_is_replaced() {
+    let Some((db, earlier, project)) = setup_test_env().await else {
+        return;
+    };
+    let environment = environment_with_deployment(&db, project.id, "one").await.0.id;
+    let neighbour = environment_with_deployment(&db, project.id, "other").await.0.id;
+    let telemetry = async |service: &DeploymentTokenService, environment| {
+        service
+            .get_or_create_telemetry_token(project.id, environment)
+            .await
+    };
+    let lost = issued(telemetry(&earlier, environment).await.unwrap());
+
+    let encryption = Arc::new(EncryptionService::new(&"c".repeat(64)).unwrap());
+    let service = DeploymentTokenService::new(db.connection_arc(), encryption.clone());
+    let own = issued(telemetry(&service, neighbour).await.unwrap());
+    // Another key may still open it, so it stays.
+    telemetry(&service, environment).await.unwrap_err();
+
+    // A start puts the key on record: it opens what somebody entered.
+    db.execute_sql(&format!(
+        "INSERT INTO notification_providers \
+         (name, provider_type, config, enabled, created_at, updated_at) \
+         VALUES ('mail', 'email', '{}', true, now(), now())",
+        encryption.encrypt_string("{}").unwrap()
+    ))
+    .await
+    .unwrap();
+    let provider = Arc::new(encryption.local_key_provider());
+    temps_config::data_keys::DataKeys::new(db.connection_arc(), encryption, provider)
+        .ensure_derivation_key()
+        .await
+        .expect("the server starts");
+
+    let new = issued(telemetry(&service, environment).await.unwrap());
+    assert_ne!(new.token_id, lost.token_id);
+    assert!(new.can_write_telemetry);
+    let again = issued(telemetry(&service, environment).await.unwrap());
+    assert_eq!(again.token_id, new.token_id);
+    for token in [&lost.token, &new.token, &own.token] {
+        service.validate_token(token).await.expect("it still sends");
+    }
+    let same = issued(telemetry(&service, neighbour).await.unwrap());
+    assert_eq!(same.token_id, own.token_id);
+}

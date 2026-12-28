@@ -67,6 +67,8 @@ curl -X POST "https://your-temps-instance/api/projects/{project_id}/environments
   -F "image=@image.tar.gz"
 ```
 
+Temps imports the image under a name of its own. The names in the archive are not added to Docker on the server.
+
 ---
 
 ## Deploy a static bundle {{ anchor: true, id: 'deploy-a-static-bundle' }}

@@ -11,6 +11,7 @@ use urlencoding;
 
 mod backup;
 mod config;
+mod dump_restore;
 mod lifecycle;
 mod node_recreate;
 pub mod project_login;

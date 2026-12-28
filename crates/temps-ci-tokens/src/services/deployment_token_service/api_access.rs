@@ -445,6 +445,8 @@ impl DeploymentTokenService {
         // them mint it, and the other then finds that one.
         let mut attempt = 1;
         loop {
+            self.release_lost_telemetry_token(project_id, environment_id)
+                .await?;
             if let Some(found) = self
                 .find_telemetry_token(project_id, environment_id)
                 .await?
@@ -466,6 +468,67 @@ impl DeploymentTokenService {
         }
     }
 
+    /// Make room for a new telemetry token when no encryption key opens the
+    /// stored one any more. It is released, not deleted: running deployments
+    /// still send with it.
+    async fn release_lost_telemetry_token(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+    ) -> Result<(), DeploymentTokenServiceError> {
+        let Some((token_id, stored)) = self
+            .telemetry_token(project_id, environment_id)
+            .await?
+            .filter(|row| withheld(row).is_none())
+            .and_then(|row| Some((row.id, row.encrypted_token?)))
+            .filter(|(_, stored)| self.encryption_service.decrypt_string(stored).is_err())
+        else {
+            return Ok(());
+        };
+        let replaceable = temps_config::replaceable_values(
+            self.db.as_ref(),
+            &self.encryption_service,
+            "deployment_tokens",
+            "encrypted_token",
+        )
+        .await?;
+        if !replaceable.allows(&stored) {
+            return Ok(());
+        }
+        DeploymentTokenEntity::update_many()
+            .col_expr(
+                TokenColumn::ManagedPurpose,
+                Expr::value(Option::<String>::None),
+            )
+            .col_expr(TokenColumn::UpdatedAt, Expr::value(Utc::now()))
+            .filter(TokenColumn::Id.eq(token_id))
+            .filter(TokenColumn::ProjectId.eq(project_id))
+            .filter(TokenColumn::EncryptedToken.eq(stored))
+            .exec(self.db.as_ref())
+            .await?;
+        tracing::warn!(
+            project_id,
+            environment_id,
+            token_id,
+            "The telemetry token could not be read with this installation's encryption key, so a \
+             new one takes its place. The old one still works for running deployments"
+        );
+        Ok(())
+    }
+
+    async fn telemetry_token(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+    ) -> Result<Option<DeploymentTokenModel>, DeploymentTokenServiceError> {
+        Ok(DeploymentTokenEntity::find()
+            .filter(TokenColumn::ProjectId.eq(project_id))
+            .filter(TokenColumn::EnvironmentId.eq(environment_id))
+            .filter(TokenColumn::ManagedPurpose.eq(MANAGED_TELEMETRY))
+            .one(self.db.as_ref())
+            .await?)
+    }
+
     /// The environment's telemetry token as it stands, for a caller that must
     /// not mint one.
     pub async fn find_telemetry_token(
@@ -473,13 +536,7 @@ impl DeploymentTokenService {
         project_id: i32,
         environment_id: i32,
     ) -> Result<Option<DeploymentTokenForDeploy>, DeploymentTokenServiceError> {
-        let Some(row) = DeploymentTokenEntity::find()
-            .filter(TokenColumn::ProjectId.eq(project_id))
-            .filter(TokenColumn::EnvironmentId.eq(environment_id))
-            .filter(TokenColumn::ManagedPurpose.eq(MANAGED_TELEMETRY))
-            .one(self.db.as_ref())
-            .await?
-        else {
+        let Some(row) = self.telemetry_token(project_id, environment_id).await? else {
             return Ok(None);
         };
         if let Some(withheld) = withheld(&row) {

@@ -264,6 +264,75 @@ test('a followed image shows what was found and deployed', async () => {
   api.restore()
 })
 
+test('a rollback pause says why, and Resume sends only that', async () => {
+  let saved: unknown
+  const paused = {
+    paused: true,
+    pause_reason: 'rollback',
+    last_attempted_tag: 'latest',
+    last_attempted_digest: DIGEST,
+    last_deployment: {
+      deployment_id: 41,
+      state: 'failed',
+      tag: 'latest',
+      digest: DIGEST,
+    },
+    last_deployed: {
+      deployment_id: 40,
+      state: 'completed',
+      tag: 'v1',
+      digest: DIGEST,
+    },
+    last_failed: {
+      deployment_id: 41,
+      state: 'failed',
+      tag: 'latest',
+      digest: DIGEST,
+    },
+  }
+  const api = mockApi({
+    [`GET ${SOURCE}`]: () => jsonResponse(configured(paused)),
+    [`PUT ${SOURCE}`]: async (request) => {
+      saved = await request.json()
+      return jsonResponse(source({ version: '1.1' }))
+    },
+  })
+  const view = renderCard()
+
+  expect(await view.findByText('Paused after a rollback')).toBeTruthy()
+  expect(view.getByText(/Resuming does not undo the rollback/)).toBeTruthy()
+  expect(view.getByText(/#41 failed/)).toBeTruthy()
+  expect(view.getByText('#40 v1 sha256:ab12ab12ab12')).toBeTruthy()
+  expect(view.getByText('#41 latest sha256:ab12ab12ab12')).toBeTruthy()
+
+  // An edit that is not saved would be lost with the answer to a resume.
+  await type(view, 'Image', 'ghcr.io/org/other')
+  expect(button(view, 'Resume').disabled).toBe(true)
+  await click(view, 'Discard')
+
+  await click(view, 'Resume')
+  await waitFor(() => expect(view.queryByText(/after a rollback/)).toBeNull())
+  expect(saved).toMatchObject({
+    version: '1.0',
+    image: 'ghcr.io/org/app',
+    tag: 'latest',
+    paused: false,
+  })
+  api.restore()
+})
+
+test('a source a person paused shows no rollback', async () => {
+  const api = mockApi({
+    [`GET ${SOURCE}`]: () => jsonResponse(configured({ paused: true })),
+  })
+  const view = renderCard()
+
+  expect(await view.findByRole('button', { name: 'Scan now' })).toBeTruthy()
+  expect(view.queryByText('Paused after a rollback')).toBeNull()
+  expect(view.queryByRole('button', { name: 'Resume' })).toBeNull()
+  api.restore()
+})
+
 test('a failed scan shows the registry error', async () => {
   const api = mockApi({
     [`GET ${SOURCE}`]: () =>

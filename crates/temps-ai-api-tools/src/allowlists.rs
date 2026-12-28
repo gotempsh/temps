@@ -1117,6 +1117,7 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // and setting names, never the token or its hash. SettingsRead.
     "NodeTransportStatusGet",
     "NodeDockerDiskUsageGet",
+    "list_uploaded_image_names",
     "admin_list_nodes",
     "admin_get_node",
     // What each machine's host policy file refuses (ADR-135), SettingsRead:

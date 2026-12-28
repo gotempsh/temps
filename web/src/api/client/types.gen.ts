@@ -17653,6 +17653,25 @@ export type EnableWireguardMeshRequest = {
  */
 export type EncryptionKeyResponse = {
     /**
+     * Whether an administrator can keep it although it does not fit. Not when
+     * another key is on record.
+     */
+    can_be_kept: boolean;
+    /**
+     * The fingerprint of the key, which keeping it asks for.
+     */
+    key: string;
+    /**
+     * Some of the places with values nobody can judge: they may not be encrypted
+     * at all, or are outside the database.
+     */
+    not_judged: Array<string>;
+    /**
+     * Whether new secrets are refused: it opens none of those people entered, or
+     * another key was put on record while this server ran.
+     */
+    refuses_secrets: boolean;
+    /**
      * How many of the secrets it was tried on it opened.
      */
     secrets_opened: number;
@@ -17669,6 +17688,12 @@ export type EncryptionKeyResponse = {
      * Where the key is read from: a file, or an environment variable.
      */
     source?: string | null;
+    /**
+     * Whether another key is on record and an operator started the server in
+     * spite of that, with `--start-with-unopened-data-keys`. What is saved is
+     * then encrypted with this key.
+     */
+    started_in_spite_of_the_record: boolean;
     state: EncryptionKeyState;
     /**
      * Some of the columns with secrets it does not open.
@@ -23988,6 +24013,20 @@ export type ImageRuntimeConfig = {
 };
 
 /**
+ * A deployment an image source asked for.
+ */
+export type ImageSourceDeploymentResponse = {
+    deployment_id: number;
+    digest?: string | null;
+    /**
+     * The deployment's state now (`pending`, `running`, `completed`,
+     * `failed`, ...).
+     */
+    state: string;
+    tag?: string | null;
+};
+
+/**
  * An environment's image source and the state of its last scan.
  */
 export type ImageSourceResponse = {
@@ -24011,14 +24050,18 @@ export type ImageSourceResponse = {
      * only when the registry resolves to a different digest.
      */
     last_attempted_tag?: string | null;
+    last_deployed?: ImageSourceDeploymentResponse | null;
+    last_deployment?: ImageSourceDeploymentResponse | null;
+    last_failed?: ImageSourceDeploymentResponse | null;
     last_scan_at?: string | null;
     /**
-     * Why the last scan failed.
+     * Why the last scan failed, or what the image waits for.
      */
     last_scan_error?: string | null;
     /**
-     * `ok`, `no_match` (the registry was read and no tag qualifies) or
-     * `failed`. Absent before the first scan.
+     * `ok`, `no_match` (the registry was read and no tag qualifies), `held`
+     * (there is an image to deploy and it waits) or `failed`. Absent before
+     * the first scan.
      */
     last_scan_status?: string | null;
     last_seen_digest?: string | null;
@@ -24027,6 +24070,12 @@ export type ImageSourceResponse = {
      */
     last_seen_tag?: string | null;
     next_scan_at: string;
+    /**
+     * `rollback` when Temps paused the source because its protected or
+     * production environment was rolled back. Absent when a person paused
+     * it, and while it is not paused.
+     */
+    pause_reason?: string | null;
     paused: boolean;
     policy: PolicyKind;
     project_id: number;
@@ -26235,11 +26284,41 @@ export type JourneySession = {
     utm_source?: string | null;
 };
 
+export type KeepEncryptionKeyRequest = {
+    /**
+     * The fingerprint of the key that was shown (`key`). Another one means that
+     * the server's key changed since.
+     */
+    key: string;
+};
+
 /**
  * Which sandbox the chats keep when a chat with a sandbox of its own joins a
  * workspace that already has one.
  */
 export type KeepSandbox = 'workspace' | 'chat';
+
+/**
+ * A name that stayed because something may use it.
+ */
+export type KeptImageName = {
+    /**
+     * The container that was created from the name.
+     */
+    container?: string | null;
+    image_id: string;
+    name: string;
+    reason: KeptImageNameReason;
+};
+
+/**
+ * `deployment`: a deployment still refers to the image by this name.
+ * `plugin`: a plugin handed the same image to Temps. `build`: Temps built an
+ * image under this name. `service`: a managed service is configured with it.
+ * `temps`: Temps' own images or settings use it. `container`: a container was
+ * created from it.
+ */
+export type KeptImageNameReason = 'deployment' | 'plugin' | 'build' | 'service' | 'temps' | 'container';
 
 /**
  * Where the control plane read the installation key from.
@@ -37311,9 +37390,11 @@ export type PutImageSourceRequest = {
      */
     interval_seconds?: number | null;
     /**
-     * Keep the configuration but stop scanning.
+     * Keep the configuration but stop scanning. When left out, a source
+     * stays paused or running as it is and a new one starts running, so
+     * editing a source that was paused after a rollback does not resume it.
      */
-    paused?: boolean;
+    paused?: boolean | null;
     policy: PolicyKind;
     /**
      * Version requirement. Required for policy `semver`, refused otherwise.
@@ -38498,6 +38579,11 @@ export type RemoveNodeResponse = {
      * member on another node to restore each cluster's redundancy.
      */
     retired_members?: Array<string>;
+};
+
+export type RemovedImageName = {
+    image_id: string;
+    name: string;
 };
 
 export type RenameApplicationRequest = {
@@ -42454,6 +42540,36 @@ export type SeriesStateEntry = {
      * The value the rule evaluated for this series this tick.
      */
     value: number;
+};
+
+export type ServerImageNamesResponse = {
+    /**
+     * When the server was done (ISO 8601). Absent while it is tried again.
+     */
+    completed_at?: string | null;
+    kept: Array<KeptImageName>;
+    /**
+     * How many names were kept, listed in `kept` likewise.
+     */
+    kept_count: number;
+    /**
+     * Why the last attempt did not finish.
+     */
+    last_error?: string | null;
+    /**
+     * 0 is the control plane.
+     */
+    node_id: number;
+    /**
+     * Name of the worker, absent for the control plane.
+     */
+    node_name?: string | null;
+    removed: Array<RemovedImageName>;
+    /**
+     * How many names were removed. `removed` lists at most the first
+     * hundreds; the server log has all.
+     */
+    removed_count: number;
 };
 
 /**
@@ -51342,6 +51458,17 @@ export type UploadFileForm = {
      * Must be `batch`.
      */
     purpose: string;
+};
+
+/**
+ * What was done about names of uploaded images that Temps did not give.
+ */
+export type UploadedImageNamesResponse = {
+    /**
+     * One entry per server that was looked at. Empty shortly after an
+     * upgrade.
+     */
+    servers: Array<ServerImageNamesResponse>;
 };
 
 export type UpsertAgentRequest = {
@@ -65186,6 +65313,10 @@ export type VerifyStepUpErrors = {
      */
     403: unknown;
     /**
+     * The stored second factor does not open with the server's encryption key
+     */
+    409: unknown;
+    /**
      * MFA setup required
      */
     428: unknown;
@@ -65256,6 +65387,10 @@ export type VerifyMfaChallengeErrors = {
      * Invalid MFA code
      */
     401: unknown;
+    /**
+     * The stored second factor does not open with the server's encryption key
+     */
+    409: unknown;
     /**
      * Second factor locked after repeated wrong codes
      */
@@ -65416,7 +65551,7 @@ export type RunExternalServiceBackupErrors = {
      */
     401: ProblemDetails;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or the service's worker node denies the check in its host policy (code host_policy_denied)
      */
     403: ProblemDetails;
     /**
@@ -65424,13 +65559,17 @@ export type RunExternalServiceBackupErrors = {
      */
     404: ProblemDetails;
     /**
-     * The backup would restart the database and `confirm_restart` was not true (error_code RESTART_CONFIRMATION_REQUIRED); nothing was started
+     * The backup would restart the database and `confirm_restart` was not true (error_code RESTART_CONFIRMATION_REQUIRED), or the agent of the service's worker node is too old for the check (error_code NODE_AGENT_UPDATE_REQUIRED) or rejected it, for example because it no longer accepts this server's token (error_code NODE_REJECTED_BACKUP_CHECK); nothing was started
      */
     409: ProblemDetails;
     /**
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * The backup tools could not be checked on the service's worker node (nothing was started), or the database is temporarily unavailable; retry
+     */
+    503: ProblemDetails;
 };
 
 export type RunExternalServiceBackupError = RunExternalServiceBackupErrors[keyof RunExternalServiceBackupErrors];
@@ -65462,7 +65601,7 @@ export type ExternalServiceBackupPreflightErrors = {
      */
     401: ProblemDetails;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or the service's worker node denies the check in its host policy (code host_policy_denied)
      */
     403: ProblemDetails;
     /**
@@ -65470,9 +65609,17 @@ export type ExternalServiceBackupPreflightErrors = {
      */
     404: ProblemDetails;
     /**
+     * The agent of the service's worker node is too old for the check (error_code NODE_AGENT_UPDATE_REQUIRED) or rejected it, for example because it no longer accepts this server's token (error_code NODE_REJECTED_BACKUP_CHECK); nothing was checked
+     */
+    409: ProblemDetails;
+    /**
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * The backup tools could not be checked on the service's worker node, or the database is temporarily unavailable; retry
+     */
+    503: ProblemDetails;
 };
 
 export type ExternalServiceBackupPreflightError = ExternalServiceBackupPreflightErrors[keyof ExternalServiceBackupPreflightErrors];
@@ -65960,13 +66107,17 @@ export type TestS3SourceConnectionErrors = {
      */
     401: ProblemDetails;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or the service's worker node denies the check in its host policy (code host_policy_denied)
      */
     403: ProblemDetails;
     /**
      * S3 source or service not found
      */
     404: ProblemDetails;
+    /**
+     * The agent of the service's worker node is too old for the check from the container (error_code NODE_AGENT_UPDATE_REQUIRED), or the container cannot resolve the cluster's addresses and must be recreated: the check from the container did not run
+     */
+    409: ProblemDetails;
     /**
      * Internal server error
      */
@@ -69076,6 +69227,46 @@ export type LookupDnsARecordsResponses = {
 };
 
 export type LookupDnsARecordsResponse = LookupDnsARecordsResponses[keyof LookupDnsARecordsResponses];
+
+export type ListUploadedImageNamesData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Only this server. 0 is the control plane.
+         */
+        node_id?: number;
+    };
+    url: '/docker/uploaded-image-names';
+};
+
+export type ListUploadedImageNamesErrors = {
+    /**
+     * The server ID is not a number
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not an instance administrator
+     */
+    403: unknown;
+    /**
+     * The result could not be read
+     */
+    500: unknown;
+};
+
+export type ListUploadedImageNamesResponses = {
+    /**
+     * What was done on each server
+     */
+    200: UploadedImageNamesResponse;
+};
+
+export type ListUploadedImageNamesResponse = ListUploadedImageNamesResponses[keyof ListUploadedImageNamesResponses];
 
 export type ListDomainsData = {
     body?: never;
@@ -73626,7 +73817,7 @@ export type AddClusterMemberErrors = {
      */
     400: unknown;
     /**
-     * Insufficient permissions or deployment-token caller
+     * Insufficient permissions, deployment-token caller, or the host policy of the worker node of one of the cluster's members denies preparing it for the new member, and no member was added
      */
     403: unknown;
     /**
@@ -73634,7 +73825,7 @@ export type AddClusterMemberErrors = {
      */
     404: unknown;
     /**
-     * The member cannot be placed as requested, or this process has no local Docker daemon
+     * The member cannot be placed as requested; this process has no local Docker daemon; or the agent of the worker node of one of the cluster's members is too old to prepare it for the new member (error_code NODE_AGENT_UPDATE_REQUIRED), and no member was added
      */
     409: unknown;
     /**
@@ -73674,7 +73865,7 @@ export type RemoveClusterMemberErrors = {
      */
     400: unknown;
     /**
-     * Insufficient permissions or deployment-token caller
+     * Insufficient permissions, deployment-token caller, or the host policy of the failover monitor's worker node denies dropping the member. No data was removed; a member that stays `removing` may already be dropped from the monitor (an earlier attempt got no answer), so remove it again
      */
     403: unknown;
     /**
@@ -73682,7 +73873,7 @@ export type RemoveClusterMemberErrors = {
      */
     404: unknown;
     /**
-     * The member is still being provisioned
+     * The member is still being provisioned; another request is already removing it; its node is reachable but the failover monitor cannot be read, so nothing was changed: bring the monitor back, then remove the member; its removal began but could not be finished (its data is kept until the failover monitor confirms dropping it), so remove it again; or the agent of the failover monitor's worker node is too old to drop it from the cluster (error_code NODE_AGENT_UPDATE_REQUIRED), in which case no data was removed, and a member that stays `removing` may already be dropped from the monitor (an earlier attempt got no answer), so remove it again
      */
     409: unknown;
     /**
@@ -73758,7 +73949,7 @@ export type PromoteClusterMemberErrors = {
      */
     400: unknown;
     /**
-     * Insufficient permissions or deployment-token caller
+     * Insufficient permissions, deployment-token caller, or the node of a member denies a step in its host policy (code host_policy_denied): the primary was not changed
      */
     403: unknown;
     /**
@@ -73766,7 +73957,7 @@ export type PromoteClusterMemberErrors = {
      */
     404: unknown;
     /**
-     * Switchover refused because the cluster is not in a state that keeps every acknowledged write (nothing changed), or it stopped part way (`detail` says whether the primary is writable), or the member's node stayed busy and ran nothing: retry
+     * Switchover refused because the cluster is not in a state that keeps every acknowledged write (nothing changed), or it stopped part way (`detail` says whether the primary is writable), or the member's node stayed busy and ran nothing: retry, or the agent of a member's node is too old for a step (error_code NODE_AGENT_UPDATE_REQUIRED): the primary was not changed
      */
     409: unknown;
     /**
@@ -80624,11 +80815,15 @@ export type AdminRemoveNodeErrors = {
      */
     401: unknown;
     /**
+     * Insufficient permissions, or the node running the failover monitor of a cluster with a member here denies dropping it in its host policy (code host_policy_denied); the node was not removed
+     */
+    403: unknown;
+    /**
      * Node not found
      */
     404: unknown;
     /**
-     * Node still has active containers, live sandboxes, or containers Temps could not confirm were removed (retry with force=true only if the host is gone), or it is the only target node of an environment's placement (`placements` names them; change their target nodes first). For a node the control plane cannot reach that live deployments still serve from, `force_removes_serving` is set and `serving_environments` names them: force=true removes it anyway (ADR 057)
+     * Node still has active containers, live sandboxes, or containers Temps could not confirm were removed (retry with force=true only if the host is gone), or it is the only target node of an environment's placement (`placements` names them; change their target nodes first). With force=true on a node that is gone: a cluster member on it was kept (its failover monitor has not confirmed it is dropped, or the cluster would lose its quorum), or the agent of the node running that monitor is too old to drop it (error_code NODE_AGENT_UPDATE_REQUIRED); `retired_members` lists those already retired. For a node the control plane cannot reach that live deployments still serve from, `force_removes_serving` is set and `serving_environments` names them: force=true removes it anyway (ADR 057)
      */
     409: unknown;
     /**
@@ -121518,6 +121713,45 @@ export type GetEncryptionKeyResponses = {
 };
 
 export type GetEncryptionKeyResponse = GetEncryptionKeyResponses[keyof GetEncryptionKeyResponses];
+
+export type KeepEncryptionKeyData = {
+    body: KeepEncryptionKeyRequest;
+    path?: never;
+    query?: never;
+    url: '/settings/encryption-key/keep';
+};
+
+export type KeepEncryptionKeyErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not an instance administrator, or an API key or token instead of a person
+     */
+    403: unknown;
+    /**
+     * The server runs with another key than the one named, a key is on record already, or this one is not in doubt; nothing was changed
+     */
+    409: unknown;
+    /**
+     * A recent second factor is needed
+     */
+    428: unknown;
+    /**
+     * The key could not be recorded; nothing was changed
+     */
+    500: unknown;
+};
+
+export type KeepEncryptionKeyResponses = {
+    /**
+     * The key is on record
+     */
+    200: EncryptionKeyResponse;
+};
+
+export type KeepEncryptionKeyResponse = KeepEncryptionKeyResponses[keyof KeepEncryptionKeyResponses];
 
 export type ListEnrollmentTokensData = {
     body?: never;

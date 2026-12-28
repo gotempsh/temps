@@ -306,6 +306,12 @@ impl Certificate {
         (self.expiration_time - now).num_days()
     }
 
+    /// Nobody can serve it: its private key does not open and is lost
+    /// ([`super::repository::DefaultCertificateRepository`] leaves it out).
+    pub fn has_lost_its_key(&self) -> bool {
+        self.private_key_pem.is_empty() && !self.certificate_pem.is_empty()
+    }
+
     pub fn needs_renewal(&self) -> bool {
         self.days_until_expiry() <= 30
     }

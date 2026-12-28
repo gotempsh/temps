@@ -25,6 +25,7 @@ where
     // Logged inside the task: once the client is gone, nobody else sees why
     // the operation failed.
     let task_operation = operation.clone();
+    let work = temps_core::saves::note_for_caller(work);
     let task = tokio::spawn(async move {
         let result = work.await;
         if let Err(problem) = &result {
