@@ -11,7 +11,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use base64::Engine;
 use sea_orm::{
     AccessMode, ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction, DbErr,
     IsolationLevel, QueryResult, Statement, TransactionTrait,
@@ -22,8 +21,8 @@ use temps_core::stored_encryption::{columns, Binding, EncryptedColumn};
 use temps_core::EncryptionService;
 
 use crate::reencryption::{
-    page_of, parameters, primary_key, quoted, sealed_parts, Filter, KeyColumn, SealedPart,
-    UnreadableValues, ROWS_NAMED,
+    looks_sealed, page_of, parameters, primary_key, quoted, sealed_parts, Filter, KeyColumn,
+    SealedPart, UnreadableValues, ROWS_NAMED,
 };
 use crate::unreadable_values::{accepted, digest};
 use crate::unregistered_values::{holds_unregistered, text_columns};
@@ -477,15 +476,17 @@ fn page(
     ))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How the values of a row open. The last of these that one of them has counts for
+/// the row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Opens {
     /// Every value in it is sealed as a new one would be.
     WithActiveKey,
-    WithInstallationKey,
-    WithOtherKey,
-    No,
     /// It does not, and may never have been sealed.
     MayBePlain,
+    WithOtherKey,
+    WithInstallationKey,
+    No,
 }
 
 fn opens(
@@ -506,55 +507,42 @@ fn opens(
             None => return Ok(Opens::No),
         },
     };
-    if let Some(sealed) = stored.strip_prefix(PROJECT_KEY_PREFIX) {
-        return opens_with_project_key(encryption, sealed, &bound_to, row);
+    // Anywhere else it is a text somebody entered.
+    if matches!(column.binding, Binding::Row(_)) {
+        if let Some(sealed) = stored.strip_prefix(PROJECT_KEY_PREFIX) {
+            return opens_with_project_key(encryption, sealed, &bound_to, row);
+        }
     }
     let Some(parts) = sealed_parts(column, &stored) else {
         return Ok(Opens::No);
     };
     let ring = encryption.data_keys();
-    let mut opens = Opens::WithActiveKey;
-    for part in parts {
-        if part.is_misplaced() {
-            return Ok(Opens::No);
+    let of_part = |part: &SealedPart| {
+        if part.is_misplaced(encryption) {
+            return Opens::No;
         }
         let opened = encryption.decrypt_with_aad(&part.part, &bound_to);
-        let Ok(plain) = opened.map(zeroize::Zeroizing::new) else {
-            if !part.may_be_plain() {
-                return Ok(Opens::No);
-            }
+        match opened.map(zeroize::Zeroizing::new) {
+            Ok(plain) if part.is_sealed_twice(encryption, &plain) => Opens::No,
+            Ok(_) => part.sealed_with(&ring),
+            Err(_) if !part.may_be_plain(encryption) => Opens::No,
             // Nothing to say about one that cannot be anything else.
-            if !is_plain(&part.part) {
-                opens = Opens::MayBePlain;
-            }
-            continue;
-        };
-        if part.is_sealed_twice(&plain) {
-            return Ok(Opens::No);
+            Err(_) if is_plain(&part.part) => Opens::WithActiveKey,
+            Err(_) => Opens::MayBePlain,
         }
-        // The installation key is the one that counts, when they differ.
-        let is_worse = match opens {
-            Opens::WithActiveKey | Opens::WithOtherKey => true,
-            Opens::WithInstallationKey | Opens::MayBePlain | Opens::No => false,
-        };
-        if is_worse {
-            opens = match part.sealed_with(&ring) {
-                Opens::WithActiveKey => opens,
-                other => other,
-            };
-        }
-    }
-    Ok(opens)
+    };
+    Ok(parts
+        .iter()
+        .map(of_part)
+        .max()
+        .unwrap_or(Opens::WithActiveKey))
 }
 
 /// Whether a value was never sealed for sure: too short, or not the text a sealed
 /// one is, or only hexadecimal digits, as `temps setup` wrote its webhook secret
 /// for a while. A sealed one is random, and has other letters too.
 fn is_plain(value: &str) -> bool {
-    let sealed = base64::engine::general_purpose::STANDARD
-        .decode(value)
-        .is_ok_and(|bytes| bytes.len() >= 12 + 16);
-    !sealed
+    !looks_sealed(value)
         || value
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))

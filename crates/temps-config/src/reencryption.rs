@@ -1327,29 +1327,42 @@ pub(crate) struct SealedPart {
 }
 
 impl SealedPart {
-    /// Some rows hold it unsealed: one that does not open may just be that.
-    pub(crate) fn may_be_plain(&self) -> bool {
-        self.form == Form::SealedOrPlain && !EncryptionService::is_sealed_with_data_key(&self.part)
+    /// Some rows hold it unsealed: one that does not open may just be that,
+    /// whatever it looks like, unless it names a key of this installation.
+    pub(crate) fn may_be_plain(&self, encryption: &EncryptionService) -> bool {
+        self.form == Form::SealedOrPlain && !encryption.is_sealed_here(&self.part)
     }
 
     /// Whether what it opened to is a sealed value again. A release from before
     /// data keys does not know `tk1:` and took such a value for a plain one, which
     /// it then encrypted. It opens, and not to the secret.
-    pub(crate) fn is_sealed_twice(&self, plain: &[u8]) -> bool {
+    ///
+    /// Any other text is what somebody entered, also one that looks like a sealed
+    /// value, with the marker of its column or without: only opening it shows that
+    /// it is one.
+    pub(crate) fn is_sealed_twice(&self, encryption: &EncryptionService, plain: &[u8]) -> bool {
         let Ok(plain) = std::str::from_utf8(plain) else {
             return false;
         };
-        let inner = match self.form {
+        let marked = match self.form {
             Form::Marked(marker) => plain.strip_prefix(marker),
             Form::Sealed | Form::SealedOrPlain => None,
         };
-        inner.is_some() || EncryptionService::is_sealed_with_data_key(plain)
+        let inner = match marked {
+            Some(inner) => inner,
+            None if EncryptionService::is_sealed_with_data_key(plain) => plain,
+            None => return false,
+        };
+        encryption
+            .decrypt(inner)
+            .map(zeroize::Zeroizing::new)
+            .is_ok()
     }
 
     /// Whether it says it was sealed for another column than it is in. Somebody
     /// moved it, and what it opens to is not what belongs here.
-    pub(crate) fn is_misplaced(&self) -> bool {
-        if self.may_be_plain() {
+    pub(crate) fn is_misplaced(&self, encryption: &EncryptionService) -> bool {
+        if self.may_be_plain(encryption) {
             return false;
         }
         match EncryptionService::place_of(&self.part) {
@@ -1417,7 +1430,7 @@ fn resealed(
         let Some(active) = ring.active(sealed.purpose) else {
             continue;
         };
-        if sealed.is_misplaced() {
+        if sealed.is_misplaced(encryption) {
             unreadable = true;
             continue;
         }
@@ -1441,11 +1454,11 @@ fn resealed(
         let plain = match encryption.decrypt_with_aad(part, bound_to) {
             Ok(plain) => zeroize::Zeroizing::new(plain),
             Err(_) => {
-                unreadable |= !sealed.may_be_plain();
+                unreadable |= !sealed.may_be_plain(encryption);
                 continue;
             }
         };
-        if sealed.is_sealed_twice(&plain) {
+        if sealed.is_sealed_twice(encryption, &plain) {
             unreadable = true;
             continue;
         }
@@ -1486,3 +1499,5 @@ fn resealed(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod typed_texts_tests;

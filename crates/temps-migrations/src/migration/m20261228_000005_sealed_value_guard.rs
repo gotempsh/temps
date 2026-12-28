@@ -21,6 +21,8 @@
 //!   between;
 //! - reads the row as JSON, so a column can be dropped or changed later without
 //!   the trigger standing in the way;
+//! - passes over a value that its row says is not sealed (`column|flag`): people
+//!   store texts of their own, and one can look like a sealed value;
 //! - lets PostgreSQL's own tools pass: they put a backup back table by table, the
 //!   keys perhaps after the values.
 
@@ -37,18 +39,23 @@ DECLARE
     stored text;
     before text;
     sealed text[];
+    guarded text;
+    flag text;
 BEGIN
     IF current_setting('application_name') IN ('psql', 'pg_restore') THEN
         RETURN NEW;
     END IF;
     new_row := to_jsonb(NEW);
     FOR i IN 0 .. TG_NARGS - 1 BY 2 LOOP
-        stored := new_row ->> TG_ARGV[i];
+        guarded := split_part(TG_ARGV[i], '|', 1);
+        flag := split_part(TG_ARGV[i], '|', 2);
+        CONTINUE WHEN flag <> '' AND new_row ->> flag = 'false';
+        stored := new_row ->> guarded;
         CONTINUE WHEN stored IS NULL OR strpos(stored, 'tk1:') = 0;
         before := NULL;
         IF TG_OP = 'UPDATE' THEN
             old_row := COALESCE(old_row, to_jsonb(OLD));
-            before := old_row ->> TG_ARGV[i];
+            before := old_row ->> guarded;
             CONTINUE WHEN before = stored;
         END IF;
         FOR sealed IN SELECT regexp_matches(stored, TG_ARGV[i + 1], 'g') LOOP
@@ -61,7 +68,7 @@ BEGIN
                     ERRCODE = 'TK001',
                     MESSAGE = format('nothing was saved: data key %s, which encrypts the new '
                         'value of %s.%s, or its wrapped form is not in this database',
-                        sealed[2], TG_TABLE_NAME, TG_ARGV[i]),
+                        sealed[2], TG_TABLE_NAME, guarded),
                     HINT = 'The log of Temps says what helps.';
             END IF;
         END LOOP;

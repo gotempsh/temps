@@ -467,6 +467,15 @@ impl EncryptionService {
                 .is_some_and(|named| BASE64.decode(named.body).is_ok())
     }
 
+    /// Whether `value` is one that a data key of this installation sealed: it has
+    /// the form of one, and names a key that is open here. The form alone says
+    /// little, because people store texts of their own in it.
+    pub fn is_sealed_here(&self, value: &str) -> bool {
+        Self::is_sealed_with_data_key(value)
+            && Self::data_key_of(value)
+                .is_ok_and(|id| id.is_some_and(|id| self.ring.load().contains(&id)))
+    }
+
     /// The column `value` says it was sealed for. Only opening it shows that this
     /// is true.
     pub fn place_of(value: &str) -> Result<Option<&str>, EncryptionError> {

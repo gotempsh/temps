@@ -36,7 +36,7 @@ use temps_core::data_keys::{KeyId, KeyPurpose, StoredDataKeys};
 use temps_core::key_provider::{InstallationId, KeyBinding, WrappedKey};
 use temps_core::project_key_binding;
 use temps_core::saves::Saves;
-use temps_core::stored_encryption::{columns, Binding, EncryptedColumn};
+use temps_core::stored_encryption::{columns, Binding, EncryptedColumn, Form, Placement};
 use temps_core::EncryptionService;
 use tracing::{debug, error, info, warn};
 
@@ -64,11 +64,29 @@ const AT_ONCE: u64 = 1000;
 /// What a value sealed with a data key looks like in `column`: the whole of it is
 /// the first group, and the id of its key the second. Without a backslash, which
 /// PostgreSQL shows differently than it was given.
+///
+/// Where a text somebody entered can stand next to it or in its place, only one that
+/// names the column counts.
 fn sealed_in(column: &EncryptedColumn) -> String {
+    let holds_texts = match column.placement {
+        Placement::Json(_) | Placement::Whole(Form::SealedOrPlain | Form::Marked(_)) => true,
+        Placement::Whole(Form::Sealed) | Placement::WhenTrue(_) => false,
+    };
     format!(
-        "(tk1:([0-9a-z]{{1,32}}):(?:{}[.]{}(?:/[^:]{{1,200}})?:)?[A-Za-z0-9+/]{{38,}}={{0,2}})",
-        column.table, column.column
+        "(tk1:([0-9a-z]{{1,32}}):(?:{}[.]{}(?:/[^:]{{1,200}})?:){}[A-Za-z0-9+/]{{38,}}={{0,2}})",
+        column.table,
+        column.column,
+        if holds_texts { "" } else { "?" }
     )
+}
+
+/// The column as the trigger is told of it, with the one that says whether its
+/// value is sealed in this row.
+fn guarded_name(column: &EncryptedColumn) -> String {
+    match column.placement {
+        Placement::WhenTrue(flag) => format!("{}|{flag}", column.column),
+        Placement::Whole(_) | Placement::Json(_) => column.column.to_string(),
+    }
 }
 
 /// A key this process uses, as it is stored now.
@@ -121,7 +139,7 @@ pub async fn guard_tables(db: &DatabaseConnection) -> Result<usize, DbErr> {
         let of_table = existing.get(column.table);
         let pattern = sealed_in(column);
         let is_guarded =
-            of_table.is_some_and(|guarded| guarded.get(column.column) == Some(&pattern));
+            of_table.is_some_and(|guarded| guarded.get(&guarded_name(column)) == Some(&pattern));
         if is_guarded || data_type(db, column).await?.is_none() {
             continue;
         }
@@ -129,7 +147,7 @@ pub async fn guard_tables(db: &DatabaseConnection) -> Result<usize, DbErr> {
             .entry(column.table.to_string())
             // Another program may know columns of this table that this one does not.
             .or_insert_with(|| of_table.cloned().unwrap_or_default())
-            .insert(column.column.to_string(), pattern);
+            .insert(guarded_name(column), pattern);
     }
     let mut failed = None;
     let tables = wanted.len();
@@ -577,6 +595,10 @@ async fn put_back_in(
         Binding::ProjectKey => "project_id || '/' || id AS bound_to".to_string(),
         Binding::Row(bound_to) => format!("({bound_to})::text AS bound_to"),
     });
+    let sealed_rows = match column.placement {
+        Placement::WhenTrue(flag) => format!(" AND {}", quoted(flag)),
+        Placement::Whole(_) | Placement::Json(_) => String::new(),
+    };
     let names = encryption
         .data_keys()
         .active_ids()
@@ -588,7 +610,7 @@ async fn put_back_in(
             format!(
                 "SELECT {}, {value}::text AS stored FROM {} WHERE EXISTS ( \
                      SELECT 1 FROM unnest(string_to_array($1, ',')) AS named \
-                     WHERE strpos({value}::text, named) > 0) LIMIT {AT_ONCE}",
+                     WHERE strpos({value}::text, named) > 0){sealed_rows} LIMIT {AT_ONCE}",
                 selected.join(", "),
                 quoted(column.table)
             ),
@@ -650,7 +672,7 @@ fn with_installation_key(
     let mut replacement = stored.to_string();
     for sealed in sealed_parts(column, stored).unwrap_or_default() {
         if !EncryptionService::is_sealed_with_data_key(&sealed.part)
-            || sealed.is_misplaced()
+            || sealed.is_misplaced(encryption)
         {
             continue;
         }

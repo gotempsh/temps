@@ -51,15 +51,10 @@ pub struct LegacyEncryptionSummary {
     pub failed: u64,
 }
 
-/// Whether a value without a marker is an encrypted one all the same.
+/// Whether a value without a marker is an encrypted one all the same. A text that
+/// only looks like one is what somebody entered.
 pub(crate) fn is_sealed_without_marker(encryption: &EncryptionService, value: &str) -> bool {
-    has_data_key_form(value) || encryption.decrypt_string(value).is_ok()
-}
-
-/// Whether a value has the form of one sealed with a data key (`tk1:...`),
-/// whole or damaged.
-fn has_data_key_form(value: &str) -> bool {
-    !matches!(EncryptionService::data_key_of(value), Ok(None))
+    encryption.is_sealed_here(value) || encryption.decrypt_string(value).is_ok()
 }
 
 /// Say which stored value cannot be used, never what it is.

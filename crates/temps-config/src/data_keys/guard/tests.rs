@@ -121,7 +121,7 @@ async fn every_table_with_secrets_is_guarded_once_and_can_still_be_changed() {
     let guarded = existing(db.as_ref()).await.expect("they are read");
     for column in temps_core::stored_encryption::ENCRYPTED_COLUMNS {
         assert_eq!(
-            guarded[column.table].get(column.column),
+            guarded[column.table].get(&guarded_name(column)),
             Some(&sealed_in(column)),
             "{}.{}",
             column.table,
