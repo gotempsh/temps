@@ -407,7 +407,7 @@ function EnvironmentAddresses({
             {addresses[0].address}{' '}
             {isOnServerComputer()
               ? 'is for this computer only. No domain is set up for anyone else to get in.'
-              : 'is for the computer Temps runs on, not for yours. Add a domain to open the app from here.'}
+              : 'is for the computer Temps runs on. Add a domain to open the app from another one.'}
           </p>
           {onAddDomain && (
             <Button
