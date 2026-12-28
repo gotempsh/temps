@@ -65,8 +65,43 @@ class ActionPinTests(unittest.TestCase):
     def test_composite_actions_are_read_too(self) -> None:
         self.assertEqual(self.check("    - uses: owner/action@v1", path=".github/actions/setup/action.yaml")[0], 1)
 
-    def test_text_that_is_not_a_step_is_ignored(self) -> None:
-        self.assertEqual(self.check("  # - uses: owner/action@v1", "    run: echo uses: owner/action@v1")[0], 0)
+    def test_other_ways_to_write_a_step_are_not_passed_over(self) -> None:
+        for lines in (
+            ("  - {uses: owner/action@v1}",),
+            (f"  - {{name: x, uses: owner/action@{SHA}}}",),
+            ("  - {name: x, 'uses': owner/action@v1}",),
+            ("  - uses: &step owner/action@v1",),
+            ("  - uses: *step",),
+            ("  - uses:", "      owner/action@v1"),
+            ("  - uses: >-", "      owner/action@v1"),
+            ("  - ? uses", "    : owner/action@v1"),
+        ):
+            with self.subTest(lines=lines):
+                code, errors = self.check(*lines)
+                self.assertEqual(code, 1)
+                self.assertIn("ci.yml:2:", errors)
+
+    def test_comments_and_scripts_are_ignored(self) -> None:
+        code, errors = self.check(
+            "  # - uses: owner/action@v1",
+            "  - name: Setup # uses: owner/action@v1",
+            "    run: |",
+            "      cat <<EOF",
+            "",
+            "      - uses: owner/action@v1",
+            "      EOF",
+            "  - run: >- # folded",
+            "      echo uses: owner/action@v1",
+            f"  - uses: owner/action@{SHA} # v1",
+        )
+        self.assertEqual((code, errors), (0, ""))
+
+    def test_a_step_after_a_script_is_read_again(self) -> None:
+        for step in ("  - uses: owner/action@v1", "    uses: owner/action@v1"):
+            with self.subTest(step=step):
+                code, errors = self.check("  - run: |", "      echo hello", "", step)
+                self.assertEqual(code, 1)
+                self.assertIn("ci.yml:5:", errors)
 
 
 if __name__ == "__main__":
