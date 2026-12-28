@@ -1384,7 +1384,17 @@ pub async fn remove_service(
     State(state): State<Arc<AgentState>>,
     Path(name): Path<String>,
 ) -> impl IntoResponse {
-    removal_to_its_end(name.clone(), remove_whatever_has_the_name(state, name)).await
+    // Held until the volumes are gone. A create that holds it does not keep the
+    // container from being removed, only its volumes. That container may be the
+    // one it just created, so such a removal ends with its caller.
+    let claim = CreateInProgress::claim(&name);
+    let owns_the_name = claim.is_some();
+    let removal = remove_whatever_has_the_name(state, name.clone(), claim);
+    if owns_the_name {
+        removal_to_its_end(name, removal).await
+    } else {
+        removal.await
+    }
 }
 
 /// Run `removal` of service `name` as its own task, and wait for it. The server
@@ -1405,10 +1415,11 @@ async fn removal_to_its_end(
     })
 }
 
-/// [`remove_service`], detached from its request.
+/// [`remove_service`], holding `claim` on the name unless a create does.
 async fn remove_whatever_has_the_name(
     state: Arc<AgentState>,
     name: String,
+    claim: Option<CreateInProgress>,
 ) -> axum::response::Response {
     tracing::info!(service = %name, "Removing service container");
 
@@ -1422,10 +1433,6 @@ async fn remove_whatever_has_the_name(
             .into_response();
         }
     };
-
-    // Held until the volumes are gone. A create that holds it does not keep the
-    // container from being removed, only its volumes (below).
-    let claim = CreateInProgress::claim(&name);
 
     // Capture the actual named volumes before removing the container. Volume
     // names are not always derived from the final canonical container name

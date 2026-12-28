@@ -37,6 +37,8 @@ struct Host {
     after_look_up: Option<Then>,
     /// Every look-up fails, as while the daemon restarts.
     broken: bool,
+    /// The answer to a container's look-up waits for this.
+    hold_look_up: Option<Arc<tokio::sync::Notify>>,
     /// The answer to a container's removal waits for this.
     hold_removal: Option<Arc<tokio::sync::Notify>>,
     /// The same for a volume's removal.
@@ -46,12 +48,13 @@ struct Host {
     name_was_free: bool,
 }
 
-/// The daemon, which can keep the caller waiting for an answer to a removal it
-/// has carried out.
+/// The daemon, which can keep the caller waiting for an answer to a look-up or a
+/// removal it has carried out.
 async fn docker(host: State<Arc<Mutex<Host>>>, method: Method, uri: Uri) -> Response {
     let hold = {
         let host = host.lock().unwrap();
         match uri.path() {
+            _ if method == Method::GET => host.hold_look_up.clone(),
             _ if method != Method::DELETE => None,
             path if path.contains("/containers/") => host.hold_removal.clone(),
             _ => host.hold_volume.clone(),
@@ -94,7 +97,7 @@ fn answer(host: &Mutex<Host>, method: Method, uri: Uri) -> Response {
                     let found = &host.containers[at];
                     Json(json!({
                         "Id": found.id,
-                        "Name": format!("/{}", found.name),
+                        "Name": (!found.name.is_empty()).then(|| format!("/{}", found.name)),
                         "Mounts": [{ "Type": "volume", "Name": found.volume }]
                     }))
                     .into_response()
@@ -457,6 +460,37 @@ async fn a_removal_by_name_leaves_the_volume_to_a_create() {
     assert!(!agent.has_volume());
 }
 
+/// The container a removal finds beside a create may be the one that create just
+/// made. Such a removal ends with its caller: it does not go on to remove a
+/// container, and then its data, that a create has reported meanwhile.
+#[tokio::test]
+async fn a_removal_beside_a_create_ends_with_its_caller() {
+    let agent = Agent::with("ends-with-caller", Some(NEW)).await;
+    let looked_up = Arc::new(tokio::sync::Notify::new());
+    agent.host.lock().unwrap().hold_look_up = Some(looked_up.clone());
+    let create = CreateInProgress::claim("ends-with-caller").expect("free");
+    let request = Request::delete("/agent/services/ends-with-caller")
+        .body(Body::empty())
+        .unwrap();
+    let caller = tokio::spawn(agent.router.clone().oneshot(request));
+    for _ in 0..500 {
+        if !agent.host.lock().unwrap().asked.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(!agent.host.lock().unwrap().asked.is_empty(), "looked up");
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+
+    drop(create);
+    looked_up.notify_one();
+    // Long enough for a removal that went on to do so.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(agent.changes(), Vec::<String>::new());
+    assert!(!agent.containers().is_empty() && agent.has_volume());
+}
+
 /// A caller that hangs up once the container is gone leaves no data volume behind
 /// under a free name: the removal keeps the name until it has cleared it.
 #[tokio::test]
@@ -547,12 +581,13 @@ async fn a_stop_by_id_refuses_an_older_start_by_name() {
     assert_eq!(start.into_response().status(), StatusCode::CONFLICT);
 }
 
-/// A stop by ID that cannot be ordered with the starts is not carried out and
-/// not answered as one that was: asked again, it is both.
+/// A stop by ID that cannot be ordered with the starts, because Docker gives no
+/// name for the container, is not carried out and not answered as one that was.
+/// Asked again, it is both.
 #[tokio::test]
-async fn a_stop_by_id_whose_name_is_unknown_is_refused() {
+async fn a_stop_by_id_needs_the_containers_name() {
     const ID: &str = "02d002d002d002d002d002d002d002d002d002d002d002d002d002d002d002d0";
-    let agent = Agent::with("unknown-name", Some(ID)).await;
+    let agent = Agent::with("needs-name", Some(ID)).await;
     let stop = || async {
         let order = super::super::LifecycleOrder {
             issued_at_ms: Some(9),
@@ -563,16 +598,23 @@ async fn a_stop_by_id_whose_name_is_unknown_is_refused() {
             .into_response()
             .status()
     };
-    let fence = &agent.state.lifecycle_fence;
+    let docker = |look_up_fails: bool, name: &str| {
+        let mut host = agent.host.lock().unwrap();
+        host.broken = look_up_fails;
+        host.containers[0].name = name.to_string();
+    };
 
-    agent.host.lock().unwrap().broken = true;
-    assert_eq!(stop().await, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(agent.changes(), Vec::<String>::new());
+    for (look_up_fails, name) in [(true, "needs-name"), (false, "")] {
+        docker(look_up_fails, name);
+        assert_eq!(stop().await, StatusCode::INTERNAL_SERVER_ERROR, "{name:?}");
+        assert_eq!(agent.changes(), Vec::<String>::new(), "{name:?}");
+    }
 
-    agent.host.lock().unwrap().broken = false;
+    docker(false, "needs-name");
     assert_eq!(stop().await, StatusCode::OK);
     assert_eq!(agent.changes(), [format!("POST containers/{ID}/stop")]);
-    assert!(fence.admit_start("unknown-name", Some(1)).await.is_err());
+    let fence = &agent.state.lifecycle_fence;
+    assert!(fence.admit_start("needs-name", Some(1)).await.is_err());
 }
 
 /// The expected container still exists under another name. It is not gone, so
