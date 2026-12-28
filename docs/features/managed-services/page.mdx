@@ -787,8 +787,17 @@ To move to another major version, as an instance administrator:
    need PostgreSQL 16 or newer.
 2. For every project linked to the cluster, write down its database setting and
    its variable aliases. Unlinking forgets them.
-3. Turn off automatic deployments of these projects and let running deployments
-   finish. Then stop the apps, and anything else that writes to the cluster.
+3. Stop the apps, and keep them stopped until step 8. In these projects, and
+   without deploying by hand in the meantime:
+   - Write down **Deploy on push** of the project and of each environment, and
+     turn all of them off. An environment's own setting wins over the project's.
+   - Pause every [image source](/docs/howto/follow-an-image-in-a-registry#pause-or-stop).
+   - Where an environment uses **Scale to zero**, open the app so that it is
+     awake, then turn the setting off. Otherwise a visit can start it again.
+   - Let running deployments finish, then choose **Pause deployment** on the
+     current deployment of each environment.
+
+   Stop anything else that writes to the cluster too.
 4. Copy each database that `\l` lists, except the templates, to one of the same
    name. Use the tools of the newer version, and the administrator login of each
    service. For a database `app`:
@@ -819,14 +828,15 @@ To move to another major version, as an instance administrator:
    bunx @temps-sdk/cli projects preview-postgres-login --project my-app
    ```
 
-   Every database must be `ready`. `new` means that no copy has that name, and
+   Every database must be `ready`, or `already_scoped` if the login owns
+   everything in it already. `new` means that no copy has that name, and
    the app would start with an empty one. `blocked` comes with its reason, and
    only stops a project or environment that uses its own login. PostgreSQL 15 has
    no such logins and always answers `unsupported`: compare the names yourself.
-8. Redeploy every environment, check that the apps show their data, and turn
-   automatic deployments on again.
+8. Redeploy every environment and check that the apps show their data. Then put
+   the settings from step 3 back as they were.
 
-Keep the cluster until then. To go back, stop the apps and repeat steps 5 to 8
+Keep the cluster until then. To go back, repeat step 3, and then steps 5 to 8
 from the new service to the cluster. What was written to the new service in the
 meantime is not in the cluster.
 
