@@ -25,6 +25,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use temps_auth::{permission_guard, require_sensitive_action, RequireAuth};
+use temps_config::cluster_ca::ClusterCaError;
 use temps_core::problemdetails::{self, Problem};
 #[cfg(test)]
 use temps_core::worker_install::WorkerInstall;
@@ -219,6 +220,11 @@ pub(crate) fn pairing_problem(error: NodePairingAdminError) -> Problem {
                 .with_detail(format!("This pairing is {status}; nothing to cancel."))
         }
         NodePairingAdminError::Randomness { .. } => internal("generate a pairing", &error),
+        NodePairingAdminError::ClusterCa(ref source @ ClusterCaError::KeyDoubted) => {
+            problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Encryption Key Does Not Fit")
+                .with_detail(format!("The node was not paired. {source}."))
+        }
         NodePairingAdminError::ClusterCa(_) => internal("initialize the cluster CA", &error),
         NodePairingAdminError::CaFingerprint(_) => internal("fingerprint the cluster CA", &error),
         NodePairingAdminError::MintToken { .. } => internal("mint the enrollment token", &error),
@@ -489,6 +495,10 @@ mod tests {
         );
         assert_eq!(
             status(NodePairingAdminError::MeshNotReady),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            status(NodePairingAdminError::ClusterCa(ClusterCaError::KeyDoubted)),
             StatusCode::CONFLICT
         );
         assert_eq!(

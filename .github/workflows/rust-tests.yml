@@ -327,6 +327,9 @@ jobs:
       - name: Test release binary signing
         run: python3 .github/scripts/test_sign_release_binaries.py
 
+      - name: Test the check for wrong addresses in the Linux ARM64 binary
+        run: python3 .github/scripts/test_check_arm64_got_relaxation.py
+
       - name: Test installer release lookup and channel selection
         run: python3 .github/scripts/test_install_release_lookup.py
 
@@ -1092,6 +1095,7 @@ jobs:
   openapi-canonical:
     name: OpenAPI Spec Format
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout code
         uses: actions/checkout@v7.0.1
@@ -1102,8 +1106,8 @@ jobs:
           bun-version: latest
           no-cache: ${{ github.ref != 'refs/heads/main' }}
 
-      # No `bun install`: the check reads the committed file and needs nothing
-      # but Bun itself, so it reports in seconds on every pull request.
+      # Before any `bun install`: the check reads the committed file and needs
+      # nothing but Bun itself, so it reports in seconds on every pull request.
       #
       # What it catches: the CLI's client is generated from a *committed* spec,
       # and the server serves that document minified on one line. Writing the
@@ -1118,6 +1122,31 @@ jobs:
       # above, so it needs no install.
       - name: Check the CLI covers the API
         run: bun test apps/temps-cli/scripts/api-coverage.test.ts
+
+      # Every test of the CLI. Steps here rather than a job of their own: this
+      # one already has Bun and is a required check, so a broken CLI test
+      # blocks the pull request that breaks it. They run on every pull request
+      # because the tests also read docs/, skills/, web/, crates/ and sdks/.
+      #
+      # Some tests run the CLI's code under Node, which must load TypeScript.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      # The plugin template test typechecks a new plugin against the SDK in
+      # sdks/node, so it needs that SDK's dependencies too.
+      - name: Install the CLI and Node SDK dependencies
+        run: |
+          (cd apps/temps-cli && bun install --frozen-lockfile)
+          (cd sdks/node && bun install --frozen-lockfile)
+
+      - name: Test the CLI
+        working-directory: apps/temps-cli
+        env:
+          # The tests compare plain output; GitHub Actions turns colors on.
+          NO_COLOR: '1'
+        run: bun run test
 
   clippy:
     name: Clippy
@@ -1945,6 +1974,7 @@ jobs:
                (kind(=lib) and (test(resolve_backup_location_from_s3_finds_mariadb) or
                 test(catalog_readiness_failure_restores_the_live_database) or
                 test(staged_catalog_recovers_an_older_base_without_the_live_wal) or
+                test(the_control_plane_database_gets_the_stored_key_once_it_can) or
                 test(bundled_database_stops_retaining_wal_after_the_reconcile)))))
             extra_args: --no-capture
             test_threads: "1"

@@ -704,6 +704,11 @@ abort "the Linux ARM64 release build must link with lld (GNU ld overflows AArch6
   release.fetch("jobs").fetch("build-linux-arm64").fetch("steps").any? { |step|
     step["name"] == "Install build dependencies" && step.fetch("run", "").split.include?("lld")
   }
+# lld rewrites half of a shared GOT load, and the binary then misreads the CPU's
+# features: SIGILL on Neoverse N1 (llvm/llvm-project#138254).
+abort "the Linux ARM64 release build must link with --no-relax and check the linked binary" unless
+  arm64_build.fetch("env", {})["CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS"].to_s.include?("-C link-arg=-Wl,--no-relax") &&
+  arm64_run.lines.map(&:strip).include?("python3 .github/scripts/check_arm64_got_relaxation.py target/release/temps")
 
 otel_protobuf_compat = rust_tests.fetch("jobs").fetch("otel-protobuf-compat")
 abort "OTEL protobuf compatibility must use the release runner image" unless

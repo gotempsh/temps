@@ -23,6 +23,7 @@ import {
   emailStatusOptions,
   requestPasswordResetMutation,
 } from '@/api/client/@tanstack/react-query.gen'
+import { accountEmailCheckFailed } from '@/lib/account-email-status'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { AlertCircle, ArrowLeft, Loader2, MailCheck } from 'lucide-react'
@@ -45,8 +46,16 @@ export const ForgotPassword = () => {
   // configured (request_password_reset returns 503 otherwise). Surface
   // that up front so the user isn't told "check your inbox" for an email
   // that will never arrive.
-  const { data: emailStatus } = useQuery(emailStatusOptions())
-  const resetAvailable = emailStatus?.password_reset_available ?? true
+  const {
+    data: emailStatus,
+    refetch: recheckEmailStatus,
+    isFetching: recheckingEmailStatus,
+  } = useQuery(emailStatusOptions())
+  // A failed check is not a missing setup: keep the form usable and offer a
+  // retry instead of telling the user reset does not exist.
+  const checkFailed = accountEmailCheckFailed(emailStatus)
+  const resetAvailable =
+    checkFailed || (emailStatus?.password_reset_available ?? true)
 
   const form = useForm<ForgotPasswordFormData>({
     resolver: zodResolver(forgotPasswordSchema),
@@ -115,6 +124,28 @@ export const ForgotPassword = () => {
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
+              {checkFailed && (
+                <Alert>
+                  <AlertCircle className="h-4 w-4" />
+                  <AlertTitle>Could not check password reset</AlertTitle>
+                  <AlertDescription className="space-y-2">
+                    <p>
+                      The server could not confirm that reset emails can be sent
+                      right now. Try again in a moment.
+                    </p>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => void recheckEmailStatus()}
+                      disabled={recheckingEmailStatus}
+                    >
+                      Retry
+                    </Button>
+                  </AlertDescription>
+                </Alert>
+              )}
+
               {!resetAvailable && (
                 <Alert variant="destructive">
                   <AlertCircle className="h-4 w-4" />

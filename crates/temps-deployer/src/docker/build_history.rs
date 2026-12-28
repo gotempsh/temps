@@ -366,6 +366,7 @@ mod tests {
     #[test]
     fn only_secret_arguments_passed_with_a_value_are_looked_for() {
         let request = BuildRequest {
+            pull_base_images: false,
             cache_from: Vec::new(),
             image_name: "app:1".to_string(),
             context_path: "/tmp".into(),

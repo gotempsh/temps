@@ -631,7 +631,7 @@ fn worker_restart_reason(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::externalsvc::ServiceType;
     use crate::services::test_support::*;
@@ -644,7 +644,10 @@ mod tests {
     /// encryption needed: the fields read by `repoint_continuous_archive_source`
     /// before the Postgres-specific decryption branch are only `service_type`,
     /// `id`, and `name`.
-    fn repoint_test_service(id: i32, service_type: &str) -> external_services::Model {
+    pub(in crate::services::manager) fn repoint_test_service(
+        id: i32,
+        service_type: &str,
+    ) -> external_services::Model {
         let now = Utc::now();
         external_services::Model {
             id,

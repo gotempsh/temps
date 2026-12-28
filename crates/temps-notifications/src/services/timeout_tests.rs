@@ -60,6 +60,7 @@ fn email_row(id: i32, port: u16) -> notification_providers::Model {
             .encrypt_string(&email_config(port, &["ops@example.com"]).to_string())
             .unwrap(),
         enabled: true,
+        use_for_account_email: false,
         created_at: Utc::now(),
         updated_at: Utc::now(),
     }

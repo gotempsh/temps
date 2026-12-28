@@ -132,14 +132,7 @@ export async function confirmRisk(
   if (lines.length === 0 || yes) return true
   for (const line of lines) warning(line)
   const confirmed = await promptConfirm({ message: question, default: false, toStderr: json })
-  if (!confirmed) {
-    if (json) {
-      warning('Cancelled; nothing was changed.')
-      process.exitCode = 1
-    } else {
-      cancelled('Cancelled; nothing was changed.')
-    }
-  }
+  if (!confirmed) cancelled('Cancelled; nothing was changed.', { toStderr: json })
   return confirmed
 }
 

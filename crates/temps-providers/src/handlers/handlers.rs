@@ -24,7 +24,7 @@ use temps_core::{
     },
     problemdetails::Problem,
 };
-use temps_providers_core::service_errors::worker_node_required;
+use temps_providers_core::service_errors::{service_operation_refused, worker_node_required};
 use tracing::{error, info, warn};
 use utoipa::OpenApi;
 
@@ -72,6 +72,7 @@ pub(crate) fn external_service_problem(
     }
     engine_problem(error)
         .or_else(|| worker_node_required(error))
+        .or_else(|| service_operation_refused(error))
         .or_else(|| missing_resource_problem(error))
         .or_else(|| data_safety_problem(error))
         .or_else(|| service_name_problem(error))
@@ -151,6 +152,16 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
                 .value("service_id", *service_id)
                 .build(),
         ),
+        // The settings need a new container and the service runs on a worker
+        // node: a 409 naming them, with nothing stored or stopped.
+        E::WorkerContainerFixed { service_id, .. } => Some(
+            conflict()
+                .title("Change Needs A New Container")
+                .detail(error.to_string())
+                .value("error_code", "WORKER_CONTAINER_FIXED")
+                .value("service_id", *service_id)
+                .build(),
+        ),
         // A database that belongs to the other side (a sandbox's to a
         // deployment, or the reverse) was left untouched: a 409 naming the
         // database and what to rename or remove.
@@ -160,6 +171,15 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
                 .detail(error.to_string())
                 .value("error_code", "SANDBOX_NAMESPACE_CONFLICT")
                 .value("service_id", *service_id)
+                .build(),
+        ),
+        // Nothing was made with a key that is not the installation's: a 409
+        // saying what to do.
+        E::EncryptionKeyDoesNotFit { .. } => Some(
+            conflict()
+                .title("Encryption Key Does Not Fit")
+                .detail(error.to_string())
+                .value("error_code", "ENCRYPTION_KEY_DOES_NOT_FIT")
                 .build(),
         ),
         // Archiving the service cannot be set up (an HA cluster): a 409
@@ -216,7 +236,12 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
         | E::DuplicateServiceType { .. }
         | E::InternalError { .. }
         | E::AgentUnanswered { .. }
+        | E::ServiceOperationRejected { .. }
         | E::NodeBusy { .. }
+        | E::HostPolicyDenied { .. }
+        | E::ServiceOperationUnsupported { .. }
+        | E::InvalidServiceOperation { .. }
+        | E::SwitchoverRefusedAfterLift { .. }
         | E::ServiceNodeLost { .. }
         | E::DockerUnavailable(_)
         | E::LocalWorkloadsDisabled { .. }
@@ -233,6 +258,7 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
         | E::SwitchoverRefused { .. }
         | E::SwitchoverFailed { .. }
         | E::ClusterMemberRemovalIncomplete { .. }
+        | E::ClusterMemberRemovalNeedsMonitor { .. }
         | E::ClusterMemberRemovalUnconfirmed { .. }
         | E::ClusterClaimTakenOver { .. }
         | E::ClusterClaimUnconfirmed { .. }
@@ -280,6 +306,7 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
         | E::ArchiveSourceDesynced { .. }
         | E::ParameterValidationFailed { .. }
         | E::DataSafetyRefusal { .. }
+        | E::WorkerContainerFixed { .. }
         | E::ClusterDnsUnavailable { .. }
         | E::StartFailed { .. }
         | E::ClusterRestoreFailed { .. }
@@ -295,7 +322,12 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
         | E::DuplicateServiceType { .. }
         | E::InternalError { .. }
         | E::AgentUnanswered { .. }
+        | E::ServiceOperationRejected { .. }
         | E::NodeBusy { .. }
+        | E::HostPolicyDenied { .. }
+        | E::ServiceOperationUnsupported { .. }
+        | E::InvalidServiceOperation { .. }
+        | E::SwitchoverRefusedAfterLift { .. }
         | E::ServiceNodeLost { .. }
         | E::DockerUnavailable(_)
         | E::LocalWorkloadsDisabled { .. }
@@ -306,6 +338,7 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
         | E::InvalidHealthcheck { .. }
         | E::HealthcheckUnsupported { .. }
         | E::ContinuousArchiveUnsupported { .. }
+        | E::EncryptionKeyDoesNotFit { .. }
         | E::HealthcheckDefaultConflictsWithService { .. }
         | E::ClusterMemberProvisioning { .. }
         | E::ClusterNotSettled { .. }
@@ -313,6 +346,7 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
         | E::SwitchoverRefused { .. }
         | E::SwitchoverFailed { .. }
         | E::ClusterMemberRemovalIncomplete { .. }
+        | E::ClusterMemberRemovalNeedsMonitor { .. }
         | E::ClusterMemberRemovalUnconfirmed { .. }
         | E::ClusterClaimTakenOver { .. }
         | E::ClusterClaimUnconfirmed { .. }
@@ -352,6 +386,8 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         E::SwitchoverFailed { .. } => "Switchover Not Completed",
         // The monitor still lists the member: retrying finishes it.
         E::ClusterMemberRemovalIncomplete { .. } => "Cluster Member Removal Incomplete",
+        // Nothing was changed: the monitor has to answer first.
+        E::ClusterMemberRemovalNeedsMonitor { .. } => "Failover Monitor Unavailable",
         E::ClusterMemberRemovalUnconfirmed { .. } => "Cluster Member Removal Unconfirmed",
         E::ClusterClaimTakenOver { .. } => "Cluster Taken Over",
         E::ClusterClaimUnconfirmed { .. } => "Cluster Claim Unconfirmed",
@@ -407,6 +443,7 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         | E::ArchiveSourceDesynced { .. }
         | E::ParameterValidationFailed { .. }
         | E::DataSafetyRefusal { .. }
+        | E::WorkerContainerFixed { .. }
         | E::StartFailed { .. }
         | E::ClusterRestoreFailed { .. }
         | E::UpgradeInProgress { .. }
@@ -421,11 +458,18 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         | E::DuplicateServiceType { .. }
         | E::InternalError { .. }
         | E::AgentUnanswered { .. }
+        | E::ServiceOperationRejected { .. }
+        // Classified by `service_operation_refused`.
+        | E::HostPolicyDenied { .. }
+        | E::ServiceOperationUnsupported { .. }
+        | E::InvalidServiceOperation { .. }
+        | E::SwitchoverRefusedAfterLift { .. }
         | E::DockerUnavailable(_)
         | E::LocalWorkloadsDisabled { .. }
         | E::InvalidHealthcheck { .. }
         | E::HealthcheckUnsupported { .. }
         | E::ContinuousArchiveUnsupported { .. }
+        | E::EncryptionKeyDoesNotFit { .. }
         | E::HealthcheckDefaultConflictsWithService { .. }
         | E::Engine { .. } => return None,
     };
@@ -673,7 +717,13 @@ pub fn configure_routes() -> Router<Arc<AppState>> {
         .route("/external-services/{id}/members", post(add_cluster_member))
         .route(
             "/external-services/{id}/members/{member_id}",
-            get(get_cluster_member).delete(remove_cluster_member),
+            // A removal goes to its end when the client disconnects, so its
+            // audit entry is written then too.
+            get(get_cluster_member)
+                .delete(remove_cluster_member)
+                .layer(axum::middleware::from_fn(
+                    temps_core::completed_writes::run_writes_to_completion,
+                )),
         )
         .route(
             "/external-services/{id}/members/{member_id}/promote",
@@ -974,7 +1024,7 @@ fn refuse_assistant_supplied_secrets(
     responses(
         (status = 201, description = "Service created successfully", body = ExternalServiceInfo),
         (status = 400, description = "Invalid request"),
-        (status = 409, description = "Service name, container, or volumes are already owned by another service or an active restore"),
+        (status = 409, description = "Service name, container, or volumes are already owned by another service or an active restore, or this server's encryption key does not open the stored secrets, so the service can get no TLS certificate; nothing was created"),
         (status = 422, description = "A plugin does not allow this image for a managed service; nothing was changed", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error")
     )
@@ -1037,13 +1087,15 @@ async fn create_service(
     // away -- a closed page, a dropped connection, a client timeout -- cancels
     // only this wait, never a service half created or created but unlinked
     // and unaudited (#2503).
-    let creation = tokio::spawn(create_service_and_follow_up(
-        app_state.clone(),
-        auth.user_id(),
-        metadata,
-        engine,
-        target_project_id,
-        service_config,
+    let creation = tokio::spawn(temps_core::saves::note_for_caller(
+        create_service_and_follow_up(
+            app_state.clone(),
+            auth.user_id(),
+            metadata,
+            engine,
+            target_project_id,
+            service_config,
+        ),
     ));
     match creation.await {
         Ok(result) => result,
@@ -1372,7 +1424,7 @@ async fn rollback_unlinked_service(
         (status = 200, description = "Service updated successfully", body = ExternalServiceInfo),
         (status = 400, description = "Invalid request"),
         (status = 404, description = "Service not found"),
-        (status = 409, description = "A major upgrade is in progress, or duplicate service names prevent safe resource control"),
+        (status = 409, description = "A major upgrade is in progress, duplicate service names prevent safe resource control, or the service runs on a worker node and the change needs a new container (then nothing was changed)"),
         (status = 422, description = "A plugin does not allow this image for a managed service; nothing was changed", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error")
     ),
@@ -2832,9 +2884,9 @@ async fn retry_cluster(
     responses(
         (status = 202, description = "Cluster member provisioning started", body = ServiceMemberInfo),
         (status = 400, description = "Validation failed (wrong topology, status, or role)"),
-        (status = 403, description = "Insufficient permissions or deployment-token caller"),
+        (status = 403, description = "Insufficient permissions, deployment-token caller, or the host policy of the worker node of one of the cluster's members denies preparing it for the new member, and no member was added"),
         (status = 404, description = "Service or requested node not found"),
-        (status = 409, description = "The member cannot be placed as requested, or this process has no local Docker daemon"),
+        (status = 409, description = "The member cannot be placed as requested; this process has no local Docker daemon; or the agent of the worker node of one of the cluster's members is too old to prepare it for the new member (error_code NODE_AGENT_UPDATE_REQUIRED), and no member was added"),
         (status = 500, description = "Internal server error")
     ),
     params(("id" = i32, Path, description = "External service ID")),
@@ -2942,8 +2994,17 @@ async fn get_cluster_member(
 ///
 /// Refuses to remove the monitor (singleton), the current primary
 /// (failover first), or any member if the cluster would drop below the
-/// 2-data-member quorum required for HA. Stops + removes the container,
-/// deletes the row, and drops the Tier-2 DNS record.
+/// 2-data-member quorum required for HA. Drops it from the failover monitor,
+/// then removes its container and data, deletes the row, and drops the
+/// Tier-2 DNS record. Until the monitor confirms the drop its data is kept.
+///
+/// If the member's node is offline, its container and data are left there. They
+/// are removed once the node is back and the monitor no longer lists the member;
+/// if the node is deleted before that, they stay on the host and may be the newest
+/// data: delete them by hand only once the monitor answers and no longer lists the
+/// member, or once the whole service is deleted. If the monitor cannot be read
+/// either, a first request still removes the member (204) without its confirmation,
+/// and a repeat of an unfinished one answers 409.
 #[utoipa::path(
     delete,
     path = "/external-services/{id}/members/{member_id}",
@@ -2951,9 +3012,9 @@ async fn get_cluster_member(
     responses(
         (status = 204, description = "Cluster member removed"),
         (status = 400, description = "Validation failed (monitor, primary, or quorum violation)"),
-        (status = 403, description = "Insufficient permissions or deployment-token caller"),
+        (status = 403, description = "Insufficient permissions, deployment-token caller, or the host policy of the failover monitor's worker node denies dropping the member. No data was removed; a member that stays `removing` may already be dropped from the monitor (an earlier attempt got no answer), so remove it again"),
         (status = 404, description = "Service or member not found"),
-        (status = 409, description = "The member is still being provisioned"),
+        (status = 409, description = "The member is still being provisioned; another request is already removing it; its node is reachable but the failover monitor cannot be read, so nothing was changed: bring the monitor back, then remove the member; its removal began but could not be finished (its data is kept until the failover monitor confirms dropping it), so remove it again; or the agent of the failover monitor's worker node is too old to drop it from the cluster (error_code NODE_AGENT_UPDATE_REQUIRED), in which case no data was removed, and a member that stays `removing` may already be dropped from the monitor (an earlier attempt got no answer), so remove it again"),
         (status = 500, description = "Internal server error")
     ),
     params(
@@ -3029,9 +3090,9 @@ async fn remove_cluster_member(
     responses(
         (status = 202, description = "The promotion was requested, not yet confirmed: the old primary is read-only, and `detail` says whether the monitor's answer was lost. Follow the outcome in the cluster health report's `switchover`", body = SwitchoverStatus),
         (status = 400, description = "Validation failed (monitor, already primary, not running, etc.)"),
-        (status = 403, description = "Insufficient permissions or deployment-token caller"),
+        (status = 403, description = "Insufficient permissions, deployment-token caller, or the node of a member denies a step in its host policy (code host_policy_denied): the primary was not changed"),
         (status = 404, description = "Service or member not found"),
-        (status = 409, description = "Switchover refused because the cluster is not in a state that keeps every acknowledged write (nothing changed), or it stopped part way (`detail` says whether the primary is writable), or the member's node stayed busy and ran nothing: retry"),
+        (status = 409, description = "Switchover refused because the cluster is not in a state that keeps every acknowledged write (nothing changed), or it stopped part way (`detail` says whether the primary is writable), or the member's node stayed busy and ran nothing: retry, or the agent of a member's node is too old for a step (error_code NODE_AGENT_UPDATE_REQUIRED): the primary was not changed"),
         (status = 500, description = "Internal error")
     ),
     params(
@@ -3423,6 +3484,7 @@ async fn run_to_completion<T: Send + 'static>(
     service_id: i32,
     work: impl std::future::Future<Output = Result<T, Problem>> + Send + 'static,
 ) -> Result<T, Problem> {
+    let work = temps_core::saves::note_for_caller(work);
     tokio::spawn(work).await.map_err(|error| {
         error!(service_id, operation, error = %error, "service operation stopped unexpectedly");
         internal_server_error()
@@ -5347,7 +5409,7 @@ mod tests {
     fn a_busy_member_node_is_a_retryable_conflict_not_a_500() {
         let error = crate::services::ExternalServiceError::NodeBusy {
             node: "worker-1".to_string(),
-            route: "/agent/services/exec".to_string(),
+            route: "/agent/services/operation".to_string(),
             detail: "Cannot execute command in 'postgres-orders-1': another operation already owns that container".to_string(),
         };
         let problem = cluster_operation_problem(&error, "promote cluster member");
@@ -5356,6 +5418,56 @@ mod tests {
         let detail = problem.body["detail"].as_str().unwrap_or_default();
         assert!(detail.contains("worker-1"), "{detail}");
         assert!(detail.contains("already owns that container"), "{detail}");
+    }
+
+    /// The three ways a managed-service operation is refused before anything
+    /// runs keep their own status on every endpoint that needs one.
+    #[test]
+    fn a_refused_service_operation_is_never_a_500() {
+        use crate::services::ExternalServiceError as E;
+        for (error, status, field, value) in [
+            (
+                E::HostPolicyDenied {
+                    source: temps_host_policy::HostPolicyDenied {
+                        capability: temps_host_policy::HostCapability::ContainerExec,
+                        node: "worker-1".to_string(),
+                    },
+                },
+                StatusCode::FORBIDDEN,
+                "capability",
+                "container_exec",
+            ),
+            (
+                E::ServiceOperationUnsupported {
+                    node: "worker-1".to_string(),
+                    operation: "drop_cluster_node",
+                },
+                StatusCode::CONFLICT,
+                "error_code",
+                "NODE_AGENT_UPDATE_REQUIRED",
+            ),
+            (
+                E::InvalidServiceOperation {
+                    container: "postgres-orders-1".to_string(),
+                    source: temps_service_protocol::ServiceOperationRefusal::InvalidParameter {
+                        operation: "drop_cluster_node",
+                        parameter: "node_name",
+                        rule: "must be a node name".to_string(),
+                    },
+                },
+                StatusCode::BAD_REQUEST,
+                "container",
+                "postgres-orders-1",
+            ),
+        ] {
+            for problem in [
+                cluster_operation_problem(&error, "promote cluster member"),
+                external_service_problem(&error, "fallback".to_string()),
+            ] {
+                assert_eq!(problem.status_code, status, "{error}");
+                assert_eq!(problem.body[field], value, "{error}");
+            }
+        }
     }
 
     #[test]
@@ -5387,6 +5499,19 @@ mod tests {
         let detail = problem.body["detail"].as_str().unwrap_or_default();
         assert!(detail.contains("'orders'"), "{detail}");
         assert!(detail.contains("HA cluster"), "{detail}");
+    }
+
+    #[test]
+    fn a_service_that_can_get_no_certificate_is_a_conflict() {
+        let error = crate::services::ExternalServiceError::EncryptionKeyDoesNotFit {
+            name: "orders".to_string(),
+            reason: crate::managed_tls::ManagedTlsError::KeyDoesNotFit.to_string(),
+        };
+        let problem = external_service_problem(&error, "fallback".to_string());
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("'orders'"), "{detail}");
+        assert!(detail.contains("encryption_key file"), "{detail}");
     }
 
     #[test]
@@ -5600,6 +5725,30 @@ mod tests {
             detail.contains("service 7") && detail.contains("in progress"),
             "{detail}"
         );
+    }
+
+    /// The console and the CLI show `detail` as it is: it names the member
+    /// and says what to do.
+    #[test]
+    fn a_removal_refused_without_the_monitor_says_what_to_do() {
+        let error = crate::services::ExternalServiceError::ClusterMemberRemovalNeedsMonitor {
+            service_id: 7,
+            member_id: 8,
+            container_name: "postgres-ha-3".to_string(),
+            reason: "timed out after 5s".to_string(),
+        };
+        let problem = cluster_operation_problem(&error, "remove cluster member");
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        let shown = |key: &str| problem.body.get(key).and_then(|v| v.as_str()).unwrap();
+        assert_eq!(shown("title"), "Failover Monitor Unavailable");
+        for part in [
+            "'postgres-ha-3' (id 8)",
+            "Nothing was changed",
+            "Bring the monitor back, then remove the member",
+            "timed out after 5s",
+        ] {
+            assert!(shown("detail").contains(part), "{}", shown("detail"));
+        }
     }
 
     fn engine_error(

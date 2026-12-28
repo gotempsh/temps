@@ -723,6 +723,79 @@
         ],
         "type": "object"
       },
+      "AccountEmailCapability": {
+        "description": "Whether account emails (password reset, email verification) can be sent,\nand if not, what is missing and where an administrator fixes it.",
+        "properties": {
+          "configured": {
+            "description": "`true` only when `status` is `configured`.",
+            "type": "boolean"
+          },
+          "reason": {
+            "description": "Why account emails are not sent; absent when they are.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "setup_path": {
+            "description": "Console path where an administrator chooses the provider; present\nonly when `status` is `not_configured`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/AccountEmailStatus"
+          }
+        },
+        "required": [
+          "configured",
+          "status"
+        ],
+        "type": "object"
+      },
+      "AccountEmailSetupResponse": {
+        "description": "Whether password reset and email verification mail is sent, and what is\nmissing if not, read from every provider (not one page of the list).",
+        "properties": {
+          "configured": {
+            "description": "A marked provider is enabled, so account emails are sent.",
+            "type": "boolean"
+          },
+          "email_providers": {
+            "description": "Email providers of any state. Zero means one must be added first.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "marked_providers": {
+            "description": "Providers marked for account emails, enabled ones first. A marked\nprovider that is disabled only needs enabling.",
+            "items": {
+              "$ref": "#/components/schemas/MarkedAccountEmailProviderResponse"
+            },
+            "type": "array"
+          },
+          "setup_path": {
+            "description": "Console path where an administrator chooses the provider.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "configured",
+          "email_providers",
+          "marked_providers",
+          "setup_path"
+        ],
+        "type": "object"
+      },
+      "AccountEmailStatus": {
+        "description": "Whether account emails can be sent, as far as the server could tell.",
+        "enum": [
+          "configured",
+          "not_configured",
+          "check_failed"
+        ],
+        "type": "string"
+      },
       "AcmeOrderResponse": {
         "properties": {
           "authorizations": {},
@@ -12129,6 +12202,10 @@
               "null"
             ]
           },
+          "pull_base_images": {
+            "description": "[`crate::BuildRequest::pull_base_images`] (protocol v3).",
+            "type": "boolean"
+          },
           "version": {
             "format": "int32",
             "minimum": 0,
@@ -23079,6 +23156,13 @@
           },
           "name": {
             "type": "string"
+          },
+          "use_for_account_email": {
+            "description": "Use this provider for account emails (password reset, email\nverification). Email providers only; instance administrators only.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         },
         "required": [
@@ -35525,7 +35609,12 @@
       },
       "EmailStatusResponse": {
         "properties": {
+          "account_email": {
+            "$ref": "#/components/schemas/AccountEmailCapability",
+            "description": "Whether password reset and email verification mail has a provider."
+          },
           "email_configured": {
+            "description": "Whether any enabled email provider exists.",
             "type": "boolean"
           },
           "oidc_providers": {
@@ -35535,12 +35624,14 @@
             "type": "array"
           },
           "password_reset_available": {
+            "description": "Whether password reset can send its email: the same as\n`account_email.configured`.",
             "type": "boolean"
           }
         },
         "required": [
           "email_configured",
           "password_reset_available",
+          "account_email",
           "oidc_providers"
         ],
         "type": "object"
@@ -35932,6 +36023,97 @@
           }
         },
         "type": "object"
+      },
+      "EncryptionKeyResponse": {
+        "description": "The encryption key this server runs with. Never the key itself.",
+        "properties": {
+          "can_be_kept": {
+            "description": "Whether an administrator can keep it although it does not fit. Not when\nanother key is on record.",
+            "type": "boolean"
+          },
+          "key": {
+            "description": "The fingerprint of the key, which keeping it asks for.",
+            "example": "local:0123456789abcdef",
+            "type": "string"
+          },
+          "not_judged": {
+            "description": "Some of the places with values nobody can judge: they may not be encrypted\nat all, or are outside the database.",
+            "example": [
+              "git_providers.auth_config"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "refuses_secrets": {
+            "description": "Whether new secrets are refused: it opens none of those people entered, or\nanother key was put on record while this server ran.",
+            "type": "boolean"
+          },
+          "secrets_opened": {
+            "description": "How many of the secrets it was tried on it opened.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "secrets_tried": {
+            "description": "How many it was tried on, once it did not fit. None when another key is\non record.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "since": {
+            "description": "Since when it does not fit (ISO 8601).",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "description": "Where the key is read from: a file, or an environment variable.",
+            "example": "/var/lib/temps/encryption_key",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "started_in_spite_of_the_record": {
+            "description": "Whether another key is on record and an operator started the server in\nspite of that, with `--start-with-unopened-data-keys`. What is saved is\nthen encrypted with this key.",
+            "type": "boolean"
+          },
+          "state": {
+            "$ref": "#/components/schemas/EncryptionKeyState"
+          },
+          "unopened": {
+            "description": "Some of the columns with secrets it does not open.",
+            "example": [
+              "project_mcp_definitions.config"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "state",
+          "key",
+          "can_be_kept",
+          "refuses_secrets",
+          "started_in_spite_of_the_record",
+          "secrets_opened",
+          "secrets_tried",
+          "unopened",
+          "not_judged"
+        ],
+        "type": "object"
+      },
+      "EncryptionKeyState": {
+        "enum": [
+          "confirmed",
+          "not_confirmed",
+          "does_not_fit"
+        ],
+        "type": "string"
       },
       "EndpointDto": {
         "description": "One DNS record on the wire. Mirrors `service_endpoints::Model` but\nkeeps the API stable across entity evolution. `target_ip` is a string\n(v4 or v6 literal, or CNAME target hostname) parsed by the resolver.",
@@ -54709,6 +54891,20 @@
         ],
         "type": "object"
       },
+      "KeepEncryptionKeyRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "description": "The fingerprint of the key that was shown (`key`). Another one means that\nthe server's key changed since.",
+            "example": "local:0123456789abcdef",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "type": "object"
+      },
       "KeepSandbox": {
         "description": "Which sandbox the chats keep when a chat with a sandbox of its own joins a\nworkspace that already has one.",
         "enum": [
@@ -57659,6 +57855,28 @@
           "object_key_prefix",
           "topic_arn",
           "cli_command"
+        ],
+        "type": "object"
+      },
+      "MarkedAccountEmailProviderResponse": {
+        "description": "An email provider marked for account emails.",
+        "properties": {
+          "enabled": {
+            "description": "Account emails go only through a marked provider that is enabled.",
+            "type": "boolean"
+          },
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "enabled"
         ],
         "type": "object"
       },
@@ -63090,6 +63308,10 @@
           "updated_at": {
             "format": "date-time",
             "type": "string"
+          },
+          "use_for_account_email": {
+            "description": "Whether password reset and email verification mail goes through this\nprovider. Only email providers can be marked, by an administrator.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -63098,6 +63320,7 @@
           "provider_type",
           "config",
           "enabled",
+          "use_for_account_email",
           "created_at",
           "updated_at"
         ],
@@ -82698,6 +82921,15 @@
         "properties": {
           "identity_token": {
             "$ref": "#/components/schemas/SecretString"
+          },
+          "newest_build_version": {
+            "description": "The newest version of [`BuildSpec`] the runner can build. One that\nleaves it out predates it and builds up to version 2.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
@@ -103735,6 +103967,13 @@
               "string",
               "null"
             ]
+          },
+          "use_for_account_email": {
+            "description": "Use this provider for account emails (password reset, email\nverification). Email providers only; instance administrators only.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -104570,6 +104809,13 @@
           "name": {
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "use_for_account_email": {
+            "description": "Use this provider for account emails (password reset, email\nverification). Email providers only; instance administrators only.",
+            "type": [
+              "boolean",
               "null"
             ]
           }
@@ -131069,7 +131315,7 @@
                 }
               }
             },
-            "description": "Email configuration status"
+            "description": "Email configuration status. A check that could not run is reported as `account_email.status = check_failed`, so sign-in options stay available."
           },
           "500": {
             "description": "Internal server error"
@@ -131355,8 +131601,11 @@
             },
             "description": "Reset email sent if account exists"
           },
+          "500": {
+            "description": "Whether a provider is set for account emails could not be checked; try again"
+          },
           "503": {
-            "description": "Email service not configured"
+            "description": "No email provider is set for account emails"
           }
         },
         "tags": [
@@ -131432,6 +131681,9 @@
           },
           "403": {
             "description": "Browser session required"
+          },
+          "409": {
+            "description": "The stored second factor does not open with the server's encryption key"
           },
           "428": {
             "description": "MFA setup required"
@@ -131512,6 +131764,9 @@
           },
           "401": {
             "description": "Invalid MFA code"
+          },
+          "409": {
+            "description": "The stored second factor does not open with the server's encryption key"
           },
           "429": {
             "description": "Second factor locked after repeated wrong codes"
@@ -131834,7 +132089,7 @@
                 }
               }
             },
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions, or the service's worker node denies the check in its host policy (code host_policy_denied)"
           },
           "404": {
             "content": {
@@ -131854,7 +132109,7 @@
                 }
               }
             },
-            "description": "The backup would restart the database and `confirm_restart` was not true (error_code RESTART_CONFIRMATION_REQUIRED); nothing was started"
+            "description": "The backup would restart the database and `confirm_restart` was not true (error_code RESTART_CONFIRMATION_REQUIRED), or the agent of the service's worker node is too old for the check (error_code NODE_AGENT_UPDATE_REQUIRED) or rejected it, for example because it no longer accepts this server's token (error_code NODE_REJECTED_BACKUP_CHECK); nothing was started"
           },
           "500": {
             "content": {
@@ -131865,6 +132120,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The backup tools could not be checked on the service's worker node (nothing was started), or the database is temporarily unavailable; retry"
           }
         },
         "security": [
@@ -131922,7 +132187,7 @@
                 }
               }
             },
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions, or the service's worker node denies the check in its host policy (code host_policy_denied)"
           },
           "404": {
             "content": {
@@ -131934,6 +132199,16 @@
             },
             "description": "External service not found"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The agent of the service's worker node is too old for the check (error_code NODE_AGENT_UPDATE_REQUIRED) or rejected it, for example because it no longer accepts this server's token (error_code NODE_REJECTED_BACKUP_CHECK); nothing was checked"
+          },
           "500": {
             "content": {
               "application/json": {
@@ -131943,6 +132218,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The backup tools could not be checked on the service's worker node, or the database is temporarily unavailable; retry"
           }
         },
         "security": [
@@ -132890,7 +133175,7 @@
                 }
               }
             },
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions, or the service's worker node denies the check in its host policy (code host_policy_denied)"
           },
           "404": {
             "content": {
@@ -132901,6 +133186,16 @@
               }
             },
             "description": "S3 source or service not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The agent of the service's worker node is too old for the check from the container (error_code NODE_AGENT_UPDATE_REQUIRED), or the container cannot resolve the cluster's addresses and must be recreated: the check from the container did not run"
           },
           "500": {
             "content": {
@@ -135021,6 +135316,16 @@
           },
           "404": {
             "description": "Blob service not enabled"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The service runs on a worker node and the change needs a new container; nothing was changed"
           },
           "500": {
             "description": "Internal server error"
@@ -142887,7 +143192,7 @@
             "description": "Invalid request"
           },
           "409": {
-            "description": "Service name, container, or volumes are already owned by another service or an active restore"
+            "description": "Service name, container, or volumes are already owned by another service or an active restore, or this server's encryption key does not open the stored secrets, so the service can get no TLS certificate; nothing was created"
           },
           "422": {
             "content": {
@@ -143614,7 +143919,7 @@
             "description": "Service not found"
           },
           "409": {
-            "description": "A major upgrade is in progress, or duplicate service names prevent safe resource control"
+            "description": "A major upgrade is in progress, duplicate service names prevent safe resource control, or the service runs on a worker node and the change needs a new container (then nothing was changed)"
           },
           "422": {
             "content": {
@@ -144894,13 +145199,13 @@
             "description": "Validation failed (wrong topology, status, or role)"
           },
           "403": {
-            "description": "Insufficient permissions or deployment-token caller"
+            "description": "Insufficient permissions, deployment-token caller, or the host policy of the worker node of one of the cluster's members denies preparing it for the new member, and no member was added"
           },
           "404": {
             "description": "Service or requested node not found"
           },
           "409": {
-            "description": "The member cannot be placed as requested, or this process has no local Docker daemon"
+            "description": "The member cannot be placed as requested; this process has no local Docker daemon; or the agent of the worker node of one of the cluster's members is too old to prepare it for the new member (error_code NODE_AGENT_UPDATE_REQUIRED), and no member was added"
           },
           "500": {
             "description": "Internal server error"
@@ -144919,7 +145224,7 @@
     },
     "/external-services/{id}/members/{member_id}": {
       "delete": {
-        "description": "Refuses to remove the monitor (singleton), the current primary\n(failover first), or any member if the cluster would drop below the\n2-data-member quorum required for HA. Stops + removes the container,\ndeletes the row, and drops the Tier-2 DNS record.",
+        "description": "Refuses to remove the monitor (singleton), the current primary\n(failover first), or any member if the cluster would drop below the\n2-data-member quorum required for HA. Drops it from the failover monitor,\nthen removes its container and data, deletes the row, and drops the\nTier-2 DNS record. Until the monitor confirms the drop its data is kept.\n\nIf the member's node is offline, its container and data are left there. They\nare removed once the node is back and the monitor no longer lists the member;\nif the node is deleted before that, they stay on the host and may be the newest\ndata: delete them by hand only once the monitor answers and no longer lists the\nmember, or once the whole service is deleted. If the monitor cannot be read\neither, a first request still removes the member (204) without its confirmation,\nand a repeat of an unfinished one answers 409.",
         "operationId": "remove_cluster_member",
         "parameters": [
           {
@@ -144951,13 +145256,13 @@
             "description": "Validation failed (monitor, primary, or quorum violation)"
           },
           "403": {
-            "description": "Insufficient permissions or deployment-token caller"
+            "description": "Insufficient permissions, deployment-token caller, or the host policy of the failover monitor's worker node denies dropping the member. No data was removed; a member that stays `removing` may already be dropped from the monitor (an earlier attempt got no answer), so remove it again"
           },
           "404": {
             "description": "Service or member not found"
           },
           "409": {
-            "description": "The member is still being provisioned"
+            "description": "The member is still being provisioned; another request is already removing it; its node is reachable but the failover monitor cannot be read, so nothing was changed: bring the monitor back, then remove the member; its removal began but could not be finished (its data is kept until the failover monitor confirms dropping it), so remove it again; or the agent of the failover monitor's worker node is too old to drop it from the cluster (error_code NODE_AGENT_UPDATE_REQUIRED), in which case no data was removed, and a member that stays `removing` may already be dropped from the monitor (an earlier attempt got no answer), so remove it again"
           },
           "500": {
             "description": "Internal server error"
@@ -145067,13 +145372,13 @@
             "description": "Validation failed (monitor, already primary, not running, etc.)"
           },
           "403": {
-            "description": "Insufficient permissions or deployment-token caller"
+            "description": "Insufficient permissions, deployment-token caller, or the node of a member denies a step in its host policy (code host_policy_denied): the primary was not changed"
           },
           "404": {
             "description": "Service or member not found"
           },
           "409": {
-            "description": "Switchover refused because the cluster is not in a state that keeps every acknowledged write (nothing changed), or it stopped part way (`detail` says whether the primary is writable), or the member's node stayed busy and ran nothing: retry"
+            "description": "Switchover refused because the cluster is not in a state that keeps every acknowledged write (nothing changed), or it stopped part way (`detail` says whether the primary is writable), or the member's node stayed busy and ran nothing: retry, or the agent of a member's node is too old for a step (error_code NODE_AGENT_UPDATE_REQUIRED): the primary was not changed"
           },
           "500": {
             "description": "Internal error"
@@ -147148,7 +147453,7 @@
                 }
               }
             },
-            "description": "A major upgrade is in progress, the service is still being created or starting, or the recreate guard kept its existing container so the mode was not applied"
+            "description": "A major upgrade is in progress, the service is still being created or starting, the recreate guard kept its existing container so the mode was not applied, or this server's encryption key does not open the stored secrets, so it makes no CA"
           },
           "500": {
             "content": {
@@ -155657,6 +155962,9 @@
           "400": {
             "description": "Validation error"
           },
+          "409": {
+            "description": "The server's encryption key does not fit the stored secrets, or the name or an address belongs to another node or to the control plane; the node was not registered"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -155706,11 +156014,14 @@
           "401": {
             "description": "Unauthorized"
           },
+          "403": {
+            "description": "Insufficient permissions, or the node running the failover monitor of a cluster with a member here denies dropping it in its host policy (code host_policy_denied); the node was not removed"
+          },
           "404": {
             "description": "Node not found"
           },
           "409": {
-            "description": "Node still has active containers, live sandboxes, or containers Temps could not confirm were removed (retry with force=true only if the host is gone), or it is the only target node of an environment's placement (`placements` names them; change their target nodes first). For a node the control plane cannot reach that live deployments still serve from, `force_removes_serving` is set and `serving_environments` names them: force=true removes it anyway (ADR 057)"
+            "description": "Node still has active containers, live sandboxes, or containers Temps could not confirm were removed (retry with force=true only if the host is gone), or it is the only target node of an environment's placement (`placements` names them; change their target nodes first). With force=true on a node that is gone: a cluster member on it was kept (its failover monitor has not confirmed it is dropped, or the cluster would lose its quorum), or the agent of the node running that monitor is too old to drop it (error_code NODE_AGENT_UPDATE_REQUIRED); `retired_members` lists those already retired. For a node the control plane cannot reach that live deployments still serve from, `force_removes_serving` is set and `serving_environments` names them: force=true removes it anyway (ADR 057)"
           },
           "500": {
             "description": "Internal server error"
@@ -158125,6 +158436,16 @@
           },
           "404": {
             "description": "KV service not enabled"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The service runs on a worker node and the change needs a new container; nothing was changed"
           },
           "500": {
             "description": "Internal server error"
@@ -162941,6 +163262,42 @@
           }
         ],
         "summary": "Create a new notification provider",
+        "tags": [
+          "Notification Providers"
+        ],
+        "x-maturity": "beta"
+      }
+    },
+    "/notification-providers/account-email": {
+      "get": {
+        "operationId": "get_account_email_setup",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountEmailSetupResponse"
+                }
+              }
+            },
+            "description": "Account email setup"
+          },
+          "401": {
+            "description": "Not signed in"
+          },
+          "403": {
+            "description": "Missing notification_providers:read"
+          },
+          "500": {
+            "description": "The providers could not be read; try again"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Account email setup: which providers send password reset and email\nverification mail, and what is missing when none does",
         "tags": [
           "Notification Providers"
         ],
@@ -172326,8 +172683,11 @@
           "404": {
             "description": "Project group or variable not found"
           },
+          "409": {
+            "description": "The stored value does not open with the server's encryption key"
+          },
           "500": {
-            "description": "The value could not be decrypted, or the reveal could not be audit-logged"
+            "description": "The reveal could not be audit-logged"
           }
         },
         "security": [
@@ -187014,7 +187374,7 @@
                 }
               }
             },
-            "description": "A plugin does not allow this image or this way to deploy"
+            "description": "The image is not allowed, by a plugin or by the project's rule about images that run as root, or a plugin does not allow this way to deploy"
           },
           "500": {
             "description": "Internal server error"
@@ -187137,7 +187497,7 @@
                 }
               }
             },
-            "description": "A plugin does not allow this image or this way to deploy"
+            "description": "The image is not allowed, by a plugin or by the project's rule about images that run as root, or a plugin does not allow this way to deploy"
           },
           "500": {
             "description": "Internal server error"
@@ -188918,6 +189278,9 @@
           "404": {
             "description": "Project not found"
           },
+          "409": {
+            "description": "A stored value does not open with the server's encryption key"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -189031,6 +189394,9 @@
           "404": {
             "description": "Project not found"
           },
+          "409": {
+            "description": "A stored value does not open with the server's encryption key"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -189119,7 +189485,7 @@
             "description": "Project, key, or integration not found"
           },
           "409": {
-            "description": "Environment variable key is ambiguous"
+            "description": "Environment variable key is ambiguous, or its stored value does not open with the server's encryption key"
           },
           "500": {
             "description": "Internal server error"
@@ -189184,6 +189550,9 @@
           },
           "404": {
             "description": "Project not found"
+          },
+          "409": {
+            "description": "A stored value does not open with the server's encryption key"
           },
           "500": {
             "description": "Internal server error, or the reveal could not be audited"
@@ -189407,7 +189776,7 @@
             "description": "Project or variable not found"
           },
           "409": {
-            "description": "Environment variable key is ambiguous"
+            "description": "Environment variable key is ambiguous, or its stored value does not open with the server's encryption key"
           },
           "500": {
             "description": "Internal server error"
@@ -189515,6 +189884,9 @@
           "404": {
             "description": "Project or variable not found"
           },
+          "409": {
+            "description": "A stored value does not open with the server's encryption key"
+          },
           "500": {
             "description": "Internal server error"
           }
@@ -189579,6 +189951,9 @@
           },
           "404": {
             "description": "Project or variable not found"
+          },
+          "409": {
+            "description": "The key is already used in the same scope, or the stored plain value cannot become a secret while the server's encryption key is not confirmed"
           },
           "500": {
             "description": "Internal server error"
@@ -209553,6 +209928,9 @@
           "404": {
             "description": "MCP server or field not found"
           },
+          "409": {
+            "description": "The stored value does not open with the server's encryption key"
+          },
           "500": {
             "description": "Configuration read or audit failed"
           }
@@ -222352,6 +222730,94 @@
         ]
       }
     },
+    "/settings/encryption-key": {
+      "get": {
+        "description": "The key is tried on the stored secrets once at every start, before Temps\nencrypts anything. While it does not open them, Temps encrypts no stored\nvalue on its own, so putting the original key back loses nothing.",
+        "operationId": "get_encryption_key",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EncryptionKeyResponse"
+                }
+              }
+            },
+            "description": "What is known about the encryption key"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "description": "It could not be read"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Get whether the server runs with the right encryption key.",
+        "tags": [
+          "Settings"
+        ]
+      }
+    },
+    "/settings/encryption-key/keep": {
+      "post": {
+        "description": "For when the original key is lost. The key goes on record as the one of this\ninstallation, and the server saves secrets again. No stored value changes:\nwhat the key does not open has to be entered again. A server with another key\nfile does not start any more. It never replaces a key that is on record.\n\nOnly for an instance administrator who is signed in to the console and\nconfirmed a second factor a moment ago. The audit entry is part of the\ndecision: without one, nothing changes.",
+        "operationId": "keep_encryption_key",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/KeepEncryptionKeyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EncryptionKeyResponse"
+                }
+              }
+            },
+            "description": "The key is on record"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Not an instance administrator, or an API key or token instead of a person"
+          },
+          "409": {
+            "description": "The server runs with another key than the one named, a key is on record already, or this one is not in doubt; nothing was changed"
+          },
+          "428": {
+            "description": "A recent second factor is needed"
+          },
+          "500": {
+            "description": "The key could not be recorded; nothing was changed"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Keep this server's encryption key although it does not fit.",
+        "tags": [
+          "Settings"
+        ]
+      }
+    },
     "/settings/enrollment-tokens": {
       "get": {
         "operationId": "list_enrollment_tokens",
@@ -222414,6 +222880,9 @@
           },
           "403": {
             "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "The server's encryption key does not fit the stored secrets, or the settings change it needs was refused; no token was created"
           },
           "428": {
             "description": "This installation asks for the second factor before a machine can be let in; nothing was created"
@@ -222539,6 +223008,9 @@
           },
           "403": {
             "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "The server's encryption key does not fit the stored secrets, or the settings change it needs was refused; no token was created"
           },
           "428": {
             "description": "This installation asks for the second factor before a machine can be let in; nothing was created"
@@ -222884,6 +223356,9 @@
           },
           "404": {
             "description": "MCP server or field not found"
+          },
+          "409": {
+            "description": "The stored value does not open with the server's encryption key"
           },
           "500": {
             "description": "Configuration read or audit failed"
