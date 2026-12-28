@@ -74,7 +74,17 @@ pub enum ReplaceableValues {
 
 impl ReplaceableValues {
     /// Whether `stored`, as it is in the database, is one of them.
-    pub fn allows(&self, stored: &str) -> bool {
+    pub fn allows(&self, encryption: &EncryptionService, stored: &str) -> bool {
+        // It names the key that opens it. Only when that one is open here and does
+        // not, nothing does.
+        let is_open = match EncryptionService::data_key_of(stored) {
+            Ok(None) => true,
+            Ok(Some(id)) => *self == Self::All && encryption.data_keys().contains(&id),
+            Err(_) => *self == Self::All,
+        };
+        if !is_open {
+            return false;
+        }
         match self {
             Self::All => true,
             Self::None => false,

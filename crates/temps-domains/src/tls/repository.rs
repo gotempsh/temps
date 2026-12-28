@@ -250,7 +250,8 @@ impl DefaultCertificateRepository {
                             .await?,
                         ),
                     };
-                    let renewing = replaceable.allows(&cert.private_key_pem);
+                    let renewing =
+                        replaceable.allows(&self.encryption_service, &cert.private_key_pem);
                     tracing::error!(
                         domain = %cert.domain,
                         domain_id = cert.id,
@@ -311,12 +312,12 @@ impl DefaultCertificateRepository {
         } else if cert.verification_method == "manual" {
             // Somebody brought it, so Temps cannot get another one.
             self.encryption_service
-                .encrypt_string(&cert.private_key_pem)
+                .encrypt_string_in("domains.private_key", &cert.private_key_pem)
                 .map_err(encrypting)?
         } else {
             self.encryption_service
                 .made_by_temps()
-                .encrypt_string(&cert.private_key_pem)
+                .encrypt_string_in("domains.private_key", &cert.private_key_pem)
                 .map_err(encrypting)?
         };
 

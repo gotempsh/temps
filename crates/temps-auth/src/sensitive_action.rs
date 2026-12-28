@@ -98,9 +98,11 @@ pub const STEP_UP_TTL_MINUTES: i64 = 5;
 ///
 /// # Always a person with a second factor
 ///
-/// Keeping an encryption key that does not open every stored secret
-/// ([`SensitiveAction::KeepEncryptionKey`]) cannot be undone, so it needs both
-/// whatever the settings say.
+/// Sealing the stored secrets with data keys ([`SensitiveAction::UseDataKeys`]),
+/// giving up ones that cannot be read
+/// ([`SensitiveAction::GiveUpUnreadableSecrets`]) and keeping an encryption key
+/// that does not open every stored secret ([`SensitiveAction::KeepEncryptionKey`])
+/// cannot be undone, so they need both whatever the settings say.
 ///
 /// # Operators who want the stricter posture
 ///
@@ -476,7 +478,9 @@ fn action_assurance(action: &SensitiveAction) -> ActionAssurance {
         | SensitiveAction::ChangeTailnetPrincipals { .. }
         | SensitiveAction::PublishEnvironmentHosts { .. }
         | SensitiveAction::AllowContainerCapabilities { .. } => ActionAssurance::StepUp,
-        SensitiveAction::KeepEncryptionKey => ActionAssurance::PersonWithSecondFactor,
+        SensitiveAction::UseDataKeys
+        | SensitiveAction::GiveUpUnreadableSecrets
+        | SensitiveAction::KeepEncryptionKey => ActionAssurance::PersonWithSecondFactor,
         SensitiveAction::CreateOidcProvider
         | SensitiveAction::UpdateOidcProvider { .. }
         | SensitiveAction::CreateOidcRoleMapping { .. }
@@ -713,7 +717,7 @@ mod tests {
         }
     }
 
-    fn authorizer_with_sessions(
+    pub(super) fn authorizer_with_sessions(
         sessions: Vec<temps_entities::sessions::Model>,
     ) -> DefaultSensitiveActionAuthorizer {
         let db = MockDatabase::new(DatabaseBackend::Postgres)

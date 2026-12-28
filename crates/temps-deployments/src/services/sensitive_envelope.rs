@@ -55,11 +55,15 @@ pub enum SensitiveEnvelopeError {
 /// AES-256-GCM ciphertext (base64) of the JSON-serialized map.
 pub fn seal_map(
     enc: &EncryptionService,
+    field: &str,
     map: &HashMap<String, String>,
 ) -> Result<String, SensitiveEnvelopeError> {
     let json = serde_json::to_string(map)?;
     enc.made_by_temps()
-        .encrypt_string(&json)
+        .encrypt_string_in(
+            &format!("deployment_jobs.job_config/{field}_encrypted"),
+            &json,
+        )
         .map_err(|e| SensitiveEnvelopeError::Encrypt(e.to_string()))
 }
 
@@ -89,7 +93,7 @@ pub fn write_sealed(
     if map.is_empty() {
         return Ok(());
     }
-    let sealed = seal_map(enc, map)?;
+    let sealed = seal_map(enc, field, map)?;
     job_config.insert(format!("{}_encrypted", field), Value::String(sealed));
     let mut keys: Vec<String> = map.keys().cloned().collect();
     keys.sort();
@@ -174,7 +178,7 @@ mod tests {
         map.insert("DB_PASSWORD".to_string(), "hunter2".to_string());
         map.insert("API_KEY".to_string(), "sk-live-x".to_string());
 
-        let sealed = seal_map(&enc, &map).unwrap();
+        let sealed = seal_map(&enc, "environment_variables", &map).unwrap();
         // Sealed blob must not contain any plaintext value
         assert!(!sealed.contains("hunter2"));
         assert!(!sealed.contains("sk-live-x"));

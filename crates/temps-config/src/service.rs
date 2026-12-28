@@ -2791,7 +2791,10 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
 
                 // Establish the initial connection + subscription. A failure here is
                 // non-fatal: the cache TTL still expires settings within 5s.
-                let pool = match PgPool::connect(&database_url).await {
+                let connected = async {
+                    PgPool::connect_with(temps_database::postgres_options(&database_url)?).await
+                };
+                let pool = match connected.await {
                     Ok(pool) => pool,
                     Err(e) => {
                         warn!(

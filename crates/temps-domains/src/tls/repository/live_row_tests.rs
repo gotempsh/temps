@@ -385,3 +385,63 @@ async fn an_uploaded_private_key_is_not_saved_with_a_key_that_does_not_fit() {
     };
     repo.save_certificate(issued).await.expect("it is saved");
 }
+
+/// A private key says which data key it needs. While that one is not open here, for
+/// example because its row is gone, the certificate is not replaced, also when the
+/// installation key is the right one: with the data key back, it opens.
+#[tokio::test]
+async fn a_certificate_whose_data_key_is_missing_is_not_replaced() {
+    use temps_core::data_keys::{DataKey, KeyId, KeyPurpose, KeyRing};
+    let Some((test_db, encryption, repo)) = setup().await else {
+        return;
+    };
+    let db = test_db.db.as_ref();
+    // A new installation uses data keys at once.
+    started(&test_db, &encryption).await;
+    // The database would refuse a value whose key it does not have.
+    test_db
+        .execute_sql("DROP TRIGGER sealed_value_has_its_key ON domains")
+        .await
+        .unwrap();
+    let elsewhere = EncryptionService::new(KEY).unwrap();
+    let (id, key) = (KeyId::generate().unwrap(), DataKey::generate().unwrap());
+    let mut ring = KeyRing::default();
+    ring.insert(id.clone(), KeyPurpose::Certificates, key);
+    ring.activate(KeyPurpose::Certificates, id);
+    elsewhere.install_data_keys(ring);
+    let place = "domains.private_key";
+    let missing = elsewhere.encrypt_string_in(place, "key").unwrap();
+    let opens = encryption.encrypt_string_in(place, "key").unwrap();
+    // The key of this one is here, and still does not open it.
+    let another = encryption.encrypt_string_in(place, "key").unwrap();
+    let (start, _) = opens.rsplit_once(':').unwrap();
+    let (_, body) = another.rsplit_once(':').unwrap();
+    let damaged = format!("{start}:AAAA{}", &body[4..]);
+    let mut ids = Vec::new();
+    for (name, sealed) in [
+        ("missing.example.com", &missing),
+        ("opens.example.com", &opens),
+        ("damaged.example.com", &damaged),
+    ] {
+        assert!(sealed.starts_with("tk1:"), "{sealed}");
+        let mut row: domains::ActiveModel = row(db, &encryption, name, 5, false)
+            .await
+            .into_active_model();
+        row.private_key = Set(Some(sealed.clone()));
+        ids.push(row.update(db).await.unwrap().id);
+    }
+
+    assert!(!repo.waits_for_key().await.unwrap());
+    let page = repo.expiring_certificate_page(30, 0).await.unwrap();
+    let found: Vec<_> = page
+        .iter()
+        .map(|cert| (cert.id, cert.has_lost_its_key()))
+        .collect();
+    assert_eq!(found, [(ids[1], false), (ids[2], true)]);
+    let stored = domains::Entity::find_by_id(ids[0])
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.private_key.as_deref(), Some(missing.as_str()));
+}

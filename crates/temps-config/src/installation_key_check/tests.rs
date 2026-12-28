@@ -102,10 +102,10 @@ async fn every_listed_column_can_be_looked_at() {
     let Some(database) = migrated().await else {
         return;
     };
-    for column in ENCRYPTED_COLUMNS {
+    for column in columns() {
         database
             .connection_arc()
-            .query_all(rows_with_secrets(column, Some(1)))
+            .query_all(rows_with_secrets(column).expect("it can hold a secret"))
             .await
             .unwrap_or_else(|error| panic!("{}.{}: {error}", column.table, column.column));
     }
@@ -831,20 +831,101 @@ async fn a_key_nothing_can_show_is_in_doubt_at_once() {
     assert!(!server.start(&server.wrong).await, "it made that itself");
 }
 
-/// A value a data key sealed does not say anything about this key.
+/// A value a data key sealed says nothing about the key file, whichever it is.
 #[tokio::test]
 async fn a_value_of_a_data_key_is_not_judged() {
+    use temps_core::data_keys::{DataKey, KeyId, KeyPurpose, KeyRing};
     let Some(server) = Server::new().await else {
         return;
     };
     server.project().await;
-    server.secret("OWN", &server.right).await;
+    let with_data_key = EncryptionService::new(&"a".repeat(64)).unwrap();
+    let id = KeyId::generate().unwrap();
+    let mut ring = KeyRing::default();
+    let purpose = KeyPurpose::ProviderCredentials;
+    ring.insert(id.clone(), purpose, DataKey::generate().unwrap());
+    ring.activate(purpose, id);
+    with_data_key.install_data_keys(ring);
+    let sealed = with_data_key
+        .encrypt_string_in("project_mcp_definitions.config/env", "value")
+        .unwrap();
+    assert!(sealed.starts_with("tk1:"), "{sealed}");
+    // An earlier release takes it for plain, and encrypts it with any key.
+    let twice = server.wrong.encrypt_string(&sealed).unwrap();
+    server.mcp_server("new", &[sealed]).await;
+    server.mcp_server("twice", &[twice]).await;
+
+    let db = server.database.connection_arc();
+    let unclear = |opened, tried| {
+        let of_config = |values: bool| match values {
+            true => vec!["project_mcp_definitions.config".to_string()],
+            false => Vec::new(),
+        };
+        KeyEvidence::Unclear(Unclear {
+            opened,
+            tried,
+            columns: of_config(opened < tried),
+            not_judged: of_config(true),
+        })
+    };
+    // The wrong key opens the outside of one of them, which is no proof for it.
+    assert_eq!(
+        try_installation_key(db.as_ref(), &server.wrong)
+            .await
+            .unwrap(),
+        unclear(0, 0)
+    );
     server
-        .run(
-            "INSERT INTO secrets (project_id, key, value, created_at, updated_at) \
-             SELECT id, 'NAMED', 'tk1:k1:c29tZXRoaW5n', now(), now() FROM projects",
-        )
+        .run("DELETE FROM project_mcp_definitions WHERE slug = 'twice'")
         .await;
+    for key in [&server.right, &server.wrong] {
+        let evidence = try_installation_key(db.as_ref(), key).await.unwrap();
+        assert_eq!(evidence, unclear(0, 0));
+    }
+
+    // One value the key file sealed decides beside them.
+    let old = server.right.encrypt_string("value").unwrap();
+    server.mcp_server("old", &[old]).await;
+    assert_eq!(
+        try_installation_key(db.as_ref(), &server.wrong)
+            .await
+            .unwrap(),
+        unclear(0, 1)
+    );
+    assert!(server.start(&server.right).await);
+}
+
+/// People store texts of their own that look like one of ours, encrypted or, in a
+/// column that takes both, plain. They speak for the key that opens them, and never
+/// against one.
+#[tokio::test]
+async fn a_text_that_looks_like_a_sealed_value_does_not_count_against_the_key() {
+    let Some(server) = Server::new().await else {
+        return;
+    };
+    server.project().await;
+    let texts = ["tk1:", "tk1:x:a note", "enc:v1:", "temps-encrypted-v1:mine"];
+    for (n, text) in texts.into_iter().enumerate() {
+        server
+            .run(&format!(
+                "INSERT INTO secrets (project_id, key, value, created_at, updated_at) \
+                 SELECT id, 'K{n}', '{}', now(), now() FROM projects",
+                server.right.encrypt_string(text).unwrap()
+            ))
+            .await;
+        server
+            .run(&format!(
+                "INSERT INTO git_providers (name, provider_type, auth_method, auth_config, \
+                 webhook_secret, is_active, is_default, created_at, updated_at) \
+                 VALUES ('g{n}', 'gitea', 'pat', '{{\"token\":\"{text}\"}}', '{text}', true, \
+                 false, now(), now())"
+            ))
+            .await;
+    }
+    let db = server.database.connection_arc();
+    let evidence = try_installation_key(db.as_ref(), &server.right).await;
+    assert_eq!(evidence.unwrap(), KeyEvidence::Opens);
+    assert!(!server.start(&server.wrong).await);
     assert!(server.start(&server.right).await);
 }
 
@@ -967,10 +1048,13 @@ fn a_token_that_was_never_sealed_is_recognised() {
         "glpat-0123456789abcdefghij",
         &"0123456789abcdef".repeat(4),
         "-----BEGIN PRIVATE KEY-----",
+        // Too short for a value of a data key.
+        "tk1:k1:c29tZXRoaW5n",
     ] {
         assert_eq!(look(plain), Look::Plain, "{plain}");
     }
-    assert_eq!(look("tk1:k1:c29tZXRoaW5n"), Look::Other);
+    let named = format!("tk1:k1:{}", key.encrypt_string("token").unwrap());
+    assert_eq!(look(&named), Look::Other);
 }
 
 /// Nobody entered anything. What Temps replaces by itself does not decide while an
@@ -1034,26 +1118,12 @@ async fn workflow_data_shows_the_key() {
     }
 }
 
-/// A new column that is tied to its row is either tried or said to be left out.
-#[test]
-fn every_column_tied_to_its_row_is_accounted_for() {
-    for column in ENCRYPTED_COLUMNS {
-        let is_tied = matches!(
-            column.binding,
-            temps_core::stored_encryption::Binding::Row(_)
-        );
-        let is_known =
-            associated_data(column).is_some() || NOT_TRIED.contains(&(column.table, column.column));
-        assert_eq!(is_tied, is_known, "{}.{}", column.table, column.column);
-    }
-}
-
 /// Every name in the list is a column there is.
 #[test]
 fn the_columns_temps_fills_itself_are_listed_columns() {
     for (table, name, _) in NOT_JUST_ENTERED {
         assert!(
-            ENCRYPTED_COLUMNS
+            columns()
                 .iter()
                 .any(|column| column.table == *table && column.column == *name),
             "{table}.{name}"

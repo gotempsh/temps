@@ -802,7 +802,7 @@ impl HttpChecksService {
         let credential = match input.credential {
             Some(Some(value)) => Some(
                 self.encryption
-                    .encrypt_string(&value)
+                    .encrypt_string_in("http_checks.encrypted_credential", &value)
                     .map_err(|_| HttpChecksError::Encryption { project_id })?,
             ),
             // An explicit null removes a stored inline credential.
@@ -830,7 +830,7 @@ impl HttpChecksService {
         }
         let encrypted_spec = self
             .encryption
-            .encrypt_string(&spec)
+            .encrypt_string_in("http_checks.encrypted_spec", &spec)
             .map_err(|_| HttpChecksError::Encryption { project_id })?;
         let now = Utc::now();
         // Whether what the check calls, or with what, changed. Only then is

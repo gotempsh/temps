@@ -783,7 +783,7 @@ impl BackupCommand {
         let cloud_link = if stateless {
             CloudLinkOutcome::InDatabase
         } else {
-            reconcile_cloud_link_state(data_dir, encryption_key)
+            reconcile_cloud_link_state(data_dir, encryption_key, Some(restored_db)).await
         };
         backup_restore_summary::RestoreReport {
             restored_services,

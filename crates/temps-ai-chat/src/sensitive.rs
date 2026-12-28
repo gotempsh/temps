@@ -82,7 +82,7 @@ pub(crate) fn encrypt_value(
     let plaintext = serde_json::to_vec(value).map_err(|error| error.to_string())?;
     let ciphertext = encryption
         .made_by_temps()
-        .encrypt(&plaintext)
+        .encrypt_in("ai_pending_actions.params/__temps_encrypted_v1", &plaintext)
         .map_err(|error| error.to_string())?;
     Ok(serde_json::json!({
         CIPHERTEXT_FIELD: ciphertext,

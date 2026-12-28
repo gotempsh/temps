@@ -239,6 +239,15 @@ impl TempsPlugin for ConfigPlugin {
 
         // The standalone proxy's plugin context has no data keys.
         let data_keys = context.get_service::<temps_config::data_keys::DataKeys>();
+        let encryption_state = data_keys.clone().map(|data_keys| {
+            Arc::new(crate::encryption::EncryptionHandlerState {
+                db: db.clone(),
+                data_keys,
+                start: context.require_service::<temps_config::data_keys::backup::GuardedStart>(),
+                audit_service: context.require_service::<temps_audit::AuditService>(),
+                sensitive_action_authorizer: sensitive_action_authorizer.clone(),
+            })
+        });
         let encryption_key_state = Arc::new(crate::encryption_key::EncryptionKeyHandlerState {
             config_service: config_service.clone(),
             encryption_service: encryption_service.clone(),
@@ -287,6 +296,12 @@ impl TempsPlugin for ConfigPlugin {
                 crate::plugin_rules::configure_plugin_rules_routes().with_state(plugin_rules_state),
             );
 
+        let routes = match encryption_state {
+            Some(state) => {
+                routes.merge(crate::encryption::configure_encryption_routes().with_state(state))
+            }
+            None => routes,
+        };
         let routes = match keep_encryption_key_state {
             Some(state) => routes.merge(
                 crate::encryption_key::keep::configure_keep_encryption_key_routes()
@@ -302,6 +317,19 @@ impl TempsPlugin for ConfigPlugin {
         // The standalone proxy's plugin context has none.
         let data_keys = context.get_service::<temps_config::data_keys::DataKeys>()?;
         let mut middleware = PluginMiddlewareCollection::new();
+        let without_data_keys = data_keys.clone();
+        middleware.add_middleware(
+            "saves_without_data_keys",
+            self.name(),
+            MiddlewarePriority::Business,
+            MiddlewareCondition::Always,
+            move |request, next| {
+                let data_keys = without_data_keys.clone();
+                Box::pin(async move {
+                    Ok(crate::encryption::explain_refused_saves(data_keys, request, next).await)
+                })
+            },
+        );
         middleware.add_middleware(
             "refused_saves",
             self.name(),
@@ -327,6 +355,7 @@ impl TempsPlugin for ConfigPlugin {
         doc.merge(crate::outbound::OutboundApiDoc::openapi());
         doc.merge(crate::encryption_key::EncryptionKeyApiDoc::openapi());
         doc.merge(crate::plugin_rules::PluginRulesApiDoc::openapi());
+        doc.merge(crate::encryption::EncryptionApiDoc::openapi());
         Some(doc)
     }
 }
@@ -412,6 +441,7 @@ mod tests {
         expected.merge(crate::private_ingress::PrivateIngressApiDoc::openapi());
         expected.merge(crate::outbound::OutboundApiDoc::openapi());
         expected.merge(crate::plugin_rules::PluginRulesApiDoc::openapi());
+        expected.merge(crate::encryption::EncryptionApiDoc::openapi());
         expected.merge(crate::encryption_key::EncryptionKeyApiDoc::openapi());
         assert_eq!(
             schema.paths.paths.keys().collect::<Vec<_>>(),
@@ -425,6 +455,7 @@ mod tests {
             .paths
             .contains_key("/settings/outbound-connections"));
         assert!(schema.paths.paths.contains_key("/settings/private-server"));
+        assert!(schema.paths.paths.contains_key("/settings/encryption"));
         assert!(schema
             .paths
             .paths

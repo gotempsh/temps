@@ -331,11 +331,11 @@ impl ProxyCommand {
         // Before anything that refreshes a list or a database starts.
         rt.block_on(temps_config::private_server::publish_stored(&db))?;
         // Certificates and the gate's key can be sealed with a data key.
-        let data_keys = temps_config::data_keys::DataKeys::new(
+        let data_keys = Arc::new(temps_config::data_keys::DataKeys::new(
             db.clone(),
             encryption_service.clone(),
             rt.block_on(server_keys.build(&encryption_service))?,
-        );
+        ));
         rt.block_on(server_keys.open(&data_keys))?;
         rt.block_on(server_keys.audit(&crate::commands::recovery::audit_logger(db.clone())));
         rt.spawn(data_keys.keep_open());

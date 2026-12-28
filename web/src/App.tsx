@@ -87,6 +87,7 @@ import { ConsoleOpenBanner } from './components/alerts/ConsoleOpenBanner'
 import { EncryptionKeyBanner } from './components/alerts/EncryptionKeyBanner'
 import { UnenforcedRulesBanner } from './components/alerts/UnenforcedRulesBanner'
 import { ControlPlaneReachBanner } from './components/alerts/ControlPlaneReachBanner'
+import { DataKeysGoneBanner } from './components/alerts/DataKeysGoneBanner'
 import { ProtectedLayout } from './components/layout/ProtectedLayout'
 import SandboxPreviewAccess from './pages/SandboxPreviewAccess'
 import { SettingsLayout } from './components/settings/SettingsLayout'
@@ -750,6 +751,11 @@ const FullAppRoutes = () => {
               {/* Docker Compose CLI too old/missing for Compose deployments. */}
               <BannerBoundary name="ComposeVersionAlert">
                 <ComposeVersionAlert />
+              </BannerBoundary>
+              {/* The database was restored under the server: secrets are not
+              saved until it is restarted. */}
+              <BannerBoundary name="DataKeysGoneBanner">
+                <DataKeysGoneBanner />
               </BannerBoundary>
               {/* HTTPS for environment URLs needs a Let's Encrypt contact; asks
               for it inline while on-demand TLS is on and nothing else blocks. */}

@@ -263,8 +263,9 @@ impl DefinitionService {
     }
 
     fn seal(&self, path: &str, value: &str) -> Result<String, AgentError> {
+        let section = path.split_once('.').map_or(path, |(section, _)| section);
         self.encryption_service
-            .encrypt_string(value)
+            .encrypt_string_in(&format!("project_mcp_definitions.config/{section}"), value)
             .map(|encrypted| format!("{ENCRYPTED_VALUE_PREFIX}{encrypted}"))
             .map_err(|error| AgentError::EncryptionError {
                 message: format!("Failed to encrypt MCP config value '{path}': {error}"),

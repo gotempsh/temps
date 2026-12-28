@@ -54,13 +54,19 @@ impl GitProviderManager {
     ) -> Result<git_provider_connections::Model, GitProviderManagerError> {
         // Encrypt tokens if provided
         let encrypted_access = if let Some(token) = access_token {
-            Some(self.encrypt_string(&token).await?)
+            Some(
+                self.encrypt_string_in("git_provider_connections.access_token", &token)
+                    .await?,
+            )
         } else {
             None
         };
 
         let encrypted_refresh = if let Some(token) = refresh_token {
-            Some(self.encrypt_string(&token).await?)
+            Some(
+                self.encrypt_string_in("git_provider_connections.refresh_token", &token)
+                    .await?,
+            )
         } else {
             None
         };

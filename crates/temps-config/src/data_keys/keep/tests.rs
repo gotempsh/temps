@@ -389,3 +389,52 @@ async fn a_server_started_in_spite_of_the_record_saves() {
     saves(&started).expect("the operator asked for it");
     assert!(!keys.is_in_spite_of_the_record());
 }
+
+/// Data keys seal the secrets, and the record of the installation key is gone. A key
+/// that opens them can be kept. With any other one on record no server could start.
+#[tokio::test]
+async fn a_key_that_does_not_open_the_data_keys_in_use_is_not_kept() {
+    let Some(server) = Server::new().await else {
+        return;
+    };
+    // A new installation uses data keys at once.
+    let right = server.started(&server.right).await;
+    let sealed = right
+        .encryption
+        .encrypt_string_in("analytics_identity_salts.salt", "salt")
+        .unwrap();
+    assert!(sealed.starts_with("tk1:"), "{sealed}");
+    server
+        .run(&format!(
+            "INSERT INTO analytics_identity_salts (day, salt) VALUES ('2026-01-01', '{sealed}')"
+        ))
+        .await;
+    server
+        .run("DELETE FROM encryption_data_keys WHERE purpose = 'derivation'")
+        .await;
+    let (right, wrong) = (
+        server.started(&server.right).await,
+        server.started(&server.wrong).await,
+    );
+    let refused = wrong.keep_key(&wrong.own_key(), note).await.unwrap_err();
+    assert!(
+        matches!(refused, KeepKeyError::DataKeysDoNotOpen { .. }),
+        "{refused}"
+    );
+    assert!(!noted(&server).await);
+    assert!(server.doubt().await.is_some());
+
+    right
+        .keep_key(&right.own_key(), note)
+        .await
+        .expect("it is kept");
+    let next = server.started(&server.right).await;
+    next.open(Unopened::Refuse).await.expect("it starts");
+    assert_eq!(
+        *next
+            .encryption
+            .decrypt_in("analytics_identity_salts.salt", &sealed)
+            .unwrap(),
+        *b"salt"
+    );
+}

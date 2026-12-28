@@ -12,7 +12,7 @@ use futures::future::BoxFuture;
 use sea_orm::{ConnectionTrait, DatabaseTransaction, TransactionTrait};
 use temps_core::saves::Saves;
 
-use super::{database, refuse_unasked_move, DataKeyError, DataKeys, Unopened};
+use super::{database, refuse_unasked_move, store_first, DataKeyError, DataKeys, Unopened};
 use crate::installation_key_check::{judge, KeyEvidence, Unclear};
 use crate::installation_key_doubt::{self, InstallationKeyStatus};
 
@@ -44,6 +44,13 @@ pub enum KeepKeyError {
     OnRecord { key_ref: String },
     #[error("The encryption key {key_ref} is not in doubt, so there is nothing to decide")]
     NotInDoubt { key_ref: String },
+    #[error(
+        "Secrets in this database are encrypted with data keys, and not all of those open with \
+         the encryption key {key_ref}, so this server could not start with it on record. Put the \
+         original encryption_key file back. If this is the original, restore the rows of \
+         encryption_data_keys and encryption_data_key_wraps from a backup"
+    )]
+    DataKeysDoNotOpen { key_ref: String },
     #[error("the decision was not recorded in the audit log, so nothing was changed: {0}")]
     Audit(#[from] temps_core::AuditError),
     #[error(transparent)]
@@ -112,6 +119,21 @@ impl DataKeys {
         }
     }
 
+    /// Fails when data keys seal the secrets of this installation and this process
+    /// cannot open them: its key is another one, or their rows are gone.
+    async fn require_data_keys_in_use(&self) -> Result<(), KeepKeyError> {
+        if !self.is_sealing().await? {
+            return Ok(());
+        }
+        self.open(Unopened::Report).await?;
+        if self.encryption.data_keys().seals_every_purpose() {
+            return Ok(());
+        }
+        Err(KeepKeyError::DataKeysDoNotOpen {
+            key_ref: self.own_key(),
+        })
+    }
+
     /// Put this server's key on record in spite of the doubt. `seen` is the
     /// fingerprint of the key the person looked at. `record` writes the audit
     /// entry in the same transaction: there is no decision without one.
@@ -135,7 +157,8 @@ impl DataKeys {
         let kept = self.key_in_doubt().await?;
         // As at a start: naming a provider does not move an installation to it.
         refuse_unasked_move(self.db.as_ref(), self.provider.as_ref()).await?;
-        let first = self.wrapped_installation_key().await?;
+        self.require_data_keys_in_use().await?;
+        let first = self.first_key().await?;
         let failed = database("deciding about");
         let transaction = self.db.begin().await.map_err(&failed)?;
         // A start that judges its own key waits, and then finds this decision.
@@ -143,7 +166,7 @@ impl DataKeys {
             .await
             .map_err(&failed)?;
         self.doubt(&transaction).await?;
-        if !first.store(&transaction).await? {
+        if !store_first(&transaction, vec![first]).await? {
             return Err(KeepKeyError::OnRecord { key_ref: own });
         }
         let recorded = record(kept, &transaction).await?;

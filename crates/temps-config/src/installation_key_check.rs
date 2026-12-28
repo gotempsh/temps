@@ -29,16 +29,18 @@
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use futures::TryStreamExt;
 use sea_orm::{
-    ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, Statement, StreamTrait, Value,
+    ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, Statement, StreamTrait,
 };
 use serde::{Deserialize, Serialize};
 use temps_core::stored_encryption::{
-    EncryptedColumn, Form, JsonField, Placement, ANY_KEY, ENCRYPTED_COLUMNS,
+    columns, Binding, EncryptedColumn, Form, JsonField, Placement,
 };
 use temps_core::EncryptionService;
+
+use crate::reencryption::{data_type, looks_sealed, quoted, Filter};
+use crate::stored_values_check::PROJECT_KEY_PREFIX;
 
 /// Enough columns to recognise what does not open.
 const NAMED_COLUMNS: usize = 5;
@@ -50,9 +52,6 @@ pub(crate) const NONCE_LENGTH: usize = 16;
 /// How many values are remembered after a doubtful start, some 400 kB. With more
 /// there, none is, and another key has to open them all.
 const REMEMBERED: usize = 20_000;
-
-/// The nonce and the tag of a sealed value.
-const SEALED_OVERHEAD: usize = 28;
 
 /// Who sealed a value, and what for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,69 +145,26 @@ const NOT_JUST_ENTERED: &[(&str, &str, Origin)] = &[
     ),
 ];
 
-/// What a run's payload is sealed with besides the key.
-macro_rules! of_run {
-    ($field:literal) => {
-        concat!(
-            "'temps-workflows/v1|project:' || workflow_runs.project_id || '|environment:' || \
-             workflow_runs.environment_id || '|run:' || workflow_runs.id || '|",
-            $field,
-            "'"
-        )
-    };
-}
-
-/// What a step's payload is sealed with besides the key.
-macro_rules! of_step {
-    ($field:literal) => {
-        concat!(
-            "(SELECT 'temps-workflows/v1|project:' || r.project_id || '|environment:' || \
-             r.environment_id || '|run:' || r.id FROM workflow_runs r \
-             WHERE r.id = workflow_steps.run_id) || '|step-' || workflow_steps.sequence || '-",
-            $field,
-            "'"
-        )
-    };
-}
-
-/// The associated data of the columns with a [`Binding::Row`], as SQL over the
-/// row. `temps-workflows` seals them, and has a test that compares the two.
-const ASSOCIATED_DATA: &[(&str, &str, &str)] = &[
-    (
-        "workflow_events",
-        "payload_encrypted",
-        "'temps-workflows/v1|project:' || workflow_events.project_id || '|environment:' || \
-         workflow_events.environment_id || '|run:00000000-0000-0000-0000-000000000000|event|' || \
-         octet_length(workflow_events.name) || ':' || workflow_events.name || '|' || \
-         octet_length(workflow_events.event_key) || ':' || workflow_events.event_key",
-    ),
-    (
-        "workflow_project_keys",
-        "wrapped_key",
-        "'temps/project-data-key/v1/' || workflow_project_keys.project_id || '/' || \
-         workflow_project_keys.id",
-    ),
-    ("workflow_runs", "error_encrypted", of_run!("error")),
-    ("workflow_runs", "input_encrypted", of_run!("input")),
-    ("workflow_runs", "output_encrypted", of_run!("output")),
-    ("workflow_steps", "error_encrypted", of_step!("error")),
-    ("workflow_steps", "result_encrypted", of_step!("result")),
-];
-
 /// Messages of a development session, gone within minutes. They say nothing.
 const NOT_TRIED: &[(&str, &str)] = &[
     ("workflow_dev_requests", "request_encrypted"),
     ("workflow_dev_requests", "response_encrypted"),
 ];
 
-/// Sealed with a project's own key, and not with this one.
-const PROJECT_KEY_MARKER: &str = "pk1:";
-
-fn associated_data(column: &EncryptedColumn) -> Option<&'static str> {
-    ASSOCIATED_DATA
-        .iter()
-        .find(|(table, name, _)| column.table == *table && column.column == *name)
-        .map(|(_, _, sql)| *sql)
+/// What a value of the column is sealed with besides the key, as SQL over the row.
+/// Its owner seals it, and has a test that compares the two.
+fn associated_data(column: &EncryptedColumn) -> Option<String> {
+    match column.binding {
+        Binding::KeyOnly => None,
+        // As `project_key_binding` puts it together.
+        Binding::ProjectKey => {
+            let table = quoted(column.table);
+            Some(format!(
+                "'temps/project-data-key/v1/' || {table}.project_id || '/' || {table}.id"
+            ))
+        }
+        Binding::Row(sql) => Some(sql.to_string()),
+    }
 }
 
 /// The one section of a mixed document that is [`Origin::Lasting`]: the key of the
@@ -432,12 +388,19 @@ async fn look_at_all(
     before: Option<&HashSet<ValueId>>,
 ) -> Result<Found, DbErr> {
     let mut found = Found::default();
-    for column in ENCRYPTED_COLUMNS
-        .iter()
+    for column in columns()
+        .into_iter()
         .filter(|column| !NOT_TRIED.contains(&(column.table, column.column)))
     {
+        // A program outside core makes its tables after this.
+        if data_type(db, column).await?.is_none() {
+            continue;
+        }
+        let Some(rows) = rows_with_secrets(column) else {
+            continue;
+        };
         // Streamed: there can be more of them than fit in memory.
-        let mut rows = db.stream(rows_with_secrets(column, None)).await?;
+        let mut rows = db.stream(rows).await?;
         while let Some(row) = rows.try_next().await? {
             let associated: Option<String> = row.try_get("", "associated")?;
             for secret in secrets_in(column, &row.try_get::<String>("", "stored")?) {
@@ -471,10 +434,12 @@ fn look_at(
         Look::Plain | Look::Other => return found.not_judged(name()),
     }
     // Its row is gone, so nobody knows what it was sealed with besides the key.
-    if associated.is_none() && associated_data(column).is_some() {
+    if associated.is_none() && column.binding != Binding::KeyOnly {
         return found.not_judged(name());
     }
-    let opens = opens(encryption, &secret.text, associated);
+    let Some(opens) = opens(encryption, &secret.text, associated) else {
+        return found.not_judged(name());
+    };
     found.opens_something |= opens;
     if may_be_plain {
         if !opens {
@@ -502,17 +467,14 @@ fn look_at(
 pub(crate) type ValueId = (String, String, String);
 
 /// A sealed value is random bytes in base64, so it has letters of both cases. A
-/// token in another form was never sealed, and none that is in this one can be told
-/// from a sealed value.
+/// token in another form was never sealed, also one that only starts like a value of
+/// a data key, and none that is in this one can be told from a sealed value.
 fn look(text: &str) -> Look {
-    if !matches!(EncryptionService::data_key_of(text), Ok(None)) {
+    if EncryptionService::is_sealed_with_data_key(text) {
         return Look::Other;
     }
-    let is_long_enough = BASE64
-        .decode(text)
-        .is_ok_and(|bytes| bytes.len() >= SEALED_OVERHEAD);
     let has = |case: fn(&u8) -> bool| text.as_bytes().iter().any(case);
-    if is_long_enough && has(u8::is_ascii_lowercase) && has(u8::is_ascii_uppercase) {
+    if looks_sealed(text) && has(u8::is_ascii_lowercase) && has(u8::is_ascii_uppercase) {
         Look::Sealed
     } else {
         Look::Plain
@@ -521,17 +483,28 @@ fn look(text: &str) -> Look {
 
 /// Whether the key opens `secret`, and finds no other encrypted value in it: an
 /// earlier release that started with the wrong key could encrypt a value a
-/// second time, and that key opens the outside.
-fn opens(encryption: &EncryptionService, secret: &str, associated: Option<&str>) -> bool {
+/// second time, and that key opens the outside. A text that somebody entered can
+/// start like one, so it has to look like one as a whole.
+///
+/// `None` when there is a value of a data key in it: a release from before data keys
+/// takes such a value for plain and encrypts it with whatever key it has, so that
+/// it opens says nothing.
+fn opens(encryption: &EncryptionService, secret: &str, associated: Option<&str>) -> Option<bool> {
     let opened = match associated {
         Some(data) => encryption.decrypt_with_aad(secret, data.as_bytes()),
         None => encryption.decrypt(secret),
     };
-    opened.is_ok_and(|opened| {
-        !MARKERS
-            .iter()
-            .any(|marker| opened.starts_with(marker.as_bytes()))
-    })
+    let Ok(opened) = opened.map(zeroize::Zeroizing::new) else {
+        return Some(false);
+    };
+    let Ok(text) = std::str::from_utf8(&opened) else {
+        return Some(true);
+    };
+    let inner = MARKERS.iter().find_map(|marker| text.strip_prefix(marker));
+    if EncryptionService::is_sealed_with_data_key(inner.unwrap_or(text)) {
+        return None;
+    }
+    Some(!inner.is_some_and(looks_sealed))
 }
 
 /// How encrypted values that carry a marker start. Asked for every value.
@@ -544,7 +517,7 @@ static MARKERS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
             }
         }
     };
-    for column in ENCRYPTED_COLUMNS {
+    for column in columns() {
         match column.placement {
             Placement::Whole(form) => add(form),
             Placement::WhenTrue(_) => {}
@@ -554,59 +527,32 @@ static MARKERS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
     markers
 });
 
-/// Rows whose `column` can hold a secret. Which value in a document is one is
-/// decided by [`secrets_in`].
-fn rows_with_secrets(column: &EncryptedColumn, limit: Option<u64>) -> Statement {
+/// Rows whose `column` can hold a secret this key sealed. Which value in a document
+/// is one is decided by [`secrets_in`].
+fn rows_with_secrets(column: &EncryptedColumn) -> Option<Statement> {
+    let Filter {
+        sql: mut condition,
+        mut values,
+    } = Filter::new(column, None)?;
     let name = quoted(column.column);
-    let mut values: Vec<Value> = Vec::new();
-    let whole = |form: Form, values: &mut Vec<Value>| match form {
-        Form::Marked(marker) => {
-            values.push(marker.into());
-            format!("starts_with({name}, ${})", values.len())
-        }
-        Form::Sealed | Form::SealedOrPlain => format!("{name} <> ''"),
-    };
-    let mut condition = match column.placement {
-        Placement::Whole(form) => whole(form, &mut values),
-        Placement::WhenTrue(flag) => {
-            format!("{} AND {}", quoted(flag), whole(Form::Sealed, &mut values))
-        }
-        Placement::Json(fields) => fields
-            .iter()
-            .filter_map(|field| match field.form {
-                Form::Marked(marker) => Some(marker.to_string()),
-                Form::Sealed | Form::SealedOrPlain => field
-                    .path
-                    .iter()
-                    .rev()
-                    .find(|key| **key != ANY_KEY)
-                    .map(|key| format!("\"{key}\"")),
-            })
-            .map(|text| {
-                values.push(text.into());
-                format!("position(${} in {name}::text) > 0", values.len())
-            })
-            .collect::<Vec<_>>()
-            .join(" OR "),
-    };
-    let associated = associated_data(column);
-    if associated.is_some() {
-        values.push(PROJECT_KEY_MARKER.into());
+    let associated = associated_data(column).unwrap_or_else(|| "NULL::text".to_string());
+    if matches!(column.binding, Binding::Row(_)) {
+        // Its project's key sealed it.
+        values.push(PROJECT_KEY_PREFIX.into());
         condition = format!(
             "({condition}) AND NOT starts_with({name}, ${})",
             values.len()
         );
     }
-    let associated = associated.unwrap_or("NULL::text");
-    let limit = limit.map_or_else(String::new, |rows| format!(" LIMIT {rows}"));
-    Statement::from_sql_and_values(
+    Some(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
         format!(
-            "SELECT {name}::text AS stored, {associated} AS associated FROM {} WHERE {condition}{limit}",
+            "SELECT {name}::text AS stored, ({associated})::text AS associated FROM {} \
+             WHERE {condition}",
             quoted(column.table)
         ),
         values,
-    )
+    ))
 }
 
 /// A value without its marker.
@@ -644,10 +590,6 @@ fn secrets_in(column: &EncryptedColumn, stored: &str) -> Vec<Secret> {
                 .collect()
         }
     }
-}
-
-fn quoted(identifier: &str) -> String {
-    format!("\"{}\"", identifier.replace('"', "\"\""))
 }
 
 #[cfg(test)]

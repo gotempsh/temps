@@ -897,7 +897,7 @@ impl ExternalServiceManager {
         })?;
         let encrypted = self
             .encryption_service
-            .encrypt_string(&serialized)
+            .encrypt_string_in("external_services.config", &serialized)
             .map_err(|e| ExternalServiceError::InternalError {
                 reason: format!("Failed to encrypt updated config: {}", e),
             })?;

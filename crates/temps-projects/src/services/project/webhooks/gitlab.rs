@@ -117,7 +117,7 @@ impl ProjectService {
         // Encrypt the token before storing.
         let encrypted = self
             .encryption_service
-            .encrypt_string(&signing_token)
+            .encrypt_string_in("projects.gitlab_webhook_signing_token", &signing_token)
             .map_err(|e| format!("Failed to encrypt signing token: {}", e))?;
 
         info!(

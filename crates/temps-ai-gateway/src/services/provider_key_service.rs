@@ -149,7 +149,7 @@ impl ProviderKeyService {
 
         let encrypted_key = self
             .encryption_service
-            .encrypt_string(api_key)
+            .encrypt_string_in("ai_provider_keys.api_key_encrypted", api_key)
             .map_err(|e| AiGatewayError::Encryption(e.to_string()))?;
 
         let now = chrono::Utc::now();
@@ -323,7 +323,7 @@ impl ProviderKeyService {
 
     pub(crate) fn encrypt_api_key(&self, key: &str) -> Result<String, AiGatewayError> {
         self.encryption_service
-            .encrypt_string(key)
+            .encrypt_string_in("ai_gateway_objects.byok_key_encrypted", key)
             .map_err(|e| AiGatewayError::Encryption(e.to_string()))
     }
 
@@ -413,7 +413,7 @@ impl ProviderKeyService {
         if let Some(key) = changes.api_key {
             let encrypted = self
                 .encryption_service
-                .encrypt_string(key)
+                .encrypt_string_in("ai_provider_keys.api_key_encrypted", key)
                 .map_err(|e| AiGatewayError::Encryption(e.to_string()))?;
             active.api_key_encrypted = Set(encrypted);
         }

@@ -139,7 +139,7 @@ impl ProjectService {
         // Encrypt the delivery token before storing.
         let encrypted_token = self
             .encryption_service
-            .encrypt_string(&delivery_token)
+            .encrypt_string_in("projects.bitbucket_webhook_token", &delivery_token)
             .map_err(|e| format!("Failed to encrypt Bitbucket webhook token: {e}"))?;
 
         info!(

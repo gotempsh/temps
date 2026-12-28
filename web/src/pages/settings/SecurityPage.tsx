@@ -34,6 +34,7 @@ import {
   type SecuritySettingsFormData as SecurityFormData,
 } from '@/components/settings/SecuritySettings'
 import { DEFAULT_RATE_LIMITING } from '@/components/settings/rate-limiting'
+import { StoredSecretsCard } from '@/components/settings/StoredSecretsCard'
 import { ShieldPlatformSettings } from '@/components/settings/ShieldPlatformSettings'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
@@ -44,6 +45,7 @@ import {
   AlertCircle,
   Clock,
   Globe,
+  KeyRound,
   LockKeyhole,
   Network,
   Shield,
@@ -301,6 +303,14 @@ export function SecurityPage() {
         icon={Shield}
       >
         <ShieldPlatformSettings />
+      </SettingsSection>
+      <SettingsSection
+        id="stored-secrets"
+        title="Stored secrets"
+        description="What encrypts the certificates, tokens and variables in the database"
+        icon={KeyRound}
+      >
+        <StoredSecretsCard />
       </SettingsSection>
       {/* The rule a group draws above itself is dropped for the first group in
           a container, so the form draws the one between Shield and its groups. */}

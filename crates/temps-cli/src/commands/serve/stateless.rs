@@ -151,16 +151,18 @@ pub struct ControlPlaneOwner {
 
 impl ControlPlaneOwner {
     pub async fn acquire(database_url: &str) -> Result<Self, StatelessStartupError> {
-        let mut connection =
-            tokio::time::timeout(DATABASE_TIMEOUT, PgConnection::connect(database_url))
-                .await
-                .map_err(|_| StatelessStartupError::Timeout {
-                    operation: "connect owner session",
-                })?
-                .map_err(|source| StatelessStartupError::Database {
-                    operation: "connect owner session",
-                    source,
-                })?;
+        let connect = async {
+            PgConnection::connect_with(&temps_database::postgres_options(database_url)?).await
+        };
+        let mut connection = tokio::time::timeout(DATABASE_TIMEOUT, connect)
+            .await
+            .map_err(|_| StatelessStartupError::Timeout {
+                operation: "connect owner session",
+            })?
+            .map_err(|source| StatelessStartupError::Database {
+                operation: "connect owner session",
+                source,
+            })?;
         let acquired: bool = tokio::time::timeout(
             DATABASE_TIMEOUT,
             sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
@@ -451,12 +453,11 @@ pub async fn verify_identity(
             return Err(StatelessStartupError::State { detail: "injected auth secret does not match this installation; restore the original secret to preserve sessions".into() });
         }
     } else {
-        let verifier =
-            encryption
-                .encrypt_string(&expected)
-                .map_err(|_| StatelessStartupError::State {
-                    detail: "cannot encrypt installation secret verifier".into(),
-                })?;
+        let verifier = encryption
+            .encrypt_string_in("stateless_control_plane.secret_verifier", &expected)
+            .map_err(|_| StatelessStartupError::State {
+                detail: "cannot encrypt installation secret verifier".into(),
+            })?;
         db.execute(Statement::from_sql_and_values(DatabaseBackend::Postgres,
             "INSERT INTO stateless_control_plane (id, instance_id, management_url, storage_identity, secret_verifier) VALUES (1, $1, $2, $3, $4)",
             [instance_id.into(), url.clone().into(), storage_identity.into(), verifier.into()]))

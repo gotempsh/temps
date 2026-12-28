@@ -9,7 +9,8 @@ use super::*;
 use aes_gcm::aead::Payload;
 use zeroize::Zeroizing;
 
-fn key_scope(project_id: i32, key_id: &str) -> Vec<u8> {
+/// The associated data a project's wrapped data key is sealed under.
+pub fn project_key_binding(project_id: i32, key_id: &str) -> Vec<u8> {
     format!("temps/project-data-key/v1/{project_id}/{key_id}").into_bytes()
 }
 
@@ -22,7 +23,11 @@ impl EncryptionService {
     ) -> Result<String, EncryptionError> {
         let mut key = Zeroizing::new([0u8; 32]);
         crate::ecies::fill_secure_random_bytes("generating a project data key", key.as_mut())?;
-        self.encrypt_with_aad(key.as_ref(), &key_scope(project_id, key_id))
+        self.encrypt_for_with_aad(
+            keys::KeyPurpose::EnvironmentSecrets,
+            key.as_ref(),
+            &project_key_binding(project_id, key_id),
+        )
     }
 
     pub fn encrypt_with_project_key(
@@ -33,8 +38,9 @@ impl EncryptionService {
         plaintext: &[u8],
         aad: &[u8],
     ) -> Result<String, EncryptionError> {
-        let key =
-            Zeroizing::new(self.decrypt_with_aad(wrapped_key, &key_scope(project_id, key_id))?);
+        let key = Zeroizing::new(
+            self.decrypt_with_aad(wrapped_key, &project_key_binding(project_id, key_id))?,
+        );
         let cipher =
             Aes256Gcm::new_from_slice(&key).map_err(|_| EncryptionError::InvalidKeyLength)?;
         let mut nonce = [0u8; NONCE_LENGTH];
@@ -61,8 +67,9 @@ impl EncryptionService {
         ciphertext: &str,
         aad: &[u8],
     ) -> Result<Vec<u8>, EncryptionError> {
-        let key =
-            Zeroizing::new(self.decrypt_with_aad(wrapped_key, &key_scope(project_id, key_id))?);
+        let key = Zeroizing::new(
+            self.decrypt_with_aad(wrapped_key, &project_key_binding(project_id, key_id))?,
+        );
         let cipher =
             Aes256Gcm::new_from_slice(&key).map_err(|_| EncryptionError::InvalidKeyLength)?;
         let bytes = BASE64

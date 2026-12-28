@@ -887,7 +887,7 @@ impl BackupService {
             // Encrypt access key before storing
             let encrypted_access_key = self
                 .encryption_service
-                .encrypt_string(access_key_id.expose())
+                .encrypt_string_in("s3_sources.access_key_id", access_key_id.expose())
                 .map_err(|e| BackupError::Internal {
                     message: format!("Failed to encrypt access key: {}", e),
                 })?;
@@ -897,7 +897,7 @@ impl BackupService {
             // Encrypt secret key before storing
             let encrypted_secret_key = self
                 .encryption_service
-                .encrypt_string(secret_key.expose())
+                .encrypt_string_in("s3_sources.secret_key", secret_key.expose())
                 .map_err(|e| BackupError::Internal {
                     message: format!("Failed to encrypt secret key: {}", e),
                 })?;

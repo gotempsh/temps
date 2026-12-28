@@ -4,7 +4,7 @@
 //! Every source file that seals a value says where the value is stored, so a
 //! column with an unremarkable name cannot stay out of the registry.
 
-use super::{Placement, ENCRYPTED_COLUMNS};
+use super::{Binding, Placement, ENCRYPTED_COLUMNS};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -112,6 +112,7 @@ const WRITERS: &[(&str, &[&str])] = &[
             "domains.private_key",
             "git_provider_connections.access_token",
             "git_providers.auth_config",
+            "git_providers.webhook_secret",
         ],
     ),
     (
@@ -138,11 +139,11 @@ const WRITERS: &[(&str, &[&str])] = &[
     ),
     (
         "temps-domains/src/domain_service.rs",
-        &["domains.private_key"],
+        &["domains.private_key", "tls_acme_certificates.private_key"],
     ),
     (
         "temps-domains/src/tls/repository.rs",
-        &["tls_acme_certificates.private_key"],
+        &["domains.private_key"],
     ),
     (
         "temps-email/src/services/provider_service.rs",
@@ -387,6 +388,7 @@ const COOKIE: &str = "sealed with the cookie key, which protects no stored value
 const RECIPIENT: &str = "sealed for one node or request with that recipient's key";
 const SERVICE: &str = "the encryption service itself";
 const KEY_PROVIDER: &str = "data keys sealed by the key service, kept as wraps and not as values";
+const REENCRYPTION: &str = "seals the registered columns again, whichever they are";
 
 /// Files that call an `encrypt` which stores nothing under the installation
 /// key.
@@ -394,6 +396,8 @@ const OTHERS: &[(&str, &str)] = &[
     ("temps-auth/src/handlers.rs", COOKIE),
     ("temps-auth/src/oidc_handler.rs", COOKIE),
     ("temps-auth/src/plugin_page.rs", COOKIE),
+    ("temps-config/src/data_keys/guard.rs", REENCRYPTION),
+    ("temps-config/src/reencryption.rs", REENCRYPTION),
     ("temps-config/src/vault_key_provider.rs", KEY_PROVIDER),
     ("temps-core/src/cookie_crypto.rs", COOKIE),
     ("temps-core/src/ecies.rs", RECIPIENT),
@@ -419,6 +423,12 @@ const SEALING_CALLS: &[&str] = &[
     ".encrypt(",
     ".encrypt_string(",
     ".encrypt_with_aad(",
+    ".encrypt_with_installation_key(",
+    ".encrypt_for(",
+    ".encrypt_string_for(",
+    ".encrypt_for_with_aad(",
+    ".encrypt_in(",
+    ".encrypt_string_in(",
     ".create_project_data_key(",
 ];
 
@@ -563,6 +573,88 @@ fn every_registered_column_has_a_writer_and_every_writer_a_registered_column() {
         unwritten.is_empty(),
         "nothing writes these registered columns: {unwritten:#?}"
     );
+}
+
+/// Files that seal without naming a column: what they write is bound to more
+/// than its column, or they seal whichever columns there are.
+const BOUND_TO_THEIR_OWNER: &[&str] = &[
+    "temps-workflows/src/dev.rs",
+    "temps-workflows/src/payload.rs",
+    "temps-workflows/src/project_keys.rs",
+];
+
+/// The string literals in `code` that name a column of the registry, with the
+/// section of a document cut off.
+fn places_named(code: &str) -> BTreeSet<(String, String)> {
+    let mut named = BTreeSet::new();
+    for entry in ENCRYPTED_COLUMNS {
+        let column = format!("{}.{}", entry.table, entry.column);
+        for (at, _) in code.match_indices(&format!("\"{column}")) {
+            let literal = code[at + 1..].split('"').next().unwrap_or_default();
+            if literal == column || literal.starts_with(&format!("{column}/")) {
+                named.insert((column.clone(), literal.to_string()));
+            }
+        }
+    }
+    named
+}
+
+/// A sealed value says which column it is for, and the column says which key.
+/// One sealed without a place opens in any column of its key, and one sealed
+/// for another column than it is stored in is reported as damaged.
+#[test]
+fn a_file_names_the_columns_it_seals_values_for() {
+    let sources = sources();
+    let mut problems = Vec::new();
+    for (file, columns) in WRITERS {
+        if BOUND_TO_THEIR_OWNER.contains(file) {
+            continue;
+        }
+        // A crate's own helper names the column, in a file listed as well.
+        let code = sources[*file].replace("self.encrypt(", "");
+        let through_a_helper = code.len() < sources[*file].len();
+        let code = code.as_str();
+        for call in SEALING_CALLS {
+            if !call.contains("_in(") && code.contains(call) {
+                problems.push(format!(
+                    "{file} calls {call}) and names no column; use encrypt_in or encrypt_string_in"
+                ));
+            }
+        }
+        let named = places_named(code);
+        let named_columns: BTreeSet<&str> =
+            named.iter().map(|(column, _)| column.as_str()).collect();
+        let declared: BTreeSet<&str> = columns.iter().copied().collect();
+        if named_columns != declared && !(named.is_empty() && through_a_helper) {
+            problems.push(format!(
+                "{file} seals for {named_columns:?}, and is listed for {declared:?}"
+            ));
+        }
+        for (_, place) in &named {
+            // A section named at the call is checked when it runs.
+            if !place.contains('{') && super::purpose_of(place).is_none() {
+                problems.push(format!("{file} names {place}, which is no place"));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// Only the workflow files leave the column out, and a column without a place
+/// is bound to its row.
+#[test]
+fn only_values_bound_to_their_owner_name_no_column() {
+    let without_place: BTreeSet<String> = ENCRYPTED_COLUMNS
+        .iter()
+        .filter(|entry| entry.binding != Binding::KeyOnly)
+        .map(|entry| format!("{}.{}", entry.table, entry.column))
+        .collect();
+    let written: BTreeSet<String> = WRITERS
+        .iter()
+        .filter(|(file, _)| BOUND_TO_THEIR_OWNER.contains(file))
+        .flat_map(|(_, columns)| columns.iter().map(|column| column.to_string()))
+        .collect();
+    assert_eq!(without_place, written);
 }
 
 /// The keys the registry names inside `table.column`.
@@ -738,7 +830,7 @@ const CALLS: &[(&str, usize)] = &[
     ),
     ("temps-cli/src/commands/domain.rs", 1),
     ("temps-cli/src/commands/serve/stateless.rs", 1),
-    ("temps-cli/src/commands/setup.rs", 4),
+    ("temps-cli/src/commands/setup.rs", 5),
     ("temps-cloud-client/src/state.rs", 1),
     ("temps-config/src/app_settings/mod.rs", 1),
     ("temps-config/src/app_settings/otel_backup.rs", 1),
@@ -746,7 +838,7 @@ const CALLS: &[(&str, usize)] = &[
     ("temps-deployments/src/services/sensitive_envelope.rs", 1),
     ("temps-dns/src/services/domain_delivery.rs", 1),
     ("temps-dns/src/services/provider_service.rs", 2),
-    ("temps-domains/src/domain_service.rs", 2),
+    ("temps-domains/src/domain_service.rs", 1),
     ("temps-domains/src/tls/repository.rs", 2),
     ("temps-email/src/services/provider_service.rs", 2),
     ("temps-entities/src/s3_sources.rs", 3),
@@ -754,7 +846,7 @@ const CALLS: &[(&str, usize)] = &[
         "temps-environments/src/services/env_var_encryption_backfill.rs",
         1,
     ),
-    ("temps-environments/src/services/env_var_service.rs", 2),
+    ("temps-environments/src/services/env_var_service.rs", 1),
     ("temps-environments/src/services/secret_service/mod.rs", 2),
     ("temps-error-tracking/src/sentry/forwarding/settings.rs", 1),
     (
@@ -838,7 +930,7 @@ const MADE_BY_TEMPS: &[(&str, usize)] = &[
         5,
     ),
     ("temps-deployments/src/services/sensitive_envelope.rs", 1),
-    ("temps-domains/src/domain_service.rs", 2),
+    ("temps-domains/src/domain_service.rs", 1),
     ("temps-domains/src/tls/repository.rs", 1),
     ("temps-service-access/src/authority/mod.rs", 1),
 ];

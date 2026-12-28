@@ -19,6 +19,7 @@ import { withSpinner } from '../../ui/spinner.js'
 import { registerAdvancedSettingsCommands } from './advanced.js'
 import { registerEncryptionKeyCommand } from './encryption-key.js'
 import { registerOutboundCommand } from './outbound.js'
+import { registerStoredSecretsCommand } from './stored-secrets.js'
 import { registerUnenforcedRulesCommand } from './unenforced-rules.js'
 import { promptText, promptConfirm, promptSelect, promptNumber, promptPassword } from '../../ui/prompts.js'
 import { newline, header, icons, json, colors, success, info, warning, keyValue, failure } from '../../ui/output.js'
@@ -361,6 +362,7 @@ export function registerSettingsCommands(program: Command): void {
   registerAdvancedSettingsCommands(settings)
   registerEncryptionKeyCommand(settings)
   registerOutboundCommand(settings)
+  registerStoredSecretsCommand(settings)
   registerUnenforcedRulesCommand(settings)
 }
 

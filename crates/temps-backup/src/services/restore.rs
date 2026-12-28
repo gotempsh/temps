@@ -2870,12 +2870,12 @@ async fn record_restored_login(
     let plain = serde_json::to_string(&origin).map_err(|e| RestoreError::Internal {
         reason: format!("restore run {run_id}: serializing the restored login: {e}"),
     })?;
-    let sealed =
-        enc.made_by_temps()
-            .encrypt_string(&plain)
-            .map_err(|e| RestoreError::Encryption {
-                reason: format!("restore run {run_id}: encrypting the restored login: {e}"),
-            })?;
+    let sealed = enc
+        .made_by_temps()
+        .encrypt_string_in("restore_runs.restored_login_encrypted", &plain)
+        .map_err(|e| RestoreError::Encryption {
+            reason: format!("restore run {run_id}: encrypting the restored login: {e}"),
+        })?;
     let updated = temps_entities::restore_runs::Entity::update_many()
         .col_expr(
             temps_entities::restore_runs::Column::RestoredLoginEncrypted,
@@ -4434,11 +4434,11 @@ async fn patch_service_credentials(
         reason: format!("Failed to re-serialize patched config: {}", e),
     })?;
 
-    let re_encrypted =
-        enc.encrypt_string(&re_serialized)
-            .map_err(|e| RestoreError::Encryption {
-                reason: format!("Failed to encrypt patched config: {}", e),
-            })?;
+    let re_encrypted = enc
+        .encrypt_string_in("external_services.config", &re_serialized)
+        .map_err(|e| RestoreError::Encryption {
+            reason: format!("Failed to encrypt patched config: {}", e),
+        })?;
 
     let mut active: temps_entities::external_services::ActiveModel = service.into();
     active.config = Set(Some(re_encrypted));
@@ -5405,7 +5405,7 @@ async fn persist_new_service(
             reason: format!("Failed to serialize new service parameters: {}", e),
         })?;
     let encrypted = enc
-        .encrypt_string(&params_json)
+        .encrypt_string_in("external_services.config", &params_json)
         .map_err(|e| RestoreError::Encryption {
             reason: format!("Failed to encrypt new service config: {}", e),
         })?;

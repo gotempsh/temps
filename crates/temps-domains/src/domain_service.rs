@@ -537,6 +537,20 @@ impl std::fmt::Display for DomainLookup<'_> {
 }
 
 impl DomainService {
+    /// The private key of a certificate Temps ordered, sealed for `place`. It is also
+    /// stored while the encryption key is in doubt, because Temps can order another
+    /// one.
+    fn sealed_key(&self, place: &str, private_key: &str) -> Result<String, DomainServiceError> {
+        self.encryption_service
+            .made_by_temps()
+            .encrypt_string_in(place, private_key)
+            .map_err(|error| {
+                DomainServiceError::Internal(format!(
+                    "Failed to encrypt the private key for {place}: {error}"
+                ))
+            })
+    }
+
     pub fn new(
         db: Arc<DatabaseConnection>,
         cert_provider: Arc<dyn CertificateProvider>,
@@ -1215,17 +1229,8 @@ impl DomainService {
                     domain_name
                 );
 
-                // Encrypt private key before storing
-                let encrypted_private_key = self
-                    .encryption_service
-                    .made_by_temps()
-                    .encrypt_string(&cert_data.private_key_pem)
-                    .map_err(|e| {
-                        DomainServiceError::Internal(format!(
-                            "Failed to encrypt private key: {}",
-                            e
-                        ))
-                    })?;
+                let encrypted_private_key =
+                    self.sealed_key("domains.private_key", &cert_data.private_key_pem)?;
 
                 let txn = self.db.begin().await?;
                 let current = Self::locked_domain(&txn, domain_id).await?;
@@ -1544,17 +1549,11 @@ impl DomainService {
             .await
         {
             Ok(certificate) => {
-                // Encrypt private key before storing
-                let encrypted_private_key = self
-                    .encryption_service
-                    .made_by_temps()
-                    .encrypt_string(&certificate.private_key_pem)
-                    .map_err(|e| {
-                        DomainServiceError::Internal(format!(
-                            "Failed to encrypt private key: {}",
-                            e
-                        ))
-                    })?;
+                let private_key = &certificate.private_key_pem;
+                let encrypted_private_key = self.sealed_key("domains.private_key", private_key)?;
+                // The copy is sealed on its own: a value says which table it is for.
+                let encrypted_key_of_the_copy =
+                    self.sealed_key("tls_acme_certificates.private_key", private_key)?;
 
                 // Save the certificate copy and its domain row together. The
                 // row can be deleted while the CA is issuing (its owner was
@@ -1564,7 +1563,7 @@ impl DomainService {
                     domain_id: Set(Some(domain.id)),
                     domain: Set(domain_name.to_string()),
                     certificate: Set(certificate.certificate_pem.clone()),
-                    private_key: Set(encrypted_private_key.clone()),
+                    private_key: Set(encrypted_key_of_the_copy),
                     expires_at: Set(certificate.expiration_time),
                     issued_at: Set(Utc::now()),
                     ..Default::default()
@@ -7535,6 +7534,41 @@ mod tests {
         assert_eq!(
             copies, 0,
             "the certificate and its private key are not stored without their row"
+        );
+    }
+
+    /// The encryption key does not open the secrets people entered. Theirs are refused,
+    /// and an ordered certificate is stored all the same, with its copy.
+    #[tokio::test]
+    async fn an_ordered_certificate_is_stored_while_the_encryption_key_is_in_doubt() {
+        let provider = ScriptedProvider::new(CompletionMode::Succeed);
+        let Some((service, _, db, _guard)) = scripted_service(provider).await else {
+            return;
+        };
+        let encryption = service.encryption_service.clone();
+        encryption.set_saves(temps_core::saves::Saves::OnlyMadeByTemps);
+        encryption
+            .encrypt_string("entered")
+            .expect_err("a secret somebody entered is refused");
+        let row = service
+            .create_domain("doubt.example.org", "http-01")
+            .await
+            .unwrap();
+        let ops = "ops@example.com";
+        service.request_challenge_for_id(row.id, ops).await.unwrap();
+        let issued = service
+            .complete_challenge_for_id(row.id, ops)
+            .await
+            .expect("it is stored");
+        let copy = tls_acme_certificates::Entity::find()
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .expect("the copy");
+        let opened = |sealed: &str| encryption.decrypt_string(sealed).unwrap();
+        assert_eq!(
+            opened(issued.private_key.as_deref().unwrap()),
+            opened(&copy.private_key)
         );
     }
 

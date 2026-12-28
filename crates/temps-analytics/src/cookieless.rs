@@ -376,7 +376,7 @@ impl CookielessIdentity {
         let sealed = self
             .encryption
             .made_by_temps()
-            .encrypt(&fresh)
+            .encrypt_in("analytics_identity_salts.salt", &fresh)
             .map_err(|e| CookielessIdentityError::Crypto {
                 day,
                 operation: "encrypted",

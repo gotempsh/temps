@@ -380,7 +380,10 @@ impl AccessProviderService {
         };
         let sealed = self
             .encryption
-            .encrypt_string(request.token.expose().trim())
+            .encrypt_string_in(
+                "cloudflare_access_providers.api_token_encrypted",
+                request.token.expose().trim(),
+            )
             .map_err(|e| AccessProviderError::Encryption {
                 operation: "seal",
                 provider_id: None,

@@ -119,7 +119,8 @@ async fn only_plain_text_is_encrypted() {
             "GOOD": sealed(&right, "two"),
             "OTHER_KEY": sealed(&other, "three"),
             "NEWER": format!("{ENCRYPTED_VALUE_PREFIX}tk1:k9:AAAA"),
-            "UNMARKED_NEWER": "tk1:k9:AAAA",
+            // Only looks like one, so somebody entered it.
+            "TYPED": "tk1:k9:AAAA",
             "UNMARKED": right.encrypt_string("four").unwrap(),
         },
     });
@@ -128,20 +129,21 @@ async fn only_plain_text_is_encrypted() {
     let summary = service.encrypt_legacy_mcp_configs().await.unwrap();
     let expected = LegacyEncryptionSummary {
         encrypted: 1,
-        unreadable: 4,
+        unreadable: 3,
         failed: 0,
     };
     assert_eq!(summary, expected);
 
     let now = stored(&db, id).await;
     assert_eq!(now["command"], "docs-mcp");
-    for name in ["GOOD", "OTHER_KEY", "NEWER", "UNMARKED_NEWER", "UNMARKED"] {
+    for name in ["GOOD", "OTHER_KEY", "NEWER", "UNMARKED"] {
         assert_eq!(now["env"][name], config["env"][name], "{name}");
     }
     for (path, value) in [
         ("url", "https://mcp.example.test/rpc"),
         ("env.PLAIN", "one"),
         ("env.GOOD", "two"),
+        ("env.TYPED", "tk1:k9:AAAA"),
     ] {
         assert!(stored_value(&now, path)
             .unwrap()
@@ -152,8 +154,59 @@ async fn only_plain_text_is_encrypted() {
 
     // The next start has nothing left to encrypt, and reports the same again.
     let again = service.encrypt_legacy_mcp_configs().await.unwrap();
-    assert_eq!((again.encrypted, again.unreadable), (0, 4));
+    assert_eq!((again.encrypted, again.unreadable), (0, 3));
     assert_eq!(stored(&db, id).await, now);
+}
+
+/// A text somebody entered can look like an encrypted value, to its whole form. It
+/// is saved, encrypted by the next start if it was not, and read back the same, also
+/// once data keys encrypt.
+#[tokio::test]
+async fn a_text_that_looks_like_an_encrypted_value_is_one_like_any_other() {
+    let body = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJw==";
+    let typed = json!({
+        "url": "tk1:x:note",
+        "env": {
+            "START": "tk1:",
+            "TEXT": "tk1:hello",
+            "FORM": format!("tk1:zz9:{body}"),
+            "OLD_FORM": body,
+            "PROJECT": "pk1:abc",
+        },
+        "headers": { "Authorization": "tk1:p1:my own secret" },
+    });
+    for has_data_keys in [false, true] {
+        let Some(db) = database().await else { return };
+        let encryption = key("right");
+        if !has_data_keys {
+            // Something from before them, which a new installation does not have.
+            define(
+                &db,
+                "before",
+                json!({ "env": { "A": sealed(&encryption, "a") } }),
+            )
+            .await;
+        }
+        start_with(&db.connection_arc(), &encryption).await;
+        assert_eq!(encryption.data_keys().seals_every_purpose(), has_data_keys);
+        let service = DefinitionService::new(db.connection_arc(), encryption);
+
+        let entered = service.encrypt_sensitive_config(&typed).unwrap();
+        assert_eq!(service.decrypt_sensitive_config(&entered).unwrap(), typed);
+
+        let id = define(&db, "plain", typed.clone()).await;
+        let summary = service.encrypt_legacy_mcp_configs().await.unwrap();
+        assert_eq!(
+            (summary.encrypted, summary.unreadable, summary.failed),
+            (1, 0, 0)
+        );
+        let now = stored(&db, id).await;
+        for path in ["url", "env.FORM", "headers.Authorization"] {
+            let value = stored_value(&now, path).unwrap();
+            assert!(value.starts_with(ENCRYPTED_VALUE_PREFIX), "{path}: {value}");
+        }
+        assert_eq!(service.decrypt_sensitive_config(&now).unwrap(), typed);
+    }
 }
 
 /// Plain text is readable now, and would not be any more once the right key is
@@ -409,7 +462,8 @@ async fn a_run_goes_on_without_an_unreadable_server() {
     // What an earlier release made of a value when it started with another key.
     let twice = sealed(&right, &sealed(&other, "three"));
     define(&db, "twice", json!({ "headers": { "A": twice } })).await;
-    define(&db, "unmarked", json!({ "url": "tk1:k9:AAAA" })).await;
+    let unmarked = right.encrypt_string("four").unwrap();
+    define(&db, "unmarked", json!({ "url": unmarked })).await;
     define(&db, "malformed", json!({ "env": ["A"] })).await;
 
     let service = DefinitionService::new(db.connection_arc(), right);
@@ -427,7 +481,7 @@ async fn a_run_goes_on_without_an_unreadable_server() {
     reason("malformed");
     for unavailable in &mcps.unavailable {
         assert!(!unavailable.reason.contains(ENCRYPTED_VALUE_PREFIX));
-        assert!(!unavailable.reason.contains("tk1:"));
+        assert!(!unavailable.reason.contains(&unmarked));
     }
 
     // All are still listed, and none shows an encrypted value.
@@ -436,7 +490,7 @@ async fn a_run_goes_on_without_an_unreadable_server() {
     for definition in listed {
         let shown = definition.config.to_string();
         assert!(!shown.contains(ENCRYPTED_VALUE_PREFIX), "{shown}");
-        assert!(!shown.contains("tk1:"), "{shown}");
+        assert!(!shown.contains(&unmarked), "{shown}");
     }
     let revealed = service.reveal_mcp_config_value(None, "bad", "env.A").await;
     assert!(
@@ -473,7 +527,7 @@ async fn an_unreadable_value_can_be_kept_replaced_or_deleted() {
         .unwrap();
     assert_eq!(stored(&db, id).await["env"]["A"], lost);
     let unmarked = key("right").encrypt_string("typed").unwrap();
-    for typed in [lost.clone(), unmarked, "tk1:k9:AAAA".to_string()] {
+    for typed in [lost.clone(), unmarked] {
         let refused = save(json!({ "env": { "A": "***", "B": typed } })).await;
         assert!(
             matches!(refused, Err(AgentError::Validation { .. })),

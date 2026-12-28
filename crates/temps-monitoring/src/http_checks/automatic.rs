@@ -66,7 +66,7 @@ impl HttpChecksService {
         .map_err(|_| HttpChecksError::Stored { id })?;
         let encrypted = self
             .encryption
-            .encrypt_string(&spec)
+            .encrypt_string_in("http_checks.encrypted_spec", &spec)
             .map_err(|_| HttpChecksError::Encryption { project_id })?;
         tx.execute(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,

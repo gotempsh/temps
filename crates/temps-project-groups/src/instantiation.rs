@@ -1680,7 +1680,7 @@ impl InstantiationEngine {
             message: format!("variable values could not be serialized: {error}"),
         })?;
         self.encryption
-            .encrypt_string(&json)
+            .encrypt_string_in("template_instantiations.secrets", &json)
             .map_err(|error| ProjectGroupError::Encryption {
                 group_id: 0,
                 key: "<secrets>".to_string(),

@@ -581,7 +581,7 @@ pub async fn cli_device_approve(
                 let encrypted_api_key = state
                     .encryption_service
                     .made_by_temps()
-                    .encrypt_string(&created.api_key)
+                    .encrypt_string_in("cli_login_sessions.api_key_plaintext", &created.api_key)
                     .map_err(|e| CliDeviceFlowError::EncryptionFailed {
                         user_id,
                         reason: e.to_string(),

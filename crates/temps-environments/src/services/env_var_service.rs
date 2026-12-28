@@ -166,6 +166,17 @@ pub struct EnvVarService {
     encryption_service: Arc<EncryptionService>,
 }
 
+/// Encrypt the value of the variable `key` with the data key for environment
+/// secrets.
+fn seal(encryption: &EncryptionService, key: &str, value: &str) -> Result<String, EnvVarError> {
+    encryption
+        .encrypt_string_in("env_vars.value", value)
+        .map_err(|e| EnvVarError::EncryptionFailed {
+            key: key.to_string(),
+            reason: e.to_string(),
+        })
+}
+
 impl EnvVarService {
     pub fn new(
         db: Arc<temps_database::DbConnection>,
@@ -179,12 +190,7 @@ impl EnvVarService {
 
     /// Encrypt a value before storing it in the database.
     fn encrypt_value(&self, key: &str, value: &str) -> Result<String, EnvVarError> {
-        self.encryption_service
-            .encrypt_string(value)
-            .map_err(|e| EnvVarError::EncryptionFailed {
-                key: key.to_string(),
-                reason: e.to_string(),
-            })
+        seal(&self.encryption_service, key, value)
     }
 
     /// The stored value of a legacy plaintext row that becomes a secret without
@@ -203,12 +209,7 @@ impl EnvVarService {
                 key: key.to_string(),
             });
         }
-        encryption
-            .encrypt_string(stored_value)
-            .map_err(|error| EnvVarError::EncryptionFailed {
-                key: key.to_string(),
-                reason: error.to_string(),
-            })
+        seal(encryption, key, stored_value)
     }
 
     /// Decrypt a stored value. If `is_encrypted` is false, returns the value as-is

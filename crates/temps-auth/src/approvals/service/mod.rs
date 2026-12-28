@@ -416,7 +416,10 @@ impl ApprovalService {
         let body_encrypted = self
             .encryption
             .made_by_temps()
-            .encrypt(&request.request.body)
+            .encrypt_in(
+                "approval_requests.request_body_encrypted",
+                &request.request.body,
+            )
             .map_err(|error| storage(&error))?;
         let (details, sealed) = stored_details(&request.details);
         let sealed_details_encrypted = if sealed.is_empty() {
@@ -426,7 +429,7 @@ impl ApprovalService {
             Some(
                 self.encryption
                     .made_by_temps()
-                    .encrypt(&json)
+                    .encrypt_in("approval_requests.sealed_details_encrypted", &json)
                     .map_err(|error| storage(&error))?,
             )
         };

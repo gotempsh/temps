@@ -553,7 +553,7 @@ impl RegistryLoginService {
         password: &str,
     ) -> Result<String, RegistryLoginError> {
         self.encryption
-            .encrypt_string(password)
+            .encrypt_string_in("registry_logins.password_encrypted", password)
             .map_err(|source| RegistryLoginError::Encryption {
                 operation: "encrypt",
                 login_id,

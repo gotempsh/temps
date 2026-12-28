@@ -463,7 +463,7 @@ impl ProjectService {
 
         let encrypted_token = self
             .encryption_service
-            .encrypt_string(&token)
+            .encrypt_string_in("projects.generic_webhook_token", &token)
             .map_err(|e| format!("Failed to encrypt Generic webhook token: {e}"))?;
 
         info!(

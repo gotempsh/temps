@@ -84,7 +84,7 @@ async fn only_plain_text_is_encrypted_and_only_with_the_right_key() {
     let right = AgentConfigService::new(db.connection_arc(), key("right"));
     let seal = |service: &AgentConfigService, value: Value| {
         service
-            .encrypt_agent_config(Some(value), "tools_config")
+            .encrypt_agent_config(Some(value), AgentConfigField::Tools)
             .unwrap()
     };
     let wrong = AgentConfigService::new(db.connection_arc(), key("wrong"));
@@ -112,7 +112,9 @@ async fn only_plain_text_is_encrypted_and_only_with_the_right_key() {
     let (lost, now) = stored(&db, second).await;
     assert_eq!(lost, mixed.0);
     assert_ne!(now, mixed.1);
-    let opened = right.decrypt_agent_config(now, "tools_config").unwrap();
+    let opened = right
+        .decrypt_agent_config(now, AgentConfigField::Tools)
+        .unwrap();
     assert_eq!(opened, Some(tools));
 }
 
@@ -123,7 +125,7 @@ async fn a_value_that_does_not_open_is_no_error() {
     let Some(db) = database().await else { return };
     let other = AgentConfigService::new(db.connection_arc(), key("other"));
     let sealed = other
-        .encrypt_agent_config(Some(json!({ "docs": {} })), "mcp_servers_config")
+        .encrypt_agent_config(Some(json!({ "docs": {} })), AgentConfigField::McpServers)
         .unwrap();
     let (first, _) = two_agents(&db, (sealed.clone(), None), (None, None)).await;
     let summary = AgentConfigService::new(db.connection_arc(), key("right"))

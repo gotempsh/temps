@@ -133,6 +133,12 @@ pub enum SensitiveAction {
     /// Change the email address of the account that is signed in.
     UpdateAccountEmail,
     RotateClusterCa,
+    /// Seal the stored secrets with data keys from now on: releases from before
+    /// data keys cannot read them any more.
+    UseDataKeys,
+    /// Accept stored secrets that open with no key as lost, or delete the rows of
+    /// ones nothing uses.
+    GiveUpUnreadableSecrets,
     /// Put this server's encryption key on record although it does not open every
     /// stored secret.
     KeepEncryptionKey,
@@ -346,6 +352,8 @@ impl SensitiveAction {
             | Self::ChangeClusterNetworkId
             | Self::EvictNodeSandboxes { .. }
             | Self::RotateClusterCa
+            | Self::UseDataKeys
+            | Self::GiveUpUnreadableSecrets
             | Self::KeepEncryptionKey
             | Self::RestoreExternalService { .. }
             | Self::ReplaceServiceDatabase { .. }
@@ -430,6 +438,8 @@ impl SensitiveAction {
             Self::ChangeExternalUrl => "change_external_url",
             Self::UpdateAccountEmail => "update_account_email",
             Self::RotateClusterCa => "rotate_cluster_ca",
+            Self::UseDataKeys => "use_data_keys",
+            Self::GiveUpUnreadableSecrets => "give_up_unreadable_secrets",
             Self::KeepEncryptionKey => "keep_encryption_key",
             Self::RestoreExternalService { .. } => "restore_external_service",
             Self::ReplaceServiceDatabase { .. } => "replace_service_database",

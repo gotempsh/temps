@@ -189,6 +189,33 @@ TEMPS_DATABASE_URL=postgresql://... temps restore-admin --email admin@example.co
 
 A restored administrator can approve changes once their second factor and their admin role are both older than the minimum age in the approval settings (24 hours by default). Both commands write an event to the audit log.
 
+### A stored secret cannot be read
+
+`bunx @temps-sdk/cli settings stored-secrets --check` opens every stored secret, changes nothing, and names the table, column and row of each one that does not open.
+
+- **Most of them do not open.** The `encryption_key` file is not the one they were encrypted with. Put the right one back and restart.
+- **A few do not open.** They were encrypted with a key this server no longer has. Or an older release encrypted them a second time. Enter them again where they are used, or [accept or delete them](/docs/production-hardening#lost-secrets) if nobody needs them.
+- **They stopped opening after going back to an older release.** That release does not know [data keys](/docs/production-hardening#data-keys). Go back to the newer release, or restore the backup from before.
+
+### Data keys did not start
+
+**Settings** → **Security** → **Stored secrets** shows the reason. Nothing was changed.
+
+- **The backup needs more space than is free.** Make room on the disk of the data directory and start again.
+- **The backup could not be made.** The message has what `pg_dump` said. Fix that and start again.
+- **Temps was stopped while it made the backup.** Start again.
+
+- **Registered columns do not fit.** A program that extends Temps registered a column its table does not have. The message names it. Update that program.
+
+### Secrets cannot be saved
+
+The database no longer has a key Temps encrypts secrets with. Temps then saves no secret, because nobody could read it after the next start. Secrets that are in the database can still be read. The console, `temps settings stored-secrets` and the log say which case it is:
+
+- **The database was restored or replaced while Temps was running.** Finish the restore, then restart Temps, and enter again what could not be saved.
+- **A key was deleted or changed in the database.** Restore the rows of `encryption_data_keys` and `encryption_data_key_wraps` from a backup. Temps goes on by itself within seconds. **Do not restart or stop Temps before that**: the running server still has the keys, and without the rows it does not start.
+
+**Always stop Temps, on every server, before you restore its database.** If a running server is killed within seconds of a restore, what it saved in those seconds is lost.
+
 ### The GeoLite2 database is missing
 
 ```

@@ -631,7 +631,7 @@ impl PostgresContainerLifecycle for PostgresLifecycleAdapter {
             .map_err(|e| format!("serialize config for service {}: {}", service_id, e))?;
         let encrypted = self
             .encryption_service
-            .encrypt_string(&config_json)
+            .encrypt_string_in("external_services.config", &config_json)
             .map_err(|e| format!("encrypt config for service {}: {}", service_id, e))?;
 
         let svc = self.load_service_row(service_id).await?;

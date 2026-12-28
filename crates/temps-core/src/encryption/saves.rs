@@ -75,6 +75,15 @@ impl MadeByTemps<'_> {
     pub fn encrypt_string(&self, data: &str) -> Result<String, EncryptionError> {
         self.encrypt(data.as_bytes())
     }
+
+    /// [`EncryptionService::encrypt_in`] for such a value.
+    pub fn encrypt_in(&self, place: &str, data: &[u8]) -> Result<String, EncryptionError> {
+        self.0.seal_in(place, data)
+    }
+
+    pub fn encrypt_string_in(&self, place: &str, data: &str) -> Result<String, EncryptionError> {
+        self.encrypt_in(place, data.as_bytes())
+    }
 }
 
 impl EncryptionService {
@@ -147,24 +156,77 @@ pub fn note_for_caller<F: Future>(work: F) -> impl Future<Output = F::Output> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::keys::{DataKey, KeyId, KeyPurpose, KeyRing, DATA_KEY_PREFIX};
     use super::*;
 
     fn service() -> EncryptionService {
         EncryptionService::new(&"a".repeat(64)).unwrap()
     }
 
+    const ENTERED: &str = "s3_sources.secret_key";
+    const MADE: &str = "deployment_tokens.encrypted_token";
+
     /// Entered, made by Temps, and bound to a row, as a workflow's data is.
     fn accepted(service: &EncryptionService) -> [bool; 3] {
-        [
-            service.encrypt_string("value").is_ok(),
-            service.made_by_temps().encrypt_string("value").is_ok(),
-            service.encrypt_with_aad(b"value", b"row").is_ok(),
-        ]
+        let entered = [
+            service.encrypt_string("value"),
+            service.encrypt_string_in(ENTERED, "value"),
+            service.encrypt_string_for(KeyPurpose::Certificates, "value"),
+        ];
+        let made = [
+            service.made_by_temps().encrypt_string("value"),
+            service.made_by_temps().encrypt_string_in(MADE, "value"),
+        ];
+        let bound = [
+            service.encrypt_with_aad(b"value", b"row"),
+            service.encrypt_for_with_aad(KeyPurpose::EnvironmentSecrets, b"value", b"row"),
+            service.create_project_data_key(1, "key"),
+            service.encrypt_with_installation_key(b"value", b""),
+        ];
+        let all_alike = |answers: &[Result<String, EncryptionError>]| {
+            let first = answers[0].is_ok();
+            assert!(answers.iter().all(|answer| answer.is_ok() == first));
+            first
+        };
+        [all_alike(&entered), all_alike(&made), all_alike(&bound)]
+    }
+
+    /// With every data key open and in use, as a provider outside core opens them
+    /// whatever the key file is.
+    fn with_data_keys() -> EncryptionService {
+        let service = service();
+        let mut ring = KeyRing::default();
+        for purpose in KeyPurpose::ALL {
+            let id = KeyId::generate().unwrap();
+            ring.insert(id.clone(), purpose, DataKey::generate().unwrap());
+            if purpose != KeyPurpose::Derivation {
+                ring.activate(purpose, id);
+            }
+        }
+        ring.require_data_keys();
+        service.install_data_keys(ring);
+        assert!(service
+            .encrypt_string("value")
+            .unwrap()
+            .starts_with(DATA_KEY_PREFIX));
+        service
     }
 
     #[test]
     fn each_state_says_what_is_encrypted() {
-        let service = service();
+        each_state(&service());
+    }
+
+    #[test]
+    fn data_keys_encrypt_no_more_than_the_installation_key() {
+        let service = with_data_keys();
+        each_state(&service);
+        service.set_saves(Saves::Nothing);
+        let id = service.data_keys().sealing_ids().next().cloned().unwrap();
+        assert!(service.encrypt_with_data_key(&id, b"value").is_err());
+    }
+
+    fn each_state(service: &EncryptionService) {
         assert_eq!(service.saves(), Saves::Open);
         for (saves, expected) in [
             (Saves::Open, [true; 3]),
@@ -175,7 +237,7 @@ mod tests {
         ] {
             service.set_saves(saves);
             assert_eq!(service.saves(), saves);
-            assert_eq!(accepted(&service), expected, "{saves:?}");
+            assert_eq!(accepted(service), expected, "{saves:?}");
         }
     }
 

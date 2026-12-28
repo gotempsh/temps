@@ -1256,7 +1256,7 @@ impl DomainDeliveryService {
             let hostname = zone.validate(zone_id)?;
             let encrypted = self
                 .encryption
-                .encrypt_string(key)
+                .encrypt_string_in("delivery_profiles.bunny_api_key_encrypted", key)
                 .map_err(|e| DnsError::Encryption(format!("Bunny profile '{name}': {e}")))?;
             (Some(zone_id), Some(hostname), Some(encrypted))
         } else {

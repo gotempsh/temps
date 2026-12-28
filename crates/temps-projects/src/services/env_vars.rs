@@ -36,7 +36,7 @@ impl EnvVarService {
 
     fn encrypt_value(&self, key: &str, value: &str) -> Result<String, EnvVarError> {
         self.encryption_service
-            .encrypt_string(value)
+            .encrypt_string_in("env_vars.value", value)
             .map_err(|e| EnvVarError::EncryptionFailed {
                 key: key.to_string(),
                 reason: e.to_string(),

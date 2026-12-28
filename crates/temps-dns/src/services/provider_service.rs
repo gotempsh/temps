@@ -209,7 +209,7 @@ impl DnsProviderService {
         // Encrypt credentials
         let encrypted_credentials = self
             .encryption_service
-            .encrypt_string(&credentials_json)
+            .encrypt_string_in("dns_providers.credentials", &credentials_json)
             .map_err(|e| DnsError::Encryption(e.to_string()))?;
 
         let scope_label = if record_scope.is_some() {
@@ -482,7 +482,7 @@ impl DnsProviderService {
             let credentials_json = serde_json::to_string(&credentials)?;
             let encrypted = self
                 .encryption_service
-                .encrypt_string(&credentials_json)
+                .encrypt_string_in("dns_providers.credentials", &credentials_json)
                 .map_err(|e| DnsError::Encryption(e.to_string()))?;
             active_model.credentials = Set(encrypted);
         }

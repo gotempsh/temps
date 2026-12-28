@@ -840,7 +840,7 @@ impl DeploymentTokenService {
         let encrypted_token = self
             .encryption_service
             .made_by_temps()
-            .encrypt_string(&token)
+            .encrypt_string_in("deployment_tokens.encrypted_token", &token)
             .map_err(|e| {
                 DeploymentTokenServiceError::InternalServerError(format!(
                     "Failed to encrypt token: {}",
@@ -1199,7 +1199,7 @@ impl DeploymentTokenService {
         let encrypted_token = self
             .encryption_service
             .made_by_temps()
-            .encrypt_string(&new_token)
+            .encrypt_string_in("deployment_tokens.encrypted_token", &new_token)
             .map_err(|e| {
                 DeploymentTokenServiceError::InternalServerError(format!(
                     "Failed to encrypt rotated token for deployment token {}: {}",
@@ -1529,7 +1529,7 @@ impl DeploymentTokenService {
         let encrypted_token = self
             .encryption_service
             .made_by_temps()
-            .encrypt_string(&token)
+            .encrypt_string_in("deployment_tokens.encrypted_token", &token)
             .map_err(|e| {
                 DeploymentTokenServiceError::InternalServerError(format!(
                     "Failed to encrypt token: {}",
@@ -1606,7 +1606,7 @@ impl DeploymentTokenService {
         let encrypted_token = self
             .encryption_service
             .made_by_temps()
-            .encrypt_string(&token)
+            .encrypt_string_in("deployment_tokens.encrypted_token", &token)
             .map_err(|e| {
                 DeploymentTokenServiceError::InternalServerError(format!(
                     "Failed to encrypt the new value of deployment token {token_id} of project \
@@ -1695,7 +1695,7 @@ impl DeploymentTokenService {
         let encrypted_token = self
             .encryption_service
             .made_by_temps()
-            .encrypt_string(&token)
+            .encrypt_string_in("deployment_tokens.encrypted_token", &token)
             .map_err(|e| {
                 DeploymentTokenServiceError::InternalServerError(format!(
                     "Failed to encrypt the API token of sandbox {}: {}",
