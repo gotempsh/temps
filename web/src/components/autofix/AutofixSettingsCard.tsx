@@ -203,7 +203,7 @@ export function AutofixSettingsCard({
           )}
           {cap.owner_problem ? (
             <Alert variant="warning">
-              <AlertTitle>Automatic incidents are not starting</AlertTitle>
+              <AlertTitle>Automatic incidents cannot run</AlertTitle>
               <AlertDescription>{cap.owner_problem}.</AlertDescription>
             </Alert>
           ) : (

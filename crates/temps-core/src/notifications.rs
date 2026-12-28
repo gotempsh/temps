@@ -117,6 +117,32 @@ pub trait NotificationService: Send + Sync {
         Ok(false)
     }
 
+    /// Send an account-security email (password reset, email verification)
+    /// to the exact recipients in `message.to`.
+    ///
+    /// Same delivery rules as
+    /// [`send_transactional_email`](Self::send_transactional_email), but only
+    /// through the email providers an instance administrator marked for
+    /// account emails. Whoever controls the provider can read the message,
+    /// and a reset link in it is the account, so there is no fallback to any
+    /// other provider: with none marked this returns
+    /// [`NotificationError::AccountEmailNotConfigured`] and sends nothing.
+    ///
+    /// Default impl sends nothing, for the same reason.
+    async fn send_account_email(&self, _message: EmailMessage) -> Result<(), NotificationError> {
+        Err(NotificationError::AccountEmailNotConfigured)
+    }
+
+    /// Whether [`send_account_email`](Self::send_account_email) has a
+    /// provider to deliver through: an enabled email provider an
+    /// administrator marked for account emails.
+    ///
+    /// Default impl returns false, so callers do not offer password reset or
+    /// email verification without one.
+    async fn is_account_email_configured(&self) -> Result<bool, NotificationError> {
+        Ok(false)
+    }
+
     /// How many destinations a notification at `severity` (e.g. `"critical"`)
     /// about `scope` would reach *right now*: enabled providers on an enabled
     /// route whose severity range covers it and whose project and source
@@ -495,7 +521,19 @@ pub enum NotificationError {
 
     #[error("Internal error: {0}")]
     InternalError(String),
+
+    /// No enabled email provider is marked for account emails, so password
+    /// reset and email verification mail is not sent.
+    #[error(
+        "No email provider is set for account emails (password reset, email verification): \
+         an administrator must turn on \"Use for account emails\" on an enabled email provider \
+         in {ACCOUNT_EMAIL_SETUP_PATH}"
+    )]
+    AccountEmailNotConfigured,
 }
+
+/// Console page where an administrator picks the provider for account emails.
+pub const ACCOUNT_EMAIL_SETUP_PATH: &str = "/settings/notifications";
 
 pub type DynNotificationService = Arc<dyn NotificationService>;
 

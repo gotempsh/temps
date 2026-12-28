@@ -5,7 +5,7 @@
 
 import {
   deleteNotificationProviderMutation as deleteProviderSafelyMutation,
-  listNotificationProvidersOptions,
+  getAccountEmailSetupOptions,
   testNotificationProviderMutation as testProviderMutation,
   updateNotificationEmailProviderMutation,
   updateNotificationProviderMutation,
@@ -13,7 +13,10 @@ import {
   updateWebhookProviderMutation,
 } from '@/api/client/@tanstack/react-query.gen'
 import { revealNotificationProviderConfig } from '@/api/client/sdk.gen'
-import { NotificationProviderResponse } from '@/api/client/types.gen'
+import type {
+  AccountEmailSetupResponse,
+  NotificationProviderResponse,
+} from '@/api/client/types.gen'
 import { Button } from '@/components/ui/button'
 import { CreateActionButton } from '@/components/ui/create-action-button'
 import { fmtDateTime, fmtRelativeTime } from '@temps-sdk/ds'
@@ -32,6 +35,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { ConfirmDeleteDialog } from '@/components/ui/confirm-delete-dialog'
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { AdminOnlyNote } from '@/components/ui/admin-only-note'
 import { EmptyState } from '@/components/ui/empty-state'
 import { ReadFailure } from '@/components/ui/read-failure'
@@ -41,8 +45,8 @@ import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
 import { isForbiddenRead } from '@/lib/read-failure'
 import { Switch } from '@/components/ui/switch'
 import { zodResolver } from '@hookform/resolvers/zod'
-import { useMutation, useQuery } from '@tanstack/react-query'
-import { Bell, EllipsisVertical } from 'lucide-react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Bell, EllipsisVertical, MailWarning } from 'lucide-react'
 import { useNavigate } from 'react-router'
 import { withReturnTo } from '@/lib/safe-return-to'
 import { useMemo, useState } from 'react'
@@ -55,6 +59,19 @@ import {
 } from '@/lib/notification-provider-test'
 import { ProviderForm } from './ProviderForm'
 import { NotificationProviderIcon } from './NotificationProviderIcon'
+import {
+  allNotificationProvidersOptions,
+  refreshProviderReads,
+} from './provider-queries'
+import {
+  accountEmailNoticeState,
+  accountEmailToggleMessage,
+  canCarryAccountEmail,
+  canChangeProvider,
+  EMAIL_PROVIDER_ADMIN_ONLY,
+  isMarkedButDisabled,
+  markedButDisabledMessage,
+} from './account-email'
 import {
   ProviderFormData,
   providerUpdateSchema,
@@ -125,9 +142,39 @@ export function ProvidersManagement({
     error: providersError,
     isFetching,
     refetch,
-  } = useQuery({
-    ...listNotificationProvidersOptions(),
-  })
+  } = useQuery(allNotificationProvidersOptions())
+  // Whether account emails are sent is read from every provider by the
+  // server, not from the rows on screen.
+  const accountEmailSetup = useQuery(getAccountEmailSetupOptions())
+  const queryClient = useQueryClient()
+  // A change to a provider can change whether account emails are sent, which
+  // the app-wide setup banner and the sign-in pages read from the email status.
+  const refreshProviders = () => {
+    void refreshProviderReads(queryClient)
+  }
+  // Keep a saved change on screen even if the refetch that follows fails:
+  // a switch showing the old value would send the same change again.
+  //
+  // Only the field the request changed is written. The two switches of a row
+  // save independently, so a reply can arrive after a newer save of the other
+  // switch, and its copy of that field is older than what is on screen.
+  // Returns the row as it now stands, or the reply when the row is not cached.
+  const storeSavedField = <F extends 'enabled' | 'use_for_account_email'>(
+    saved: NotificationProviderResponse,
+    field: F
+  ): NotificationProviderResponse => {
+    const queryKey = allNotificationProvidersOptions().queryKey
+    queryClient.setQueryData<NotificationProviderResponse[]>(queryKey, (rows) =>
+      rows?.map((row) =>
+        row.id === saved.id ? { ...row, [field]: saved[field] } : row
+      )
+    )
+    return (
+      queryClient
+        .getQueryData<NotificationProviderResponse[]>(queryKey)
+        ?.find((row) => row.id === saved.id) ?? saved
+    )
+  }
   // Creating a provider is offered to administrators only; for anyone else it
   // would just lead to a refusal.
   const canManageProviders = useIsInstanceAdmin()
@@ -142,7 +189,7 @@ export function ProvidersManagement({
       toast.success('Email provider updated successfully')
       setIsEditDialogOpen(false)
       setEditingProvider(null)
-      refetch()
+      refreshProviders()
     },
   })
 
@@ -155,7 +202,7 @@ export function ProvidersManagement({
       toast.success('Slack provider updated successfully')
       setIsEditDialogOpen(false)
       setEditingProvider(null)
-      refetch()
+      refreshProviders()
     },
   })
 
@@ -168,7 +215,7 @@ export function ProvidersManagement({
       toast.success('Webhook provider updated successfully')
       setIsEditDialogOpen(false)
       setEditingProvider(null)
-      refetch()
+      refreshProviders()
     },
   })
 
@@ -183,7 +230,7 @@ export function ProvidersManagement({
       toast.success('Cloudflare provider updated successfully')
       setIsEditDialogOpen(false)
       setEditingProvider(null)
-      refetch()
+      refreshProviders()
     },
   })
 
@@ -196,7 +243,7 @@ export function ProvidersManagement({
       toast.success('Telegram provider updated successfully')
       setIsEditDialogOpen(false)
       setEditingProvider(null)
-      refetch()
+      refreshProviders()
     },
   })
 
@@ -205,9 +252,26 @@ export function ProvidersManagement({
     meta: {
       errorTitle: 'Failed to update provider status',
     },
-    onSuccess: () => {
+    onSuccess: (provider) => {
       toast.success('Provider status updated successfully')
-      refetch()
+      storeSavedField(provider, 'enabled')
+      refreshProviders()
+    },
+  })
+
+  const accountEmailMutation = useMutation({
+    ...updateNotificationProviderMutation(),
+    meta: {
+      errorTitle: 'Failed to change the account email provider',
+    },
+    onSuccess: (provider) => {
+      // Advice from the row as it now stands: the reply's `enabled` may be
+      // older than an enable saved meanwhile.
+      const row = storeSavedField(provider, 'use_for_account_email')
+      const { tone, message } = accountEmailToggleMessage(row)
+      if (tone === 'warning') toast.warning(message)
+      else toast.success(message)
+      refreshProviders()
     },
   })
 
@@ -218,7 +282,7 @@ export function ProvidersManagement({
     },
     onSuccess: () => {
       toast.success('Provider deleted successfully')
-      refetch()
+      refreshProviders()
     },
   })
 
@@ -389,6 +453,13 @@ export function ProvidersManagement({
     })
   }
 
+  const handleToggleAccountEmail = (provider: ExtendedNotificationProvider) => {
+    accountEmailMutation.mutate({
+      path: { id: provider.id },
+      body: { use_for_account_email: !provider.use_for_account_email },
+    })
+  }
+
   const hasProviders = useMemo(
     () => providers && providers.length > 0,
     [providers]
@@ -436,6 +507,28 @@ export function ProvidersManagement({
 
       {!canManageProviders && (
         <AdminOnlyNote action="add or change providers" role={currentRole} />
+      )}
+
+      <AccountEmailNotice
+        setup={accountEmailSetup.data}
+        error={accountEmailSetup.error}
+        onRetry={() => void accountEmailSetup.refetch()}
+        retrying={accountEmailSetup.isFetching}
+        canManage={canManageProviders}
+      />
+
+      {providersError && hasProviders && (
+        // The list on screen is the last one read; say so and offer a retry
+        // instead of passing it off as current.
+        <ReadFailure
+          resource="Notification providers"
+          error={providersError}
+          cached
+          onRetry={
+            isForbiddenRead(providersError) ? undefined : () => void refetch()
+          }
+          retrying={isFetching}
+        />
       )}
 
       {providersError && !hasProviders ? (
@@ -499,6 +592,7 @@ export function ProvidersManagement({
                     : config?.url
                       ? 'Webhook configured'
                       : 'No webhook configured'
+            const canChange = canChangeProvider(provider, canManageProviders)
             return (
               <li
                 key={provider.id}
@@ -517,6 +611,16 @@ export function ProvidersManagement({
                   <p className="break-words text-sm text-muted-foreground">
                     {destination}
                   </p>
+                  {!canChange && (
+                    <p className="text-xs text-muted-foreground">
+                      {EMAIL_PROVIDER_ADMIN_ONLY}
+                    </p>
+                  )}
+                  {isMarkedButDisabled(provider) && (
+                    <p className="text-xs text-warning-strong">
+                      {markedButDisabledMessage(provider.name)}
+                    </p>
+                  )}
                   <p className="text-xs text-muted-foreground">
                     {Array.isArray(config?.to_addresses) &&
                       config.to_addresses.length > 0 && (
@@ -537,7 +641,27 @@ export function ProvidersManagement({
                     </time>
                   </p>
                 </div>
-                <div className="flex shrink-0 items-center gap-3">
+                <div className="flex shrink-0 flex-wrap items-center gap-3">
+                  {canCarryAccountEmail(provider) && (
+                    <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                      Account emails
+                      <Switch
+                        aria-label={`Use ${provider.name} for account emails`}
+                        title={
+                          canManageProviders
+                            ? 'Send password reset and email verification through this provider'
+                            : EMAIL_PROVIDER_ADMIN_ONLY
+                        }
+                        checked={provider.use_for_account_email}
+                        onCheckedChange={() =>
+                          handleToggleAccountEmail(typedProvider)
+                        }
+                        disabled={
+                          !canManageProviders || accountEmailMutation.isPending
+                        }
+                      />
+                    </label>
+                  )}
                   <span className="text-xs text-muted-foreground">
                     {provider.enabled ? 'Enabled' : 'Disabled'}
                   </span>
@@ -545,40 +669,51 @@ export function ProvidersManagement({
                     aria-label={`Enable ${provider.name}`}
                     checked={provider.enabled}
                     onCheckedChange={() => handleToggleEnabled(typedProvider)}
-                    disabled={toggleEnabledMutation.isPending}
+                    disabled={!canChange || toggleEnabledMutation.isPending}
+                    title={canChange ? undefined : EMAIL_PROVIDER_ADMIN_ONLY}
                     className="data-[state=checked]:bg-primary"
                   />
-                  <DropdownMenu>
-                    <DropdownMenuTrigger asChild>
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        className="h-8 w-8"
-                        aria-label={`Actions for ${provider.name}`}
-                      >
-                        <EllipsisVertical className="h-4 w-4" />
-                      </Button>
-                    </DropdownMenuTrigger>
-                    <DropdownMenuContent align="end">
-                      <DropdownMenuItem
-                        onClick={() => handleEdit(typedProvider)}
-                      >
-                        Edit
-                      </DropdownMenuItem>
-                      <DropdownMenuItem
-                        onClick={() => handleTest(typedProvider)}
-                      >
-                        Test
-                      </DropdownMenuItem>
-                      <DropdownMenuSeparator />
-                      <DropdownMenuItem
-                        className="text-destructive"
-                        onClick={() => setProviderToDelete(typedProvider)}
-                      >
-                        Delete
-                      </DropdownMenuItem>
-                    </DropdownMenuContent>
-                  </DropdownMenu>
+                  {/* Every action on an email provider is refused for a
+                      member, so there is no menu to offer. */}
+                  {canChange && (
+                    <DropdownMenu>
+                      <DropdownMenuTrigger asChild>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="h-8 w-8"
+                          aria-label={`Actions for ${provider.name}`}
+                        >
+                          <EllipsisVertical className="h-4 w-4" />
+                        </Button>
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="end">
+                        <DropdownMenuItem
+                          onClick={() => handleEdit(typedProvider)}
+                        >
+                          Edit
+                        </DropdownMenuItem>
+                        <DropdownMenuItem
+                          onClick={() => handleTest(typedProvider)}
+                        >
+                          Test
+                        </DropdownMenuItem>
+                        {/* Deleting a provider needs an administrator,
+                          whatever its type. */}
+                        {canManageProviders && (
+                          <>
+                            <DropdownMenuSeparator />
+                            <DropdownMenuItem
+                              className="text-destructive"
+                              onClick={() => setProviderToDelete(typedProvider)}
+                            >
+                              Delete
+                            </DropdownMenuItem>
+                          </>
+                        )}
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  )}
                 </div>
               </li>
             )
@@ -618,5 +753,70 @@ export function ProvidersManagement({
         onConfirm={handleConfirmDelete}
       />
     </div>
+  )
+}
+
+interface AccountEmailNoticeProps {
+  /** The server's account email setup; undefined while it loads. */
+  setup: AccountEmailSetupResponse | undefined
+  error: unknown
+  onRetry: () => void
+  retrying: boolean
+  canManage: boolean
+}
+
+/**
+ * Says that password reset and email verification are not sent, and the one
+ * step that fixes it: add an email provider, mark one, or enable the marked
+ * one.
+ */
+function AccountEmailNotice({
+  setup,
+  error,
+  onRetry,
+  retrying,
+  canManage,
+}: AccountEmailNoticeProps) {
+  if (error) {
+    // Unknown is not "not configured": say the check failed and offer it
+    // again instead of asking for a provider that may already be set.
+    return (
+      <ReadFailure
+        resource="Account email setup"
+        error={error}
+        onRetry={isForbiddenRead(error) ? undefined : onRetry}
+        retrying={retrying}
+      />
+    )
+  }
+  if (!setup) return null
+  const state = accountEmailNoticeState(setup)
+  if (state.kind === 'configured') return null
+  if (state.kind === 'marked-disabled') {
+    return (
+      <Alert variant={canManage ? 'warning' : 'default'}>
+        <MailWarning className="h-4 w-4" />
+        <AlertTitle>The account email provider is disabled</AlertTitle>
+        <AlertDescription>
+          {canManage
+            ? markedButDisabledMessage(state.providerName)
+            : `Password reset and email verification are not sent. An administrator must enable ${state.providerName}.`}
+        </AlertDescription>
+      </Alert>
+    )
+  }
+  const fix =
+    state.kind === 'no-email-provider'
+      ? 'Add an email provider and turn on Account emails for it.'
+      : 'Turn on Account emails for an enabled email provider below. Choose only a mail server you trust: it receives every password reset link.'
+  return (
+    <Alert variant={canManage ? 'warning' : 'default'}>
+      <MailWarning className="h-4 w-4" />
+      <AlertTitle>No provider is set for account emails</AlertTitle>
+      <AlertDescription>
+        Password reset and email verification are not sent.{' '}
+        {canManage ? fix : 'An administrator must choose the provider.'}
+      </AlertDescription>
+    </Alert>
   )
 }

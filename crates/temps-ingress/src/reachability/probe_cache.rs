@@ -28,6 +28,7 @@
 use super::forward_check::ForwardProbe;
 use super::gate_check::GateProbe;
 use super::http_check::PlainHttp;
+use super::internal_check::{InternalProbe, Question};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::net::IpAddr;
@@ -146,6 +147,18 @@ impl<V> Drop for InFlight<V> {
 /// The answers of one kind of probe (see the module documentation).
 pub struct ProbeCache<V> {
     inner: Arc<Mutex<Inner<V>>>,
+    /// Whether an answer says nothing about the address: it is not kept, and
+    /// the last one that did stands.
+    says_nothing: fn(&V) -> bool,
+}
+
+impl<V> ProbeCache<V> {
+    fn leaving_out(says_nothing: fn(&V) -> bool) -> Self {
+        Self {
+            says_nothing,
+            ..Self::default()
+        }
+    }
 }
 
 impl<V> Default for ProbeCache<V> {
@@ -158,6 +171,7 @@ impl<V> Default for ProbeCache<V> {
                 in_flight: BTreeSet::new(),
                 forgotten_at: HashMap::new(),
             })),
+            says_nothing: |_| false,
         }
     }
 }
@@ -187,6 +201,10 @@ where
             return probe().await;
         };
         let value = probe().await;
+        if (self.says_nothing)(&value) {
+            // The last answer now, not when the probe began.
+            return self.last(&key).unwrap_or(value);
+        }
         self.store(key, value.clone(), running.started);
         value
     }
@@ -202,6 +220,11 @@ where
             inner.forgotten_at.insert(environment_id, now);
             inner.prune_forgotten();
         }
+    }
+
+    /// The last answer to `key`, however old, without asking.
+    pub fn last(&self, key: &ProbeKey) -> Option<V> {
+        self.cached(key).map(|(_, value)| value)
     }
 
     fn cached(&self, key: &ProbeKey) -> Option<(Duration, V)> {
@@ -245,10 +268,13 @@ where
         };
         let cache = Self {
             inner: Arc::clone(&self.inner),
+            says_nothing: self.says_nothing,
         };
         tokio::spawn(async move {
             let value = probe().await;
-            cache.store(key, value, running.started);
+            if !(cache.says_nothing)(&value) {
+                cache.store(key, value, running.started);
+            }
             drop(running);
         });
     }
@@ -294,12 +320,25 @@ where
 }
 
 /// The network checks reachability makes of an address, one cache each.
-#[derive(Default)]
 pub struct Probes {
     lookups: ProbeCache<Result<Vec<IpAddr>, String>>,
     forwards: ProbeCache<ForwardProbe>,
     gates: ProbeCache<GateProbe>,
     plain_http: ProbeCache<PlainHttp>,
+    internal: ProbeCache<InternalProbe>,
+}
+
+impl Default for Probes {
+    fn default() -> Self {
+        Self {
+            lookups: ProbeCache::default(),
+            forwards: ProbeCache::default(),
+            gates: ProbeCache::default(),
+            plain_http: ProbeCache::default(),
+            // It fell asleep since it was last looked at.
+            internal: ProbeCache::leaving_out(|found| matches!(found, InternalProbe::Asleep)),
+        }
+    }
 }
 
 impl Probes {
@@ -374,6 +413,32 @@ impl Probes {
             .await
     }
 
+    /// Whether the app opens from this server (see [`super::internal_check`]).
+    /// An environment that is asleep is not asked, because that would wake
+    /// it: its last answer stands.
+    pub async fn internal(
+        &self,
+        environment_id: i32,
+        question: &Question,
+        key: &str,
+        mode: ProbeMode,
+        asleep: bool,
+    ) -> InternalProbe {
+        let cache_key = ProbeKey::new(environment_id, question.key());
+        if asleep {
+            return self
+                .internal
+                .last(&cache_key)
+                .unwrap_or(InternalProbe::Asleep);
+        }
+        let (question, key) = (question.clone(), key.to_string());
+        self.internal
+            .get(cache_key, mode, move || async move {
+                super::internal_check::probe(&question, &key, mode).await
+            })
+            .await
+    }
+
     /// Forget what `environment_id`'s addresses answered (see
     /// [`ProbeCache::forget_environment`]).
     pub fn forget_environment(&self, environment_id: i32) {
@@ -381,6 +446,7 @@ impl Probes {
         self.forwards.forget_environment(environment_id);
         self.gates.forget_environment(environment_id);
         self.plain_http.forget_environment(environment_id);
+        self.internal.forget_environment(environment_id);
     }
 }
 
@@ -747,5 +813,87 @@ mod tests {
             .get(key("0"), ProbeMode::Cached, || std::future::ready(u32::MAX))
             .await;
         assert_eq!(oldest, u32::MAX, "the oldest answer was the one dropped");
+    }
+
+    /// A probe that learns nothing writes nothing: a newer answer that came
+    /// in while it ran is the one that stands, not the one it started from.
+    #[tokio::test(start_paused = true)]
+    async fn a_probe_that_learns_nothing_keeps_the_newest_answer() {
+        const NOTHING: u32 = 0;
+        let cache = ProbeCache::<u32>::leaving_out(|value| *value == NOTHING);
+        cache
+            .get(key("a.test"), ProbeMode::Fresh, || std::future::ready(1))
+            .await;
+        let slow = cache.get(
+            key("a.test"),
+            ProbeMode::Fresh,
+            answering_after(Duration::from_secs(5), NOTHING),
+        );
+        let newer = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            // Started later, and answered while the slow one still runs.
+            cache
+                .get(key("a.test"), ProbeMode::Fresh, || std::future::ready(2))
+                .await
+        };
+        assert_eq!(tokio::join!(slow, newer), (2, 2));
+        assert_eq!(cache.last(&key("a.test")), Some(2));
+
+        // Nor does one in the background.
+        tokio::time::advance(FRESH_FOR + Duration::from_secs(1)).await;
+        cache
+            .get(key("a.test"), ProbeMode::Cached, || {
+                std::future::ready(NOTHING)
+            })
+            .await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(cache.last(&key("a.test")), Some(2));
+    }
+
+    /// An environment that falls asleep while it is being asked keeps the
+    /// answer it had, like one that was known to be asleep.
+    #[tokio::test]
+    async fn an_environment_that_falls_asleep_keeps_its_last_answer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut head = [0_u8; 2048];
+                let _ = stream.read(&mut head).await;
+                let source = temps_core::probe_auth::RESPONSE_SOURCE_HEADER;
+                let _ = stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 503 Service Unavailable\r\n{source}: asleep\r\n\
+                             Content-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+        let url = format!("http://app.example.test:{port}/");
+        let question = Question {
+            host: "app.example.test".to_string(),
+            ips: vec![IpAddr::from([127, 0, 0, 1])],
+            elsewhere: false,
+            loopback_left_out: false,
+            urls: vec![url.clone()],
+            signed_in: false,
+        };
+        let probes = Probes::default();
+        let ask = || probes.internal(ENV, &question, "key", ProbeMode::Fresh, false);
+        assert_eq!(ask().await, InternalProbe::Asleep);
+
+        let opened = InternalProbe::Opens { url };
+        let kept = opened.clone();
+        probes
+            .internal
+            .get(key(&question.key()), ProbeMode::Fresh, || {
+                std::future::ready(kept)
+            })
+            .await;
+        assert_eq!(ask().await, opened);
     }
 }

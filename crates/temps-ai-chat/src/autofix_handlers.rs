@@ -86,6 +86,9 @@ impl From<AutofixError> for Problem {
             AutofixError::OwnerCannotAct { .. } => problemdetails::new(StatusCode::FORBIDDEN)
                 .with_title("Autofix Owner Cannot Act")
                 .with_detail(error.to_string()),
+            AutofixError::NeedsRepositoryRead { .. } => problemdetails::new(StatusCode::FORBIDDEN)
+                .with_title("Repository Read Permission Required")
+                .with_detail(error.to_string()),
             AutofixError::Database { .. } | AutofixError::Step { .. } => {
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                     .with_title("Internal Server Error")

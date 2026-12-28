@@ -5,6 +5,10 @@ use super::cleanup::{recorded_container_ownership, RecordedContainerOwnership};
 use super::redeploy::check_redeploy_plan_batch;
 use super::reuse::deployment_asset_origin;
 use super::*;
+use axum::http::StatusCode;
+use temps_deployer::image_admission::{
+    ImageAdmission, ImageAdmissionDecision, ImageAdmissionRequest,
+};
 use temps_presets::stored_preset::StoredPresetConfigExt;
 
 use chrono::Utc;
@@ -4591,6 +4595,25 @@ async fn reuse_failure_preserves_existing_cancellation() -> Result<(), Box<dyn s
         .to_string()
         .contains("terminal state 'cancelled' was preserved"));
 
+    // An image refused after the cancellation does not hide it.
+    let error = service
+        .end_failed_reuse(
+            deployment.id,
+            "Rollback artifact reuse failed",
+            DeploymentError::ImageRefused {
+                deployment_id: deployment.id,
+                reason: "it is not signed".to_string(),
+            },
+        )
+        .await
+        .to_string();
+    for part in [
+        "it is not signed",
+        "terminal state 'cancelled' was preserved: cancelled by user",
+    ] {
+        assert!(error.contains(part), "{error}");
+    }
+
     let persisted = deployments::Entity::find_by_id(deployment.id)
         .one(db.as_ref())
         .await?
@@ -4657,6 +4680,156 @@ async fn test_rollback_rebuilds_pruned_local_git_image_from_recorded_source(
         "rebuild path returns the target as a stand-in while the job is queued"
     );
 
+    Ok(())
+}
+
+/// ADR-140 D13. A rollback pauses the image source of a protected
+/// environment, says so in the audit log once, and retires what the source had
+/// asked for. One that is refused because it needs a second person (ADR-136)
+/// rolled nothing back, and the source goes on as it was. So does one that has
+/// only been asked for: a rollback that builds its target again is still in
+/// the queue then, and stops the source when it is admitted to run
+/// (`job_processor::admission`). The neighbour keeps following.
+#[tokio::test]
+async fn a_rollback_pauses_the_environments_image_source() -> Result<(), Box<dyn std::error::Error>>
+{
+    use temps_entities::environment_image_sources as sources;
+
+    if !database_integration_tests_available().await {
+        eprintln!("Skipping rollback image source test: no database and no Docker");
+        return Ok(());
+    }
+
+    #[derive(Default)]
+    struct Operations(std::sync::Mutex<Vec<(String, Option<i32>, String)>>);
+    #[async_trait::async_trait]
+    impl temps_core::AuditLogger for Operations {
+        async fn create_audit_log(
+            &self,
+            operation: &dyn temps_core::AuditOperation,
+        ) -> temps_core::AuditResult<()> {
+            self.0.lock().unwrap().push((
+                operation.operation_type(),
+                operation.user_id(),
+                operation.serialize()?,
+            ));
+            Ok(())
+        }
+    }
+
+    for rebuild in [false, true] {
+        let test_db = TestDatabase::with_migrations().await?;
+        let db = test_db.connection_arc();
+        let (project, environment, target) = setup_test_data(&db).await?;
+        let mut protected: environments::ActiveModel = environment.clone().into();
+        protected.name = Set("staging".to_string());
+        protected.slug = Set("staging".to_string());
+        protected.protected = Set(true);
+        protected.update(db.as_ref()).await?;
+        let neighbour = environments::ActiveModel {
+            project_id: Set(project.id),
+            name: Set("Neighbour".to_string()),
+            slug: Set("neighbour".to_string()),
+            host: Set("neighbour.example.com".to_string()),
+            upstreams: Set(UpstreamList::default()),
+            subdomain: Set("neighbour.example.com".to_string()),
+            protected: Set(true),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await?;
+        let mut followed = Vec::new();
+        for environment_id in [environment.id, neighbour.id] {
+            followed.push(
+                sources::ActiveModel {
+                    project_id: Set(project.id),
+                    environment_id: Set(environment_id),
+                    registry_host: Set("ghcr.io".to_string()),
+                    repository: Set("org/app".to_string()),
+                    policy: Set("tag".to_string()),
+                    tag: Set(Some("latest".to_string())),
+                    last_attempt_seq: Set(Some(4)),
+                    ..Default::default()
+                }
+                .insert(db.as_ref())
+                .await?,
+            );
+        }
+        let service = if rebuild {
+            let mut built: deployments::ActiveModel = target.clone().into();
+            built.commit_sha = Set(Some("abc1234deadbeef".to_string()));
+            built.branch_ref = Set(Some("main".to_string()));
+            built.image_name = Set(Some(format!("temps-test-project:{}", target.id)));
+            built.update(db.as_ref()).await?;
+            create_deployment_service_for_rebuild(db.clone())
+        } else {
+            let service = create_deployment_service_for_test(db.clone());
+            configure_test_service_for_http_readiness(&service).await?;
+            service
+        };
+        let audit = Arc::new(Operations::default());
+        service.set_audit_logger(audit.clone());
+        let followed_now = || async {
+            sources::Entity::find_by_id(followed[0].id)
+                .one(db.as_ref())
+                .await
+        };
+
+        if !rebuild {
+            db.execute_unprepared("UPDATE approval_settings SET enabled = true")
+                .await?;
+            let refused = service.rollback_to_deployment(project.id, target.id).await;
+            assert!(
+                matches!(
+                    refused,
+                    Err(DeploymentError::EnvironmentNeedsSecondPerson { .. })
+                ),
+                "{refused:?}"
+            );
+            assert_eq!(followed_now().await?.as_ref(), Some(&followed[0]));
+            db.execute_unprepared("UPDATE approval_settings SET enabled = false")
+                .await?;
+        }
+
+        service
+            .rollback_to_deployment(project.id, target.id)
+            .await?;
+
+        if rebuild {
+            assert_eq!(followed_now().await?.as_ref(), Some(&followed[0]));
+            assert!(audit.0.lock().unwrap().is_empty());
+            continue;
+        }
+        let paused = followed_now().await?.ok_or("image source")?;
+        assert!(paused.paused);
+        assert_eq!(
+            paused.pause_reason.as_deref(),
+            Some(sources::PAUSED_AFTER_ROLLBACK)
+        );
+        assert_eq!(paused.last_attempt_seq, None);
+        let untouched = sources::Entity::find_by_id(followed[1].id)
+            .one(db.as_ref())
+            .await?;
+        assert_eq!(untouched.as_ref(), Some(&followed[1]));
+        let entries: Vec<_> = audit
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(operation, ..)| operation == "IMAGE_SOURCE_PAUSED_FOR_ROLLBACK")
+            .cloned()
+            .collect();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].1, None, "nobody asked for the pause");
+        assert!(
+            entries[0]
+                .2
+                .contains(&format!(r#""target_deployment_id":{}"#, target.id)),
+            "{entries:?}"
+        );
+    }
     Ok(())
 }
 
@@ -5436,6 +5609,98 @@ async fn failed_rollback_keeps_current_deployment_active() -> Result<(), Box<dyn
         "a failed candidate must not stop the active deployment"
     );
 
+    Ok(())
+}
+
+/// A plugin's deployment check that gives the same answer about every image.
+struct AnswersEveryImage(Result<ImageAdmissionDecision, &'static str>);
+
+#[async_trait::async_trait]
+impl ImageAdmission for AnswersEveryImage {
+    async fn admit(
+        &self,
+        _: &ImageAdmissionRequest,
+    ) -> Result<ImageAdmissionDecision, Box<dyn std::error::Error + Send + Sync>> {
+        self.0.clone().map_err(Into::into)
+    }
+}
+
+/// A refused image is the caller's to change, so it is a 422 that says why. A
+/// check that broke says nothing about the image and stays a 500. Either way
+/// nothing starts and the environment keeps what it runs.
+#[tokio::test]
+async fn a_rollback_or_promotion_whose_image_is_refused_answers_422(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let test_db = match TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker unavailable; skipping: {error}");
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let db = test_db.connection_arc();
+    let (project, environment, target) = setup_test_data(&db).await?;
+
+    for (answer, status, reason) in [
+        (
+            Ok(ImageAdmissionDecision::Refuse {
+                reason: "it is not signed".to_string(),
+            }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "it is not signed",
+        ),
+        (
+            Err("the check broke"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the check broke",
+        ),
+    ] {
+        for rollback in [true, false] {
+            // Creating a container panics: the mock expects none.
+            let mut deployer = MockContainerDeployer::new();
+            expect_control_plane_images(&mut deployer, ControlPlaneImages::Held);
+            let mut service = create_deployment_service_for_test(db.clone());
+            service.deployer = Arc::new(deployer);
+            service.set_image_admission(Arc::new(AnswersEveryImage(answer.clone())));
+
+            let error = if rollback {
+                service.rollback_to_deployment(project.id, target.id).await
+            } else {
+                service
+                    .promote_deployment(project.id, target.id, environment.id)
+                    .await
+            }
+            .expect_err("the image is not run");
+
+            let attempt = deployments::Entity::find()
+                .filter(deployments::Column::EnvironmentId.eq(environment.id))
+                .order_by_desc(deployments::Column::Id)
+                .one(db.as_ref())
+                .await?
+                .ok_or("the attempt is recorded")?;
+            assert_ne!(attempt.id, target.id);
+            assert_eq!(attempt.state, "failed");
+            assert!(
+                attempt
+                    .cancelled_reason
+                    .is_some_and(|stored| stored.contains(reason)),
+                "rollback: {rollback}"
+            );
+
+            let problem = temps_core::problemdetails::Problem::from(error);
+            assert_eq!(problem.status_code, status, "rollback: {rollback}");
+            let body = serde_json::to_string(&problem.body)?;
+            assert!(body.contains(reason), "{body}");
+            assert!(body.contains(&attempt.id.to_string()), "{body}");
+
+            let environment = environments::Entity::find_by_id(environment.id)
+                .one(db.as_ref())
+                .await?
+                .ok_or("environment disappeared")?;
+            assert_ne!(environment.current_deployment_id, Some(attempt.id));
+        }
+    }
     Ok(())
 }
 

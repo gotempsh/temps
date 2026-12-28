@@ -450,6 +450,29 @@ describe("validateNativeTemplateConfig", () => {
 });
 
 describe("readAndValidateTemplatePath", () => {
+  // The server does not apply it either, and would refuse the template.
+  test("does not apply a merge key", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "temps-template-merge-"));
+    tempDirectories.push(directory);
+    const path = join(directory, "merged.yaml");
+    await writeFile(
+      path,
+      `x-source: &source
+  url: https://example.test/merged.git
+slug: merged
+name: Merged
+kind: starter
+git:
+  <<: *source
+preset: nextjs
+`,
+    );
+
+    const result = await readAndValidateTemplatePath(path);
+    expect(result.valid).toBe(false);
+    expect(result.errors.join("\n")).toContain("git");
+  });
+
   test("validates a recursively split starter and service catalog", async () => {
     const directory = await mkdtemp(join(tmpdir(), "temps-template-catalog-"));
     tempDirectories.push(directory);

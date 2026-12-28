@@ -53,6 +53,7 @@ import { RestoredDatabasesPanel } from '@/components/storage/RestoredDatabasesPa
 import { ServiceHealthcheckCard } from '@/components/storage/ServiceHealthcheckCard'
 import { ResponsivePagination } from '@/components/ui/responsive-pagination'
 import { MajorUpgradeDialog } from '@/components/storage/MajorUpgradeDialog'
+import { MajorUpgradeMenuItem } from '@/components/storage/MajorUpgradeMenuItem'
 import {
   ServiceHealthBadge,
   ServiceHealthCard,
@@ -1032,13 +1033,17 @@ export function ServiceDetail() {
                   <Pencil className="h-4 w-4 mr-2" />
                   Edit
                 </DropdownMenuItem>
-                <DropdownMenuItem
-                  className="min-h-12 sm:min-h-8"
-                  onClick={() => setIsUpgradeDialogOpen(true)}
-                >
-                  <ArrowUpCircle className="h-4 w-4 mr-2" />
-                  Upgrade
-                </DropdownMenuItem>
+                {/* An upgrade replaces the container, which the server
+                    refuses for a service on a worker node. */}
+                {service.service.node_id == null ? (
+                  <DropdownMenuItem
+                    className="min-h-12 sm:min-h-8"
+                    onClick={() => setIsUpgradeDialogOpen(true)}
+                  >
+                    <ArrowUpCircle className="h-4 w-4 mr-2" />
+                    Upgrade
+                  </DropdownMenuItem>
+                ) : null}
                 {canMigrateS3 ? (
                   <DropdownMenuItem
                     className="min-h-12 sm:min-h-8"
@@ -1048,15 +1053,10 @@ export function ServiceDetail() {
                     Migrate data from another S3 service…
                   </DropdownMenuItem>
                 ) : null}
-                {service.service.service_type === 'postgres' ? (
-                  <DropdownMenuItem
-                    className="min-h-12 sm:min-h-8"
-                    onClick={() => setIsMajorUpgradeDialogOpen(true)}
-                  >
-                    <ArrowUpCircle className="h-4 w-4 mr-2" />
-                    Major Version Upgrade…
-                  </DropdownMenuItem>
-                ) : null}
+                <MajorUpgradeMenuItem
+                  service={service.service}
+                  onSelect={() => setIsMajorUpgradeDialogOpen(true)}
+                />
                 <DropdownMenuSeparator />
                 <DropdownMenuItem
                   onClick={handleServiceAction}
@@ -1137,7 +1137,11 @@ export function ServiceDetail() {
               readiness={service.service.readiness}
               onRetry={handleServiceAction}
               retryPending={startService.isPending}
-              onTryAnotherImage={() => setIsUpgradeDialogOpen(true)}
+              onTryAnotherImage={
+                service.service.node_id == null
+                  ? () => setIsUpgradeDialogOpen(true)
+                  : undefined
+              }
               onRecreate={() => setIsDeleteDialogOpen(true)}
             />
 
@@ -2117,11 +2121,12 @@ export function ServiceDetail() {
         verb="Remove"
         consequences={
           <>
-            Stops and removes it from {service.service.name}. The container, its
-            data volume, and the member&apos;s DNS record will be deleted. The
-            pg_auto_failover monitor will mark the node as unreachable; run{' '}
-            <span className="font-mono">pg_autoctl drop node</span> manually if
-            you want a fully-clean monitor view.
+            Drops it from the failover monitor of {service.service.name}, then
+            deletes its container, its data volume, and its DNS record. If the
+            monitor does not confirm the drop, its data is kept: remove the
+            member again to finish if it is still listed. On an offline node,
+            the container and its data stay until the node is back and the
+            monitor confirms the drop.
           </>
         }
         isPending={removeMember.isPending}

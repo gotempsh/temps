@@ -242,6 +242,12 @@
       ]
     },
     {
+      "reason": "Keeping an encryption key that does not open the stored secrets cannot be undone, so it needs an administrator in a signed-in browser session with a recently verified second factor; API keys and CLI logins are refused by design. `temps settings encryption-key` shows the state, and `temps encryption-key keep` of the server binary decides it on the host.",
+      "entries": [
+        "POST /settings/encryption-key/keep"
+      ]
+    },
+    {
       "reason": "Running a command and opening a terminal in a deployed container. The CLI has no client for either: `temps exec` is a hidden placeholder that says so, and the terminal is an interactive WebSocket of raw PTY frames for a browser terminal. `temps environments container-exec` turns these routes on or off for an environment and reports whether the server's host policy refuses them.",
       "entries": [
         "GET /projects/{project_id}/environments/{environment_id}/containers/{container_id}/terminal",

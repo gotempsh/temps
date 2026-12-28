@@ -17,6 +17,8 @@ use tempfile::TempDir;
 use tokio::fs;
 use tokio::time::{timeout, Duration};
 
+mod own_name;
+
 #[tokio::test]
 async fn local_context_stream_filters_ignored_files_and_preserves_exceptions() {
     let dir = tempfile::tempdir().unwrap();
@@ -214,6 +216,7 @@ async fn local_workspace_archive_intersects_root_and_specific_rules() {
 #[test]
 fn buildkit_arguments_extend_user_arguments() {
     let request = BuildRequest {
+        pull_base_images: false,
         labels: Default::default(),
         registry_credentials: Default::default(),
         build_secrets: Default::default(),
@@ -247,6 +250,7 @@ fn buildkit_arguments_extend_user_arguments() {
 #[test]
 fn build_args_keep_the_primary_endpoint_name() {
     let request = BuildRequest {
+        pull_base_images: false,
         build_args: HashMap::from([(
             "POSTGRES_PRIMARY_URL".into(),
             "postgresql://app:pw@temps-node.internal:6040/app".into(),
@@ -277,6 +281,7 @@ fn build_args_keep_the_primary_endpoint_name() {
 #[test]
 fn built_images_carry_the_requested_labels_and_cannot_drop_built_by() {
     let mut request = BuildRequest {
+        pull_base_images: false,
         cache_from: Vec::new(),
         image_name: "app-1:latest".to_string(),
         context_path: PathBuf::from("/tmp"),
@@ -496,6 +501,7 @@ CMD ["cat", "/hello.txt"]
     match create_test_docker_runtime().await {
         Ok(runtime) => {
             let request = BuildRequest {
+                pull_base_images: false,
                 labels: Default::default(),
                 registry_credentials: Default::default(),
                 build_secrets: Default::default(),
@@ -744,6 +750,7 @@ async fn buildkit_build_stage_sees_root_owned_context() {
     let runtime = DockerRuntime::new(Arc::new(docker.clone()), true, network.clone());
     let log_dir = TempDir::new().unwrap();
     let request = BuildRequest {
+        pull_base_images: false,
         labels: Default::default(),
         registry_credentials: Default::default(),
         build_secrets: Default::default(),
@@ -803,7 +810,7 @@ async fn slow_image_archive_daemon(header_delay: Duration) -> Docker {
                         }
                     }
                     tokio::time::sleep(header_delay).await;
-                    b"{\"stream\":\"Loaded image: sha256:abc123\\n\"}\n"
+                    b"{\"stream\":\"Loaded image: temps.internal/app:immutable\\n\"}\n"
                 } else if path.contains("/get") {
                     tokio::time::sleep(header_delay).await;
                     b"image-archive-bytes"
@@ -833,15 +840,21 @@ async fn slow_image_archive_daemon(header_delay: Duration) -> Docker {
 #[tokio::test]
 async fn image_import_outlasts_the_default_client_timeout() {
     let docker = slow_image_archive_daemon(Duration::from_secs(2)).await;
-    let archive: ImageImportStream = Box::pin(futures::stream::once(async {
-        Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"image-archive-bytes"))
-    }));
+    let mut archive = tar::Builder::new(Vec::new());
+    let manifest = br#"[{"Config":"config.json","Layers":[]}]"#;
+    let mut header = tar::Header::new_gnu();
+    header.set_size(manifest.len() as u64);
+    archive
+        .append_data(&mut header, "manifest.json", manifest.as_slice())
+        .unwrap();
+    let archive = bytes::Bytes::from(archive.into_inner().unwrap());
+    let archive: ImageImportStream = Box::pin(futures::stream::once(async { Ok(archive) }));
 
     let image_id = import_stream_into_docker(&docker, archive, "temps.internal/app:immutable")
         .await
         .expect("a slow import must not hit the short client timeout");
 
-    assert_eq!(image_id, "sha256:abc123");
+    assert_eq!(image_id, "temps.internal/app:immutable");
 }
 
 /// The same limit applies to `GET /images/{name}/get`.
@@ -1238,6 +1251,7 @@ async fn build_calls(
     .await
     .expect("write the Dockerfile");
     let request = BuildRequest {
+        pull_base_images: false,
         labels: Default::default(),
         registry_credentials,
         build_secrets: Default::default(),

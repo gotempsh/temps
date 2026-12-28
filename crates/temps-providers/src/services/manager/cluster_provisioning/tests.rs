@@ -250,6 +250,11 @@ async fn test_a_restore_rebuild_replaces_the_previous_rows_in_the_same_transacti
             last_insert_id: 0,
             rows_affected: 2,
         }])
+        // The containers its removed members left on lost nodes
+        .append_exec_results([sea_orm::MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        }])
         .append_query_results([Vec::<std::collections::BTreeMap<&str, sea_orm::Value>>::new()])
         .append_query_results([
             vec![service_member_model(11, 0, "monitor")],
@@ -298,6 +303,22 @@ async fn test_a_restore_rebuild_replaces_the_previous_rows_in_the_same_transacti
     assert!(
         delete < first_insert,
         "old rows go before the new ones are written"
+    );
+    // The monitor they were registered with is gone: only this service's
+    // records are released from it, and none is deleted.
+    let released: Vec<_> = statements
+        .iter()
+        .filter(|statement| statement.sql.contains("orphaned_service_containers"))
+        .collect();
+    assert_eq!(released.len(), 1, "{released:?}");
+    assert_eq!(
+        released[0].sql,
+        "UPDATE \"orphaned_service_containers\" SET \"service_id\" = $1 \
+         WHERE \"orphaned_service_containers\".\"service_id\" = $2"
+    );
+    assert_eq!(
+        released[0].values.as_ref().expect("values").0,
+        [sea_orm::Value::Int(None), sea_orm::Value::Int(Some(7))]
     );
 }
 

@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use temps_core::notifications::{DynNotificationService, EmailMessage, NotificationError};
-use tracing::warn;
 
 pub struct AuthEmailService {
     notification_service: DynNotificationService,
@@ -15,33 +14,22 @@ impl AuthEmailService {
         }
     }
 
-    /// Whether an email provider capable of delivering transactional mail
-    /// (password reset, email verification) is configured. This is
-    /// specifically an *email* provider — a Slack-only notification setup
-    /// does not count, since those features need a real inbox delivery.
-    ///
-    /// A lookup that fails answers `false`, which is right only for a caller
-    /// that then refuses to act (the reset form says mail is unavailable).
-    /// One that would skip a message on `false` reads
-    /// [`Self::email_provider_configured`] and reports the failure.
-    pub async fn is_email_provider_configured(&self) -> bool {
-        match self.email_provider_configured().await {
-            Ok(configured) => configured,
-            Err(error) => {
-                warn!(
-                    error = %error,
-                    "could not read whether an email provider is configured; mail is reported as unavailable"
-                );
-                false
-            }
-        }
-    }
-
-    /// Whether an enabled email provider exists, or why that could not be
-    /// read. `Ok(false)` is a confirmed absence, never a failed lookup.
-    pub async fn email_provider_configured(&self) -> Result<bool, NotificationError> {
+    /// Whether any enabled email provider exists. A Slack-only
+    /// notification setup does not count. A failed check is an error, never
+    /// a `false`: "could not look" is not "nothing is set up".
+    pub async fn is_email_provider_configured(&self) -> Result<bool, NotificationError> {
         self.notification_service
             .is_email_provider_configured()
+            .await
+    }
+
+    /// Whether password reset and email verification mail can be sent: an
+    /// enabled email provider is marked for account emails. Any other email
+    /// provider does not count, because account emails never use it. A
+    /// failed check is an error, never a `false`.
+    pub async fn is_account_email_configured(&self) -> Result<bool, NotificationError> {
+        self.notification_service
+            .is_account_email_configured()
             .await
     }
 
@@ -81,9 +69,7 @@ impl AuthEmailService {
             from: None,
             reply_to: None,
         };
-        self.notification_service
-            .send_transactional_email(message)
-            .await
+        self.notification_service.send_account_email(message).await
     }
 
     pub async fn send_password_reset_email(
@@ -124,9 +110,7 @@ impl AuthEmailService {
             from: None,
             reply_to: None,
         };
-        self.notification_service
-            .send_transactional_email(message)
-            .await
+        self.notification_service.send_account_email(message).await
     }
 
     /// Tell the previous address of an account that it was replaced: the
@@ -195,6 +179,11 @@ mod tests {
     #[async_trait]
     impl temps_core::notifications::NotificationService for MockNotificationService {
         async fn send_email(&self, message: EmailMessage) -> Result<(), NotificationError> {
+            self.sent_emails.lock().await.push(message);
+            Ok(())
+        }
+
+        async fn send_account_email(&self, message: EmailMessage) -> Result<(), NotificationError> {
             self.sent_emails.lock().await.push(message);
             Ok(())
         }

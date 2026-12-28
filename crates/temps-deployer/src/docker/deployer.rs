@@ -1491,6 +1491,32 @@ impl ContainerDeployer for DockerRuntime {
             source: Box::new(source),
         })
     }
+
+    async fn names_of_uploads(
+        &self,
+        image_ids: &[String],
+    ) -> Result<Vec<crate::NamedImage>, DeployerError> {
+        temps_docker_util::image_names::names_of_uploads(self.require_docker()?.as_ref(), image_ids)
+            .await
+            .map_err(|source| DeployerError::ImageInventory {
+                location: "the local Docker daemon".to_string(),
+                operation: "list the names of uploaded images",
+                source: Box::new(source),
+            })
+    }
+
+    async fn remove_image_names(
+        &self,
+        names: &[crate::ImageName],
+    ) -> Result<Vec<crate::NameRemoval>, DeployerError> {
+        temps_docker_util::image_names::remove_names(self.require_docker()?.as_ref(), names)
+            .await
+            .map_err(|source| DeployerError::ImageInventory {
+                location: "the local Docker daemon".to_string(),
+                operation: "remove names of uploaded images",
+                source: Box::new(source),
+            })
+    }
 }
 
 /// Where `target`, the target of a symlink at `link` (or an absolute path,

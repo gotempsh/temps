@@ -5,6 +5,8 @@
 
 use super::persistence::PublishedHostPorts;
 use super::remote::expected_remote_container_name;
+use crate::externalsvc::postgres_cluster::DEFAULT_CLUSTER_IMAGE;
+use crate::externalsvc::postgres_upgrade::{changes_major_version, cluster_major_change_refusal};
 use crate::externalsvc::{
     legacy_managed_instance_names, ExternalService, ManagedS3BackendKind,
     ManagedS3BackendSelection, ServiceConfig, ServiceType,
@@ -61,6 +63,22 @@ struct CreationPlan {
     /// The request's parameters with environment overrides normalized, before
     /// optional values are generated.
     parameters: std::collections::HashMap<String, serde_json::Value>,
+}
+
+/// Refuse changing the image of cluster `service` to one of another PostgreSQL
+/// major version, whichever request asks for it. Its members always run
+/// [`DEFAULT_CLUSTER_IMAGE`], whatever image an earlier request stored.
+fn refuse_cluster_major_change(
+    service: &external_services::Model,
+    image: &str,
+) -> Result<(), ExternalServiceError> {
+    if service.topology == "cluster" && changes_major_version(DEFAULT_CLUSTER_IMAGE, image) {
+        return Err(ExternalServiceError::UpgradeRejected {
+            id: service.id,
+            reason: cluster_major_change_refusal(service.id),
+        });
+    }
+    Ok(())
 }
 
 impl ExternalServiceManager {
@@ -167,6 +185,8 @@ impl ExternalServiceManager {
             request.node_id,
             &parameters,
         );
+        self.check_initial_tls_mode(&request.name, default_tls_mode)
+            .await?;
 
         // Start transaction
         let service = self
@@ -285,8 +305,9 @@ impl ExternalServiceManager {
             // -- never `pending` with nobody working on it (#2503).
             let manager = self.clone();
             let service_id = service.id;
-            let creation =
-                tokio::spawn(async move { manager.finish_standalone_creation(service).await });
+            let creation = tokio::spawn(temps_core::saves::note_for_caller(async move {
+                manager.finish_standalone_creation(service).await
+            }));
             match creation.await {
                 Ok(result) => result,
                 Err(join_error) => Err(ExternalServiceError::InitializationFailed {
@@ -910,6 +931,7 @@ impl ExternalServiceManager {
         }
         self.ensure_unambiguous_service_name(&service).await?;
         let old_parameters = self.get_service_parameters(service_id).await?;
+        refuse_cluster_major_change(&service, &new_docker_image)?;
         self.check_service_image(
             &Self::update_strategy_key(&service.service_type, &old_parameters),
             &new_docker_image,
@@ -1080,6 +1102,11 @@ impl ExternalServiceManager {
                 reason,
             })?;
 
+        let asked = super::worker_update::container_settings_asked_for(
+            &update_params,
+            env_update.is_some(),
+        );
+
         // Merge the updates into the parameters read above
         let previous_image = existing_params.get("docker_image").cloned();
         let previous_replica_set = existing_params.get("replica_set").cloned();
@@ -1099,10 +1126,28 @@ impl ExternalServiceManager {
                 &env_update,
             )?;
         }
+        // A worker's container is not replaced: refuse what needs a new one
+        // before anything else, and leave the running one alone otherwise.
+        let keeps_container = match service.node_id {
+            Some(node_id) => {
+                self.worker_update_keeps_container(
+                    &service,
+                    node_id,
+                    &stored_params,
+                    &existing_params,
+                    &asked,
+                )
+                .await?
+            }
+            None => false,
+        };
         // A new image means a new container. Refuse before saving anything
         // or stopping the service when that container would not see the
         // current one's data (#1415).
         if existing_params.get("docker_image") != previous_image.as_ref() {
+            if let Some(image) = existing_params.get("docker_image").and_then(|v| v.as_str()) {
+                refuse_cluster_major_change(&service, image)?;
+            }
             self.check_image_parameter(&strategy_key, &existing_params)
                 .await?;
             self.ensure_recreate_keeps_data(&service, &existing_params, "changing its image")
@@ -1242,7 +1287,9 @@ impl ExternalServiceManager {
         }
 
         // Reinitialize the service (this will stop, remove, and recreate the container with new image)
-        self.initialize_service(service_id).await?;
+        if !keeps_container {
+            self.initialize_service(service_id).await?;
+        }
 
         self.get_service_info(service_id).await
     }

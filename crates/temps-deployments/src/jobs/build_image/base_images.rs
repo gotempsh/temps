@@ -54,6 +54,12 @@ fn unlisted(reason: impl std::fmt::Display) -> WorkloadSource {
 }
 
 impl BuildImageJob {
+    /// The check is about names. Docker may hold other content under one than
+    /// its registry, so a checked build asks the registry again.
+    pub(super) fn pulls_base_images(&self) -> bool {
+        self.base_image_gate.0.has_gate()
+    }
+
     /// Refuse the build when one of its base images may not be used. Nothing
     /// has been pulled yet.
     pub(super) async fn check_base_images(
@@ -239,6 +245,8 @@ mod tests {
             "FROM --platform=linux/amd64 registry-$TARGETARCH.example.com/app\n",
             "FROM node:22\nENV A=evil\nCOPY --from=$A /a /a\n",
             "FROM node:22\nRUN <<EOT\nFROM evil\n",
+            "FROM ${TARGETSTAGE:+evil}\n",
+            "FROM $UNSET\n",
         ] {
             let sources = base_images(dockerfile, &args(&[]));
             assert!(

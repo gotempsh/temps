@@ -14,6 +14,7 @@ use temps_config::key_provider_file::{ChosenKeyProvider, KeyProviderFileError};
 use temps_config::key_provider_wait::{
     KeyProviderAway, KeyProviderWait, WaitError, KEY_PROVIDER_STARTUP_WAIT,
 };
+use temps_config::vault_key_provider::VaultKeyProviderFactory;
 use temps_core::key_provider::{
     KeyProvider, KeyProviderFactory, KeyProviderRegistrationError, KeyProviderRegistry,
 };
@@ -24,7 +25,14 @@ use tracing::error;
 /// Every other failed start ends with 1.
 pub(crate) const KEY_PROVIDER_AWAY_EXIT_CODE: i32 = 69;
 
-static REGISTRY: LazyLock<Mutex<KeyProviderRegistry>> = LazyLock::new(Mutex::default);
+static REGISTRY: LazyLock<Mutex<KeyProviderRegistry>> = LazyLock::new(|| {
+    let mut registry = KeyProviderRegistry::default();
+    // Cannot fail: it is the first, under a valid name (tested).
+    if let Err(error) = registry.register(Arc::new(VaultKeyProviderFactory)) {
+        error!(%error, "The Vault key provider is not available");
+    }
+    Mutex::new(registry)
+});
 
 pub(crate) fn register(
     factory: Arc<dyn KeyProviderFactory>,
@@ -85,6 +93,7 @@ pub struct DataKeyArgs {
 /// A server start that needs the data keys.
 pub(crate) struct ServerKeys {
     server: &'static str,
+    data_dir: std::path::PathBuf,
     chosen: ChosenKeyProvider,
     args: DataKeyArgs,
     wait: KeyProviderWait,
@@ -101,6 +110,7 @@ impl ServerKeys {
     ) -> Result<Self, KeyProviderFileError> {
         Ok(Self {
             server,
+            data_dir: data_dir.to_path_buf(),
             chosen: chosen(data_dir)?,
             args,
             wait: KeyProviderWait::new(KEY_PROVIDER_STARTUP_WAIT),
@@ -158,13 +168,37 @@ impl ServerKeys {
              --start-with-unopened-data-keys: what they protect is unreadable, and derived names \
              and signatures can differ"
         );
+        let encrypts_with = keys
+            .is_in_spite_of_the_record()
+            .then(|| (keys.own_key(), self.key_file()));
+        if let Some((key, key_file)) = &encrypts_with {
+            error!(
+                key,
+                key_file,
+                "Another encryption key than this server's is on record as the one of this \
+                 installation. As long as the server runs in spite of that \
+                 (--start-with-unopened-data-keys), it encrypts new secrets with the key in \
+                 {key_file}, and the key on record does not open them"
+            );
+        }
+        let (key, key_file) = encrypts_with.unzip();
         self.unopened = Some(StartedWithUnopenedKeys {
             source: self.server,
             key_provider: self.chosen.name().to_string(),
             data_keys: opened.unopened,
             reason: failure.to_string(),
+            encrypts_with: key,
+            key_file,
         });
         Ok(())
+    }
+
+    /// Where this server's encryption key is read from.
+    fn key_file(&self) -> String {
+        match temps_config::installation_key_source(&self.data_dir) {
+            Ok(Some(source)) => source.location(),
+            Ok(None) | Err(_) => self.data_dir.join("encryption_key").display().to_string(),
+        }
     }
 
     /// Store the derivation key unless there is one, waiting for a provider
@@ -179,6 +213,19 @@ impl ServerKeys {
             .run(self.chosen.name(), || keys.ensure_derivation_key())
             .await
             .map_err(stop)
+    }
+
+    /// The same for a process that took over from another one, which may write
+    /// only now. It serves already, so a failure does not stop it: until a later
+    /// start records the key, nothing stored is encrypted on its own.
+    pub(crate) async fn ensure_derivation_key_after_handoff(mut self, keys: DataKeys) {
+        if let Err(error) = self.ensure_derivation_key(&keys).await {
+            error!(
+                %error,
+                "Could not check and record this server's encryption key after taking over from \
+                 the previous version. The next start tries again"
+            );
+        }
     }
 
     /// Record a start without some of the keys, once the database can take it.
@@ -236,6 +283,12 @@ struct StartedWithUnopenedKeys {
     key_provider: String,
     data_keys: Vec<String>,
     reason: String,
+    /// The fingerprint of the key that encrypts new secrets although another one
+    /// is on record, and where it is read from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    encrypts_with: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_file: Option<String>,
 }
 
 impl AuditOperation for StartedWithUnopenedKeys {
@@ -318,13 +371,32 @@ mod tests {
         }
     }
 
-    fn name_the_provider(data_dir: &Path) {
+    fn name_the_provider(data_dir: &Path, name: &str) {
         let path = data_dir.join(temps_config::key_provider_file::KEY_PROVIDER_FILE);
-        std::fs::write(&path, "version = 1\nprovider = \"from-outside\"\n").unwrap();
+        std::fs::write(&path, format!("version = 1\nprovider = \"{name}\"\n")).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_key_provider_file_can_name_vault() {
+        let data_dir = tempfile::tempdir().unwrap();
+        name_the_provider(data_dir.path(), "vault");
+        assert_eq!(chosen(data_dir.path()).unwrap().name(), "vault");
+        name_the_provider(data_dir.path(), "vualt");
+        // The other test may have registered one of its own by now.
+        match chosen(data_dir.path()).err().unwrap() {
+            KeyProviderFileError::UnknownProvider {
+                name, available, ..
+            } => {
+                assert_eq!(name, "vualt");
+                assert!(available.iter().any(|known| known == "local"));
+                assert!(available.iter().any(|known| known == "vault"));
+            }
+            error => panic!("not refused by its name: {error}"),
         }
     }
 
@@ -334,7 +406,7 @@ mod tests {
         let data_dir = tempfile::tempdir().unwrap();
         assert_eq!(chosen(data_dir.path()).unwrap().name(), "local");
 
-        name_the_provider(data_dir.path());
+        name_the_provider(data_dir.path(), "from-outside");
         assert!(matches!(
             chosen(data_dir.path()),
             Err(KeyProviderFileError::UnknownProvider { .. })
@@ -460,6 +532,18 @@ mod tests {
             recorded[0].1.contains("\"source\":\"temps serve\""),
             "{recorded:?}"
         );
+        let other = EncryptionService::new(OTHER_KEY).unwrap();
+        let entry: serde_json::Value = serde_json::from_str(&recorded[0].1).unwrap();
+        assert_eq!(
+            entry["encrypts_with"],
+            other.local_key_provider().key_ref().as_str()
+        );
+        assert!(
+            entry["key_file"]
+                .as_str()
+                .is_some_and(|file| file.ends_with("encryption_key")),
+            "{entry}"
+        );
 
         // Nothing was replaced: the right key still starts.
         start(&db, KEY, false, &audit).await.expect("it starts");
@@ -539,8 +623,42 @@ mod tests {
                 .expect("nothing is created");
             let audit = Recorded::default();
             server.audit(&audit).await;
-            assert_eq!(audit.0.lock().unwrap().len(), 1);
+            let recorded = audit.0.lock().unwrap().clone();
+            assert_eq!(recorded.len(), 1);
+            assert!(
+                !recorded[0].1.contains("encrypts_with"),
+                "the key is the one on record: {recorded:?}"
+            );
         }
+    }
+
+    /// An update without a restart: the process before it did not know this
+    /// step, so there is no record yet.
+    #[tokio::test]
+    async fn a_process_that_took_over_records_the_key_it_runs_with() {
+        let database = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&format!("{error:#}")) =>
+            {
+                eprintln!("skipping: no test database ({error:#})");
+                return;
+            }
+            Err(error) => panic!("could not migrate a test database: {error:#}"),
+        };
+        let db = database.connection_arc();
+        let encryption = Arc::new(EncryptionService::new(KEY).unwrap());
+        let provider = Arc::new(encryption.local_key_provider());
+        let keys = DataKeys::new(db.clone(), encryption.clone(), provider);
+        let data_dir = tempfile::tempdir().unwrap();
+        let server =
+            ServerKeys::new("temps serve", data_dir.path(), DataKeyArgs::default()).unwrap();
+        server.ensure_derivation_key_after_handoff(keys).await;
+        assert!(
+            temps_config::installation_key_is_recorded(db.as_ref(), &encryption)
+                .await
+                .unwrap()
+        );
     }
 
     #[test]

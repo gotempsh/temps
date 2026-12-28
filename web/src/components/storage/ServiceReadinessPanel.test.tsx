@@ -5,6 +5,7 @@ import { describe, expect, it } from 'bun:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { MemoryRouter } from 'react-router'
 import type { ServiceReadiness } from '@/api/client/types.gen'
+import { NEXT_ACTION_COPY } from '@/lib/service-readiness'
 import { ServiceReadinessPanel } from './ServiceReadinessPanel'
 
 const STARTED_AT = '2026-10-09T10:00:00Z'
@@ -67,6 +68,26 @@ describe('ServiceReadinessPanel', () => {
     expect(html).toContain('HTTP 503')
     expect(html).toContain('restarted 2 time(s)')
     expect(html).not.toContain('Initialization failed')
+  })
+
+  it('leaves another image out where the image cannot change', () => {
+    const panel = (onTryAnotherImage?: () => void) =>
+      renderToStaticMarkup(
+        <MemoryRouter>
+          <ServiceReadinessPanel
+            serviceId={7}
+            status="failed"
+            readiness={failedReadiness}
+            onRetry={noop}
+            onTryAnotherImage={onTryAnotherImage}
+            onRecreate={noop}
+          />
+        </MemoryRouter>
+      )
+    const { button } = NEXT_ACTION_COPY.try_another_image
+    expect(panel(noop)).toContain(button)
+    expect(panel()).not.toContain(button)
+    expect(panel()).toContain('href="/storage/7/logs"')
   })
 
   it('shows the failure reason, log excerpt and next actions', () => {

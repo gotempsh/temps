@@ -32,7 +32,8 @@ pub async fn run_writes_to_completion(request: Request, next: Next) -> Response 
 /// For routes whose handlers finish on their own. A handler that waits for
 /// the client must not be behind it.
 pub async fn run_to_completion(request: Request, next: Next) -> Response {
-    let running = tracing::Instrument::in_current_span(next.run(request));
+    let running = crate::saves::note_for_caller(next.run(request));
+    let running = tracing::Instrument::in_current_span(running);
     match tokio::spawn(running).await {
         Ok(response) => response,
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),

@@ -14,8 +14,9 @@
  * `full` (the default) is every spec. Most of them are route-mocked
  * behaviour tests of individual screens, written against literal UI text, so
  * they break whenever that screen is redesigned. CI still runs them on every
- * change to the console, but as a non-blocking report: a reworded heading
- * should be fixed in the spec, not hold up a merge.
+ * change to the console. Its check turns red when a spec fails, but it is not
+ * required: a reworded heading should be fixed in the spec, not hold up a
+ * merge.
  *
  * A spec named here that no longer exists fails the run (see
  * `missingSmokeSpecs`), so renaming one cannot silently drop it from the gate.

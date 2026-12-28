@@ -69,6 +69,7 @@ impl From<UserServiceError> for Problem {
             UserServiceError::Mfa(msg) => problem_new(StatusCode::BAD_REQUEST)
                 .with_title("MFA error")
                 .with_detail(msg),
+            UserServiceError::MfaSecretUnreadable { .. } => super::second_factor_unreadable(),
             UserServiceError::InvalidMfaCode => problem_new(StatusCode::BAD_REQUEST)
                 .with_title("Invalid MFA code")
                 .with_detail("The provided MFA code is invalid"),

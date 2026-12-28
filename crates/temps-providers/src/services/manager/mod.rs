@@ -4,6 +4,7 @@
 //! `ExternalServiceManager` methods, grouped by concern. Each submodule adds
 //! an `impl ExternalServiceManager` block.
 
+mod archive_key;
 mod archive_target;
 mod backup_support;
 mod cluster_auth;
@@ -50,6 +51,7 @@ mod runtime_limits;
 mod s3_reach;
 mod server_tls;
 mod service_addresses;
+mod service_operation;
 mod stale_member_links;
 mod stats_poll;
 mod unwritable_primary;
@@ -57,10 +59,11 @@ mod unwritable_primary;
 pub(crate) use health::{monitor_report_from_rows, MONITOR_NODES_QUERY};
 mod switchover;
 mod wal_health;
+mod worker_update;
 
 pub use archive_target::{ArchiveTargetTestError, ArchiveTargetTestOutcome};
 pub use cluster_dns_readiness::{ClusterDnsAction, ClusterDnsReadiness, ServiceClusterDnsStatus};
-pub(crate) use cluster_lifecycle::ClusterRetries;
+pub(crate) use cluster_lifecycle::ClusterWork;
 pub use cluster_restore::in_place_cluster_restore_refusal;
 pub use environment_postgres_login::{
     EnvironmentPostgresLogin, PostgresLoginNotSettled, PostgresLoginScope,
@@ -100,6 +103,8 @@ pub use s3_reach::{
 };
 pub(super) use server_tls::ServiceLocks;
 pub use service_addresses::StandaloneAddressFollower;
+pub(crate) use service_operation::WriteGuardStep;
+pub use service_operation::{service_operation_command, MARIADB_PITR_TOOLS_PROBE};
 pub use stats_poll::{
     cpu_utilization_percent, ContainerStatsBaseline, CpuLimit, PolledContainerStats,
     CPU_LIMIT_REFRESH,

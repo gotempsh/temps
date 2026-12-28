@@ -422,7 +422,8 @@ pub fn prepare_build_context(
         )));
     }
     let spec = BuildSpec {
-        version: BuildSpec::version_for(&build_args),
+        pull_base_images: request.pull_base_images,
+        version: BuildSpec::version_for(&build_args, request.pull_base_images),
         image_name: request.image_name.clone(),
         dockerfile: dockerfile.to_string_lossy().into_owned(),
         platform: request.platform.clone(),
@@ -645,6 +646,32 @@ pub struct ListOwnedImagesRequest {
 
 /// Path of the agent's owned-image listing endpoint.
 pub const LIST_OWNED_IMAGES_PATH: &str = "/agent/images/owned";
+
+/// Body of `POST /agent/images/names`: the images of the node that were
+/// uploaded to Temps, with their names.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct UploadedImageNamesRequest {
+    /// Image IDs the control plane recorded for uploads. The node also lists
+    /// images with a name Temps gives only to an uploaded image.
+    pub image_ids: Vec<String>,
+}
+
+/// Path of the agent's listing of uploaded images' names.
+pub const UPLOADED_IMAGE_NAMES_PATH: &str = "/agent/images/names";
+
+/// Body of `POST /agent/images/names/remove`.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct RemoveImageNamesRequest {
+    /// Each name with the image it must still belong to.
+    #[schema(value_type = Vec<Object>)]
+    pub names: Vec<crate::ImageName>,
+}
+
+/// Path of the agent's endpoint that removes names from images.
+pub const REMOVE_IMAGE_NAMES_PATH: &str = "/agent/images/names/remove";
+
+/// Largest answer about image names read from a node.
+const MAX_IMAGE_NAMES_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Largest image-removal answer read from a node: 500 outcomes of a few
 /// hundred bytes each, with room to spare.
@@ -1859,6 +1886,51 @@ impl ContainerDeployer for RemoteNodeDeployer {
         )
         .await
     }
+
+    async fn names_of_uploads(
+        &self,
+        image_ids: &[String],
+    ) -> Result<Vec<crate::NamedImage>, DeployerError> {
+        self.agent_image_call(
+            UPLOADED_IMAGE_NAMES_PATH,
+            &UploadedImageNamesRequest {
+                image_ids: image_ids.to_vec(),
+            },
+            MAX_IMAGE_NAMES_RESPONSE_BYTES,
+            "listing the names of uploaded images",
+        )
+        .await
+    }
+
+    async fn remove_image_names(
+        &self,
+        names: &[crate::ImageName],
+    ) -> Result<Vec<crate::NameRemoval>, DeployerError> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let answers: Vec<crate::NameRemoval> = self
+            .agent_image_call(
+                REMOVE_IMAGE_NAMES_PATH,
+                &RemoveImageNamesRequest {
+                    names: names.to_vec(),
+                },
+                MAX_IMAGE_NAMES_RESPONSE_BYTES,
+                "removing names of images",
+            )
+            .await?;
+        if answers.len() != names.len() {
+            return Err(DeployerError::ImageRemoval {
+                location: format!("node {}", self.node_name),
+                reason: format!(
+                    "the agent returned {} answers for {} image names",
+                    answers.len(),
+                    names.len()
+                ),
+            });
+        }
+        Ok(answers)
+    }
 }
 
 /// Whether a build node has a free build slot.
@@ -2188,10 +2260,10 @@ impl ImageBuilder for RemoteNodeDeployer {
                     temps_core::sealed_request::older_agent_message(&self.node_name),
                 ));
             }
-            // An agent that predates build arguments refuses version 2.
+            // An agent refuses the versions it predates.
             let upgrade = if detail.contains("Unsupported worker build protocol version") {
-                ". This worker runs an older Temps agent that cannot receive build arguments; \
-                 upgrade Temps on the worker"
+                ". This worker runs an older Temps agent that cannot build with these options \
+                 (build arguments, or fresh base images); upgrade Temps on the worker"
             } else {
                 ""
             };
@@ -2776,6 +2848,7 @@ mod tests {
         )
         .expect("git config");
         let request = BuildRequest {
+            pull_base_images: false,
             labels: Default::default(),
             registry_credentials: Default::default(),
             build_secrets: Default::default(),
@@ -2919,6 +2992,24 @@ mod tests {
         }
     }
 
+    /// Only version 3 says so, which an older worker refuses instead of
+    /// building with the images it has.
+    #[test]
+    fn a_worker_is_told_to_pull_base_images() {
+        let source = tempfile::tempdir().expect("source");
+        std::fs::write(source.path().join("Dockerfile"), "FROM node:22\n").expect("Dockerfile");
+        let mut request = context_request(source.path(), None);
+        for (pull, version) in [(false, 1), (true, 3)] {
+            request.pull_base_images = pull;
+            let (_, spec) = prepare_build_context(&request).expect("spec");
+            let sent = serde_json::to_string(&spec).expect("serialize");
+            let received: BuildSpec = serde_json::from_str(&sent).expect("deserialize");
+            assert_eq!(received.version, version);
+            assert_eq!(received.pull_base_images, pull);
+            assert_eq!(sent.contains("pull_base_images"), pull);
+        }
+    }
+
     /// BuildKit's own arguments change how a worker builds (its frontend
     /// image, cache export), so they are refused by name before anything is
     /// uploaded, and the refusal never quotes the value.
@@ -2952,6 +3043,7 @@ mod tests {
         std::fs::write(source.path().join("Dockerfile"), "FROM scratch\n").expect("Dockerfile");
         std::os::unix::fs::symlink("/etc/passwd", source.path().join("linked")).expect("symlink");
         let request = BuildRequest {
+            pull_base_images: false,
             labels: Default::default(),
             registry_credentials: Default::default(),
             build_secrets: Default::default(),
@@ -2989,6 +3081,7 @@ mod tests {
 
     fn context_request(root: &Path, dockerfile: Option<PathBuf>) -> BuildRequest {
         BuildRequest {
+            pull_base_images: false,
             labels: Default::default(),
             registry_credentials: Default::default(),
             build_secrets: Default::default(),
@@ -4002,6 +4095,69 @@ mod tests {
         assert_eq!(listed.images[0].in_use_by.as_deref(), Some("c0ffee"));
     }
 
+    #[tokio::test]
+    async fn names_of_uploads_are_asked_for_and_removed_through_the_agent() {
+        let (address, server) = one_shot_agent(
+            "200 OK",
+            r#"{"success":true,"data":[{"image_id":"sha256:aa","names":["app:1"]}],"error":null}"#,
+        )
+        .await;
+        let images = test_remote(address)
+            .names_of_uploads(&["sha256:aa".to_string()])
+            .await
+            .expect("the agent's images");
+        let request = server.await.expect("mock agent task");
+        assert!(
+            request.starts_with("POST /agent/images/names "),
+            "{request}"
+        );
+        assert!(
+            request.contains(r#"{"image_ids":["sha256:aa"]}"#),
+            "{request}"
+        );
+        assert_eq!(images[0].names, ["app:1"]);
+
+        let name = crate::ImageName {
+            name: "app:1".to_string(),
+            image_id: "sha256:aa".to_string(),
+            deployments: Vec::new(),
+        };
+        let (address, server) = one_shot_agent(
+            "200 OK",
+            r#"{"success":true,"data":[{"status":"in_use","container":"web"}],"error":null}"#,
+        )
+        .await;
+        let answers = test_remote(address)
+            .remove_image_names(std::slice::from_ref(&name))
+            .await
+            .expect("the agent's answers");
+        let request = server.await.expect("mock agent task");
+        assert!(
+            request.starts_with("POST /agent/images/names/remove "),
+            "{request}"
+        );
+        assert!(
+            request.contains(r#"{"names":[{"name":"app:1","image_id":"sha256:aa"}]}"#),
+            "{request}"
+        );
+        assert_eq!(
+            answers,
+            [crate::NameRemoval::InUse {
+                container: "web".to_string()
+            }]
+        );
+
+        // An answer that does not say what happened to every name is none.
+        let (address, server) =
+            one_shot_agent("200 OK", r#"{"success":true,"data":[],"error":null}"#).await;
+        let short = test_remote(address).remove_image_names(&[name]).await;
+        server.abort();
+        assert!(
+            matches!(short, Err(DeployerError::ImageRemoval { .. })),
+            "{short:?}"
+        );
+    }
+
     /// A node cannot make the control plane buffer an arbitrary answer.
     #[tokio::test]
     async fn an_oversized_agent_answer_is_refused_before_it_is_parsed() {
@@ -4433,6 +4589,7 @@ mod tests {
         .unwrap();
         let result = deployer
             .build_image(BuildRequest {
+                pull_base_images: false,
                 labels: Default::default(),
                 registry_credentials: Default::default(),
                 build_secrets: Default::default(),
@@ -4465,6 +4622,7 @@ mod tests {
         let source = tempfile::tempdir().unwrap();
         let result = deployer
             .build_image(BuildRequest {
+                pull_base_images: false,
                 labels: Default::default(),
                 registry_credentials: Default::default(),
                 build_secrets: crate::BuildSecrets::new(

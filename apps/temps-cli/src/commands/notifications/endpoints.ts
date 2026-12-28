@@ -11,13 +11,77 @@ import {
   createCloudflareProvider,
   createNotificationEmailProvider,
   createWebhookProvider,
+  getAccountEmailSetup,
   getNotificationDeliveryCoverage,
   revealNotificationProviderConfig,
   testNotificationRoute,
   updateCloudflareProvider,
   updateWebhookProvider,
 } from '../../api/sdk.gen.js'
+import type { AccountEmailSetupResponse } from '../../api/types.gen.js'
 import { endpoint, topGroup } from '../../lib/endpoint.js'
+import { info, keyValue, newline, success, warning } from '../../ui/output.js'
+import { sanitizeTerminalText } from '../../ui/terminal.js'
+import { accountEmailChoiceApplied } from './index.js'
+
+/**
+ * After `create-email-provider --[no-]use-for-account-email`: a server that
+ * predates the choice creates the provider and ignores the flag, so check the
+ * reply and say the provider exists either way.
+ */
+export function verifyCreatedAccountEmailChoice(reply: unknown, body: unknown): boolean {
+  const requested = (body as { use_for_account_email?: unknown } | undefined)?.use_for_account_email
+  if (typeof requested !== 'boolean') return true
+  const created = (reply ?? {}) as { id?: unknown; name?: unknown }
+  const outcome = `Email provider "${sanitizeTerminalText(created.name ?? '')}" (id ${sanitizeTerminalText(created.id ?? 'unknown')}) was created`
+  return accountEmailChoiceApplied(outcome, requested, reply)
+}
+
+function isAccountEmailSetup(reply: unknown): reply is AccountEmailSetupResponse {
+  return (
+    typeof reply === 'object' &&
+    reply !== null &&
+    typeof (reply as AccountEmailSetupResponse).configured === 'boolean' &&
+    Array.isArray((reply as AccountEmailSetupResponse).marked_providers)
+  )
+}
+
+/**
+ * Whether password reset and email verification mail is sent and, if not,
+ * the one step that fixes it.
+ */
+export function renderAccountEmailSetup(reply: unknown): void {
+  if (!isAccountEmailSetup(reply)) {
+    info('No reply body.')
+    return
+  }
+  const marked = reply.marked_providers
+  if (reply.configured) {
+    success('Account emails are sent (password reset and email verification)')
+  } else {
+    warning('Account emails are not sent (password reset and email verification)')
+  }
+  keyValue('Email providers', reply.email_providers)
+  if (marked.length === 0) {
+    keyValue('Marked for account emails', 'none')
+  } else {
+    newline()
+    info('Marked for account emails:')
+    for (const provider of marked) {
+      info(`  ${sanitizeTerminalText(provider.name)} (id ${provider.id}): ${provider.enabled ? 'enabled' : 'disabled'}`)
+    }
+  }
+  if (reply.configured) return
+  newline()
+  const disabled = marked.find((provider) => !provider.enabled)
+  if (reply.email_providers === 0) {
+    info('Add an email provider, then mark it: temps notifications create-email-provider --use-for-account-email ...')
+  } else if (disabled) {
+    info(`${sanitizeTerminalText(disabled.name)} is marked but disabled. Enable it: temps notifications update --id ${disabled.id} --enabled true`)
+  } else {
+    info('Mark an enabled email provider: temps notifications update --id <id> --use-for-account-email')
+  }
+}
 
 export function registerNotificationsEndpoints(program: Command): void {
   const group = topGroup(program, 'notifications', "notifications")
@@ -50,7 +114,12 @@ export function registerNotificationsEndpoints(program: Command): void {
       config: { kind: 'json!', help: "Request-side SMTP config" },
       enabled: 'bool',
       name: 'string!',
+      use_for_account_email: {
+        kind: 'bool',
+        help: "Send password reset and email verification through this provider (administrators only)",
+      },
     },
+    verify: verifyCreatedAccountEmailChoice,
   })
 
   endpoint(group, createWebhookProvider, {
@@ -78,6 +147,12 @@ export function registerNotificationsEndpoints(program: Command): void {
     name: "reveal-provider-config",
     description: "Reveal notification provider config",
     path: { id: 'int', field: 'string' },
+  })
+
+  endpoint(group, getAccountEmailSetup, {
+    name: "account-email",
+    description: "Show which email provider sends password reset and verification emails, and what is missing",
+    render: renderAccountEmailSetup,
   })
 
   endpoint(group, getNotificationDeliveryCoverage, {

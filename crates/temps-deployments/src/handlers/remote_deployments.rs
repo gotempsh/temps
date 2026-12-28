@@ -1030,6 +1030,25 @@ async fn claim_local_image(
     Ok((internal_ref, image_id))
 }
 
+/// Why an uploaded archive was not imported, as the uploader's to correct when
+/// the archive itself is at fault.
+fn import_problem(error: temps_deployer::BuilderError) -> Problem {
+    if let temps_deployer::BuilderError::ImageArchive { source, .. } = &error {
+        if source.is_the_archives_fault() {
+            warn!(%error, "Refused an uploaded image archive");
+            return temps_core::error_builder::bad_request()
+                .title("Image Archive Not Supported")
+                .detail(source.to_string())
+                .build();
+        }
+    }
+    error!(%error, "Failed to import an uploaded image");
+    temps_core::error_builder::internal_server_error()
+        .title("Image Import Failed")
+        .detail(format!("Failed to import Docker image: {error}"))
+        .build()
+}
+
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct DeployFromStaticRequest {
     /// Static bundle ID (required)
@@ -1972,12 +1991,7 @@ pub async fn deploy_from_image_upload(
     // The daemon has its copy: delete the tarball before the rest of the deploy.
     drop(staged_image);
 
-    import_result.map_err(|e| {
-        error!("Failed to import image: {}", e);
-        problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-            .with_title("Image Import Failed")
-            .with_detail(format!("Failed to import Docker image: {}", e))
-    })?;
+    import_result.map_err(import_problem)?;
 
     // `docker load` may report the loaded tag rather than the content ID.
     // Inspect the generated internal tag and persist the daemon's immutable ID

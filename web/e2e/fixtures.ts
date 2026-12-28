@@ -143,6 +143,15 @@ export async function expectAppMounted(page: Page): Promise<void> {
   ).not.toHaveCount(0)
 }
 
+/**
+ * The alerts of the page itself. App-wide banners (a missing certificate
+ * contact, a low disk) are alerts too and depend on the instance, so a bare
+ * `getByRole('alert')` finds them as well.
+ */
+export function pageAlert(page: Page) {
+  return page.locator('[data-console-scroll]').getByRole('alert')
+}
+
 /** Credentials come from the CI job env; the defaults match `e2e-tests.yml`. */
 export const ADMIN_EMAIL =
   process.env.E2E_EMAIL ?? process.env.ADMIN_EMAIL ?? 'admin@localho.st'

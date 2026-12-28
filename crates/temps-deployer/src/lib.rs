@@ -24,6 +24,9 @@ use std::pin::Pin;
 use temps_core::UtcDateTime;
 use thiserror::Error;
 
+pub use temps_docker_util::image_names::{
+    ImageName, NameRemoval, NamedImage, MAX_IMAGE_NAMES_BATCH,
+};
 pub use temps_docker_util::image_removal::{
     ImageRemovalOutcome, ImageRemovalRequest, ImageRemovalStatus, LabelledImage, LabelledImages,
     ListCursor, OwnerGuard, MAX_IMAGE_REMOVAL_BATCH, MAX_LABELLED_IMAGES,
@@ -255,6 +258,13 @@ pub enum BuilderError {
     #[error("Image not found: {0}")]
     ImageNotFound(String),
 
+    #[error("Failed to import image '{image}': {source}")]
+    ImageArchive {
+        image: String,
+        #[source]
+        source: temps_docker_util::image_archive::ImageArchiveError,
+    },
+
     #[error("Other error: {0}")]
     Other(String),
 
@@ -449,6 +459,10 @@ pub struct BuildRequest {
     /// worker build protocol.
     #[serde(skip)]
     pub registry_credentials: BuildRegistryCredentials,
+    /// Ask the registry for every image the Dockerfile names, even when Docker
+    /// has one of that name. The build fails when the registry does not answer.
+    #[serde(default)]
+    pub pull_base_images: bool,
 }
 
 /// The key Docker stores Docker Hub's credentials under, and the one the
@@ -1859,6 +1873,26 @@ pub trait ContainerDeployer: Send + Sync {
             reason: "it does not support listing images".to_string(),
         })
     }
+
+    /// The images on this runtime that were uploaded to Temps, with every
+    /// name they have (see [`temps_docker_util::image_names`]): those with one
+    /// of `image_ids`, and those with a name Temps gives only to an uploaded
+    /// image. This default is for a runtime that imports no images.
+    async fn names_of_uploads(
+        &self,
+        _image_ids: &[String],
+    ) -> Result<Vec<NamedImage>, DeployerError> {
+        Ok(Vec::new())
+    }
+
+    /// Remove single names from images, never an image, and answer for each
+    /// in order. This default is for a runtime that imports no images.
+    async fn remove_image_names(
+        &self,
+        names: &[ImageName],
+    ) -> Result<Vec<NameRemoval>, DeployerError> {
+        Ok(vec![NameRemoval::Absent; names.len()])
+    }
 }
 
 /// Combined trait for both building and deploying
@@ -2248,6 +2282,7 @@ mod tests {
         )
         .expect("a registry");
         let request = BuildRequest {
+            pull_base_images: false,
             cache_from: Vec::new(),
             image_name: "app:latest".to_string(),
             context_path: PathBuf::from("/context"),
@@ -2557,6 +2592,7 @@ mod tests {
         build_args.insert("ENV".to_string(), "production".to_string());
 
         let request = BuildRequest {
+            pull_base_images: false,
             labels: Default::default(),
             registry_credentials: Default::default(),
             build_secrets: Default::default(),
@@ -2797,6 +2833,7 @@ mod tests {
     #[test]
     fn test_serde_serialization() {
         let request = BuildRequest {
+            pull_base_images: false,
             labels: Default::default(),
             registry_credentials: Default::default(),
             build_secrets: Default::default(),
@@ -2872,6 +2909,7 @@ CMD ["echo", "Hello from container"]
         build_args.insert("RUST_VERSION".to_string(), "1.70".to_string());
 
         let request = BuildRequest {
+            pull_base_images: false,
             labels: Default::default(),
             registry_credentials: Default::default(),
             build_secrets: Default::default(),
@@ -3147,6 +3185,7 @@ CMD ["echo", "Hello from container"]
     #[test]
     fn build_secrets_never_reach_debug_output_or_the_wire() {
         let request = BuildRequest {
+            pull_base_images: false,
             labels: Default::default(),
             registry_credentials: Default::default(),
             build_secrets: BuildSecrets::new(

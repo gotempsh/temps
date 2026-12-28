@@ -182,6 +182,8 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // discover and manage providers without receiving reusable secrets.
     "list_notification_providers",
     "get_notification_provider",
+    // Which provider sends password reset mail: names and on/off states only.
+    "get_account_email_setup",
     "list_notification_routes",
     "get_notification_route",
     // ── Service inventory / status / health / types (NOT params/env) ──
@@ -1114,6 +1116,7 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // and setting names, never the token or its hash. SettingsRead.
     "NodeTransportStatusGet",
     "NodeDockerDiskUsageGet",
+    "list_uploaded_image_names",
     "admin_list_nodes",
     "admin_get_node",
     // What each machine's host policy file refuses (ADR-135), SettingsRead:
