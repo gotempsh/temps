@@ -228,6 +228,15 @@ pub enum ErrorTrackingError {
         source: temps_core::SourceControlError,
     },
 
+    /// The store that holds the project's spans, metrics and logs could not
+    /// be read, so its releases cannot be listed. 503.
+    #[error("Could not read the telemetry of project {project_id} to list its releases: {source}")]
+    ReleaseTelemetryUnavailable {
+        project_id: i32,
+        #[source]
+        source: temps_otel::OtelError,
+    },
+
     #[error("Invalid fingerprint")]
     InvalidFingerprint,
 

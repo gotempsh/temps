@@ -1,8 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use super::types::AppState;
-use crate::services::release_service::{TelemetryRelease, TelemetryReleasePage};
+use crate::services::release_service::{ReleaseService, TelemetryRelease, TelemetryReleasePage};
 use axum::{
     extract::{Path, Query, State},
     routing::get,
@@ -18,7 +17,12 @@ use utoipa::{IntoParams, OpenApi};
 #[openapi(paths(list_telemetry_releases),components(schemas(TelemetryRelease,TelemetryReleasePage)),tags((name="releases",description="Release correlation across native telemetry")))]
 pub struct ReleaseApiDoc;
 
-pub fn routes() -> Router<Arc<AppState>> {
+pub struct ReleaseState {
+    pub releases: Arc<ReleaseService>,
+    pub project_access_checker: Option<Arc<dyn temps_core::ProjectAccessChecker>>,
+}
+
+pub fn routes() -> Router<Arc<ReleaseState>> {
     Router::new().route(
         "/projects/{project_id}/telemetry-releases",
         get(list_telemetry_releases),
@@ -37,7 +41,7 @@ pub struct ReleaseQuery {
 
 #[utoipa::path(get,path="/projects/{project_id}/telemetry-releases",params(("project_id"=i32,Path),ReleaseQuery),responses((status=200,body=TelemetryReleasePage),(status=400,description="Invalid release query"),(status=401,description="Authentication required"),(status=403,description="Project and telemetry permissions required")),tag="releases")]
 pub async fn list_telemetry_releases(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<ReleaseState>>,
     RequireAuth(auth): RequireAuth,
     Path(project_id): Path<i32>,
     Query(query): Query<ReleaseQuery>,
@@ -49,7 +53,6 @@ pub async fn list_telemetry_releases(
     project_access_guard!(auth, project_id, state.project_access_checker);
     Ok(Json(
         state
-            .error_tracking_service
             .releases
             .list(
                 project_id,

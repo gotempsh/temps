@@ -3,11 +3,17 @@
 
 //! Release correlation over retained native signals. No release registry or
 //! duplicate telemetry store is created. This is a bounded control-plane read.
+//!
+//! Errors, feedback and check-ins are always in PostgreSQL. Spans, metrics and
+//! logs are too, unless ClickHouse is on: then `temps-otel` adds them up there
+//! first, and the PostgreSQL statement joins the result with its own signals.
 use super::ErrorTrackingError;
 use chrono::{DateTime, Duration, Utc};
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use temps_otel::types::ReleaseSignalQuery;
+use temps_otel::OtelService;
 use utoipa::ToSchema;
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -43,12 +49,15 @@ pub struct TelemetryReleasePage {
 
 pub struct ReleaseService {
     db: Arc<DatabaseConnection>,
+    /// Knows where spans, metrics and logs are stored.
+    telemetry: Arc<OtelService>,
 }
 impl ReleaseService {
-    pub fn new(db: Arc<DatabaseConnection>) -> Self {
-        Self { db }
+    pub fn new(db: Arc<DatabaseConnection>, telemetry: Arc<OtelService>) -> Self {
+        Self { db, telemetry }
     }
 
+    /// Releases of `project_id` seen in the last `days`, most recent first.
     pub async fn list(
         &self,
         project_id: i32,
@@ -72,6 +81,32 @@ impl ReleaseService {
         }
         let end_time = Utc::now();
         let start_time = end_time - Duration::days(i64::from(days));
+        let stored = self
+            .telemetry
+            .release_signals(ReleaseSignalQuery {
+                project_id,
+                release: release.clone(),
+                start_time,
+                end_time,
+            })
+            .await
+            .map_err(|source| ErrorTrackingError::ReleaseTelemetryUnavailable {
+                project_id,
+                source,
+            })?;
+        // With telemetry in ClickHouse, PostgreSQL holds no spans or metrics
+        // that are not there too (a backfill copies, never moves), and logs
+        // only from before it was turned on.
+        let (telemetry_in_postgres, logs_in_postgres, elsewhere) = match stored {
+            None => (true, true, serde_json::Value::Array(Vec::new())),
+            Some(stored) => (
+                false,
+                stored.postgres_holds_logs,
+                serde_json::to_value(stored.releases).map_err(|error| {
+                    ErrorTrackingError::Database(sea_orm::DbErr::Json(error.to_string()))
+                })?,
+            ),
+        };
         let tx = self.db.begin().await?;
         // Constrain work as well as response cardinality. Time predicates prune
         // native hypertable chunks; PostgreSQL can spill aggregation to disk.
@@ -88,13 +123,13 @@ WITH signals AS (
  FROM error_events WHERE project_id=$1 AND timestamp BETWEEN $2 AND $3
  UNION ALL
  SELECT service_version,timestamp,'logs',NULL,NULL,trace_id,NULL,NULL,NULL
- FROM otel_log_events WHERE project_id=$1 AND timestamp BETWEEN $2 AND $3
+ FROM otel_log_events WHERE $8::bool AND project_id=$1 AND timestamp BETWEEN $2 AND $3
  UNION ALL
  SELECT service_version,start_time,'spans',NULL,trace_id,NULL,NULL,NULL,NULL
- FROM otel_spans WHERE project_id=$1 AND start_time BETWEEN $2 AND $3
+ FROM otel_spans WHERE $7::bool AND project_id=$1 AND start_time BETWEEN $2 AND $3
  UNION ALL
  SELECT service_version,timestamp,'metric_points',NULL,NULL,NULL,metric_name,NULL,NULL
- FROM otel_metrics WHERE project_id=$1 AND timestamp BETWEEN $2 AND $3
+ FROM otel_metrics WHERE $7::bool AND project_id=$1 AND timestamp BETWEEN $2 AND $3
  UNION ALL
  SELECT release,timestamp,'feedback',NULL,NULL,NULL,NULL,id,NULL
  FROM project_feedback WHERE project_id=$1 AND timestamp BETWEEN $2 AND $3
@@ -102,7 +137,7 @@ WITH signals AS (
  SELECT r.release,r.started_at,'check_ins',NULL,NULL,NULL,NULL,NULL,r.monitor_id
  FROM cron_monitors m JOIN cron_monitor_runs r ON r.monitor_id=m.id
  WHERE m.project_id=$1 AND r.started_at BETWEEN $2 AND $3
-), releases AS MATERIALIZED (
+), in_postgres AS (
  SELECT release,min(time) AS first_seen,max(time) AS last_seen,
  count(*) FILTER(WHERE signal='errors') AS errors,
  count(*) FILTER(WHERE signal='logs') AS logs,
@@ -115,6 +150,23 @@ WITH signals AS (
  min(feedback_id) AS example_feedback_id,min(monitor_id) AS example_monitor_id
  FROM signals WHERE release IS NOT NULL AND release<>'' AND ($4::text IS NULL OR release=$4)
  GROUP BY release
+), releases AS MATERIALIZED (
+ SELECT release,min(first_seen) AS first_seen,max(last_seen) AS last_seen,
+ sum(errors)::bigint AS errors,sum(logs)::bigint AS logs,sum(spans)::bigint AS spans,
+ sum(metric_points)::bigint AS metric_points,sum(feedback)::bigint AS feedback,
+ sum(check_ins)::bigint AS check_ins,
+ min(example_error_group_id) AS example_error_group_id,min(example_trace_id) AS example_trace_id,
+ min(example_log_trace_id) AS example_log_trace_id,min(example_metric_name) AS example_metric_name,
+ min(example_feedback_id) AS example_feedback_id,min(example_monitor_id) AS example_monitor_id
+ FROM (
+  SELECT * FROM in_postgres
+  UNION ALL
+  SELECT release,first_seen,last_seen,0,logs,spans,metric_points,0,0,
+  NULL,example_trace_id,example_log_trace_id,example_metric_name,NULL,NULL
+  FROM jsonb_to_recordset($9) AS elsewhere(release text,first_seen timestamptz,
+   last_seen timestamptz,logs bigint,spans bigint,metric_points bigint,
+   example_trace_id text,example_log_trace_id text,example_metric_name text)
+ ) signals_of_release GROUP BY release
 ), page AS (
  SELECT * FROM releases ORDER BY last_seen DESC,release LIMIT $5 OFFSET $6
 )
@@ -128,6 +180,9 @@ SELECT COALESCE(jsonb_agg(to_jsonb(page) ORDER BY last_seen DESC,release),'[]'::
                     release.into(),
                     (page_size as i64).into(),
                     (temps_core::config::page_offset(page, page_size) as i64).into(),
+                    telemetry_in_postgres.into(),
+                    logs_in_postgres.into(),
+                    elsewhere.into(),
                 ],
             ))
             .await?
@@ -150,6 +205,26 @@ SELECT COALESCE(jsonb_agg(to_jsonb(page) ORDER BY last_seen DESC,release),'[]'::
         })
     }
 }
+
+/// The OTel service over `storage`, for this crate's release tests.
+#[cfg(test)]
+pub(crate) fn telemetry_over(
+    db: Arc<DatabaseConnection>,
+    storage: Arc<dyn temps_otel::OtelStorage>,
+) -> Arc<OtelService> {
+    Arc::new(OtelService::new(
+        storage,
+        Arc::new(temps_otel::ingest::auth::OtelAuthService::new(db)),
+        Arc::new(temps_otel::ingest::rate_limit::RateLimiter::new(
+            1000,
+            std::time::Duration::from_secs(60),
+        )),
+        8,
+    ))
+}
+
+#[cfg(test)]
+mod clickhouse_tests;
 
 #[cfg(test)]
 mod tests {
@@ -224,7 +299,9 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let service = ReleaseService::new(db);
+        let postgres = temps_otel::storage::timescaledb::TimescaleDbStorage::new(db.clone(), None);
+        let telemetry = telemetry_over(db.clone(), Arc::new(postgres));
+        let service = ReleaseService::new(db, telemetry);
         let page = service.list(ids[0], None, 7, 1, 20).await.unwrap();
         assert_eq!(page.total, 1);
         assert_eq!(page.items[0].feedback, 2);

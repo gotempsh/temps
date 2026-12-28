@@ -62,9 +62,12 @@ flate2 = { workspace = true }  # For gzip decompression
 [dev-dependencies]
 temps-otel = { path = "../temps-otel", features = ["test-support"] }
 temps-test-utils = { path = "../temps-test-utils" }
+temps-test-containers = { path = "../temps-test-containers" }
 temps-migrations = { path = "../temps-migrations" }
 axum-test = { workspace = true }
 serial_test = { workspace = true }
+# A real ClickHouse for the release list, which reads it through temps-otel.
+testcontainers = { workspace = true, features = ["http_wait_plain"] }
 semver = { workspace = true }
 tempfile = { workspace = true }
 tower = { workspace = true }

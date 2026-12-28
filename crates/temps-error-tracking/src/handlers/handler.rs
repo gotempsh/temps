@@ -72,7 +72,6 @@ pub fn configure_routes() -> Router<Arc<AppState>> {
         .merge(super::inbound_filter_handler::routes())
         .merge(super::auto_resolve_handler::routes())
         .merge(super::event_lookup_handler::routes())
-        .merge(super::release_handler::routes())
         .merge(super::release_health_handler::routes())
         .merge(super::client_outcome_handler::routes())
         .route("/error-groups", get(list_global_error_groups))
@@ -615,6 +614,14 @@ impl From<ErrorTrackingError> for temps_core::problemdetails::Problem {
                     .value("group_id", group_id)
                     .build()
             }
+            ErrorTrackingError::ReleaseTelemetryUnavailable { project_id, .. } => {
+                temps_core::error_builder::ErrorBuilder::new(StatusCode::SERVICE_UNAVAILABLE)
+                    .type_("https://temps.sh/probs/release-telemetry-unavailable")
+                    .title("Release Telemetry Unavailable")
+                    .detail(err.to_string())
+                    .value("project_id", project_id)
+                    .build()
+            }
             ErrorTrackingError::InvalidFingerprint | ErrorTrackingError::Validation(_) => {
                 problemdetails::new(StatusCode::BAD_REQUEST)
                     .with_title("Validation Error")
@@ -820,7 +827,8 @@ impl axum::response::IntoResponse for ErrorTrackingError {
             | ErrorTrackingError::FingerprintsNotInGroup { .. } => {
                 (StatusCode::NOT_FOUND, self.to_string())
             }
-            ErrorTrackingError::AttachmentStorageUnavailable { .. } => {
+            ErrorTrackingError::AttachmentStorageUnavailable { .. }
+            | ErrorTrackingError::ReleaseTelemetryUnavailable { .. } => {
                 (StatusCode::SERVICE_UNAVAILABLE, self.to_string())
             }
             ErrorTrackingError::IssueLinkNotFound { .. } => {
