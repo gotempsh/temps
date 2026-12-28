@@ -156,7 +156,19 @@ fn only_a_clusters_major_version_is_held() {
     for (topology, image, refused) in [
         ("cluster", "gotempsh/postgres-walg:17.6-bookworm", false),
         ("cluster", "timescale/timescaledb-ha:pg17", false),
+        (
+            "cluster",
+            "gotempsh/postgres-walg:17-bookworm@sha256:18aa",
+            false,
+        ),
+        // No version to compare, so nothing says that it changes.
+        ("cluster", "registry.example:5000/postgres-walg", false),
         ("cluster", "gotempsh/postgres-walg:18-bookworm", true),
+        (
+            "cluster",
+            "gotempsh/postgres-walg:18-bookworm@sha256:17aa",
+            true,
+        ),
         ("standalone", "gotempsh/postgres-walg:18-bookworm", false),
     ] {
         let mut service = encrypted_service_model(7, serde_json::json!({}));
@@ -180,14 +192,28 @@ async fn an_image_of_the_same_major_version_is_still_accepted() {
         );
         service.topology = topology.to_string();
         for by_edit in [true, false] {
-            let manager = control_plane_manager_with_db(image_change_db(&service, by_edit));
+            let db = image_change_db(&service, by_edit);
+            let manager = control_plane_manager_with_db(db.clone());
             let error = change_image(&manager, by_edit, "timescale/timescaledb-ha:pg18")
                 .await
                 .expect_err("there is no Docker here to run it");
-            assert!(
-                !matches!(&error, ExternalServiceError::UpgradeRejected { .. }),
-                "{topology}, by edit {by_edit}: {error}"
-            );
+            drop(manager);
+            let log = Arc::try_unwrap(db)
+                .expect("the manager released the database")
+                .into_transaction_log();
+            let saving = log
+                .iter()
+                .flat_map(|transaction| transaction.statements())
+                .any(|statement| statement.sql.starts_with("SET LOCAL lock_timeout"));
+            // Only the edit of a cluster gets to its save before it needs
+            // Docker. The save's transaction is the first to run a statement
+            // without rows, and this database answers none.
+            let reached = if topology == "cluster" && by_edit {
+                saving && matches!(&error, ExternalServiceError::DatabaseError { .. })
+            } else {
+                matches!(&error, ExternalServiceError::DockerUnavailable(_))
+            };
+            assert!(reached, "{topology}, by edit {by_edit}: {error}");
         }
     }
 }

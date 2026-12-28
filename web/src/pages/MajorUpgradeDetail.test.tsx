@@ -99,7 +99,10 @@ test('Retry also re-reads the logs when both reads failed and the upgrade has si
   expect(await view.findByText('migration finished ok')).toBeTruthy()
 })
 
-function failedUpgradeOf(topology: string, backupId: number | null) {
+function failedUpgradeOf(
+  topology: string,
+  readService?: () => Promise<Response>
+) {
   const upgrade = {
     id: 5,
     service_id: 3,
@@ -110,7 +113,7 @@ function failedUpgradeOf(topology: string, backupId: number | null) {
     status: 'failed',
     phase: 'snapshot',
     log_id: 'log-5',
-    pre_upgrade_backup_id: backupId,
+    pre_upgrade_backup_id: null,
     rollback_volume_name: null,
     error_message: null,
     attempt: 1,
@@ -121,40 +124,47 @@ function failedUpgradeOf(topology: string, backupId: number | null) {
   mockApi({
     [`GET ${UPGRADE}/5/logs`]: () => jsonResponse({ content: 'stopped here' }),
     [`GET ${UPGRADE}/5`]: () => jsonResponse(upgrade),
-    'GET /external-services/3': () =>
-      jsonResponse({
-        sensitive_parameters: [],
-        current_parameters: {},
-        service: {
-          id: 3,
-          name: 'orders-db',
-          service_type: 'postgres',
-          status: 'running',
-          topology,
-          created_at: '2026-01-01T00:00:00Z',
-          updated_at: '2026-01-01T00:00:00Z',
-        },
-      }),
+    'GET /external-services/3':
+      readService ??
+      (() =>
+        jsonResponse({
+          sensitive_parameters: [],
+          current_parameters: {},
+          service: {
+            id: 3,
+            name: 'orders-db',
+            service_type: 'postgres',
+            status: 'running',
+            topology,
+            created_at: '2026-01-01T00:00:00Z',
+            updated_at: '2026-01-01T00:00:00Z',
+          },
+        })),
   })
 }
 
 test('a failed upgrade of a cluster says why it cannot be retried', async () => {
-  failedUpgradeOf('cluster', 9)
+  failedUpgradeOf('cluster')
   const view = renderAt('/storage/3/upgrades/5')
   expect(await view.findByText(/Not available for clusters/)).toBeTruthy()
   expect(view.getByText(/may have turned on WAL archiving/)).toBeTruthy()
   expect(view.queryByRole('button', { name: 'Retry' })).toBeNull()
 })
 
-test('an attempt that took no backup says nothing about WAL archiving', async () => {
-  failedUpgradeOf('cluster', null)
+test('Retry waits until it is known whether the service is a cluster', async () => {
+  let answer: (response: Response) => void = () => {}
+  failedUpgradeOf('cluster', () => new Promise((resolve) => (answer = resolve)))
   const view = renderAt('/storage/3/upgrades/5')
-  expect(await view.findByText(/Not available for clusters/)).toBeTruthy()
-  expect(view.queryByText(/WAL archiving/)).toBeNull()
+  expect(await view.findByText('stopped here')).toBeTruthy()
+  expect(view.queryByRole('button', { name: 'Retry' })).toBeNull()
+
+  // A service that cannot be read leaves the answer to the server.
+  answer(jsonResponse({ title: 'Forbidden' }, 403))
+  expect(await view.findByRole('button', { name: 'Retry' })).toBeTruthy()
 })
 
 test('a failed upgrade of a standalone service can still be retried', async () => {
-  failedUpgradeOf('standalone', 9)
+  failedUpgradeOf('standalone')
   const view = renderAt('/storage/3/upgrades/5')
   expect(await view.findByText('stopped here')).toBeTruthy()
   expect(view.getByRole('button', { name: 'Retry' })).toBeTruthy()

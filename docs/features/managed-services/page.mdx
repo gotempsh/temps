@@ -779,25 +779,50 @@ a new image is set with **Edit** or **Upgrade**). Nothing is stopped, backed up 
 changed. A cluster's backups do not help here either: they only restore into the
 same major version.
 
-To move the data to another major version:
+To move the data to another major version, as an instance administrator:
 
 1. Create a new service that runs the version you want. New clusters run
    PostgreSQL 18; a standalone service lets you pick the version.
-2. Stop the apps that write to the cluster, then copy each database with
-   `pg_dump` and `pg_restore`, using the tools of the newer version.
-3. Unlink your projects from the cluster, then link them to the new service. A
-   project can have one PostgreSQL service at a time, and unlinking deletes no
-   data.
-4. Redeploy the apps, which gives them the new connection details, and check the
+2. For every project linked to the cluster, write down its database setting (one
+   per environment, one per project, or a custom name) and its variable aliases.
+   Unlinking forgets both.
+3. Stop the apps that write to the cluster. Then copy each database, as the
+   administrator and with the tools of the newer version, into a database of the
+   same name on the new service. `--no-owner --no-acl` leaves out the owners and
+   grants, whose logins the new server does not have. For a database `app`, with
+   each server's administrator URL without a database name:
+
+   ```bash
+   pg_dump --format=custom --no-owner --no-acl --file=app.dump "$CLUSTER_URL/app"
+   createdb --maintenance-db="$NEW_URL/postgres" app
+   pg_restore --no-owner --no-acl --exit-on-error --dbname="$NEW_URL/app" app.dump
+   ```
+
+   Grant other logins you created yourself their access again.
+4. Unlink the projects from the cluster, then link them to the new service with
+   the settings from step 2. A project can have one PostgreSQL service at a time,
+   and unlinking deletes no data. Only clusters set `POSTGRES_PRIMARY_URL`: on a
+   standalone service, point an alias or an app that reads it to `POSTGRES_URL`.
+5. For a project that has a [PostgreSQL login of its own](/docs/howto/set-up-managed-services#limit-database-access),
+   turn that setting off and on again, so that it takes over the copied
+   databases, and check with **Check databases** that each one is ready.
+6. Redeploy the apps, which gives them the new connection details, and check the
    data. Starting an existing deployment again would keep the old ones.
-5. Keep the cluster until you no longer need it to go back.
+7. Keep the cluster until you no longer need it to go back.
 
 <Note>
   Earlier releases accepted a major upgrade of a cluster, and its first step
   could turn on WAL archiving, which clusters do not use. WAL that cannot be
   archived stays on the disk and can fill it. If a major upgrade was ever
   started on your cluster, connect to each data member as a superuser and run
-  `SHOW archive_command;`. Where the answer mentions `walg.env`, turn it off:
+  this, which also shows a setting that only takes effect at the next restart:
+
+  ```sql
+  SELECT name, setting FROM pg_file_settings
+  WHERE name IN ('archive_command', 'archive_mode');
+  ```
+
+  Where an `archive_command` mentions `walg.env`, turn it off:
 
   ```sql
   ALTER SYSTEM SET archive_command = '/bin/true';

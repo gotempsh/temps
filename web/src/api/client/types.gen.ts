@@ -76169,7 +76169,7 @@ export type StartPgUpgradeErrors = {
      */
     403: ProblemDetails;
     /**
-     * An upgrade is already running for this service, or the service is a PostgreSQL cluster, whose major version cannot be upgraded (then nothing was changed)
+     * An upgrade is already running for this service, the service is a PostgreSQL cluster, whose major version cannot be upgraded, or this server has no Docker; nothing was changed
      */
     409: ProblemDetails;
     /**
@@ -76373,7 +76373,7 @@ export type RetryPgUpgradeErrors = {
      */
     404: unknown;
     /**
-     * The service is a PostgreSQL cluster, whose major version cannot be upgraded; nothing was changed
+     * The service is a PostgreSQL cluster, whose major version cannot be upgraded, or this server has no Docker; nothing was changed
      */
     409: ProblemDetails;
     /**

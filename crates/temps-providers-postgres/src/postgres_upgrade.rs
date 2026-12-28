@@ -456,8 +456,9 @@ pub fn cluster_major_change_refusal(service_id: i32) -> String {
         "Major version upgrades are not supported for PostgreSQL clusters, so service \
          {service_id} was left as it is. To change the major version, create a new service that \
          runs it, copy the data with pg_dump and pg_restore, then unlink your projects from the \
-         cluster, link them to the new service and redeploy them. A backup of the cluster cannot \
-         be used for this: it only restores into the same major version"
+         cluster, link them to the new service with the same database settings and redeploy \
+         them. A backup of the cluster cannot be used for this: it only restores into the same \
+         major version"
     )
 }
 
@@ -473,9 +474,17 @@ pub fn refuse_cluster(service: &external_services::Model) -> Result<(), Postgres
 }
 
 /// Whether going from image `from` to image `to` changes the PostgreSQL major
-/// version. `false` when either tag names none.
+/// version. A digest after the tag does not count. `false` when either tag
+/// names no version, as `latest` does: nothing then says that it changes.
 pub fn changes_major_version(from: &str, to: &str) -> bool {
-    match (image_major_version(from), image_major_version(to)) {
+    let major = |image: &str| {
+        image_major_version(
+            image
+                .split_once('@')
+                .map_or(image, |(tagged, _digest)| tagged),
+        )
+    };
+    match (major(from), major(to)) {
         (Some(from), Some(to)) => from != to,
         _ => false,
     }

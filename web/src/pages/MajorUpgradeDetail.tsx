@@ -182,7 +182,7 @@ export function MajorUpgradeDetail() {
 
   // An upgrade recorded before clusters were refused cannot be retried. When
   // the service cannot be read, Retry stays and the server gives the reason.
-  const { data: service } = useQuery({
+  const { data: service, isPending: servicePending } = useQuery({
     ...getServiceOptions({ path: { id: serviceIdNum } }),
     enabled: Number.isFinite(serviceIdNum) && Number.isFinite(upgradeIdNum),
   })
@@ -379,7 +379,8 @@ export function MajorUpgradeDetail() {
                 Cancel
               </Button>
             ) : null}
-            {!isCluster &&
+            {!servicePending &&
+            !isCluster &&
             (upgrade.status === 'failed' || upgrade.status === 'cancelled') ? (
               <Button
                 size="sm"
@@ -415,10 +416,8 @@ export function MajorUpgradeDetail() {
             ) : null}
             {isCluster ? (
               <Callout tone="warning" title="Major version upgrade">
-                {CLUSTER_MAJOR_UPGRADE_REASON}
-                {upgrade.pre_upgrade_backup_id != null
-                  ? ' This attempt may have turned on WAL archiving, which you should check.'
-                  : ''}{' '}
+                {CLUSTER_MAJOR_UPGRADE_REASON} This attempt may have turned on
+                WAL archiving, which you should check.{' '}
                 <a
                   href={CLUSTER_MAJOR_UPGRADE_DOCS_URL}
                   target="_blank"

@@ -149199,7 +149199,7 @@
                 }
               }
             },
-            "description": "An upgrade is already running for this service, or the service is a PostgreSQL cluster, whose major version cannot be upgraded (then nothing was changed)"
+            "description": "An upgrade is already running for this service, the service is a PostgreSQL cluster, whose major version cannot be upgraded, or this server has no Docker; nothing was changed"
           },
           "412": {
             "description": "No default S3 source configured"
@@ -149524,7 +149524,7 @@
                 }
               }
             },
-            "description": "The service is a PostgreSQL cluster, whose major version cannot be upgraded; nothing was changed"
+            "description": "The service is a PostgreSQL cluster, whose major version cannot be upgraded, or this server has no Docker; nothing was changed"
           },
           "500": {
             "description": "Internal error"

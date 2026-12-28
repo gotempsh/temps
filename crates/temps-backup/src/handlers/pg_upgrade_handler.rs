@@ -177,7 +177,7 @@ pub struct PgUpgradeLogResponse {
         (status = 400, description = "Invalid request"),
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
-        (status = 409, description = "An upgrade is already running for this service, or the service is a PostgreSQL cluster, whose major version cannot be upgraded (then nothing was changed)", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "An upgrade is already running for this service, the service is a PostgreSQL cluster, whose major version cannot be upgraded, or this server has no Docker; nothing was changed", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 412, description = "No default S3 source configured"),
         (status = 422, description = "A plugin does not allow this image for a managed service; nothing was changed", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal error")
@@ -322,7 +322,7 @@ async fn get_pg_upgrade(
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 404, description = "Not found"),
-        (status = 409, description = "The service is a PostgreSQL cluster, whose major version cannot be upgraded; nothing was changed", body = ProblemDetails, content_type = "application/problem+json"),
+        (status = 409, description = "The service is a PostgreSQL cluster, whose major version cannot be upgraded, or this server has no Docker; nothing was changed", body = ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal error")
     ),
     security(("bearer_auth" = []))
