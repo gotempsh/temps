@@ -16,7 +16,7 @@ use chrono::{DateTime, Utc};
 use tokio::sync::Mutex;
 
 use super::ClickHouseOtelStorage;
-use crate::storage::timescaledb::legacy_logs::{LegacyLogBounds, LegacySignals};
+use crate::storage::timescaledb::legacy_logs::LegacyLogBounds;
 use crate::storage::timescaledb::TimescaleDbStorage;
 use crate::storage::StorageResult;
 
@@ -35,8 +35,6 @@ pub(in crate::storage::clickhouse) struct LegacyLogs {
     /// Unix microseconds at which the last log receipt expires, 0 when there
     /// was none, [`NOT_READ`] before the first look.
     receipts_until: AtomicI64,
-    /// PostgreSQL holds no span and no metric point any more.
-    signals_drained: AtomicBool,
 }
 
 impl Default for LegacyLogs {
@@ -45,7 +43,6 @@ impl Default for LegacyLogs {
             drained: AtomicBool::new(false),
             bounds: Mutex::new(None),
             receipts_until: AtomicI64::new(NOT_READ),
-            signals_drained: AtomicBool::new(false),
         }
     }
 }
@@ -95,26 +92,6 @@ impl LegacyLogs {
 }
 
 impl ClickHouseOtelStorage {
-    /// The project's spans and metric points of the time range that are still
-    /// in PostgreSQL, where nothing writes them while this storage is in use.
-    pub(super) async fn legacy_signals_for(
-        &self,
-        project_id: i32,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
-    ) -> StorageResult<LegacySignals> {
-        if self.legacy_logs.signals_drained.load(Ordering::Acquire) {
-            return Ok(LegacySignals::default());
-        }
-        let signals = self.inner.legacy_signals(project_id, start, end).await?;
-        if !signals.any_left {
-            self.legacy_logs
-                .signals_drained
-                .store(true, Ordering::Release);
-        }
-        Ok(signals)
-    }
-
     /// The old logs' time range, when it overlaps `start..=end`.
     pub(super) async fn legacy_logs_for(
         &self,

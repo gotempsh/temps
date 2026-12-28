@@ -1573,26 +1573,9 @@ pub struct ReleaseSignals {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredReleaseSignals {
     pub releases: Vec<ReleaseSignals>,
-    /// What PostgreSQL still holds of the window from before the backend was
-    /// turned on. None of it is in `releases`, not even as a copy.
-    pub in_postgres: SignalsInPostgres,
-}
-
-/// The signals of a [`ReleaseSignalQuery`] to count in PostgreSQL.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SignalsInPostgres {
-    pub logs: bool,
-    pub spans: bool,
-    pub metric_points: bool,
-}
-
-impl SignalsInPostgres {
-    /// PostgreSQL is the only store.
-    pub const ALL: Self = Self {
-        logs: true,
-        spans: true,
-        metric_points: true,
-    };
+    /// PostgreSQL still holds logs of the window from before the backend was
+    /// turned on, which the log pages show too. They are not in `releases`.
+    pub postgres_holds_logs: bool,
 }
 
 /// An explicit-bucket histogram aggregated over a time bucket.

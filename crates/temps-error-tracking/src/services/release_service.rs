@@ -12,7 +12,7 @@ use chrono::{DateTime, Duration, Utc};
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement, TransactionTrait};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use temps_otel::types::{ReleaseSignalQuery, SignalsInPostgres};
+use temps_otel::types::ReleaseSignalQuery;
 use temps_otel::{OtelError, OtelService};
 use utoipa::ToSchema;
 
@@ -94,12 +94,14 @@ impl ReleaseService {
                 OtelError::Validation { message } => ErrorTrackingError::Validation(message),
                 source => ErrorTrackingError::ReleaseTelemetryUnavailable { project_id, source },
             })?;
-        // With telemetry in ClickHouse, PostgreSQL holds spans, metrics and
-        // logs only from before it was turned on.
-        let (in_postgres, elsewhere) = match stored {
-            None => (SignalsInPostgres::ALL, serde_json::Value::Array(Vec::new())),
+        // With ClickHouse on, the pages this list links to read traces and
+        // metrics there alone, and logs from both stores. Counting what else
+        // PostgreSQL still holds would link to traces that do not open.
+        let (telemetry_in_postgres, logs_in_postgres, elsewhere) = match stored {
+            None => (true, true, serde_json::Value::Array(Vec::new())),
             Some(stored) => (
-                stored.in_postgres,
+                false,
+                stored.postgres_holds_logs,
                 serde_json::to_value(stored.releases).map_err(|error| {
                     ErrorTrackingError::Database(sea_orm::DbErr::Json(error.to_string()))
                 })?,
@@ -127,7 +129,7 @@ WITH signals AS (
  FROM otel_spans WHERE $7::bool AND project_id=$1 AND start_time BETWEEN $2 AND $3
  UNION ALL
  SELECT service_version,timestamp,'metric_points',NULL,NULL,NULL,metric_name,NULL,NULL
- FROM otel_metrics WHERE $10::bool AND project_id=$1 AND timestamp BETWEEN $2 AND $3
+ FROM otel_metrics WHERE $7::bool AND project_id=$1 AND timestamp BETWEEN $2 AND $3
  UNION ALL
  SELECT release,timestamp,'feedback',NULL,NULL,NULL,NULL,id,NULL
  FROM project_feedback WHERE project_id=$1 AND timestamp BETWEEN $2 AND $3
@@ -178,10 +180,9 @@ SELECT COALESCE(jsonb_agg(to_jsonb(page) ORDER BY last_seen DESC,release),'[]'::
                     release.into(),
                     (page_size as i64).into(),
                     (temps_core::config::page_offset(page, page_size) as i64).into(),
-                    in_postgres.spans.into(),
-                    in_postgres.logs.into(),
+                    telemetry_in_postgres.into(),
+                    logs_in_postgres.into(),
                     elsewhere.into(),
-                    in_postgres.metric_points.into(),
                 ],
             ))
             .await?

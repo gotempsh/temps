@@ -141,7 +141,7 @@ By design, **not all analytics queries move to ClickHouse**. The split:
 
 **Traces, metrics and app logs are moved, not copied.** Unlike analytics events, they have no second copy in PostgreSQL. A write that ClickHouse refuses is reported to the sender, which sends it again; it is never stored in PostgreSQL instead. Include the ClickHouse database in your own backups if you need to keep this data: the backups Temps makes do not contain it.
 
-**App logs from before you turned ClickHouse on stay readable.** They stay in PostgreSQL (`otel_log_events`) and the log explorer, the logs of a trace, outbound connections and the release list show them together with the new ones, until **Settings → Monitoring → OTel log records** removes them. After that, reading logs no longer touches PostgreSQL. Nothing has to be migrated. The release list also counts the traces and metrics that PostgreSQL still holds.
+**App logs from before you turned ClickHouse on stay readable.** They stay in PostgreSQL (`otel_log_events`) and the log explorer, the logs of a trace, outbound connections and the release list show them together with the new ones, until **Settings → Monitoring → OTel log records** removes them. After that, reading logs no longer touches PostgreSQL. Nothing has to be migrated. The release list counts what its links open: old app logs, but not traces and metrics from before the switch, because their pages read ClickHouse only. `temps backfill clickhouse --domain traces` copies the traces, and then they count too.
 
 This is intentional, not a missing feature. See ADR-012 for the reasoning.
 

@@ -5,17 +5,17 @@
 //! points each release sent. The other signals are in PostgreSQL, which adds
 //! them all up (`ReleaseService` in `temps-error-tracking`).
 //!
-//! PostgreSQL may also hold spans, metric points and logs from before
-//! ClickHouse was turned on, and counts those itself. Only spans can be in
-//! both: `temps backfill clickhouse` copies them. A copy is left out here for
-//! as long as PostgreSQL has the span, and counted once it is the only one.
+//! The list counts what its links open. Traces and metrics are read from
+//! ClickHouse alone, so the ones PostgreSQL holds from before ClickHouse was
+//! turned on are not counted, until `temps backfill clickhouse` copies the
+//! traces. Log pages read both stores, so PostgreSQL adds its old logs.
 
 use serde::Deserialize;
 
 use super::super::{bind_all, ch_query_err, ChBind, ClickHouseOtelStorage};
 use super::{from_micros, with_final_settings};
 use crate::storage::StorageResult;
-use crate::types::{ReleaseSignalQuery, ReleaseSignals, SignalsInPostgres, StoredReleaseSignals};
+use crate::types::{ReleaseSignalQuery, ReleaseSignals, StoredReleaseSignals};
 use crate::OtelError;
 
 /// Releases added up at most: they are held in memory and bound into one
@@ -37,13 +37,6 @@ struct ReleaseRow {
     example_log_trace_id: Option<String>,
     example_metric_name: Option<String>,
 }
-
-/// Spans, without the copies of the ones PostgreSQL still has: a copy
-/// ([`ChSpanRow::copied_version`]) that starts between its oldest and newest.
-const SPANS_NOT_IN_POSTGRES: &str = "(SELECT * FROM spans \
-     WHERE NOT (_version = toUInt64(toUnixTimestamp64Milli(start_time)) \
-       AND start_time >= fromUnixTimestamp64Milli(?) \
-       AND start_time <= fromUnixTimestamp64Milli(?)))";
 
 /// One table's releases. `counts` and `examples` are the columns after the
 /// times, in [`ReleaseRow`]'s order.
@@ -73,21 +66,14 @@ impl ClickHouseOtelStorage {
         &self,
         query: ReleaseSignalQuery,
     ) -> StorageResult<StoredReleaseSignals> {
-        let old_logs = self
+        let postgres_holds_logs = self
             .legacy_logs_for(Some(query.start_time), Some(query.end_time))
-            .await?;
-        let old_signals = self
-            .legacy_signals_for(query.project_id, query.start_time, query.end_time)
-            .await?;
-        let in_postgres = SignalsInPostgres {
-            logs: old_logs.is_some(),
-            spans: old_signals.spans.is_some(),
-            metric_points: old_signals.metrics,
-        };
+            .await?
+            .is_some();
         if query.project_id <= 0 {
             return Ok(StoredReleaseSignals {
                 releases: Vec::new(),
-                in_postgres,
+                postgres_holds_logs,
             });
         }
         let one_release = query.release.is_some();
@@ -105,10 +91,7 @@ impl ClickHouseOtelStorage {
                 one_release,
             ),
             signal_sql(
-                match old_signals.spans {
-                    Some(_) => SPANS_NOT_IN_POSTGRES,
-                    None => "spans",
-                },
+                "spans",
                 "start_time",
                 "0 AS logs, count() AS spans, 0 AS metric_points",
                 "toNullable(min(trace_id)) AS example_trace_id, \
@@ -139,14 +122,7 @@ impl ClickHouseOtelStorage {
             MAX_RELEASES + 1
         );
         let mut binds = Vec::new();
-        for sql in &signals {
-            if let Some((oldest, newest)) = old_signals
-                .spans
-                .filter(|_| sql.contains(SPANS_NOT_IN_POSTGRES))
-            {
-                binds.push(ChBind::I64(oldest.timestamp_millis()));
-                binds.push(ChBind::I64(newest.timestamp_millis()));
-            }
+        for _ in &signals {
             binds.push(ChBind::I32(query.project_id));
             binds.push(ChBind::I64(query.start_time.timestamp_micros()));
             binds.push(ChBind::I64(query.end_time.timestamp_micros()));
@@ -172,7 +148,7 @@ impl ClickHouseOtelStorage {
         }
         Ok(StoredReleaseSignals {
             releases,
-            in_postgres,
+            postgres_holds_logs,
         })
     }
 }

@@ -8,9 +8,7 @@ use super::*;
 use sea_orm::{ActiveModelTrait, Set};
 use std::collections::BTreeMap;
 use temps_entities::projects;
-use temps_otel::storage::clickhouse::{
-    migrations, ChSpanRow, ClickHouseOtelConfig, ClickHouseOtelStorage,
-};
+use temps_otel::storage::clickhouse::{migrations, ClickHouseOtelConfig, ClickHouseOtelStorage};
 use temps_otel::storage::timescaledb::TimescaleDbStorage;
 use temps_otel::storage::OtelStorage;
 use temps_otel::types::{
@@ -285,63 +283,41 @@ async fn releases_seen_only_in_clickhouse_telemetry_are_listed() {
     assert_eq!((second.total, second.items.len()), (3, 1));
 }
 
-/// As `temps backfill clickhouse --domain traces` writes it.
-async fn backfill_span(config: &ClickHouseOtelConfig, span: &SpanRecord) {
-    let mut row = ChSpanRow::from_span_with_facets(span, &[None; 20]);
-    row._version = ChSpanRow::copied_version(row.start_time);
-    let client = config.client();
-    let mut insert = client.insert::<ChSpanRow>("spans").await.unwrap();
-    insert.write(&row).await.unwrap();
-    insert.end().await.unwrap();
-}
-
 #[tokio::test]
-async fn one_release_adds_up_across_old_and_new_stores_without_counting_copies() {
+async fn a_release_in_both_stores_counts_and_links_only_what_its_pages_show() {
     let Some(stores) = Stores::start().await else {
         return;
     };
     let db = stores.test_db.connection_arc();
     let project_id = project(db.as_ref()).await;
-    let neighbour = project(db.as_ref()).await;
-    let days_ago = |days: i64, mut span: SpanRecord| {
-        span.start_time -= Duration::days(days);
-        span.end_time = span.start_time;
-        span
-    };
-    // From before ClickHouse was turned on, and only in PostgreSQL: two logs,
-    // a metric point and a span, and a release nothing newer was sent for.
-    stores
-        .postgres
+    // From before ClickHouse was turned on. Log pages still read the logs. The
+    // trace and metric pages read ClickHouse alone, which has a copy of the
+    // first span only.
+    let postgres = &stores.postgres;
+    postgres
         .store_logs(vec![
             log(project_id, "v1", Duration::days(2)),
             log(project_id, "v1", Duration::days(1)),
         ])
         .await
         .unwrap();
-    stores
-        .postgres
-        .store_metrics(vec![metric(project_id, "v1"), metric(neighbour, "v1")])
-        .await
-        .unwrap();
-    // In both: a span the backfill copied. Another copy is all that is left
-    // of a span that retention has already removed from PostgreSQL.
-    let copied = days_ago(2, span(project_id, "v1", 1));
-    stores
-        .postgres
+    let copied = span(project_id, "v1", 5);
+    postgres
         .store_spans(vec![
             copied.clone(),
-            days_ago(1, span(project_id, "v1", 2)),
-            days_ago(1, span(project_id, "v0", 3)),
-            days_ago(1, span(neighbour, "v1", 4)),
+            span(project_id, "v1", 1),
+            span(project_id, "v0", 2),
         ])
         .await
         .unwrap();
-    backfill_span(&stores.config, &copied).await;
-    backfill_span(&stores.config, &days_ago(5, span(project_id, "v1", 5))).await;
-    // Since then: one of each, only in ClickHouse.
+    let old_metric = MetricPoint {
+        metric_name: "a.metric.only.postgres.has".into(),
+        ..metric(project_id, "v1")
+    };
+    postgres.store_metrics(vec![old_metric]).await.unwrap();
     let clickhouse = &stores.clickhouse;
     clickhouse
-        .store_spans(vec![span(project_id, "v1", 6)])
+        .store_spans(vec![copied, span(project_id, "v1", 6)])
         .await
         .unwrap();
     clickhouse
@@ -353,38 +329,35 @@ async fn one_release_adds_up_across_old_and_new_stores_without_counting_copies()
         .await
         .unwrap();
 
-    let service = stores.releases();
-    let counts = |page: &TelemetryReleasePage| -> Vec<_> {
-        page.items
-            .iter()
-            .map(|r| (r.release.clone(), r.logs, r.spans, r.metric_points))
-            .collect()
-    };
-    let page = service.list(project_id, None, 7, 1, 20).await.unwrap();
-    assert_eq!(page.total, 2);
-    assert_eq!(
-        counts(&page),
-        [("v1".to_string(), 3, 4, 2), ("v0".to_string(), 0, 1, 0)]
-    );
-    assert!(page.items[0].first_seen < Utc::now() - Duration::hours(119));
-    assert!(page.items[0].last_seen > Utc::now() - Duration::hours(1));
-
-    // Retention empties PostgreSQL: the copies are now the only ones and
-    // count, and PostgreSQL is not read for these signals any more.
-    for table in ["otel_spans", "otel_metrics"] {
-        db.execute_unprepared(&format!("DELETE FROM {table}"))
-            .await
-            .unwrap();
-    }
-    let page = service.list(project_id, None, 7, 1, 20).await.unwrap();
-    assert_eq!(counts(&page), [("v1".to_string(), 3, 3, 1)]);
-    stores
-        .postgres
-        .store_metrics(vec![metric(project_id, "v1")])
+    let page = stores
+        .releases()
+        .list(project_id, None, 7, 1, 20)
         .await
         .unwrap();
-    let page = service.list(project_id, None, 7, 1, 20).await.unwrap();
-    assert_eq!(counts(&page), [("v1".to_string(), 3, 3, 1)]);
+    assert_eq!(page.total, 1, "{:?}", page.items);
+    let release = &page.items[0];
+    assert_eq!(
+        (release.logs, release.spans, release.metric_points),
+        (3, 2, 1)
+    );
+    assert!(release.first_seen < Utc::now() - Duration::hours(47));
+    assert!(release.last_seen > Utc::now() - Duration::hours(1));
+
+    // Both examples sort after one that only PostgreSQL has, and open.
+    let trace_id = release.example_trace_id.as_deref().unwrap();
+    assert_eq!(trace_id, format!("{:032x}", 5));
+    assert!(!clickhouse
+        .get_trace(project_id, trace_id)
+        .await
+        .unwrap()
+        .is_empty());
+    let metric_name = release.example_metric_name.as_deref().unwrap();
+    assert_eq!(metric_name, "synthetic.requests");
+    assert!(clickhouse
+        .list_metric_names(project_id)
+        .await
+        .unwrap()
+        .contains(&metric_name.to_string()));
 }
 
 #[tokio::test]

@@ -1165,9 +1165,12 @@ impl OtelService {
         .await;
 
         // Refused, not lost: the sender keeps the batch and sends it again
-        // (see `store_metrics_locally`), so it is not archived either.
-        if let Err(error @ OtelError::StorageMigrating { .. }) = db_result {
-            return Err(error);
+        // (see `store_metrics_locally`), so it is not archived either. The
+        // platform does not, so for it the batch is lost, and handled as such.
+        if sender != LogSender::Platform
+            && matches!(db_result, Err(OtelError::StorageMigrating { .. }))
+        {
+            return db_result;
         }
 
         match &db_result {
@@ -2347,7 +2350,7 @@ mod tests {
 
         for logs in [
             svc.ingest_logs(vec![platform_log("refused")]).await,
-            svc.ingest_platform_logs(vec![platform_log("refused")])
+            svc.ingest_logs_confirmed(vec![platform_log("refused")])
                 .await,
         ] {
             assert!(matches!(logs, Err(OtelError::StorageMigrating { .. })));
@@ -2494,6 +2497,24 @@ mod tests {
             .is_err());
         // Nobody sends it again, so the archive is its only chance.
         assert_eq!(storage.stored_archived_logs().len(), 1);
+    }
+
+    /// The platform does not send its records again, so while the migrations run
+    /// they are archived, and counted as missing from the store.
+    #[tokio::test(start_paused = true)]
+    async fn platform_records_refused_while_migrating_are_archived_and_counted() {
+        let mock = MockOtelStorage::new();
+        mock.refuse_writes_while_migrating();
+        let (svc, storage) = make_service(mock);
+        let result = svc
+            .ingest_platform_logs(vec![platform_log("observed")])
+            .await;
+        assert!(matches!(result, Err(OtelError::StorageMigrating { .. })));
+        assert_eq!(storage.store_logs_call_count(), 1, "no in-process retry");
+        assert_eq!(storage.stored_archived_logs().len(), 1);
+        let stats = svc.pipeline_stats();
+        assert_eq!((stats.logs_dropped, stats.ingest_errors), (1, 1));
+        assert_eq!(stats.logs_stored_s3, 1);
     }
 
     /// With logs in ClickHouse a failed write is reported as it is for spans:
