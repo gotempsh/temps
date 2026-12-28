@@ -23,6 +23,11 @@ export function useNetworkAddress(): {
   isPending: boolean
   isAdmin: boolean
   address: NetworkAddress | null
+  /** Why the settings could not be read: whether there is an address is unknown. */
+  readError: unknown
+  /** Read the settings again. */
+  retryRead: () => void
+  isRetryingRead: boolean
   /** Name every app under the address; resolves once it is saved. */
   apply: () => Promise<void>
   isApplying: boolean
@@ -47,13 +52,15 @@ export function useNetworkAddress(): {
     staleTime: 60_000,
     enabled: needsHostFacts,
   })
-  const address = elsewhere
-    ? networkAddress({
-        previewDomain,
-        browserHost,
-        lanIp: host.data?.lan_ip,
-      })
-    : null
+  // Settings an administrator read earlier in this tab may still be cached.
+  const address =
+    isAdmin && elsewhere
+      ? networkAddress({
+          previewDomain,
+          browserHost,
+          lanIp: host.data?.lan_ip,
+        })
+      : null
 
   const apply = useMutation({
     mutationFn: async (next: NetworkAddress) => {
@@ -71,6 +78,9 @@ export function useNetworkAddress(): {
       elsewhere &&
       (settings.isPending || (needsHostFacts && host.isPending)),
     isAdmin,
+    readError: isAdmin && elsewhere && !settings.data ? settings.error : null,
+    retryRead: () => void settings.refetch(),
+    isRetryingRead: settings.isRefetching,
     // Kept while it is applied, until every page reads the new addresses.
     address: apply.isPending ? apply.variables : address,
     apply: async () => {

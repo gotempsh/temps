@@ -5,6 +5,7 @@ import { Button } from '@temps-sdk/ds'
 import { useNetworkAddress } from '@/hooks/useNetworkAddress'
 import { networkScopeNote } from '@/lib/app-network-address'
 import { displayUrl } from '@/lib/deployment-url'
+import { ReadFailure } from '@/components/ui/read-failure'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Link } from 'react-router'
 import { toast } from 'sonner'
@@ -28,7 +29,16 @@ export function NetworkAddressOffer({
   /** Render nothing when there is no address to offer in one click. */
   onlyFix?: boolean
 }) {
-  const { isPending, isAdmin, address, apply, isApplying } = useNetworkAddress()
+  const {
+    isPending,
+    isAdmin,
+    address,
+    readError,
+    retryRead,
+    isRetryingRead,
+    apply,
+    isApplying,
+  } = useNetworkAddress()
   if (onlyFix && !address) return null
   if (isPending) return <Skeleton className="h-9 w-64 max-w-full" />
   const problem = localUrl ? (
@@ -48,6 +58,22 @@ export function NetworkAddressOffer({
   ) : (
     'Your apps open only on the computer Temps runs on.'
   )
+
+  if (!address && readError)
+    return (
+      <div className="space-y-2">
+        <p className="text-sm text-muted-foreground [overflow-wrap:anywhere]">
+          {problem}
+        </p>
+        <ReadFailure
+          resource="Platform settings"
+          error={readError}
+          onRetry={retryRead}
+          retrying={isRetryingRead}
+          embedded
+        />
+      </div>
+    )
 
   if (!address)
     return (

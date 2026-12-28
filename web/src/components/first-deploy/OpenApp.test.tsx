@@ -138,6 +138,41 @@ test('someone who cannot change the instance is told who can', async () => {
   expect(api.called('GET', '/settings')).toBe(false)
 })
 
+test('settings an administrator left cached offer nothing to someone else', async () => {
+  browserAt('http://192.168.1.20:8080/')
+  mockApi({})
+  const client = newClient()
+  client.setQueryData(['platform-settings'], { preview_domain: 'localho.st' })
+  const view = show(deployment(LOCAL, 'this_computer'), 'user', client)
+  expect(view.container.textContent).toContain('Ask an administrator')
+  expect(view.queryByRole('button')).toBeNull()
+})
+
+test('settings that could not be read are said so, with a retry, not taken for a missing address', async () => {
+  browserAt('http://192.168.1.20:8080/')
+  let down = true
+  mockApi({
+    'GET /settings': () =>
+      down
+        ? jsonResponse({ title: 'Forbidden', detail: 'Not now' }, 403)
+        : jsonResponse({
+            preview_domain: 'localho.st',
+            external_url: null,
+            revision: 'a',
+            letsencrypt: { email: null, environment: 'production' },
+          }),
+  })
+  const view = show(deployment(LOCAL, 'this_computer'))
+  const retry = await view.findByRole('button', { name: 'Retry' })
+  expect(view.container.textContent).toContain('Not now')
+  expect(view.container.textContent).not.toContain("server's IP address")
+  expect(view.getByRole('link', { name: 'open it here' })).toBeTruthy()
+
+  down = false
+  fireEvent.click(retry)
+  await view.findByRole('button', { name: 'Use network address' })
+})
+
 test('a network link the browser cannot open comes with what to do about it', async () => {
   browserAt('http://192.168.1.20:8080/')
   mockApi(AWAKE)
