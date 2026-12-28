@@ -138,6 +138,34 @@ test('someone who cannot change the instance is told who can', async () => {
   expect(api.called('GET', '/settings')).toBe(false)
 })
 
+test('an address worked out from older settings does not replace a newer change', async () => {
+  browserAt('http://192.168.1.20:8080/')
+  const settings = (preview_domain: string, revision: string) => ({
+    preview_domain,
+    external_url: null,
+    revision,
+    letsencrypt: { email: null, environment: 'production' },
+  })
+  let sent: Record<string, unknown> | undefined
+  mockApi({
+    'GET /settings': () => jsonResponse(settings('localho.st', 'a')),
+    'PUT /settings': async (request) => {
+      sent = (await request.json()) as Record<string, unknown>
+      return jsonResponse({ message: 'ok', revision: 'c' })
+    },
+  })
+  const client = newClient()
+  const view = show(deployment(LOCAL, 'this_computer'), 'admin', client)
+  const button = await view.findByRole('button', {
+    name: 'Use network address',
+  })
+  // Someone else's change is read, and the click lands before it is shown.
+  client.setQueryData(['platform-settings'], settings('apps.example.com', 'b'))
+  fireEvent.click(button)
+  await waitFor(() => expect(sent).toBeTruthy())
+  expect(sent?.expected_revision).toBe('a')
+})
+
 test('settings an administrator left cached offer nothing to someone else', async () => {
   browserAt('http://192.168.1.20:8080/')
   mockApi({})
@@ -208,6 +236,24 @@ test('an app that opened and no longer does says so after the next check', async
   answers = false
   void client.invalidateQueries({ queryKey: ['opens-from-here', NETWORK] })
   await view.findByText(/could not open it/, undefined, { timeout: 4_000 })
+})
+
+test('an app that sleeps when idle is not kept awake by the check', async () => {
+  browserAt('http://192.168.1.20:8080/')
+  mockApi({
+    'GET /projects/7/environments/3': () =>
+      jsonResponse({
+        sleeping: false,
+        deployment_config: { onDemand: true, idleTimeoutSeconds: 300 },
+      }),
+  })
+  const client = newClient()
+  const view = show(deployment(NETWORK, 'network'), 'admin', client)
+  await waitFor(() =>
+    expect(client.getQueryData(['opens-from-here', NETWORK])).toBeNull()
+  )
+  expect(asked).toEqual([])
+  expect(view.getByRole('link', { name: /Open app/ })).toBeTruthy()
 })
 
 test('an app that is asleep is not woken by the check, and is asked once it runs', async () => {

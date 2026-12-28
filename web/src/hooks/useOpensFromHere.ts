@@ -52,15 +52,15 @@ export interface AskedEnvironment {
 }
 
 /**
- * Whether asking would start nothing: an environment that sleeps when idle
- * wakes for any request, this one included. One whose state cannot be read
- * is left alone.
+ * Whether asking changes nothing: an environment that sleeps when idle wakes
+ * for any request, this one included, and stays up longer for it. One whose
+ * state cannot be read is left alone.
  */
-async function isAwake({ projectId, environmentId }: AskedEnvironment) {
+async function mayAsk({ projectId, environmentId }: AskedEnvironment) {
   const { data } = await getEnvironment({
     path: { project_id: projectId, env_id: environmentId },
   })
-  return data?.sleeping === false
+  return data?.sleeping === false && !data.deployment_config?.onDemand
 }
 
 /**
@@ -68,7 +68,7 @@ async function isAwake({ projectId, environmentId }: AskedEnvironment) {
  * only check from itself; this asks the browser that will follow the link.
  * Any answer at all counts (the app's own errors are not about the
  * address), and nothing of it is read. `undefined` while it is not known,
- * and while the app is asleep: only a visitor wakes it.
+ * and for an app that sleeps when idle: only visitors keep it awake.
  */
 export function useOpensFromHere(
   url: string | null,
@@ -78,7 +78,7 @@ export function useOpensFromHere(
     queryKey: ['opens-from-here', url],
     enabled: url !== null && canAsk(url),
     queryFn: async () =>
-      (await isAwake(environment)) ? askBrowser(url ?? '') : null,
+      (await mayAsk(environment)) ? askBrowser(url ?? '') : null,
     // A route that was just published can take a moment.
     retry: 2,
     retryDelay: 1_000,

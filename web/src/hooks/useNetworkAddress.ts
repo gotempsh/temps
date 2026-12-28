@@ -36,7 +36,11 @@ export function useNetworkAddress(): {
   const queryClient = useQueryClient()
   const elsewhere = !isOnServerComputer()
   const settings = useSettings({ enabled: elsewhere })
-  const updateSettings = useUpdateSettings()
+  // The address is worked out from these settings, so it is saved over them
+  // only: a change someone else made since is refused, not reverted.
+  const updateSettings = useUpdateSettings({
+    baseRevision: settings.data?.revision,
+  })
   const browserHost = window.location.hostname
   const previewDomain = settings.data?.preview_domain
   // What the server says of itself matters only when the browser's own
