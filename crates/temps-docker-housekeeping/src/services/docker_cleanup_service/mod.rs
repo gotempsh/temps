@@ -124,14 +124,15 @@ pub struct LocalContainer {
 }
 
 /// Label every container Temps starts for a deployment carries.
-pub const DEPLOYMENT_CONTAINER_LABEL: &str = "sh.temps.deploy_id";
+pub const DEPLOYMENT_CONTAINER_LABEL: &str =
+    temps_docker_util::image_names::DEPLOYMENT_CONTAINER_LABEL;
 
 /// Reference prefix reserved for images that exist only in the control
 /// plane's own store (uploads, claimed daemon images): no registry serves it,
 /// so such an image can never be pulled back. Mirrors
 /// `temps_deployments::jobs::image_source::RESERVED_LOCAL_IMAGE_PREFIX`, which
 /// this crate cannot depend on; a test there keeps the two equal.
-pub const RESERVED_LOCAL_IMAGE_PREFIX: &str = "temps.internal/";
+pub const RESERVED_LOCAL_IMAGE_PREFIX: &str = temps_docker_util::image_names::OWN_IMAGE_PREFIX;
 
 /// What happened when one image was asked to be removed by name, with a
 /// plain non-forced `docker image rm`.

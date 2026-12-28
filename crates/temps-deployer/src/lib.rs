@@ -24,6 +24,9 @@ use std::pin::Pin;
 use temps_core::UtcDateTime;
 use thiserror::Error;
 
+pub use temps_docker_util::image_names::{
+    ImageName, NameRemoval, NamedImage, MAX_IMAGE_NAMES_BATCH,
+};
 pub use temps_docker_util::image_removal::{
     ImageRemovalOutcome, ImageRemovalRequest, ImageRemovalStatus, LabelledImage, LabelledImages,
     ListCursor, OwnerGuard, MAX_IMAGE_REMOVAL_BATCH, MAX_LABELLED_IMAGES,
@@ -1869,6 +1872,26 @@ pub trait ContainerDeployer: Send + Sync {
             location: "this container runtime".to_string(),
             reason: "it does not support listing images".to_string(),
         })
+    }
+
+    /// The images on this runtime that were uploaded to Temps, with every
+    /// name they have (see [`temps_docker_util::image_names`]): those with one
+    /// of `image_ids`, and those with a name Temps gives only to an uploaded
+    /// image. This default is for a runtime that imports no images.
+    async fn names_of_uploads(
+        &self,
+        _image_ids: &[String],
+    ) -> Result<Vec<NamedImage>, DeployerError> {
+        Ok(Vec::new())
+    }
+
+    /// Remove single names from images, never an image, and answer for each
+    /// in order. This default is for a runtime that imports no images.
+    async fn remove_image_names(
+        &self,
+        names: &[ImageName],
+    ) -> Result<Vec<NameRemoval>, DeployerError> {
+        Ok(vec![NameRemoval::Absent; names.len()])
     }
 }
 

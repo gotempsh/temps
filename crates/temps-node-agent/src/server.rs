@@ -93,6 +93,28 @@ fn container_exec_routes(
         ))
 }
 
+/// What the control plane asks of a worker's images when it frees disk space:
+/// which it owns, which names an upload left, and the removal of either.
+fn image_cleanup_routes() -> Router<Arc<AgentState>> {
+    Router::new()
+        .route(
+            temps_deployer::remote::REMOVE_IMAGES_PATH,
+            post(handlers::remove_images),
+        )
+        .route(
+            temps_deployer::remote::LIST_OWNED_IMAGES_PATH,
+            post(handlers::list_owned_images),
+        )
+        .route(
+            temps_deployer::remote::UPLOADED_IMAGE_NAMES_PATH,
+            post(handlers::uploaded_image_names),
+        )
+        .route(
+            temps_deployer::remote::REMOVE_IMAGE_NAMES_PATH,
+            post(handlers::remove_image_names),
+        )
+}
+
 /// Build the agent Axum router with authentication middleware.
 #[allow(
     clippy::too_many_arguments,
@@ -251,14 +273,7 @@ pub fn build_router(
         )
         .route("/agent/images/scan", post(crate::build_handler::scan_image))
         .route("/agent/images/{name}/exists", get(handlers::image_exists))
-        .route(
-            temps_deployer::remote::REMOVE_IMAGES_PATH,
-            post(handlers::remove_images),
-        )
-        .route(
-            temps_deployer::remote::LIST_OWNED_IMAGES_PATH,
-            post(handlers::list_owned_images),
-        )
+        .merge(image_cleanup_routes())
         .route("/agent/health", get(handlers::health_check))
         // Service management routes
         .route("/agent/services", post(service_handlers::create_service))
@@ -3162,6 +3177,85 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_ne!(response.status().as_u16(), 403);
+    }
+
+    /// Both routes for the names of uploaded images are documented, refuse
+    /// callers without the agent token, and take a limited batch.
+    #[tokio::test]
+    async fn uploaded_image_name_routes_are_behind_agent_auth_and_bounded() {
+        use temps_deployer::remote::{
+            RemoveImageNamesRequest, UploadedImageNamesRequest, REMOVE_IMAGE_NAMES_PATH,
+            UPLOADED_IMAGE_NAMES_PATH,
+        };
+        use tower::ServiceExt;
+        let remote = Arc::new(
+            temps_deployer::remote::RemoteNodeDeployer::new(
+                "http://127.0.0.1:9".into(),
+                "unused".into(),
+                "no-io".into(),
+            )
+            .unwrap(),
+        );
+        let app = build_router(
+            remote.clone(),
+            remote,
+            None,
+            &test_agent_config(false),
+            SharedNetwork {
+                overlay_bridge_address: Default::default(),
+                overlay_peers: Default::default(),
+                host_bind_address: Arc::new(std::sync::RwLock::new("127.0.0.1".into())),
+                dns_policy: temps_node_dns::open_dns_policy_slot(),
+                node_endpoint: Default::default(),
+            },
+            Default::default(),
+            AgentEngines {
+                service_runtime: crate::test_engines::service_runtime(),
+                plugin_builder: crate::test_engines::plugin_builder(),
+            },
+            temps_host_policy::LocalHostPolicy::unrestricted(),
+        );
+        let list = |count: usize| {
+            serde_json::to_vec(&UploadedImageNamesRequest {
+                image_ids: vec!["sha256:aa".to_string(); count],
+            })
+            .unwrap()
+        };
+        let remove = |count: usize| {
+            serde_json::to_vec(&RemoveImageNamesRequest {
+                names: vec![
+                    temps_deployer::ImageName {
+                        name: "app:1".to_string(),
+                        image_id: "sha256:aa".to_string(),
+                        deployments: Vec::new(),
+                    };
+                    count
+                ],
+            })
+            .unwrap()
+        };
+        let too_many = temps_deployer::MAX_IMAGE_NAMES_BATCH + 1;
+        for (route, one, excess) in [
+            (UPLOADED_IMAGE_NAMES_PATH, list(1), list(too_many)),
+            (REMOVE_IMAGE_NAMES_PATH, remove(1), remove(too_many)),
+        ] {
+            assert!(AgentApiDoc::openapi().paths.paths.contains_key(route));
+            for (token, body, status) in [
+                (None, &one, 401),
+                (Some("wrong"), &one, 401),
+                (Some("secret"), &excess, 400),
+                // The runtime behind this agent cannot be reached: the call
+                // fails rather than answering that there is nothing.
+                (Some("secret"), &one, 500),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(post_json(route, token, body.clone()))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status().as_u16(), status, "{route} {token:?}");
+            }
+        }
     }
 
     /// The image removal route exists, is documented, refuses callers
