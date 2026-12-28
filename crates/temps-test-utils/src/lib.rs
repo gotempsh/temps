@@ -431,6 +431,9 @@ impl From<anyhow::Error> for TemplateDatabaseError {
 /// One connection to the server's own database, for `CREATE`/`DROP
 /// DATABASE`. A single connection, because the advisory lock it takes is
 /// held by the session that took it.
+///
+/// A container that has just started can accept a connection and reset it, so
+/// a failed attempt is repeated, as [`TestDatabase::connect_with_retry`] does.
 async fn connect_maintenance(server_url: &str) -> anyhow::Result<DbConnection> {
     let options = ConnectOptions::new(server_url)
         .max_connections(1)
@@ -439,12 +442,22 @@ async fn connect_maintenance(server_url: &str) -> anyhow::Result<DbConnection> {
         .acquire_timeout(std::time::Duration::from_secs(30))
         .sqlx_logging(false)
         .to_owned();
-    Database::connect(options).await.map_err(|error| {
-        anyhow::anyhow!(
-            "Failed to connect to test database server for database management: {}",
-            error
-        )
-    })
+    const ATTEMPTS: u32 = 10;
+    let mut attempt = 1;
+    loop {
+        match Database::connect(options.clone()).await {
+            Ok(connection) => return Ok(connection),
+            Err(_) if attempt < ATTEMPTS => {
+                attempt += 1;
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            Err(error) => {
+                return Err(anyhow::anyhow!(
+                    "Failed to connect to test database server for database management: {error}"
+                ))
+            }
+        }
+    }
 }
 
 fn unix_now() -> u64 {
