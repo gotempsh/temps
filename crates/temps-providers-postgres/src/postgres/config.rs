@@ -127,7 +127,8 @@ pub struct PostgresInputConfig {
     /// (credentials, authentication, data directory), loader and proxy
     /// settings, backup storage (`AWS_*`, `WALG_*`) and `TEMPS_*`. Values of
     /// secret-like names (passwords, tokens, keys) are write-only. Applied
-    /// by recreating the container, data kept, when the service is updated.
+    /// when the container is recreated, which Temps refuses when the new one
+    /// would not see its data.
     #[serde(default)]
     #[schemars(
         with = "Option<std::collections::BTreeMap<String, String>>",
@@ -820,6 +821,20 @@ mod tests {
         let runtime_config: PostgresConfig = config.into();
 
         assert_eq!(runtime_config.docker_image, "timescale/timescaledb-ha:pg18");
+    }
+
+    /// The console shows it: a worker's container may keep its data where a
+    /// new one would not see it.
+    #[test]
+    fn the_env_description_does_not_promise_that_recreating_keeps_the_data() {
+        let schema = serde_json::to_value(schemars::schema_for!(PostgresInputConfig)).unwrap();
+        let env = schema["properties"]["env"]["description"].as_str().unwrap();
+        let env = env.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(!env.contains("data kept"), "{env}");
+        assert!(
+            env.contains("refuses when the new one would not see its data"),
+            "{env}"
+        );
     }
 
     #[test]

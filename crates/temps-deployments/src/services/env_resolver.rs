@@ -35,16 +35,6 @@ use super::workflow_planner::SecretsResolverSlot;
 #[derive(Debug, Error)]
 pub enum DeploymentEnvResolutionError {
     #[error(
-        "Failed to query environment-variable bindings for project {project_id}, environment {environment_id}: {source}"
-    )]
-    EnvironmentVariableBindingsQuery {
-        project_id: i32,
-        environment_id: i32,
-        #[source]
-        source: DbErr,
-    },
-
-    #[error(
         "Failed to query environment variables for project {project_id}, environment {environment_id}: {source}"
     )]
     EnvironmentVariablesQuery {
@@ -374,6 +364,42 @@ pub(super) fn merge_environment_variable_layers(
 /// merged afterwards and can override these defaults.
 type LinkedServiceVariables = BTreeMap<String, Vec<HashMap<String, String>>>;
 
+/// The project's variables a container in `environment` receives, still
+/// encrypted, by key. Deploys, scheduled jobs, promotions and rollbacks all
+/// select through here, with the precedence the service-template upgrade path
+/// uses: an environment-scoped row overrides an unlinked project-wide one, and
+/// the newest ID wins within a scope. Both the junction-table model and the
+/// older direct environment column remain deployable.
+pub(super) async fn load_effective_environment_variables(
+    db: &DatabaseConnection,
+    project_id: i32,
+    environment: &environments::Model,
+) -> Result<BTreeMap<String, env_vars::Model>, DeploymentEnvResolutionError> {
+    // One query, so a variable is never seen without its links: one deleted
+    // or moved between two reads would look project-wide.
+    let (variables, links): (Vec<_>, Vec<_>) = env_vars::Entity::find()
+        .filter(env_vars::Column::ProjectId.eq(project_id))
+        .find_with_related(env_var_environments::Entity)
+        .all(db)
+        .await
+        .map_err(
+            |source| DeploymentEnvResolutionError::EnvironmentVariablesQuery {
+                project_id,
+                environment_id: environment.id,
+                source,
+            },
+        )?
+        .into_iter()
+        .unzip();
+    let links = links.into_iter().flatten().collect::<Vec<_>>();
+    Ok(select_effective_environment_variables(
+        variables,
+        &links,
+        environment.id,
+        environment.is_preview,
+    ))
+}
+
 pub(super) fn select_effective_environment_variables(
     variables: Vec<env_vars::Model>,
     links: &[env_var_environments::Model],
@@ -637,47 +663,9 @@ impl DeploymentEnvResolver {
         // Can be overridden by user-defined environment variables
         env_vars_map.insert("HOST".to_string(), "0.0.0.0".to_string());
 
-        // 1. Resolve project variables with the same precedence used by the
-        // service-template upgrade path: an environment-scoped row overrides
-        // an unlinked global row, and the newest ID wins within a scope. Both
-        // the current junction-table model and the legacy direct environment
-        // column remain deployable.
-        let env_vars_list = env_vars::Entity::find()
-            .filter(env_vars::Column::ProjectId.eq(project.id))
-            .all(self.db.as_ref())
-            .await
-            .map_err(
-                |source| DeploymentEnvResolutionError::EnvironmentVariablesQuery {
-                    project_id: project.id,
-                    environment_id: environment.id,
-                    source,
-                },
-            )?;
-        let env_var_ids = env_vars_list
-            .iter()
-            .map(|variable| variable.id)
-            .collect::<Vec<_>>();
-        let variable_links = if env_var_ids.is_empty() {
-            Vec::new()
-        } else {
-            env_var_environments::Entity::find()
-                .filter(env_var_environments::Column::EnvVarId.is_in(env_var_ids))
-                .all(self.db.as_ref())
-                .await
-                .map_err(|source| {
-                    DeploymentEnvResolutionError::EnvironmentVariableBindingsQuery {
-                        project_id: project.id,
-                        environment_id: environment.id,
-                        source,
-                    }
-                })?
-        };
-        let effective_variables = select_effective_environment_variables(
-            env_vars_list,
-            &variable_links,
-            environment.id,
-            environment.is_preview,
-        );
+        // 1. The project's own variables for this environment.
+        let effective_variables =
+            load_effective_environment_variables(self.db.as_ref(), project.id, environment).await?;
 
         for env_var in effective_variables.into_values() {
             let value = if env_var.is_encrypted {
@@ -1046,10 +1034,11 @@ mod tests {
     use super::{
         apply_cron_secret, apply_deployment_owned_variables, apply_managed_service_bindings,
         apply_otel_exporter_headers, apply_secrets_manager_layer, cron_secret,
-        insert_deployment_token, merge_environment_variable_layers,
-        merge_managed_service_environment, otel_exporter_headers, otlp_endpoint,
-        select_effective_environment_variables, without_deployment_token,
-        DeploymentEnvResolutionError, InjectedDeploymentToken, CRON_SECRET_ENV,
+        insert_deployment_token, load_effective_environment_variables,
+        merge_environment_variable_layers, merge_managed_service_environment,
+        otel_exporter_headers, otlp_endpoint, select_effective_environment_variables,
+        without_deployment_token, DeploymentEnvResolutionError, InjectedDeploymentToken,
+        CRON_SECRET_ENV,
     };
     use crate::services::deployment_token_service::{
         DeploymentTokenForDeploy, DeploymentTokenServiceError, IssuedDeploymentToken,
@@ -1307,6 +1296,43 @@ mod tests {
         assert_eq!(selected["SHARED"].value, "production");
         assert_eq!(selected["LEGACY_DIRECT"].value, "legacy");
         assert!(!selected.contains_key("PREVIEW_ONLY"));
+    }
+
+    /// Read in two queries, a staging-only secret deleted between them would
+    /// come back without its link, and so look project-wide.
+    #[tokio::test]
+    async fn variables_and_their_links_are_read_in_one_query() {
+        let now = chrono::Utc::now();
+        let staging_secret = temps_entities::env_vars::Model {
+            id: 1,
+            project_id: 7,
+            environment_id: None,
+            key: "STAGING_SECRET".to_string(),
+            value: "secret".to_string(),
+            created_at: now,
+            updated_at: now,
+            include_in_preview: false,
+            is_encrypted: false,
+            is_secret: true,
+            secret_suggestion_dismissed_at: None,
+        };
+        let staging_link = temps_entities::env_var_environments::Model {
+            id: 1,
+            env_var_id: 1,
+            environment_id: 21,
+            created_at: now,
+        };
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![(staging_secret, staging_link)]])
+            .into_connection();
+        let production = crate::test_utils::environment_row(20, 7, "production");
+
+        let selected = load_effective_environment_variables(&db, 7, &production)
+            .await
+            .expect("one query is enough");
+
+        assert!(selected.is_empty(), "{:?}", selected.keys());
+        assert_eq!(db.into_transaction_log().len(), 1);
     }
 
     #[test]

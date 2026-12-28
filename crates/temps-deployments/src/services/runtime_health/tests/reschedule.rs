@@ -337,9 +337,19 @@ fn disconnect(service: &mut RuntimeHealthService) {
     service.embedded = OnceCell::new();
 }
 
-/// As if everything the rows say had happened ten minutes earlier.
+/// As if everything the rows say had happened that much earlier.
+async fn seconds_pass(service: &RuntimeHealthService, seconds: i32) {
+    service.db.execute(sql("UPDATE runtime_health_assignments SET created_at=created_at-t.passed,activated_at=activated_at-t.passed,observed_at=observed_at-t.passed,unknown_since=unknown_since-t.passed,valid_until=valid_until-t.passed,lease_until=lease_until-t.passed FROM (SELECT make_interval(secs=>$1::int) AS passed) t",vec![seconds.into()])).await.unwrap();
+}
+
 async fn ten_minutes_pass(service: &RuntimeHealthService) {
-    service.db.execute_unprepared("UPDATE runtime_health_assignments SET created_at=created_at-interval '10 minutes',activated_at=activated_at-interval '10 minutes',observed_at=observed_at-interval '10 minutes',unknown_since=unknown_since-interval '10 minutes',valid_until=valid_until-interval '10 minutes',lease_until=lease_until-interval '10 minutes'").await.unwrap();
+    seconds_pass(service, 600).await;
+}
+
+/// A round that has the container in it.
+async fn round(service: &RuntimeHealthService) {
+    make_due(service).await;
+    service.reconcile().await.unwrap();
 }
 
 /// The queued alarm events, and whether monitoring counts as lost.
@@ -400,6 +410,328 @@ async fn a_long_pause_before_the_first_grant_is_not_lost_monitoring(
     set_paused(&service, true).await;
     service.reconcile().await?;
     assert!(schedule(&service).await.parked);
+    Ok(())
+}
+
+/// Puts the environment to sleep, until the reconciler has nothing left to do
+/// for it, and for ten minutes more.
+async fn sleep_long(service: &RuntimeHealthService) {
+    set_sleeping(service, true).await;
+    service.reconcile().await.unwrap();
+    assert!(schedule(service).await.parked);
+    ten_minutes_pass(service).await;
+}
+
+/// Wakes the environment up. Its first round comes from the wake-up itself.
+async fn wake(service: &RuntimeHealthService) {
+    set_sleeping(service, false).await;
+    assert!(schedule(service).await.due);
+    service.reconcile().await.unwrap();
+}
+
+fn fired(events: &[&str]) -> (Vec<String>, bool) {
+    let lost = events.last() == Some(&"fire_lost");
+    (events.iter().map(|event| event.to_string()).collect(), lost)
+}
+
+#[tokio::test]
+async fn a_long_sleep_is_not_lost_monitoring_when_the_node_answers(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(monitored) = monitored().await? else {
+        return Ok(());
+    };
+    let (service, host) = (&monitored.service, &monitored.host);
+    monitored.go_on.send(())?;
+    for _ in 0..3 {
+        sleep_long(service).await;
+        wake(service).await;
+        assert!(schedule(service).await.leased);
+        assert_eq!(lost_monitoring(service).await, fired(&[]));
+        // The whole usual time to report, from the wake-up on.
+        seconds_pass(service, 110).await;
+        round(service).await;
+        assert_eq!(lost_monitoring(service).await, fired(&[]));
+        let samples = count(service, "runtime_health_samples").await;
+        host.run_due().await;
+        round(service).await;
+        assert_eq!(count(service, "runtime_health_samples").await, samples + 1);
+        assert_eq!(lost_monitoring(service).await, fired(&[]));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_node_silent_after_a_wake_up_is_lost_after_the_usual_time(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(mut monitored) = monitored().await? else {
+        return Ok(());
+    };
+    monitored.go_on.send(())?;
+    let service = &mut monitored.service;
+    sleep_long(service).await;
+    disconnect(service);
+    wake(service).await;
+    seconds_pass(service, 110).await;
+    round(service).await;
+    assert_eq!(lost_monitoring(service).await, fired(&[]));
+    seconds_pass(service, 15).await;
+    round(service).await;
+    assert_eq!(lost_monitoring(service).await, fired(&["fire_lost"]));
+    Ok(())
+}
+
+/// Each time awake is shorter than the time after which monitoring is lost.
+#[tokio::test]
+async fn short_times_awake_do_not_hide_a_silent_node() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(mut monitored) = monitored().await? else {
+        return Ok(());
+    };
+    monitored.go_on.send(())?;
+    let service = &mut monitored.service;
+    sleep_long(service).await;
+    disconnect(service);
+    wake(service).await;
+    seconds_pass(service, 70).await;
+    round(service).await;
+    assert_eq!(lost_monitoring(service).await, fired(&[]));
+
+    sleep_long(service).await;
+    wake(service).await;
+    seconds_pass(service, 50).await;
+    round(service).await;
+    assert_eq!(lost_monitoring(service).await, fired(&[]));
+    seconds_pass(service, 20).await;
+    round(service).await;
+    assert_eq!(lost_monitoring(service).await, fired(&["fire_lost"]));
+    Ok(())
+}
+
+/// The same without any lease: the node was silent since the deployment.
+#[tokio::test]
+async fn silence_since_the_deployment_counts_after_a_wake_up(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some((_database, service)) = saved().await? else {
+        return Ok(());
+    };
+    service.reconcile().await?;
+    seconds_pass(&service, 90).await;
+    round(&service).await;
+    assert_eq!(lost_monitoring(&service).await, fired(&[]));
+
+    sleep_long(&service).await;
+    wake(&service).await;
+    seconds_pass(&service, 50).await;
+    round(&service).await;
+    assert_eq!(lost_monitoring(&service).await, fired(&[]));
+    seconds_pass(&service, 20).await;
+    round(&service).await;
+    assert_eq!(lost_monitoring(&service).await, fired(&["fire_lost"]));
+    Ok(())
+}
+
+/// Monitoring had been lost for ten seconds when the environment went to sleep,
+/// and the node is not reached until its lease has ended. That time asleep is
+/// not lost monitoring. The node may have refused a grant before, which takes
+/// its right to report and leaves the lease.
+#[tokio::test]
+async fn time_asleep_under_a_running_lease_does_not_count_after_a_wake_up(
+) -> Result<(), Box<dyn std::error::Error>> {
+    for loss in [
+        "reason='runtime_unavailable'",
+        "reason='authorization_failed',execution_owner=NULL",
+    ] {
+        let Some(mut monitored) = monitored().await? else {
+            return Ok(());
+        };
+        monitored.go_on.send(())?;
+        let service = &mut monitored.service;
+        service.db.execute_unprepared(&format!("UPDATE runtime_health_assignments SET state='unknown',unknown_since=clock_timestamp()-interval '10 seconds',{loss}")).await?;
+        disconnect(service);
+        set_sleeping(service, true).await;
+        service.reconcile().await?;
+        assert!(!schedule(service).await.parked);
+        for _ in 0..2 {
+            seconds_pass(service, 70).await;
+            round(service).await;
+        }
+        assert!(schedule(service).await.parked);
+
+        wake(service).await;
+        seconds_pass(service, 100).await;
+        round(service).await;
+        assert_eq!(lost_monitoring(service).await, fired(&[]), "{loss}");
+        seconds_pass(service, 15).await;
+        round(service).await;
+        assert_eq!(lost_monitoring(service).await, fired(&["fire_lost"]));
+    }
+    Ok(())
+}
+
+/// A node that hangs: its round is cut off after the lease was recorded and
+/// before the node accepted it.
+#[tokio::test]
+async fn a_lease_the_node_never_accepted_does_not_hide_its_silence(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(mut monitored) = monitored().await? else {
+        return Ok(());
+    };
+    monitored.go_on.send(())?;
+    let service = &mut monitored.service;
+    disconnect(service);
+    for (awake, events) in [(70, vec![]), (50, vec![]), (70, vec!["fire_lost"])] {
+        set_sleeping(service, true).await;
+        service.reconcile().await?;
+        ten_minutes_pass(service).await;
+        round(service).await;
+        assert!(schedule(service).await.parked);
+        wake(service).await;
+        service.db.execute(sql("UPDATE runtime_health_assignments SET execution_owner='{}',session=$1,lease_until=clock_timestamp()+interval '2 minutes'",vec![Uuid::new_v4().into()])).await?;
+        seconds_pass(service, awake).await;
+        round(service).await;
+        assert_eq!(lost_monitoring(service).await, fired(&events));
+    }
+    Ok(())
+}
+
+/// Accepts no container.
+struct Refusing;
+
+#[async_trait::async_trait]
+impl RuntimeInspector for Refusing {
+    fn claim(&self, _assignment: &Assignment) -> Result<Box<dyn ProbePermit>, InspectFailure> {
+        Err(InspectFailure::Unauthorized)
+    }
+    async fn inspect(&self, _assignment: &Assignment) -> Result<RuntimeSnapshot, InspectFailure> {
+        Err(InspectFailure::Unauthorized)
+    }
+}
+
+/// The node answers, and refuses every grant. That was reported before the
+/// sleep and is again, 60 seconds after the wake-up.
+#[tokio::test]
+async fn a_node_that_refuses_every_grant_is_reported_again_after_a_wake_up(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some((_database, service)) = saved().await? else {
+        return Ok(());
+    };
+    let directory = tempfile::tempdir()?;
+    let host = Arc::new(ProbeHost::open(
+        ExecutionOwner::Embedded(Uuid::new_v4()),
+        directory.path().join("journal"),
+        Arc::new(Refusing),
+    )?);
+    assert!(service.embedded.set(host).is_ok());
+    round(&service).await;
+    seconds_pass(&service, 125).await;
+    round(&service).await;
+    assert_eq!(lost_monitoring(&service).await, fired(&["fire_lost"]));
+
+    sleep_long(&service).await;
+    wake(&service).await;
+    seconds_pass(&service, 50).await;
+    round(&service).await;
+    let resolved = fired(&["fire_lost", "resolve_lost"]);
+    assert_eq!(lost_monitoring(&service).await, resolved);
+    seconds_pass(&service, 15).await;
+    round(&service).await;
+    let again = fired(&["fire_lost", "resolve_lost", "fire_lost"]);
+    assert_eq!(lost_monitoring(&service).await, again);
+    Ok(())
+}
+
+/// The outage was reported before the sleep, which resolves the alarm. The
+/// wake-up does not fire it again before the node had a chance to answer.
+#[tokio::test]
+async fn a_node_that_answers_again_after_the_sleep_is_not_reported_as_lost(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(mut monitored) = monitored().await? else {
+        return Ok(());
+    };
+    monitored.go_on.send(())?;
+    let service = &mut monitored.service;
+    disconnect(service);
+    ten_minutes_pass(service).await;
+    round(service).await;
+    assert_eq!(lost_monitoring(service).await, fired(&["fire_lost"]));
+    sleep_long(service).await;
+    let resolved = fired(&["fire_lost", "resolve_lost"]);
+    assert_eq!(lost_monitoring(service).await, resolved);
+
+    // It does not answer in the first rounds, and then it does.
+    wake(service).await;
+    seconds_pass(service, 30).await;
+    round(service).await;
+    assert_eq!(lost_monitoring(service).await, resolved);
+    assert!(service.embedded.set(monitored.host.clone()).is_ok());
+    round(service).await;
+    monitored.host.run_due().await;
+    round(service).await;
+    assert!(schedule(service).await.leased);
+    seconds_pass(service, 80).await;
+    round(service).await;
+    assert_eq!(lost_monitoring(service).await, resolved);
+    Ok(())
+}
+
+/// The environment wakes up between the round that read it as asleep and the
+/// alarms of that same round.
+#[tokio::test]
+async fn a_wake_up_during_a_round_is_not_lost_monitoring() -> Result<(), Box<dyn std::error::Error>>
+{
+    let Some(monitored) = monitored().await? else {
+        return Ok(());
+    };
+    let service = &monitored.service;
+    monitored.go_on.send(())?;
+    sleep_long(service).await;
+    make_due(service).await;
+    let (term, rows) = due(service).await;
+    assert!(!rows[0].monitoring);
+    set_sleeping(service, false).await;
+    service.process_node(None, rows, term).await?;
+    assert_eq!(lost_monitoring(service).await, fired(&[]));
+    assert_monitored_again(service).await;
+    assert_eq!(lost_monitoring(service).await, fired(&[]));
+    Ok(())
+}
+
+/// A sleep the node was not yet told about leaves its lease running.
+#[tokio::test]
+async fn a_short_sleep_keeps_the_lease_the_node_still_holds(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(mut monitored) = monitored().await? else {
+        return Ok(());
+    };
+    monitored.go_on.send(())?;
+    let service = &mut monitored.service;
+    disconnect(service);
+    set_sleeping(service, true).await;
+    service.reconcile().await?;
+    let before = only_row(service).await;
+    wake(service).await;
+    let after = only_row(service).await;
+    assert_eq!(after["lease_until"], before["lease_until"]);
+    assert_eq!(after["session"], before["session"]);
+    assert_eq!(lost_monitoring(service).await, fired(&[]));
+    Ok(())
+}
+
+async fn only_row(service: &RuntimeHealthService) -> serde_json::Value {
+    stored(service, placement(service).await.id).await
+}
+
+#[tokio::test]
+async fn an_outage_without_any_sleep_is_lost_monitoring() -> Result<(), Box<dyn std::error::Error>>
+{
+    let Some(mut monitored) = monitored().await? else {
+        return Ok(());
+    };
+    monitored.go_on.send(())?;
+    let service = &mut monitored.service;
+    disconnect(service);
+    ten_minutes_pass(service).await;
+    round(service).await;
+    assert_eq!(lost_monitoring(service).await, fired(&["fire_lost"]));
     Ok(())
 }
 
@@ -724,6 +1056,7 @@ fn failing(database: MockDatabase) -> (RuntimeHealthService, Vec<Placement>) {
         lease_until: None,
         current: true,
         monitoring: false,
+        reason: INACTIVE.into(),
         epoch: 1,
         terminal: false,
         accounting_due: false,
