@@ -125,6 +125,7 @@ export interface InjectedTokenState {
   is_active: boolean
   environment_id?: number | null
   expires_at?: string | null
+  unreadable?: boolean
 }
 
 /** Whether the token's expiry has passed (a revoked token's has). */
@@ -167,6 +168,9 @@ export function injectedTokenNote(
   }
   if (!token.is_active) {
     return 'Temps injects no TEMPS_API_TOKEN into deploys while this is inactive'
+  }
+  if (token.unreadable) {
+    return 'Stored with another encryption key: deploys get no TEMPS_API_TOKEN until one of them replaces it'
   }
   return 'Injected into deploys as TEMPS_API_TOKEN'
 }
@@ -217,6 +221,9 @@ export function injectedTokenTitle(
   tokens: readonly InjectedTokenState[] = [],
   listComplete = true
 ): string {
+  if (token.unreadable) {
+    return 'The token still works for running deployments. Once the encryption key of this installation is settled, the next deploy replaces it. Until then deploys get no TEMPS_API_TOKEN from Temps.'
+  }
   const fallback = hasProjectWideFallback(token, tokens, listComplete)
   const afterDelete =
     fallback === null

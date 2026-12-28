@@ -14,6 +14,7 @@ homepage.workspace = true
 [dependencies]
 jsonwebtoken = { workspace = true }
 temps-auth = { path = "../temps-auth" }
+temps-config = { path = "../temps-config" }
 temps-core = { path = "../temps-core" }
 temps-database = { path = "../temps-database" }
 temps-deployer = { path = "../temps-deployer" }

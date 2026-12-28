@@ -95,6 +95,18 @@ test('says which token deploys inject, and that an inactive or expired one stops
   }
 })
 
+test('says that deploys get no token while Temps cannot read the stored one', () => {
+  const token = { auto_injected: true, is_active: true, unreadable: true }
+  expect(injectedTokenNote(token)).toBe(
+    'Stored with another encryption key: deploys get no TEMPS_API_TOKEN until one of them replaces it'
+  )
+  expect(injectedTokenTitle(token)).toContain('the next deploy replaces it')
+  // Its owner stopped it: that is why deploys get none.
+  expect(injectedTokenNote({ ...token, is_active: false })).toContain(
+    'while this is inactive'
+  )
+})
+
 test('says what deleting the injected token leads to on the next deploy', () => {
   const projectWide = {
     auto_injected: true,

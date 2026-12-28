@@ -28,6 +28,7 @@ use tracing::{debug, info};
 use super::credential_delivery::SecretVariables;
 use super::deployment_token_service::{
     DeploymentTokenForDeploy, DeploymentTokenService, DeploymentTokenServiceError,
+    WithheldDeploymentTokenReason,
 };
 use super::managed_environment_variables::{public_sentry_dsn_var, public_sentry_tunnel_var};
 use super::workflow_planner::SecretsResolverSlot;
@@ -217,7 +218,23 @@ pub(super) struct InjectedDeploymentToken {
     /// Whether `TEMPS_API_TOKEN` may default `SENTRY_AUTH_TOKEN`: source-map
     /// uploads require full access.
     pub uploads_source_maps: bool,
+    /// Why Temps gives the deployment no token although its project did not ask
+    /// for that. For the deployment's log.
+    pub notice: Option<&'static str>,
 }
+
+/// For the log of a deployment whose injected token cannot be read.
+pub(super) const UNREADABLE_TOKEN_NOTICE: &str =
+    "Temps gives this deployment no TEMPS_API_TOKEN: the project's token was stored with another \
+     encryption key than this server's, and it is not clear which of them is the right one. An \
+     instance administrator settles that in the notice at the top of the console. Deploy again \
+     after that: Temps then uses the token, or makes a new one";
+
+/// For the log of a deployment for which no token was made.
+pub(super) const REFUSED_TOKEN_NOTICE: &str =
+    "Temps gives this deployment no TEMPS_API_TOKEN: this server's encryption key does not fit the \
+     secrets that are stored, so a token made now could not be read later. An instance \
+     administrator settles that in the notice at the top of the console. Deploy again after that";
 
 /// What the rest of the plan may use when Temps injects no deployment token
 /// (it was withheld, could not be provided, or the API address could not be
@@ -229,6 +246,28 @@ pub(super) fn without_deployment_token(
     InjectedDeploymentToken {
         otel_token: env_vars.get("TEMPS_API_TOKEN").cloned(),
         uploads_source_maps: false,
+        notice: None,
+    }
+}
+
+/// Say `notices` in the log of a deployment. The deployment goes on without that.
+pub(super) async fn log_notices(
+    logs: &temps_deployment_logs::LogService,
+    log_id: &str,
+    notices: impl IntoIterator<Item = &'static str>,
+) {
+    for notice in notices {
+        if let Err(error) = logs.log_warning(log_id, notice).await {
+            tracing::warn!(log_id, %error, notice, "Could not write to the deployment's log");
+        }
+    }
+}
+
+/// `injected` with `notice`, unless the project set a token of its own.
+fn with_notice(injected: InjectedDeploymentToken, notice: &'static str) -> InjectedDeploymentToken {
+    InjectedDeploymentToken {
+        notice: injected.otel_token.is_none().then_some(notice),
+        ..injected
     }
 }
 
@@ -279,7 +318,21 @@ pub(super) fn insert_deployment_token(
             InjectedDeploymentToken {
                 uploads_source_maps: issued.can_upload_source_maps,
                 otel_token: issued.can_write_telemetry.then_some(issued.token),
+                notice: None,
             }
+        }
+        Ok(DeploymentTokenForDeploy::Withheld {
+            token_id,
+            reason: reason @ WithheldDeploymentTokenReason::Unreadable,
+        }) => {
+            tracing::warn!(
+                project_id,
+                environment_id,
+                token_id,
+                %reason,
+                "The project's deployment token is not injected because {reason}"
+            );
+            with_notice(project_token(), UNREADABLE_TOKEN_NOTICE)
         }
         Ok(DeploymentTokenForDeploy::Withheld { token_id, reason }) => {
             info!(
@@ -301,7 +354,11 @@ pub(super) fn insert_deployment_token(
                 "Failed to get or create the deployment token; TEMPS_API_TOKEN will NOT \
                  be included"
             );
-            project_token()
+            if error.is_refused_by_key() {
+                with_notice(project_token(), REFUSED_TOKEN_NOTICE)
+            } else {
+                project_token()
+            }
         }
     }
 }
@@ -561,6 +618,8 @@ pub struct ResolvedVariables {
     pub values: HashMap<String, String>,
     /// Which of them were marked secret.
     pub secrets: SecretVariables,
+    /// What the deployment's log says about its Temps API token.
+    pub token_notice: Option<&'static str>,
 }
 
 /// The variable a deployed app compares a cron call's `Authorization`
@@ -946,7 +1005,7 @@ impl DeploymentEnvResolver {
 
         // The external URL, or the internal URL when the external one is unset
         // or names the machine itself and would point the container at itself.
-        let otel_token = match self.config_service.workload_api_base_url().await {
+        let injected = match self.config_service.workload_api_base_url().await {
             Ok(base_url) => {
                 // Set the API URL - this is always available
                 env_vars_map.insert("TEMPS_API_URL".to_string(), format!("{}/api", base_url));
@@ -960,7 +1019,6 @@ impl DeploymentEnvResolver {
                     )
                     .await;
                 insert_deployment_token(&mut env_vars_map, outcome, project.id, environment.id)
-                    .otel_token
             }
             Err(e) => {
                 // Warn about external URL failure but don't fail the deployment
@@ -969,7 +1027,7 @@ impl DeploymentEnvResolver {
                     TEMPS_API_URL and TEMPS_API_TOKEN environment variables will NOT be included.",
                     e
                 );
-                without_deployment_token(&env_vars_map).otel_token
+                without_deployment_token(&env_vars_map)
             }
         };
 
@@ -993,7 +1051,7 @@ impl DeploymentEnvResolver {
             apply_otel_exporter_headers(
                 &mut env_vars_map,
                 &mut secrets,
-                otel_token.as_deref(),
+                injected.otel_token.as_deref(),
                 &project.slug,
             );
 
@@ -1029,6 +1087,7 @@ impl DeploymentEnvResolver {
         Ok(ResolvedVariables {
             values: env_vars_map,
             secrets,
+            token_notice: injected.notice,
         })
     }
 }
@@ -1050,12 +1109,13 @@ mod tests {
         merge_managed_service_environment, otel_exporter_headers, otlp_endpoint,
         select_effective_environment_variables, without_deployment_token,
         DeploymentEnvResolutionError, InjectedDeploymentToken, CRON_SECRET_ENV,
+        REFUSED_TOKEN_NOTICE, UNREADABLE_TOKEN_NOTICE,
     };
     use crate::services::deployment_token_service::{
         DeploymentTokenForDeploy, DeploymentTokenServiceError, IssuedDeploymentToken,
         WithheldDeploymentTokenReason,
     };
-    use temps_core::EncryptionService;
+    use temps_core::{EncryptionError, EncryptionService};
 
     fn issued(can_write_telemetry: bool, can_upload_source_maps: bool) -> DeploymentTokenForDeploy {
         DeploymentTokenForDeploy::Issued(IssuedDeploymentToken {
@@ -1134,6 +1194,42 @@ mod tests {
             );
             assert!(env.is_empty(), "{env:?}");
         }
+    }
+
+    /// The deployment's log says why there is no token when nobody asked for that:
+    /// the encryption key does not fit. A token of the project's own is no gap.
+    #[test]
+    fn a_token_missing_for_the_encryption_key_is_said_in_the_deployments_log() {
+        let unreadable = || {
+            Ok(DeploymentTokenForDeploy::Withheld {
+                token_id: 3,
+                reason: WithheldDeploymentTokenReason::Unreadable,
+            })
+        };
+        let refused = |source| {
+            Err(DeploymentTokenServiceError::NotStored {
+                project_id: 1,
+                source,
+            })
+        };
+        let notice = |outcome| {
+            let mut env = HashMap::new();
+            let injected = insert_deployment_token(&mut env, outcome, 1, 2);
+            assert!(env.is_empty(), "{env:?}");
+            injected.notice
+        };
+        assert_eq!(notice(unreadable()), Some(UNREADABLE_TOKEN_NOTICE));
+        for source in [
+            EncryptionError::KeyDoesNotFit,
+            EncryptionError::AnotherKeyIsOnRecord,
+        ] {
+            assert_eq!(notice(refused(source)), Some(REFUSED_TOKEN_NOTICE));
+        }
+
+        let mut env = HashMap::from([("TEMPS_API_TOKEN".to_string(), "dt_own".to_string())]);
+        let injected = insert_deployment_token(&mut env, unreadable(), 1, 2);
+        assert_eq!(injected.notice, None);
+        assert_eq!(injected.otel_token.as_deref(), Some("dt_own"));
     }
 
     /// When the API address cannot be read, no token is injected, and a

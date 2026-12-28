@@ -23,6 +23,8 @@ interface DeploymentToken {
   last_used_at: string | null
   created_at: string
   created_by: number | null
+  /** Missing from a server of an earlier version. */
+  unreadable?: boolean
 }
 
 interface CreateDeploymentTokenResponse {
@@ -104,6 +106,14 @@ async function makeRequest<T>(
   }
 
   return response.json() as Promise<T>
+}
+
+/** The status of a token in the list. */
+export function tokenStatus(
+  token: Pick<DeploymentToken, 'is_active' | 'unreadable'>
+): 'active' | 'inactive' | 'unreadable' {
+  if (!token.is_active) return 'inactive'
+  return token.unreadable ? 'unreadable' : 'active'
 }
 
 /** Days-from-now -> ISO expiry, or null if the input isn't a positive integer. */
@@ -234,13 +244,18 @@ async function listTokensAction(options: ListOptions): Promise<void> {
     { header: 'ID', key: 'id', width: 6 },
     { header: 'Name', key: 'name', color: (v) => colors.bold(v) },
     { header: 'Prefix', key: 'token_prefix' },
-    { header: 'Status', accessor: (t) => t.is_active ? 'active' : 'inactive', color: (v) => statusBadge(v === 'active' ? 'active' : 'inactive') },
+    { header: 'Status', accessor: tokenStatus, color: (v) => v === 'unreadable' ? colors.warning(v) : statusBadge(v) },
     { header: 'Permissions', accessor: (t) => t.permissions?.join(', ') || '*' },
     { header: 'Last Used', accessor: (t) => t.last_used_at ? new Date(t.last_used_at).toLocaleDateString() : 'Never' },
     { header: 'Expires', accessor: (t) => t.expires_at ? new Date(t.expires_at).toLocaleDateString() : 'Never' },
   ]
 
   printTable(tokensList, columns, { style: 'minimal' })
+  if (tokensList.some((token) => tokenStatus(token) === 'unreadable')) {
+    warning(
+      'An unreadable token was stored with another encryption key. It still works for running deployments. Once the encryption key of this installation is settled, the next deploy replaces it.'
+    )
+  }
   newline()
 }
 

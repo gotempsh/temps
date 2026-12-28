@@ -915,6 +915,7 @@ impl WorkflowPlanner {
         // or names the machine itself and would point the container at itself.
         let otel_token;
         let mut token_uploads_source_maps = false;
+        let mut token_notice = None;
         match self.config_service.workload_api_base_url().await {
             Ok(base_url) => {
                 // Set the API URL - this is always available
@@ -965,6 +966,7 @@ impl WorkflowPlanner {
                 };
                 otel_token = injected.otel_token;
                 token_uploads_source_maps = injected.uploads_source_maps;
+                token_notice = injected.notice;
             }
             Err(e) => {
                 // Warn about external URL failure but don't fail the deployment
@@ -1040,6 +1042,7 @@ impl WorkflowPlanner {
             public: public_values,
             secrets,
             token_uploads_source_maps,
+            token_notice,
         })
     }
 
@@ -1453,8 +1456,9 @@ impl WorkflowPlanner {
         }
 
         // Determine jobs based on project configuration and deployment
+        let mut notices = Vec::new();
         let job_definitions = self
-            .plan_jobs_for_project(&project, &environment, &deployment)
+            .plan_jobs_for_project(&project, &environment, &deployment, &mut notices)
             .await?;
 
         // Every way of deploying ends here, so a source that is not accepted
@@ -1529,6 +1533,10 @@ impl WorkflowPlanner {
             let created_job = job_record.insert(self.db.as_ref()).await?;
             debug!("Created job: {} ({})", created_job.name, created_job.job_id);
             created_jobs.push(created_job);
+        }
+
+        if let Some(first) = created_jobs.first() {
+            super::env_resolver::log_notices(&self.log_service, &first.log_id, notices).await;
         }
 
         info!(
@@ -1712,11 +1720,14 @@ impl WorkflowPlanner {
     /// - DockerImage: PullExternalImageJob -> DeployImageJob
     /// - StaticFiles: DeployStaticBundleJob
     /// - Manual: Determined at runtime based on deployment metadata
+    ///
+    /// `notices` gets what the deployment's log has to say about the plan.
     async fn plan_jobs_for_project(
         &self,
         project: &projects::Model,
         environment: &environments::Model,
         deployment: &deployments::Model,
+        notices: &mut Vec<&'static str>,
     ) -> anyhow::Result<Vec<JobDefinition>> {
         use temps_entities::source_type::SourceType;
 
@@ -1742,6 +1753,7 @@ impl WorkflowPlanner {
             public: mut public_values,
             secrets: secret_variables,
             token_uploads_source_maps,
+            token_notice,
         } = self
             .gather_environment_variables(
                 project,
@@ -1750,6 +1762,7 @@ impl WorkflowPlanner {
                 DeploymentTokenAccess::MintIfMissing,
             )
             .await?;
+        notices.extend(token_notice);
 
         // This is a platform-owned build argument, not a tenant runtime
         // variable. Drop any user-controlled value before planning so it
@@ -3765,6 +3778,58 @@ mod tests {
                 .contains(&format!("deployment-{}", deployment.id)));
         }
 
+        Ok(())
+    }
+
+    /// Without a token the app cannot reach the API: its deployment's log says so,
+    /// and none is stored that the right key could not read.
+    #[tokio::test]
+    async fn a_deployment_says_that_it_gets_no_token_while_the_key_does_not_fit(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let test_db = TestDatabase::with_migrations().await?;
+        let db = test_db.connection_arc();
+        let logs = tempfile::tempdir()?;
+        let log_service = Arc::new(LogService::new(logs.path().to_path_buf()));
+        let encryption = create_test_encryption_service();
+        let planner = WorkflowPlanner::new(
+            db.clone(),
+            log_service.clone(),
+            create_test_external_service_manager(db.clone()),
+            create_test_config_service(db.clone()),
+            create_test_dsn_service(db.clone()),
+            encryption.clone(),
+        );
+        let (_project, _environment, deployment) =
+            create_test_project(db.as_ref(), Preset::NextJs).await?;
+        let caller = temps_core::docker_socket_grant::DeployCaller::Platform;
+        encryption.set_saves(temps_core::saves::Saves::OnlyMadeByTemps);
+
+        let jobs = planner
+            .create_deployment_jobs(deployment.id, caller)
+            .await?;
+
+        let said = log_service.get_structured_logs(&jobs[0].log_id).await?;
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(
+            said[0].message,
+            super::super::env_resolver::REFUSED_TOKEN_NOTICE
+        );
+        let tokens = temps_entities::deployment_tokens::Entity::find();
+        assert!(tokens.one(db.as_ref()).await?.is_none());
+
+        // Once the key fits, the next deployment has its token and says nothing.
+        encryption.set_saves(temps_core::saves::Saves::OnRecord);
+        deployment_jobs::Entity::delete_many()
+            .exec(db.as_ref())
+            .await?;
+        std::fs::remove_file(logs.path().join(&jobs[0].log_id))?;
+        let jobs = planner
+            .create_deployment_jobs(deployment.id, caller)
+            .await?;
+        let said = log_service.get_structured_logs(&jobs[0].log_id).await?;
+        assert!(said.is_empty(), "{said:?}");
+        let tokens = temps_entities::deployment_tokens::Entity::find();
+        assert!(tokens.one(db.as_ref()).await?.is_some());
         Ok(())
     }
 

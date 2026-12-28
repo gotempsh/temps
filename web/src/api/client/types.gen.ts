@@ -14715,6 +14715,15 @@ export type DeploymentTokenResponse = {
     project_id: number;
     token_prefix: string;
     /**
+     * Temps should inject this token into deployments, but cannot read its
+     * stored value: it was stored with another encryption key than this
+     * server's. The token itself still works for whoever has it. A deploy
+     * replaces it with a new one once Temps knows that no other key reads it.
+     * Until then deployments get no `TEMPS_API_TOKEN` from Temps. Set in the
+     * list of tokens only.
+     */
+    unreadable?: boolean;
+    /**
      * Somebody made this token, it works, and it was not used for the
      * `unused_warning_days` of `GET /api-keys/limits`. One never used
      * counts from when its secret was made: its last rotation, else its

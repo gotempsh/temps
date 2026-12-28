@@ -67,6 +67,14 @@ pub struct DeploymentTokenResponse {
     /// most one token per project and environment (or project-wide) carries
     /// it.
     pub auto_injected: bool,
+    /// Temps should inject this token into deployments, but cannot read its
+    /// stored value: it was stored with another encryption key than this
+    /// server's. The token itself still works for whoever has it. A deploy
+    /// replaces it with a new one once Temps knows that no other key reads it.
+    /// Until then deployments get no `TEMPS_API_TOKEN` from Temps. Set in the
+    /// list of tokens only.
+    #[serde(default)]
+    pub unreadable: bool,
     /// Somebody made this token, it works, and it was not used for the
     /// `unused_warning_days` of `GET /api-keys/limits`. One never used
     /// counts from when its secret was made: its last rotation, else its
@@ -83,7 +91,14 @@ impl DeploymentTokenResponse {
         model: DeploymentTokenModel,
         limits: Option<&CredentialLimits>,
         now: UtcDateTime,
+        encryption: &EncryptionService,
     ) -> Self {
+        // Only the injected one is ever read again.
+        let unreadable = model.auto_injected
+            && model
+                .encrypted_token
+                .as_deref()
+                .is_some_and(|stored| encryption.decrypt_string(stored).is_err());
         let unused = limits.is_some_and(|limits| {
             let works = model.is_active && model.expires_at.is_none_or(|at| at > now);
             let since = model
@@ -94,6 +109,7 @@ impl DeploymentTokenResponse {
         });
         Self {
             unused,
+            unreadable,
             ..Self::from(model)
         }
     }
@@ -117,6 +133,7 @@ impl From<DeploymentTokenModel> for DeploymentTokenResponse {
             created_at: model.created_at,
             created_by: model.created_by,
             auto_injected: model.auto_injected,
+            unreadable: false,
             unused: false,
         }
     }
@@ -276,6 +293,12 @@ pub enum DeploymentTokenServiceError {
     #[error("Internal server error: {0}")]
     InternalServerError(String),
 
+    #[error("the API token of project {project_id} was not stored: {source}")]
+    NotStored {
+        project_id: i32,
+        source: temps_core::EncryptionError,
+    },
+
     #[error("Project {project_id} not found")]
     ProjectNotFound { project_id: i32 },
 
@@ -360,7 +383,22 @@ pub enum DeploymentTokenServiceError {
     },
 }
 
+/// Whether nothing was encrypted because the encryption key does not fit.
+fn refused_by_key(error: &temps_core::EncryptionError) -> bool {
+    matches!(
+        error,
+        temps_core::EncryptionError::KeyDoesNotFit
+            | temps_core::EncryptionError::AnotherKeyIsOnRecord
+    )
+}
+
 impl DeploymentTokenServiceError {
+    /// Whether no token was made because this server's encryption key does not
+    /// fit the installation.
+    pub fn is_refused_by_key(&self) -> bool {
+        matches!(self, Self::NotStored { source, .. } if refused_by_key(source))
+    }
+
     pub fn to_problem(&self) -> Problem {
         match self {
             DeploymentTokenServiceError::DatabaseError(e) => {
@@ -405,6 +443,19 @@ impl DeploymentTokenServiceError {
                     .title("Internal Server Error")
                     .detail(msg.clone())
                     .value("error_code", "INTERNAL_SERVER_ERROR")
+                    .build()
+            }
+            DeploymentTokenServiceError::NotStored { source, .. } => {
+                let (status, title) = if refused_by_key(source) {
+                    (StatusCode::CONFLICT, "Encryption Key Does Not Fit")
+                } else {
+                    (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
+                };
+                ErrorBuilder::new(status)
+                    .type_("https://temps.sh/probs/deployment-token-not-stored")
+                    .title(title)
+                    .detail(self.to_string())
+                    .value("error_code", "DEPLOYMENT_TOKEN_NOT_STORED")
                     .build()
             }
             DeploymentTokenServiceError::ProjectNotFound { .. } => {
@@ -671,6 +722,9 @@ pub enum WithheldDeploymentTokenReason {
     Deactivated,
     /// Revoked, or its expiry passed.
     Expired { expires_at: UtcDateTime },
+    /// Its stored value does not open with this server's encryption key, and
+    /// another key may open it.
+    Unreadable,
 }
 
 impl std::fmt::Display for WithheldDeploymentTokenReason {
@@ -680,6 +734,10 @@ impl std::fmt::Display for WithheldDeploymentTokenReason {
             WithheldDeploymentTokenReason::Expired { expires_at } => {
                 write!(f, "it was revoked or expired at {expires_at}")
             }
+            WithheldDeploymentTokenReason::Unreadable => f.write_str(
+                "its stored value cannot be read with this server's encryption key, and it is \
+                 not clear yet whether another key reads it",
+            ),
         }
     }
 }
@@ -700,6 +758,32 @@ fn withheld(token: &DeploymentTokenModel) -> Option<DeploymentTokenForDeploy> {
         }),
         _ => None,
     }
+}
+
+/// `token` withheld because its stored value does not open.
+fn unreadable(
+    token: &DeploymentTokenModel,
+    error: &temps_core::EncryptionError,
+) -> DeploymentTokenForDeploy {
+    warn!(
+        project_id = token.project_id,
+        environment_id = token.environment_id,
+        token_id = token.id,
+        %error,
+        "The stored value of the injected deployment token cannot be read"
+    );
+    DeploymentTokenForDeploy::Withheld {
+        token_id: token.id,
+        reason: WithheldDeploymentTokenReason::Unreadable,
+    }
+}
+
+/// The name an injected token gets when another one takes its place. The id makes
+/// it unique, and the name of a token has a longest length.
+fn replaced_token_name(name: &str, token_id: i32) -> String {
+    let suffix = format!(" (replaced, {token_id})");
+    let kept = TOKEN_NAME_MAX_CHARS - suffix.chars().count();
+    name.chars().take(kept).collect::<String>() + &suffix
 }
 
 pub struct DeploymentTokenService {
@@ -836,17 +920,16 @@ impl DeploymentTokenService {
         let token_hash = self.hash_token(&token);
         let token_prefix = token.chars().take(8).collect::<String>();
 
-        // Encrypt the token for storage (so we can retrieve it for deployments)
-        let encrypted_token = self
-            .encryption_service
-            .made_by_temps()
-            .encrypt_string(&token)
-            .map_err(|e| {
-                DeploymentTokenServiceError::InternalServerError(format!(
-                    "Failed to encrypt token: {}",
-                    e
-                ))
-            })?;
+        let encrypted_token = if user_id.is_some() {
+            self.seal(project_id, &token)?
+        } else {
+            // The token of a run Temps starts: used right away, never read again
+            // and revoked with the run.
+            self.encryption_service
+                .made_by_temps()
+                .encrypt_string(&token)
+                .map_err(|source| DeploymentTokenServiceError::NotStored { project_id, source })?
+        };
 
         let now = Utc::now();
         // Without an expiry the token never expires, where that is allowed.
@@ -927,7 +1010,14 @@ impl DeploymentTokenService {
         let now = Utc::now();
         let tokens = tokens_models
             .into_iter()
-            .map(|model| DeploymentTokenResponse::listed(model, limits.as_ref(), now))
+            .map(|model| {
+                DeploymentTokenResponse::listed(
+                    model,
+                    limits.as_ref(),
+                    now,
+                    &self.encryption_service,
+                )
+            })
             .collect();
 
         Ok(DeploymentTokenListResponse { tokens, total })
@@ -1196,16 +1286,7 @@ impl DeploymentTokenService {
         let new_hash = self.hash_token(&new_token);
         let new_prefix = new_token.chars().take(8).collect::<String>();
 
-        let encrypted_token = self
-            .encryption_service
-            .made_by_temps()
-            .encrypt_string(&new_token)
-            .map_err(|e| {
-                DeploymentTokenServiceError::InternalServerError(format!(
-                    "Failed to encrypt rotated token for deployment token {}: {}",
-                    token_id, e
-                ))
-            })?;
+        let encrypted_token = self.seal(project_id, &new_token)?;
 
         // The new secret of a token someone made gets no longer life than a
         // new token could have, and an expiry where one is required. The old
@@ -1417,15 +1498,10 @@ impl DeploymentTokenService {
         let Some(encrypted_token) = token_model.encrypted_token.as_deref() else {
             return Ok(None);
         };
-        let token = self
-            .encryption_service
-            .decrypt_string(encrypted_token)
-            .map_err(|e| {
-                DeploymentTokenServiceError::InternalServerError(format!(
-                    "Failed to decrypt deployment token {} of project {}: {}",
-                    token_model.id, project_id, e
-                ))
-            })?;
+        let token = match self.encryption_service.decrypt_string(encrypted_token) {
+            Ok(token) => token,
+            Err(error) => return Ok(Some(unreadable(&token_model, &error))),
+        };
         Ok(Some(DeploymentTokenForDeploy::Issued(
             IssuedDeploymentToken {
                 token,
@@ -1488,15 +1564,14 @@ impl DeploymentTokenService {
             let can_upload_source_maps = token_grants_full_access(token_model.permissions.as_ref());
             // Decrypt and return the stored token value
             if let Some(ref encrypted_token) = token_model.encrypted_token {
-                let decrypted_token = self
-                    .encryption_service
-                    .decrypt_string(encrypted_token)
-                    .map_err(|e| {
-                        DeploymentTokenServiceError::InternalServerError(format!(
-                            "Failed to decrypt token: {}",
-                            e
-                        ))
-                    })?;
+                let decrypted_token = match self.encryption_service.decrypt_string(encrypted_token)
+                {
+                    Ok(token) => token,
+                    Err(error) if !self.may_replace(encrypted_token).await? => {
+                        return Ok(unreadable(&token_model, &error));
+                    }
+                    Err(_) => return self.replace_unreadable(token_model).await,
+                };
                 return Ok(DeploymentTokenForDeploy::Issued(IssuedDeploymentToken {
                     token: decrypted_token,
                     token_id,
@@ -1525,17 +1600,7 @@ impl DeploymentTokenService {
         let token_hash = self.hash_token(&token);
         let token_prefix = token.chars().take(8).collect::<String>();
 
-        // Encrypt the token for storage
-        let encrypted_token = self
-            .encryption_service
-            .made_by_temps()
-            .encrypt_string(&token)
-            .map_err(|e| {
-                DeploymentTokenServiceError::InternalServerError(format!(
-                    "Failed to encrypt token: {}",
-                    e
-                ))
-            })?;
+        let encrypted_token = self.seal(project_id, &token)?;
 
         let base_name = if let Some(env_id) = environment_id {
             format!("Auto-generated for environment {}", env_id)
@@ -1586,6 +1651,113 @@ impl DeploymentTokenService {
         }))
     }
 
+    /// `token` as it is stored, for a token that is read again or that somebody
+    /// asked for. Refused while this server's encryption key opens none of the
+    /// secrets people entered: the token could not be read once the right key is
+    /// back.
+    fn seal(&self, project_id: i32, token: &str) -> Result<String, DeploymentTokenServiceError> {
+        self.encryption_service
+            .encrypt_string(token)
+            .map_err(|source| DeploymentTokenServiceError::NotStored { project_id, source })
+    }
+
+    /// Whether no other encryption key opens `stored` either.
+    async fn may_replace(&self, stored: &str) -> Result<bool, DeploymentTokenServiceError> {
+        let replaceable = temps_config::replaceable_values(
+            self.db.as_ref(),
+            &self.encryption_service,
+            "deployment_tokens",
+            "encrypted_token",
+        )
+        .await?;
+        Ok(replaceable.allows(stored))
+    }
+
+    /// Mint the injected token that takes the place of `old`, whose stored value
+    /// nothing opens any more. It gets the name, scope, permissions and expiry of
+    /// `old`.
+    ///
+    /// Running deployments still have `old`, so it keeps working under another
+    /// name. It is an ordinary token from then on, which its project can delete.
+    ///
+    /// Of deployments that do this at once, one replaces it, and the others read
+    /// the new one.
+    async fn replace_unreadable(
+        &self,
+        old: DeploymentTokenModel,
+    ) -> Result<DeploymentTokenForDeploy, DeploymentTokenServiceError> {
+        use temps_entities::deployment_tokens::Column;
+
+        let (project_id, old_id) = (old.project_id, old.id);
+        let token = self.generate_token();
+        let encrypted_token = self.seal(project_id, &token)?;
+        let now = Utc::now();
+        let txn = self.db.begin().await?;
+        // Locked and read again: what its owner changed meanwhile stays.
+        let current = DeploymentTokenEntity::find_by_id(old_id)
+            .filter(Column::AutoInjected.eq(true))
+            .filter(Column::EncryptedToken.eq(old.encrypted_token))
+            .lock_exclusive()
+            .one(&txn)
+            .await?;
+        let Some(old) = current else {
+            txn.rollback().await?;
+            return match self
+                .find_deployment_token(project_id, old.environment_id)
+                .await?
+            {
+                Some(outcome) => Ok(outcome),
+                None => Err(DeploymentTokenServiceError::NotFound(format!(
+                    "Deployment token {old_id} of project {project_id} was deleted while it was \
+                     being replaced"
+                ))),
+            };
+        };
+        if let Some(withheld) = withheld(&old) {
+            return Ok(withheld);
+        }
+        let earlier_name = replaced_token_name(&old.name, old_id);
+        let new = DeploymentTokenActiveModel {
+            project_id: Set(project_id),
+            environment_id: Set(old.environment_id),
+            deployment_id: Set(old.deployment_id),
+            name: Set(old.name.clone()),
+            token_hash: Set(self.hash_token(&token)),
+            token_prefix: Set(token.chars().take(8).collect()),
+            encrypted_token: Set(Some(encrypted_token)),
+            permissions: Set(old.permissions.clone()),
+            is_active: Set(true),
+            expires_at: Set(old.expires_at),
+            last_used_at: Set(None),
+            created_at: Set(now),
+            updated_at: Set(now),
+            created_by: Set(old.created_by),
+            auto_injected: Set(true),
+            ..Default::default()
+        };
+        let mut earlier: DeploymentTokenActiveModel = old.into();
+        earlier.name = Set(earlier_name);
+        earlier.auto_injected = Set(false);
+        earlier.updated_at = Set(now);
+        earlier.update(&txn).await?;
+        let new = new.insert(&txn).await?;
+        txn.commit().await?;
+        warn!(
+            project_id,
+            environment_id = new.environment_id,
+            replaced_token_id = old_id,
+            token_id = new.id,
+            "The injected deployment token could not be read with this installation's encryption \
+             key, so a new one takes its place. The old one still works for running deployments"
+        );
+        Ok(DeploymentTokenForDeploy::Issued(IssuedDeploymentToken {
+            token,
+            token_id: new.id,
+            can_write_telemetry: token_grants_events_write(new.permissions.as_ref()),
+            can_upload_source_maps: token_grants_full_access(new.permissions.as_ref()),
+        }))
+    }
+
     /// Give injected token `token_id`, stored by an older release without its
     /// encrypted value, a new value, and return it. Only its hash, prefix
     /// and value change; its permissions and expiry are kept.
@@ -1603,16 +1775,7 @@ impl DeploymentTokenService {
         use temps_entities::deployment_tokens::Column;
 
         let token = self.generate_token();
-        let encrypted_token = self
-            .encryption_service
-            .made_by_temps()
-            .encrypt_string(&token)
-            .map_err(|e| {
-                DeploymentTokenServiceError::InternalServerError(format!(
-                    "Failed to encrypt the new value of deployment token {token_id} of project \
-                 {project_id}: {e}"
-                ))
-            })?;
+        let encrypted_token = self.seal(project_id, &token)?;
         let stored = DeploymentTokenEntity::update_many()
             .col_expr(Column::TokenHash, Expr::value(self.hash_token(&token)))
             .col_expr(

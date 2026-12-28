@@ -3,7 +3,7 @@
 
 import { test, expect, describe, beforeEach, afterEach } from 'bun:test'
 import { credentials } from '../../config/store.js'
-import { computeExpiryIso, resolveProjectId } from './index.js'
+import { computeExpiryIso, resolveProjectId, tokenStatus } from './index.js'
 
 describe('computeExpiryIso', () => {
   test('advances by the given number of days from the reference date', () => {
@@ -16,6 +16,14 @@ describe('computeExpiryIso', () => {
     expect(computeExpiryIso('0')).toBeNull()
     expect(computeExpiryIso('-1')).toBeNull()
   })
+})
+
+test('says which token Temps cannot read', () => {
+  expect(tokenStatus({ is_active: true, unreadable: true })).toBe('unreadable')
+  expect(tokenStatus({ is_active: true, unreadable: false })).toBe('active')
+  // A server of an earlier version says nothing about it.
+  expect(tokenStatus({ is_active: true })).toBe('active')
+  expect(tokenStatus({ is_active: false, unreadable: true })).toBe('inactive')
 })
 
 describe('resolveProjectId', () => {

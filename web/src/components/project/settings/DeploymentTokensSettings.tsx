@@ -89,7 +89,11 @@ function InjectedTokenNote({
   if (!note) return null
   return (
     <div
-      className="text-xs text-muted-foreground"
+      className={
+        token.unreadable
+          ? 'text-xs text-warning-strong'
+          : 'text-xs text-muted-foreground'
+      }
       title={injectedTokenTitle(token, tokens, tokensComplete)}
     >
       {note}

@@ -79,6 +79,8 @@ pub(super) struct GatheredVariables {
     pub(super) secrets: SecretVariables,
     /// See [`DeploymentVariables::token_uploads_source_maps`].
     pub(super) token_uploads_source_maps: bool,
+    /// What the deployment's log says about its Temps API token.
+    pub(super) token_notice: Option<&'static str>,
 }
 
 /// A deployment's resolved variables, with the record of which of their

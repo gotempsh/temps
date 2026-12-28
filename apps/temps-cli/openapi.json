@@ -29520,6 +29520,10 @@
           "token_prefix": {
             "type": "string"
           },
+          "unreadable": {
+            "description": "Temps should inject this token into deployments, but cannot read its\nstored value: it was stored with another encryption key than this\nserver's. The token itself still works for whoever has it. A deploy\nreplaces it with a new one once Temps knows that no other key reads it.\nUntil then deployments get no `TEMPS_API_TOKEN` from Temps. Set in the\nlist of tokens only.",
+            "type": "boolean"
+          },
           "unused": {
             "description": "Somebody made this token, it works, and it was not used for the\n`unused_warning_days` of `GET /api-keys/limits`. One never used\ncounts from when its secret was made: its last rotation, else its\ncreation. Set in the list of tokens only.",
             "type": "boolean"
