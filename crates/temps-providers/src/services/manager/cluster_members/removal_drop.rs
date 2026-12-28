@@ -21,6 +21,7 @@
 //! stopped container and its data are still there.
 
 use super::*;
+use crate::remote_service_client::RemovedData;
 use crate::services::manager::member_watch::MemberContainerState;
 use crate::services::manager::node_loss::LostNode;
 use temps_core::retry::RetryConfig;
@@ -78,6 +79,22 @@ pub(crate) fn drop_output_says_absent(node_name: &str, detail: &str) -> bool {
             quoted.iter().any(|name| line.contains(name.as_str()))
                 && (line.contains("not found") || line.contains("does not exist"))
         })
+}
+
+/// Why a removal that had marked its member ended before it was cleared.
+#[derive(Debug)]
+pub(crate) enum RemovalStopped {
+    /// The monitor's worker refused the drop, and nothing was done before that:
+    /// the member gets back the status it had.
+    NothingChanged(ExternalServiceError),
+    /// The member stays marked, so a retry can finish.
+    StaysMarked(ExternalServiceError),
+}
+
+impl From<ExternalServiceError> for RemovalStopped {
+    fn from(error: ExternalServiceError) -> Self {
+        Self::StaysMarked(error)
+    }
 }
 
 /// What one `pg_autoctl drop node --name <name>` found.
@@ -504,13 +521,17 @@ impl ExternalServiceManager {
     /// member then, and it must not read as a healthy one. If the monitor
     /// answers that it did, the removal goes on (see [`settle_refused_drop`]).
     /// The inner result is the drop's own, which the removal carries on with.
+    ///
+    /// Giving the status back is left to the caller, on
+    /// [`RemovalStopped::NothingChanged`]: this runs within the removal's limit,
+    /// which must not cut that short.
     pub(crate) async fn drop_admitted_member(
         &self,
         service: &external_services::Model,
         member: &service_members::Model,
         mode: MonitorDrop,
         held: &HeldRemoval,
-    ) -> Result<Result<DroppedFromMonitor, DropFailure>, ExternalServiceError> {
+    ) -> Result<Result<DroppedFromMonitor, DropFailure>, RemovalStopped> {
         let dropped = self
             .drop_member_from_monitor_within(
                 member.service_id,
@@ -522,8 +543,8 @@ impl ExternalServiceManager {
             .await;
         match dropped {
             Err(failure) if failure.error.refused_service_operation() => {
-                let taken_back = !held.already_admitted && !failure.may_have_run;
-                let failure = if taken_back {
+                let nothing_changed = !held.already_admitted && !failure.may_have_run;
+                let failure = if nothing_changed {
                     failure
                 } else {
                     let steps = MemberDrop::of_member(self, service, member);
@@ -535,15 +556,15 @@ impl ExternalServiceManager {
                 warn!(
                     service_id = member.service_id,
                     member_id = member.id,
-                    taken_back,
+                    nothing_changed,
                     error = %failure,
                     "The failover monitor's worker refused to drop the member; it is not removed"
                 );
-                if taken_back {
-                    self.release_refused_removal(member, held, &failure.error)
-                        .await?;
-                }
-                Err(failure.error)
+                Err(if nothing_changed {
+                    RemovalStopped::NothingChanged(failure.error)
+                } else {
+                    RemovalStopped::StaysMarked(failure.error)
+                })
             }
             dropped => Ok(dropped),
         }
@@ -558,7 +579,10 @@ impl ExternalServiceManager {
     /// asking again (`finish_member_removals_on_recovered_nodes`), so when it is
     /// still marked, or that cannot be read, `Err` says that instead of the
     /// refusal.
-    async fn release_refused_removal(
+    ///
+    /// It goes by the member's id, so it may take longer than the removal had
+    /// left, and must not be cut short by that.
+    pub(super) async fn release_refused_removal(
         &self,
         member: &service_members::Model,
         held: &HeldRemoval,
@@ -685,16 +709,28 @@ impl ExternalServiceManager {
                 MEMBER_CONTAINER_REMOVAL_TIMEOUT,
                 "removing the member's container on its worker",
                 async {
-                    self.get_remote_client(node_id)
+                    Ok(self
+                        .get_remote_client(node_id)
                         .await?
                         .remove_service_and_data(&member.container_name)
-                        .await?;
-                    Ok(())
+                        .await?)
                 },
             )
             .await;
             return match removed {
-                Ok(()) => MemberContainer::Gone,
+                Ok(RemovedData::Gone) => MemberContainer::Gone,
+                Ok(RemovedData::NotReported) => {
+                    warn!(
+                        service_id,
+                        member_id = member.id,
+                        node_id,
+                        container = %member.container_name,
+                        "Removed the cluster member's container, but this node's agent is too old \
+                         to report whether a data volume was left; update the agent to have it \
+                         reported"
+                    );
+                    MemberContainer::Gone
+                }
                 Err(reason) => {
                     warn!(
                         service_id,

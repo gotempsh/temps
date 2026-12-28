@@ -12,6 +12,8 @@ use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
+mod route;
+
 const MEMBER: &str = "/agent/services/cluster-member-3";
 const STOP: &str = "/agent/services/cluster-member-3/stop";
 const FAILED: (&str, &str) = (
@@ -499,6 +501,33 @@ impl Cluster {
         writes: &[Option<u64>],
         stored: &[Option<&str>],
     ) -> Ran {
+        let admitted = (already_admitted, readable, Utc::now as fn() -> _);
+        self.carry_out(drops, admitted, writes, stored).await
+    }
+
+    /// A first removal whose drop asks the worker once, of a member marked at
+    /// `marked_at`; see [`Self::remove_writing`].
+    async fn remove_marked_at(
+        &self,
+        marked_at: impl FnOnce() -> chrono::DateTime<Utc>,
+        writes: &[Option<u64>],
+        stored: &[Option<&str>],
+    ) -> Ran {
+        self.carry_out(1, (false, true, marked_at), writes, stored)
+            .await
+    }
+
+    async fn carry_out(
+        &self,
+        drops: usize,
+        (already_admitted, readable, marked_at): (
+            bool,
+            bool,
+            impl FnOnce() -> chrono::DateTime<Utc>,
+        ),
+        writes: &[Option<u64>],
+        stored: &[Option<&str>],
+    ) -> Ran {
         let node = || vec![self.worker.node.clone()];
         let mut mock = MockDatabase::new(DatabaseBackend::Postgres);
         for _ in 0..drops {
@@ -535,7 +564,7 @@ impl Cluster {
             monitor_readable: Some(readable),
             already_admitted,
             status_before: "running".to_string(),
-            marked_at: Utc::now(),
+            marked_at: marked_at(),
         };
         let result = manager
             .carry_out_removal(&self.service, &self.member, &held, false, readable)
@@ -559,6 +588,105 @@ impl Cluster {
             row_deleted: did("DELETE FROM"),
             status_given_back: did("UPDATE"),
         }
+    }
+
+    /// Move the member to a node that is gone, and return that node. The member
+    /// may then go while the monitor is unreadable: nothing listens at its port,
+    /// but the worker's agent answers.
+    fn lose_the_members_node(&mut self) -> temps_entities::nodes::Model {
+        self.worker.node.private_address = "127.0.0.1".to_string();
+        self.monitor.port = Some(1);
+        self.member.node_id = Some(4);
+        self.member.status = "running".to_string();
+        let mut gone = self.worker.node.clone();
+        gone.id = 4;
+        gone.status = "offline".to_string();
+        gone
+    }
+
+    /// What a request to remove the member, whose node is `gone`, reads until
+    /// the worker is asked to drop it from the monitor. Three more data members
+    /// make up the cluster.
+    fn reads_up_to_the_drop(
+        &self,
+        gone: &temps_entities::nodes::Model,
+        mock: MockDatabase,
+    ) -> MockDatabase {
+        let service = || [vec![self.service.clone()]];
+        let members = || {
+            let mut all = vec![self.monitor.clone(), self.member.clone()];
+            all.extend([9, 10, 11].map(|id| {
+                let mut other = service_member_model(id, id, "replica");
+                other.status = "running".to_string();
+                other
+            }));
+            [all]
+        };
+        let worker = || [vec![self.worker.node.clone()]];
+        let gone = || [vec![gone.clone()]];
+        let mock = mock
+            .append_query_results(service())
+            .append_query_results([vec![self.member.clone()]])
+            // The request's own read, then the one that decides.
+            .append_query_results(members())
+            .append_query_results(worker())
+            .append_query_results(service())
+            .append_query_results(members())
+            .append_query_results(gone())
+            .append_query_results(gone())
+            .append_query_results(service())
+            .append_query_results(members())
+            .append_query_results(members())
+            .append_query_results(worker())
+            .append_query_results(service())
+            .append_query_results(gone())
+            .append_query_results(gone())
+            // The hold, then the drop.
+            .append_query_results(service())
+            .append_query_results(members())
+            .append_query_results(members())
+            .append_query_results(worker());
+        self.client_reads(mock)
+    }
+
+    /// Remove the container a removed member of this cluster left on the worker,
+    /// its cluster restored since. Also whether its record was deleted.
+    async fn clean_up_a_leftover(&self) -> (Result<(), MemberStepError>, bool) {
+        let orphan = orphaned_service_containers::Model {
+            id: 5,
+            node_id: 3,
+            container_name: self.member.container_name.clone(),
+            service_id: None,
+            attempts: 1,
+            last_error: None,
+            created_at: Utc::now() - chrono::Duration::hours(1),
+            updated_at: Utc::now(),
+        };
+        let mock = MockDatabase::new(DatabaseBackend::Postgres)
+            // No member under the name on that node, looked up twice.
+            .append_query_results([Vec::<service_members::Model>::new(), vec![]]);
+        let db = Arc::new(
+            self.client_reads(mock)
+                .append_exec_results([MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+        let manager = mock_service_manager_with_db(db.clone());
+        let cleaned = manager.remove_orphaned_container(&orphan).await;
+        drop(manager);
+        let record_deleted = Arc::try_unwrap(db)
+            .expect("database released")
+            .into_transaction_log()
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .any(|statement| {
+                statement
+                    .sql
+                    .starts_with("DELETE FROM \"orphaned_service_containers\"")
+            });
+        (cleaned, record_deleted)
     }
 }
 
@@ -660,57 +788,14 @@ async fn a_refused_removal_is_taken_back_after_its_caller_left() {
         NO_ROUTE
     })
     .await;
-    // The member's node is gone, so it may go while the monitor is unreadable:
-    // nothing listens at its port, but the worker's agent answers.
-    cluster.worker.node.private_address = "127.0.0.1".to_string();
-    cluster.monitor.port = Some(1);
-    cluster.member.node_id = Some(4);
-    cluster.member.status = "running".to_string();
-    let mut gone = cluster.worker.node.clone();
-    gone.id = 4;
-    gone.status = "offline".to_string();
-    let others = [9, 10, 11].map(|id| {
-        let mut other = service_member_model(id, id, "replica");
-        other.status = "running".to_string();
-        other
-    });
-    let service = || [vec![cluster.service.clone()]];
-    let members = || {
-        let mut all = vec![cluster.monitor.clone(), cluster.member.clone()];
-        all.extend(others.clone());
-        [all]
-    };
-    let worker = || [vec![cluster.worker.node.clone()]];
-    let gone = || [vec![gone.clone()]];
+    let gone = cluster.lose_the_members_node();
     let written = MockExecResult {
         last_insert_id: 0,
         rows_affected: 1,
     };
-    let mock = MockDatabase::new(DatabaseBackend::Postgres)
-        .append_query_results(service())
-        .append_query_results([vec![cluster.member.clone()]])
-        // The request's own read, then the one that decides.
-        .append_query_results(members())
-        .append_query_results(worker())
-        .append_query_results(service())
-        .append_query_results(members())
-        .append_query_results(gone())
-        .append_query_results(gone())
-        .append_query_results(service())
-        .append_query_results(members())
-        .append_query_results(members())
-        .append_query_results(worker())
-        .append_query_results(service())
-        .append_query_results(gone())
-        .append_query_results(gone())
-        // The hold, then the drop.
-        .append_query_results(service())
-        .append_query_results(members())
-        .append_query_results(members())
-        .append_query_results(worker());
     let db = Arc::new(
         cluster
-            .client_reads(mock)
+            .reads_up_to_the_drop(&gone, MockDatabase::new(DatabaseBackend::Postgres))
             .append_exec_results([written.clone(), written])
             .into_connection(),
     );
@@ -1340,46 +1425,10 @@ async fn a_name_taken_during_the_clean_up_ends_it() {
 #[tokio::test]
 async fn a_restored_clusters_leftover_is_removed_without_asking_its_monitor() {
     let cluster = Cluster::on_a_worker_answering(|_| DONE).await;
-    let orphan = orphaned_service_containers::Model {
-        id: 5,
-        node_id: 3,
-        container_name: cluster.member.container_name.clone(),
-        service_id: None,
-        attempts: 1,
-        last_error: None,
-        created_at: Utc::now() - chrono::Duration::hours(1),
-        updated_at: Utc::now(),
-    };
-    let mock = MockDatabase::new(DatabaseBackend::Postgres)
-        // No member under the name on that node, looked up twice.
-        .append_query_results([Vec::<service_members::Model>::new(), vec![]]);
-    let db = Arc::new(
-        cluster
-            .client_reads(mock)
-            .append_exec_results([sea_orm::MockExecResult {
-                last_insert_id: 0,
-                rows_affected: 1,
-            }])
-            .into_connection(),
-    );
-    let manager = mock_service_manager_with_db(db.clone());
-    manager
-        .remove_orphaned_container(&orphan)
-        .await
-        .expect("removed");
+    let (cleaned, record_deleted) = cluster.clean_up_a_leftover().await;
+    cleaned.expect("removed");
     assert_eq!(cluster.worker.asked(), [MEMBER]);
-    drop(manager);
-    let log = Arc::try_unwrap(db)
-        .expect("database released")
-        .into_transaction_log();
-    assert!(
-        log.iter()
-            .flat_map(|transaction| transaction.statements())
-            .any(|statement| statement
-                .sql
-                .starts_with("DELETE FROM \"orphaned_service_containers\"")),
-        "the record is gone: {log:?}"
-    );
+    assert!(record_deleted, "the record is gone");
 }
 
 /// The monitor on this server is looked up before the name is, and the drop
@@ -1458,49 +1507,74 @@ async fn a_clean_up_drops_from_the_monitor_it_looked_up() {
     server.abort();
 }
 
-/// An agent from before it told says "removed" also when it could not remove the
-/// data volume. It is asked again: with the container gone it answers for the
-/// volume, and the member goes only once that is gone too.
-#[tokio::test]
-async fn an_older_agents_removal_is_checked_before_the_member_goes() {
-    const REMOVED: (&str, &str) = (
-        "200 OK",
-        r#"{"success":true,"data":"removed","error":null}"#,
-    );
-    const VOLUME_IN_USE: (&str, &str) = (
-        "500 Internal Server Error",
-        r#"{"success":false,"data":null,"error":"its data volume 'cluster-member-3_data' could not be removed"}"#,
-    );
-    const ABSENT: (&str, &str) = (
-        "200 OK",
-        r#"{"success":true,"data":"already absent","error":null}"#,
-    );
-    for (second, gone) in [(VOLUME_IN_USE, false), (ABSENT, true)] {
-        let removals = std::sync::atomic::AtomicUsize::new(0);
-        let cluster = Cluster::on_a_worker_answering(move |path| {
-            if path == OPERATION {
-                return DONE;
-            }
-            match removals.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
-                0 => REMOVED,
-                _ => second,
-            }
-        })
-        .await;
-        let ran = cluster.remove(1, false, true).await;
-        assert_eq!(ran.asked, [OPERATION, MEMBER, MEMBER]);
-        assert_eq!(ran.row_deleted, gone, "{ran:?}");
-        match &ran.result {
-            Ok(_) => assert!(gone),
-            Err(ExternalServiceError::ClusterMemberRemovalIncomplete { reason, .. }) => {
-                assert!(
-                    !gone && reason.contains("cluster-member-3_data"),
-                    "{reason}"
-                )
-            }
-            other => panic!("{other:?}"),
+/// What an agent answers that is too old to say whether a data volume is left.
+const REMOVED_BY_AN_OLDER_AGENT: (&str, &str) = (
+    "200 OK",
+    r#"{"success":true,"data":"removed","error":null}"#,
+);
+
+/// Asked for one container after another, as an older agent: the first is
+/// removed, and there is nothing under the name for a second request, which it
+/// answers with a failure.
+fn older_agent() -> impl Fn(&str) -> (&'static str, &'static str) + Send + 'static {
+    let removals = std::sync::atomic::AtomicUsize::new(0);
+    move |path| {
+        if path == OPERATION {
+            return DONE;
+        }
+        match removals.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            0 => REMOVED_BY_AN_OLDER_AGENT,
+            _ => FAILED,
         }
     }
+}
+
+/// The name is free once the container is gone, and another service may have
+/// taken it: an older agent's "removed" is a removal, and nothing more is asked
+/// for under the name.
+#[tokio::test]
+async fn an_older_agent_is_asked_for_a_removal_once() {
+    let cluster = Cluster::on_a_worker_answering(older_agent()).await;
+    let ran = cluster.remove(1, false, true).await;
+    assert_eq!(ran.asked, [OPERATION, MEMBER]);
+    assert!(ran.result.is_ok(), "{ran:?}");
+    assert!(ran.row_deleted, "{ran:?}");
+}
+
+/// The same for the container a removed member left on a node that was lost.
+#[tokio::test]
+async fn an_older_agent_is_asked_for_a_leftover_once() {
+    let cluster = Cluster::on_a_worker_answering(older_agent()).await;
+    let (cleaned, record_deleted) = cluster.clean_up_a_leftover().await;
+    assert_eq!(cluster.worker.asked(), [MEMBER]);
+    cleaned.expect("removed");
+    assert!(record_deleted);
+}
+
+/// The member of a refused removal gets its status back also when that takes
+/// longer than the removal had left: only what is done under the member's name
+/// ends at the limit. Its first writes and reads fail here, and their retries
+/// alone take 1.2 seconds.
+#[tokio::test]
+async fn a_refused_removal_is_taken_back_past_its_limit() {
+    let cluster = Cluster::on_a_worker_answering(|_| NO_ROUTE).await;
+    let left = chrono::Duration::milliseconds(1100);
+    let ran = cluster
+        .remove_marked_at(
+            || Utc::now() - MEMBER_REMOVAL_LIMIT + left,
+            &[None, None, None],
+            &[None, None, Some("running")],
+        )
+        .await;
+    assert_eq!(ran.asked, [OPERATION]);
+    assert!(
+        matches!(
+            ran.result,
+            Err(ExternalServiceError::ServiceOperationUnsupported { .. })
+        ),
+        "{ran:?}"
+    );
+    assert!(!ran.row_deleted && ran.status_given_back, "{ran:?}");
 }
 
 /// A worker that removed the container and not its data volume says so: the

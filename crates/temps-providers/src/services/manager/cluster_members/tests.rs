@@ -2566,16 +2566,12 @@ async fn a_removal_the_monitors_worker_refuses_leaves_the_member_as_it_was() {
             monitor_readable: Some(true),
             already_admitted,
             status_before: "exited".to_string(),
-            marked_at: "2026-01-02T03:04:05.678901Z".parse().unwrap(),
+            marked_at: Utc::now(),
         };
 
+        let service = encrypted_service_model(7, serde_json::json!({}));
         let refusal = manager
-            .drop_admitted_member(
-                &encrypted_service_model(7, serde_json::json!({})),
-                &member,
-                MonitorDrop::Graceful,
-                &held,
-            )
+            .carry_out_removal(&service, &member, &held, false, true)
             .await
             .expect_err("the removal must not go on");
         assert!(refusal.refused_service_operation(), "{refusal:?}");
@@ -2603,7 +2599,7 @@ async fn a_removal_the_monitors_worker_refuses_leaves_the_member_as_it_was() {
             assert!(
                 update.contains("exited")
                     && update.contains(MEMBER_REMOVING_STATUS)
-                    && !update.contains("2026-01-02T03:04:05.678901Z"),
+                    && !update.contains(&format!("{:?}", held.marked_at)),
                 "{update}"
             );
         }

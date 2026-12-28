@@ -71,6 +71,7 @@ impl ExecCleanupMode {
 const ORPHAN_INITIAL_RETRY: Duration = Duration::from_secs(5);
 const ORPHAN_MAX_RETRY: Duration = Duration::from_secs(5 * 60);
 const RESTART_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const INSPECT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub(crate) enum ExecDeadlineOutcome<T> {
@@ -98,6 +99,12 @@ pub(crate) enum ExecTerminationError {
     Inspect {
         exec_id: String,
         source: bollard::errors::Error,
+    },
+    #[error("Timed out after {timeout_seconds}s inspecting Docker exec '{exec_id}' in container '{container_id}'")]
+    InspectTimedOut {
+        exec_id: String,
+        container_id: String,
+        timeout_seconds: u64,
     },
     #[error("Timed-out Docker exec '{exec_id}' did not report its container ID")]
     MissingContainerId { exec_id: String },
@@ -408,7 +415,10 @@ async fn terminate_exec_container(
         ExecCleanupMode::Restart => {
             return restart_exec_container(docker, exec_id, container_id).await
         }
-        ExecCleanupMode::Wait => return read_only_exec_ended(docker, exec_id, container_id).await,
+        ExecCleanupMode::Wait => {
+            return read_only_exec_ended(docker, exec_id, container_id, INSPECT_REQUEST_TIMEOUT)
+                .await
+        }
         ExecCleanupMode::Stop => {}
     }
     let stop = tokio::time::timeout(
@@ -444,12 +454,23 @@ async fn terminate_exec_container(
 
 /// `Ok` once a read-only command has ended, or Docker does not know it any
 /// more: it changes nothing, so one that ran on unknown to Docker is harmless.
+/// An answer that takes longer than `request_timeout`, one that stops half-way
+/// included, is an error like any other: whoever holds the command's slots asks
+/// again, instead of holding them for as long as that answer takes.
 async fn read_only_exec_ended(
     docker: &Docker,
     exec_id: &str,
     container_id: &str,
+    request_timeout: Duration,
 ) -> Result<(), ExecTerminationError> {
-    match docker.inspect_exec(exec_id).await {
+    let inspect = tokio::time::timeout(request_timeout, docker.inspect_exec(exec_id))
+        .await
+        .map_err(|_| ExecTerminationError::InspectTimedOut {
+            exec_id: exec_id.to_string(),
+            container_id: container_id.to_string(),
+            timeout_seconds: request_timeout.as_secs(),
+        })?;
+    match inspect {
         Ok(inspect) if inspect.running == Some(false) => Ok(()),
         Err(bollard::errors::Error::DockerResponseServerError {
             status_code: 404, ..
@@ -1217,6 +1238,39 @@ mod tests {
         assert_eq!(capture_slots.available_permits(), 1);
         assert_eq!(operation_slots.available_permits(), 0);
         assert_eq!(container_slots.available_permits(), 0);
+        server.abort();
+        Ok(())
+    }
+
+    /// Docker begins to answer a look at the command and stops half-way: the
+    /// look ends at its bound, so whoever holds the command's slots asks again.
+    #[tokio::test]
+    async fn a_look_at_a_command_docker_stops_answering_is_bounded(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let router = Router::new().fallback(|| async {
+            use futures::StreamExt;
+            let begun = futures::stream::iter([Ok::<_, std::io::Error>("{\"Running\":")]);
+            axum::body::Body::from_stream(begun.chain(futures::stream::pending()))
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(axum::serve(listener, router).into_future());
+        // The client's own limit, which must not be what ends it.
+        let docker = Docker::connect_with_http(
+            &format!("http://{address}"),
+            120,
+            bollard::API_DEFAULT_VERSION,
+        )?;
+
+        let looked = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_only_exec_ended(&docker, "exec-1", CONTAINER_ID, Duration::from_millis(100)),
+        )
+        .await?;
+        assert!(
+            matches!(looked, Err(ExecTerminationError::InspectTimedOut { .. })),
+            "{looked:?}"
+        );
         server.abort();
         Ok(())
     }

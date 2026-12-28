@@ -1115,7 +1115,14 @@ pub fn configure_admin_routes() -> Router<Arc<NodeAdminState>> {
         )
         .route(
             "/internal/nodes/{node_id}",
-            get(admin_get_node).delete(admin_remove_node),
+            // A removal retires the node's cluster members one by one, deletes
+            // the node and records it. It goes to its end when the client
+            // disconnects, so it never stops between two of those.
+            get(admin_get_node)
+                .delete(admin_remove_node)
+                .layer(axum::middleware::from_fn(
+                    temps_core::completed_writes::run_writes_to_completion,
+                )),
         )
         .route(
             "/internal/nodes/{node_id}/containers",
@@ -9430,6 +9437,9 @@ mod worker_disk_health_tests {
         assert!(worker_disk_health_points(7, serde_json::json!({})).is_empty());
     }
 }
+
+#[cfg(test)]
+mod removal_disconnect_tests;
 
 #[cfg(test)]
 mod undrain_audit_tests {

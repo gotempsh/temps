@@ -44,6 +44,7 @@ use super::cluster_members::{
     MonitorListing,
 };
 use super::node_loss::{LOST_NODE_RECOVERY_HEARTBEAT_SECS, NODE_STATUS_OFFLINE};
+use crate::remote_service_client::RemovedData;
 use crate::services::{ExternalServiceError, ExternalServiceManager, MEMBER_REMOVING_STATUS};
 
 /// How long a kept removal or a recorded container waits before it is
@@ -262,18 +263,28 @@ impl ExternalServiceManager {
                 source: Box::new(source),
             })?;
         self.orphans_name_is_free(Some(orphan)).await?;
-        super::cluster_members::within(
+        let data = super::cluster_members::within(
             super::cluster_members::MEMBER_CONTAINER_REMOVAL_TIMEOUT,
             "removing the orphaned container on its node",
             async {
-                self.get_remote_client(orphan.node_id)
+                Ok(self
+                    .get_remote_client(orphan.node_id)
                     .await?
                     .remove_service_and_data(&orphan.container_name)
-                    .await?;
-                Ok(())
+                    .await?)
             },
         )
         .await?;
+        if data == RemovedData::NotReported {
+            warn!(
+                service_id = ?orphan.service_id,
+                orphan_id = orphan.id,
+                node_id = orphan.node_id,
+                container = %orphan.container_name,
+                "Removed a removed member's container, but this node's agent is too old to report \
+                 whether a data volume was left; update the agent to have it reported"
+            );
+        }
         orphaned_service_containers::Entity::delete_by_id(orphan.id)
             .exec(self.db.as_ref())
             .await

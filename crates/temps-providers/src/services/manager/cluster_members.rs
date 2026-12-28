@@ -2091,7 +2091,8 @@ impl ExternalServiceManager {
     /// they are then: whoever finds a mark older than that knows its removal
     /// does nothing under the name any more ([`removal_may_still_run`]). A
     /// removal ended here stays `removing`, and is finished by a retry like any
-    /// other. What follows goes by the member's id and is never cut short.
+    /// other. What follows goes by the member's id and is never cut short, nor is
+    /// giving a member back the status it had when its removal was refused.
     async fn clear_admitted_member(
         &self,
         service: &external_services::Model,
@@ -2113,9 +2114,15 @@ impl ExternalServiceManager {
             .to_std()
             .map_err(|_| out_of_time())?;
         let clearing = self.drop_and_clear_member(service, member, held, lost, monitor_readable);
-        tokio::time::timeout(left, clearing)
-            .await
-            .unwrap_or_else(|_| Err(out_of_time()))
+        match tokio::time::timeout(left, clearing).await {
+            Ok(Ok(cleared)) => Ok(cleared),
+            Ok(Err(RemovalStopped::NothingChanged(refused))) => {
+                self.release_refused_removal(member, held, &refused).await?;
+                Err(refused)
+            }
+            Ok(Err(RemovalStopped::StaysMarked(error))) => Err(error),
+            Err(_) => Err(out_of_time()),
+        }
     }
 
     /// [`Self::clear_admitted_member`], without its limit.
@@ -2126,7 +2133,7 @@ impl ExternalServiceManager {
         held: &HeldRemoval,
         lost: bool,
         monitor_readable: bool,
-    ) -> Result<(ClusterMemberRemoval, MemberContainer), ExternalServiceError> {
+    ) -> Result<(ClusterMemberRemoval, MemberContainer), RemovalStopped> {
         let (service_id, member_id) = (service.id, member.id);
         // 1. Drop the node from pg_auto_failover *first*. If we delete the
         //    container before this, pg_autoctl on the monitor will treat
@@ -2219,7 +2226,8 @@ impl ExternalServiceManager {
                     "the failover monitor has not confirmed that it dropped the member, so its \
                      data was not deleted ({reason})"
                 ),
-            });
+            }
+            .into());
         }
         if let Err(failure) = &dropped {
             warn!(

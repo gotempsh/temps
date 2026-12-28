@@ -241,6 +241,17 @@ enum Removed {
     VolumesUnchecked,
 }
 
+/// What is known of a removed service's data once its container is gone and no
+/// volume was reported left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub(crate) enum RemovedData {
+    /// The node says that no data volume is left.
+    Gone,
+    /// The node's agent is too old to say whether one is.
+    NotReported,
+}
+
 impl RemoteServiceClient {
     /// Create a new client for the given agent.
     ///
@@ -468,20 +479,19 @@ impl RemoteServiceClient {
         Ok(())
     }
 
-    /// [`Self::remove_service`], failing while a data volume is left. The
-    /// next try finds no container and clears the volume named after it. That
-    /// is asked for at once of an agent from before it said whether one is
-    /// left, since only then does it answer for the volume.
-    pub async fn remove_service_and_data(
+    /// [`Self::remove_service`], failing while the node says that a data volume
+    /// is left. A removal of the same service asked for later finds no container
+    /// and clears the volume named after it.
+    ///
+    /// Sends one request, whatever the answer: the container's name is free once
+    /// it is gone, so a second one could remove another service's container.
+    pub(crate) async fn remove_service_and_data(
         &self,
         container_name: &str,
-    ) -> Result<(), ExternalServiceError> {
-        let removed = match self.remove_container_of(container_name).await? {
-            Removed::VolumesUnchecked => self.remove_container_of(container_name).await?,
-            removed => removed,
-        };
-        match removed {
-            Removed::Completely | Removed::VolumesUnchecked => Ok(()),
+    ) -> Result<RemovedData, ExternalServiceError> {
+        match self.remove_container_of(container_name).await? {
+            Removed::Completely => Ok(RemovedData::Gone),
+            Removed::VolumesUnchecked => Ok(RemovedData::NotReported),
             Removed::KeepingVolumes(volumes) => Err(ExternalServiceError::InternalError {
                 reason: format!(
                     "the container '{container_name}' on node {} is gone, but its data volume \
