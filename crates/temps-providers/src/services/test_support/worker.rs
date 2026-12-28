@@ -118,7 +118,7 @@ impl TestWorker {
                 if path == OPERATION {
                     let request =
                         temps_core::sealed_request::open_request(&private_key, &path, &body)
-                            .unwrap();
+                            .expect("an operation is sealed for this worker");
                     let request: serde_json::Value = serde_json::from_slice(&request).unwrap();
                     let text = |value: &serde_json::Value| value.as_str().unwrap().to_string();
                     named.lock().unwrap().push((

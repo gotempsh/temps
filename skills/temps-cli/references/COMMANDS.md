@@ -2854,7 +2854,7 @@ Follow an image, or replace what the environment follows
 | `--semver-range <range>` | Version requirement, e.g. ">=1.0.0, <2.0.0" (policy semver) | - | No |
 | `--tag-pattern <regex>` | Only tags matching this expression count; its first group is what is compared (not with policy tag) | - | No |
 | `--interval <seconds>` | Seconds between scans, 60 to 86400 (default 300) | - | No |
-| `--paused` | Save the configuration without scanning | - | No |
+| `--paused` | Save the configuration without scanning; left out, a paused source stays paused until it is resumed | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `environments image-source sync`
@@ -6879,7 +6879,7 @@ Pg upgrade commands
 **Subcommands:**
 
 - `list` - List recent upgrades for a single service (newest first, page size 50)
-- `start` - Start a new PostgreSQL major-version upgrade for a service
+- `start` - Start a new PostgreSQL major-version upgrade for a standalone service (clusters are not supported)
 - `get` - Get a single upgrade by id, scoped to a service
 - `cancel` - Cancel an in-flight upgrade
 - `get-logs` - Get the accumulated JSONL log content for an upgrade (for dashboard display)
@@ -6900,7 +6900,7 @@ List recent upgrades for a single service (newest first, page size 50)
 
 #### `services pg-upgrade start`
 
-Start a new PostgreSQL major-version upgrade for a service
+Start a new PostgreSQL major-version upgrade for a standalone service (clusters are not supported)
 
 **Usage:** `services pg-upgrade start <service-id> [options]`
 

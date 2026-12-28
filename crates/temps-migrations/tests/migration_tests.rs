@@ -13648,6 +13648,69 @@ async fn test_address_reachability_status_migration_up_down_up() -> anyhow::Resu
     Ok(())
 }
 
+/// `reachability_transitions.extent` is added empty: what was recorded before
+/// says nothing about it, so no alarm can follow from the upgrade alone. It
+/// takes the known values only, and `down` removes it and keeps the history.
+#[tokio::test]
+async fn test_reachability_transition_extent_starts_empty_and_reverses() -> anyhow::Result<()> {
+    let container =
+        start_pg_container!("test_reachability_transition_extent_starts_empty_and_reverses");
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let target = "m20261228_000002_reachability_transition_extent";
+    let before = Migrator::migrations()
+        .iter()
+        .position(|m| m.name() == target)
+        .unwrap_or_else(|| panic!("migration {target} not registered"));
+    Migrator::up(&db, Some(before as u32)).await?;
+    db.execute_unprepared(
+        "INSERT INTO projects \
+         (name, repo_name, repo_owner, directory, main_branch, preset, created_at, updated_at, slug) \
+         VALUES ('Shop', '', '', '.', 'main', 'nodejs', now(), now(), 'extent-test'); \
+         INSERT INTO environments \
+         (name, slug, subdomain, host, upstreams, created_at, updated_at, project_id) \
+         SELECT 'production', 'production', 'extent-test-production', '', '[]', now(), now(), id \
+         FROM projects WHERE slug = 'extent-test'; \
+         INSERT INTO reachability_transitions (environment_id, address, way_in, state, reason) \
+         SELECT id, 'shop.example.com', 'tunnel:edge', 'reachable', 'Answers.' \
+         FROM environments WHERE subdomain = 'extent-test-production'",
+    )
+    .await?;
+
+    Migrator::up(&db, Some(1)).await?;
+    let count = |filter: &'static str| {
+        let db = &db;
+        async move {
+            db.query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                format!("SELECT COUNT(*) AS n FROM reachability_transitions WHERE {filter}"),
+            ))
+            .await?
+            .expect("count returns one row")
+            .try_get::<i64>("", "n")
+        }
+    };
+    assert_eq!(count("extent IS NULL").await?, 1);
+    db.execute_unprepared("UPDATE reachability_transitions SET extent = 'internet'")
+        .await?;
+    assert!(
+        db.execute_unprepared("UPDATE reachability_transitions SET extent = 'galaxy'")
+            .await
+            .is_err(),
+        "only a known extent is stored"
+    );
+
+    Migrator::down(&db, Some(1)).await?;
+    assert!(!column_exists(&db, "reachability_transitions", "extent").await?);
+    assert_eq!(count("true").await?, 1, "the history stays");
+    Migrator::up(&db, Some(1)).await?;
+    assert_eq!(count("extent IS NULL").await?, 1);
+    Ok(())
+}
+
 /// `error_groups.status_changed_at` is added empty, so no existing group
 /// looks changed by hand, and `down` removes it.
 #[tokio::test]
@@ -13908,7 +13971,7 @@ async fn test_orphaned_container_identity_migration_up_down_up() -> anyhow::Resu
     ))
     .await?;
 
-    let target = "m20261227_000002_orphaned_container_identity";
+    let target = "m20261228_000003_orphaned_container_identity";
     let table = "orphaned_service_containers";
     let before = Migrator::migrations().len() as u32 - steps_back_to(target);
     Migrator::up(&db, Some(before)).await?;
@@ -16394,6 +16457,31 @@ async fn test_environment_image_sources_is_created_checked_and_reverses() -> any
             "{what} must be refused"
         );
     }
+
+    // Why it is paused is a later column without a default or a backfill:
+    // taking it away and adding it again leaves a paused source paused, for
+    // no stated reason, which reads as "a person did".
+    const PAUSE_REASON: &str = "m20261228_000001_image_source_pause_reason";
+    db.execute_unprepared(
+        "UPDATE environment_image_sources SET paused = true, pause_reason = 'rollback' \
+         WHERE environment_id = 9811",
+    )
+    .await?;
+    roll_back_through(&db, PAUSE_REASON).await?;
+    assert!(!column_exists(&db, "environment_image_sources", "pause_reason").await?);
+    Migrator::up(&db, None).await?;
+    assert!(column_is_nullable(&db, "environment_image_sources", "pause_reason").await?);
+    let row = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT paused, pause_reason FROM environment_image_sources \
+             WHERE environment_id = 9811"
+                .to_string(),
+        ))
+        .await?
+        .expect("the source");
+    assert!(row.try_get::<bool>("", "paused")?);
+    assert_eq!(row.try_get::<Option<String>>("", "pause_reason")?, None);
 
     // The source belongs to its environment and goes with it.
     db.execute_unprepared("DELETE FROM environments WHERE id = 9811")

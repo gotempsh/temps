@@ -355,7 +355,9 @@ impl LoadBalancer {
         // so it is let through to the app over the connection it came on.
         // The signature is bound to this host and expires in seconds, and
         // it is only read for a request that would otherwise be redirected.
-        if needs_redirect && !self.authenticated_probe(session) {
+        // A probe that asks for a visitor's route is redirected like one.
+        if needs_redirect && (!self.authenticated_probe(session) || Self::asks_as_visitor(session))
+        {
             // Build the HTTPS redirect URL preserving path and query string
             let redirect_url = if let Some(query) = &ctx.query_string {
                 format!(
