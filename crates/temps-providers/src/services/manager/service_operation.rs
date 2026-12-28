@@ -30,8 +30,6 @@ use temps_providers_postgres::postgres_cluster_tls::{
 use temps_service_protocol::operation::{BackupTools, ClusterAuthStep, SwitchoverToken};
 use temps_service_protocol::{ServiceOperation, ServiceOperationCommand, ServiceOperationRefusal};
 
-use super::archive_key::WALG_ENV_PATH;
-use super::cluster_backup::{build_walg_env, write_walg_env_script, WALG_ENV_VAR};
 use super::restored_databases::inventory_command;
 use crate::externalsvc::postgres_cluster::{
     AuthUpgradeStep, ClusterAuthSecrets, PostgresClusterService,
@@ -43,7 +41,6 @@ use crate::externalsvc::postgres_switchover::fence::{
 };
 use crate::externalsvc::postgres_walg_backup::ownership_repair_command;
 use crate::externalsvc::tcp_probe::{connect_probe_script, probe_env, CONNECT_PROBE_TIMEOUT_SECS};
-use crate::externalsvc::worker_data::s3_credentials;
 use crate::services::{ExternalServiceError, ExternalServiceManager};
 
 /// Shell test that exits 0 only if every MariaDB physical PITR tool resolves.
@@ -464,74 +461,6 @@ pub fn service_operation_command(
                 None,
             )
         }
-        ServiceOperation::WriteWalgSettings {
-            destination,
-            walg_prefix,
-        } => {
-            check.rule(
-                walg_prefix.starts_with("s3://"),
-                "walg_prefix",
-                "must be an s3:// location",
-            )?;
-            for (parameter, value) in [
-                ("walg_prefix", walg_prefix.as_str()),
-                ("destination.region", &destination.region),
-                ("destination.access_key_id", &destination.access_key_id),
-                (
-                    "destination.secret_access_key",
-                    &destination.secret_access_key,
-                ),
-            ] {
-                check.text(parameter, value)?;
-            }
-            for (parameter, value) in [
-                ("destination.endpoint", &destination.endpoint),
-                ("destination.session_token", &destination.session_token),
-            ] {
-                check.text(parameter, value.as_deref().unwrap_or_default())?;
-            }
-            let credentials = s3_credentials(destination);
-            // `build_walg_env` quotes every value for the shell that sources
-            // the file and refuses a line break, so no value can end its own
-            // line or the quoting.
-            let lines = build_walg_env(&credentials, walg_prefix, credentials.endpoint.as_deref())
-                .map_err(|reason| ServiceOperationRefusal::InvalidParameter {
-                    operation: operation.name(),
-                    parameter: "destination",
-                    rule: format!("is not usable: {reason}"),
-                })?;
-            // As postgres, whose home directory it is: the archiver and the
-            // backups read the file as that user, and a lock file of root
-            // would shut them out. The contents go in the environment, which
-            // keeps the credentials off the command line.
-            command(
-                strings(["sh", "-c", &write_walg_env_script(WALG_ENV_PATH)]),
-                [(WALG_ENV_VAR.to_string(), lines.join("\n"))],
-                Some("postgres"),
-            )
-        }
-        ServiceOperation::PushClusterBaseBackup {} => shell(
-            // The same settings file `archive_command` sources, so backups
-            // and WAL go to one repository.
-            ". /var/lib/postgresql/walg.env && wal-g backup-push /var/lib/postgresql/pgdata"
-                .to_string(),
-            Some("postgres"),
-        ),
-        ServiceOperation::EnableClusterWalArchiving {
-            username,
-            password,
-            database,
-        } => {
-            check.text("username", username)?;
-            check.text("password", password)?;
-            check.psql_database("database", database)?;
-            command(
-                enable_archiving_command(username, database),
-                // Not on the command line, where `ps` would show it.
-                [("PGPASSWORD".to_string(), password.clone())],
-                Some("postgres"),
-            )
-        }
         ServiceOperation::ReadServedCertificate {} => {
             command(served_certificate_command(), [], None)
         }
@@ -674,28 +603,6 @@ pub fn service_operation_command(
             shell(ownership_repair_command(CLUSTER_PGDATA), Some("root"))
         }
     })
-}
-
-/// Point `archive_command` at WAL-G, with the settings file
-/// [`ServiceOperation::WriteWalgSettings`] writes. `archive_mode` takes effect
-/// only at the next server restart: pg_auto_failover tolerates one, and until
-/// then WAL stays on the member.
-fn enable_archiving_command(username: &str, database: &str) -> Vec<String> {
-    strings([
-        "psql",
-        "-U",
-        username,
-        "-d",
-        database,
-        "-c",
-        "ALTER SYSTEM SET archive_command = '. /var/lib/postgresql/walg.env && wal-g wal-push %p'",
-        "-c",
-        "ALTER SYSTEM SET archive_mode = 'on'",
-        "-c",
-        "ALTER SYSTEM SET wal_level = 'replica'",
-        "-c",
-        "SELECT pg_reload_conf()",
-    ])
 }
 
 /// What the exit code of [`ServiceOperation::CheckBackupTools`] says. `None`:

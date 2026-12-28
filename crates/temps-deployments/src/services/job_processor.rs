@@ -2325,7 +2325,11 @@ async fn create_preview_environment(
 }
 
 /// Copy project environment variables marked for preview to a preview environment
-/// Creates junction table entries linking env vars with include_in_preview=true to the new environment
+/// Creates junction table entries linking env vars with include_in_preview=true to the new environment.
+///
+/// A project-wide variable is left unlinked: having no link is what makes it
+/// project-wide, so linking it here would take it away from every other
+/// environment. Deployments give it to previews without one.
 async fn copy_environment_variables_to_preview(
     db: Arc<DbConnection>,
     preview_environment_id: i32,
@@ -2337,20 +2341,25 @@ async fn copy_environment_variables_to_preview(
     let preview_env_vars = env_vars::Entity::find()
         .filter(env_vars::Column::ProjectId.eq(project_id))
         .filter(env_vars::Column::IncludeInPreview.eq(true))
+        .find_with_related(env_var_environments::Entity)
         .all(db.as_ref())
         .await
-        .map_err(|e| format!("Failed to query project environment variables: {}", e))?;
+        .map_err(|e| format!("Failed to query project environment variables: {}", e))?
+        .into_iter()
+        .filter(|(env_var, links)| env_var.environment_id.is_some() || !links.is_empty())
+        .map(|(env_var, _)| env_var)
+        .collect::<Vec<_>>();
 
     if preview_env_vars.is_empty() {
         info!(
-            "No environment variables marked for preview found in project {}",
+            "No environment variables to link to previews found in project {}",
             project_id
         );
         return Ok(());
     }
 
     info!(
-        "Found {} environment variable(s) marked for preview in project {}",
+        "Found {} environment variable(s) to link to previews in project {}",
         preview_env_vars.len(),
         project_id
     );
@@ -6903,7 +6912,33 @@ mod tests {
         .insert(db.as_ref())
         .await?;
         // What the project currently says every preview receives.
+        let production = environments::ActiveModel {
+            project_id: Set(project.id),
+            name: Set("production".to_string()),
+            slug: Set("production".to_string()),
+            host: Set(String::new()),
+            upstreams: Set(UpstreamList::default()),
+            subdomain: Set("preview-revival-production".to_string()),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await?;
         let policy = new_var("PREVIEW_API_URL", true).insert(db.as_ref()).await?;
+        env_var_environments::ActiveModel {
+            env_var_id: Set(policy.id),
+            environment_id: Set(production.id),
+            created_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await?;
+        // Bound to no environment: a link to the preview would take it away
+        // from production.
+        new_var("PROJECT_WIDE_URL", true)
+            .insert(db.as_ref())
+            .await?;
 
         let found = find_environments_for_branch(db.clone(), &project, "feature-x").await?;
         assert_eq!(found.len(), 1);

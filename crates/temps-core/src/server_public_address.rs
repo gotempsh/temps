@@ -18,4 +18,13 @@ pub trait ServerPublicAddress: Send + Sync {
     /// The public address this machine reaches the internet from, detected
     /// by the server (and cached). `None` when it cannot be told.
     async fn detected_public_ip(&self) -> Option<IpAddr>;
+
+    /// The addresses on this machine's own network interfaces. The check
+    /// that opens an address from this server dials no other private address,
+    /// so an implementation that cannot tell says none, and nothing is dialed.
+    /// Networks that exist only inside this machine (container bridges) are
+    /// left out: nobody else is on them.
+    fn own_addresses(&self) -> Vec<IpAddr> {
+        Vec::new()
+    }
 }

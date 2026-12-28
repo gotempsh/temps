@@ -306,6 +306,11 @@ impl OnDemandManager {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_recorded_activity(&self, environment_id: i32) -> bool {
+        self.last_activity.contains_key(&environment_id)
+    }
+
     /// Check if a domain maps to a sleeping environment.
     /// Returns wake info if found.
     pub fn get_sleeping_environment(&self, domain: &str) -> Option<SleepingEnvironmentInfo> {

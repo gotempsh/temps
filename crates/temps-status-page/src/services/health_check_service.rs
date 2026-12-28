@@ -3869,6 +3869,8 @@ mod tests {
                     address: address.into(),
                     kind,
                     way_in: None,
+                    extent: None,
+                    url: None,
                 }
             }),
             no_address_reason: no_address.map(str::to_string),

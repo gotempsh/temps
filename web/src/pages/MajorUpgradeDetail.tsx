@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { getServiceOptions } from '@/api/client/@tanstack/react-query.gen'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -23,6 +24,8 @@ import { usePageTitle } from '@/hooks/usePageTitle'
 import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
 import {
   cancelPgUpgrade,
+  CLUSTER_MAJOR_UPGRADE_DOCS_URL,
+  CLUSTER_MAJOR_UPGRADE_REASON,
   getPgUpgrade,
   getPgUpgradeLogs,
   isTerminal,
@@ -176,6 +179,14 @@ export function MajorUpgradeDetail() {
       return status && isTerminal(status) ? false : 3000
     },
   })
+
+  // An upgrade recorded before clusters were refused cannot be retried. When
+  // the service cannot be read, Retry stays and the server gives the reason.
+  const { data: service, isPending: servicePending } = useQuery({
+    ...getServiceOptions({ path: { id: serviceIdNum } }),
+    enabled: Number.isFinite(serviceIdNum) && Number.isFinite(upgradeIdNum),
+  })
+  const isCluster = service?.service.topology === 'cluster'
 
   const retryMutation = useMutation({
     mutationFn: () => retryPgUpgrade(serviceIdNum, upgradeIdNum),
@@ -368,7 +379,9 @@ export function MajorUpgradeDetail() {
                 Cancel
               </Button>
             ) : null}
-            {upgrade.status === 'failed' || upgrade.status === 'cancelled' ? (
+            {!servicePending &&
+            !isCluster &&
+            (upgrade.status === 'failed' || upgrade.status === 'cancelled') ? (
               <Button
                 size="sm"
                 onClick={() => retryMutation.mutate()}
@@ -399,6 +412,20 @@ export function MajorUpgradeDetail() {
                 <span className="break-all font-mono text-xs">
                   {upgrade.error_message}
                 </span>
+              </Callout>
+            ) : null}
+            {isCluster ? (
+              <Callout tone="warning" title="Major version upgrade">
+                {CLUSTER_MAJOR_UPGRADE_REASON} This attempt may have turned on
+                WAL archiving, which you should check.{' '}
+                <a
+                  href={CLUSTER_MAJOR_UPGRADE_DOCS_URL}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="underline underline-offset-4"
+                >
+                  Read more
+                </a>
               </Callout>
             ) : null}
 

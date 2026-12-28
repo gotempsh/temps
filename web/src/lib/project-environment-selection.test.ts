@@ -222,6 +222,36 @@ describe('withReachability', () => {
     })
   })
 
+  test('one that opens on the network says so, and is no warning', () => {
+    expect(
+      withReachability(live, {
+        kind: 'inside',
+        address: 'app.internal.example.com',
+        url: 'http://app.internal.example.com',
+        extent: 'network',
+      })
+    ).toMatchObject({
+      tone: 'ok',
+      label: 'Reachable on your network',
+      explainedAt: 'reachability',
+    })
+  })
+
+  test('one that lost the internet warns, and says where it still opens', () => {
+    const status = withReachability(live, {
+      kind: 'lost_internet',
+      reason: 'DNS points it at a private address.',
+      opens: 'network',
+    })
+    expect(status).toMatchObject({
+      tone: 'warn',
+      label: 'Not reachable from the internet',
+    })
+    expect(status.detail).toBe(
+      'Reachable on your network. DNS points it at a private address.'
+    )
+  })
+
   test('a failed deployment still says Failed, whatever the address', () => {
     const failed = {
       tone: 'error' as const,

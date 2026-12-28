@@ -488,7 +488,7 @@ impl WorkflowPlanner {
 
     /// Gather all environment variables for a deployment
     /// This includes:
-    /// 1. Environment variables from the env_vars table for the specific environment (via env_var_environments junction table)
+    /// 1. The project's variables for this environment: its own ones and the project-wide ones
     /// 2. Runtime environment variables from external services linked to the project
     /// 3. Sentry DSN environment variables - auto-generated per project/environment:
     ///    - `SENTRY_DSN` and `SENTRY_TUNNEL` are always added (server-side / generic).
@@ -523,7 +523,7 @@ impl WorkflowPlanner {
         token_access: DeploymentTokenAccess,
     ) -> anyhow::Result<GatheredVariables> {
         use std::collections::{BTreeMap, HashMap};
-        use temps_entities::{env_var_environments, env_vars, project_services};
+        use temps_entities::project_services;
 
         let mut env_vars_map = HashMap::new();
         let mut explicit_project_vars = HashMap::new();
@@ -537,50 +537,39 @@ impl WorkflowPlanner {
         env_vars_map.insert("HOST".to_string(), "0.0.0.0".to_string());
         public_values.record("HOST", "0.0.0.0");
 
-        // 1. Get environment variables for this project and environment
-        // Query through the env_var_environments junction table to get all env vars
-        // associated with this environment
-        let env_var_ids: Vec<i32> = env_var_environments::Entity::find()
-            .filter(env_var_environments::Column::EnvironmentId.eq(environment.id))
-            .all(self.db.as_ref())
-            .await?
-            .into_iter()
-            .map(|eve| eve.env_var_id)
-            .collect();
-
-        if !env_var_ids.is_empty() {
-            let env_vars_list = env_vars::Entity::find()
-                .filter(env_vars::Column::Id.is_in(env_var_ids))
-                .filter(env_vars::Column::ProjectId.eq(project.id))
-                .all(self.db.as_ref())
-                .await?;
-
-            for env_var in env_vars_list {
-                let value = if env_var.is_encrypted {
-                    self.encryption_service
-                        .decrypt_string(&env_var.value)
-                        .map_err(|e| {
-                            anyhow::anyhow!(
-                                "Failed to decrypt environment variable '{}' (id={}): {}",
-                                env_var.key,
-                                env_var.id,
-                                e
-                            )
-                        })?
-                } else {
-                    env_var.value
-                };
-                if env_var.is_secret {
-                    secrets.mark(env_var.key.clone(), value.clone());
-                } else {
-                    public_values.record(env_var.key.clone(), value.clone());
-                }
-                explicit_project_vars.insert(env_var.key, value);
+        // 1. The project's own variables for this environment, selected as a
+        // promotion and a rollback select them.
+        let project_variables = super::env_resolver::load_effective_environment_variables(
+            self.db.as_ref(),
+            project.id,
+            environment,
+        )
+        .await?;
+        for env_var in project_variables.into_values() {
+            let value = if env_var.is_encrypted {
+                self.encryption_service
+                    .decrypt_string(&env_var.value)
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "Failed to decrypt environment variable '{}' (id={}): {}",
+                            env_var.key,
+                            env_var.id,
+                            e
+                        )
+                    })?
+            } else {
+                env_var.value
+            };
+            if env_var.is_secret {
+                secrets.mark(env_var.key.clone(), value.clone());
+            } else {
+                public_values.record(env_var.key.clone(), value.clone());
             }
+            explicit_project_vars.insert(env_var.key, value);
         }
 
         debug!(
-            "📦 Loaded {} environment variables from env_vars table via env_var_environments",
+            "📦 Loaded {} effective project environment variables",
             explicit_project_vars.len()
         );
 
@@ -3842,6 +3831,113 @@ mod tests {
         Ok(())
     }
 
+    /// Project-wide variables reach a deployment whatever becomes of its token:
+    /// refused, replaced, or set by the project itself for every environment.
+    #[tokio::test]
+    async fn project_wide_variables_reach_a_deployment_whatever_its_token_is(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use temps_core::saves::Saves;
+        use temps_entities::{deployment_tokens, env_vars};
+
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Docker unavailable; skipping variables and token test: {error}");
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let db = test_db.connection_arc();
+        let encryption = create_test_encryption_service();
+        let planner = WorkflowPlanner::new(
+            db.clone(),
+            Arc::new(LogService::new(std::env::temp_dir())),
+            create_test_external_service_manager(db.clone()),
+            create_test_config_service(db.clone()),
+            create_test_dsn_service(db.clone()),
+            encryption.clone(),
+        );
+        let (project, environment, deployment) =
+            create_test_project(db.as_ref(), Preset::NextJs).await?;
+        let add_project_wide = |key: &str, value: &str| {
+            let sealed = encryption.encrypt_string(value).unwrap();
+            env_vars::ActiveModel {
+                project_id: Set(project.id),
+                key: Set(key.to_string()),
+                value: Set(sealed),
+                is_encrypted: Set(true),
+                is_secret: Set(true),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+        };
+        let gather = || {
+            planner.gather_environment_variables(
+                &project,
+                &environment,
+                &deployment,
+                DeploymentTokenAccess::MintIfMissing,
+            )
+        };
+        let wide = |gathered: &GatheredVariables| gathered.values.get("WIDE").cloned();
+        let token = |gathered: &GatheredVariables| gathered.values.get("TEMPS_API_TOKEN").cloned();
+        add_project_wide("WIDE", "wide").await?;
+
+        // No token can be made: the variable is there, and the reason is said.
+        encryption.set_saves(Saves::OnlyMadeByTemps);
+        let refused = gather().await?;
+        assert_eq!(wide(&refused).as_deref(), Some("wide"));
+        assert_eq!(token(&refused), None);
+        assert_eq!(
+            refused.token_notice,
+            Some(super::super::env_resolver::REFUSED_TOKEN_NOTICE)
+        );
+
+        // A token this key does not read is kept while another may, and replaced
+        // once this one is on record. The variable is there both times.
+        encryption.set_saves(Saves::Open);
+        let first = token(&gather().await?).expect("the project gets a token");
+        let stored = deployment_tokens::Entity::find()
+            .one(db.as_ref())
+            .await?
+            .expect("the token is stored");
+        let another_key = EncryptionService::new(&"ab".repeat(32))?;
+        let mut unreadable: deployment_tokens::ActiveModel = stored.into();
+        unreadable.encrypted_token = Set(Some(another_key.encrypt_string(&first)?));
+        unreadable.update(db.as_ref()).await?;
+        let kept = gather().await?;
+        assert_eq!(wide(&kept).as_deref(), Some("wide"));
+        assert_eq!(token(&kept), None);
+        assert_eq!(
+            kept.token_notice,
+            Some(super::super::env_resolver::UNREADABLE_TOKEN_NOTICE)
+        );
+        let provider = Arc::new(encryption.local_key_provider());
+        temps_config::data_keys::DataKeys::new(db.clone(), encryption.clone(), provider)
+            .ensure_derivation_key()
+            .await?;
+        let replaced = gather().await?;
+        let second = token(&replaced).expect("the token is replaced");
+        assert_ne!(second, first);
+        assert_eq!(wide(&replaced).as_deref(), Some("wide"));
+        assert_eq!(replaced.token_notice, None);
+
+        // A project-wide token of the project's own fills the gap, so there is
+        // nothing to say.
+        deployment_tokens::Entity::delete_many()
+            .exec(db.as_ref())
+            .await?;
+        add_project_wide("TEMPS_API_TOKEN", "the project's own").await?;
+        encryption.set_saves(Saves::OnlyMadeByTemps);
+        let own = gather().await?;
+        assert_eq!(token(&own).as_deref(), Some("the project's own"));
+        assert_eq!(wide(&own).as_deref(), Some("wide"));
+        assert_eq!(own.token_notice, None);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_project_without_git_info() -> Result<(), Box<dyn std::error::Error>> {
         let test_db = TestDatabase::with_migrations().await?;
@@ -5572,6 +5668,172 @@ mod tests {
         // Another environment's variable is not inherited at all.
         assert!(!build_args.contains_key("VITE_STAGING_ONLY"));
         assert!(!keys.contains("VITE_STAGING_ONLY"), "keys: {keys:?}");
+        Ok(())
+    }
+
+    /// A deploy selects the project's variables as a rollback does:
+    /// project-wide ones reach every environment (a preview only when they opt
+    /// in), an environment's own value wins, and a variable of another
+    /// environment is never delivered.
+    #[tokio::test]
+    async fn project_wide_variables_are_delivered_and_other_environments_stay_out(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use temps_entities::{env_var_environments, env_vars};
+
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Docker unavailable; skipping project-wide variables test: {error}");
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let db = test_db.connection_arc();
+        let encryption_service = create_test_encryption_service();
+        let planner = WorkflowPlanner::new(
+            db.clone(),
+            Arc::new(LogService::new(std::env::temp_dir())),
+            create_test_external_service_manager(db.clone()),
+            create_test_config_service(db.clone()),
+            create_test_dsn_service(db.clone()),
+            encryption_service.clone(),
+        );
+        let (project, production, deployment) =
+            create_test_project(db.as_ref(), Preset::NextJs).await?;
+        let add_environment = |slug: &str, is_preview: bool| {
+            environments::ActiveModel {
+                project_id: Set(project.id),
+                name: Set(slug.to_string()),
+                slug: Set(slug.to_string()),
+                host: Set(String::new()),
+                upstreams: Set(UpstreamList::default()),
+                subdomain: Set(format!("test-project-{slug}")),
+                is_preview: Set(is_preview),
+                created_at: Set(Utc::now()),
+                updated_at: Set(Utc::now()),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+        };
+        let staging = add_environment("staging", false).await?;
+        let preview = add_environment("preview", true).await?;
+
+        // (key, value, older environment column, link, in previews, secret).
+        // Each override is inserted before the project-wide row, so the
+        // newest row does not win by accident.
+        for (key, value, column, link, include_in_preview, is_secret) in [
+            ("WIDE", "wide", None, None, false, false),
+            ("WIDE_SECRET", "wide-secret", None, None, false, true),
+            ("WIDE_PREVIEW", "wide-preview", None, None, true, false),
+            (
+                "SHARED",
+                "production",
+                None,
+                Some(production.id),
+                false,
+                true,
+            ),
+            ("SHARED", "wide", None, None, false, false),
+            ("OLDER", "older", Some(production.id), None, false, false),
+            ("STAGING", "staging", None, Some(staging.id), false, true),
+            (
+                "LINKED_PREVIEW",
+                "linked",
+                None,
+                Some(production.id),
+                true,
+                false,
+            ),
+        ] {
+            let variable = env_vars::ActiveModel {
+                project_id: Set(project.id),
+                environment_id: Set(column),
+                key: Set(key.to_string()),
+                value: Set(encryption_service.encrypt_string(value)?),
+                is_encrypted: Set(true),
+                is_secret: Set(is_secret),
+                include_in_preview: Set(include_in_preview),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await?;
+            if let Some(environment_id) = link {
+                env_var_environments::ActiveModel {
+                    env_var_id: Set(variable.id),
+                    environment_id: Set(environment_id),
+                    ..Default::default()
+                }
+                .insert(db.as_ref())
+                .await?;
+            }
+        }
+
+        let keys = [
+            "WIDE",
+            "WIDE_SECRET",
+            "WIDE_PREVIEW",
+            "SHARED",
+            "OLDER",
+            "STAGING",
+            "LINKED_PREVIEW",
+        ];
+        for (environment, expected, expected_secrets) in [
+            (
+                &production,
+                vec![
+                    ("WIDE", "wide"),
+                    ("WIDE_SECRET", "wide-secret"),
+                    ("WIDE_PREVIEW", "wide-preview"),
+                    ("SHARED", "production"),
+                    ("OLDER", "older"),
+                    ("LINKED_PREVIEW", "linked"),
+                ],
+                vec!["SHARED", "WIDE_SECRET"],
+            ),
+            (
+                &staging,
+                vec![
+                    ("WIDE", "wide"),
+                    ("WIDE_SECRET", "wide-secret"),
+                    ("WIDE_PREVIEW", "wide-preview"),
+                    ("SHARED", "wide"),
+                    ("STAGING", "staging"),
+                ],
+                vec!["STAGING", "WIDE_SECRET"],
+            ),
+            (
+                &preview,
+                vec![
+                    ("WIDE_PREVIEW", "wide-preview"),
+                    ("LINKED_PREVIEW", "linked"),
+                ],
+                vec![],
+            ),
+        ] {
+            let gathered = planner
+                .gather_environment_variables(
+                    &project,
+                    environment,
+                    &deployment,
+                    DeploymentTokenAccess::ExistingOnly,
+                )
+                .await?;
+            let delivered: Vec<(&str, &str)> = keys
+                .iter()
+                .filter_map(|key| Some((*key, gathered.values.get(*key)?.as_str())))
+                .collect();
+            assert_eq!(delivered, expected, "environment {}", environment.slug);
+
+            let secret_names = gathered.secrets.names_in(&gathered.values);
+            let public = gathered.public.worker_build_arg_keys(&gathered.values);
+            for (key, _) in expected {
+                let is_secret = expected_secrets.contains(&key);
+                assert_eq!(secret_names.contains(key), is_secret, "{key}");
+                assert_eq!(public.iter().any(|name| name == key), !is_secret, "{key}");
+            }
+        }
         Ok(())
     }
 

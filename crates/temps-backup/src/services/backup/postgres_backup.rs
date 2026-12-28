@@ -104,6 +104,10 @@ impl BackupService {
         Ok(())
     }
 
+    /// Back up the control plane and every service in one call. Only tests call
+    /// it: scheduled and manual runs back up each target with its own engine
+    /// through the runner. A cluster has no engine here, so it is reported as a
+    /// failed service, by name and with where its backups are taken.
     pub async fn create_backup(
         &self,
         schedule_id: Option<i32>,

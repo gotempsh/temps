@@ -289,11 +289,11 @@ run the command the deployment declared, in that deployment's own candidate
 container, never a command or a container a caller names.
 
 Managed-service maintenance needs commands in containers too: backup tool
-detection, cluster membership, switchover and TLS, WAL-G base backups, project
-logins, their previews and handovers, restored-database checks, storage
-reachability. It used to go through one agent route, `/agent/services/exec`,
-which runs the command line it is sent, and a worker cannot tell a legitimate
-one from any other. Two changes close that:
+detection, cluster membership, switchover and TLS, project logins, their
+previews and handovers, restored-database checks, storage reachability. It used
+to go through one agent route, `/agent/services/exec`, which runs the command
+line it is sent, and a worker cannot tell a legitimate one from any other. Two
+changes close that:
 
 - **The control plane names an operation; the worker builds the command.**
   `/agent/services/operation` takes one variant of a closed set
