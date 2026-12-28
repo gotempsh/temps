@@ -53,6 +53,7 @@ test('offers every permission accepted by the deployment-token service', () => {
     'visitors:enrich',
     'emails:send',
     'errors:read',
+    'source_maps:write',
     'ai_gateway:execute',
     'flags:read',
     'blob:read',
@@ -122,13 +123,13 @@ test('says what deleting the injected token leads to on the next deploy', () => 
   expect(deploymentTokenDeleteConsequences(null)).not.toContain('next deploy')
   expect(
     deploymentTokenDeleteConsequences(environments, [environments])
-  ).toContain('The next deploy mints a new full-access TEMPS_API_TOKEN')
+  ).toContain('The next deploy mints a new TEMPS_API_TOKEN')
   expect(
     deploymentTokenDeleteConsequences(environments, [environments, projectWide])
   ).toContain('use the project-wide injected token instead')
   expect(
     deploymentTokenDeleteConsequences(projectWide, [environments, projectWide])
-  ).toContain('The next deploy mints a new full-access TEMPS_API_TOKEN')
+  ).toContain('The next deploy mints a new TEMPS_API_TOKEN')
   expect(
     injectedTokenTitle(environments, [environments, projectWide])
   ).toContain('deploys of its environment use the project-wide injected token')
@@ -169,7 +170,7 @@ test('promises neither outcome when the project-wide token may be beyond the loa
   ).toContain('use the project-wide injected token instead')
   expect(
     deploymentTokenDeleteConsequences(projectWide, [projectWide], false)
-  ).toContain('The next deploy mints a new full-access TEMPS_API_TOKEN')
+  ).toContain('The next deploy mints a new TEMPS_API_TOKEN')
 })
 
 test('the activate toggle says what it does to deploys, and is not offered for an expired token', () => {

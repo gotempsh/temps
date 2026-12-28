@@ -3340,11 +3340,11 @@ export type AppSettings = {
     control_plane_resources?: ControlPlaneResourceSettings;
     /**
      * What the deployments of a project created from now on may do in the
-     * Temps API, until the project chooses for itself. `full`, the default,
-     * is what every project had before the choice existed; `none` gives them
-     * no `TEMPS_API_TOKEN`. A trigger on `projects` reads it from the stored
-     * settings row, by this name, and takes a missing one as `full` too.
-     * Projects that exist are not changed.
+     * Temps API, until the project chooses for itself. `none`, the default,
+     * gives them no `TEMPS_API_TOKEN`; `full` is what every project had
+     * before the choice existed. A trigger on `projects` reads it from the
+     * stored settings row, by this name, and takes a missing one as `none`
+     * too. Projects that exist are not changed.
      */
     default_deployment_api_access?: DeploymentApiAccess;
     disk_space_alert?: DiskSpaceAlertSettings;
@@ -7662,6 +7662,11 @@ export type CloudflareProjectCapability = {
     bunny_default_enabled: boolean;
     bunny_reason?: string | null;
     configured: boolean;
+    /**
+     * What a new project's apps may do in the Temps API when the creation
+     * does not say.
+     */
+    default_deployment_api_access: DeploymentApiAccess;
     default_enabled: boolean;
     reason?: string | null;
     setup_path?: string | null;
@@ -11657,6 +11662,7 @@ export type CreateProjectFromTemplateRequest = {
      */
     cpu_request?: number | null;
     delivery_provider?: string | null;
+    deployment_api_access?: SetDeploymentApiAccessRequest | null;
     /**
      * Environment variables to set (key-value pairs)
      */
@@ -11817,6 +11823,7 @@ export type CreateProjectRequest = {
      * Choose a delivery provider for this project. `none` disables the global default.
      */
     delivery_provider?: string | null;
+    deployment_api_access?: SetDeploymentApiAccessRequest | null;
     directory?: string;
     /**
      * Environment variables to seed the default (production) environment with.
@@ -13847,8 +13854,7 @@ export type DeploymentApiAccessResponse = {
     available_features: Array<DeploymentApiFeatureInfo>;
     /**
      * `false` for a project without a stored choice, which has full access:
-     * one from before the choice existed, or created while full access was
-     * the default for new projects.
+     * one from before the choice existed.
      */
     chosen: boolean;
     /**
@@ -13872,7 +13878,7 @@ export type DeploymentApiAccessResponse = {
 /**
  * A part of the Temps API a deployed application can use.
  */
-export type DeploymentApiFeature = 'visitors' | 'analytics' | 'errors' | 'email' | 'ai' | 'flags' | 'kv' | 'blob';
+export type DeploymentApiFeature = 'visitors' | 'analytics' | 'email' | 'ai' | 'flags' | 'kv' | 'blob' | 'source_maps';
 
 /**
  * One feature and what choosing it lets a deployment do.
@@ -43021,6 +43027,9 @@ export type SetCredentialDeliveryBody = {
     mode: EnvironmentCredentialDelivery;
 };
 
+/**
+ * The access a project's deployments are given.
+ */
 export type SetDeploymentApiAccessRequest = {
     /**
      * The features the project's applications use. Required with
@@ -53374,11 +53383,11 @@ export type AppSettingsWritable = {
     control_plane_resources?: ControlPlaneResourceSettings;
     /**
      * What the deployments of a project created from now on may do in the
-     * Temps API, until the project chooses for itself. `full`, the default,
-     * is what every project had before the choice existed; `none` gives them
-     * no `TEMPS_API_TOKEN`. A trigger on `projects` reads it from the stored
-     * settings row, by this name, and takes a missing one as `full` too.
-     * Projects that exist are not changed.
+     * Temps API, until the project chooses for itself. `none`, the default,
+     * gives them no `TEMPS_API_TOKEN`; `full` is what every project had
+     * before the choice existed. A trigger on `projects` reads it from the
+     * stored settings row, by this name, and takes a missing one as `none`
+     * too. Projects that exist are not changed.
      */
     default_deployment_api_access?: DeploymentApiAccess;
     disk_space_alert?: DiskSpaceAlertSettings;
@@ -90132,7 +90141,7 @@ export type CreateProjectErrors = {
      */
     400: unknown;
     /**
-     * Insufficient permissions: `projects:create`, plus `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; `git_repositories:read` and a git connection you connected or one shared with the team (`code: connection_not_shared` otherwise); or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045); or the project now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been created
+     * Insufficient permissions: `projects:create`, plus `deployment_tokens:write` and every permission given for `deployment_api_access`, `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; `git_repositories:read` and a git connection you connected or one shared with the team (`code: connection_not_shared` otherwise); or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045); or the project now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been created
      */
     403: unknown;
     /**
@@ -90144,7 +90153,7 @@ export type CreateProjectErrors = {
      */
     422: ProblemDetails;
     /**
-     * The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)
+     * The reserved slug, or giving the project's apps access to the Temps API, requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)
      */
     428: unknown;
     /**
@@ -90274,7 +90283,7 @@ export type CreateProjectFromTemplateErrors = {
      */
     422: ProblemDetails;
     /**
-     * The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)
+     * The reserved slug, or giving the project's apps access to the Temps API, requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)
      */
     428: unknown;
     /**
@@ -120007,11 +120016,15 @@ export type UpdateSettingsErrors = {
      */
     401: unknown;
     /**
+     * Insufficient permissions, or the new default for deployments' API access gives more than the caller holds; nothing was saved
+     */
+    403: unknown;
+    /**
      * `expected_revision` is stale (the settings changed since they were read), the settings kept changing while a save without one was applied, the public ingress hostname is in use, or the save changes the external URL and approvals were turned on after it was checked (`APPROVAL_NOW_REQUIRED`); nothing was saved
      */
     409: unknown;
     /**
-     * Loosening a sign-in rule needs the second factor on this installation; nothing was saved
+     * Loosening a sign-in rule, or giving the deployments of new projects more API access, needs the second factor on this installation; nothing was saved
      */
     428: unknown;
     /**

@@ -8,14 +8,11 @@ import {
   listDeploymentTokensQueryKey,
   setDeploymentApiAccessMutation,
 } from '@/api/client/@tanstack/react-query.gen'
+import { DeploymentApiAccessFields } from '@/components/project/DeploymentApiAccessFields'
 import { Button } from '@/components/ui/button'
-import { Checkbox } from '@/components/ui/checkbox'
 import { ErrorAlert } from '@/components/utils/ErrorAlert'
-import { Label } from '@/components/ui/label'
-import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
 import { Skeleton } from '@/components/ui/skeleton'
 import {
-  API_ACCESS_MODES,
   API_FEATURES,
   apiAccessForm,
   apiAccessRequest,
@@ -38,12 +35,12 @@ const schema = z
       z.enum([
         'visitors',
         'analytics',
-        'errors',
         'email',
         'ai',
         'flags',
         'kv',
         'blob',
+        'source_maps',
       ])
     ),
   })
@@ -120,78 +117,32 @@ function AccessForm({
             features they use to limit what a leaked token could do.
           </p>
         )}
-        <RadioGroup
-          aria-label="Access to the Temps API"
-          value={mode}
-          onValueChange={(value) =>
-            setValue('mode', value as ApiAccessForm['mode'], {
+        {access.mode === 'none' && !formState.isDirty && (
+          <p className="text-sm text-muted-foreground">
+            This project&apos;s apps have no access to the Temps API. If they
+            use one of its features, such as feature flags or email, choose it
+            under Chosen features, save, and deploy again.
+          </p>
+        )}
+        <DeploymentApiAccessFields
+          mode={mode}
+          features={features}
+          available={access.available_features.map(({ feature }) => feature)}
+          used={access.used_features}
+          onModeChange={(value) =>
+            setValue('mode', value, {
+              shouldDirty: true,
+              shouldValidate: formState.isSubmitted,
+            })
+          }
+          onFeaturesChange={(value) =>
+            setValue('features', value, {
               shouldDirty: true,
               shouldValidate: formState.isSubmitted,
             })
           }
           disabled={save.isPending}
-          className="gap-3"
-        >
-          {API_ACCESS_MODES.map((option) => (
-            <div key={option.value} className="flex items-start gap-3">
-              <RadioGroupItem
-                id={`api-access-${option.value}`}
-                value={option.value}
-                className="mt-0.5"
-              />
-              <div className="min-w-0 space-y-0.5">
-                <Label htmlFor={`api-access-${option.value}`}>
-                  {option.label}
-                </Label>
-                <p className="text-sm text-muted-foreground">
-                  {option.description}
-                </p>
-              </div>
-            </div>
-          ))}
-        </RadioGroup>
-
-        {mode === 'features' && (
-          <fieldset
-            className="grid gap-3 pl-7 @lg:grid-cols-2"
-            disabled={save.isPending}
-          >
-            <legend className="sr-only">Features</legend>
-            {access.available_features.map(({ feature }) => (
-              <div key={feature} className="flex items-start gap-2">
-                <Checkbox
-                  id={`api-feature-${feature}`}
-                  checked={features.includes(feature)}
-                  onCheckedChange={(checked) =>
-                    setValue(
-                      'features',
-                      checked === true
-                        ? [...features, feature]
-                        : features.filter((name) => name !== feature),
-                      {
-                        shouldDirty: true,
-                        shouldValidate: formState.isSubmitted,
-                      }
-                    )
-                  }
-                />
-                <div className="min-w-0">
-                  <Label htmlFor={`api-feature-${feature}`}>
-                    {API_FEATURES[feature].label}
-                    {access.used_features.includes(feature) && (
-                      <span className="ml-2 text-xs font-normal text-muted-foreground">
-                        In use
-                      </span>
-                    )}
-                  </Label>
-                  <p className="text-xs text-muted-foreground">
-                    {API_FEATURES[feature].description}
-                  </p>
-                </div>
-              </div>
-            ))}
-          </fieldset>
-        )}
+        />
         {formState.errors.features && (
           <p role="alert" className="text-sm text-destructive">
             {formState.errors.features.message}

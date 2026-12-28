@@ -8,9 +8,10 @@ use crate::context::AuthContext;
 use crate::permissions::Permission;
 use axum::{
     extract::FromRequestParts,
-    http::{request::Parts, StatusCode},
+    http::{header::AUTHORIZATION, request::Parts, HeaderMap, StatusCode},
 };
 use temps_core::problemdetails::{self, Problem};
+use temps_entities::project_deployment_api_access::DEPLOYMENT_API_ACCESS_SETTING;
 
 // Helper function for extracting auth context from request parts
 pub async fn extract_auth_context(parts: &Parts) -> Result<AuthContext, Problem> {
@@ -65,6 +66,26 @@ pub fn check_permissions(
     Ok(())
 }
 
+/// What to say to a request nobody is signed in for. An app its project gives
+/// no token sends an empty one, or its language's word for a missing value, and
+/// learns which setting gives it one.
+fn unauthenticated_detail(headers: &HeaderMap) -> String {
+    const REFUSAL: &str = "You must be authenticated to access this resource";
+    let sent = headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer"))
+        .map(str::trim);
+    match sent {
+        Some("" | "undefined" | "null" | "None" | "nil" | "<nil>") => format!(
+            "{REFUSAL}, and the token sent is empty. An app deployed on Temps is given \
+             TEMPS_API_TOKEN once its project allows the features it uses, under \
+             {DEPLOYMENT_API_ACCESS_SETTING}, and is deployed again"
+        ),
+        Some(_) | None => REFUSAL.to_string(),
+    }
+}
+
 #[derive(Clone)]
 // Custom extractor for AuthContext that provides better error messages
 pub struct RequireAuth(pub AuthContext);
@@ -83,7 +104,7 @@ where
             .ok_or_else(|| {
                 problemdetails::new(StatusCode::UNAUTHORIZED)
                     .with_title("Authentication Required")
-                    .with_detail("You must be authenticated to access this resource")
+                    .with_detail(unauthenticated_detail(&parts.headers))
             })?;
         let path = parts
             .extensions
@@ -180,6 +201,35 @@ mod tests {
             .await
             .expect_err("extract_auth_context needs an auth context");
         assert_eq!(problem.status_code, StatusCode::UNAUTHORIZED);
+    }
+
+    /// An app without a token sends what its language makes of a missing
+    /// variable. Any other wrong token is only refused.
+    #[tokio::test]
+    async fn an_app_without_a_token_is_told_which_setting_gives_it_one() {
+        for (sent, names_the_setting) in [
+            ("Bearer undefined", true),
+            ("Bearer None", true),
+            ("Bearer ", true),
+            ("Bearer", true),
+            ("Bearer dt_revoked", false),
+            ("Basic dXNlcjpwYXNz", false),
+        ] {
+            let mut parts = parts(None);
+            parts
+                .headers
+                .insert(AUTHORIZATION, sent.parse().expect("a header value"));
+            let Err(problem) = RequireAuth::from_request_parts(&mut parts, &()).await else {
+                panic!("RequireAuth accepted '{sent}'");
+            };
+            assert_eq!(problem.status_code, StatusCode::UNAUTHORIZED);
+            let detail = problem.body["detail"].as_str().expect("a detail");
+            assert_eq!(
+                detail.contains("Access to the Temps API"),
+                names_the_setting,
+                "{sent}: {detail}"
+            );
+        }
     }
 
     #[tokio::test]

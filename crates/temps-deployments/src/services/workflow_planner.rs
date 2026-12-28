@@ -1980,7 +1980,7 @@ impl WorkflowPlanner {
                 env_vars.insert("SENTRY_URL".to_string(), sentry_url);
             }
         }
-        // Only a full-access token can upload source maps; a narrowed one
+        // Only a token with `source_maps:write` can upload source maps; another
         // would be refused, so it is not offered (a SENTRY_AUTH_TOKEN the
         // project set is kept either way).
         if token_uploads_source_maps {

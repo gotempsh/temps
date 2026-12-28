@@ -46,6 +46,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use temps_core::problemdetails;
 use temps_core::problemdetails::Problem;
+use temps_entities::project_deployment_api_access::SetDeploymentApiAccessRequest;
 use tokio::io::AsyncWriteExt;
 
 /// Record who tried to claim a slug reserved by the host Docker socket grant
@@ -1156,9 +1157,9 @@ fn refuse_assistant_supplied_service_secrets(
     responses(
         (status = 200, description = "Project created successfully, with its variables, service links and any managed services it asked for", body = ProjectResponse),
         (status = 400, description = "Invalid input, including an invalid managed service or variable; nothing was created"),
-        (status = 403, description = "Insufficient permissions: `projects:create`, plus `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; `git_repositories:read` and a git connection you connected or one shared with the team (`code: connection_not_shared` otherwise); or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045); or the project now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been created"),
+        (status = 403, description = "Insufficient permissions: `projects:create`, plus `deployment_tokens:write` and every permission given for `deployment_api_access`, `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; `git_repositories:read` and a git connection you connected or one shared with the team (`code: connection_not_shared` otherwise); or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045); or the project now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been created"),
         (status = 409, description = "Expected project slug, or a managed service name, is already in use, or approvals were turned on after the request was checked (`error_code` `APPROVAL_NOW_REQUIRED`: send it again to have it approved); no project was created"),
-        (status = 428, description = "The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"),
+        (status = 428, description = "The reserved slug, or giving the project's apps access to the Temps API, requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"),
         (status = 422, description = "A plugin does not allow projects from this source, or the image of a service it asks for; nothing was created", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error. A failure after the project was inserted removes it and every service the request created; the detail says if anything could not be removed")
     ),
@@ -1179,6 +1180,13 @@ pub async fn create_project(
 ) -> Result<impl IntoResponse, Problem> {
     super::compose_security::reject_legacy_sandbox_grants(project.preset_config.as_ref())?;
     require_project_creation_permissions(&auth, &project, ai_call.is_some())?;
+    super::api_access::authorize(
+        state.sensitive_action_authorizer.as_ref(),
+        &auth,
+        project.deployment_api_access.as_ref(),
+        ai_call.is_some(),
+    )
+    .await?;
     // An approved creation links what its requester may use now, and reads
     // through the git connection they may use.
     let authority = temps_auth::RequestAuthority::of(&auth, approved.as_deref());
@@ -1260,9 +1268,11 @@ pub async fn create_project(
         super::approval_gates::create_project(call, &project, holds_docker_socket).await?;
     let owner_user_id = super::approval_gates::creation_owner(&auth, approved.as_deref());
 
+    let deployment_api_access = project.deployment_api_access.clone();
     let project_req = crate::services::types::CreateProjectRequest {
         cloudflare_enabled: project.cloudflare_enabled,
         delivery_provider: project.delivery_provider,
+        deployment_api_access: project.deployment_api_access,
         name: project.name,
         expected_slug: project.expected_slug,
         repo_name: project.repo_name,
@@ -1344,6 +1354,7 @@ pub async fn create_project(
                     audit_context,
                     new_project,
                     created_services,
+                    deployment_api_access,
                 )
                 .await;
             }
@@ -1381,6 +1392,7 @@ async fn audit_project_creation(
     audit_context: AuditContext,
     new_project: &crate::services::types::Project,
     created_services: &[temps_providers::ExternalServiceInfo],
+    deployment_api_access: Option<SetDeploymentApiAccessRequest>,
 ) {
     for service in created_services {
         let audit = temps_providers::handlers::ExternalServiceCreatedAudit {
@@ -1417,6 +1429,7 @@ async fn audit_project_creation(
         main_branch: new_project.main_branch.clone(),
         preset: new_project.preset.clone(),
         automatic_deploy: new_project.automatic_deploy,
+        deployment_api_access,
     };
     if let Err(e) = audit_service.create_audit_log(&audit_event).await {
         error!(
@@ -1810,6 +1823,7 @@ pub async fn update_project(
     let project_req = crate::services::types::CreateProjectRequest {
         cloudflare_enabled: None,
         delivery_provider: None,
+        deployment_api_access: None,
         name: project.name.clone(),
         expected_slug: None,
         repo_name: project.repo_name.clone(),
@@ -4205,7 +4219,7 @@ async fn selected_service_types(
         (status = 403, description = "Insufficient permissions, or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045); or the project now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been created"),
         (status = 404, description = "Template not found"),
         (status = 409, description = "Approvals were turned on after the request was checked (`error_code` `APPROVAL_NOW_REQUIRED`): send it again to have it approved; no project was created. Or the repository name is taken at the Git provider"),
-        (status = 428, description = "The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"),
+        (status = 428, description = "The reserved slug, or giving the project's apps access to the Temps API, requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"),
         (status = 422, description = "A plugin does not allow projects from this source, or the image of a service it asks for; nothing was created", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error")
     ),
@@ -4215,6 +4229,7 @@ pub async fn create_project_from_template(
     State(state): State<Arc<AppState>>,
     RequireAuth(auth): RequireAuth,
     Extension(metadata): Extension<RequestMetadata>,
+    ai_call: Option<Extension<temps_core::ai_tool_call::AiToolCall>>,
     approved: Option<Extension<temps_core::ApprovedChange>>,
     temps_auth::HeldJson {
         value: request,
@@ -4222,6 +4237,13 @@ pub async fn create_project_from_template(
     }: temps_auth::HeldJson<super::templates::CreateProjectFromTemplateRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     require_template_creation_permissions(&auth)?;
+    super::api_access::authorize(
+        state.sensitive_action_authorizer.as_ref(),
+        &auth,
+        request.deployment_api_access.as_ref(),
+        ai_call.is_some(),
+    )
+    .await?;
     // An approved creation links what its requester may use now, and reads
     // through the git connection they may use.
     let authority = temps_auth::RequestAuthority::of(&auth, approved.as_deref());
@@ -4470,6 +4492,7 @@ pub async fn create_project_from_template(
                 deploy_mode,
                 cloudflare_enabled: request.cloudflare_enabled,
                 delivery_provider: request.delivery_provider.clone(),
+                deployment_api_access: request.deployment_api_access.clone(),
             },
             &caller,
         )
@@ -5154,6 +5177,7 @@ mod tests {
         super::super::templates::CreateProjectFromTemplateRequest {
             cloudflare_enabled: None,
             delivery_provider: None,
+            deployment_api_access: None,
             template_slug: "keycloak".to_string(),
             project_name: "Identity".to_string(),
             git_provider_connection_id: None,

@@ -20,10 +20,10 @@ pub const SESSION_IDLE_MINUTES_MIN: u32 = 5;
 /// Longest configurable idle limit: 7 days.
 pub const SESSION_IDLE_MINUTES_MAX: u32 = 7 * 24 * 60;
 
-/// Full access for the deployments of a new project, as every project had
-/// before there was a choice.
+/// No access for the deployments of a new project: it is given per project.
+/// The trigger on `projects` reads a missing default the same way.
 pub(super) fn default_deployment_api_access() -> DeploymentApiAccess {
-    DeploymentApiAccess::Full
+    DeploymentApiAccess::NoToken
 }
 
 pub(super) fn default_session_lifetime_hours() -> u32 {

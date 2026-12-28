@@ -25,12 +25,12 @@ const MODES: readonly DeploymentApiAccess[] = ['none', 'features', 'full']
 const FEATURES: readonly DeploymentApiFeature[] = [
   'visitors',
   'analytics',
-  'errors',
   'email',
   'ai',
   'flags',
   'kv',
   'blob',
+  'source_maps',
 ]
 
 interface DeploymentAccessOptions {
@@ -70,6 +70,17 @@ export function parseAccess(
     throw new Error('--features applies only to --mode features')
   }
   return { mode: mode as DeploymentApiAccess, features: features as DeploymentApiFeature[] }
+}
+
+/**
+ * What `projects create --api-access` asks for: `none`, `full`, or the
+ * features the apps use.
+ */
+export function parseApiAccess(value: string): { mode: DeploymentApiAccess; features: DeploymentApiFeature[] } {
+  const mode = value.trim().toLowerCase()
+  const access = parseAccess(mode === 'none' || mode === 'full' ? { mode } : { features: value })
+  if (!access) throw new Error(`Use none, full or a list of features: ${FEATURES.join(', ')}`)
+  return access
 }
 
 /** Features Temps saw the project use that `next` leaves out. */
@@ -126,6 +137,12 @@ export async function projectDeploymentAccessAction(options: DeploymentAccessOpt
       )
     }
     const missing = cutOff(current, current.used_features)
+    if (current.mode === 'none' && missing.length === 0) {
+      newline()
+      info(
+        `Its apps cannot use the Temps API. Allow what they use: ${CLI} projects deployment-access --features flags,email --project ${project.slug}`
+      )
+    }
     if (missing.length > 0) {
       newline()
       warning(`The project uses ${missing.join(', ')}, which its apps have no access to.`)

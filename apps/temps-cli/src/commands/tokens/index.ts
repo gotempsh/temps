@@ -49,6 +49,7 @@ const PERMISSIONS = [
   { value: 'analytics:read', name: 'Analytics Read', description: 'Read analytics data' },
   { value: 'events:write', name: 'Events Write', description: 'Write custom events' },
   { value: 'errors:read', name: 'Errors Read', description: 'Read error tracking data' },
+  { value: 'source_maps:write', name: 'Source Maps Write', description: 'Upload source maps' },
 ]
 
 interface CreateOptions {

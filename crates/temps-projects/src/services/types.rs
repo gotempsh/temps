@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use temps_core::problemdetails::Problem;
 use temps_core::UtcDateTime;
+use temps_entities::project_deployment_api_access::SetDeploymentApiAccessRequest;
 use temps_entities::source_type::SourceType;
 use temps_environments::services::generated_value::{resolve_create_value, GenerateValueRequest};
 use thiserror::Error;
@@ -460,6 +461,10 @@ impl CreateProjectEnvVar {
 pub struct CreateProjectRequest {
     pub cloudflare_enabled: Option<bool>,
     pub delivery_provider: Option<String>,
+    /// What the project's deployments may do in the Temps API; `None` takes
+    /// the instance's default for new projects.
+    #[serde(default)]
+    pub deployment_api_access: Option<SetDeploymentApiAccessRequest>,
     pub name: String,
     pub expected_slug: Option<String>,
     pub repo_name: Option<String>,

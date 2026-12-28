@@ -51,6 +51,10 @@ export function registerProjectsEndpoints(program: Command): void {
       cpu_limit: { kind: 'int', help: "CPU limit override in microcores" },
       cpu_request: { kind: 'int', help: "CPU request override in microcores (1_000_000 = one CPU core)" },
       delivery_provider: 'string',
+      deployment_api_access: {
+        kind: 'json',
+        help: 'What its apps may do in the Temps API, e.g. {"mode":"features","features":["flags"]} (default: instance setting, none unless changed)',
+      },
       environment_variables: { kind: 'json', help: "Environment variables to set (key-value pairs)" },
       exposed_port: { kind: 'int', help: "Public container port override" },
       git_provider_connection_id: { kind: 'int', help: "Git provider connection ID" },

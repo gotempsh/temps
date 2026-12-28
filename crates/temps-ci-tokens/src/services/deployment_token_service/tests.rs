@@ -601,6 +601,7 @@ fn test_permission_roundtrip() {
         DeploymentTokenPermission::KvRead,
         DeploymentTokenPermission::KvWrite,
         DeploymentTokenPermission::KvDelete,
+        DeploymentTokenPermission::SourceMapsWrite,
         DeploymentTokenPermission::FullAccess,
     ];
 
@@ -624,7 +625,7 @@ fn test_permission_roundtrip() {
 #[test]
 fn test_permission_all() {
     let all = DeploymentTokenPermission::all();
-    assert_eq!(all.len(), 14);
+    assert_eq!(all.len(), 15);
     assert!(all.contains(&DeploymentTokenPermission::VisitorsEnrich));
     assert!(all.contains(&DeploymentTokenPermission::EmailsSend));
     assert!(all.contains(&DeploymentTokenPermission::AnalyticsRead));
@@ -638,6 +639,7 @@ fn test_permission_all() {
     assert!(all.contains(&DeploymentTokenPermission::KvRead));
     assert!(all.contains(&DeploymentTokenPermission::KvWrite));
     assert!(all.contains(&DeploymentTokenPermission::KvDelete));
+    assert!(all.contains(&DeploymentTokenPermission::SourceMapsWrite));
     assert!(all.contains(&DeploymentTokenPermission::FullAccess));
 }
 
@@ -871,6 +873,7 @@ fn test_all_permissions_covered() {
         "kv:read",
         "kv:write",
         "kv:delete",
+        "source_maps:write",
         "*",
     ];
 

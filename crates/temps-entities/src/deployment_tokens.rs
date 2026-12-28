@@ -181,6 +181,8 @@ pub enum DeploymentTokenPermission {
     KvWrite,
     /// Delete KV store data
     KvDelete,
+    /// Upload source maps and other release files
+    SourceMapsWrite,
     /// Full access (all permissions)
     FullAccess,
 }
@@ -202,6 +204,7 @@ impl DeploymentTokenPermission {
             DeploymentTokenPermission::KvRead => "kv:read",
             DeploymentTokenPermission::KvWrite => "kv:write",
             DeploymentTokenPermission::KvDelete => "kv:delete",
+            DeploymentTokenPermission::SourceMapsWrite => "source_maps:write",
             DeploymentTokenPermission::FullAccess => "*",
         }
     }
@@ -223,6 +226,7 @@ impl DeploymentTokenPermission {
             "kv:read" => Some(DeploymentTokenPermission::KvRead),
             "kv:write" => Some(DeploymentTokenPermission::KvWrite),
             "kv:delete" => Some(DeploymentTokenPermission::KvDelete),
+            "source_maps:write" => Some(DeploymentTokenPermission::SourceMapsWrite),
             "*" | "full_access" => Some(DeploymentTokenPermission::FullAccess),
             _ => None,
         }
@@ -244,8 +248,19 @@ impl DeploymentTokenPermission {
             DeploymentTokenPermission::KvRead,
             DeploymentTokenPermission::KvWrite,
             DeploymentTokenPermission::KvDelete,
+            DeploymentTokenPermission::SourceMapsWrite,
             DeploymentTokenPermission::FullAccess,
         ]
+    }
+
+    /// Whether a token's stored permission list gives it this permission. A
+    /// token without a list has none.
+    pub fn is_granted_by(&self, stored: Option<&serde_json::Value>) -> bool {
+        stored.and_then(|list| list.as_array()).is_some_and(|list| {
+            list.iter()
+                .filter_map(|name| name.as_str().and_then(Self::from_str))
+                .any(|granted| granted.grants(self))
+        })
     }
 
     /// Check if this permission grants access to another permission

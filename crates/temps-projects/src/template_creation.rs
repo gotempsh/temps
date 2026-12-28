@@ -25,6 +25,7 @@ use crate::services::project::GitSourceGrant;
 use crate::services::types::{CreateProjectEnvVar, CreateProjectRequest, Project, SlugClaimCaller};
 use crate::ProjectService;
 use std::sync::Arc;
+use temps_entities::project_deployment_api_access::SetDeploymentApiAccessRequest;
 use temps_entities::source_type::SourceType;
 use temps_presets::templates::{
     EnvVarTemplate, ProjectTemplate, ServiceTemplateInstance, TemplateServiceSpec,
@@ -893,6 +894,9 @@ pub struct TemplateServiceRequest {
     /// CDN delivery provider (`none`, `cloudflare`, `bunny`) the project
     /// starts with; `None` inherits the instance default.
     pub delivery_provider: Option<String>,
+    /// What the project's deployments may do in the Temps API; `None` takes
+    /// the instance's default for new projects.
+    pub deployment_api_access: Option<SetDeploymentApiAccessRequest>,
 }
 
 /// A service created from a template.
@@ -989,6 +993,7 @@ impl TemplateServiceCreator {
                 CreateProjectRequest {
                     cloudflare_enabled: request.cloudflare_enabled,
                     delivery_provider: request.delivery_provider.clone(),
+                    deployment_api_access: request.deployment_api_access.clone(),
                     name: request.project_name.clone(),
                     expected_slug: Some(request.project_slug.clone()),
                     // No Git source — the image is pulled from its registry.
@@ -1024,6 +1029,7 @@ impl TemplateServiceCreator {
                 CreateProjectRequest {
                     cloudflare_enabled: request.cloudflare_enabled,
                     delivery_provider: request.delivery_provider.clone(),
+                    deployment_api_access: request.deployment_api_access.clone(),
                     name: request.project_name.clone(),
                     expected_slug: Some(request.project_slug.clone()),
                     repo_name: Some(repository.repo_name.clone()),
@@ -1214,6 +1220,7 @@ impl TemplateServiceCreator {
             main_branch: project.main_branch.clone(),
             preset: project.preset.clone(),
             automatic_deploy: project.automatic_deploy,
+            deployment_api_access: request.deployment_api_access.clone(),
         };
         if let Err(error) = self.audit_service.create_audit_log(&audit_event).await {
             error!(

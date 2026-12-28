@@ -5,6 +5,9 @@ use super::tests::{environment_with_deployment, setup_test_env};
 use super::*;
 use sea_orm::sea_query::OnConflict;
 use temps_entities::deployment_tokens::MANAGED_TELEMETRY;
+use temps_entities::project_deployment_api_access::{
+    permissions_for, DeploymentApiFeature, SetDeploymentApiAccessRequest,
+};
 
 fn choose(
     mode: DeploymentApiAccess,
@@ -52,13 +55,16 @@ fn every_mode_keeps_telemetry_and_a_feature_adds_only_its_own() {
             "events:write"
         ]
     );
-    // Together the features cover every permission but the full one, so none
-    // can be needed and impossible to choose.
+    // Together the features cover every permission but the full one and one
+    // that opens no endpoint, so none can be needed and impossible to choose.
     let all = permissions_for(DeploymentApiAccess::Features, &DeploymentApiFeature::ALL);
     for permission in DeploymentTokenPermission::all() {
         assert_eq!(
             all.contains(&permission.as_str().to_string()),
-            permission != DeploymentTokenPermission::FullAccess,
+            !matches!(
+                permission,
+                DeploymentTokenPermission::FullAccess | DeploymentTokenPermission::ErrorsRead
+            ),
             "{permission:?}"
         );
     }
@@ -71,9 +77,8 @@ fn a_feature_is_stored_under_the_name_it_is_sent_with() {
     }
 }
 
-/// A new project has full access until the instance's default says otherwise.
-/// With no token as the default, its deployments get none until somebody
-/// chooses, and can still send telemetry.
+/// A new project has no access until the instance's default says otherwise: its
+/// deployments get no token until somebody chooses, and can still send telemetry.
 #[tokio::test]
 async fn a_new_project_follows_the_instances_default() {
     use temps_entities::{projects, settings};
@@ -86,24 +91,6 @@ async fn a_new_project_follows_the_instances_default() {
         project.slug = Set(slug.to_string());
         project.insert(db.db.as_ref())
     };
-    let opened = new_project("open").await.unwrap();
-    let access = service.deployment_api_access(opened.id).await.unwrap();
-    assert_eq!(access.mode, DeploymentApiAccess::Full);
-
-    settings::Entity::insert(settings::ActiveModel {
-        id: Set(1),
-        data: Set(serde_json::json!({ "default_deployment_api_access": "none" })),
-        created_at: Set(Utc::now()),
-        updated_at: Set(Utc::now()),
-    })
-    .on_conflict(
-        OnConflict::column(settings::Column::Id)
-            .update_column(settings::Column::Data)
-            .to_owned(),
-    )
-    .exec_without_returning(db.db.as_ref())
-    .await
-    .unwrap();
     let project = new_project("closed-by-default").await.unwrap();
     let environment = environment_with_deployment(&db, project.id, "production")
         .await
@@ -142,6 +129,24 @@ async fn a_new_project_follows_the_instances_default() {
         permissions(&service, project.id, token.token_id).await,
         ["flags:read", "events:write"]
     );
+
+    settings::Entity::insert(settings::ActiveModel {
+        id: Set(1),
+        data: Set(serde_json::json!({ "default_deployment_api_access": "full" })),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+    })
+    .on_conflict(
+        OnConflict::column(settings::Column::Id)
+            .update_column(settings::Column::Data)
+            .to_owned(),
+    )
+    .exec_without_returning(db.db.as_ref())
+    .await
+    .unwrap();
+    let opened = new_project("open").await.unwrap();
+    let access = service.deployment_api_access(opened.id).await.unwrap();
+    assert_eq!(access.mode, DeploymentApiAccess::Full);
 }
 
 /// A project from before the choice behaves as before: full access.
@@ -513,8 +518,14 @@ async fn a_telemetry_token_nothing_reads_any_more_is_replaced() {
     let Some((db, earlier, project)) = setup_test_env().await else {
         return;
     };
-    let environment = environment_with_deployment(&db, project.id, "one").await.0.id;
-    let neighbour = environment_with_deployment(&db, project.id, "other").await.0.id;
+    let environment = environment_with_deployment(&db, project.id, "one")
+        .await
+        .0
+        .id;
+    let neighbour = environment_with_deployment(&db, project.id, "other")
+        .await
+        .0
+        .id;
     let telemetry = async |service: &DeploymentTokenService, environment| {
         service
             .get_or_create_telemetry_token(project.id, environment)

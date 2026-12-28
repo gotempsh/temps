@@ -93,7 +93,9 @@ async fn the_rule_stops_a_key_from_handing_out_access_only() {
         (SensitiveAction::AddNodeOverSsh, key.clone()),
         (SensitiveAction::CreateNodeToken, key.clone()),
         (
-            SensitiveAction::AllowDeploymentApiAccess { project_id: 3 },
+            SensitiveAction::AllowDeploymentApiAccess {
+                project_id: Some(3),
+            },
             key.clone(),
         ),
         (
@@ -218,7 +220,9 @@ async fn actions_added_with_the_rule_ask_only_while_it_is_on() {
             token_id: 5,
         },
         SensitiveAction::CreateNodeToken,
-        SensitiveAction::AllowDeploymentApiAccess { project_id: 3 },
+        SensitiveAction::AllowDeploymentApiAccess {
+            project_id: Some(3),
+        },
         SensitiveAction::WidenDefaultDeploymentApiAccess,
     ] {
         for rule in [None, Some(false)] {

@@ -2,11 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import type { ProjectResponse } from '@/api/client'
-import { getDeploymentApiAccessOptions } from '@/api/client/@tanstack/react-query.gen'
+import { ApiAccessNotice } from '@/components/project/ApiAccessNotice'
 import { HAND_OFF_LABEL } from '@/lib/agent-handoff'
-import { featuresCutOff } from '@/lib/deployment-api-access'
 import { Alert, AlertDescription } from '@/components/ui/alert'
-import { Button } from '@/components/ui/button'
 import {
   Card,
   CardContent,
@@ -17,31 +15,7 @@ import {
 import { CodeBlock } from '@/components/ui/code-block'
 import { CopyButton } from '@/components/ui/copy-button'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { useQuery } from '@tanstack/react-query'
-import { Info, TriangleAlert } from 'lucide-react'
-import { Link } from 'react-router'
-
-/** Says so when the token of the project's apps cannot read flags. */
-function FlagsAccessNotice({ project }: { project: ProjectResponse }) {
-  const { data: access } = useQuery(
-    getDeploymentApiAccessOptions({ path: { project_id: project.id } })
-  )
-  if (!access || featuresCutOff(access, ['flags']).length === 0) return null
-  return (
-    <Alert variant="warning">
-      <TriangleAlert className="h-4 w-4" />
-      <AlertDescription className="flex flex-wrap items-center justify-between gap-3">
-        This project&apos;s apps cannot read flags. Allow the feature, then
-        deploy again.
-        <Button asChild size="sm" variant="outline">
-          <Link to={`/projects/${project.slug}/settings/deployment-tokens`}>
-            Allow flags
-          </Link>
-        </Button>
-      </AlertDescription>
-    </Alert>
-  )
-}
+import { Info } from 'lucide-react'
 
 interface FlagsSetupGuideProps {
   project: ProjectResponse
@@ -88,7 +62,7 @@ export function FlagsSetupGuide({
 
   return (
     <div className="space-y-6">
-      <FlagsAccessNotice project={project} />
+      <ApiAccessNotice project={project} feature="flags" />
       <Card>
         <CardHeader>
           <CardTitle className="text-base">1. Credentials</CardTitle>

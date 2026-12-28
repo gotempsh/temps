@@ -5,16 +5,20 @@
 //! token their telemetry travels with.
 //!
 //! A project chooses between no API token, one limited to the features it
-//! uses, and full access. A new project starts with the instance's default,
-//! full access unless changed, and one without a stored choice has full
-//! access. The choice applies to the token its running deployments already hold as well as
-//! to the ones minted later. It changes what a token may do and never whether
+//! uses, and full access. A new project starts with the choice made
+//! as it was created, or else the instance's default, which is no access unless
+//! changed. One without a stored choice is from before there was one and has
+//! full access. The choice applies to the token its running deployments already
+//! hold as well as to the ones minted later. It changes what a token may do and never whether
 //! it is active, so a token its owner revoked stays revoked.
 
-use sea_orm::sea_query::{Expr, LockType, OnConflict};
+use sea_orm::sea_query::{Expr, LockType};
 use sea_orm::ConnectionTrait;
 use temps_entities::deployment_tokens::{Column as TokenColumn, MANAGED_TELEMETRY};
-use temps_entities::project_deployment_api_access::{self as api_access, DeploymentApiAccess};
+use temps_entities::project_deployment_api_access::{
+    self as api_access, permissions_for, DeploymentApiAccess, DeploymentApiFeature,
+    InvalidDeploymentApiAccess, SetDeploymentApiAccessRequest,
+};
 
 use super::*;
 
@@ -23,91 +27,6 @@ use super::*;
 /// *without* an expiry that may write events to a deployment as its
 /// `TEMPS_API_TOKEN`, and after a downgrade must not find this one.
 const TELEMETRY_TOKEN_LIFETIME_DAYS: i64 = 36_500;
-
-/// A part of the Temps API a deployed application can use.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum DeploymentApiFeature {
-    /// Add details to the visitors analytics recorded.
-    Visitors,
-    /// Read analytics.
-    Analytics,
-    /// Read error tracking data.
-    Errors,
-    /// Send email.
-    Email,
-    /// Call models through the AI gateway.
-    Ai,
-    /// Read feature flags.
-    Flags,
-    /// Use the KV store.
-    Kv,
-    /// Use blob storage.
-    Blob,
-}
-
-impl DeploymentApiFeature {
-    pub const ALL: [Self; 8] = [
-        Self::Visitors,
-        Self::Analytics,
-        Self::Errors,
-        Self::Email,
-        Self::Ai,
-        Self::Flags,
-        Self::Kv,
-        Self::Blob,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Visitors => "visitors",
-            Self::Analytics => "analytics",
-            Self::Errors => "errors",
-            Self::Email => "email",
-            Self::Ai => "ai",
-            Self::Flags => "flags",
-            Self::Kv => "kv",
-            Self::Blob => "blob",
-        }
-    }
-
-    /// What a token needs for the feature.
-    pub fn permissions(self) -> &'static [DeploymentTokenPermission] {
-        use DeploymentTokenPermission as Token;
-        match self {
-            Self::Visitors => &[Token::VisitorsEnrich],
-            Self::Analytics => &[Token::AnalyticsRead],
-            Self::Errors => &[Token::ErrorsRead],
-            Self::Email => &[Token::EmailsSend],
-            Self::Ai => &[Token::AiGatewayExecute],
-            Self::Flags => &[Token::FlagsRead],
-            Self::Kv => &[Token::KvRead, Token::KvWrite, Token::KvDelete],
-            Self::Blob => &[Token::BlobRead, Token::BlobWrite, Token::BlobDelete],
-        }
-    }
-}
-
-/// The permissions a deployment's token carries under `mode`.
-///
-/// Sending telemetry is always among them. Deployments made before telemetry
-/// had a token of its own send it with this one, and would fall silent.
-pub fn permissions_for(
-    mode: DeploymentApiAccess,
-    features: &[DeploymentApiFeature],
-) -> Vec<String> {
-    let telemetry = DeploymentTokenPermission::EventsWrite.as_str().to_string();
-    match mode {
-        DeploymentApiAccess::Full => vec![DeploymentTokenPermission::FullAccess.as_str().into()],
-        DeploymentApiAccess::NoToken => vec![telemetry],
-        DeploymentApiAccess::Features => DeploymentApiFeature::ALL
-            .into_iter()
-            .filter(|feature| features.contains(feature))
-            .flat_map(|feature| feature.permissions())
-            .map(|permission| permission.as_str().to_string())
-            .chain([telemetry])
-            .collect(),
-    }
-}
 
 /// One feature and what choosing it lets a deployment do.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -123,8 +42,7 @@ pub struct DeploymentApiAccessResponse {
     pub project_id: i32,
     pub mode: DeploymentApiAccess,
     /// `false` for a project without a stored choice, which has full access:
-    /// one from before the choice existed, or created while full access was
-    /// the default for new projects.
+    /// one from before the choice existed.
     pub chosen: bool,
     /// The features chosen. Empty unless `mode` is `features`.
     pub features: Vec<DeploymentApiFeature>,
@@ -137,15 +55,6 @@ pub struct DeploymentApiAccessResponse {
     pub used_features: Vec<DeploymentApiFeature>,
     /// Every feature that can be chosen.
     pub available_features: Vec<DeploymentApiFeatureInfo>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct SetDeploymentApiAccessRequest {
-    pub mode: DeploymentApiAccess,
-    /// The features the project's applications use. Required with
-    /// `features`, refused with the other modes.
-    #[serde(default)]
-    pub features: Vec<DeploymentApiFeature>,
 }
 
 /// What [`DeploymentTokenService::set_deployment_api_access`] changed.
@@ -339,26 +248,22 @@ impl DeploymentTokenService {
         project_id: i32,
         request: SetDeploymentApiAccessRequest,
     ) -> Result<DeploymentApiAccessChange, DeploymentTokenServiceError> {
-        match (request.mode, request.features.is_empty()) {
-            (DeploymentApiAccess::Features, true) => {
-                return Err(DeploymentTokenServiceError::NoApiFeatureChosen { project_id });
-            }
-            (DeploymentApiAccess::NoToken | DeploymentApiAccess::Full, false) => {
-                return Err(
+        let features = request
+            .checked_features()
+            .map_err(|invalid| match invalid {
+                InvalidDeploymentApiAccess::NoFeature => {
+                    DeploymentTokenServiceError::NoApiFeatureChosen { project_id }
+                }
+                InvalidDeploymentApiAccess::FeaturesWithoutFeatureMode { mode } => {
                     DeploymentTokenServiceError::ApiFeaturesWithoutFeatureAccess {
                         project_id,
-                        mode: request.mode.as_str(),
-                    },
-                );
-            }
-            _ => {}
-        }
+                        mode,
+                    }
+                }
+            })?;
         let choice = ApiAccessChoice {
             mode: request.mode,
-            features: DeploymentApiFeature::ALL
-                .into_iter()
-                .filter(|feature| request.features.contains(feature))
-                .collect(),
+            features,
             chosen: true,
         };
 
@@ -372,29 +277,7 @@ impl DeploymentTokenService {
         }
         let previous = api_access_choice(&txn, project_id).await?;
         let now = Utc::now();
-        api_access::Entity::insert(api_access::ActiveModel {
-            project_id: Set(project_id),
-            mode: Set(choice.mode),
-            features: Set(serde_json::Value::from(
-                choice
-                    .features
-                    .iter()
-                    .map(|feature| feature.as_str())
-                    .collect::<Vec<_>>(),
-            )),
-            updated_at: Set(now),
-        })
-        .on_conflict(
-            OnConflict::column(api_access::Column::ProjectId)
-                .update_columns([
-                    api_access::Column::Mode,
-                    api_access::Column::Features,
-                    api_access::Column::UpdatedAt,
-                ])
-                .to_owned(),
-        )
-        .exec_without_returning(&txn)
-        .await?;
+        api_access::store(&txn, project_id, choice.mode, &choice.features, now).await?;
         let updated = DeploymentTokenEntity::update_many()
             .col_expr(
                 TokenColumn::Permissions,

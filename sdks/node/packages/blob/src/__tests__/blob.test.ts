@@ -968,12 +968,14 @@ describe('BlobError', () => {
   it('should create missing config error for apiUrl', () => {
     const error = BlobError.missingConfig('apiUrl');
     expect(error.message).toContain('TEMPS_API_URL');
+    expect(error.message).not.toContain('Deployment tokens');
     expect(error.code).toBe('MISSING_CONFIG');
   });
 
   it('should create missing config error for token', () => {
     const error = BlobError.missingConfig('token');
     expect(error.message).toContain('TEMPS_API_TOKEN');
+    expect(error.message).toContain('once Blob is allowed in its Settings, under Deployment tokens');
     expect(error.message).toContain('TEMPS_TOKEN');
     expect(error.code).toBe('MISSING_CONFIG');
   });

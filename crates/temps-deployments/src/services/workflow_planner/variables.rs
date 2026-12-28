@@ -122,6 +122,6 @@ pub(super) struct DeploymentVariables {
     /// The ones marked secret.
     pub(super) secret_names: BTreeSet<String>,
     /// Whether the injected `TEMPS_API_TOKEN` may default `SENTRY_AUTH_TOKEN`
-    /// for the build's source-map upload, which requires full access.
+    /// for the build's source-map upload, which requires `source_maps:write`.
     pub(super) token_uploads_source_maps: bool,
 }

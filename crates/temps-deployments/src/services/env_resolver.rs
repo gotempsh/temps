@@ -215,7 +215,7 @@ pub(super) struct InjectedDeploymentToken {
     /// The credential the OTLP exporter may authenticate with.
     pub otel_token: Option<String>,
     /// Whether `TEMPS_API_TOKEN` may default `SENTRY_AUTH_TOKEN`: source-map
-    /// uploads require full access.
+    /// uploads require `source_maps:write`.
     pub uploads_source_maps: bool,
     /// The project has an injected token and its owner stopped it.
     pub withheld: bool,
@@ -243,7 +243,7 @@ pub(super) fn without_deployment_token(
 /// a `TEMPS_API_TOKEN` the project set itself then still serves the OTLP
 /// exporter, as it did before. A token narrowed below `events:write` is
 /// injected but kept from the exporter, whose exports ingest would refuse,
-/// and one without full access is kept from the source-map upload.
+/// and one without `source_maps:write` is kept from the source-map upload.
 pub(super) fn insert_deployment_token(
     env_vars: &mut HashMap<String, String>,
     outcome: Result<DeploymentTokenForDeploy, DeploymentTokenServiceError>,
@@ -274,9 +274,9 @@ pub(super) fn insert_deployment_token(
                     project_id,
                     environment_id,
                     token_id = issued.token_id,
-                    "The project's deployment token lacks full access, so it does not default \
-                     SENTRY_AUTH_TOKEN; set SENTRY_AUTH_TOKEN to a full-access token to upload \
-                     source maps"
+                    "The project's deployment token lacks source_maps:write, so it does not \
+                     default SENTRY_AUTH_TOKEN: allow source maps in the project's deployment \
+                     tokens, or set SENTRY_AUTH_TOKEN, to upload them"
                 );
             }
             InjectedDeploymentToken {
@@ -1160,7 +1160,7 @@ mod tests {
 
     /// The issued token becomes TEMPS_API_TOKEN, never CRON_SECRET, the OTLP
     /// exporter's credential only when it may write telemetry, and the
-    /// source-map upload's only with full access.
+    /// source-map upload's only with the permission for it.
     #[test]
     fn an_issued_deployment_token_is_injected_and_shared_only_as_its_grants_allow() {
         let mut env = HashMap::new();

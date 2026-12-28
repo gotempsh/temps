@@ -64,6 +64,10 @@ export function registerProjectsCommands(program: Command): void {
         '--delivery-provider <provider>',
         'Delivery provider for the new service: none, cloudflare or bunny (default: instance setting; see `projects cloudflare-capability`)'
       )
+      .option(
+        '--api-access <access>',
+        'What its apps may do in the Temps API: none, full, or the features they use, e.g. flags,email (default: instance setting, none unless changed; change it later with `projects deployment-access`)'
+      )
       .option('-y, --yes', 'Skip optional prompts (services, env vars, set-default)'),
   ).action(create)
 
@@ -186,8 +190,8 @@ export function registerProjectsCommands(program: Command): void {
       'Show or change what the project\'s apps may do in the Temps API with the TEMPS_API_TOKEN deploys give them: nothing, only the features they use, or everything. Their telemetry keeps arriving either way'
     )
     .option('-p, --project <project>', 'Project slug or ID')
-    .option('--mode <mode>', 'none, features or full (the default for existing projects)')
-    .option('--features <list>', 'Comma-separated features the apps use: visitors, analytics, errors, email, ai, flags, kv, blob')
+    .option('--mode <mode>', 'none (the default for new projects), features or full')
+    .option('--features <list>', 'Comma-separated features the apps use: visitors, analytics, email, ai, flags, kv, blob, source_maps')
     .option('--json', 'Output in JSON format')
     .option('-y, --yes', 'Skip the confirmation (for automation)')
     .action(projectDeploymentAccessAction)

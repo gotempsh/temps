@@ -1303,6 +1303,7 @@ async fn an_external_project_is_not_deployed_on_creation() {
         .create_project(CreateProjectRequest {
             cloudflare_enabled: None,
             delivery_provider: None,
+            deployment_api_access: None,
             name: "Marketing Site".to_string(),
             expected_slug: None,
             repo_name: Some("site".to_string()),
@@ -1365,6 +1366,7 @@ fn imported_project_request(name: &str) -> CreateProjectRequest {
     CreateProjectRequest {
         cloudflare_enabled: None,
         delivery_provider: None,
+        deployment_api_access: None,
         name: name.to_string(),
         expected_slug: None,
         repo_name: Some("shop".to_string()),
@@ -1473,6 +1475,7 @@ pub(super) fn template_service_request(name: &str, slug: &str) -> CreateProjectR
     CreateProjectRequest {
         cloudflare_enabled: None,
         delivery_provider: None,
+        deployment_api_access: None,
         name: name.to_string(),
         expected_slug: Some(slug.to_string()),
         repo_name: Some("starter".to_string()),
@@ -2193,6 +2196,7 @@ async fn test_update_project_emits_event() {
     let update_request = CreateProjectRequest {
         cloudflare_enabled: None,
         delivery_provider: None,
+        deployment_api_access: None,
         name: "Updated Test Project".to_string(),
         expected_slug: None,
         repo_name: None,
@@ -2766,6 +2770,7 @@ async fn test_update_project_event_includes_correct_data() {
     let update_request = CreateProjectRequest {
         cloudflare_enabled: None,
         delivery_provider: None,
+        deployment_api_access: None,
         name: "Event Data Test Updated".to_string(),
         expected_slug: None,
         repo_name: None,
@@ -3385,6 +3390,7 @@ fn stack_app_service_request(
         deploy_mode: "public_repo",
         cloudflare_enabled: None,
         delivery_provider: None,
+        deployment_api_access: None,
     }
 }
 
@@ -5195,6 +5201,7 @@ pub(super) fn create_request(name: &str) -> CreateProjectRequest {
     CreateProjectRequest {
         cloudflare_enabled: None,
         delivery_provider: None,
+        deployment_api_access: None,
         name: name.to_string(),
         expected_slug: None,
         repo_name: Some("repo".to_string()),
@@ -7796,6 +7803,7 @@ async fn test_create_project_rolls_back_on_invalid_storage_service() {
     let req = CreateProjectRequest {
         cloudflare_enabled: None,
         delivery_provider: None,
+        deployment_api_access: None,
         storage_service_ids: vec![999_999],
         storage_service_env_aliases: Default::default(),
         ..create_request("rollback-test")
@@ -9293,6 +9301,7 @@ async fn update_project_keeps_the_repository_when_it_is_omitted() {
     let request = |repo_owner: Option<&str>, repo_name: Option<&str>| CreateProjectRequest {
         cloudflare_enabled: None,
         delivery_provider: None,
+        deployment_api_access: None,
         name: "Repo Project Renamed".to_string(),
         expected_slug: None,
         repo_name: repo_name.map(str::to_string),
@@ -9400,6 +9409,7 @@ async fn update_project_with_only_a_build_command_keeps_the_stored_build_setting
             CreateProjectRequest {
                 cloudflare_enabled: None,
                 delivery_provider: None,
+                deployment_api_access: None,
                 name: "Vite Project".to_string(),
                 expected_slug: None,
                 repo_name: None,
@@ -9460,6 +9470,7 @@ async fn a_project_update_refuses_storage_aliases_instead_of_dropping_them() {
     let request = |aliases: BTreeMap<i32, BTreeMap<String, String>>| CreateProjectRequest {
         cloudflare_enabled: None,
         delivery_provider: None,
+        deployment_api_access: None,
         name: "Updated".to_string(),
         expected_slug: None,
         repo_name: None,
@@ -9536,6 +9547,7 @@ async fn a_new_project_refuses_an_invalid_storage_alias_before_writing() {
     let request = |aliases: BTreeMap<i32, BTreeMap<String, String>>| CreateProjectRequest {
         cloudflare_enabled: None,
         delivery_provider: None,
+        deployment_api_access: None,
         name: "shop".to_string(),
         expected_slug: None,
         repo_name: None,

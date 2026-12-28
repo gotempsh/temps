@@ -53,6 +53,11 @@ export const DEPLOYMENT_TOKEN_PERMISSIONS = [
     description: 'Read error tracking data.',
   },
   {
+    value: 'source_maps:write',
+    label: 'Upload source maps',
+    description: 'Upload source maps, as a build or sentry-cli does.',
+  },
+  {
     value: 'ai_gateway:execute',
     label: 'Use AI Gateway',
     description: 'Make requests through AI Gateway.',
@@ -212,10 +217,10 @@ export function deploymentTokenDeleteConsequences(
   const fallback = hasProjectWideFallback(token, tokens, listComplete)
   const next =
     fallback === null
-      ? 'Later deploys of its environment use the project-wide injected token if the project has one, and otherwise mint a new full-access TEMPS_API_TOKEN'
+      ? 'Later deploys of its environment use the project-wide injected token if the project has one, and otherwise mint a new TEMPS_API_TOKEN with the access the project allows'
       : fallback
         ? 'Later deploys of its environment use the project-wide injected token instead'
-        : 'The next deploy mints a new full-access TEMPS_API_TOKEN'
+        : 'The next deploy mints a new TEMPS_API_TOKEN with the access the project allows'
   return `${revoked} ${next}; deactivate the token instead to stop injecting one.`
 }
 
@@ -228,10 +233,10 @@ export function injectedTokenTitle(
   const fallback = hasProjectWideFallback(token, tokens, listComplete)
   const afterDelete =
     fallback === null
-      ? 'once deleted, deploys of its environment use the project-wide injected token if the project has one, or else a new full-access one is minted'
+      ? 'once deleted, deploys of its environment use the project-wide injected token if the project has one, or else a new one is minted with the access the project allows'
       : fallback
         ? 'once deleted, deploys of its environment use the project-wide injected token'
-        : 'delete it to have a new full-access one minted on the next deploy'
+        : 'delete it to have a new one, with the access the project allows, minted on the next deploy'
   return `Temps injects this token into the project's deployments as TEMPS_API_TOKEN. Narrowed permissions are kept. Deactivate it to stop injecting a token; ${afterDelete}.`
 }
 

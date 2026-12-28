@@ -174,8 +174,9 @@ pub enum SensitiveAction {
         token_id: i32,
     },
     /// Give a project's deployments access to the Temps API, or change which.
+    /// No project yet while one is created with it.
     AllowDeploymentApiAccess {
-        project_id: i32,
+        project_id: Option<i32>,
     },
     /// Give the deployments of every project created from now on more access
     /// to the Temps API.

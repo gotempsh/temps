@@ -15,7 +15,8 @@ export const API_ACCESS_MODES: readonly {
   {
     value: 'none',
     label: 'No access',
-    description: 'Deploys get no TEMPS_API_TOKEN. Telemetry still arrives.',
+    description:
+      'Deploys get no TEMPS_API_TOKEN. Telemetry, web analytics and error events still arrive.',
   },
   {
     value: 'features',
@@ -33,14 +34,20 @@ export const API_FEATURES: Record<
   DeploymentApiFeature,
   { label: string; description: string }
 > = {
-  visitors: { label: 'Visitors', description: 'Add details to visitors' },
+  visitors: {
+    label: 'Visitors',
+    description: 'Identify visitors and record events from the server',
+  },
   analytics: { label: 'Analytics', description: 'Read analytics' },
-  errors: { label: 'Errors', description: 'Read error tracking data' },
   email: { label: 'Email', description: 'Send email' },
   ai: { label: 'AI Gateway', description: 'Call models' },
   flags: { label: 'Feature flags', description: 'Read flag values' },
   kv: { label: 'KV', description: 'Read, write and delete entries' },
   blob: { label: 'Blob storage', description: 'Read, write and delete files' },
+  source_maps: {
+    label: 'Source maps',
+    description: 'Upload source maps during a build',
+  },
 }
 
 export interface ApiAccessForm {
@@ -72,6 +79,11 @@ export function apiAccessRequest(form: ApiAccessForm): ApiAccessForm {
     mode: form.mode,
     features: form.mode === 'features' ? form.features : [],
   }
+}
+
+/** Whether "Chosen features" is picked without a feature, which nothing accepts. */
+export function noFeatureChosen(form: ApiAccessForm | undefined): boolean {
+  return form?.mode === 'features' && form.features.length === 0
 }
 
 /** Features the project was seen using that the form would cut off. */

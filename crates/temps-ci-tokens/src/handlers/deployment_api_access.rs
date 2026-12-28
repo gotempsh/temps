@@ -14,14 +14,14 @@ use temps_auth::{permission_guard, project_access_guard, require_sensitive_actio
 use temps_core::detached_write::run_to_completion;
 use temps_core::problemdetails::Problem;
 use temps_core::{AuditContext, RequestMetadata, SensitiveAction};
-use temps_entities::project_deployment_api_access::DeploymentApiAccess;
+use temps_entities::project_deployment_api_access::{
+    permissions_for, DeploymentApiAccess, SetDeploymentApiAccessRequest,
+};
 use tracing::error;
 
 use super::audit::DeploymentApiAccessChangedAudit;
 use super::deployment_tokens::{enforce_permission_ceiling, DeploymentTokenAppState};
-use crate::services::deployment_token_service::{
-    permissions_for, DeploymentApiAccessResponse, SetDeploymentApiAccessRequest,
-};
+use crate::services::deployment_token_service::DeploymentApiAccessResponse;
 
 /// What the project's deployments may do in the Temps API
 #[utoipa::path(
@@ -95,7 +95,9 @@ pub(super) async fn set_deployment_api_access(
         require_sensitive_action(
             app_state.sensitive_action_authorizer.as_ref(),
             &auth,
-            SensitiveAction::AllowDeploymentApiAccess { project_id },
+            SensitiveAction::AllowDeploymentApiAccess {
+                project_id: Some(project_id),
+            },
         )
         .await?;
     }

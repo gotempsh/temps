@@ -138,3 +138,24 @@ test('says when the access could not be read', async () => {
   })
   await renderCard().findByText('Could not load API access')
 })
+
+test('says that a new project has no access, and how to give it some', async () => {
+  mockApi({
+    [`GET ${PATH}`]: () =>
+      jsonResponse({
+        ...access,
+        mode: 'none',
+        chosen: true,
+        permissions: [],
+        used_features: [],
+      }),
+  })
+  const view = renderCard()
+  await view.findByText(/have no access to the Temps API/)
+  // It is the normal state of a new project, not a warning.
+  expect(view.queryByRole('status')).toBeNull()
+  fireEvent.click(view.getByLabelText('Chosen features'))
+  await waitFor(() =>
+    expect(view.queryByText(/have no access to the Temps API/)).toBeNull()
+  )
+})

@@ -13253,6 +13253,7 @@ dependencies = [
  "sha2 0.11.3",
  "tempfile",
  "temps-auth",
+ "temps-config",
  "temps-core",
  "temps-database",
  "temps-deployer",

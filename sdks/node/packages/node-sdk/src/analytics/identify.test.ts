@@ -74,9 +74,11 @@ describe('analytics.identify (ADR 109 D4)', () => {
     ).toBe('invalid_user_id');
     vi.stubEnv('TEMPS_API_URL', '');
     vi.stubEnv('TEMPS_API_TOKEN', '');
-    expect(
-      (await analytics.identify(fetchRequest('_temps_visitor_id=enc_x'), { userId: 'u' })).outcome,
-    ).toBe('not_configured');
+    const unconfigured = await analytics.identify(fetchRequest('_temps_visitor_id=enc_x'), { userId: 'u' });
+    expect(unconfigured.outcome).toBe('not_configured');
+    expect(unconfigured.message).toContain(
+      'once visitors are allowed in its Settings, under Deployment tokens',
+    );
     expect(fetchMock).not.toHaveBeenCalled();
   });
 

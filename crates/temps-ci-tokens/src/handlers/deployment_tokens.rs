@@ -30,11 +30,13 @@ use super::audit::{
 };
 use crate::services::deployment_token_service::{
     CreateDeploymentTokenRequest, CreateDeploymentTokenResponse, DeploymentApiAccessResponse,
-    DeploymentApiFeature, DeploymentApiFeatureInfo, DeploymentTokenListResponse,
-    DeploymentTokenResponse, DeploymentTokenService, DeploymentTokenServiceError,
-    SetDeploymentApiAccessRequest, UpdateDeploymentTokenRequest,
+    DeploymentApiFeatureInfo, DeploymentTokenListResponse, DeploymentTokenResponse,
+    DeploymentTokenService, DeploymentTokenServiceError, UpdateDeploymentTokenRequest,
 };
 use temps_core::problemdetails::Problem;
+use temps_entities::project_deployment_api_access::{
+    DeploymentApiFeature, SetDeploymentApiAccessRequest,
+};
 
 use serde::Deserialize;
 use utoipa::ToSchema;

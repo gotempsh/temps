@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, test } from 'bun:test'
-import { cutOff, parseAccess } from './deployment-access.js'
+import { cutOff, parseAccess, parseApiAccess } from './deployment-access.js'
 import { registerProjectsCommands } from './index.js'
 import { runWithApi } from '../../lib/mock-api.js'
 
@@ -35,6 +35,42 @@ describe('parseAccess', () => {
   })
 })
 
+test('parseApiAccess reads none, full or the features themselves', () => {
+  expect(parseApiAccess(' None ')).toEqual({ mode: 'none', features: [] })
+  expect(parseApiAccess('full')).toEqual({ mode: 'full', features: [] })
+  expect(parseApiAccess('kv,source_maps')).toEqual({ mode: 'features', features: ['kv', 'source_maps'] })
+  expect(() => parseApiAccess('')).toThrow()
+  expect(() => parseApiAccess('everything')).toThrow(/Unknown feature everything/)
+})
+
+describe('projects create --api-access', () => {
+  const create = (...args: string[]) =>
+    runWithApi(
+      registerProjectsCommands,
+      ['projects', 'create', '--name', 'web', '--external', '--yes', ...args],
+      { 'POST /projects': project }
+    )
+
+  test('sends what the apps may do, and nothing without it', async () => {
+    const chosen = await create('--api-access', 'flags,email')
+    expect(chosen.error).toBeUndefined()
+    expect(chosen.bodies[0]?.body).toMatchObject({
+      deployment_api_access: { mode: 'features', features: ['flags', 'email'] },
+    })
+    // The server applies its default for new projects.
+    const left = await create()
+    expect(left.requests).toEqual(['POST /projects'])
+    expect(left.bodies[0]?.body).not.toHaveProperty('deployment_api_access')
+  })
+
+  test('refuses what it does not know before anything is created', async () => {
+    const run = await create('--api-access', 'flags,storage')
+    expect(run.exitCode).toBe(1)
+    expect(run.requests).toEqual([])
+    expect(run.stdout + run.stderr).toContain('Unknown feature storage')
+  })
+})
+
 test('cutOff names the used features a choice leaves out', () => {
   expect(cutOff({ mode: 'full', features: [] }, ['flags'])).toEqual([])
   expect(cutOff({ mode: 'none', features: [] }, ['flags'])).toEqual(['flags'])
@@ -51,6 +87,20 @@ describe('projects deployment-access', () => {
     expect(run.error).toBeUndefined()
     expect(run.requests).toEqual(['GET /projects/12', 'GET /projects/12/deployment-access'])
     expect(run.stdout + run.stderr).toContain('--features flags')
+  })
+
+  test('says how to give access to a project that has none', async () => {
+    const run = await runWithApi(
+      registerProjectsCommands,
+      ['projects', 'deployment-access', '--project', '12'],
+      {
+        'GET /projects/12': project,
+        'GET /projects/12/deployment-access': { ...access, mode: 'none', used_features: [], chosen: true },
+      }
+    )
+    const shown = run.stdout + run.stderr
+    expect(shown).toContain('cannot use the Temps API')
+    expect(shown).toContain('--features flags,email --project web')
   })
 
   test('names a feature in use that the apps have no access to', async () => {

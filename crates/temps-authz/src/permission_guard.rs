@@ -24,9 +24,8 @@ macro_rules! permission_guard {
             )
             .type_("https://temps.sh/probs/insufficient-permissions")
             .title("Insufficient Permissions")
-            .detail(format!(
-                "This operation requires the {} permission",
-                $crate::permissions::Permission::$permission.to_string()
+            .detail($auth.missing_permission_detail(
+                &$crate::permissions::Permission::$permission,
             ))
             .value(
                 "required_permission",
@@ -305,9 +304,8 @@ macro_rules! project_permission_guard {
             )
             .type_("https://temps.sh/probs/insufficient-permissions")
             .title("Insufficient Permissions")
-            .detail(format!(
-                "This operation requires the {} permission",
-                $crate::permissions::Permission::$permission.to_string()
+            .detail($auth.missing_permission_detail(
+                &$crate::permissions::Permission::$permission,
             ))
             .value(
                 "required_permission",
@@ -474,10 +472,7 @@ macro_rules! permission_check {
             )
             .type_("https://temps.sh/probs/insufficient-permissions")
             .title("Insufficient Permissions")
-            .detail(format!(
-                "This operation requires the {} permission",
-                $permission.to_string()
-            ))
+            .detail($auth.missing_permission_detail(&$permission))
             .value("required_permission", $permission.to_string())
             .value("user_role", $auth.effective_role.to_string())
             .permission_denial(

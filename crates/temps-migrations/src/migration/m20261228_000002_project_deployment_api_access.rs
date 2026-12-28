@@ -7,9 +7,9 @@
 //! `project_deployment_api_access` holds a project's choice. A project without
 //! a row has full access, as before, so nothing changes for the projects that
 //! exist when this runs. The insert trigger records the instance's default for
-//! projects created later, whichever code path creates them. It writes no row
-//! when that default is full access, which it is until an administrator chooses
-//! another one. A default it does not know gives no token.
+//! every project created later, whichever code path creates it: no access until
+//! an administrator chooses another default, and also for a default it does not
+//! know.
 //!
 //! `deployment_tokens.managed_purpose` marks a token Temps mints for one
 //! purpose: `telemetry` is the one the OTLP exporter of a deployment
@@ -53,11 +53,10 @@ impl MigrationTrait for Migration {
                 BEGIN
                     EXECUTE format(
                         'INSERT INTO %1$I.project_deployment_api_access (project_id, mode)
-                         SELECT $1, CASE WHEN chosen.mode = ''features''
-                                         THEN ''features'' ELSE ''none'' END
+                         SELECT $1, CASE WHEN chosen.mode IN (''features'', ''full'')
+                                         THEN chosen.mode ELSE ''none'' END
                          FROM (SELECT (SELECT data::jsonb ->> ''default_deployment_api_access''
                                        FROM %1$I.settings WHERE id = 1) AS mode) AS chosen
-                         WHERE COALESCE(chosen.mode, ''full'') <> ''full''
                          ON CONFLICT (project_id) DO NOTHING',
                         TG_TABLE_SCHEMA
                     ) USING NEW.id;
@@ -125,11 +124,12 @@ mod tests {
         .collect()
     }
 
-    /// Projects that exist keep full access, and so does a new one until the
-    /// instance's default says otherwise, also with no settings stored or with
-    /// settings from before the default existed. A default this release does
-    /// not know gives no token. Applying it twice changes nothing, and `down`
-    /// takes the telemetry tokens with it and leaves the others.
+    /// Projects that exist get no row, which is full access, and keep their
+    /// tokens as they are. Every new one follows the instance's default, which
+    /// is none with no settings stored, with settings from before the default
+    /// existed and with one this release does not know. Applying it twice
+    /// changes nothing, and `down` takes the telemetry tokens with it and
+    /// leaves the others.
     #[tokio::test]
     async fn only_new_projects_follow_the_default_and_down_keeps_other_tokens() {
         if !temps_test_utils::docker_available().await {
@@ -153,7 +153,7 @@ mod tests {
         db.execute_unprepared("INSERT INTO projects (id) VALUES (20)")
             .await
             .unwrap();
-        assert_eq!(modes(db.as_ref()).await, []);
+        assert_eq!(modes(db.as_ref()).await, [(20, "none".to_string())]);
 
         db.execute_unprepared(
             r#"INSERT INTO settings VALUES (1, '{"preview_domain":"localho.st"}');
@@ -170,8 +170,11 @@ mod tests {
         .await
         .unwrap();
         let expected: Vec<(i32, String)> = [
+            (20, "none"),
+            (25, "none"),
             (30, "features"),
             (40, "none"),
+            (50, "full"),
             (60, "none"),
         ]
         .map(|(id, mode)| (id, mode.to_string()))
@@ -211,5 +214,73 @@ mod tests {
         assert_eq!(left, vec![1]);
         Migration.down(&manager).await.unwrap();
         Migration.up(&manager).await.unwrap();
+    }
+
+    /// An upgrade of an installation in use: its projects and the tokens their
+    /// apps hold are byte for byte what they were, and only a project created
+    /// afterwards starts without access.
+    #[tokio::test]
+    async fn an_upgrade_leaves_every_existing_project_its_access() {
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping deployment API access upgrade test: Docker unavailable");
+            return;
+        }
+        let test = temps_test_utils::TestDatabase::new().await.unwrap();
+        let db = test.connection_arc();
+        let before = crate::Migrator::migrations()
+            .iter()
+            .position(|migration| migration.name() == Migration.name())
+            .unwrap();
+        crate::Migrator::up(db.as_ref(), Some(before as u32))
+            .await
+            .unwrap();
+        let add_project = |id: i32| {
+            format!(
+                "INSERT INTO projects (id, name, repo_name, repo_owner, directory, main_branch,
+                                       preset, slug, created_at, updated_at)
+                 VALUES ({id}, 'App {id}', 'repo', 'owner', '/', 'main', 'nodejs', 'app-{id}',
+                         now(), now());"
+            )
+        };
+        db.execute_unprepared(&format!(
+            r#"{}{}
+               INSERT INTO settings (id, data, created_at, updated_at)
+               VALUES (1, '{{"preview_domain":"localho.st"}}', now(), now())
+               ON CONFLICT (id) DO UPDATE SET data = excluded.data;
+               INSERT INTO deployment_tokens
+                   (id, project_id, name, token_hash, token_prefix, permissions, is_active,
+                    auto_injected, created_at, updated_at)
+               VALUES (1, 10, 'default', 'hash-1', 'dt_aaaaa', '["*"]', true, true, now(), now()),
+                      (2, 11, 'narrowed', 'hash-2', 'dt_bbbbb', '["flags:read"]', true, true,
+                       now(), now()),
+                      (3, 11, 'mine', 'hash-3', 'dt_ccccc', '["*"]', false, false, now(), now());"#,
+            add_project(10),
+            add_project(11),
+        ))
+        .await
+        .unwrap();
+        let tokens = || async {
+            db.query_one(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT jsonb_agg(to_jsonb(t) - 'managed_purpose' ORDER BY id)::text AS tokens
+                 FROM deployment_tokens t",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get::<String>("", "tokens")
+            .unwrap()
+        };
+        let held = tokens().await;
+
+        crate::Migrator::up(db.as_ref(), None).await.unwrap();
+        assert_eq!(tokens().await, held);
+        assert_eq!(modes(db.as_ref()).await, [], "no row is full access");
+
+        db.execute_unprepared(&add_project(12)).await.unwrap();
+        assert_eq!(modes(db.as_ref()).await, [(12, "none".to_string())]);
+        assert_eq!(tokens().await, held);
     }
 }

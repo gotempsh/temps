@@ -175,7 +175,7 @@ const store = new BlobClient({
 | `TEMPS_PROJECT_ID` | kv, blob | Numeric project id; required with API keys, inferred from deployment tokens |
 | `SENTRY_DSN` | node-sdk `ErrorTracking` | Temps DSN from **Error Tracking → DSN & Setup** |
 
-On Temps deployments these may be injected automatically when you link a KV/Blob service to the project — check the project's environment variables before hardcoding.
+On Temps, deployments get `TEMPS_API_URL` always, and `TEMPS_API_TOKEN` (also read by kv, blob, flags and `analytics.identify`) once the project allows the features the app uses: `temps projects create --api-access kv,blob`, or later `temps projects deployment-access --project <slug> --features kv,blob` (also under **Project settings → Deployment tokens**), then deploy again. A new project allows nothing, so check this first when an SDK says its token is missing or answers 403.
 
 ## Best Practices
 

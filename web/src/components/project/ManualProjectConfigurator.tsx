@@ -2,6 +2,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { DeliveryProjectOption } from '@/components/domains/DeliveryProjectOption'
+import { ProjectApiAccessOption } from '@/components/project/ProjectApiAccessOption'
+import {
+  apiAccessRequest,
+  noFeatureChosen,
+  type ApiAccessForm,
+} from '@/lib/deployment-api-access'
 import { createProjectMutation } from '@/api/client/@tanstack/react-query.gen'
 import { invalidateProjectLists } from '@/lib/project-list-cache'
 import { deployFromImage, getEnvironments } from '@/api/client'
@@ -152,6 +158,9 @@ export function ManualProjectConfigurator({
   const [deliveryProvider, setDeliveryProvider] = useState<
     'none' | 'cloudflare' | 'bunny' | undefined
   >(undefined)
+  const [apiAccess, setApiAccess] = useState<ApiAccessForm | undefined>(
+    undefined
+  )
 
   // State management
   const [isSubmitting, setIsSubmitting] = useState(false)
@@ -373,6 +382,12 @@ export function ManualProjectConfigurator({
     if (isSubmittingRef.current) return
     isSubmittingRef.current = true
     try {
+      if (noFeatureChosen(apiAccess)) {
+        toast.error(
+          'Choose at least one feature under Access to the Temps API.'
+        )
+        return
+      }
       if (providedEnvironmentVariables === null) {
         toast.error('Wait for the provided environment variables to load.')
         return
@@ -409,6 +424,7 @@ export function ManualProjectConfigurator({
         await projectMutation.mutateAsync({
           body: {
             delivery_provider: deliveryProvider,
+            deployment_api_access: apiAccess && apiAccessRequest(apiAccess),
             name: finalData.name,
             preset: 'dockerfile', // Use dockerfile preset for manual projects
             directory: './',
@@ -1072,6 +1088,11 @@ export function ManualProjectConfigurator({
           <DeliveryProjectOption
             value={deliveryProvider}
             onChange={setDeliveryProvider}
+          />
+          <ProjectApiAccessOption
+            value={apiAccess}
+            onChange={setApiAccess}
+            disabled={isSubmitting}
           />
           <div className="flex justify-end gap-3">
             {onCancel && (

@@ -6,6 +6,7 @@ import {
   apiAccessForm,
   apiAccessRequest,
   featuresCutOff,
+  noFeatureChosen,
 } from './deployment-api-access'
 
 test('a project without a choice starts from the features it was seen using', () => {
@@ -46,4 +47,11 @@ test('names the used features a choice would cut off', () => {
   expect(
     featuresCutOff({ mode: 'features', features: ['flags'] }, used)
   ).toEqual(['email'])
+})
+
+test('chosen features without a feature is not a choice yet', () => {
+  expect(noFeatureChosen(undefined)).toBe(false)
+  expect(noFeatureChosen({ mode: 'none', features: [] })).toBe(false)
+  expect(noFeatureChosen({ mode: 'features', features: [] })).toBe(true)
+  expect(noFeatureChosen({ mode: 'features', features: ['kv'] })).toBe(false)
 })

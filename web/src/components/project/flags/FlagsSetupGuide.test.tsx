@@ -40,10 +40,10 @@ function render(mode: string, features: string[]) {
 
 test('says when the apps of the project cannot read flags, and where to allow it', () => {
   for (const html of [render('none', []), render('features', ['email'])]) {
-    expect(html).toContain('apps cannot read flags')
+    expect(html).toContain('apps have no access to')
     expect(html).toContain('/projects/sample-app/settings/deployment-tokens')
   }
   for (const html of [render('full', []), render('features', ['flags'])]) {
-    expect(html).not.toContain('apps cannot read flags')
+    expect(html).not.toContain('apps have no access to')
   }
 })

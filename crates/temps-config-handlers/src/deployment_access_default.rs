@@ -280,6 +280,16 @@ mod tests {
             }
         };
 
+        // As an administrator who had chosen it left it.
+        temps_entities::settings::ActiveModel {
+            id: sea_orm::Set(1),
+            data: sea_orm::Set(serde_json::json!({ "default_deployment_api_access": "full" })),
+            created_at: sea_orm::Set(chrono::Utc::now()),
+            updated_at: sea_orm::Set(chrono::Utc::now()),
+        }
+        .insert(test_db.connection_arc().as_ref())
+        .await
+        .expect("the settings");
         assert_eq!(save("none").await, StatusCode::OK);
         assert_eq!(save("full").await, StatusCode::PRECONDITION_REQUIRED);
         // Saying the same again changes nothing, so it asks for nothing.

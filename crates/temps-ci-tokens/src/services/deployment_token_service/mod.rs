@@ -38,8 +38,7 @@ use utoipa::ToSchema;
 mod api_access;
 
 pub use api_access::{
-    permissions_for, DeploymentApiAccessChange, DeploymentApiAccessResponse, DeploymentApiFeature,
-    DeploymentApiFeatureInfo, SetDeploymentApiAccessRequest,
+    DeploymentApiAccessChange, DeploymentApiAccessResponse, DeploymentApiFeatureInfo,
 };
 
 // Response DTOs
@@ -624,16 +623,9 @@ fn token_grants_events_write(permissions: Option<&serde_json::Value>) -> bool {
         })
 }
 
-/// Whether a stored permission list grants full access, as the source-map
-/// upload endpoint requires (`*` or its long form `full_access`).
-fn token_grants_full_access(permissions: Option<&serde_json::Value>) -> bool {
-    permissions
-        .and_then(|value| value.as_array())
-        .is_some_and(|grants| {
-            grants
-                .iter()
-                .any(|grant| matches!(grant.as_str(), Some("*") | Some("full_access")))
-        })
+/// Whether a stored permission list lets a build upload source maps.
+fn token_grants_source_maps(permissions: Option<&serde_json::Value>) -> bool {
+    DeploymentTokenPermission::SourceMapsWrite.is_granted_by(permissions)
 }
 
 /// `base`, or `base (2)`, `base (3)`, ... : the first not in `taken`.
@@ -685,8 +677,8 @@ pub struct IssuedDeploymentToken {
     /// its owner narrowed below that is still issued, but must not be handed
     /// to the OTLP exporter, whose every export would be refused.
     pub can_write_telemetry: bool,
-    /// Whether it grants full access, which source-map uploads require. Only
-    /// then may it default `SENTRY_AUTH_TOKEN` for the build.
+    /// Whether it grants `source_maps:write`, which source-map uploads require.
+    /// Only then may it default `SENTRY_AUTH_TOKEN` for the build.
     pub can_upload_source_maps: bool,
 }
 
@@ -836,8 +828,12 @@ impl DeploymentTokenService {
             for perm_str in perms {
                 if DeploymentTokenPermission::from_str(perm_str).is_none() {
                     return Err(DeploymentTokenServiceError::ValidationError(format!(
-                        "Invalid permission: {}. Valid permissions are: visitors:enrich, emails:send, analytics:read, events:write, errors:read, * (full access)",
-                        perm_str
+                        "Invalid permission: {perm_str}. Valid permissions are: {} (* is full access)",
+                        DeploymentTokenPermission::all()
+                            .iter()
+                            .map(DeploymentTokenPermission::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     )));
                 }
             }
@@ -1472,7 +1468,7 @@ impl DeploymentTokenService {
                 token,
                 token_id: token_model.id,
                 can_write_telemetry: token_grants_events_write(token_model.permissions.as_ref()),
-                can_upload_source_maps: token_grants_full_access(token_model.permissions.as_ref()),
+                can_upload_source_maps: token_grants_source_maps(token_model.permissions.as_ref()),
             },
         )))
     }
@@ -1532,7 +1528,7 @@ impl DeploymentTokenService {
         if let Some(token_model) = existing_token {
             let token_id = token_model.id;
             let can_write_telemetry = token_grants_events_write(token_model.permissions.as_ref());
-            let can_upload_source_maps = token_grants_full_access(token_model.permissions.as_ref());
+            let can_upload_source_maps = token_grants_source_maps(token_model.permissions.as_ref());
             // Decrypt and return the stored token value
             if let Some(ref encrypted_token) = token_model.encrypted_token {
                 let decrypted_token = self
@@ -1600,7 +1596,7 @@ impl DeploymentTokenService {
             return Ok(DeploymentTokenForDeploy::TurnedOff);
         }
         let permissions = serde_json::Value::from(choice.permissions());
-        let can_upload_source_maps = token_grants_full_access(Some(&permissions));
+        let can_upload_source_maps = token_grants_source_maps(Some(&permissions));
 
         let new_token = DeploymentTokenActiveModel {
             project_id: Set(project_id),
