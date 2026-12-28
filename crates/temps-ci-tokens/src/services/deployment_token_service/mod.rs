@@ -67,11 +67,14 @@ pub struct DeploymentTokenResponse {
     /// most one token per project and environment (or project-wide) carries
     /// it.
     pub auto_injected: bool,
-    /// Temps should inject this token into deployments, but cannot read its
-    /// stored value: it was stored with another encryption key than this
-    /// server's. The token itself still works for whoever has it. A deploy
-    /// replaces it with a new one once Temps knows that no other key reads it.
-    /// Until then deployments get no `TEMPS_API_TOKEN` from Temps. Set in the
+    /// Temps should inject this active, unexpired token into deployments, but
+    /// cannot read its stored value: it was stored with another encryption key
+    /// than this server's. The token itself still works for whoever has it. A
+    /// deploy that would inject it replaces it with a new one once Temps knows
+    /// that no other key reads it. Until then such a deploy gets no
+    /// `TEMPS_API_TOKEN` from Temps; one of an environment that has its own
+    /// injected token gets that one as before. Always false for a token that is
+    /// inactive or has expired: no deploy injects or replaces it. Set in the
     /// list of tokens only.
     #[serde(default)]
     pub unreadable: bool,
@@ -93,14 +96,15 @@ impl DeploymentTokenResponse {
         now: UtcDateTime,
         encryption: &EncryptionService,
     ) -> Self {
-        // Only the injected one is ever read again.
-        let unreadable = model.auto_injected
+        let works = model.is_active && model.expires_at.is_none_or(|at| at > now);
+        // Only the injected one is ever read again, and only while it works.
+        let unreadable = works
+            && model.auto_injected
             && model
                 .encrypted_token
                 .as_deref()
                 .is_some_and(|stored| encryption.decrypt_string(stored).is_err());
         let unused = limits.is_some_and(|limits| {
-            let works = model.is_active && model.expires_at.is_none_or(|at| at > now);
             let since = model
                 .last_used_at
                 .or(model.rotated_at)
@@ -778,12 +782,27 @@ fn unreadable(
     }
 }
 
-/// The name an injected token gets when another one takes its place. The id makes
-/// it unique, and the name of a token has a longest length.
-fn replaced_token_name(name: &str, token_id: i32) -> String {
-    let suffix = format!(" (replaced, {token_id})");
-    let kept = TOKEN_NAME_MAX_CHARS - suffix.chars().count();
-    name.chars().take(kept).collect::<String>() + &suffix
+/// The name an injected token gets when another one takes its place: the first
+/// that is not in `taken`, within the longest length a name may have.
+fn replaced_token_name(
+    name: &str,
+    token_id: i32,
+    taken: &std::collections::HashSet<String>,
+) -> String {
+    let named = |suffix: String| {
+        let kept = TOKEN_NAME_MAX_CHARS.saturating_sub(suffix.chars().count());
+        name.chars().take(kept).collect::<String>() + &suffix
+    };
+    // `taken` holds at most `taken.len()` of these names, so one of the first
+    // `taken.len() + 1` is free.
+    let mut candidate = named(format!(" (replaced, {token_id})"));
+    for n in 2..=taken.len() + 1 {
+        if !taken.contains(&candidate) {
+            break;
+        }
+        candidate = named(format!(" (replaced, {token_id}, {n})"));
+    }
+    candidate
 }
 
 pub struct DeploymentTokenService {
@@ -1716,7 +1735,19 @@ impl DeploymentTokenService {
         if let Some(withheld) = withheld(&old) {
             return Ok(withheld);
         }
-        let earlier_name = replaced_token_name(&old.name, old_id);
+        // Somebody's own token may hold that name. One that takes it after this
+        // look fails the unique index, and the caller starts over.
+        let taken_names = DeploymentTokenEntity::find()
+            .select_only()
+            .column(Column::Name)
+            .filter(Column::ProjectId.eq(project_id))
+            .filter(Column::Name.contains(format!(" (replaced, {old_id}")))
+            .into_tuple::<String>()
+            .all(&txn)
+            .await?
+            .into_iter()
+            .collect();
+        let earlier_name = replaced_token_name(&old.name, old_id, &taken_names);
         let new = DeploymentTokenActiveModel {
             project_id: Set(project_id),
             environment_id: Set(old.environment_id),

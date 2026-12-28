@@ -3,6 +3,7 @@
 
 import { expect, test } from 'bun:test'
 import {
+  activeChangeNotice,
   activeToggleTitle,
   canToggleActive,
   DEPLOYMENT_TOKEN_PERMISSIONS,
@@ -100,11 +101,31 @@ test('says that deploys get no token while Temps cannot read the stored one', ()
   expect(injectedTokenNote(token)).toBe(
     'Stored with another encryption key: deploys get no TEMPS_API_TOKEN until one of them replaces it'
   )
-  expect(injectedTokenTitle(token)).toContain('the next deploy replaces it')
+  expect(injectedTokenTitle(token)).toContain(
+    'the next deploy that would inject it replaces it'
+  )
   // Its owner stopped it: that is why deploys get none.
   expect(injectedTokenNote({ ...token, is_active: false })).toContain(
     'while this is inactive'
   )
+})
+
+test('says so when the token somebody stopped is not the injected one any more', () => {
+  const stopped = { is_active: false, auto_injected: true }
+  expect(activeChangeNotice(stopped, true)).toEqual({
+    level: 'success',
+    message: 'Deployment token deactivated',
+  })
+  const replaced = activeChangeNotice(
+    { ...stopped, auto_injected: false },
+    true
+  )
+  expect(replaced.level).toBe('warning')
+  expect(replaced.message).toContain('later deploys inject the new token')
+  // An ordinary token never was the injected one.
+  expect(
+    activeChangeNotice({ is_active: true, auto_injected: false }, false)
+  ).toEqual({ level: 'success', message: 'Deployment token activated' })
 })
 
 test('says what deleting the injected token leads to on the next deploy', () => {

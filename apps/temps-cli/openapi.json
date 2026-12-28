@@ -29521,7 +29521,7 @@
             "type": "string"
           },
           "unreadable": {
-            "description": "Temps should inject this token into deployments, but cannot read its\nstored value: it was stored with another encryption key than this\nserver's. The token itself still works for whoever has it. A deploy\nreplaces it with a new one once Temps knows that no other key reads it.\nUntil then deployments get no `TEMPS_API_TOKEN` from Temps. Set in the\nlist of tokens only.",
+            "description": "Temps should inject this active, unexpired token into deployments, but\ncannot read its stored value: it was stored with another encryption key\nthan this server's. The token itself still works for whoever has it. A\ndeploy that would inject it replaces it with a new one once Temps knows\nthat no other key reads it. Until then such a deploy gets no\n`TEMPS_API_TOKEN` from Temps; one of an environment that has its own\ninjected token gets that one as before. Always false for a token that is\ninactive or has expired: no deploy injects or replaces it. Set in the\nlist of tokens only.",
             "type": "boolean"
           },
           "unused": {

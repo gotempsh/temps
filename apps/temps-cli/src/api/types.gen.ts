@@ -14595,11 +14595,14 @@ export type DeploymentTokenResponse = {
     project_id: number;
     token_prefix: string;
     /**
-     * Temps should inject this token into deployments, but cannot read its
-     * stored value: it was stored with another encryption key than this
-     * server's. The token itself still works for whoever has it. A deploy
-     * replaces it with a new one once Temps knows that no other key reads it.
-     * Until then deployments get no `TEMPS_API_TOKEN` from Temps. Set in the
+     * Temps should inject this active, unexpired token into deployments, but
+     * cannot read its stored value: it was stored with another encryption key
+     * than this server's. The token itself still works for whoever has it. A
+     * deploy that would inject it replaces it with a new one once Temps knows
+     * that no other key reads it. Until then such a deploy gets no
+     * `TEMPS_API_TOKEN` from Temps; one of an environment that has its own
+     * injected token gets that one as before. Always false for a token that is
+     * inactive or has expired: no deploy injects or replaces it. Set in the
      * list of tokens only.
      */
     unreadable?: boolean;

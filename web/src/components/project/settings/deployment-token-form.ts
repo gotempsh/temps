@@ -222,7 +222,7 @@ export function injectedTokenTitle(
   listComplete = true
 ): string {
   if (token.unreadable) {
-    return 'The token still works for running deployments. Once the encryption key of this installation is settled, the next deploy replaces it. Until then deploys get no TEMPS_API_TOKEN from Temps.'
+    return 'The token still works for running deployments. Once the encryption key of this installation is settled, the next deploy that would inject it replaces it. Until then such deploys get no TEMPS_API_TOKEN from Temps.'
   }
   const fallback = hasProjectWideFallback(token, tokens, listComplete)
   const afterDelete =
@@ -243,6 +243,27 @@ export function canToggleActive(
   now: number = Date.now()
 ): boolean {
   return token.is_active || !deploymentTokenExpired(token, now)
+}
+
+/**
+ * What to say after a token was activated or deactivated. `shownAsInjected`
+ * says whether the page still showed it as the token deploys inject: a deploy
+ * may have replaced it since, and later deploys then inject the new one, which
+ * this change did not touch.
+ */
+export function activeChangeNotice(
+  token: Pick<InjectedTokenState, 'auto_injected' | 'is_active'>,
+  shownAsInjected: boolean
+): { level: 'success' | 'warning'; message: string } {
+  const message = token.is_active
+    ? 'Deployment token activated'
+    : 'Deployment token deactivated'
+  return shownAsInjected && !token.auto_injected
+    ? {
+        level: 'warning',
+        message: `${message}. A deploy had already replaced it: later deploys inject the new token, which this did not change.`,
+      }
+    : { level: 'success', message }
 }
 
 /** The tooltip of a token's Activate / Deactivate button. */

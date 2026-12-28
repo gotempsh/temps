@@ -253,7 +253,7 @@ async function listTokensAction(options: ListOptions): Promise<void> {
   printTable(tokensList, columns, { style: 'minimal' })
   if (tokensList.some((token) => tokenStatus(token) === 'unreadable')) {
     warning(
-      'An unreadable token was stored with another encryption key. It still works for running deployments. Once the encryption key of this installation is settled, the next deploy replaces it.'
+      'An unreadable token was stored with another encryption key. It still works for running deployments. Once the encryption key of this installation is settled, the next deploy that would inject it replaces it.'
     )
   }
   newline()

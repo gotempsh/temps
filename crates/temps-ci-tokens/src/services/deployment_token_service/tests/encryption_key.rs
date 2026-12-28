@@ -203,10 +203,89 @@ async fn a_token_another_key_may_read_is_kept_and_said_to_be_unreadable() {
     assert_eq!(back.token, token.token);
 }
 
-/// A name of the longest length still gets its suffix.
+/// The token that is replaced takes a free name, not one of somebody's own token.
+#[tokio::test]
+async fn a_token_is_replaced_although_its_later_name_is_taken() {
+    let Some((db, wrong, project)) = setup_test_env().await else {
+        return;
+    };
+    let lost = issued(deploy(&wrong, project.id).await.unwrap());
+    let old = stored(&db, lost.token_id).await;
+    let taken = format!("{} (replaced, {})", old.name, old.id);
+    let own = wrong
+        .create_token(project.id, Some(1), request(&taken))
+        .await
+        .unwrap();
+    enter_secret(&db, "mail", OTHER_KEY).await;
+    let service = started(&db, OTHER_KEY).await;
+
+    let new = issued(deploy(&service, project.id).await.unwrap());
+    assert_ne!(new.token_id, lost.token_id);
+    assert_eq!(stored(&db, new.token_id).await.name, old.name);
+    assert_eq!(
+        stored(&db, lost.token_id).await.name,
+        format!("{} (replaced, {}, 2)", old.name, old.id)
+    );
+    assert_eq!(stored(&db, own.id).await.name, taken);
+    for token in [&lost.token, &new.token, &own.token] {
+        service.validate_token(token).await.expect("it works");
+    }
+}
+
+/// No deploy injects or replaces one that was stopped or has expired, so nothing
+/// is said about its stored value.
+#[tokio::test]
+async fn only_a_token_that_works_is_said_to_be_unreadable() {
+    let Some((db, wrong, project)) = setup_test_env().await else {
+        return;
+    };
+    let lost = issued(deploy(&wrong, project.id).await.unwrap());
+    enter_secret(&db, "mail", OTHER_KEY).await;
+    let service = started(&db, OTHER_KEY).await;
+    let past = Utc::now() - chrono::Duration::days(1);
+    for (is_active, expires_at, unreadable) in [
+        (true, None, true),
+        (false, None, false),
+        (true, Some(past), false),
+    ] {
+        let state = DeploymentTokenActiveModel {
+            id: Set(lost.token_id),
+            is_active: Set(is_active),
+            expires_at: Set(expires_at),
+            ..Default::default()
+        };
+        state.update(db.db.as_ref()).await.unwrap();
+        let listed = service.list_tokens(project.id, 1, 20).await.unwrap().tokens;
+        assert_eq!(
+            listed
+                .iter()
+                .map(|token| token.unreadable)
+                .collect::<Vec<_>>(),
+            [unreadable],
+            "active: {is_active}, expires: {expires_at:?}"
+        );
+        if !unreadable {
+            assert!(matches!(
+                deploy(&service, project.id).await.unwrap(),
+                DeploymentTokenForDeploy::Withheld { token_id, .. } if token_id == lost.token_id
+            ));
+        }
+    }
+}
+
+/// A name of the longest length still gets its suffix, also when it is taken.
 #[test]
 fn the_name_of_a_replaced_token_keeps_to_the_longest_length() {
-    let name = replaced_token_name(&"é".repeat(TOKEN_NAME_MAX_CHARS), i32::MAX);
-    assert_eq!(name.chars().count(), TOKEN_NAME_MAX_CHARS);
-    assert!(name.ends_with(" (replaced, 2147483647)"));
+    let long = "é".repeat(TOKEN_NAME_MAX_CHARS);
+    let mut taken = std::collections::HashSet::new();
+    for suffix in [
+        " (replaced, 2147483647)",
+        " (replaced, 2147483647, 2)",
+        " (replaced, 2147483647, 3)",
+    ] {
+        let name = replaced_token_name(&long, i32::MAX, &taken);
+        assert_eq!(name.chars().count(), TOKEN_NAME_MAX_CHARS);
+        assert!(name.ends_with(suffix), "{name}");
+        taken.insert(name);
+    }
 }

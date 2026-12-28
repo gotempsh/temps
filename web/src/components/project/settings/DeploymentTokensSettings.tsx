@@ -67,6 +67,7 @@ import {
   deploymentTokenDeleteConsequences,
   deploymentTokenStatus as tokenStatus,
   deploymentTokenErrorMessage,
+  activeChangeNotice,
   activeToggleTitle,
   canToggleActive,
   injectedTokenNote,
@@ -249,11 +250,9 @@ export function DeploymentTokensSettings({
   const activeMutation = useMutation({
     ...updateDeploymentTokenMutation(),
     onSuccess: (data) => {
-      toast.success(
-        data.is_active
-          ? 'Deployment token activated'
-          : 'Deployment token deactivated'
-      )
+      const shown = tokens.find((token) => token.id === data.id)
+      const notice = activeChangeNotice(data, shown?.auto_injected ?? false)
+      toast[notice.level](notice.message)
       queryClient.invalidateQueries({
         queryKey: listDeploymentTokensQueryKey({
           path: { project_id: project.id },
