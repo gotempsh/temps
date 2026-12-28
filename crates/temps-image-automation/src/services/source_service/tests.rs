@@ -1944,6 +1944,31 @@ async fn the_history_is_that_of_the_sources_own_deployments() {
         let history = service.status(PROJECT, ENVIRONMENT).await.unwrap().history;
         assert_eq!(history.last_deployment.map(|d| d.deployment_id), shown);
     }
+
+    // A rollback in the moment between the creation of a request's deployment
+    // and its planning, when the attempt is not settled yet: the deployment
+    // is still what the request led to. Of attempt 5 there is none: neither
+    // the neighbour's nor the older one of the same image is its deployment.
+    for (attempt, shown) in [("4", Some(9004)), ("5", None)] {
+        db.execute_unprepared(&format!(
+            "{}; UPDATE environment_image_sources SET last_attempt_settled_at = NULL \
+             WHERE id = {}",
+            requested(attempt, "sha256:x"),
+            source.id
+        ))
+        .await
+        .unwrap();
+        sources::stop_for_rollback(db.as_ref(), PROJECT, ENVIRONMENT)
+            .await
+            .unwrap();
+        let status = service.status(PROJECT, ENVIRONMENT).await.unwrap();
+        assert_eq!(
+            status.history.last_deployment.map(|d| d.deployment_id),
+            shown,
+            "attempt {attempt}"
+        );
+        assert_eq!(reload(&db, source.id).await.last_attempt_seq, None);
+    }
 }
 
 /// A rollback pauses the source of a protected environment and of the one

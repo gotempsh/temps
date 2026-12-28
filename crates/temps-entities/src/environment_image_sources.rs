@@ -258,6 +258,10 @@ WHERE environment.id = $1 AND environment.project_id = $2
 /// stores nothing: its copy of the source still has the number that was taken
 /// away, and giving back an attempt of its own would restore it.
 ///
+/// An attempt whose deployment was already created counts as settled from
+/// here on, planned or not: once the number is gone nobody else can say so,
+/// and it is how the deployment is still shown as the one it led to.
+///
 /// The rollback also says the newer image is bad, and in an environment
 /// people depend on the next push must not replace it unasked: the source of
 /// a protected environment, or of the project's production one (identified by
@@ -289,6 +293,13 @@ WITH before AS (
 )
 UPDATE environment_image_sources s
 SET last_attempt_seq = NULL,
+    last_attempt_settled_at = CASE
+        WHEN s.last_attempt_settled_at IS NULL AND EXISTS (
+            SELECT 1 FROM deployments d
+            WHERE d.project_id = $2 AND d.environment_id = $1
+              AND d.context_vars ->> 'image_source_id' = s.id::text
+              AND d.context_vars ->> 'image_attempt' = s.last_attempt_seq::text
+        ) THEN now() ELSE s.last_attempt_settled_at END,
     last_attempted_tag = CASE WHEN s.last_attempted_digest IS NULL
                               THEN s.last_seen_tag ELSE s.last_attempted_tag END,
     last_attempted_digest = COALESCE(s.last_attempted_digest, s.last_seen_digest),

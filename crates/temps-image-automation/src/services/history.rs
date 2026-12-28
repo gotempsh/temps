@@ -106,8 +106,8 @@ pub(super) async fn of_source(
 /// Whether `deployment` is what the source's last request led to. A rollback
 /// takes the attempt's number away and keeps its digest: nothing is on its
 /// way then, and the image itself is what tells. Unless that attempt never
-/// settled: it was retired before its deployment was planned, and one of the
-/// same image is an earlier request's.
+/// settled: it was retired before it had a deployment, and one of the same
+/// image is an earlier request's.
 fn is_of_last_request(deployment: &SourceDeployment, source: &sources::Model) -> bool {
     match source.last_attempt_seq {
         Some(attempt) => deployment.attempt.as_deref() == Some(attempt.to_string().as_str()),
