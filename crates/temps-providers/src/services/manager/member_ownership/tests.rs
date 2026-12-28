@@ -365,7 +365,7 @@ async fn stopping_a_failed_member_leaves_the_service_with_its_name_running() {
         .await
         .expect_err("it has no container to start");
 
-    assert!(reason.contains("'orders-1'"), "{reason}");
+    assert!(reason.contains("another service's"), "{reason}");
     assert_eq!(host.changes_to(SHARED), Vec::<String>::new());
 }
 
@@ -539,6 +539,20 @@ async fn a_cluster_stays_whole_while_a_containers_owner_cannot_be_read() {
     assert_eq!(host.members_of(cluster.id).await.len(), 2);
     assert_eq!(host.changes_to("postgres-orders"), Vec::<String>::new());
 
+    // Retry would forget the member, and with it the container.
+    let refused = host
+        .manager
+        .retry_cluster(cluster.id, &[])
+        .await
+        .map(|service| service.status)
+        .expect_err("the owner is not known");
+    assert!(refused.to_string().contains("was not rebuilt"), "{refused}");
+    let kept = host.find(cluster.id).await.expect("the cluster");
+    assert_eq!(kept.status, "failed", "it can be retried again");
+    assert_eq!(kept.error_message, Some(refused.to_string()));
+    assert_eq!(host.members_of(cluster.id).await, members);
+    assert_eq!(host.changes_to("postgres-orders"), Vec::<String>::new());
+
     host.container(SHARED, "member-id", "postgres-cluster");
     host.manager
         .delete_service(cluster.id)
@@ -546,6 +560,43 @@ async fn a_cluster_stays_whole_while_a_containers_owner_cannot_be_read() {
         .expect("deleting it again works");
     assert!(host.find(cluster.id).await.is_none());
     assert_eq!(host.changes_to(SHARED).len(), 2);
+}
+
+/// Nor is a service deleted while its container may be a cluster's: its row is
+/// all that knows of the container.
+#[tokio::test]
+async fn a_service_stays_while_its_containers_owner_cannot_be_read() {
+    let Some(host) = Installation::new("an unreadable container of a service").await else {
+        return;
+    };
+    let standalone = host.service("orders-1", "standalone", "running").await;
+    let cluster = host.failed_cluster(1).await;
+    host.docker.respond(
+        Method::GET,
+        &format!("/containers/{SHARED}/json"),
+        500,
+        json!({ "message": "the daemon is busy" }),
+    );
+
+    let refused = host
+        .manager
+        .delete_service(standalone.id)
+        .await
+        .expect_err("the owner is not known");
+
+    assert!(refused.to_string().contains("was not deleted"), "{refused}");
+    assert!(host.find(standalone.id).await.is_some());
+    assert_eq!(host.changes_to(SHARED), Vec::<String>::new());
+
+    // The cluster's own container, once it can be read.
+    host.container(SHARED, "member-id", "postgres-cluster");
+    host.manager
+        .delete_service(standalone.id)
+        .await
+        .expect("deleting it again works");
+    assert!(host.find(standalone.id).await.is_none());
+    assert_eq!(host.changes_to(SHARED), Vec::<String>::new());
+    assert_eq!(host.members_of(cluster.id).await.len(), 2);
 }
 
 const REMOTE_CONTAINER: (&str, &str) = (
@@ -707,7 +758,9 @@ async fn a_recorded_clean_up_leaves_the_service_with_the_name_alone() {
         .await
         .expect_err("the name is another service's");
 
-    assert!(kept.to_string().contains("'orders-1'"), "{kept}");
+    let message = kept.to_string();
+    assert!(message.contains("belongs to another service"), "{message}");
+    assert!(!message.contains("'orders-1'"), "{message}");
     let only_read = ["/agent/services/postgres-orders-1/status"];
     assert_eq!(worker.asked(), only_read);
 
@@ -795,7 +848,8 @@ fn creation(name: &str, topology: &str) -> CreateExternalServiceRequest {
     }
 }
 
-/// `error` refuses `name` because of `owner`, naming both.
+/// `error` refuses `name` because of `owner`. Its message does not say whose
+/// the container is: who asks may not be allowed to see that service.
 fn assert_taken(error: &ExternalServiceError, name: &str, owner: &str) {
     assert!(
         matches!(
@@ -806,12 +860,11 @@ fn assert_taken(error: &ExternalServiceError, name: &str, owner: &str) {
         "{error:?}"
     );
     let message = error.to_string();
-    for part in [
-        format!("'{name}'"),
-        format!("'{owner}'"),
-        "another name".to_string(),
-    ] {
-        assert!(message.contains(&part), "{part} is not in: {message}");
+    for part in [&format!("'{name}'"), "another service", "another name"] {
+        assert!(message.contains(part), "{part} is not in: {message}");
+    }
+    for secret in [&format!("'{owner}'"), "(id ", "restore run"] {
+        assert!(!message.contains(secret), "{secret} is in: {message}");
     }
 }
 
@@ -988,9 +1041,14 @@ async fn a_cluster_is_refused_a_name_a_restore_is_creating() {
         .map(|service| service.name)
         .expect_err("the name is refused");
     assert_taken(&refused, "orders", "orders-2");
-    assert!(refused
-        .to_string()
-        .contains(&format!("restore run {}", run.id)));
+    assert!(
+        matches!(
+            &refused,
+            ExternalServiceError::ServiceContainerNameConflict { owner, .. }
+                if matches!(**owner, ContainerNameOwner::Restore { restore_run_id, .. } if restore_run_id == run.id)
+        ),
+        "{refused:?}"
+    );
 
     // The run's own service is no conflict, a cluster that exists is.
     let txn = host.db().begin().await.expect("a transaction");

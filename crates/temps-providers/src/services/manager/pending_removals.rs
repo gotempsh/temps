@@ -293,8 +293,8 @@ impl ExternalServiceManager {
         Ok(())
     }
 
-    /// `Err`, naming it, while another service has the container of `orphan` on
-    /// its node: what is there then is that service's.
+    /// `Err` while another service has the container of `orphan` on its node:
+    /// what is there then is that service's.
     pub(crate) async fn orphans_container_is_its_own(
         &self,
         orphan: &orphaned_service_containers::Model,
@@ -304,13 +304,21 @@ impl ExternalServiceManager {
             .await?;
         match owner {
             None => Ok(()),
-            Some(owner) => Err(ExternalServiceError::InternalError {
-                reason: format!(
-                    "the container name '{}' on node {} belongs to {owner}; nothing is removed \
-                     there while it does",
-                    orphan.container_name, orphan.node_id
-                ),
-            }),
+            Some(owner) => {
+                info!(
+                    node_id = orphan.node_id,
+                    container = %orphan.container_name,
+                    %owner,
+                    "Keeping an orphaned container: its name is another service's"
+                );
+                Err(ExternalServiceError::InternalError {
+                    reason: format!(
+                        "the container name '{}' on node {} belongs to another service; nothing \
+                         is removed there while it does",
+                        orphan.container_name, orphan.node_id
+                    ),
+                })
+            }
         }
     }
 

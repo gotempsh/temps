@@ -6,6 +6,7 @@
 use super::member_ownership::MemberRemains;
 use crate::services::*;
 use chrono::Utc;
+use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
     TransactionTrait,
@@ -580,6 +581,29 @@ impl ExternalServiceManager {
         Ok((leftover_members, effective_members))
     }
 
+    /// Mark cluster `service_id`, claimed by a Retry that removed nothing,
+    /// failed again because of `error`. It keeps its members.
+    async fn give_up_retry(&self, service_id: i32, error: &ExternalServiceError) {
+        let marked = external_services::Entity::update_many()
+            .col_expr(external_services::Column::Status, Expr::value("failed"))
+            .col_expr(
+                external_services::Column::ErrorMessage,
+                Expr::value(error.to_string()),
+            )
+            .col_expr(
+                external_services::Column::UpdatedAt,
+                Expr::value(Utc::now()),
+            )
+            .filter(external_services::Column::Id.eq(service_id))
+            .filter(external_services::Column::Status.eq("creating"))
+            .exec(self.db.as_ref())
+            .await;
+        if let Err(unmarked) = marked {
+            // `creating` can be retried and deleted as well.
+            warn!(service_id, error = %unmarked, "Could not mark a refused Retry as failed");
+        }
+    }
+
     /// Retry a failed cluster service initialization.
     ///
     /// Cleans up any leftover containers and service_members from the previous
@@ -619,30 +643,25 @@ impl ExternalServiceManager {
         };
         lock.commit().await?;
 
-        let remains = match self.remains_of_members(service_id, &leftover_members).await {
+        // All of them before any is removed: the rows go below, and a container
+        // that is left without one is lost track of.
+        let remains = match self.remains_by_member(service_id, &leftover_members).await {
             Ok(remains) => remains,
             Err(error) => {
-                warn!(service_id, %error, "Retry cleanup: leaving the members' containers");
-                Vec::new()
+                let error = ExternalServiceError::InternalError {
+                    reason: format!(
+                        "{error}. The cluster was not rebuilt; retry it again, or delete it"
+                    ),
+                };
+                self.give_up_retry(service_id, &error).await;
+                return Err(error);
             }
         };
-        for (member, remains) in leftover_members.iter().zip(remains) {
-            let volume_too = match remains {
-                Ok(MemberRemains::ContainerAndVolume) => true,
-                Ok(MemberRemains::ContainerOnly(reason)) => {
-                    warn!(service_id, member_id = member.id, %reason, "Retry cleanup: keeping a volume");
-                    false
-                }
-                Ok(MemberRemains::NotTheMembers(_)) => continue,
-                Err(error) => {
-                    warn!(
-                        service_id,
-                        member_id = member.id,
-                        %error,
-                        "Retry cleanup: leaving a member's container"
-                    );
-                    continue;
-                }
+        for member in &leftover_members {
+            let volume_too = match remains.get(&member.id) {
+                Some(MemberRemains::ContainerAndVolume) => true,
+                Some(MemberRemains::ContainerOnly(_)) => false,
+                Some(MemberRemains::NotTheMembers(_)) | None => continue,
             };
             // Try to remove the container (ignore errors — it may not exist)
             if let Some(node_id) = member.node_id {

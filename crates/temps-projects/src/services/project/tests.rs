@@ -10362,9 +10362,10 @@ fn a_managed_service_name_taken_by_a_racing_request_is_a_conflict() {
         "{clash:?}"
     );
     let message = clash.to_string();
-    for part in ["'shop-1'", "service 'shop' (id 40)", "Choose another name"] {
+    for part in ["'shop-1'", "another service", "Choose another name"] {
         assert!(message.contains(part), "{message}");
     }
+    assert!(!message.contains("id 40"), "{message}");
 
     // The answer of the check, if it only comes now.
     let refused = super::create::managed_service_creation_error(

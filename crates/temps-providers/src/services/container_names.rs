@@ -273,11 +273,19 @@ pub(crate) async fn reserve_container_names(
         .next();
     match taken {
         None => Ok(()),
-        Some(holder) => Err(ServiceIdentityReservationError::ContainerNameTaken {
-            name: name.to_string(),
-            container: holder.container,
-            owner: holder.owner,
-        }),
+        Some(holder) => {
+            tracing::info!(
+                service = name,
+                container = %holder.container,
+                owner = %holder.owner,
+                "Refusing a service whose container name another service has"
+            );
+            Err(ServiceIdentityReservationError::ContainerNameTaken {
+                name: name.to_string(),
+                container: holder.container,
+                owner: holder.owner,
+            })
+        }
     }
 }
 

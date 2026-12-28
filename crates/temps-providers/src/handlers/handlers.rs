@@ -5487,9 +5487,10 @@ mod tests {
             .contains("Choose a unique name"));
     }
 
-    /// The operator reads which service has the name, and what to do.
+    /// The answer says what to do, and not which service has the name: the
+    /// list of services hides some of them from a caller who may create one.
     #[test]
-    fn a_taken_container_name_is_a_conflict_that_names_both_services() {
+    fn a_taken_container_name_is_a_conflict_that_does_not_name_the_other_service() {
         use crate::services::{ContainerNameOwner, ServiceIdentityReservationError};
         let error = crate::services::ExternalServiceError::from(
             ServiceIdentityReservationError::ContainerNameTaken {
@@ -5497,7 +5498,7 @@ mod tests {
                 container: "postgres-orders-1".to_string(),
                 owner: ContainerNameOwner::Service {
                     id: 7,
-                    name: "orders-1".to_string(),
+                    name: "archive".to_string(),
                 },
             },
         );
@@ -5510,7 +5511,7 @@ mod tests {
             assert_eq!(
                 problem.body["detail"],
                 "Service 'orders' would use the Docker container name 'postgres-orders-1', which \
-                 belongs to service 'orders-1' (id 7). Choose another name."
+                 another service already has. Choose another name."
             );
         }
     }

@@ -9338,7 +9338,7 @@ mod tests {
             "{error:?}"
         );
         let message = error.to_string();
-        assert!(message.contains("'archive'"), "{message}");
+        assert!(message.contains("another service"), "{message}");
         assert!(message.contains("Choose another name"), "{message}");
 
         // A destructive restore onto a service that is receiving imported

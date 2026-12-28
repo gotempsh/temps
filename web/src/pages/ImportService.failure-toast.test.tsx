@@ -20,7 +20,7 @@ afterEach(() => {
 
 test('a refused import says why', async () => {
   const reason =
-    "Service 'billing-2' would use the Docker container name 'postgres-billing-2', which belongs to service 'billing' (id 3). Choose another name."
+    "Service 'billing-2' would use the Docker container name 'postgres-billing-2', which another service already has. Choose another name."
   const failure = spyOn(toast, 'error').mockImplementation(() => 'toast')
   const { restore } = mockApi({
     'GET /external-services/available-containers': () =>

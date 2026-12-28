@@ -1627,8 +1627,9 @@ impl ProjectService {
 /// The project error for a managed service that could not be created for
 /// project `project_id`. A name another request took after the check made
 /// before the project was created is the same 409 conflict that check
-/// reports, a container name another service has is one too, and an image that may not run is refused as it is anywhere else;
-/// anything else is a failed creation.
+/// reports, a container name another service has is one too, and an image that
+/// may not run is refused as it is anywhere else; anything else is a failed
+/// creation.
 pub(super) fn managed_service_creation_error(
     project_id: i32,
     project_name: &str,

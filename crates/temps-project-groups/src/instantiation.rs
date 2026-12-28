@@ -1574,7 +1574,7 @@ impl InstantiationEngine {
         &self,
         plan: &InstantiationPlan,
     ) -> Result<(), InstantiationError> {
-        let group_slug = self.group_slug(plan).await;
+        let group_slug = self.group_slug(plan).await?;
         let owner = group_slug.as_deref().unwrap_or(&plan.template.slug);
         for database in &plan.databases {
             let DatabaseChoice::Create { name } = &database.choice else {
@@ -2362,7 +2362,7 @@ impl InstantiationEngine {
                         "{}/{}@{}",
                         target.repo_owner, target.repo_name, target.branch
                     );
-                    let group_slug = self.group_slug(plan).await.unwrap_or_default();
+                    let group_slug = self.audited_group_slug(plan).await;
                     self.audit(
                         "PROJECT_GROUP_REPOSITORY_SET",
                         auth.user_id(),
@@ -2387,7 +2387,7 @@ impl InstantiationEngine {
         model: &template_instantiations::Model,
         auth: &AuthContext,
     ) -> Result<(), InstantiationError> {
-        let group_slug = self.group_slug(plan).await;
+        let group_slug = self.group_slug(plan).await?;
         let Some(database) = plan
             .databases
             .iter_mut()
@@ -2447,18 +2447,32 @@ impl InstantiationEngine {
         Ok(())
     }
 
-    async fn group_slug(&self, plan: &InstantiationPlan) -> Option<String> {
-        match &plan.target {
-            PlannedTarget::NewProject { slug, .. } => Some(slug.clone()),
-            _ => match plan.group_id {
-                Some(group_id) => self
-                    .groups
-                    .get_group(group_id)
-                    .await
-                    .ok()
-                    .map(|group| group.group.slug),
-                None => None,
-            },
+    /// The slug of the project `plan` goes into, `None` if it goes into none.
+    /// A database without a chosen name is named after it, so a project that
+    /// cannot be read is an error: another name would be checked and created.
+    async fn group_slug(
+        &self,
+        plan: &InstantiationPlan,
+    ) -> Result<Option<String>, InstantiationError> {
+        match (&plan.target, plan.group_id) {
+            (PlannedTarget::NewProject { slug, .. }, _) => Ok(Some(slug.clone())),
+            (_, Some(group_id)) => {
+                let group = self.groups.get_group(group_id).await?;
+                Ok(Some(group.group.slug))
+            }
+            (_, None) => Ok(None),
+        }
+    }
+
+    /// [`Self::group_slug`] for the audit record of a step that is done, which
+    /// a failed lookup must not fail.
+    async fn audited_group_slug(&self, plan: &InstantiationPlan) -> String {
+        match self.group_slug(plan).await {
+            Ok(slug) => slug.unwrap_or_default(),
+            Err(error) => {
+                warn!(%error, "Recording a project's change without its slug");
+                String::new()
+            }
         }
     }
 
@@ -2742,7 +2756,7 @@ impl InstantiationEngine {
                 )
                 .await?;
         }
-        let group_slug = self.group_slug(plan).await.unwrap_or_default();
+        let group_slug = self.audited_group_slug(plan).await;
         self.audit(
             "PROJECT_GROUP_PROJECT_ADDED",
             auth.user_id(),
@@ -2773,7 +2787,7 @@ impl InstantiationEngine {
             .filter(|variable| variable.environment_slug.is_none())
             .map(|variable| variable.key)
             .collect();
-        let group_slug = self.group_slug(plan).await.unwrap_or_default();
+        let group_slug = self.audited_group_slug(plan).await;
         for variable in &secrets.shared {
             // A project's own value wins over the template's.
             if existing.contains(&variable.name) {
@@ -2830,7 +2844,7 @@ impl InstantiationEngine {
                     service: template_service.to_string(),
                 })
         };
-        let group_slug = self.group_slug(plan).await.unwrap_or_default();
+        let group_slug = self.audited_group_slug(plan).await;
         for route in &plan.template.routes {
             let source = project_of(&route.source)?;
             let target = project_of(&route.target)?;
@@ -4415,7 +4429,7 @@ services:
         }
         // Only a template creates databases.
         let template = handlers.split(stored).next().unwrap_or_default();
-        assert!(template.contains("state.engine.check_database_names(&plan).await?;"));
+        assert!(template.contains("check_database_names_or_replay(&state.engine,"));
     }
 
     /// A taken name is known before a project is created that a failed run
@@ -4423,9 +4437,15 @@ services:
     /// itself but whose container another service has.
     #[tokio::test]
     async fn a_taken_database_name_refuses_the_plan() {
-        let Ok(db) = temps_test_utils::TestDatabase::with_migrations().await else {
-            eprintln!("Docker/TimescaleDB unavailable, skipping database name test");
-            return;
+        let db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping the database name test: no test database: {error}");
+                return;
+            }
+            Err(error) => panic!("test database setup failed: {error}"),
         };
         let conn = db.connection_arc();
         let Some((project_service, git)) =
@@ -4438,7 +4458,11 @@ services:
             eprintln!("Docker client unavailable, skipping database name test");
             return;
         };
-        for (name, topology) in [("orders", "cluster"), ("stack-app-postgres", "standalone")] {
+        for (name, topology) in [
+            ("orders", "cluster"),
+            ("stack-app-postgres", "standalone"),
+            ("shop-postgres", "standalone"),
+        ] {
             temps_entities::external_services::ActiveModel {
                 name: Set(name.to_string()),
                 service_type: Set("postgres".to_string()),
@@ -4466,28 +4490,89 @@ services:
             group_id: None,
             steps: Vec::new(),
         };
-        for (name, owner) in [
-            (Some("reports"), None),
-            (Some("orders-1"), Some("'orders'")),
-            (Some("orders"), Some("'orders'")),
-            (None, Some("'stack-app-postgres'")),
-        ] {
-            plan.databases = vec![PlannedDatabase {
+        let database = |name: Option<&str>| {
+            vec![PlannedDatabase {
                 database_type: "postgres".to_string(),
                 choice: DatabaseChoice::Create {
                     name: name.map(str::to_string),
                 },
                 service_id: None,
-            }];
+            }]
+        };
+        for (name, taken) in [
+            (Some("reports"), None),
+            (Some("orders-1"), Some("'postgres-orders-1'")),
+            (Some("orders"), Some("'orders'")),
+            (None, Some("'stack-app-postgres'")),
+        ] {
+            plan.databases = database(name);
             let checked = engine.check_database_names(&plan).await;
-            let Some(owner) = owner else {
+            let Some(taken) = taken else {
                 checked.expect("the name is free");
                 continue;
             };
             let problem = Problem::from(checked.expect_err("the name is taken"));
             assert_eq!(problem.status_code, 409, "{name:?}");
             let detail = problem.body["detail"].as_str().unwrap_or_default();
-            assert!(detail.contains(owner), "{detail}");
+            assert!(detail.contains(taken), "{detail}");
+        }
+
+        // The same plan, stored meanwhile by a request with the same key, has
+        // created the database: the caller gets that instantiation.
+        let check = || {
+            crate::instantiation_handlers::check_database_names_or_replay(
+                &engine,
+                1,
+                "key-1",
+                "stack-app",
+                &plan,
+            )
+        };
+        let refused = check().await.expect_err("nothing is stored yet");
+        assert_eq!(refused.status_code, 409);
+        temps_entities::users::ActiveModel {
+            id: Set(1),
+            name: Set("Operator".to_string()),
+            email: Set("operator@example.test".to_string()),
+            ..Default::default()
+        }
+        .insert(conn.as_ref())
+        .await
+        .expect("insert a user");
+        let stored = engine
+            .store(1, "key-1", "template", &plan, &PlanSecrets::default())
+            .await
+            .expect("store the plan");
+        let replayed = check().await.expect("a repetition is no conflict");
+        assert_eq!(replayed.map(|found| found.id), Some(stored.id));
+
+        // In a project, the database is named after the project. One that
+        // cannot be read does not make it the template's name.
+        let group = temps_entities::project_groups::ActiveModel {
+            name: Set("Shop".to_string()),
+            slug: Set("shop".to_string()),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(conn.as_ref())
+        .await
+        .expect("insert a project");
+        for (group_id, status, says) in [
+            (group.id, 409, "'shop-postgres'"),
+            (group.id + 1, 404, "not found"),
+        ] {
+            plan.target = PlannedTarget::ExistingProject { group_id };
+            plan.group_id = Some(group_id);
+            plan.databases = database(None);
+            let refused = engine
+                .check_database_names(&plan)
+                .await
+                .expect_err("refused");
+            let problem = Problem::from(refused);
+            assert_eq!(problem.status_code, status);
+            let detail = problem.body["detail"].as_str().unwrap_or_default();
+            assert!(detail.contains(says), "{detail}");
         }
     }
 

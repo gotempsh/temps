@@ -8,7 +8,9 @@ use temps_core::problemdetails::Problem;
 use temps_core::DockerUnavailable;
 use thiserror::Error;
 
-/// What has a Docker container name that a service would take.
+/// What has a Docker container name that a service would take. For the server's
+/// log: whoever asked for the name may not be allowed to see that service, so no
+/// error message names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContainerNameOwner {
     Service {
@@ -57,7 +59,7 @@ pub enum ServiceIdentityReservationError {
     },
     #[error("Service name '{name}' is reserved by restore run {restore_run_id}. Wait for that restore to finish or choose a unique name.")]
     Restoring { name: String, restore_run_id: i32 },
-    #[error("Service '{name}' would use the Docker container name '{container}', which belongs to {owner}. {CHOOSE_ANOTHER_NAME}.")]
+    #[error("Service '{name}' would use the Docker container name '{container}', which another service already has. {CHOOSE_ANOTHER_NAME}.")]
     ContainerNameTaken {
         name: String,
         container: String,
@@ -97,7 +99,7 @@ pub enum ExternalServiceError {
 
     /// Two services with different names can still derive the same container
     /// name: `orders-1`, and member 1 of the cluster `orders`.
-    #[error("Service '{name}' would use the Docker container name '{container}', which belongs to {owner}. {advice}.")]
+    #[error("Service '{name}' would use the Docker container name '{container}', which another service already has. {advice}.")]
     ServiceContainerNameConflict {
         name: String,
         container: String,

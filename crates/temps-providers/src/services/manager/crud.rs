@@ -1410,6 +1410,28 @@ impl ExternalServiceManager {
             .remains_to_delete(service_id, &members, |id| lost_nodes.contains_key(&id))
             .await?;
 
+        let parameters = self.get_service_parameters(service_id).await?;
+
+        // Deleting an imported service only forgets it. An engine's removal
+        // works on the derived name, which an imported service has no container
+        // under, or worse, one the operator happens to own.
+        let imported_container = service
+            .node_id
+            .is_none()
+            .then(|| imported_container_name(&parameters))
+            .flatten();
+
+        // Of a standalone service too, before anything is revoked or deleted.
+        // What is left on a lost node is only recorded, further down.
+        let removed_by_name =
+            members.is_empty() && imported_container.is_none() && service_node_lost.is_none();
+        let clusters_containers = if removed_by_name {
+            self.containers_of_clusters(&service, service_type_enum, &parameters)
+                .await?
+        } else {
+            Vec::new()
+        };
+
         // Credentials minted for a linked project must not outlive its link
         // (see `unlink_service_from_project`): revoke them before anything is
         // removed. Revocation is not undone when a later step fails, but it
@@ -1463,21 +1485,6 @@ impl ExternalServiceManager {
         // Cluster members were loaded above, before any record is deleted
         // (needed for container cleanup).
         let is_cluster = !members.is_empty();
-
-        // Fetch parameters BEFORE deleting the DB row -- they're needed below to
-        // reconstruct the service instance for container removal, and
-        // get_service_parameters looks the service up by ID, which would fail
-        // once the row is gone.
-        let parameters = self.get_service_parameters(service_id).await?;
-
-        // Deleting an imported service only forgets it. An engine's removal
-        // works on the derived name, which an imported service has no container
-        // under, or worse, one the operator happens to own.
-        let imported_container = service
-            .node_id
-            .is_none()
-            .then(|| imported_container_name(&parameters))
-            .flatten();
 
         // What a standalone service leaves on its lost node, named before
         // anything is deleted so a failure here leaves the delete retryable.
@@ -1786,7 +1793,7 @@ impl ExternalServiceManager {
                         &parameters,
                     )
                     .await?;
-                if !self.is_a_cluster_members(&service, &container_name).await? {
+                if !clusters_containers.contains(&container_name) {
                     client.remove_service(&container_name).await.map_err(|e| {
                         ExternalServiceError::DeletionFailed {
                             id: service_id,
@@ -1800,10 +1807,7 @@ impl ExternalServiceManager {
                     service_type_enum,
                     &parameters,
                 )?;
-                if self
-                    .is_a_cluster_members(&service, &service_instance.get_docker_container_name())
-                    .await?
-                {
+                if clusters_containers.contains(&service_instance.get_docker_container_name()) {
                     // What follows is not for an engine that has clusters.
                     return Ok(deletion);
                 }
@@ -1881,29 +1885,42 @@ impl ExternalServiceManager {
         Ok(deletion)
     }
 
-    /// Whether container `name` of the standalone `service` being deleted is a
-    /// cluster member's, and stays. `Err` while that cannot be told.
-    async fn is_a_cluster_members(
+    /// Those of the container names standalone `service` can have whose
+    /// container is a cluster member's, and stays when `service` is deleted.
+    /// `Err` while that cannot be told: the service is not deleted then.
+    async fn containers_of_clusters(
         &self,
         service: &external_services::Model,
-        name: &str,
-    ) -> Result<bool, ExternalServiceError> {
-        let owner = self
-            .cluster_with_container_of(service, name)
-            .await
-            .map_err(|error| ExternalServiceError::DeletionFailed {
-                id: service.id,
-                reason: error.to_string(),
-            })?;
-        if let Some(owner) = &owner {
-            warn!(
-                service_id = service.id,
-                container = %name,
-                %owner,
-                "Deleted the service only: the container under its name is a member of another one"
-            );
+        service_type: ServiceType,
+        parameters: &HashMap<String, serde_json::Value>,
+    ) -> Result<Vec<String>, ExternalServiceError> {
+        // Without a name there is no clean-up by name either.
+        let Ok((name, older_name)) =
+            expected_remote_container_name(service.id, &service.name, service_type, parameters)
+        else {
+            return Ok(Vec::new());
+        };
+        let mut of_clusters = Vec::new();
+        for name in std::iter::once(name).chain(older_name) {
+            let owner = self
+                .cluster_with_container_of(service, &name)
+                .await
+                .map_err(|error| ExternalServiceError::DeletionFailed {
+                    id: service.id,
+                    reason: format!("{error}. The service was not deleted; delete it again"),
+                })?;
+            if let Some(owner) = owner {
+                warn!(
+                    service_id = service.id,
+                    container = %name,
+                    %owner,
+                    "Deleting the service only: the container under its name is a member of \
+                     another one"
+                );
+                of_clusters.push(name);
+            }
         }
-        Ok(owner.is_some())
+        Ok(of_clusters)
     }
 
     pub(super) async fn get_service_info(

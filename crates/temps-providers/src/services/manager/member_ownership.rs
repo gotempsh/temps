@@ -91,6 +91,7 @@ fn machine(node_id: Option<i32>) -> String {
     }
 }
 
+/// For the log. An error's reader may not be allowed to see these services.
 fn holders_named(holders: &[ContainerNameHolder]) -> String {
     let mut names: Vec<String> = holders.iter().map(|h| h.owner.to_string()).collect();
     names.dedup();
@@ -133,8 +134,7 @@ fn remains(
             MemberRemains::ContainerAndVolume
         } else {
             MemberRemains::NotTheMembers(format!(
-                "the container name '{name}' belongs to {}, and the member has no container",
-                holders_named(holders)
+                "the container name '{name}' is another service's, and the member has no container"
             ))
         };
     };
@@ -153,14 +153,10 @@ fn remains(
         && !holders.iter().any(|h| h.held_as == HeldAs::Member);
     if known_by_id || known_by_label {
         MemberRemains::ContainerOnly(format!(
-            "its data volume '{name}_data' may be the one of {}",
-            holders_named(holders)
+            "its data volume '{name}_data' may be another service's"
         ))
     } else {
-        MemberRemains::NotTheMembers(format!(
-            "the container '{name}' belongs to {}",
-            holders_named(holders)
-        ))
+        MemberRemains::NotTheMembers(format!("the container '{name}' is another service's"))
     }
 }
 
@@ -295,35 +291,21 @@ impl ExternalServiceManager {
         self.remains_beside(member, others).await
     }
 
-    /// [`Self::member_remains`] of each of the `members` of cluster
-    /// `service_id`, in their order, with one query for all of them.
-    pub(super) async fn remains_of_members(
-        &self,
-        service_id: i32,
-        members: &[service_members::Model],
-    ) -> Result<Vec<Result<MemberRemains, ExternalServiceError>>, ExternalServiceError> {
-        let others = self.others_with_members_names(service_id, members).await?;
-        let mut remains = Vec::with_capacity(members.len());
-        for member in members {
-            let others = holders_of(&others, &member.container_name);
-            remains.push(self.remains_beside(member.into(), others).await);
-        }
-        Ok(remains)
-    }
-
     /// [`Self::member_remains`] of all `members` of cluster `service_id`, by the
-    /// member's id. `Err` while it cannot be told of one of them.
+    /// member's id, with one query for all of them. `Err` while it cannot be
+    /// told of one of them.
     pub(super) async fn remains_by_member(
         &self,
         service_id: i32,
         members: &[service_members::Model],
     ) -> Result<HashMap<i32, MemberRemains>, ExternalServiceError> {
-        let remains = self.remains_of_members(service_id, members).await?;
-        members
-            .iter()
-            .zip(remains)
-            .map(|(member, remains)| Ok((member.id, remains?)))
-            .collect()
+        let others = self.others_with_members_names(service_id, members).await?;
+        let mut remains = HashMap::with_capacity(members.len());
+        for member in members {
+            let others = holders_of(&others, &member.container_name);
+            remains.insert(member.id, self.remains_beside(member.into(), others).await?);
+        }
+        Ok(remains)
     }
 
     /// What the deletion of cluster `service_id` may remove of each of its
@@ -354,7 +336,7 @@ impl ExternalServiceManager {
                             "The member has no container on its lost node: the name is another \
                              service's"
                         );
-                        MemberRemains::NotTheMembers(owner.to_string())
+                        MemberRemains::NotTheMembers("the name is another service's".to_string())
                     }
                 }
             } else {
@@ -409,12 +391,20 @@ impl ExternalServiceManager {
                     ?service_id,
                     container = %name,
                     machine = %machine(node_id),
+                    owners = %holders_named(&holders),
                     %reason,
                     "Leaving the container and volume under a cluster member's name alone"
                 );
             }
             // A worker removes a container and its volume in one request.
             (MemberRemains::ContainerOnly(reason), Some(_)) => {
+                warn!(
+                    ?service_id,
+                    container = %name,
+                    machine = %machine(node_id),
+                    owners = %holders_named(&holders),
+                    "Another service may have the data volume of a cluster member"
+                );
                 return Err(ExternalServiceError::InternalError {
                     reason: format!(
                         "the container '{name}' on {} was left in place: {reason}. Remove it on \
@@ -423,7 +413,16 @@ impl ExternalServiceManager {
                     ),
                 });
             }
-            (MemberRemains::ContainerOnly(_) | MemberRemains::ContainerAndVolume, _) => {}
+            (MemberRemains::ContainerOnly(reason), None) => {
+                info!(
+                    ?service_id,
+                    container = %name,
+                    owners = %holders_named(&holders),
+                    %reason,
+                    "Leaving the volume under a cluster member's name alone"
+                );
+            }
+            (MemberRemains::ContainerAndVolume, _) => {}
         }
         Ok(remains)
     }
@@ -541,12 +540,20 @@ impl ExternalServiceManager {
             });
         match taken {
             None => Ok(()),
-            Some(holder) => Err(ExternalServiceError::ServiceContainerNameConflict {
-                name: service.name.clone(),
-                container: holder.container,
-                owner: Box::new(holder.owner),
-                advice: RECREATE_WITH_ANOTHER_NAME,
-            }),
+            Some(holder) => {
+                info!(
+                    service_id = service.id,
+                    container = %holder.container,
+                    owner = %holder.owner,
+                    "Refusing to rebuild a cluster: another service has a member's container name"
+                );
+                Err(ExternalServiceError::ServiceContainerNameConflict {
+                    name: service.name.clone(),
+                    container: holder.container,
+                    owner: Box::new(holder.owner),
+                    advice: RECREATE_WITH_ANOTHER_NAME,
+                })
+            }
         }
     }
 }

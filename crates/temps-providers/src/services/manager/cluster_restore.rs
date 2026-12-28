@@ -1600,7 +1600,8 @@ mod tests {
             .await
             .expect_err("the name is taken");
         drop(manager);
-        assert!(reason.contains("service 'orders-1' (id 31)"), "{reason}");
+        assert!(reason.contains("another service"), "{reason}");
+        assert!(!reason.contains("id 31"), "{reason}");
         assert!(reason.contains("Nothing was changed"), "{reason}");
         let sql = statements(&transaction_log(db));
         assert!(
