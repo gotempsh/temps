@@ -61,6 +61,30 @@ single file from the repository fails to deploy.
 
 ---
 
+## Names of uploaded images {{ anchor: true, id: 'uploaded-image-names' }}
+
+An uploaded image has one name in Docker, the one Temps gives it (`temps.internal/...`). Images uploaded to an older version can also carry the names that were in their archive. After the upgrade, Temps looks once at each server, the control plane and every worker, and removes those names from the images it has recorded as uploaded. This runs in the background, about a minute after the start. A server that cannot be reached or where something fails is tried again until it is done.
+
+Up to version 0.1.0-beta.55 an upload could also be stored under a tag you chose. Such an image gets a name from Temps that belongs to its project and environment, its deployments refer to that name from then on, and the chosen tag is removed at the next look, about ten minutes later. The deployment's image is shown under the new name.
+
+Only names are removed, never an image or a container. Deployments, rollbacks and running containers keep working. A name stays when something may use it:
+
+- a deployment refers to it and has not finished (its servers are looked at again), or pulled the same image from a registry under it
+- a container on that server, running or stopped, was created from it, other than by the deployments of the upload
+- a managed service is configured with it, Temps built an image under it, or it is one of Temps' own images
+- a plugin provided the same image
+
+Administrators see the removed and the kept names under **Monitoring → Server** or with `bunx @temps-sdk/cli server uploaded-image-names`, and the server log has every name with its image ID.
+
+Four limits:
+
+- **Archives with several images.** Temps records only the image that was deployed. The names of the other images in such an archive stay. `docker image ls` shows them, and `docker image rm <name>` removes one.
+- **An identical image you loaded yourself.** Docker stores identical images once, with all their names. If you loaded or tagged an image by hand that is identical to an uploaded one, and no container was created from your name, that name is removed as well. The image is still there: `docker tag <image ID> <name>` gives the name back, and Temps does not look at a finished server again.
+- **Chosen tags on some workers.** A worker whose Docker stores images differently from the control plane's can have another ID for the same image. If the image there only has a tag you chose, Temps does not recognize it and the tag stays.
+- **Going back with a restored database.** A database from before the upgrade refers to the chosen tags again, and Docker no longer has them. See [Tags of uploaded images after a rollback](#uploaded-image-tags-after-a-rollback).
+
+---
+
 ## Before you upgrade
 
 Check what you are running:
@@ -471,6 +495,23 @@ The example below is for a `deploy.sh` install (database container `temps-timesc
 5. **Start Temps** and [verify](#verify-the-upgrade). Once you are satisfied, drop the set-aside database: `docker exec temps-timescaledb psql -U temps -d postgres -c 'DROP DATABASE temps_before_rollback'`.
 
 If you upgraded without `--pre-migration-backup`, restore the backup you took yourself in step 4 instead.
+
+### Tags of uploaded images after a rollback {{ anchor: true, id: 'uploaded-image-tags-after-a-rollback' }}
+
+This applies when you restore the database and used to choose tags for uploaded images, which was possible up to version 0.1.0-beta.55. Its deployments refer to those tags again, but the newer release has removed them from Docker.
+
+Containers that are running do not need the tag. To redeploy one of these deployments or roll back to it, first give the image its tag back with `docker tag <image ID> <tag>`, on every server that had it.
+
+The server log of the newer release has each removed tag with its image ID. The upgraded database you kept aside lists them too, up to 200 for each server. Step 4 closed it to connections, so open it first, and read the list before you drop it:
+
+```bash
+docker exec temps-timescaledb psql -U temps -d postgres \
+  -c 'ALTER DATABASE temps_before_rollback WITH ALLOW_CONNECTIONS true'
+docker exec temps-timescaledb psql -U temps -d temps_before_rollback \
+  -c "SELECT node_id, tag ->> 'name' AS tag, tag ->> 'image_id' AS image_id FROM image_name_cleanups, jsonb_array_elements(removed) AS tag ORDER BY node_id"
+```
+
+`node_id` 0 is the control plane, and any other number is the ID of a worker.
 
 ### Single sign-on after a rollback {{ anchor: true, id: 'single-sign-on-after-a-rollback' }}
 

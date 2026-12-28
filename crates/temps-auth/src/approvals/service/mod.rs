@@ -415,6 +415,7 @@ impl ApprovalService {
             .map_err(|error| storage(&error))?;
         let body_encrypted = self
             .encryption
+            .made_by_temps()
             .encrypt_in(
                 "approval_requests.request_body_encrypted",
                 &request.request.body,
@@ -427,6 +428,7 @@ impl ApprovalService {
             let json = serde_json::to_vec(&sealed).map_err(|error| storage(&error))?;
             Some(
                 self.encryption
+                    .made_by_temps()
                     .encrypt_in("approval_requests.sealed_details_encrypted", &json)
                     .map_err(|error| storage(&error))?,
             )

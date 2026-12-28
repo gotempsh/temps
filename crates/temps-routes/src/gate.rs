@@ -246,8 +246,9 @@ impl GateService {
         {
             return Err(GateServiceError::Key {
                 operation: "made",
-                reason: "this server's encryption key does not open the secrets stored in the \
-                         database. Put the original encryption_key file back and restart"
+                reason: "it is not clear that this server runs with the right encryption key. \
+                         Put the original encryption_key file back and restart, or keep this one \
+                         as the notice in the console says"
                     .into(),
             });
         }
@@ -858,6 +859,8 @@ mod tests {
             unopened_columns: serde_json::json!([]),
             values_opened: 0,
             values_tried: 1,
+            remembers_all: true,
+            not_judged: serde_json::json!([]),
             noted_at: Utc::now(),
             last_start_at: Utc::now(),
         };

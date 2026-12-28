@@ -11,7 +11,7 @@ use temps_test_utils::TestDatabase;
 const KEY: &str = "12345678901234567890123456789012";
 
 /// A migrated database, or `None` when there is none to use here.
-async fn migrated() -> Option<TestDatabase> {
+pub(super) async fn migrated() -> Option<TestDatabase> {
     match TestDatabase::with_migrations().await {
         Ok(database) => Some(database),
         Err(error) if temps_test_utils::is_container_runtime_unavailable(&format!("{error:#}")) => {
@@ -22,16 +22,16 @@ async fn migrated() -> Option<TestDatabase> {
     }
 }
 
-fn service() -> Arc<EncryptionService> {
+pub(super) fn service() -> Arc<EncryptionService> {
     Arc::new(EncryptionService::new(KEY).expect("a valid key"))
 }
 
-fn keys(db: &Arc<DatabaseConnection>, encryption: &Arc<EncryptionService>) -> DataKeys {
+pub(super) fn keys(db: &Arc<DatabaseConnection>, encryption: &Arc<EncryptionService>) -> DataKeys {
     let provider = Arc::new(encryption.local_key_provider());
     DataKeys::new(db.clone(), encryption.clone(), provider)
 }
 
-async fn sql(db: &impl ConnectionTrait, text: &str) {
+pub(super) async fn sql(db: &impl ConnectionTrait, text: &str) {
     db.execute_unprepared(text)
         .await
         .unwrap_or_else(|error| panic!("{text}: {error}"));
@@ -39,14 +39,14 @@ async fn sql(db: &impl ConnectionTrait, text: &str) {
 
 /// An installation from before data keys: `rows` registry logins, a JSON
 /// document with a sealed value, and a project's wrapped key.
-struct Before {
-    encryption: Arc<EncryptionService>,
+pub(super) struct Before {
+    pub(super) encryption: Arc<EncryptionService>,
     project_key: String,
 }
 
 const DOCUMENT: &str = r#"{"zeta": 1.10, "agent_sandbox": {"api_key_encrypted": "SEALED"}, "big": 123456789012345678901234567890}"#;
 
-async fn before(db: &Arc<DatabaseConnection>, rows: usize) -> Before {
+pub(super) async fn before(db: &Arc<DatabaseConnection>, rows: usize) -> Before {
     // Only what the job reads: the test does not depend on what else a login
     // or a project needs.
     sql(
@@ -93,11 +93,11 @@ async fn before(db: &Arc<DatabaseConnection>, rows: usize) -> Before {
     }
 }
 
-fn secret(id: usize) -> String {
+pub(super) fn secret(id: usize) -> String {
     format!("secret of login {id}")
 }
 
-async fn insert_login(db: &impl ConnectionTrait, id: usize, value: &str) {
+pub(super) async fn insert_login(db: &impl ConnectionTrait, id: usize, value: &str) {
     sql(
         db,
         &format!("INSERT INTO registry_logins VALUES ({id}, '{value}')"),
@@ -105,7 +105,7 @@ async fn insert_login(db: &impl ConnectionTrait, id: usize, value: &str) {
     .await;
 }
 
-async fn logins(db: &impl ConnectionTrait) -> Vec<(i32, String)> {
+pub(super) async fn logins(db: &impl ConnectionTrait) -> Vec<(i32, String)> {
     db.query_all(Statement::from_string(
         DatabaseBackend::Postgres,
         "SELECT id, password_encrypted FROM registry_logins ORDER BY id",
@@ -123,7 +123,7 @@ async fn logins(db: &impl ConnectionTrait) -> Vec<(i32, String)> {
 }
 
 /// Every login opens to its own secret, whichever key sealed it.
-async fn every_login_opens(db: &impl ConnectionTrait, encryption: &EncryptionService) {
+pub(super) async fn every_login_opens(db: &impl ConnectionTrait, encryption: &EncryptionService) {
     for (id, value) in logins(db).await {
         assert_eq!(
             encryption.decrypt_string(&value).expect("it opens"),
@@ -133,7 +133,7 @@ async fn every_login_opens(db: &impl ConnectionTrait, encryption: &EncryptionSer
 }
 
 /// Seal with data keys from now on, in `encryption`.
-async fn sealing(db: &Arc<DatabaseConnection>, encryption: &Arc<EncryptionService>) {
+pub(super) async fn sealing(db: &Arc<DatabaseConnection>, encryption: &Arc<EncryptionService>) {
     let keys = keys(db, encryption);
     keys.ensure_derivation_key()
         .await
@@ -144,8 +144,21 @@ async fn sealing(db: &Arc<DatabaseConnection>, encryption: &Arc<EncryptionServic
     keys.open(Unopened::Refuse).await.expect("the keys open");
 }
 
+/// The key is put on record while it opens everything, so that what does not open
+/// later is no doubt about it.
+async fn recorded(db: &Arc<DatabaseConnection>, encryption: &Arc<EncryptionService>) {
+    keys(db, encryption)
+        .ensure_derivation_key()
+        .await
+        .expect("the key is recorded");
+}
+
 /// Work until a pass ends or everything is done, at most `limit` steps.
-async fn work(db: &DatabaseConnection, encryption: &EncryptionService, limit: usize) -> Step {
+pub(super) async fn work(
+    db: &DatabaseConnection,
+    encryption: &EncryptionService,
+    limit: usize,
+) -> Step {
     for _ in 0..limit {
         match step(db, encryption, 0).await.expect("the step succeeds") {
             Step::Worked => {}
@@ -156,7 +169,7 @@ async fn work(db: &DatabaseConnection, encryption: &EncryptionService, limit: us
 }
 
 /// As if the pause between two passes was over.
-async fn rested(db: &impl ConnectionTrait) {
+pub(super) async fn rested(db: &impl ConnectionTrait) {
     sql(
         db,
         "UPDATE encryption_progress SET finished_at = finished_at - interval '1 hour'",
@@ -506,6 +519,7 @@ async fn a_value_no_key_opens_stays_as_it_is_and_is_reported() {
         .unwrap()
         .encrypt_string("sealed elsewhere")
         .unwrap();
+    recorded(&db, &encryption).await;
     insert_login(db.as_ref(), 2, &foreign).await;
     insert_login(db.as_ref(), 3, "not even base64!").await;
     sealing(&db, &encryption).await;
@@ -918,16 +932,23 @@ async fn a_value_bound_to_its_row_is_sealed_again_and_stays_bound() {
             "DROP TABLE workflow_steps, workflow_runs CASCADE;
              CREATE TABLE workflow_runs (id uuid PRIMARY KEY, project_id integer,
                  environment_id integer, input_encrypted text, output_encrypted text,
-                 error_encrypted text);
+                 error_encrypted text, has_blob_payloads boolean NOT NULL DEFAULT false);
              CREATE TABLE workflow_steps (run_id uuid, sequence integer, result_encrypted text,
                  error_encrypted text, PRIMARY KEY (run_id, sequence));
              INSERT INTO analytics_identity_salts (day, salt) VALUES ('2026-01-01', '{}');
              INSERT INTO workflow_runs VALUES
-                 ('{run}', 7, 3, '{}', '{with_project_key}', NULL);
-             INSERT INTO workflow_steps VALUES ('{run}', 4, '{}', '{}');",
+                 ('{run}', 7, 3, '{}', '{with_project_key}', NULL);",
             // Something the installation key is recognized by.
             encryption.encrypt_string("salt").unwrap(),
             of("input"),
+        ),
+    )
+    .await;
+    recorded(&db, &encryption).await;
+    sql(
+        db.as_ref(),
+        &format!(
+            "INSERT INTO workflow_steps VALUES ('{run}', 4, '{}', '{}')",
             of("step-4-result"),
             // Put where it does not belong.
             of("step-4-result"),
@@ -1199,6 +1220,7 @@ async fn accepted_values_are_left_alone_and_the_work_is_finished() {
     let Before { encryption, .. } = before(&db, 3).await;
     let earlier = EncryptionService::new(&"b".repeat(64)).unwrap();
     let lost = earlier.encrypt_string("lost").unwrap();
+    recorded(&db, &encryption).await;
     insert_login(db.as_ref(), 100, &lost).await;
     sealing(&db, &encryption).await;
     assert_eq!(work(&db, &encryption, 500).await, Step::PassEnded);

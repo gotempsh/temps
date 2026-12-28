@@ -2871,6 +2871,7 @@ async fn record_restored_login(
         reason: format!("restore run {run_id}: serializing the restored login: {e}"),
     })?;
     let sealed = enc
+        .made_by_temps()
         .encrypt_string_in("restore_runs.restored_login_encrypted", &plain)
         .map_err(|e| RestoreError::Encryption {
             reason: format!("restore run {run_id}: encrypting the restored login: {e}"),

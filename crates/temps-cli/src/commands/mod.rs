@@ -30,6 +30,7 @@ pub mod docker_pools;
 pub mod doctor;
 pub mod domain;
 pub mod edge;
+pub mod encryption_key;
 pub mod firecracker;
 pub mod host_policy;
 pub mod host_preflight;

@@ -790,7 +790,7 @@ where
     T: Send + 'static,
     F: std::future::Future<Output = Result<T, Problem>> + Send + 'static,
 {
-    match tokio::spawn(work).await {
+    match tokio::spawn(temps_core::saves::note_for_caller(work)).await {
         Ok(result) => result,
         Err(join_error) => {
             error!(

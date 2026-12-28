@@ -278,6 +278,10 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
         &["get_encryption_key"],
     ),
     (
+        "decides for good which encryption key the installation uses, and cannot be undone; a signed-in administrator confirms it with a second factor in the console",
+        &["keep_encryption_key"],
+    ),
+    (
         "the first-run record is the operator's own progress through the welcome flow, which the console writes",
         &["update_onboarding"],
     ),

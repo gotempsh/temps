@@ -38,6 +38,13 @@ version, so every later build started from the same old copy and failed too.
 `prepare` therefore removes the workspace's own outputs when the version
 differs. They would all be rebuilt anyway; third-party crates stay.
 
+The hash also covers the crates a crate depends on, all the way down. A new
+dependency of a crate that most others use has the effect of a new version, and
+filled the disk the same way. `prepare` compares both lock files and removes
+the outputs of the workspace crates whose dependencies differ. The lock file
+does not tell a dev-dependency from others, so some of them could have been
+reused; they are rebuilt.
+
 `verify` checks the dangerous direction afterwards: a crate whose `.rs`
 sources changed, but which cargo reported as fresh, means stale code would be
 tested. It fails the job instead.
@@ -136,12 +143,63 @@ def workspace_version(sha: str, root: Path) -> str | None:
     return parsed.get("workspace", {}).get("package", {}).get("version")
 
 
-def drop_outputs_of_another_version(sha: str, target: Path, root: Path) -> bool:
-    """Remove the workspace's outputs when they were built as another version."""
+def locked_dependencies(sha: str, root: Path) -> dict[str, dict] | None:
+    """What each workspace crate depends on at a commit, directly or not.
+
+    By crate name: every package below it, with that package's own
+    dependencies. None when the commit has no lock file that can be read.
+    """
+    lock = git("show", f"{sha}:Cargo.lock", root=root, check=False)
+    if lock.returncode != 0:
+        return None
+    try:
+        packages = tomllib.loads(lock.stdout.decode("utf-8")).get("package", [])
+        # A dependency is written as `name`, `name version` or
+        # `name version (source)`, as short as is still unambiguous.
+        by_reference: dict[str, dict] = {}
+        for package in packages:
+            name, version, source = package["name"], package["version"], package.get("source")
+            for reference in (name, f"{name} {version}", f"{name} {version} ({source})"):
+                by_reference[reference] = package
+        crates = {}
+        for crate in packages:
+            if "source" in crate:
+                continue
+            below: dict[tuple, list[str]] = {}
+            pending = [crate]
+            while pending:
+                package = pending.pop()
+                key = (package["name"], package["version"], package.get("source"), package.get("checksum"))
+                if key in below:
+                    continue
+                below[key] = package.get("dependencies", [])
+                pending += [by_reference[reference] for reference in below[key]]
+            crates[crate["name"]] = below
+        return crates
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError, KeyError):
+        return None
+
+
+def crates_with_other_dependencies(sha: str, root: Path) -> list[str]:
+    """The workspace crates cargo names differently than at a commit."""
+    before, now = locked_dependencies(sha, root), locked_dependencies("HEAD", root)
+    if before is None or now is None:
+        return []
+    return sorted(crate for crate in before.keys() & now.keys() if before[crate] != now[crate])
+
+
+def drop_superseded_outputs(sha: str, target: Path, root: Path) -> bool:
+    """Remove the workspace's outputs that cargo would write under a new name."""
     before, now = workspace_version(sha, root), workspace_version("HEAD", root)
-    if before == now:
-        return False
-    print(f"The cached build is of version {before}, this one is {now}: removing the workspace's own outputs.")
+    if before != now:
+        print(f"The cached build is of version {before}, this one is {now}: removing the workspace's own outputs.")
+        selection = ["--workspace"]
+    else:
+        crates = crates_with_other_dependencies(sha, root)
+        if not crates:
+            return False
+        print(f"{len(crates)} workspace crate(s) have other dependencies than the cached build: removing their outputs.")
+        selection = [argument for crate in crates for argument in ("--package", crate)]
     # Cargo refuses to clean a directory without its marker, which it writes only
     # when it creates the directory itself. The recorded commit proves that this
     # one is a build directory.
@@ -153,7 +211,7 @@ def drop_outputs_of_another_version(sha: str, target: Path, root: Path) -> bool:
         if not marker.exists():
             marker.write_text(CACHEDIR_TAG, encoding="utf-8")
         failure = subprocess.run(
-            ["cargo", "clean", "--workspace", "--locked", "--target-dir", str(target)], cwd=root, check=False
+            ["cargo", "clean", *selection, "--locked", "--target-dir", str(target)], cwd=root, check=False
         ).returncode
     except OSError as error:
         failure = error
@@ -181,7 +239,7 @@ def prepare(target: Path, root: Path = REPO_ROOT) -> str | None:
     except subprocess.CalledProcessError as error:
         print(f"::warning title=Rebuilding every workspace crate::git diff {sha}..HEAD failed: {error.stderr!r}")
         return None
-    drop_outputs_of_another_version(sha, target, root)
+    drop_superseded_outputs(sha, target, root)
     now = time.time()
     tracked = tracked_files(root)
     for path in tracked:

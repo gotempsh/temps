@@ -285,37 +285,163 @@ async fn a_private_key_that_does_not_open_keeps_no_other_certificate_waiting() {
     let all = repo.find_expiring_certificates(30).await.unwrap();
     assert_eq!(ids(&all), [opens.id]);
 
+    // Nobody can tell whether it is the right one, so the other one stays.
+    let keys = started(&test_db, &encryption).await;
+    assert!(repo.waits_for_key().await.unwrap());
+    let page = repo.expiring_certificate_page(30, 0).await.unwrap();
+    assert_eq!(ids(&page), [opens.id]);
+
     // It is the installation's own, so nothing opens the other one any more.
-    temps_config::data_keys::DataKeys::new(
-        test_db.db.clone(),
-        encryption.clone(),
-        Arc::new(encryption.local_key_provider()),
-    )
-    .ensure_derivation_key()
-    .await
-    .unwrap();
-    assert!(
-        !temps_config::installation_key_is_recorded(db, &encryption)
-            .await
-            .unwrap(),
-        "half of them do not open"
-    );
-    row(db, &encryption, "another.example.com", 200, false).await;
-    test_db
-        .execute_sql("DELETE FROM encryption_key_doubts")
+    keys.keep_key(&keys.own_key(), |_, _| Box::pin(async { Ok(()) }))
         .await
         .unwrap();
-    temps_config::data_keys::DataKeys::new(
-        test_db.db.clone(),
-        encryption.clone(),
-        Arc::new(encryption.local_key_provider()),
-    )
-    .ensure_derivation_key()
-    .await
-    .unwrap();
+    assert!(!repo.waits_for_key().await.unwrap());
     let page = repo.expiring_certificate_page(30, 0).await.unwrap();
     assert_eq!(ids(&page), [closed.id, opens.id]);
     assert_eq!(page[0].private_key_pem, "", "it is not passed on sealed");
     assert_eq!(page[0].domain, "closed.example.com");
     assert_eq!(page[1].private_key_pem, "key");
+}
+
+/// What a server does first when it starts with `encryption`'s key.
+async fn started(
+    test_db: &temps_test_utils::TestDatabase,
+    encryption: &Arc<EncryptionService>,
+) -> temps_config::data_keys::DataKeys {
+    let provider = Arc::new(encryption.local_key_provider());
+    let keys =
+        temps_config::data_keys::DataKeys::new(test_db.db.clone(), encryption.clone(), provider);
+    keys.ensure_derivation_key().await.expect("it starts");
+    keys
+}
+
+async fn secret(test_db: &temps_test_utils::TestDatabase, name: &str, key: &EncryptionService) {
+    let sealed = key.encrypt_string("{}").unwrap();
+    test_db
+        .execute_sql(&format!(
+            "INSERT INTO notification_providers \
+             (name, provider_type, config, enabled, created_at, updated_at) \
+             VALUES ('{name}', 'email', '{sealed}', true, now(), now())"
+        ))
+        .await
+        .unwrap();
+}
+
+/// A certificate issued while the server ran with a wrong key file is replaced as
+/// soon as the original one is back, however long it is valid. Also when a person
+/// still has to decide about that key, because of a secret of one lost long ago.
+#[tokio::test]
+async fn a_certificate_of_the_wrong_key_is_replaced_once_the_original_is_back() {
+    for has_old_secret in [false, true] {
+        let Some((test_db, original, repo)) = setup().await else {
+            return;
+        };
+        let db = test_db.db.as_ref();
+        secret(&test_db, "mail", &original).await;
+        let kept = row(db, &original, "kept.example.com", 80, false).await;
+        if has_old_secret {
+            let lost = EncryptionService::new(&"c".repeat(64)).unwrap();
+            secret(&test_db, "old", &lost).await;
+            row(db, &lost, "old.example.com", 80, false).await;
+        }
+
+        let wrong = Arc::new(EncryptionService::new(&"b".repeat(64)).unwrap());
+        started(&test_db, &wrong).await;
+        let with_wrong = DefaultCertificateRepository::new(test_db.db.clone(), wrong.clone());
+        let page = with_wrong.expiring_certificate_page(90, 0).await.unwrap();
+        assert!(page.is_empty(), "the original key opens them: {page:?}");
+        // Valid for longer than any window. Sealed as an issued one is, which a key
+        // that does not fit still does.
+        let seals = EncryptionService::new(&"b".repeat(64)).unwrap();
+        let issued = row(db, &seals, "issued.example.com", 300, false).await;
+
+        started(&test_db, &original).await;
+        assert_eq!(repo.waits_for_key().await.unwrap(), has_old_secret);
+        let page = repo.expiring_certificate_page(30, 0).await.unwrap();
+        assert_eq!(page.len(), 1, "{page:?}");
+        assert_eq!(page[0].id, issued.id);
+        assert!(page[0].has_lost_its_key());
+        assert_ne!(page[0].id, kept.id);
+    }
+}
+
+/// Temps gets another certificate from the authority, but not one that somebody
+/// brought along.
+#[tokio::test]
+async fn an_uploaded_private_key_is_not_saved_with_a_key_that_does_not_fit() {
+    let Some((test_db, original, _)) = setup().await else {
+        return;
+    };
+    secret(&test_db, "mail", &original).await;
+    let wrong = Arc::new(EncryptionService::new(&"b".repeat(64)).unwrap());
+    started(&test_db, &wrong).await;
+    let repo = DefaultCertificateRepository::new(test_db.db.clone(), wrong);
+
+    let refused = repo.save_certificate(certificate("mine.example.com")).await;
+    assert!(refused.is_err(), "{refused:?}");
+    let issued = Certificate {
+        verification_method: "http-01".to_string(),
+        ..certificate("issued.example.com")
+    };
+    repo.save_certificate(issued).await.expect("it is saved");
+}
+
+/// A private key says which data key it needs. While that one is not open here, for
+/// example because its row is gone, the certificate is not replaced, also when the
+/// installation key is the right one: with the data key back, it opens.
+#[tokio::test]
+async fn a_certificate_whose_data_key_is_missing_is_not_replaced() {
+    use temps_core::data_keys::{DataKey, KeyId, KeyPurpose, KeyRing};
+    let Some((test_db, encryption, repo)) = setup().await else {
+        return;
+    };
+    let db = test_db.db.as_ref();
+    // A new installation uses data keys at once.
+    started(&test_db, &encryption).await;
+    // The database would refuse a value whose key it does not have.
+    test_db
+        .execute_sql("DROP TRIGGER sealed_value_has_its_key ON domains")
+        .await
+        .unwrap();
+    let elsewhere = EncryptionService::new(KEY).unwrap();
+    let (id, key) = (KeyId::generate().unwrap(), DataKey::generate().unwrap());
+    let mut ring = KeyRing::default();
+    ring.insert(id.clone(), KeyPurpose::Certificates, key);
+    ring.activate(KeyPurpose::Certificates, id);
+    elsewhere.install_data_keys(ring);
+    let place = "domains.private_key";
+    let missing = elsewhere.encrypt_string_in(place, "key").unwrap();
+    let opens = encryption.encrypt_string_in(place, "key").unwrap();
+    // The key of this one is here, and still does not open it.
+    let another = encryption.encrypt_string_in(place, "key").unwrap();
+    let (start, _) = opens.rsplit_once(':').unwrap();
+    let (_, body) = another.rsplit_once(':').unwrap();
+    let damaged = format!("{start}:AAAA{}", &body[4..]);
+    let mut ids = Vec::new();
+    for (name, sealed) in [
+        ("missing.example.com", &missing),
+        ("opens.example.com", &opens),
+        ("damaged.example.com", &damaged),
+    ] {
+        assert!(sealed.starts_with("tk1:"), "{sealed}");
+        let mut row: domains::ActiveModel = row(db, &encryption, name, 5, false)
+            .await
+            .into_active_model();
+        row.private_key = Set(Some(sealed.clone()));
+        ids.push(row.update(db).await.unwrap().id);
+    }
+
+    assert!(!repo.waits_for_key().await.unwrap());
+    let page = repo.expiring_certificate_page(30, 0).await.unwrap();
+    let found: Vec<_> = page
+        .iter()
+        .map(|cert| (cert.id, cert.has_lost_its_key()))
+        .collect();
+    assert_eq!(found, [(ids[1], false), (ids[2], true)]);
+    let stored = domains::Entity::find_by_id(ids[0])
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.private_key.as_deref(), Some(missing.as_str()));
 }

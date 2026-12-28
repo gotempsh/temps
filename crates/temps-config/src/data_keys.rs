@@ -19,15 +19,15 @@
 
 pub mod backup;
 pub mod guard;
+pub mod keep;
 pub mod start;
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use crate::installation_key_check::{judge, KeyEvidence};
+use crate::installation_key_check::{judge, KeyEvidence, Unclear};
 use crate::installation_key_doubt;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction, DbErr,
@@ -46,6 +46,10 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
 /// How long it waits when a value named a key it has not opened.
 const REFRESH_WHEN_MISSING: Duration = Duration::from_secs(5);
+
+/// How soon a server whose key is in doubt notices what was decided on another
+/// one, where no request makes it look.
+const DOUBT_INTERVAL: Duration = Duration::from_secs(5);
 
 /// How long after a sealing key is stored the first value is sealed with it:
 /// several refreshes of a slow process.
@@ -248,9 +252,9 @@ pub struct DataKeys {
     pub(crate) encryption: Arc<EncryptionService>,
     provider: Arc<dyn KeyProvider>,
     opened: guard::OpenedWraps,
-    /// The key file was seen on record as the installation's own. Kept, because a
-    /// restore can take the record away.
-    has_own_key: AtomicBool,
+    /// Why the key of this process was in doubt at its start. The noted doubt can
+    /// be about another server's key.
+    unclear: OnceLock<Unclear>,
 }
 
 impl DataKeys {
@@ -266,8 +270,13 @@ impl DataKeys {
             encryption,
             provider,
             opened: guard::OpenedWraps::default(),
-            has_own_key: AtomicBool::new(false),
+            unclear: OnceLock::new(),
         }
+    }
+
+    /// What spoke against the key of this process at its start.
+    pub fn unclear(&self) -> Option<&Unclear> {
+        self.unclear.get()
     }
 
     /// Store the installation key as the derivation key, unless one is stored.
@@ -275,9 +284,8 @@ impl DataKeys {
     /// control plane does this, after its migrations.
     ///
     /// This is where the key is judged, once per start and before the start
-    /// writes anything. One that does not open the stored secrets is not this
-    /// installation's, and is not recorded: the process goes on without
-    /// encrypting anything stored on its own
+    /// writes anything. Unless it clearly is the right one, it is not recorded: the
+    /// process goes on without encrypting anything stored on its own
     /// ([`crate::installation_key_doubt`]), and a later start records the right
     /// one.
     ///
@@ -286,73 +294,69 @@ impl DataKeys {
     /// administrator says otherwise ([`Self::start_sealing`]), because the
     /// releases before data keys cannot read what they seal.
     pub async fn ensure_derivation_key(&self) -> Result<(), DataKeyError> {
-        let purpose = KeyPurpose::Derivation;
+        let opens_none_entered = self.record_right_key().await?;
+        crate::saves::settle(self.db.as_ref(), &self.encryption, opens_none_entered)
+            .await
+            .map_err(database("finding out what may be encrypted before storing"))
+    }
+
+    /// Returns whether people entered secrets that are in doubt, and the key opens
+    /// none of them.
+    async fn record_right_key(&self) -> Result<bool, DataKeyError> {
         if self.is_recorded(self.db.as_ref()).await? {
-            return Ok(());
+            return Ok(false);
         }
         refuse_unasked_move(self.db.as_ref(), self.provider.as_ref()).await?;
         let judgement = judge(self.db.as_ref(), &self.encryption)
             .await
             .map_err(database("checking the encryption key before storing"))?;
-        match &judgement.evidence {
-            KeyEvidence::NothingStored | KeyEvidence::Opens => {}
-            KeyEvidence::OpensNone { columns, .. } | KeyEvidence::OpensTooFew { columns, .. } => {
-                installation_key_doubt::note(self.db.as_ref(), &self.encryption, &judgement)
-                    .await
-                    .map_err(database("noting that the encryption key does not fit"))?;
-                error!(
-                    key_ref = %self.encryption.local_key_provider().key_ref(),
-                    do_not_open = columns.join(", "),
-                    "This server's encryption key does not open the secrets in the database, so \
-                     it is probably not the one they were encrypted with. Temps starts, but those \
-                     secrets cannot be read, and until the key fits Temps encrypts nothing stored \
-                     on its own and makes no cluster CA. Put the original encryption_key file \
-                     back and restart. If that key is lost, enter these secrets again or delete \
-                     them"
-                );
-                return Ok(());
-            }
-            KeyEvidence::CannotTell => {
-                info!(
-                    "The secrets in the database do not show whether this server's encryption key \
-                     is the one they were encrypted with, so it is not recorded yet as this \
-                     installation's own"
-                );
-                return Ok(());
-            }
+        if let KeyEvidence::Unclear(unclear) = &judgement.evidence {
+            // Judged once per start, so there is no earlier answer to replace.
+            let _ = self.unclear.set(unclear.clone());
+            let values = judgement.values.as_deref();
+            installation_key_doubt::note(self.db.as_ref(), &self.encryption, unclear, values)
+                .await
+                .map_err(database("noting that the encryption key is in doubt"))?;
+            error!(
+                key_ref = %self.encryption.local_key_provider().key_ref(),
+                opened = unclear.opened,
+                tried = unclear.tried,
+                do_not_open = unclear.columns.join(", "),
+                not_judged = unclear.not_judged.join(", "),
+                "It is not clear whether this server's encryption key is the one the secrets in \
+                 the database were encrypted with. Temps starts, but it records no key, encrypts \
+                 nothing stored on its own and makes no cluster CA. If this is not the original \
+                 encryption_key file, put that one back and restart. If it is, or the original \
+                 is lost, an instance administrator can keep this one: in the console, or with \
+                 `temps encryption-key keep` on this server"
+            );
+            return Ok(judgement.opens_none_entered);
         }
         let is_new = !crate::reencryption::holds_encrypted_values(self.db.as_ref())
             .await
             .map_err(database("looking for values sealed without"))?;
-        let mut keys = vec![
-            self.new_key(purpose, self.encryption.original_derivation_key(), None)
-                .await?,
-        ];
+        let mut keys = vec![self.first_key().await?];
         if is_new {
             guard::guard_every_table(self.db.as_ref()).await?;
             keys.extend(self.new_sealing_keys(Duration::ZERO).await?);
         }
-
         let transaction = self.db.begin().await.map_err(database("storing"))?;
-        // Two control planes starting together both get here: the first to lock
-        // the row stores its keys, and the other finds them.
-        lock_installation(&transaction).await?;
-        let stored = encryption_data_keys::Entity::find()
-            .filter(encryption_data_keys::Column::Purpose.eq(purpose.as_str()))
-            .one(&transaction)
+        // In the order of `keep_key`, or the two could wait for each other.
+        installation_key_doubt::lock(&transaction)
             .await
-            .map_err(database("reading"))?;
-        if stored.is_none() {
-            insert(&transaction, keys).await?;
-            installation_key_doubt::clear(&transaction)
-                .await
-                .map_err(database("storing"))?;
-        }
+            .map_err(database("storing"))?;
+        store_first(&transaction, keys).await?;
         transaction.commit().await.map_err(database("storing"))?;
         if is_new {
             self.open(Unopened::Refuse).await?;
         }
-        Ok(())
+        Ok(false)
+    }
+
+    /// The installation key, wrapped to be the first derivation key.
+    async fn first_key(&self) -> Result<NewKey, DataKeyError> {
+        let key = self.encryption.original_derivation_key();
+        self.new_key(KeyPurpose::Derivation, key, None).await
     }
 
     /// Seal new values with data keys from `delay` on, unless this installation
@@ -530,9 +534,7 @@ impl DataKeys {
     pub async fn open(&self, unopened: Unopened) -> Result<OpenedKeys, DataKeyError> {
         let provider = self.provider.as_ref();
         let db = self.db.as_ref();
-        let opened = open_stored(db, &self.encryption, provider, unopened, &self.opened).await?;
-        self.note_own_key().await;
-        Ok(opened)
+        open_stored(db, &self.encryption, provider, unopened, &self.opened).await
     }
 
     /// Keep opening keys other processes add, and look whether the ones in use are
@@ -540,6 +542,30 @@ impl DataKeys {
     /// small query a minute, and one every few seconds.
     pub async fn keep_open(self: Arc<Self>) {
         tokio::join!(self.keep_opening(), self.keep_looking_for_keys());
+    }
+
+    /// Wait until another server put a key on record while this one's was in
+    /// doubt. Without a doubt, for ever.
+    async fn decided_elsewhere(&self) {
+        loop {
+            tokio::time::sleep(DOUBT_INTERVAL).await;
+            if !crate::saves::is_in_doubt(&self.encryption) {
+                continue;
+            }
+            match crate::saves::refresh(self.db.as_ref(), &self.encryption).await {
+                Ok(()) if crate::saves::is_in_doubt(&self.encryption) => {}
+                Ok(()) => return,
+                Err(source) => {
+                    warn!(error = %source, "Could not look whether the encryption key was decided on");
+                }
+            }
+        }
+    }
+
+    /// Look now whether another server put a key on record, for a request that
+    /// can store a secret. One small query, and none once a key is on record.
+    pub async fn look_for_decision(&self) -> Result<(), DbErr> {
+        crate::saves::refresh(self.db.as_ref(), &self.encryption).await
     }
 
     async fn keep_opening(&self) {
@@ -556,6 +582,7 @@ impl DataKeys {
                     self.encryption.data_key_missing().await;
                     tokio::time::sleep(REFRESH_WHEN_MISSING).await;
                 } => {}
+                () = self.decided_elsewhere() => {}
             }
             match stored(self.db.as_ref(), self.provider.key_ref()).await {
                 Ok(Some(stored)) => {
@@ -679,6 +706,24 @@ async fn sealing_from(
     .map_err(database("reading"))
 }
 
+/// Store the first keys of an installation and end the doubt; `false` when there
+/// are some already. Two control planes starting together both get here: the first
+/// to lock the row stores its keys, and the other finds them.
+async fn store_first(
+    transaction: &DatabaseTransaction,
+    keys: Vec<NewKey>,
+) -> Result<bool, DataKeyError> {
+    lock_installation(transaction).await?;
+    if derivation_key(transaction).await?.is_some() {
+        return Ok(false);
+    }
+    insert(transaction, keys).await?;
+    installation_key_doubt::clear(transaction)
+        .await
+        .map_err(database("storing"))?;
+    Ok(true)
+}
+
 async fn insert(transaction: &DatabaseTransaction, keys: Vec<NewKey>) -> Result<(), DataKeyError> {
     if let Some(delay) = keys.iter().filter_map(|key| key.active_in).max() {
         transaction
@@ -763,6 +808,11 @@ async fn open_stored(
             .position(|failure| !is_temporary(failure))
             .unwrap_or(0);
         return Err(failures.swap_remove(permanent));
+    }
+    if unopened == Unopened::Report {
+        crate::saves::start_in_spite_of_the_record(db, encryption)
+            .await
+            .map_err(database("reading"))?;
     }
     report(&failures);
     Ok(result)

@@ -18,9 +18,7 @@ use temps_entities::{
 use temps_providers_postgres::postgres::project_login::{
     reserved_database_reason, ProjectLoginAccess,
 };
-use temps_providers_postgres::postgres::project_login_preview::{
-    database_preview_sql, server_preview_sql, DatabasePreview, ServerPreview,
-};
+use temps_providers_postgres::postgres::project_login_preview::{DatabasePreview, ServerPreview};
 
 /// The most databases one preview inspects. A project can have a preview
 /// environment, and so a database, per branch.
@@ -583,7 +581,7 @@ impl ExternalServiceManager {
                 })
                 .collect());
         }
-        let names: Vec<_> = links.iter().map(|link| link.database.as_str()).collect();
+        let names: Vec<_> = links.iter().map(|link| link.database.clone()).collect();
         let read = async {
             let target = self.postgres_admin_target(service, &parameters).await?;
             let server: ServerPreview = self
@@ -591,7 +589,7 @@ impl ExternalServiceManager {
                     service.id,
                     &target,
                     "postgres",
-                    &server_preview_sql(&names),
+                    &target.preview_server(names),
                 )
                 .await?;
             let blocker = if service.topology == "cluster" {
@@ -671,7 +669,7 @@ impl ExternalServiceManager {
                             service.id,
                             target,
                             &link.database,
-                            &database_preview_sql(source),
+                            &target.preview_database(&link.database, source),
                         )
                         .await;
                     objects = match (objects, read) {

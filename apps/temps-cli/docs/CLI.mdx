@@ -2532,7 +2532,7 @@ Follow an image, or replace what the environment follows
 | `--semver-range <range>` | Version requirement, e.g. ">=1.0.0, \<2.0.0" (policy semver) | - | No |
 | `--tag-pattern <regex>` | Only tags matching this expression count; its first group is what is compared (not with policy tag) | - | No |
 | `--interval <seconds>` | Seconds between scans, 60 to 86400 (default 300) | - | No |
-| `--paused` | Save the configuration without scanning | - | No |
+| `--paused` | Save the configuration without scanning; left out, a paused source stays paused until it is resumed | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `environments image-source sync <environment>`
@@ -11283,6 +11283,7 @@ Resource usage of the machine running the Temps control plane (what /monitoring/
 - `reporting` - Whether each worker reports metrics, and why not
 - `disk-health` - Latest software RAID and drive SMART health for a node
 - `alert-rules` - CPU, memory and disk alerts on a node
+- `uploaded-image-names` - Names Temps removed from uploaded images after an upgrade or kept, per server (instance administrators)
 - `docker-disk-usage` (`df`) - Docker disk usage by images, containers, volumes and build cache (docker system df) on the control-plane host
 
 ### `server status`
@@ -11406,6 +11407,17 @@ Delete a node's resource alert
 |------|-------------|---------|----------|
 | `--node <id>` | Node ID (0 = control plane) | `0` | No |
 | `-y, --yes` | Do not ask for confirmation | - | No |
+
+### `server uploaded-image-names`
+
+Names Temps removed from uploaded images after an upgrade or kept, per server (instance administrators)
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--node <id>` | Only this server (0 = control plane) | - | No |
+| `--json` | Output in JSON format | - | No |
 
 ### `server docker-disk-usage` (alias: `df`)
 

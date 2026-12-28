@@ -53,9 +53,9 @@ pub enum ManagedTlsError {
     )]
     AuthorityMissing { purpose: String },
     #[error(
-        "the CA of the managed services can be neither read nor made, because this server's \
-         encryption key does not open the secrets stored in the database. Put the original \
-         encryption_key file back and restart"
+        "the CA of the managed services can be neither read nor made, because it is not clear \
+         that this server runs with the right encryption key. Put the original encryption_key \
+         file back and restart, or keep this one as the notice in the console says"
     )]
     KeyDoesNotFit,
     #[error("External service {service_id} has an unknown stored TLS mode '{value}'")]
@@ -954,6 +954,8 @@ mod tests {
             unopened_columns: serde_json::json!([]),
             values_opened: 0,
             values_tried: 1,
+            remembers_all: true,
+            not_judged: serde_json::json!([]),
             noted_at: Utc::now(),
             last_start_at: Utc::now(),
         };

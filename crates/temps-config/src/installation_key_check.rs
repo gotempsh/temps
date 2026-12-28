@@ -10,169 +10,164 @@
 //! refuse the right file once somebody puts it back.
 //!
 //! The key is judged once per start, before that start writes anything
-//! ([`crate::data_keys::DataKeys::ensure_derivation_key`]), because a server
-//! seals values on its own: the key of the cluster CA, the token of a
-//! deployment. With the wrong key those, and whatever people save meanwhile,
-//! would soon look like proof that it is the right one. So what people entered
-//! decides first. A key that did not fit once never proves itself with values it
-//! opens, only by none being left that it does not open; for another key, the
-//! values from before that start decide as well
-//! ([`crate::installation_key_doubt`]).
+//! ([`crate::data_keys::DataKeys::ensure_derivation_key`]), by one rule:
+//!
+//! - **It is the right one** when it opens every stored value, or none is stored.
+//! - **Everything else is unclear.** Nothing is recorded, and an administrator is
+//!   told ([`crate::installation_key_doubt`]).
+//!
+//! There is one tolerance. What Temps made for something that is over, or what no
+//! release uses any more ([`Origin::Leftover`]), and values that cannot be judged
+//! are no reason for a doubt when all else opens, and something a person entered
+//! is among it.
+//!
+//! An unclear key stays unclear, whatever is saved with it: a server seals values
+//! on its own, and people save some, so after a while a wrong key opens a lot. Only
+//! a person decides for it ([`crate::data_keys::keep`]). Another key is judged by
+//! what there was before the first doubtful start, so the original file settles it.
 
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use futures::TryStreamExt;
-use sea_orm::{DatabaseBackend, DatabaseConnection, DbErr, Statement, StreamTrait};
+use sea_orm::{
+    ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, Statement, StreamTrait,
+};
 use serde::{Deserialize, Serialize};
-use temps_core::stored_encryption::{self, Binding, EncryptedColumn, Form, JsonField, Placement};
+use temps_core::stored_encryption::{
+    columns, Binding, EncryptedColumn, Form, JsonField, Placement,
+};
 use temps_core::EncryptionService;
 
-use crate::reencryption::{data_type, quoted, Filter};
+use crate::reencryption::{data_type, looks_sealed, quoted, Filter};
+use crate::stored_values_check::PROJECT_KEY_PREFIX;
 
 /// Enough columns to recognise what does not open.
 const NAMED_COLUMNS: usize = 5;
 
-/// How much of a sealed value recognises it: more than its random nonce.
-const FRAGMENT_LENGTH: usize = 48;
+/// The part of a sealed value that recognises it: its random nonce, and nothing of
+/// what is in it.
+pub(crate) const NONCE_LENGTH: usize = 16;
 
-/// How many values of one column are remembered after a doubtful start.
-const REMEMBERED_PER_COLUMN: usize = 20;
+/// How many values are remembered after a doubtful start, some 400 kB. With more
+/// there, none is, and another key has to open them all.
+const REMEMBERED: usize = 20_000;
 
-/// What says most about the key comes first, and decides alone.
+/// Who sealed a value, and what for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Origin {
     /// Somebody typed it in, or asked for it to be made.
     Entered,
-    /// Somebody typed it in, and an earlier release sealed it at a start
-    /// without a look at the key.
-    EnteredAndSealedLater,
-    /// Temps made it, and it has to last.
-    Made,
-    /// Temps made it for something that is over soon, such as a deployment.
-    MadeForOnce,
-    /// Replaced every day, so after a day with the wrong key it opens with it.
-    ReplacedDaily,
-    /// An earlier release wrote it, and nothing reads, replaces or removes it
-    /// any more.
-    Unused,
+    /// Temps made it, and it lasts: a certificate, a workflow's data.
+    Lasting,
+    /// Temps made it for something that is over soon, such as a deployment or a
+    /// day, or an earlier release wrote it and nothing reads it any more. Nobody
+    /// can enter it again.
+    Leftover,
 }
-
-const ORIGINS: [Origin; 6] = [
-    Origin::Entered,
-    Origin::EnteredAndSealedLater,
-    Origin::Made,
-    Origin::MadeForOnce,
-    Origin::ReplacedDaily,
-    Origin::Unused,
-];
-
-/// What a lost key takes away from people. As long as one of these does not
-/// open, a key that once did not fit is not the right one.
-const ENTERED: [Origin; 2] = [Origin::Entered, Origin::EnteredAndSealedLater];
 
 /// The columns that are not [`Origin::Entered`].
 const NOT_JUST_ENTERED: &[(&str, &str, Origin)] = &[
-    (
-        "project_agents",
-        "mcp_servers_config",
-        Origin::EnteredAndSealedLater,
-    ),
-    (
-        "project_agents",
-        "tools_config",
-        Origin::EnteredAndSealedLater,
-    ),
-    (
-        "project_mcp_definitions",
-        "config",
-        Origin::EnteredAndSealedLater,
-    ),
-    (
-        "registry_logins",
-        "password_encrypted",
-        Origin::EnteredAndSealedLater,
-    ),
-    (
-        "stateless_cloud_link_state",
-        "ciphertext",
-        Origin::EnteredAndSealedLater,
-    ),
-    ("users", "mfa_secret", Origin::EnteredAndSealedLater),
-    ("domains", "private_key", Origin::Made),
+    ("domains", "private_key", Origin::Lasting),
     (
         "environment_postgres_logins",
         "password_encrypted",
-        Origin::Made,
+        Origin::Lasting,
     ),
     (
         "external_service_tls",
         "private_key_encrypted",
-        Origin::Made,
+        Origin::Lasting,
     ),
-    ("gate_keys", "private_key_encrypted", Origin::Made),
+    ("gate_keys", "private_key_encrypted", Origin::Lasting),
     (
         "managed_service_certificate_authorities",
         "private_key_encrypted",
-        Origin::Made,
+        Origin::Lasting,
     ),
     (
         "project_postgres_logins",
         "password_encrypted",
-        Origin::Made,
+        Origin::Lasting,
     ),
-    ("stateless_control_plane", "secret_verifier", Origin::Made),
-    ("ai_pending_actions", "params", Origin::MadeForOnce),
+    (
+        "stateless_control_plane",
+        "secret_verifier",
+        Origin::Lasting,
+    ),
+    ("ai_pending_actions", "params", Origin::Leftover),
     (
         "approval_requests",
         "request_body_encrypted",
-        Origin::MadeForOnce,
+        Origin::Leftover,
     ),
     (
         "approval_requests",
         "sealed_details_encrypted",
-        Origin::MadeForOnce,
+        Origin::Leftover,
     ),
-    ("ci_build_executor", "config_encrypted", Origin::MadeForOnce),
-    ("ci_builds", "executor_encrypted", Origin::MadeForOnce),
-    ("ci_builds", "spec_encrypted", Origin::MadeForOnce),
-    (
-        "cli_login_sessions",
-        "api_key_plaintext",
-        Origin::MadeForOnce,
-    ),
-    ("deployment_jobs", "job_config", Origin::MadeForOnce),
-    ("deployment_tokens", "encrypted_token", Origin::MadeForOnce),
-    ("node_pairings", "secret_encrypted", Origin::MadeForOnce),
-    (
-        "restore_runs",
-        "restored_login_encrypted",
-        Origin::MadeForOnce,
-    ),
+    ("ci_build_executor", "config_encrypted", Origin::Leftover),
+    ("ci_builds", "executor_encrypted", Origin::Leftover),
+    ("ci_builds", "spec_encrypted", Origin::Leftover),
+    ("cli_login_sessions", "api_key_plaintext", Origin::Leftover),
+    ("deployment_jobs", "job_config", Origin::Leftover),
+    ("deployment_tokens", "encrypted_token", Origin::Leftover),
+    ("node_pairings", "secret_encrypted", Origin::Leftover),
+    ("restore_runs", "restored_login_encrypted", Origin::Leftover),
     (
         "sandbox_access_authorities",
         "ca_key_encrypted",
-        Origin::MadeForOnce,
+        Origin::Leftover,
     ),
     (
         "sandbox_access_authorities",
         "session_key_encrypted",
-        Origin::MadeForOnce,
+        Origin::Leftover,
     ),
     (
         "sandbox_access_authorities",
         "snapshot_key_encrypted",
-        Origin::MadeForOnce,
+        Origin::Leftover,
     ),
-    ("tls_acme_certificates", "private_key", Origin::MadeForOnce),
-    ("analytics_identity_salts", "salt", Origin::ReplacedDaily),
+    ("tls_acme_certificates", "private_key", Origin::Leftover),
+    ("analytics_identity_salts", "salt", Origin::Leftover),
+    ("workflow_events", "payload_encrypted", Origin::Lasting),
+    ("workflow_project_keys", "wrapped_key", Origin::Lasting),
+    ("workflow_runs", "error_encrypted", Origin::Lasting),
+    ("workflow_runs", "input_encrypted", Origin::Lasting),
+    ("workflow_runs", "output_encrypted", Origin::Lasting),
+    ("workflow_steps", "error_encrypted", Origin::Lasting),
+    ("workflow_steps", "result_encrypted", Origin::Lasting),
     (
         "workspace_sessions",
         "preview_password_encrypted",
-        Origin::Unused,
+        Origin::Leftover,
     ),
 ];
 
-/// The one section of a mixed document that is [`Origin::Made`]: the key of the
+/// Messages of a development session, gone within minutes. They say nothing.
+const NOT_TRIED: &[(&str, &str)] = &[
+    ("workflow_dev_requests", "request_encrypted"),
+    ("workflow_dev_requests", "response_encrypted"),
+];
+
+/// What a value of the column is sealed with besides the key, as SQL over the row.
+/// Its owner seals it, and has a test that compares the two.
+fn associated_data(column: &EncryptedColumn) -> Option<String> {
+    match column.binding {
+        Binding::KeyOnly => None,
+        // As `project_key_binding` puts it together.
+        Binding::ProjectKey => {
+            let table = quoted(column.table);
+            Some(format!(
+                "'temps/project-data-key/v1/' || {table}.project_id || '/' || {table}.id"
+            ))
+        }
+        Binding::Row(sql) => Some(sql.to_string()),
+    }
+}
+
+/// The one section of a mixed document that is [`Origin::Lasting`]: the key of the
 /// cluster CA.
 const MADE_SETTINGS: (&str, &str, &str) = ("settings", "data", "multi_node");
 
@@ -180,7 +175,7 @@ const MADE_SETTINGS: (&str, &str, &str) = ("settings", "data", "multi_node");
 fn origin(column: &EncryptedColumn, path: &[&str]) -> Origin {
     let (table, name, section) = MADE_SETTINGS;
     if column.table == table && column.column == name && path.first() == Some(&section) {
-        return Origin::Made;
+        return Origin::Lasting;
     }
     NOT_JUST_ENTERED
         .iter()
@@ -193,24 +188,25 @@ fn origin(column: &EncryptedColumn, path: &[&str]) -> Origin {
 pub enum KeyEvidence {
     /// There are none yet.
     NothingStored,
-    /// It opens most of those that show it.
+    /// It opens them.
     Opens,
-    /// It opens none. `columns` has some of those it was tried on.
-    OpensNone { tried: usize, columns: Vec<String> },
-    /// It opens half of them or fewer, or did not fit at an earlier start and
-    /// still does not open all. `columns` has some of those that do not open.
-    OpensTooFew {
-        opened: usize,
-        tried: usize,
-        columns: Vec<String>,
-    },
-    /// All there are open only together with something their owner knows, or with
-    /// a data key, so they say nothing about the key.
-    CannotTell,
+    /// It does not open some, or did not at an earlier start.
+    Unclear(Unclear),
 }
 
-/// Stored secrets, recognised later by how they start. Not the secrets: these
-/// are the first characters of their encrypted form.
+/// Why a key is not known to be the right one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Unclear {
+    pub opened: usize,
+    pub tried: usize,
+    /// Some of the columns with values it does not open.
+    pub columns: Vec<String>,
+    /// Some of the places with values nobody can judge: they may be plain, or are
+    /// outside the database.
+    pub not_judged: Vec<String>,
+}
+
+/// Stored secrets, recognised later by their nonces.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RememberedValues {
     pub table: String,
@@ -221,51 +217,110 @@ pub(crate) struct RememberedValues {
 /// The answer, and what a start that does not trust the key has to remember.
 pub(crate) struct Judgement {
     pub evidence: KeyEvidence,
-    /// `None` when it rests on the values already remembered.
-    pub remember: Option<Vec<RememberedValues>>,
-    /// The values that were remembered when the key was judged.
-    pub remembered: Vec<RememberedValues>,
+    /// People entered secrets, and it opens none of them.
+    pub opens_none_entered: bool,
+    /// Every value there is that was judged, or `None` when there are too many.
+    pub values: Option<Vec<RememberedValues>>,
 }
 
 #[derive(Default)]
-struct Tally {
+struct Count {
     opened: usize,
     tried: usize,
     columns: Vec<String>,
 }
 
-impl Tally {
-    /// A single leftover of an earlier key must not count against a server
-    /// that opens the rest, nor a single value it made itself count for it.
-    fn evidence(&self) -> KeyEvidence {
-        if self.opened * 2 > self.tried {
-            KeyEvidence::Opens
-        } else {
-            self.doubtful()
+impl Count {
+    fn all_open(&self) -> bool {
+        self.opened == self.tried
+    }
+}
+
+/// How a value's text says it was sealed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Look {
+    /// By the installation's key.
+    Sealed,
+    /// It was not, and need not be.
+    Plain,
+    /// It should be and is not, or a data key sealed it.
+    Other,
+}
+
+/// What is found while all values are tried.
+#[derive(Default)]
+struct Found {
+    entered: Count,
+    lasting: Count,
+    leftovers: Count,
+    not_judged: Vec<String>,
+    /// Another key may have sealed them since the doubt began, so they say nothing.
+    since: usize,
+    /// Some of those were entered by people.
+    entered_since: bool,
+    opens_something: bool,
+    seen: Vec<RememberedValues>,
+    seen_count: usize,
+}
+
+impl Found {
+    fn of(&mut self, origin: Origin) -> &mut Count {
+        match origin {
+            Origin::Entered => &mut self.entered,
+            Origin::Lasting => &mut self.lasting,
+            Origin::Leftover => &mut self.leftovers,
         }
     }
 
-    fn doubtful(&self) -> KeyEvidence {
-        let columns = self.columns.clone();
-        if self.opened == 0 {
-            KeyEvidence::OpensNone {
-                tried: self.tried,
-                columns,
-            }
-        } else {
-            KeyEvidence::OpensTooFew {
-                opened: self.opened,
-                tried: self.tried,
-                columns,
-            }
+    fn not_judged(&mut self, place: String) {
+        if self.not_judged.len() < NAMED_COLUMNS && !self.not_judged.contains(&place) {
+            self.not_judged.push(place);
         }
     }
 
-    fn add(&mut self, other: Self) {
-        self.opened += other.opened;
-        self.tried += other.tried;
-        self.columns.extend(other.columns);
-        self.columns.truncate(NAMED_COLUMNS);
+    fn remember(&mut self, column: &EncryptedColumn, nonce: &str) {
+        self.seen_count += 1;
+        if self.seen_count > REMEMBERED {
+            self.seen.clear();
+            return;
+        }
+        match self.seen.last_mut() {
+            Some(seen) if seen.table == column.table && seen.column == column.column => {
+                seen.starts.push(nonce.to_string());
+            }
+            _ => self.seen.push(RememberedValues {
+                table: column.table.to_string(),
+                column: column.column.to_string(),
+                starts: vec![nonce.to_string()],
+            }),
+        }
+    }
+
+    fn is_nothing(&self) -> bool {
+        let tried = self.entered.tried + self.lasting.tried + self.leftovers.tried;
+        tried == 0 && self.since == 0 && self.not_judged.is_empty() && !self.opens_something
+    }
+
+    /// Whether it is the right key, going by nothing but these values.
+    fn is_clear(&self) -> bool {
+        let nothing_is_left = self.leftovers.all_open() && self.not_judged.is_empty();
+        self.entered.all_open()
+            && self.lasting.all_open()
+            && (nothing_is_left || self.entered.opened > 0)
+    }
+
+    fn unclear(self) -> Unclear {
+        let counts = [self.entered, self.lasting, self.leftovers];
+        Unclear {
+            opened: counts.iter().map(|count| count.opened).sum(),
+            tried: counts.iter().map(|count| count.tried).sum(),
+            columns: counts
+                .into_iter()
+                .flat_map(|count| count.columns)
+                .take(NAMED_COLUMNS)
+                .collect(),
+            not_judged: self.not_judged,
+        }
     }
 }
 
@@ -282,315 +337,174 @@ pub(crate) async fn judge(
     encryption: &EncryptionService,
 ) -> Result<Judgement, DbErr> {
     let doubt = crate::installation_key_doubt::before(db).await?;
-    let judgement = judge_after(db, encryption, doubt.as_ref()).await?;
+    let own = crate::installation_key_doubt::own_key(encryption);
+    let is_doubted = doubt
+        .as_ref()
+        .is_some_and(|doubt| doubt.key_refs.contains(&own));
+    // What was there when another key did not fit.
+    let before = doubt.filter(|_| !is_doubted).map(|doubt| doubt.values);
+    let mut found = look_at_all(db, encryption, before.as_ref().and_then(Option::as_ref)).await?;
+    if some_are_only_in_blob_storage(db).await? {
+        found.not_judged("workflow_runs (blob storage)".to_string());
+    }
+
+    let is_clear = found.is_clear() && !is_doubted && (before.is_none() || found.opens_something);
+    // What was entered since is no evidence, but it is there, and does not open.
+    let some_entered = found.entered.tried > 0 || found.entered_since;
+    let opens_none_entered = some_entered && found.entered.opened == 0;
+    let values = (found.seen_count <= REMEMBERED).then(|| std::mem::take(&mut found.seen));
     Ok(Judgement {
-        remembered: doubt.map(|doubt| doubt.values).unwrap_or_default(),
-        ..judgement
-    })
-}
-
-async fn judge_after(
-    db: &DatabaseConnection,
-    encryption: &EncryptionService,
-    doubt: Option<&crate::installation_key_doubt::Before>,
-) -> Result<Judgement, DbErr> {
-    if let Some(doubt) = doubt {
-        let own = crate::installation_key_doubt::own_key(encryption);
-        if doubt.key_refs.contains(&own) {
-            return judge_doubted(db, encryption, &doubt.values).await;
-        }
-    }
-    let of_all = judge_by(db, encryption, None).await?;
-    if of_all != Some(KeyEvidence::Opens) {
-        if let Some(doubt) = doubt {
-            // A key that did not fit can have sealed most of what there is now.
-            if let Some(of_before) = judge_by(db, encryption, Some(&doubt.values)).await? {
-                let evidence = match of_before {
-                    KeyEvidence::Opens => KeyEvidence::Opens,
-                    doubtful => of_all.unwrap_or(doubtful),
-                };
-                return Ok(Judgement {
-                    evidence,
-                    remember: None,
-                    remembered: Vec::new(),
-                });
-            }
-        }
-    }
-    let evidence = match of_all {
-        Some(evidence) => evidence,
-        None if holds_others(db).await? => KeyEvidence::CannotTell,
-        None => KeyEvidence::NothingStored,
-    };
-    judgement(db, encryption, evidence).await
-}
-
-async fn judgement(
-    db: &DatabaseConnection,
-    encryption: &EncryptionService,
-    evidence: KeyEvidence,
-) -> Result<Judgement, DbErr> {
-    let remember = match evidence {
-        KeyEvidence::OpensNone { .. } | KeyEvidence::OpensTooFew { .. } => {
-            values_to_remember(db, encryption).await?
-        }
-        KeyEvidence::NothingStored | KeyEvidence::Opens | KeyEvidence::CannotTell => Vec::new(),
-    };
-    Ok(Judgement {
-        evidence,
-        remember: Some(remember),
-        remembered: Vec::new(),
-    })
-}
-
-/// For a key that did not fit at an earlier start. It may have sealed any value
-/// it opens since then, so those say nothing, however many there are. It is the
-/// right one once nothing is left that it does not open: of what was entered,
-/// or where nothing was, of the first origin there is, and of the values from
-/// before it.
-async fn judge_doubted(
-    db: &DatabaseConnection,
-    encryption: &EncryptionService,
-    before: &[RememberedValues],
-) -> Result<Judgement, DbErr> {
-    let mut found = Tally::default();
-    for wanted in ENTERED {
-        found.add(tally(db, encryption, wanted, None).await?);
-    }
-    // Taken before anything Temps makes is counted: it does that with this key
-    // as well.
-    let entered = found.tried > 0;
-    let mut one_is_left = false;
-    for wanted in ORIGINS {
-        let of_before = tally(db, encryption, wanted, Some(before)).await?;
-        one_is_left |= of_before.tried > 0;
-        // Nobody can enter or delete an unused one.
-        let given_up = wanted == Origin::Unused && entered;
-        if ENTERED.contains(&wanted) || given_up {
-            continue;
-        }
-        // Not all of them are remembered.
-        let decided = tried_columns(wanted).any(|column| {
-            before
-                .iter()
-                .any(|seen| seen.table == column.table && seen.column == column.column)
-        });
-        let all_count = found.tried == 0 || (decided && !entered);
-        found.add(if all_count {
-            tally(db, encryption, wanted, None).await?
-        } else {
-            of_before
-        });
-    }
-    if found.opened == found.tried {
-        let evidence = if found.tried > 0 {
+        evidence: if found.is_nothing() {
+            KeyEvidence::NothingStored
+        } else if is_clear {
             KeyEvidence::Opens
         } else {
-            KeyEvidence::NothingStored
-        };
-        return judgement(db, encryption, evidence).await;
-    }
-    let evidence = found.doubtful();
-    if one_is_left {
-        return Ok(Judgement {
-            evidence,
-            remember: None,
-            remembered: Vec::new(),
-        });
-    }
-    judgement(db, encryption, evidence).await
+            KeyEvidence::Unclear(found.unclear())
+        },
+        opens_none_entered,
+        values,
+    })
 }
 
-/// Whether there are secrets that say nothing about the key: they open together
-/// with something their owner knows, or with a data key.
-async fn holds_others(db: &DatabaseConnection) -> Result<bool, DbErr> {
-    for column in stored_encryption::columns() {
-        let Some(rows) = rows_with_secrets(db, column, &[]).await? else {
+/// Whether there are payloads in blob storage that no project's key sealed. No
+/// server looks there before it knows its key.
+async fn some_are_only_in_blob_storage(db: &DatabaseConnection) -> Result<bool, DbErr> {
+    let found = db
+        .query_one(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT EXISTS (SELECT 1 FROM workflow_runs r WHERE r.has_blob_payloads AND NOT \
+             EXISTS (SELECT 1 FROM workflow_project_keys k WHERE k.project_id = r.project_id)) \
+             AS found",
+        ))
+        .await?;
+    found.map_or(Ok(false), |row| row.try_get("", "found"))
+}
+
+/// Try every value. One that does not open says nothing when `before` is given
+/// and does not have it.
+async fn look_at_all(
+    db: &DatabaseConnection,
+    encryption: &EncryptionService,
+    before: Option<&HashSet<ValueId>>,
+) -> Result<Found, DbErr> {
+    let mut found = Found::default();
+    for column in columns()
+        .into_iter()
+        .filter(|column| !NOT_TRIED.contains(&(column.table, column.column)))
+    {
+        // A program outside core makes its tables after this.
+        if data_type(db, column).await?.is_none() {
+            continue;
+        }
+        let Some(rows) = rows_with_secrets(column) else {
             continue;
         };
-        let mut found = db.stream(rows).await?;
-        while let Some(row) = found.try_next().await? {
-            if column.binding != Binding::KeyOnly {
-                return Ok(true);
-            }
-            let stored = row.try_get::<String>("", "stored")?;
-            let is_other = |(secret, _): &(String, Form)| has_data_key_form(secret);
-            if ORIGINS
-                .iter()
-                .any(|wanted| secrets_in(column, *wanted, &stored).iter().any(is_other))
-            {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
-/// A few values the key does not open, of each column that was entered, or
-/// where there are none, of the first origin that has some. Never one it opens:
-/// a key that did not fit before may have sealed that itself, and it would
-/// speak against the right one.
-async fn values_to_remember(
-    db: &DatabaseConnection,
-    encryption: &EncryptionService,
-) -> Result<Vec<RememberedValues>, DbErr> {
-    let mut values = Vec::new();
-    for wanted in ORIGINS {
-        if !values.is_empty() && !ENTERED.contains(&wanted) {
-            break;
-        }
-        for column in tried_columns(wanted) {
-            let starts = unopened_in(db, encryption, column, wanted).await?;
-            if !starts.is_empty() {
-                values.push(RememberedValues {
-                    table: column.table.to_string(),
-                    column: column.column.to_string(),
-                    starts,
-                });
+        // Streamed: there can be more of them than fit in memory.
+        let mut rows = db.stream(rows).await?;
+        while let Some(row) = rows.try_next().await? {
+            let associated: Option<String> = row.try_get("", "associated")?;
+            for secret in secrets_in(column, &row.try_get::<String>("", "stored")?) {
+                look_at(
+                    encryption,
+                    column,
+                    &secret,
+                    associated.as_deref(),
+                    before,
+                    &mut found,
+                );
             }
         }
     }
-    Ok(values)
+    Ok(found)
 }
 
-/// How up to [`REMEMBERED_PER_COLUMN`] values start that the key does not open.
-async fn unopened_in(
-    db: &DatabaseConnection,
+fn look_at(
     encryption: &EncryptionService,
     column: &EncryptedColumn,
-    wanted: Origin,
-) -> Result<Vec<String>, DbErr> {
-    let mut starts = Vec::new();
-    let Some(rows) = rows_with_secrets(db, column, &[]).await? else {
-        return Ok(starts);
+    secret: &Secret,
+    associated: Option<&str>,
+    before: Option<&HashSet<ValueId>>,
+    found: &mut Found,
+) {
+    let name = || format!("{}.{}", column.table, column.column);
+    let may_be_plain = secret.form == Form::SealedOrPlain;
+    match look(&secret.text) {
+        Look::Sealed => {}
+        Look::Plain if may_be_plain => return,
+        Look::Plain | Look::Other => return found.not_judged(name()),
+    }
+    // Its row is gone, so nobody knows what it was sealed with besides the key.
+    if associated.is_none() && column.binding != Binding::KeyOnly {
+        return found.not_judged(name());
+    }
+    let Some(opens) = opens(encryption, &secret.text, associated) else {
+        return found.not_judged(name());
     };
-    let mut found = db.stream(rows).await?;
-    while let Some(row) = found.try_next().await? {
-        for (secret, form) in secrets_in(column, wanted, &row.try_get::<String>("", "stored")?) {
-            // One that may be plain must not be copied.
-            if form == Form::SealedOrPlain || opens(encryption, &secret, form) != Some(false) {
-                continue;
-            }
-            starts.push(secret.chars().take(FRAGMENT_LENGTH).collect());
-            if starts.len() == REMEMBERED_PER_COLUMN {
-                return Ok(starts);
-            }
+    found.opens_something |= opens;
+    if may_be_plain {
+        if !opens {
+            found.not_judged(name());
         }
+        return;
     }
-    Ok(starts)
+    let nonce: String = secret.text.chars().take(NONCE_LENGTH).collect();
+    let id = (column.table.to_string(), column.column.to_string(), nonce);
+    if !opens && before.is_some_and(|before| !before.contains(&id)) {
+        found.since += 1;
+        found.entered_since |= secret.origin == Origin::Entered;
+        return;
+    }
+    found.remember(column, &id.2);
+    let count = found.of(secret.origin);
+    count.tried += 1;
+    count.opened += usize::from(opens);
+    if !opens && count.columns.len() < NAMED_COLUMNS && !count.columns.contains(&name()) {
+        count.columns.push(name());
+    }
 }
 
-/// The columns with values of that origin that the key alone opens.
-fn tried_columns(wanted: Origin) -> impl Iterator<Item = &'static EncryptedColumn> {
-    stored_encryption::columns()
-        .into_iter()
-        .filter(|column| column.binding == Binding::KeyOnly)
-        .filter(move |column| has_origin(column, wanted))
-}
+/// Table, column and nonce of a stored value.
+pub(crate) type ValueId = (String, String, String);
 
-/// `None` when there is no value to go by. With `only`, no other value counts.
-async fn judge_by(
-    db: &DatabaseConnection,
-    encryption: &EncryptionService,
-    only: Option<&[RememberedValues]>,
-) -> Result<Option<KeyEvidence>, DbErr> {
-    for wanted in ORIGINS {
-        let found = tally(db, encryption, wanted, only).await?;
-        if found.tried > 0 {
-            return Ok(Some(found.evidence()));
-        }
+/// A sealed value is random bytes in base64, so it has letters of both cases. A
+/// token in another form was never sealed, also one that only starts like a value of
+/// a data key, and none that is in this one can be told from a sealed value.
+fn look(text: &str) -> Look {
+    if EncryptionService::is_sealed_with_data_key(text) {
+        return Look::Other;
     }
-    Ok(None)
-}
-
-async fn tally(
-    db: &DatabaseConnection,
-    encryption: &EncryptionService,
-    wanted: Origin,
-    only: Option<&[RememberedValues]>,
-) -> Result<Tally, DbErr> {
-    let mut tally = Tally::default();
-    for column in tried_columns(wanted) {
-        let starts = match only {
-            None => &[][..],
-            Some(values) => {
-                let of_column = values
-                    .iter()
-                    .find(|seen| seen.table == column.table && seen.column == column.column);
-                match of_column {
-                    Some(seen) => &seen.starts,
-                    None => continue,
-                }
-            }
-        };
-        try_column(db, encryption, column, wanted, starts, &mut tally).await?;
+    let has = |case: fn(&u8) -> bool| text.as_bytes().iter().any(case);
+    if looks_sealed(text) && has(u8::is_ascii_lowercase) && has(u8::is_ascii_uppercase) {
+        Look::Sealed
+    } else {
+        Look::Plain
     }
-    Ok(tally)
-}
-
-/// With `starts`, only the values that start with one of these.
-async fn try_column(
-    db: &DatabaseConnection,
-    encryption: &EncryptionService,
-    column: &EncryptedColumn,
-    wanted: Origin,
-    starts: &[String],
-    tally: &mut Tally,
-) -> Result<(), DbErr> {
-    let mut does_not_open = false;
-    let Some(rows) = rows_with_secrets(db, column, starts).await? else {
-        return Ok(());
-    };
-    // Streamed: there can be more of them than fit in memory.
-    let mut found = db.stream(rows).await?;
-    while let Some(row) = found.try_next().await? {
-        for (secret, form) in secrets_in(column, wanted, &row.try_get::<String>("", "stored")?) {
-            if !starts.is_empty() && !starts.iter().any(|start| secret.starts_with(start)) {
-                continue;
-            }
-            let Some(opens) = opens(encryption, &secret, form) else {
-                continue;
-            };
-            tally.tried += 1;
-            tally.opened += usize::from(opens);
-            does_not_open |= !opens;
-        }
-    }
-    if does_not_open && tally.columns.len() < NAMED_COLUMNS {
-        tally
-            .columns
-            .push(format!("{}.{}", column.table, column.column));
-    }
-    Ok(())
 }
 
 /// Whether the key opens `secret`, and finds no other encrypted value in it: an
 /// earlier release that started with the wrong key could encrypt a value a
-/// second time, and that key opens the outside.
+/// second time, and that key opens the outside. A text that somebody entered can
+/// start like one, so it has to look like one as a whole.
 ///
-/// `None` for one that says nothing about the key: it does not open and may be
-/// plain, or a data key sealed it. A release from before data keys takes the
-/// latter for plain and encrypts it with whatever key it has.
-fn opens(encryption: &EncryptionService, secret: &str, form: Form) -> Option<bool> {
-    if has_data_key_form(secret) {
-        return None;
-    }
-    let Ok(opened) = encryption.decrypt(secret) else {
-        return (form != Form::SealedOrPlain).then_some(false);
+/// `None` when there is a value of a data key in it: a release from before data keys
+/// takes such a value for plain and encrypts it with whatever key it has, so that
+/// it opens says nothing.
+fn opens(encryption: &EncryptionService, secret: &str, associated: Option<&str>) -> Option<bool> {
+    let opened = match associated {
+        Some(data) => encryption.decrypt_with_aad(secret, data.as_bytes()),
+        None => encryption.decrypt(secret),
     };
-    let marker = MARKERS
-        .iter()
-        .find(|marker| opened.starts_with(marker.as_bytes()));
-    let inner = &opened[marker.map_or(0, |marker| marker.len())..];
-    if std::str::from_utf8(inner).is_ok_and(has_data_key_form) {
+    let Ok(opened) = opened.map(zeroize::Zeroizing::new) else {
+        return Some(false);
+    };
+    let Ok(text) = std::str::from_utf8(&opened) else {
+        return Some(true);
+    };
+    let inner = MARKERS.iter().find_map(|marker| text.strip_prefix(marker));
+    if EncryptionService::is_sealed_with_data_key(inner.unwrap_or(text)) {
         return None;
     }
-    Some(marker.is_none())
-}
-
-/// Whether a data key sealed it, also when it is damaged.
-fn has_data_key_form(secret: &str) -> bool {
-    !matches!(EncryptionService::data_key_of(secret), Ok(None))
+    Some(!inner.is_some_and(looks_sealed))
 }
 
 /// How encrypted values that carry a marker start. Asked for every value.
@@ -603,7 +517,7 @@ static MARKERS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
             }
         }
     };
-    for column in stored_encryption::columns() {
+    for column in columns() {
         match column.placement {
             Placement::Whole(form) => add(form),
             Placement::WhenTrue(_) => {}
@@ -613,78 +527,65 @@ static MARKERS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
     markers
 });
 
-/// Whether some value of the column can be of that origin.
-fn has_origin(column: &EncryptedColumn, wanted: Origin) -> bool {
-    match column.placement {
-        Placement::Whole(_) | Placement::WhenTrue(_) => origin(column, &[]) == wanted,
-        Placement::Json(fields) => fields
-            .iter()
-            .any(|field| origin(column, field.path) == wanted),
-    }
-}
-
-/// Rows whose `column` can hold a secret. Which value in a document is one is
-/// decided by [`secrets_in`]. With `starts`, only rows that contain one of them.
-/// `None` when the column is not there: a program outside core makes its tables
-/// after this.
-async fn rows_with_secrets(
-    db: &DatabaseConnection,
-    column: &EncryptedColumn,
-    starts: &[String],
-) -> Result<Option<Statement>, DbErr> {
-    let Some(Filter {
+/// Rows whose `column` can hold a secret this key sealed. Which value in a document
+/// is one is decided by [`secrets_in`].
+fn rows_with_secrets(column: &EncryptedColumn) -> Option<Statement> {
+    let Filter {
         sql: mut condition,
         mut values,
-    }) = Filter::new(column, None)
-    else {
-        return Ok(None);
-    };
-    if data_type(db, column).await?.is_none() {
-        return Ok(None);
-    }
+    } = Filter::new(column, None)?;
     let name = quoted(column.column);
-    if !starts.is_empty() {
-        let contained = starts
-            .iter()
-            .map(|start| {
-                values.push(start.as_str().into());
-                format!("position(${} in {name}::text) > 0", values.len())
-            })
-            .collect::<Vec<_>>()
-            .join(" OR ");
-        condition = format!("({condition}) AND ({contained})");
+    let associated = associated_data(column).unwrap_or_else(|| "NULL::text".to_string());
+    if matches!(column.binding, Binding::Row(_)) {
+        // Its project's key sealed it.
+        values.push(PROJECT_KEY_PREFIX.into());
+        condition = format!(
+            "({condition}) AND NOT starts_with({name}, ${})",
+            values.len()
+        );
     }
-    Ok(Some(Statement::from_sql_and_values(
+    Some(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
         format!(
-            "SELECT {name}::text AS stored FROM {} WHERE {condition}",
+            "SELECT {name}::text AS stored, ({associated})::text AS associated FROM {} \
+             WHERE {condition}",
             quoted(column.table)
         ),
         values,
-    )))
+    ))
 }
 
-/// The secrets of one origin in a stored value, without their markers.
-fn secrets_in(column: &EncryptedColumn, wanted: Origin, stored: &str) -> Vec<(String, Form)> {
+/// A value without its marker.
+struct Secret {
+    text: String,
+    form: Form,
+    origin: Origin,
+}
+
+fn secrets_in(column: &EncryptedColumn, stored: &str) -> Vec<Secret> {
+    let secret = |text: &str, form, path: &[&str]| Secret {
+        text: text.to_string(),
+        form,
+        origin: origin(column, path),
+    };
     match column.placement {
         Placement::Whole(form) => form
             .sealed_part(stored)
-            .map(|secret| (secret.to_string(), form))
+            .map(|text| secret(text, form, &[]))
             .into_iter()
             .collect(),
-        Placement::WhenTrue(_) => vec![(stored.to_string(), Form::Sealed)],
+        Placement::WhenTrue(_) => vec![secret(stored, Form::Sealed, &[])],
         Placement::Json(fields) => {
             let Ok(document) = serde_json::from_str(stored) else {
                 return Vec::new();
             };
             fields
                 .iter()
-                .filter(|field: &&JsonField| origin(column, field.path) == wanted)
-                .flat_map(|field| {
+                .flat_map(|field: &JsonField| {
                     field
                         .sealed(&document)
                         .into_iter()
-                        .map(|secret| (secret.to_string(), field.form))
+                        .map(|text| secret(text, field.form, field.path))
                 })
                 .collect()
         }
@@ -692,4 +593,4 @@ fn secrets_in(column: &EncryptedColumn, wanted: Origin, stored: &str) -> Vec<(St
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -479,7 +479,16 @@ impl EncryptionService {
     /// key. The value names the column and opens in no other.
     ///
     /// Until this installation uses data keys, it is sealed as before.
+    ///
+    /// For a value somebody entered: refused while the key does not fit
+    /// ([`super::saves`]). For what Temps makes itself, use
+    /// [`EncryptionService::made_by_temps`].
     pub fn encrypt_in(&self, place: &str, data: &[u8]) -> Result<String, EncryptionError> {
+        self.refuse_entered()?;
+        self.seal_in(place, data)
+    }
+
+    pub(super) fn seal_in(&self, place: &str, data: &[u8]) -> Result<String, EncryptionError> {
         let purpose =
             super::stored::purpose_of(place).ok_or_else(|| EncryptionError::UnknownPlace {
                 place: place.to_string(),
@@ -533,6 +542,7 @@ impl EncryptionService {
         data: &[u8],
         associated_data: &[u8],
     ) -> Result<String, EncryptionError> {
+        self.refuse_any()?;
         self.refuse_without_stored_keys()?;
         // One ring for the choice and the key.
         let ring = self.ring.load();
@@ -614,6 +624,7 @@ impl EncryptionService {
         data: &[u8],
         associated_data: &[u8],
     ) -> Result<String, EncryptionError> {
+        self.refuse_any()?;
         seal_with(&self.master_key, data, associated_data)
     }
 
@@ -631,6 +642,7 @@ impl EncryptionService {
     /// Encrypt a stored value of `purpose`: with its data key once this
     /// installation uses data keys, with the installation key until then.
     pub fn encrypt_for(&self, purpose: KeyPurpose, data: &[u8]) -> Result<String, EncryptionError> {
+        self.refuse_entered()?;
         self.encrypt_for_with_aad(purpose, data, &[])
     }
 
@@ -671,6 +683,7 @@ impl EncryptionService {
         data: &[u8],
         associated_data: &[u8],
     ) -> Result<String, EncryptionError> {
+        self.refuse_any()?;
         self.refuse_without_stored_keys()?;
         let ring = self.ring.load();
         let key = ring

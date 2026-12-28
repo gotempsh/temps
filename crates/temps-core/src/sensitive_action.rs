@@ -139,6 +139,9 @@ pub enum SensitiveAction {
     /// Accept stored secrets that open with no key as lost, or delete the rows of
     /// ones nothing uses.
     GiveUpUnreadableSecrets,
+    /// Put this server's encryption key on record although it does not open every
+    /// stored secret.
+    KeepEncryptionKey,
     RestoreExternalService {
         service_id: i32,
     },
@@ -351,6 +354,7 @@ impl SensitiveAction {
             | Self::RotateClusterCa
             | Self::UseDataKeys
             | Self::GiveUpUnreadableSecrets
+            | Self::KeepEncryptionKey
             | Self::RestoreExternalService { .. }
             | Self::ReplaceServiceDatabase { .. }
             | Self::DeleteBackup { .. }
@@ -436,6 +440,7 @@ impl SensitiveAction {
             Self::RotateClusterCa => "rotate_cluster_ca",
             Self::UseDataKeys => "use_data_keys",
             Self::GiveUpUnreadableSecrets => "give_up_unreadable_secrets",
+            Self::KeepEncryptionKey => "keep_encryption_key",
             Self::RestoreExternalService { .. } => "restore_external_service",
             Self::ReplaceServiceDatabase { .. } => "replace_service_database",
             Self::DeleteBackup { .. } => "delete_backup",

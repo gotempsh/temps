@@ -375,6 +375,7 @@ impl CookielessIdentity {
         let fresh: [u8; SALT_BYTES] = rand::random();
         let sealed = self
             .encryption
+            .made_by_temps()
             .encrypt_in("analytics_identity_salts.salt", &fresh)
             .map_err(|e| CookielessIdentityError::Crypto {
                 day,

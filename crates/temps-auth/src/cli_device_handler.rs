@@ -580,6 +580,7 @@ pub async fn cli_device_approve(
                 // future SQLi, nosy DBA) no longer yields a usable token.
                 let encrypted_api_key = state
                     .encryption_service
+                    .made_by_temps()
                     .encrypt_string_in("cli_login_sessions.api_key_plaintext", &created.api_key)
                     .map_err(|e| CliDeviceFlowError::EncryptionFailed {
                         user_id,

@@ -59,11 +59,12 @@ pub fn seal_map(
     map: &HashMap<String, String>,
 ) -> Result<String, SensitiveEnvelopeError> {
     let json = serde_json::to_string(map)?;
-    enc.encrypt_string_in(
-        &format!("deployment_jobs.job_config/{field}_encrypted"),
-        &json,
-    )
-    .map_err(|e| SensitiveEnvelopeError::Encrypt(e.to_string()))
+    enc.made_by_temps()
+        .encrypt_string_in(
+            &format!("deployment_jobs.job_config/{field}_encrypted"),
+            &json,
+        )
+        .map_err(|e| SensitiveEnvelopeError::Encrypt(e.to_string()))
 }
 
 /// Opposite of `seal_map`.

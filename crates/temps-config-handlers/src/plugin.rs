@@ -237,22 +237,30 @@ impl TempsPlugin for ConfigPlugin {
             audit_service: audit_service.clone(),
         });
 
-        // The standalone proxy's plugin context has none.
-        let encryption_state = context
-            .get_service::<temps_config::data_keys::DataKeys>()
-            .map(|data_keys| {
-                Arc::new(crate::encryption::EncryptionHandlerState {
-                    db: db.clone(),
-                    data_keys,
-                    start: context
-                        .require_service::<temps_config::data_keys::backup::GuardedStart>(),
-                    audit_service: context.require_service::<temps_audit::AuditService>(),
-                    sensitive_action_authorizer: sensitive_action_authorizer.clone(),
-                })
-            });
+        // The standalone proxy's plugin context has no data keys.
+        let data_keys = context.get_service::<temps_config::data_keys::DataKeys>();
+        let encryption_state = data_keys.clone().map(|data_keys| {
+            Arc::new(crate::encryption::EncryptionHandlerState {
+                db: db.clone(),
+                data_keys,
+                start: context.require_service::<temps_config::data_keys::backup::GuardedStart>(),
+                audit_service: context.require_service::<temps_audit::AuditService>(),
+                sensitive_action_authorizer: sensitive_action_authorizer.clone(),
+            })
+        });
         let encryption_key_state = Arc::new(crate::encryption_key::EncryptionKeyHandlerState {
             config_service: config_service.clone(),
             encryption_service: encryption_service.clone(),
+            data_keys: data_keys.clone(),
+        });
+        let keep_encryption_key_state = data_keys.map(|data_keys| {
+            Arc::new(crate::encryption_key::keep::KeepEncryptionKeyState {
+                config_service: config_service.clone(),
+                encryption_service: encryption_service.clone(),
+                data_keys,
+                sensitive_action_authorizer: sensitive_action_authorizer.clone(),
+                audit_service: context.require_service::<temps_audit::AuditService>(),
+            })
         });
 
         // Create SettingsState
@@ -294,6 +302,13 @@ impl TempsPlugin for ConfigPlugin {
             }
             None => routes,
         };
+        let routes = match keep_encryption_key_state {
+            Some(state) => routes.merge(
+                crate::encryption_key::keep::configure_keep_encryption_key_routes()
+                    .with_state(state),
+            ),
+            None => routes,
+        };
 
         Some(PluginRoutes::new(routes))
     }
@@ -302,6 +317,19 @@ impl TempsPlugin for ConfigPlugin {
         // The standalone proxy's plugin context has none.
         let data_keys = context.get_service::<temps_config::data_keys::DataKeys>()?;
         let mut middleware = PluginMiddlewareCollection::new();
+        let without_data_keys = data_keys.clone();
+        middleware.add_middleware(
+            "saves_without_data_keys",
+            self.name(),
+            MiddlewarePriority::Business,
+            MiddlewareCondition::Always,
+            move |request, next| {
+                let data_keys = without_data_keys.clone();
+                Box::pin(async move {
+                    Ok(crate::encryption::explain_refused_saves(data_keys, request, next).await)
+                })
+            },
+        );
         middleware.add_middleware(
             "refused_saves",
             self.name(),
@@ -310,7 +338,10 @@ impl TempsPlugin for ConfigPlugin {
             move |request, next| {
                 let data_keys = data_keys.clone();
                 Box::pin(async move {
-                    Ok(crate::encryption::explain_refused_saves(data_keys, request, next).await)
+                    Ok(crate::encryption_key::refused_saves::explain_refused_saves(
+                        data_keys, request, next,
+                    )
+                    .await)
                 })
             },
         );

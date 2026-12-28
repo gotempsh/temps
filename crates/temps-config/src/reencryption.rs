@@ -54,7 +54,7 @@ use crate::unreadable_values::{accepted, count_accepted, digest};
 
 /// Nothing else may wait long for this job. The other two say that the value
 /// stays the same: the triggers that react to a new value let it pass
-/// (`m20261225_000032`, `m20261227_000003`).
+/// (`m20261225_000032`, `m20261228_000003`).
 pub(crate) const BATCH_SETTINGS: &str =
     "SET LOCAL lock_timeout = '2s'; SET LOCAL statement_timeout = '60s'; \
      SET LOCAL temps.reencryption = 'on'; SET LOCAL temps.env_var_reencryption = 'on'";
@@ -86,6 +86,9 @@ const CHECKED_BEFORE_START: Duration = Duration::from_secs(3600);
 /// How many rows of a column are named; all of them are counted, and the log
 /// names each.
 pub const ROWS_NAMED: usize = 100;
+
+/// The nonce and the tag of a sealed value.
+const SEALED_OVERHEAD: usize = 12 + 16;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ReencryptionError {
@@ -1354,6 +1357,13 @@ impl SealedPart {
             Ok(None) | Err(_) => false,
         }
     }
+}
+
+/// Whether `text` has the form of a sealed value, whichever key it was.
+pub(crate) fn looks_sealed(text: &str) -> bool {
+    EncryptionService::is_sealed_with_data_key(text)
+        || base64::Engine::decode(&base64::engine::general_purpose::STANDARD, text)
+            .is_ok_and(|bytes| bytes.len() >= SEALED_OVERHEAD)
 }
 
 /// The sealed values in `stored`; `None` when it is not the document it should

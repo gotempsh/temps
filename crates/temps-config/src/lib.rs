@@ -24,6 +24,7 @@ pub mod private_server;
 pub mod public_ingress;
 pub mod reencryption;
 mod retention;
+mod saves;
 mod service;
 pub mod settings_guard;
 pub mod stored_values_check;
@@ -70,9 +71,10 @@ pub use disk_status::{
     DiskSpaceCheckResult, DiskStatusError,
 };
 pub use enrollment_tokens::{EnrollmentError, EnrollmentTokenService, MintParams};
-pub use installation_key_check::{try_installation_key, KeyEvidence};
+pub use installation_key_check::{try_installation_key, KeyEvidence, Unclear};
 pub use installation_key_doubt::{
-    installation_key_is_doubted, installation_key_is_recorded, InstallationKeyStatus,
+    installation_key_is_doubted, installation_key_is_recorded, replaceable_values,
+    InstallationKeyStatus, ReplaceableValues,
 };
 pub use installation_secrets::{
     bootstrap_stateless_requested, inspect_installation_secrets_with, installation_key_source,

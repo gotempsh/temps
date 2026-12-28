@@ -12,6 +12,7 @@ use std::sync::Arc;
 pub mod keys;
 pub mod project_keys;
 pub mod provider;
+pub mod saves;
 pub mod stored;
 
 const NONCE_LENGTH: usize = 12;
@@ -113,6 +114,22 @@ pub enum EncryptionError {
 
     #[error("{place} is not a registered place for an encrypted value")]
     UnknownPlace { place: String },
+
+    #[error(
+        "Nothing was saved: this server's encryption key opens none of the secrets that were \
+         entered before, so it is probably not the one they were encrypted with. Put the original \
+         encryption_key file back and restart Temps. If that key is lost, keep this one: an \
+         instance administrator does that in the notice at the top of the console, or `temps \
+         encryption-key keep` on the server"
+    )]
+    KeyDoesNotFit,
+
+    #[error(
+        "Nothing was saved: while this server was running, another encryption key than its own \
+         was put on record as the one of this installation. Give this server that encryption_key \
+         file and restart it"
+    )]
+    AnotherKeyIsOnRecord,
 
     #[error("The id of the key that encrypted this value cannot be read")]
     MalformedKeyId,
@@ -237,6 +254,8 @@ pub struct EncryptionService {
     key_missing: tokio::sync::Notify,
     /// The keys that seal new values are not in the database any more.
     stored_keys: std::sync::atomic::AtomicU8,
+    /// What may be encrypted, as a [`saves::Saves`].
+    saves: std::sync::atomic::AtomicU8,
 }
 
 impl std::fmt::Debug for EncryptionService {
@@ -279,6 +298,7 @@ impl EncryptionService {
             ring: arc_swap::ArcSwap::default(),
             key_missing: tokio::sync::Notify::new(),
             stored_keys: std::sync::atomic::AtomicU8::new(0),
+            saves: std::sync::atomic::AtomicU8::default(),
         })
     }
 
@@ -304,6 +324,7 @@ impl EncryptionService {
             ring: arc_swap::ArcSwap::default(),
             key_missing: tokio::sync::Notify::new(),
             stored_keys: std::sync::atomic::AtomicU8::new(0),
+            saves: std::sync::atomic::AtomicU8::default(),
         }
     }
 
@@ -401,11 +422,13 @@ impl EncryptionService {
         })
     }
 
-    /// Encrypts a stored value with AES-256-GCM, as a credential of a service
-    /// Temps talks to or of a user ([`keys::KeyPurpose::ProviderCredentials`]).
-    /// Certificates, node credentials and workload secrets have their own keys:
-    /// use [`EncryptionService::encrypt_for`]. The result is text.
+    /// Encrypts a value somebody entered with AES-256-GCM, unless the key does
+    /// not fit ([`saves`]), as a credential of a service Temps talks to or of a
+    /// user ([`keys::KeyPurpose::ProviderCredentials`]). For a column, use
+    /// [`EncryptionService::encrypt_in`]; for what Temps makes itself,
+    /// [`EncryptionService::made_by_temps`]. The result is text.
     pub fn encrypt(&self, data: &[u8]) -> Result<String, EncryptionError> {
+        self.refuse_entered()?;
         self.encrypt_with_aad(data, &[])
     }
 

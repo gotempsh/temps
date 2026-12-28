@@ -107,6 +107,7 @@ pub struct DataKeyArgs {
 /// A server start that needs the data keys.
 pub(crate) struct ServerKeys {
     server: &'static str,
+    data_dir: std::path::PathBuf,
     chosen: ChosenKeyProvider,
     args: DataKeyArgs,
     wait: KeyProviderWait,
@@ -123,6 +124,7 @@ impl ServerKeys {
     ) -> Result<Self, KeyProviderFileError> {
         Ok(Self {
             server,
+            data_dir: data_dir.to_path_buf(),
             chosen: chosen(data_dir)?,
             args,
             wait: KeyProviderWait::new(KEY_PROVIDER_STARTUP_WAIT),
@@ -180,13 +182,37 @@ impl ServerKeys {
              --start-with-unopened-data-keys: what they protect is unreadable, and derived names \
              and signatures can differ"
         );
+        let encrypts_with = keys
+            .is_in_spite_of_the_record()
+            .then(|| (keys.own_key(), self.key_file()));
+        if let Some((key, key_file)) = &encrypts_with {
+            error!(
+                key,
+                key_file,
+                "Another encryption key than this server's is on record as the one of this \
+                 installation. As long as the server runs in spite of that \
+                 (--start-with-unopened-data-keys), it encrypts new secrets with the key in \
+                 {key_file}, and the key on record does not open them"
+            );
+        }
+        let (key, key_file) = encrypts_with.unzip();
         self.unopened = Some(StartedWithUnopenedKeys {
             source: self.server,
             key_provider: self.chosen.name().to_string(),
             data_keys: opened.unopened,
             reason: failure.to_string(),
+            encrypts_with: key,
+            key_file,
         });
         Ok(())
+    }
+
+    /// Where this server's encryption key is read from.
+    fn key_file(&self) -> String {
+        match temps_config::installation_key_source(&self.data_dir) {
+            Ok(Some(source)) => source.location(),
+            Ok(None) | Err(_) => self.data_dir.join("encryption_key").display().to_string(),
+        }
     }
 
     /// Store the derivation key unless there is one, waiting for a provider
@@ -273,6 +299,12 @@ struct StartedWithUnopenedKeys {
     key_provider: String,
     data_keys: Vec<String>,
     reason: String,
+    /// The fingerprint of the key that encrypts new secrets although another one
+    /// is on record, and where it is read from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    encrypts_with: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_file: Option<String>,
 }
 
 impl AuditOperation for StartedWithUnopenedKeys {
@@ -521,6 +553,18 @@ mod tests {
             recorded[0].1.contains("\"source\":\"temps serve\""),
             "{recorded:?}"
         );
+        let other = EncryptionService::new(OTHER_KEY).unwrap();
+        let entry: serde_json::Value = serde_json::from_str(&recorded[0].1).unwrap();
+        assert_eq!(
+            entry["encrypts_with"],
+            other.local_key_provider().key_ref().as_str()
+        );
+        assert!(
+            entry["key_file"]
+                .as_str()
+                .is_some_and(|file| file.ends_with("encryption_key")),
+            "{entry}"
+        );
 
         // Nothing was replaced: the right key still starts.
         start(&db, KEY, false, &audit).await.expect("it starts");
@@ -602,7 +646,12 @@ mod tests {
                 .expect("nothing is created");
             let audit = Recorded::default();
             server.audit(&audit).await;
-            assert_eq!(audit.0.lock().unwrap().len(), 1);
+            let recorded = audit.0.lock().unwrap().clone();
+            assert_eq!(recorded.len(), 1);
+            assert!(
+                !recorded[0].1.contains("encrypts_with"),
+                "the key is the one on record: {recorded:?}"
+            );
         }
     }
 

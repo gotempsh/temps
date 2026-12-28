@@ -36,12 +36,10 @@ pub struct Model {
     /// When the credential in this row stops working, for a temporary
     /// credential. `None` means it does not expire.
     ///
-    /// Not a secret, and currently **write-only**: the Cloud enrolment path
-    /// records it, but nothing reads it yet — it is absent from
-    /// `S3SourceResponse` and the rotation loop does not consult it. It is
-    /// stored now so a future console surface can warn about a lapse before an
-    /// upload fails, and so rotation can eventually be scheduled off the actual
-    /// expiry instead of a fixed interval.
+    /// Not a secret. The Cloud enrolment path records it, and a key past it is
+    /// not copied to the databases that archive to this source. It is absent
+    /// from `S3SourceResponse`, and rotation runs on a fixed interval instead of
+    /// this expiry.
     pub credentials_expire_at: Option<DBDateTime>,
     pub force_path_style: Option<bool>,
     pub is_default: bool,

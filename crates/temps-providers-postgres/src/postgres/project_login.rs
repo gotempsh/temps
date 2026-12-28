@@ -24,7 +24,7 @@ const INSTALL_HBA: &str = concat!(
 pub(super) const ADOPT_DATABASE_OBJECTS: &str = include_str!("project_login_adopt.sql");
 pub(super) const COPY_DEFAULT_GRANTS: &str = include_str!("project_login_default_grants.sql");
 pub(super) const ADOPT_DATABASE_CONNECT: &str = include_str!("project_login_adopt_connect.sql");
-const ROLE_PREFIX: &str = "temps_project_";
+pub(super) const ROLE_PREFIX: &str = "temps_project_";
 const GUARD_ROLE: &str = "temps_project_login_guard";
 const STANDALONE_PORT: u16 = 5432;
 pub(super) const MIN_PROJECT_LOGIN_MAJOR: u32 = 16;
@@ -190,6 +190,8 @@ temps_install_project_login_guard || {{
 /// project's databases on this service. Neither slug nor database name
 /// identifies the role.
 pub struct ProjectLoginAccess {
+    login_id: Uuid,
+    databases: Vec<String>,
     role: String,
     hba_rules: String,
 }
@@ -458,10 +460,11 @@ impl ProjectLoginAccess {
         for database in &databases {
             PostgresService::validate_database_name(database)?;
         }
+        let databases: Vec<String> = databases.into_iter().map(str::to_string).collect();
         let database_selector = if databases.is_empty() {
             "all".to_string()
         } else {
-            let alternatives = databases.into_iter().collect::<Vec<_>>().join("|");
+            let alternatives = databases.join("|");
             format!("\"/^(?!({alternatives})$)\"")
         };
         let hba_rules = format!(
@@ -470,7 +473,23 @@ impl ProjectLoginAccess {
              local replication {role} reject\n\
              host replication {role} all reject"
         );
-        Ok(Self { role, hba_rules })
+        Ok(Self {
+            login_id,
+            databases,
+            role,
+            hba_rules,
+        })
+    }
+
+    pub fn login_id(&self) -> Uuid {
+        self.login_id
+    }
+
+    /// The databases the login may reach, sorted. With
+    /// [`Self::login_id`], everything [`Self::new`] needs to make the same
+    /// access again on the node that applies it.
+    pub fn databases(&self) -> &[String] {
+        &self.databases
     }
 
     pub fn role(&self) -> &str {
@@ -901,10 +920,13 @@ impl ProjectLoginAccess {
 
     /// Run the guard inside the same exec as a logical replay so a Docker
     /// failure creating or starting that exec leaves the current HBA intact.
+    /// The dump arrives on that exec's standard input, so the guard gets none.
+    /// `TEMPS_RESTORE_HAS_PROJECT_LOGINS=1` in the exec's environment makes the
+    /// guard refuse a server that cannot restrict those logins.
     pub(super) fn guarded_cluster_dump_command(replay: &str) -> String {
         format!(
             "set -e\n(export TEMPS_PROJECT_ROLE='' TEMPS_PROJECT_HBA_RULES='' \
-             TEMPS_RESET_PROJECT_HBA=1 TEMPS_CHECK_LEGACY_RESTORE_DUMP=1\n{INSTALL_HBA}\n)\nset +e\n{replay}"
+             TEMPS_RESET_PROJECT_HBA=1\n{INSTALL_HBA}\n) </dev/null\nset +e\n{replay}"
         )
     }
 

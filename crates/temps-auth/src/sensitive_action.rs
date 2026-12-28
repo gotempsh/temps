@@ -98,10 +98,11 @@ pub const STEP_UP_TTL_MINUTES: i64 = 5;
 ///
 /// # Always a person with a second factor
 ///
-/// Sealing the stored secrets with data keys ([`SensitiveAction::UseDataKeys`]) and
+/// Sealing the stored secrets with data keys ([`SensitiveAction::UseDataKeys`]),
 /// giving up ones that cannot be read
-/// ([`SensitiveAction::GiveUpUnreadableSecrets`]) cannot be undone, so both need
-/// both whatever the settings say.
+/// ([`SensitiveAction::GiveUpUnreadableSecrets`]) and keeping an encryption key
+/// that does not open every stored secret ([`SensitiveAction::KeepEncryptionKey`])
+/// cannot be undone, so they need both whatever the settings say.
 ///
 /// # Operators who want the stricter posture
 ///
@@ -477,9 +478,9 @@ fn action_assurance(action: &SensitiveAction) -> ActionAssurance {
         | SensitiveAction::ChangeTailnetPrincipals { .. }
         | SensitiveAction::PublishEnvironmentHosts { .. }
         | SensitiveAction::AllowContainerCapabilities { .. } => ActionAssurance::StepUp,
-        SensitiveAction::UseDataKeys | SensitiveAction::GiveUpUnreadableSecrets => {
-            ActionAssurance::PersonWithSecondFactor
-        }
+        SensitiveAction::UseDataKeys
+        | SensitiveAction::GiveUpUnreadableSecrets
+        | SensitiveAction::KeepEncryptionKey => ActionAssurance::PersonWithSecondFactor,
         SensitiveAction::CreateOidcProvider
         | SensitiveAction::UpdateOidcProvider { .. }
         | SensitiveAction::CreateOidcRoleMapping { .. }
@@ -528,6 +529,8 @@ pub enum StepUpError {
     UserNotFound { user_id: i32 },
     #[error("Session {session_id} for user {user_id} is invalid or expired")]
     SessionNotFound { user_id: i32, session_id: i32 },
+    #[error("The stored second factor of user {user_id} cannot be read: {reason}")]
+    SecretUnreadable { user_id: i32, reason: String },
     #[error("Failed to verify MFA for user {user_id}: {reason}")]
     Verification { user_id: i32, reason: String },
     #[error("Failed to {operation} for user {user_id}, session {session_id:?}: {reason}")]
@@ -593,6 +596,9 @@ impl StepUpService {
                         session_id: Some(session_id),
                         reason,
                     }
+                }
+                crate::user_service::UserServiceError::MfaSecretUnreadable { user_id, reason } => {
+                    StepUpError::SecretUnreadable { user_id, reason }
                 }
                 other => StepUpError::Verification {
                     user_id,
@@ -766,7 +772,7 @@ mod tests {
         }
     }
 
-    fn session(
+    pub(super) fn session(
         step_up_expires_at: Option<chrono::DateTime<Utc>>,
     ) -> temps_entities::sessions::Model {
         temps_entities::sessions::Model {
@@ -1596,6 +1602,41 @@ mod tests {
             matches!(replay, Err(StepUpError::InvalidCode { .. })),
             "the same TOTP code must not elevate twice: {replay:?}"
         );
+    }
+
+    /// The server runs with another key file than the one the secret was sealed
+    /// with. No code can be right, and the answer says what helps.
+    #[tokio::test]
+    async fn a_second_factor_the_key_does_not_open_is_not_a_failed_code() {
+        let Some((db, service, user_id, session_id)) = step_up_env().await else {
+            return;
+        };
+        let original = temps_core::EncryptionService::new(&"9".repeat(64)).unwrap();
+        temps_entities::users::ActiveModel {
+            id: Set(user_id),
+            mfa_secret: Set(Some(format!(
+                "{}{}",
+                crate::mfa_guard::MFA_SECRET_ENCRYPTED_PREFIX,
+                original.encrypt_string(STEP_UP_SECRET).unwrap()
+            ))),
+            ..Default::default()
+        }
+        .update(db.db.as_ref())
+        .await
+        .unwrap();
+        let refused = service
+            .verify_and_elevate(user_id, session_id, &current_totp_code())
+            .await;
+        assert!(
+            matches!(refused, Err(StepUpError::SecretUnreadable { user_id: of, .. }) if of == user_id),
+            "{refused:?}"
+        );
+        let answer = crate::handlers::second_factor_unreadable();
+        assert_eq!(answer.status_code, StatusCode::CONFLICT);
+        let body = serde_json::to_string(&answer.body).unwrap();
+        for command in ["temps encryption-key keep", "--clear-mfa"] {
+            assert!(body.contains(command), "{command}: {body}");
+        }
     }
 
     #[tokio::test]

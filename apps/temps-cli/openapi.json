@@ -12202,6 +12202,10 @@
               "null"
             ]
           },
+          "pull_base_images": {
+            "description": "[`crate::BuildRequest::pull_base_images`] (protocol v3).",
+            "type": "boolean"
+          },
           "version": {
             "format": "int32",
             "minimum": 0,
@@ -36023,6 +36027,29 @@
       "EncryptionKeyResponse": {
         "description": "The encryption key this server runs with. Never the key itself.",
         "properties": {
+          "can_be_kept": {
+            "description": "Whether an administrator can keep it although it does not fit. Not when\nanother key is on record.",
+            "type": "boolean"
+          },
+          "key": {
+            "description": "The fingerprint of the key, which keeping it asks for.",
+            "example": "local:0123456789abcdef",
+            "type": "string"
+          },
+          "not_judged": {
+            "description": "Some of the places with values nobody can judge: they may not be encrypted\nat all, or are outside the database.",
+            "example": [
+              "git_providers.auth_config"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "refuses_secrets": {
+            "description": "Whether new secrets are refused: it opens none of those people entered, or\nanother key was put on record while this server ran.",
+            "type": "boolean"
+          },
           "secrets_opened": {
             "description": "How many of the secrets it was tried on it opened.",
             "format": "int32",
@@ -36049,6 +36076,10 @@
               "null"
             ]
           },
+          "started_in_spite_of_the_record": {
+            "description": "Whether another key is on record and an operator started the server in\nspite of that, with `--start-with-unopened-data-keys`. What is saved is\nthen encrypted with this key.",
+            "type": "boolean"
+          },
           "state": {
             "$ref": "#/components/schemas/EncryptionKeyState"
           },
@@ -36065,9 +36096,14 @@
         },
         "required": [
           "state",
+          "key",
+          "can_be_kept",
+          "refuses_secrets",
+          "started_in_spite_of_the_record",
           "secrets_opened",
           "secrets_tried",
-          "unopened"
+          "unopened",
+          "not_judged"
         ],
         "type": "object"
       },
@@ -49709,6 +49745,36 @@
         ],
         "type": "object"
       },
+      "ImageSourceDeploymentResponse": {
+        "description": "A deployment an image source asked for.",
+        "properties": {
+          "deployment_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "digest": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "description": "The deployment's state now (`pending`, `running`, `completed`,\n`failed`, ...).",
+            "type": "string"
+          },
+          "tag": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "deployment_id",
+          "state"
+        ],
+        "type": "object"
+      },
       "ImageSourceResponse": {
         "description": "An environment's image source and the state of its last scan.",
         "properties": {
@@ -49765,6 +49831,39 @@
               "null"
             ]
           },
+          "last_deployed": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ImageSourceDeploymentResponse",
+                "description": "The newest deployment of this source that went live."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "last_deployment": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ImageSourceDeploymentResponse",
+                "description": "The deployment of `last_attempted_digest` that was requested last.\nAbsent while the request has no deployment yet."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "last_failed": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ImageSourceDeploymentResponse",
+                "description": "The newest deployment of this source that failed."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "last_scan_at": {
             "format": "date-time",
             "type": [
@@ -49773,14 +49872,14 @@
             ]
           },
           "last_scan_error": {
-            "description": "Why the last scan failed.",
+            "description": "Why the last scan failed, or what the image waits for.",
             "type": [
               "string",
               "null"
             ]
           },
           "last_scan_status": {
-            "description": "`ok`, `no_match` (the registry was read and no tag qualifies) or\n`failed`. Absent before the first scan.",
+            "description": "`ok`, `no_match` (the registry was read and no tag qualifies), `held`\n(there is an image to deploy and it waits) or `failed`. Absent before\nthe first scan.",
             "type": [
               "string",
               "null"
@@ -49802,6 +49901,13 @@
           "next_scan_at": {
             "format": "date-time",
             "type": "string"
+          },
+          "pause_reason": {
+            "description": "`rollback` when Temps paused the source because its protected or\nproduction environment was rolled back. Absent when a person paused\nit, and while it is not paused.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "paused": {
             "type": "boolean"
@@ -54943,11 +55049,65 @@
         ],
         "type": "object"
       },
+      "KeepEncryptionKeyRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "description": "The fingerprint of the key that was shown (`key`). Another one means that\nthe server's key changed since.",
+            "example": "local:0123456789abcdef",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "type": "object"
+      },
       "KeepSandbox": {
         "description": "Which sandbox the chats keep when a chat with a sandbox of its own joins a\nworkspace that already has one.",
         "enum": [
           "workspace",
           "chat"
+        ],
+        "type": "string"
+      },
+      "KeptImageName": {
+        "description": "A name that stayed because something may use it.",
+        "properties": {
+          "container": {
+            "description": "The container that was created from the name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "image_id": {
+            "type": "string"
+          },
+          "name": {
+            "example": "app:1.2",
+            "type": "string"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/KeptImageNameReason"
+          }
+        },
+        "required": [
+          "name",
+          "image_id",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "KeptImageNameReason": {
+        "description": "`deployment`: a deployment still refers to the image by this name.\n`plugin`: a plugin handed the same image to Temps. `build`: Temps built an\nimage under this name. `service`: a managed service is configured with it.\n`temps`: Temps' own images or settings use it. `container`: a container was\ncreated from it.",
+        "enum": [
+          "deployment",
+          "plugin",
+          "build",
+          "service",
+          "temps",
+          "container"
         ],
         "type": "string"
       },
@@ -76946,8 +77106,11 @@
             ]
           },
           "paused": {
-            "description": "Keep the configuration but stop scanning.",
-            "type": "boolean"
+            "description": "Keep the configuration but stop scanning. When left out, a source\nstays paused or running as it is and a new one starts running, so\nediting a source that was paused after a rollback does not resume it.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "policy": {
             "$ref": "#/components/schemas/PolicyKind"
@@ -79390,6 +79553,22 @@
         "required": [
           "id",
           "message"
+        ],
+        "type": "object"
+      },
+      "RemovedImageName": {
+        "properties": {
+          "image_id": {
+            "type": "string"
+          },
+          "name": {
+            "example": "app:1.2",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "image_id"
         ],
         "type": "object"
       },
@@ -83089,6 +83268,15 @@
         "properties": {
           "identity_token": {
             "$ref": "#/components/schemas/SecretString"
+          },
+          "newest_build_version": {
+            "description": "The newest version of [`BuildSpec`] the runner can build. One that\nleaves it out predates it and builds up to version 2.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
@@ -87723,6 +87911,67 @@
         "required": [
           "state",
           "value"
+        ],
+        "type": "object"
+      },
+      "ServerImageNamesResponse": {
+        "properties": {
+          "completed_at": {
+            "description": "When the server was done (ISO 8601). Absent while it is tried again.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kept": {
+            "items": {
+              "$ref": "#/components/schemas/KeptImageName"
+            },
+            "type": "array"
+          },
+          "kept_count": {
+            "description": "How many names were kept, listed in `kept` likewise.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "last_error": {
+            "description": "Why the last attempt did not finish.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "node_id": {
+            "description": "0 is the control plane.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "node_name": {
+            "description": "Name of the worker, absent for the control plane.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "removed": {
+            "items": {
+              "$ref": "#/components/schemas/RemovedImageName"
+            },
+            "type": "array"
+          },
+          "removed_count": {
+            "description": "How many names were removed. `removed` lists at most the first\nhundreds; the server log has all.",
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "node_id",
+          "removed_count",
+          "removed",
+          "kept_count",
+          "kept"
         ],
         "type": "object"
       },
@@ -106541,6 +106790,22 @@
         "required": [
           "file",
           "purpose"
+        ],
+        "type": "object"
+      },
+      "UploadedImageNamesResponse": {
+        "description": "What was done about names of uploaded images that Temps did not give.",
+        "properties": {
+          "servers": {
+            "description": "One entry per server that was looked at. Empty shortly after an\nupgrade.",
+            "items": {
+              "$ref": "#/components/schemas/ServerImageNamesResponse"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "servers"
         ],
         "type": "object"
       },
@@ -132125,6 +132390,9 @@
           "403": {
             "description": "Browser session required"
           },
+          "409": {
+            "description": "The stored second factor does not open with the server's encryption key"
+          },
           "428": {
             "description": "MFA setup required"
           },
@@ -132204,6 +132472,9 @@
           },
           "401": {
             "description": "Invalid MFA code"
+          },
+          "409": {
+            "description": "The stored second factor does not open with the server's encryption key"
           },
           "429": {
             "description": "Second factor locked after repeated wrong codes"
@@ -132526,7 +132797,7 @@
                 }
               }
             },
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions, or the service's worker node denies the check in its host policy (code host_policy_denied)"
           },
           "404": {
             "content": {
@@ -132546,7 +132817,7 @@
                 }
               }
             },
-            "description": "The backup would restart the database and `confirm_restart` was not true (error_code RESTART_CONFIRMATION_REQUIRED); nothing was started"
+            "description": "The backup would restart the database and `confirm_restart` was not true (error_code RESTART_CONFIRMATION_REQUIRED), or the agent of the service's worker node is too old for the check (error_code NODE_AGENT_UPDATE_REQUIRED) or rejected it, for example because it no longer accepts this server's token (error_code NODE_REJECTED_BACKUP_CHECK); nothing was started"
           },
           "500": {
             "content": {
@@ -132557,6 +132828,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The backup tools could not be checked on the service's worker node (nothing was started), or the database is temporarily unavailable; retry"
           }
         },
         "security": [
@@ -132614,7 +132895,7 @@
                 }
               }
             },
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions, or the service's worker node denies the check in its host policy (code host_policy_denied)"
           },
           "404": {
             "content": {
@@ -132626,6 +132907,16 @@
             },
             "description": "External service not found"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The agent of the service's worker node is too old for the check (error_code NODE_AGENT_UPDATE_REQUIRED) or rejected it, for example because it no longer accepts this server's token (error_code NODE_REJECTED_BACKUP_CHECK); nothing was checked"
+          },
           "500": {
             "content": {
               "application/json": {
@@ -132635,6 +132926,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The backup tools could not be checked on the service's worker node, or the database is temporarily unavailable; retry"
           }
         },
         "security": [
@@ -133582,7 +133883,7 @@
                 }
               }
             },
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions, or the service's worker node denies the check in its host policy (code host_policy_denied)"
           },
           "404": {
             "content": {
@@ -133593,6 +133894,16 @@
               }
             },
             "description": "S3 source or service not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The agent of the service's worker node is too old for the check from the container (error_code NODE_AGENT_UPDATE_REQUIRED), or the container cannot resolve the cluster's addresses and must be recreated: the check from the container did not run"
           },
           "500": {
             "content": {
@@ -138810,6 +139121,57 @@
         "summary": "Lookup DNS A records for a domain",
         "tags": [
           "DNS"
+        ]
+      }
+    },
+    "/docker/uploaded-image-names": {
+      "get": {
+        "description": "An uploaded image has one name, the one Temps gives it. Images uploaded to\nan older version can have further names; each server is looked at once and\nthey are removed, unless something may use them. The names are those of\nevery project, so only an instance administrator can read them.",
+        "operationId": "list_uploaded_image_names",
+        "parameters": [
+          {
+            "description": "Only this server. 0 is the control plane.",
+            "in": "query",
+            "name": "node_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadedImageNamesResponse"
+                }
+              }
+            },
+            "description": "What was done on each server"
+          },
+          "400": {
+            "description": "The server ID is not a number"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Not an instance administrator"
+          },
+          "500": {
+            "description": "The result could not be read"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Names of uploaded images that Temps removed or kept, per server.",
+        "tags": [
+          "Nodes"
         ]
       }
     },
@@ -145596,13 +145958,13 @@
             "description": "Validation failed (wrong topology, status, or role)"
           },
           "403": {
-            "description": "Insufficient permissions or deployment-token caller"
+            "description": "Insufficient permissions, deployment-token caller, or the host policy of the worker node of one of the cluster's members denies preparing it for the new member, and no member was added"
           },
           "404": {
             "description": "Service or requested node not found"
           },
           "409": {
-            "description": "The member cannot be placed as requested, or this process has no local Docker daemon"
+            "description": "The member cannot be placed as requested; this process has no local Docker daemon; or the agent of the worker node of one of the cluster's members is too old to prepare it for the new member (error_code NODE_AGENT_UPDATE_REQUIRED), and no member was added"
           },
           "500": {
             "description": "Internal server error"
@@ -145621,7 +145983,7 @@
     },
     "/external-services/{id}/members/{member_id}": {
       "delete": {
-        "description": "Refuses to remove the monitor (singleton), the current primary\n(failover first), or any member if the cluster would drop below the\n2-data-member quorum required for HA. Stops + removes the container,\ndeletes the row, and drops the Tier-2 DNS record.",
+        "description": "Refuses to remove the monitor (singleton), the current primary\n(failover first), or any member if the cluster would drop below the\n2-data-member quorum required for HA. Drops it from the failover monitor,\nthen removes its container and data, deletes the row, and drops the\nTier-2 DNS record. Until the monitor confirms the drop its data is kept.\n\nIf the member's node is offline, its container and data are left there. They\nare removed once the node is back and the monitor no longer lists the member;\nif the node is deleted before that, they stay on the host and may be the newest\ndata: delete them by hand only once the monitor answers and no longer lists the\nmember, or once the whole service is deleted. If the monitor cannot be read\neither, a first request still removes the member (204) without its confirmation,\nand a repeat of an unfinished one answers 409.",
         "operationId": "remove_cluster_member",
         "parameters": [
           {
@@ -145653,13 +146015,13 @@
             "description": "Validation failed (monitor, primary, or quorum violation)"
           },
           "403": {
-            "description": "Insufficient permissions or deployment-token caller"
+            "description": "Insufficient permissions, deployment-token caller, or the host policy of the failover monitor's worker node denies dropping the member. No data was removed; a member that stays `removing` may already be dropped from the monitor (an earlier attempt got no answer), so remove it again"
           },
           "404": {
             "description": "Service or member not found"
           },
           "409": {
-            "description": "The member is still being provisioned"
+            "description": "The member is still being provisioned; another request is already removing it; its node is reachable but the failover monitor cannot be read, so nothing was changed: bring the monitor back, then remove the member; its removal began but could not be finished (its data is kept until the failover monitor confirms dropping it), so remove it again; or the agent of the failover monitor's worker node is too old to drop it from the cluster (error_code NODE_AGENT_UPDATE_REQUIRED), in which case no data was removed, and a member that stays `removing` may already be dropped from the monitor (an earlier attempt got no answer), so remove it again"
           },
           "500": {
             "description": "Internal server error"
@@ -145769,13 +146131,13 @@
             "description": "Validation failed (monitor, already primary, not running, etc.)"
           },
           "403": {
-            "description": "Insufficient permissions or deployment-token caller"
+            "description": "Insufficient permissions, deployment-token caller, or the node of a member denies a step in its host policy (code host_policy_denied): the primary was not changed"
           },
           "404": {
             "description": "Service or member not found"
           },
           "409": {
-            "description": "Switchover refused because the cluster is not in a state that keeps every acknowledged write (nothing changed), or it stopped part way (`detail` says whether the primary is writable), or the member's node stayed busy and ran nothing: retry"
+            "description": "Switchover refused because the cluster is not in a state that keeps every acknowledged write (nothing changed), or it stopped part way (`detail` says whether the primary is writable), or the member's node stayed busy and ran nothing: retry, or the agent of a member's node is too old for a step (error_code NODE_AGENT_UPDATE_REQUIRED): the primary was not changed"
           },
           "500": {
             "description": "Internal error"
@@ -156411,11 +156773,14 @@
           "401": {
             "description": "Unauthorized"
           },
+          "403": {
+            "description": "Insufficient permissions, or the node running the failover monitor of a cluster with a member here denies dropping it in its host policy (code host_policy_denied); the node was not removed"
+          },
           "404": {
             "description": "Node not found"
           },
           "409": {
-            "description": "Node still has active containers, live sandboxes, or containers Temps could not confirm were removed (retry with force=true only if the host is gone), or it is the only target node of an environment's placement (`placements` names them; change their target nodes first). For a node the control plane cannot reach that live deployments still serve from, `force_removes_serving` is set and `serving_environments` names them: force=true removes it anyway (ADR 057)"
+            "description": "Node still has active containers, live sandboxes, or containers Temps could not confirm were removed (retry with force=true only if the host is gone), or it is the only target node of an environment's placement (`placements` names them; change their target nodes first). With force=true on a node that is gone: a cluster member on it was kept (its failover monitor has not confirmed it is dropped, or the cluster would lose its quorum), or the agent of the node running that monitor is too old to drop it (error_code NODE_AGENT_UPDATE_REQUIRED); `retired_members` lists those already retired. For a node the control plane cannot reach that live deployments still serve from, `force_removes_serving` is set and `serving_environments` names them: force=true removes it anyway (ADR 057)"
           },
           "500": {
             "description": "Internal server error"
@@ -194114,7 +194479,7 @@
         ]
       },
       "put": {
-        "description": "Changing the repository or the policy forgets the scan state: the next\nscan deploys what it resolves. Changing only the interval or `paused`\nkeeps it.\n\nSend the `version` of the source the change was made from to have it\nrefused with `409`, and nothing written, when somebody else changed the\nsource meanwhile.",
+        "description": "Changing the repository or the policy forgets the scan state: the next\nscan deploys what it resolves. Changing only the interval or `paused`\nkeeps it, so resuming a source that was paused after a rollback does not\nundo the rollback.\n\nSend the `version` of the source the change was made from to have it\nrefused with `409`, and nothing written, when somebody else changed the\nsource meanwhile.",
         "operationId": "put_image_source",
         "parameters": [
           {
@@ -223190,6 +223555,58 @@
           }
         ],
         "summary": "Get whether the server runs with the right encryption key.",
+        "tags": [
+          "Settings"
+        ]
+      }
+    },
+    "/settings/encryption-key/keep": {
+      "post": {
+        "description": "For when the original key is lost. The key goes on record as the one of this\ninstallation, and the server saves secrets again. No stored value changes:\nwhat the key does not open has to be entered again. A server with another key\nfile does not start any more. It never replaces a key that is on record.\n\nOnly for an instance administrator who is signed in to the console and\nconfirmed a second factor a moment ago. The audit entry is part of the\ndecision: without one, nothing changes.",
+        "operationId": "keep_encryption_key",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/KeepEncryptionKeyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EncryptionKeyResponse"
+                }
+              }
+            },
+            "description": "The key is on record"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Not an instance administrator, or an API key or token instead of a person"
+          },
+          "409": {
+            "description": "The server runs with another key than the one named, a key is on record already, or this one is not in doubt; nothing was changed"
+          },
+          "428": {
+            "description": "A recent second factor is needed"
+          },
+          "500": {
+            "description": "The key could not be recorded; nothing was changed"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Keep this server's encryption key although it does not fit.",
         "tags": [
           "Settings"
         ]

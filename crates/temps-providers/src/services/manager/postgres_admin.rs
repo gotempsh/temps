@@ -2,14 +2,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Run psql as the service administrator inside a managed PostgreSQL
-//! container, on whichever node it is.
+//! container, on whichever node it is. The node the container is on builds
+//! each command from a typed operation; no SQL is sent to it.
 
 use super::restored_databases::short;
 use crate::services::*;
 use std::time::Duration;
-use temps_providers_postgres::postgres::project_login::{
-    project_login_read_command, project_login_write_command,
-};
+use temps_service_protocol::ServiceOperation;
+use uuid::Uuid;
 
 /// Longer than the statement timeout the commands set, so a slow statement
 /// is cancelled and rolled back rather than left running unattended.
@@ -26,6 +26,86 @@ pub(super) struct AdminTarget {
     password: String,
     /// The administrator's own database, which no project may take.
     pub(super) database: String,
+}
+
+impl AdminTarget {
+    pub(super) fn preview_server(&self, databases: Vec<String>) -> ServiceOperation {
+        ServiceOperation::PreviewProjectLoginServer {
+            databases,
+            admin_user: self.user.clone(),
+            admin_password: self.password.clone(),
+            port: self.port,
+        }
+    }
+
+    pub(super) fn preview_database(&self, database: &str, owner: &str) -> ServiceOperation {
+        ServiceOperation::PreviewProjectLoginDatabase {
+            database: database.to_string(),
+            owner: owner.to_string(),
+            admin_user: self.user.clone(),
+            admin_password: self.password.clone(),
+            port: self.port,
+        }
+    }
+
+    pub(super) fn hand_over(&self, database: &str, previous: Uuid, next: Uuid) -> ServiceOperation {
+        ServiceOperation::HandOverLoginDatabase {
+            database: database.to_string(),
+            previous_login: previous.to_string(),
+            next_login: next.to_string(),
+            admin_user: self.user.clone(),
+            admin_password: self.password.clone(),
+            port: self.port,
+        }
+    }
+
+    pub(super) fn settle(&self, database: &str, previous: Uuid, next: Uuid) -> ServiceOperation {
+        ServiceOperation::SettleLoginHandover {
+            database: database.to_string(),
+            previous_login: previous.to_string(),
+            next_login: next.to_string(),
+            admin_user: self.user.clone(),
+            admin_password: self.password.clone(),
+            port: self.port,
+        }
+    }
+
+    pub(super) fn release(
+        &self,
+        database: &str,
+        previous: Uuid,
+        still_members: &[Uuid],
+    ) -> ServiceOperation {
+        ServiceOperation::ReleaseLoginDatabase {
+            database: database.to_string(),
+            previous_login: previous.to_string(),
+            still_members: still_members.iter().map(Uuid::to_string).collect(),
+            admin_user: self.user.clone(),
+            admin_password: self.password.clone(),
+            port: self.port,
+        }
+    }
+
+    pub(super) fn end_membership(&self, previous: Uuid, next: Uuid) -> ServiceOperation {
+        ServiceOperation::EndLoginMembership {
+            previous_login: previous.to_string(),
+            next_login: next.to_string(),
+            admin_user: self.user.clone(),
+            admin_password: self.password.clone(),
+            port: self.port,
+        }
+    }
+
+    /// Whether `operation` can be run at all, before anything is recorded
+    /// about it.
+    pub(super) fn check(&self, operation: &ServiceOperation) -> Result<(), ExternalServiceError> {
+        service_operation_command(operation)
+            .map(|_| ())
+            .map_err(|source| ExternalServiceError::InvalidServiceOperation {
+                container: self.container.clone(),
+                source,
+            })
+    }
 }
 
 impl ExternalServiceManager {
@@ -76,23 +156,17 @@ impl ExternalServiceManager {
         })
     }
 
-    /// Run one read-only statement that answers with a JSON value.
+    /// Run a read-only operation of [`AdminTarget`] that answers with a JSON
+    /// value. `database` names it in messages.
     pub(super) async fn read_as_postgres_admin<T: serde::de::DeserializeOwned>(
         &self,
         service_id: i32,
         target: &AdminTarget,
         database: &str,
-        statement: &str,
+        operation: &ServiceOperation,
     ) -> Result<T, ExternalServiceError> {
-        let command = project_login_read_command(
-            &target.user,
-            &target.password,
-            target.port,
-            database,
-            statement,
-        );
         let output = self
-            .psql_as_admin(service_id, target, database, command)
+            .run_as_postgres_admin(service_id, target, database, operation)
             .await?;
         serde_json::from_str(output.trim()).map_err(|error| ExternalServiceError::InternalError {
             reason: format!(
@@ -101,39 +175,21 @@ impl ExternalServiceManager {
         })
     }
 
-    /// Run statements that apply completely or not at all.
+    /// Run an operation of [`AdminTarget`]: a change applies completely or not
+    /// at all. `database` names it in messages.
     pub(super) async fn run_as_postgres_admin(
         &self,
         service_id: i32,
         target: &AdminTarget,
         database: &str,
-        statements: &str,
-    ) -> Result<(), ExternalServiceError> {
-        let command = project_login_write_command(
-            &target.user,
-            &target.password,
-            target.port,
-            database,
-            statements,
-        );
-        self.psql_as_admin(service_id, target, database, command)
-            .await
-            .map(|_| ())
-    }
-
-    async fn psql_as_admin(
-        &self,
-        service_id: i32,
-        target: &AdminTarget,
-        database: &str,
-        (command, environment): (Vec<String>, HashMap<String, String>),
+        operation: &ServiceOperation,
     ) -> Result<String, ExternalServiceError> {
         let failed = |reason: String| ExternalServiceError::InternalError {
             reason: format!(
                 "psql failed on database '{database}' of PostgreSQL service {service_id}: {reason}"
             ),
         };
-        let run = self.exec_as_postgres(target, command, environment);
+        let run = self.run_service_operation(target.node_id, &target.container, operation);
         let (exit, stdout, stderr) = tokio::time::timeout(PSQL_TIMEOUT, run)
             .await
             .map_err(|_| failed(format!("no answer within {}s", PSQL_TIMEOUT.as_secs())))??;
@@ -141,43 +197,5 @@ impl ExternalServiceManager {
             return Err(failed(short(&stderr)));
         }
         Ok(stdout)
-    }
-
-    async fn exec_as_postgres(
-        &self,
-        target: &AdminTarget,
-        command: Vec<String>,
-        environment: HashMap<String, String>,
-    ) -> Result<(i64, String, String), ExternalServiceError> {
-        if let Some(node_id) = target.node_id {
-            let client = self.get_remote_client(node_id).await?;
-            let result = client
-                .exec_in_service(crate::remote_service_client::RemoteExecParams {
-                    container_name: target.container.clone(),
-                    command,
-                    environment,
-                    user: Some("postgres".into()),
-                    detach: false,
-                })
-                .await
-                .map_err(|error| ExternalServiceError::InternalError {
-                    reason: format!(
-                        "Could not run psql in '{}' on node {node_id}: {error}",
-                        target.container
-                    ),
-                })?;
-            return Ok((result.exit_code, result.stdout, result.stderr));
-        }
-        let environment: Vec<_> = environment
-            .into_iter()
-            .map(|(key, value)| format!("{key}={value}"))
-            .collect();
-        self.exec_in_local_container_with_env(
-            &target.container,
-            &command,
-            Some("postgres"),
-            Some(environment.iter().map(String::as_str).collect()),
-        )
-        .await
     }
 }

@@ -11,7 +11,7 @@
 //! - the database refuses such a value in the transaction that stores it, for
 //!   every writer and every server: a trigger on each table with sealed values
 //!   ([`guard_tables`], `sealed_value_has_its_key` in
-//!   `m20261227_000005_sealed_value_guard`). The work that seals values again asks
+//!   `m20261228_000005_sealed_value_guard`). The work that seals values again asks
 //!   the same itself, once for each batch ([`keys_are_stored`]);
 //! - each server looks every few seconds whether its keys are still there, each
 //!   with the wrapped form a start needs ([`DataKeys::look_for_keys`]), and seals
@@ -25,7 +25,6 @@
 //!   ([`put_back`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -36,12 +35,12 @@ use sea_orm::{QueryResult, TransactionTrait};
 use temps_core::data_keys::{KeyId, KeyPurpose, StoredDataKeys};
 use temps_core::key_provider::{InstallationId, KeyBinding, WrappedKey};
 use temps_core::project_key_binding;
+use temps_core::saves::Saves;
 use temps_core::stored_encryption::{columns, Binding, EncryptedColumn};
 use temps_core::EncryptionService;
 use tracing::{debug, error, info, warn};
 
 use super::{database, installation_id, is_temporary, unwrap, DataKeyError, DataKeys, SEALING};
-use crate::installation_key_is_recorded;
 use crate::reencryption::{
     data_type, primary_key, quoted, replace, sealed_parts, ReencryptionError, BATCH_SETTINGS,
 };
@@ -331,24 +330,7 @@ impl DataKeys {
     pub async fn look_for_keys(&self) -> Result<bool, DataKeyError> {
         let stored = self.in_database().await?;
         note(&self.encryption, stored);
-        if stored == StoredDataKeys::Complete {
-            self.note_own_key().await;
-        }
         Ok(stored == StoredDataKeys::Complete)
-    }
-
-    /// Remember whether this server has the installation's key file. A recorded
-    /// key is not replaced, so it is asked for only until it was seen.
-    pub(super) async fn note_own_key(&self) {
-        if self.has_own_key.load(Ordering::Relaxed) {
-            return;
-        }
-        match installation_key_is_recorded(self.db.as_ref(), &self.encryption).await {
-            Ok(is_recorded) => self.has_own_key.store(is_recorded, Ordering::Relaxed),
-            Err(error) => {
-                debug!(%error, "Could not compare the encryption key with the one on record");
-            }
-        }
     }
 
     async fn in_database(&self) -> Result<StoredDataKeys, DataKeyError> {
@@ -449,7 +431,7 @@ impl DataKeys {
     /// Not with another key file than the installation's: after the next start with
     /// the right one, nobody could read these secrets.
     pub(super) async fn put_back_and_say(&self) {
-        if !self.has_own_key.load(Ordering::Relaxed) {
+        if self.encryption.saves() != Saves::OnRecord {
             warn!(
                 "This server's encryption_key file is not the one of this installation, so \
                  secrets saved here while the database was being restored stay unreadable. Put \
@@ -667,7 +649,9 @@ fn with_installation_key(
 ) -> Result<String, ReencryptionError> {
     let mut replacement = stored.to_string();
     for sealed in sealed_parts(column, stored).unwrap_or_default() {
-        if !EncryptionService::is_sealed_with_data_key(&sealed.part) || sealed.is_misplaced() {
+        if !EncryptionService::is_sealed_with_data_key(&sealed.part)
+            || sealed.is_misplaced()
+        {
             continue;
         }
         let Ok(plain) = encryption.decrypt_with_aad(&sealed.part, bound_to) else {

@@ -165,8 +165,9 @@ class TargetCacheTests(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("cargo"), "needs cargo to build a throwaway workspace")
-class VersionBumpTests(unittest.TestCase):
-    """A release bump must not leave a second copy of the workspace in target/."""
+class SupersededOutputTests(unittest.TestCase):
+    """Output that cargo cannot use again must not stay in target/ next to its
+    replacement: that of another version, or of other dependencies."""
 
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
@@ -261,6 +262,43 @@ class VersionBumpTests(unittest.TestCase):
         # A link to nowhere: it does not exist, and writing through it fails.
         marker.symlink_to(self.target / "missing" / "marker")
         self.assertIn("cargo clean failed", self.prepare())
+
+    def test_a_new_dependency_replaces_the_outputs_of_every_crate_above_it(self) -> None:
+        # `top` uses `middle`, which gets another dependency. `app` uses neither.
+        manifest = '[package]\nname = "{0}"\nversion.workspace = true\nedition = "2021"\n[dependencies]\n{1}\n'
+        write(self.root, "crates/middle/Cargo.toml", manifest.format("middle", ""))
+        write(self.root, "crates/middle/src/lib.rs", "pub fn f() {}\n")
+        write(self.root, "crates/top/Cargo.toml", manifest.format("top", 'middle = { path = "../middle" }'))
+        write(self.root, "crates/top/src/lib.rs", "pub fn f() { middle::f() }\n#[test]\nfn t() {}\n")
+        self.build()
+        run(self.root, "add", ".")
+        run(self.root, "commit", "-qm", "two more crates")
+        with contextlib.redirect_stdout(io.StringIO()):
+            cache.record(self.target, self.root)
+        before = {crate: self.outputs(crate) for crate in ("app", "outside", "middle", "top")}
+        write(self.root, "crates/middle/Cargo.toml",
+              manifest.format("middle", 'outside = { path = "../../outside" }'))
+        subprocess.run(["cargo", "update", "--workspace", "--offline", "--quiet"],
+                       cwd=self.root, check=True, capture_output=True)
+        run(self.root, "commit", "-qam", "dependency")
+
+        self.assertIn("2 workspace crate(s) have other dependencies", self.prepare())
+
+        self.assertEqual(self.outputs("middle"), set())
+        self.assertEqual(self.outputs("top"), set())
+        self.assertEqual(self.outputs("app"), before["app"])
+        self.assertEqual(self.outputs("outside"), before["outside"])
+        self.build()
+        for crate in ("middle", "top"):
+            self.assertEqual(len(self.outputs(crate)), len(before[crate]), crate)
+
+    def test_a_lock_file_that_cannot_be_read_keeps_every_output(self) -> None:
+        before = self.outputs("app")
+        for lock in ("not a lock file [", '[[package]]\nname = "app"\n'):
+            write(self.root, "Cargo.lock", lock)
+            run(self.root, "commit", "-qam", "lock")
+            self.assertNotIn("removing", self.prepare())
+            self.assertEqual(self.outputs("app"), before)
 
     def test_a_relative_target_is_the_one_that_is_cleaned(self) -> None:
         self.bump()

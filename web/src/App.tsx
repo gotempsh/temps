@@ -82,6 +82,7 @@ import {
 } from './components/layout/AppLoadingScreen'
 import { AcmeContactEmailBanner } from './components/alerts/AcmeContactEmailBanner'
 import { AccountEmailSetupBanner } from './components/alerts/AccountEmailSetupBanner'
+import { UploadedImageNamesBanner } from './components/alerts/UploadedImageNamesBanner'
 import { ConsoleOpenBanner } from './components/alerts/ConsoleOpenBanner'
 import { EncryptionKeyBanner } from './components/alerts/EncryptionKeyBanner'
 import { UnenforcedRulesBanner } from './components/alerts/UnenforcedRulesBanner'
@@ -765,6 +766,10 @@ const FullAppRoutes = () => {
               an administrator marked; shown to administrators until then. */}
               <BannerBoundary name="AccountEmailSetupBanner">
                 <AccountEmailSetupBanner />
+              </BannerBoundary>
+              {/* What Temps changed on uploaded images after an upgrade. */}
+              <BannerBoundary name="UploadedImageNamesBanner">
+                <UploadedImageNamesBanner />
               </BannerBoundary>
               {/* A plugin's rule is set and the plugin is not running. */}
               <BannerBoundary name="UnenforcedRulesBanner">

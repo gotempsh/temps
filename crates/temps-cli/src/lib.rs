@@ -78,6 +78,8 @@ pub enum Commands {
     RestoreAdmin(commands::recovery::RestoreAdminCommand),
     /// Second-person approvals, from the host
     Approvals(commands::recovery::ApprovalsCommand),
+    /// This server's encryption key, from the host
+    EncryptionKey(commands::encryption_key::EncryptionKeyCommand),
     /// Recover console access from the host (clear the console access allowlist)
     AdminGate(AdminGateCommand),
     /// Create an API key with a specified role
@@ -373,6 +375,7 @@ pub fn dispatch_with_request_policy_gate(
         Commands::ResetAdminPassword(reset_cmd) => reset_cmd.execute(),
         Commands::RestoreAdmin(restore_cmd) => restore_cmd.execute(),
         Commands::Approvals(approvals_cmd) => approvals_cmd.execute(),
+        Commands::EncryptionKey(encryption_key_cmd) => encryption_key_cmd.execute(),
         Commands::AdminGate(admin_gate_cmd) => admin_gate_cmd.execute(),
         Commands::ApiKey(api_key_cmd) => api_key_cmd.execute(),
         Commands::Backup(backup_cmd) => backup_cmd.execute(),
@@ -1017,6 +1020,7 @@ mod command_tree_tests {
             "domain provision",
             "domain show",
             "edge",
+            "encryption-key keep",
             "firecracker install-launcher",
             "firecracker setup",
             "host-policy check",

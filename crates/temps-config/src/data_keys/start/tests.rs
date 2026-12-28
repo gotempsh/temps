@@ -124,7 +124,7 @@ async fn nothing_is_stored_until_everything_holds_or_is_accepted() {
     database
         .execute_sql(&format!(
             "INSERT INTO analytics_identity_salts (day, salt) \
-             VALUES ('2026-01-01', '{salt}'), ('2026-01-02', 'broken')"
+             VALUES ('2026-01-01', '{salt}')"
         ))
         .await
         .unwrap();
@@ -160,6 +160,12 @@ async fn nothing_is_stored_until_everything_holds_or_is_accepted() {
         StartError::DataKey(DataKeyError::InstallationKeyNotRecorded { .. })
     ));
     keys.ensure_derivation_key().await.unwrap();
+    database
+        .execute_sql(
+            "INSERT INTO analytics_identity_salts (day, salt) VALUES ('2026-01-02', 'broken')",
+        )
+        .await
+        .unwrap();
     let error = refused(start(request).await);
     assert!(
         matches!(error, StartError::OtherConnections { .. }),
