@@ -339,9 +339,16 @@ that was open is refused (D11).
 - The source is stopped in the transaction that admits the rollback, under the
   environment lock. If it cannot be stopped, the rollback does not run. If the
   rollback fails later, the source stays paused, with its reason.
-- Resuming does not undo the rollback: the digest that was rolled back is still
-  the one last attempted, so only a different image is deployed. **Deploy
+- Resuming does not undo the rollback: the digest the source asked for last is
+  still the one last attempted, so only a different image is deployed. **Deploy
   again** is the way to ask for the same one.
+- Only that one digest is remembered, as in D4. When the environment still
+  served A and B had already been asked for, a rollback keeps B. If somebody
+  then points the tag back at A, the registry has changed, and A is deployed
+  once the source runs. A list of refused images would have to be shown and
+  emptied by hand; moving the tag to a good image does the same.
+- A source that a person had paused already stays paused by that person: it gets
+  no reason, and no pause is audited, because the rollback paused nothing.
 - A `PUT` that does not send `paused` leaves the source as it is, so a client
   that changes the interval does not resume it by accident.
 - The pause is audited as `IMAGE_SOURCE_PAUSED_FOR_ROLLBACK` with no actor. It
@@ -392,8 +399,9 @@ can disagree with the deployment list.
   that was revoked is not read past on the strength of an old token for longer
   than the registry itself accepts it. A scan that reused a token starts over
   once without it when it is refused, so reuse never fails a scan. At most 512 tokens are kept.
-- Two scans of one registry host run at once, of the four that run in total, so
-  a slow registry does not hold up sources on another one.
+- Two scans of one registry host run at once, of the four that one control-plane
+  process runs in total, so a slow registry does not hold up sources on another
+  one.
 - `Retry-After` is also read as a date, the other form HTTP allows.
 
 ### D17. People are told when a source keeps failing
