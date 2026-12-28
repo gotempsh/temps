@@ -6032,6 +6032,10 @@ export type BuildSpec = {
         [key: string]: string;
     };
     platform?: string | null;
+    /**
+     * [`crate::BuildRequest::pull_base_images`] (protocol v3).
+     */
+    pull_base_images?: boolean;
     version: number;
 };
 
@@ -17577,6 +17581,61 @@ export type EnableWireguardMeshRequest = {
 };
 
 /**
+ * The encryption key this server runs with. Never the key itself.
+ */
+export type EncryptionKeyResponse = {
+    /**
+     * Whether an administrator can keep it although it does not fit. Not when
+     * another key is on record.
+     */
+    can_be_kept: boolean;
+    /**
+     * The fingerprint of the key, which keeping it asks for.
+     */
+    key: string;
+    /**
+     * Some of the places with values nobody can judge: they may not be encrypted
+     * at all, or are outside the database.
+     */
+    not_judged: Array<string>;
+    /**
+     * Whether new secrets are refused: it opens none of those people entered, or
+     * another key was put on record while this server ran.
+     */
+    refuses_secrets: boolean;
+    /**
+     * How many of the secrets it was tried on it opened.
+     */
+    secrets_opened: number;
+    /**
+     * How many it was tried on, once it did not fit. None when another key is
+     * on record.
+     */
+    secrets_tried: number;
+    /**
+     * Since when it does not fit (ISO 8601).
+     */
+    since?: string | null;
+    /**
+     * Where the key is read from: a file, or an environment variable.
+     */
+    source?: string | null;
+    /**
+     * Whether another key is on record and an operator started the server in
+     * spite of that, with `--start-with-unopened-data-keys`. What is saved is
+     * then encrypted with this key.
+     */
+    started_in_spite_of_the_record: boolean;
+    state: EncryptionKeyState;
+    /**
+     * Some of the columns with secrets it does not open.
+     */
+    unopened: Array<string>;
+};
+
+export type EncryptionKeyState = 'confirmed' | 'not_confirmed' | 'does_not_fit';
+
+/**
  * One DNS record on the wire. Mirrors `service_endpoints::Model` but
  * keeps the API stable across entity evolution. `target_ip` is a string
  * (v4 or v6 literal, or CNAME target hostname) parsed by the resolver.
@@ -26155,6 +26214,14 @@ export type JourneySession = {
      * UTM source parameter
      */
     utm_source?: string | null;
+};
+
+export type KeepEncryptionKeyRequest = {
+    /**
+     * The fingerprint of the key that was shown (`key`). Another one means that
+     * the server's key changed since.
+     */
+    key: string;
 };
 
 /**
@@ -40131,6 +40198,11 @@ export type RunView = {
 
 export type RunnerClaim = {
     identity_token: SecretString;
+    /**
+     * The newest version of [`BuildSpec`] the runner can build. One that
+     * leaves it out predates it and builds up to version 2.
+     */
+    newest_build_version?: number | null;
 };
 
 export type RunnerFailure = {
@@ -65087,6 +65159,10 @@ export type VerifyStepUpErrors = {
      */
     403: unknown;
     /**
+     * The stored second factor does not open with the server's encryption key
+     */
+    409: unknown;
+    /**
      * MFA setup required
      */
     428: unknown;
@@ -65157,6 +65233,10 @@ export type VerifyMfaChallengeErrors = {
      * Invalid MFA code
      */
     401: unknown;
+    /**
+     * The stored second factor does not open with the server's encryption key
+     */
+    409: unknown;
     /**
      * Second factor locked after repeated wrong codes
      */
@@ -65317,7 +65397,7 @@ export type RunExternalServiceBackupErrors = {
      */
     401: ProblemDetails;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or the service's worker node denies the check in its host policy (code host_policy_denied)
      */
     403: ProblemDetails;
     /**
@@ -65325,13 +65405,17 @@ export type RunExternalServiceBackupErrors = {
      */
     404: ProblemDetails;
     /**
-     * The backup would restart the database and `confirm_restart` was not true (error_code RESTART_CONFIRMATION_REQUIRED); nothing was started
+     * The backup would restart the database and `confirm_restart` was not true (error_code RESTART_CONFIRMATION_REQUIRED), or the agent of the service's worker node is too old for the check (error_code NODE_AGENT_UPDATE_REQUIRED) or rejected it, for example because it no longer accepts this server's token (error_code NODE_REJECTED_BACKUP_CHECK); nothing was started
      */
     409: ProblemDetails;
     /**
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * The backup tools could not be checked on the service's worker node (nothing was started), or the database is temporarily unavailable; retry
+     */
+    503: ProblemDetails;
 };
 
 export type RunExternalServiceBackupError = RunExternalServiceBackupErrors[keyof RunExternalServiceBackupErrors];
@@ -65363,7 +65447,7 @@ export type ExternalServiceBackupPreflightErrors = {
      */
     401: ProblemDetails;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or the service's worker node denies the check in its host policy (code host_policy_denied)
      */
     403: ProblemDetails;
     /**
@@ -65371,9 +65455,17 @@ export type ExternalServiceBackupPreflightErrors = {
      */
     404: ProblemDetails;
     /**
+     * The agent of the service's worker node is too old for the check (error_code NODE_AGENT_UPDATE_REQUIRED) or rejected it, for example because it no longer accepts this server's token (error_code NODE_REJECTED_BACKUP_CHECK); nothing was checked
+     */
+    409: ProblemDetails;
+    /**
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * The backup tools could not be checked on the service's worker node, or the database is temporarily unavailable; retry
+     */
+    503: ProblemDetails;
 };
 
 export type ExternalServiceBackupPreflightError = ExternalServiceBackupPreflightErrors[keyof ExternalServiceBackupPreflightErrors];
@@ -65861,13 +65953,17 @@ export type TestS3SourceConnectionErrors = {
      */
     401: ProblemDetails;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or the service's worker node denies the check in its host policy (code host_policy_denied)
      */
     403: ProblemDetails;
     /**
      * S3 source or service not found
      */
     404: ProblemDetails;
+    /**
+     * The agent of the service's worker node is too old for the check from the container (error_code NODE_AGENT_UPDATE_REQUIRED), or the container cannot resolve the cluster's addresses and must be recreated: the check from the container did not run
+     */
+    409: ProblemDetails;
     /**
      * Internal server error
      */
@@ -72252,7 +72348,7 @@ export type CreateServiceErrors = {
      */
     400: unknown;
     /**
-     * Service name, container, or volumes are already owned by another service or an active restore
+     * Service name, container, or volumes are already owned by another service or an active restore, or this server's encryption key does not open the stored secrets, so the service can get no TLS certificate; nothing was created
      */
     409: unknown;
     /**
@@ -73527,7 +73623,7 @@ export type AddClusterMemberErrors = {
      */
     400: unknown;
     /**
-     * Insufficient permissions or deployment-token caller
+     * Insufficient permissions, deployment-token caller, or the host policy of the worker node of one of the cluster's members denies preparing it for the new member, and no member was added
      */
     403: unknown;
     /**
@@ -73535,7 +73631,7 @@ export type AddClusterMemberErrors = {
      */
     404: unknown;
     /**
-     * The member cannot be placed as requested, or this process has no local Docker daemon
+     * The member cannot be placed as requested; this process has no local Docker daemon; or the agent of the worker node of one of the cluster's members is too old to prepare it for the new member (error_code NODE_AGENT_UPDATE_REQUIRED), and no member was added
      */
     409: unknown;
     /**
@@ -73575,7 +73671,7 @@ export type RemoveClusterMemberErrors = {
      */
     400: unknown;
     /**
-     * Insufficient permissions or deployment-token caller
+     * Insufficient permissions, deployment-token caller, or the host policy of the failover monitor's worker node denies dropping the member. No data was removed; a member that stays `removing` may already be dropped from the monitor (an earlier attempt got no answer), so remove it again
      */
     403: unknown;
     /**
@@ -73583,7 +73679,7 @@ export type RemoveClusterMemberErrors = {
      */
     404: unknown;
     /**
-     * The member is still being provisioned
+     * The member is still being provisioned; another request is already removing it; its node is reachable but the failover monitor cannot be read, so nothing was changed: bring the monitor back, then remove the member; its removal began but could not be finished (its data is kept until the failover monitor confirms dropping it), so remove it again; or the agent of the failover monitor's worker node is too old to drop it from the cluster (error_code NODE_AGENT_UPDATE_REQUIRED), in which case no data was removed, and a member that stays `removing` may already be dropped from the monitor (an earlier attempt got no answer), so remove it again
      */
     409: unknown;
     /**
@@ -73659,7 +73755,7 @@ export type PromoteClusterMemberErrors = {
      */
     400: unknown;
     /**
-     * Insufficient permissions or deployment-token caller
+     * Insufficient permissions, deployment-token caller, or the node of a member denies a step in its host policy (code host_policy_denied): the primary was not changed
      */
     403: unknown;
     /**
@@ -73667,7 +73763,7 @@ export type PromoteClusterMemberErrors = {
      */
     404: unknown;
     /**
-     * Switchover refused because the cluster is not in a state that keeps every acknowledged write (nothing changed), or it stopped part way (`detail` says whether the primary is writable), or the member's node stayed busy and ran nothing: retry
+     * Switchover refused because the cluster is not in a state that keeps every acknowledged write (nothing changed), or it stopped part way (`detail` says whether the primary is writable), or the member's node stayed busy and ran nothing: retry, or the agent of a member's node is too old for a step (error_code NODE_AGENT_UPDATE_REQUIRED): the primary was not changed
      */
     409: unknown;
     /**
@@ -75049,7 +75145,7 @@ export type UpdateServiceTlsErrors = {
      */
     404: ProblemDetails;
     /**
-     * A major upgrade is in progress, the service is still being created or starting, or the recreate guard kept its existing container so the mode was not applied
+     * A major upgrade is in progress, the service is still being created or starting, the recreate guard kept its existing container so the mode was not applied, or this server's encryption key does not open the stored secrets, so it makes no CA
      */
     409: ProblemDetails;
     /**
@@ -80474,6 +80570,10 @@ export type RegisterNodeErrors = {
      */
     400: unknown;
     /**
+     * The server's encryption key does not fit the stored secrets, or the name or an address belongs to another node or to the control plane; the node was not registered
+     */
+    409: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -80521,11 +80621,15 @@ export type AdminRemoveNodeErrors = {
      */
     401: unknown;
     /**
+     * Insufficient permissions, or the node running the failover monitor of a cluster with a member here denies dropping it in its host policy (code host_policy_denied); the node was not removed
+     */
+    403: unknown;
+    /**
      * Node not found
      */
     404: unknown;
     /**
-     * Node still has active containers, live sandboxes, or containers Temps could not confirm were removed (retry with force=true only if the host is gone), or it is the only target node of an environment's placement (`placements` names them; change their target nodes first). For a node the control plane cannot reach that live deployments still serve from, `force_removes_serving` is set and `serving_environments` names them: force=true removes it anyway (ADR 057)
+     * Node still has active containers, live sandboxes, or containers Temps could not confirm were removed (retry with force=true only if the host is gone), or it is the only target node of an environment's placement (`placements` names them; change their target nodes first). With force=true on a node that is gone: a cluster member on it was kept (its failover monitor has not confirmed it is dropped, or the cluster would lose its quorum), or the agent of the node running that monitor is too old to drop it (error_code NODE_AGENT_UPDATE_REQUIRED); `retired_members` lists those already retired. For a node the control plane cannot reach that live deployments still serve from, `force_removes_serving` is set and `serving_environments` names them: force=true removes it anyway (ADR 057)
      */
     409: unknown;
     /**
@@ -90182,7 +90286,11 @@ export type RevealGroupEnvVarErrors = {
      */
     404: unknown;
     /**
-     * The value could not be decrypted, or the reveal could not be audit-logged
+     * The stored value does not open with the server's encryption key
+     */
+    409: unknown;
+    /**
+     * The reveal could not be audit-logged
      */
     500: unknown;
 };
@@ -100460,6 +100568,10 @@ export type GetEnvironmentVariablesErrors = {
      */
     404: unknown;
     /**
+     * A stored value does not open with the server's encryption key
+     */
+    409: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -100533,6 +100645,10 @@ export type GetResolvedEnvironmentVariablesErrors = {
      */
     404: unknown;
     /**
+     * A stored value does not open with the server's encryption key
+     */
+    409: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -100586,7 +100702,7 @@ export type GetResolvedEnvironmentVariableValueErrors = {
      */
     404: unknown;
     /**
-     * Environment variable key is ambiguous
+     * Environment variable key is ambiguous, or its stored value does not open with the server's encryption key
      */
     409: unknown;
     /**
@@ -100634,6 +100750,10 @@ export type GetEnvironmentVariableValuesErrors = {
      * Project not found
      */
     404: unknown;
+    /**
+     * A stored value does not open with the server's encryption key
+     */
+    409: unknown;
     /**
      * Internal server error, or the reveal could not be audited
      */
@@ -100773,7 +100893,7 @@ export type GetEnvironmentVariableValueErrors = {
      */
     404: unknown;
     /**
-     * Environment variable key is ambiguous
+     * Environment variable key is ambiguous, or its stored value does not open with the server's encryption key
      */
     409: unknown;
     /**
@@ -100857,6 +100977,10 @@ export type GetEnvironmentVariableErrors = {
      */
     404: unknown;
     /**
+     * A stored value does not open with the server's encryption key
+     */
+    409: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -100896,6 +101020,10 @@ export type UpdateEnvironmentVariableErrors = {
      * Project or variable not found
      */
     404: unknown;
+    /**
+     * The key is already used in the same scope, or the stored plain value cannot become a secret while the server's encryption key is not confirmed
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -113445,6 +113573,10 @@ export type RevealMcpConfigErrors = {
      */
     404: unknown;
     /**
+     * The stored value does not open with the server's encryption key
+     */
+    409: unknown;
+    /**
      * Configuration read or audit failed
      */
     500: unknown;
@@ -121269,6 +121401,76 @@ export type GetDiskStatusResponses = {
 
 export type GetDiskStatusResponse = GetDiskStatusResponses[keyof GetDiskStatusResponses];
 
+export type GetEncryptionKeyData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/settings/encryption-key';
+};
+
+export type GetEncryptionKeyErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * It could not be read
+     */
+    500: unknown;
+};
+
+export type GetEncryptionKeyResponses = {
+    /**
+     * What is known about the encryption key
+     */
+    200: EncryptionKeyResponse;
+};
+
+export type GetEncryptionKeyResponse = GetEncryptionKeyResponses[keyof GetEncryptionKeyResponses];
+
+export type KeepEncryptionKeyData = {
+    body: KeepEncryptionKeyRequest;
+    path?: never;
+    query?: never;
+    url: '/settings/encryption-key/keep';
+};
+
+export type KeepEncryptionKeyErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Not an instance administrator, or an API key or token instead of a person
+     */
+    403: unknown;
+    /**
+     * The server runs with another key than the one named, a key is on record already, or this one is not in doubt; nothing was changed
+     */
+    409: unknown;
+    /**
+     * A recent second factor is needed
+     */
+    428: unknown;
+    /**
+     * The key could not be recorded; nothing was changed
+     */
+    500: unknown;
+};
+
+export type KeepEncryptionKeyResponses = {
+    /**
+     * The key is on record
+     */
+    200: EncryptionKeyResponse;
+};
+
+export type KeepEncryptionKeyResponse = KeepEncryptionKeyResponses[keyof KeepEncryptionKeyResponses];
+
 export type ListEnrollmentTokensData = {
     body?: never;
     path?: never;
@@ -121316,6 +121518,10 @@ export type MintEnrollmentTokenErrors = {
      * Insufficient permissions
      */
     403: unknown;
+    /**
+     * The server's encryption key does not fit the stored secrets, or the settings change it needs was refused; no token was created
+     */
+    409: unknown;
     /**
      * This installation asks for the second factor before a machine can be let in; nothing was created
      */
@@ -121422,6 +121628,10 @@ export type GenerateJoinTokenErrors = {
      * Insufficient permissions
      */
     403: unknown;
+    /**
+     * The server's encryption key does not fit the stored secrets, or the settings change it needs was refused; no token was created
+     */
+    409: unknown;
     /**
      * This installation asks for the second factor before a machine can be let in; nothing was created
      */
@@ -121682,6 +121892,10 @@ export type RevealGlobalMcpConfigErrors = {
      * MCP server or field not found
      */
     404: unknown;
+    /**
+     * The stored value does not open with the server's encryption key
+     */
+    409: unknown;
     /**
      * Configuration read or audit failed
      */

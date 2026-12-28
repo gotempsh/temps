@@ -17,15 +17,13 @@
 //! does a container keep the configured endpoint: there it is loopback,
 //! which the container's endpoint resolution points at the host.
 
+use super::service_operation::service_operation_command;
 use crate::externalsvc::exec_util::run_exec;
-use crate::externalsvc::tcp_probe::{
-    connect_probe_script, endpoint_host_port, probe_env, ConnectProbe, CONNECT_PROBE_TIMEOUT_SECS,
-};
-use crate::remote_service_client::RemoteExecParams;
+use crate::externalsvc::tcp_probe::{endpoint_host_port, ConnectProbe, CONNECT_PROBE_TIMEOUT_SECS};
 use crate::services::*;
-use std::collections::HashMap;
 use std::time::Duration;
 use temps_entities::{external_services, nodes, s3_sources};
+use temps_service_protocol::ServiceOperation;
 use tracing::{info, warn};
 
 /// Service types that can back an S3 source.
@@ -609,39 +607,31 @@ impl ExternalServiceManager {
                 reason: format!("the endpoint '{endpoint}' cannot be parsed"),
             }
         })?;
-        let script = connect_probe_script(CONNECT_PROBE_TIMEOUT_SECS);
-        let command = vec!["sh".to_string(), "-c".to_string(), script];
-        let env = probe_env(&host, port);
+        let operation = ServiceOperation::CheckS3Reach {
+            host: host.clone(),
+            port,
+        };
         let (exit_code, output) = match node_id {
             Some(node_id) => {
-                let environment: HashMap<String, String> = env
-                    .iter()
-                    .filter_map(|line| line.split_once('='))
-                    .map(|(key, value)| (key.to_string(), value.to_string()))
-                    .collect();
-                let result = self
-                    .get_remote_client(node_id)
-                    .await?
-                    .exec_in_service(RemoteExecParams {
-                        container_name: container.clone(),
-                        command,
-                        environment,
-                        user: None,
-                        detach: false,
-                    })
+                let (exit_code, stdout, stderr) = self
+                    .run_service_operation(Some(node_id), &container, &operation)
                     .await?;
-                (
-                    result.exit_code,
-                    format!("{}{}", result.stdout, result.stderr),
-                )
+                (exit_code, format!("{stdout}{stderr}"))
             }
             None => {
                 let docker = self.require_docker()?;
+                let built = service_operation_command(&operation).map_err(|source| {
+                    ExternalServiceError::InvalidServiceOperation {
+                        container: container.clone(),
+                        source,
+                    }
+                })?;
+                let environment = built.environment_lines();
                 let result = run_exec(
                     &docker,
                     &container,
-                    command,
-                    Some(env),
+                    built.command,
+                    Some(environment),
                     Duration::from_secs(CONNECT_PROBE_TIMEOUT_SECS + 15),
                 )
                 .await

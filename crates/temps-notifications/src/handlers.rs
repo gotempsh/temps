@@ -325,6 +325,7 @@ async fn run_to_completion<T: Send + 'static>(
     id: i32,
     work: impl std::future::Future<Output = Result<T, Problem>> + Send + 'static,
 ) -> Result<T, Problem> {
+    let work = temps_core::saves::note_for_caller(work);
     tokio::spawn(work).await.map_err(|join_error| {
         error!(id, operation, error = %join_error, "Notification channel change did not complete");
         ErrorBuilder::new(StatusCode::INTERNAL_SERVER_ERROR)

@@ -28,6 +28,14 @@ pub enum ClusterCaError {
          encryption keys: {reason}"
     )]
     Unreadable { reason: String },
+    /// There is none yet, and this server's key does not fit the stored
+    /// secrets. A CA made with it could not be read once the right one is back.
+    #[error(
+        "No cluster CA was made, because it is not clear that this server runs with the right \
+         encryption key. Put the original encryption_key file back and restart, or keep this one \
+         as the notice in the console says"
+    )]
+    KeyDoubted,
 }
 
 fn unreadable(error: &dyn std::fmt::Display) -> ClusterCaError {
@@ -74,6 +82,12 @@ pub async fn ensure_cluster_ca(
             .into());
         }
         (None, None) => {}
+    }
+    if config_service
+        .encryption_key_is_doubted(encryption_service)
+        .await?
+    {
+        return Err(ClusterCaError::KeyDoubted);
     }
 
     let generated = temps_core::node_pki::generate_cluster_ca()

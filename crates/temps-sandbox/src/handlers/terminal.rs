@@ -1041,6 +1041,7 @@ fn attach_failure_problem(
         | AgentError::AgentReportUnfinished { .. }
         | AgentError::GitError { .. }
         | AgentError::EncryptionError { .. }
+        | AgentError::StoredValueUnreadable { .. }
         | AgentError::SecretNotFound { .. }
         | AgentError::SkillDefinitionNotFound { .. }
         | AgentError::McpDefinitionNotFound { .. }

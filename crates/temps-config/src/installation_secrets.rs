@@ -161,6 +161,16 @@ pub enum SecretSource {
     DataDir { path: PathBuf },
 }
 
+impl SecretSource {
+    /// The file or the environment variable, for people.
+    pub fn location(&self) -> String {
+        match self {
+            Self::Environment { variable } => (*variable).to_string(),
+            Self::InjectedFile { path, .. } | Self::DataDir { path } => path.display().to_string(),
+        }
+    }
+}
+
 /// An installation secret as `temps serve` would load it, found without
 /// creating anything. The value never appears in `Debug`.
 #[derive(Clone, PartialEq, Eq)]

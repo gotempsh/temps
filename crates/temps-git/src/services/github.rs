@@ -615,7 +615,7 @@ impl GithubAppService {
 
         // Update the connection with the new token
         self.git_provider_manager
-            .update_connection_tokens(&connection, access.token.clone(), None, Some(expires_at))
+            .store_installation_token(&connection, access.token.clone(), expires_at)
             .await
             .map_err(|e| {
                 GithubAppServiceError::Other(format!("Failed to update connection tokens: {}", e))

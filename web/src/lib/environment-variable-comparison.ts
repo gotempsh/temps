@@ -95,7 +95,10 @@ export function setEnvironmentSelection(
   return [...selectedIds, ...ids.filter((id) => !selectedIds.includes(id))]
 }
 
-/** Explicit bindings plus inherited preview variables determine applicability. */
+/**
+ * Explicit bindings, inherited preview variables, and project-wide variables
+ * (bound to no environment), which previews receive only when they opt in.
+ */
 export function variableAppliesToEnvironment(
   variable: Pick<
     EnvironmentVariableResponse,
@@ -106,7 +109,56 @@ export function variableAppliesToEnvironment(
   return (
     !environment ||
     variable.environments.some((entry) => entry.id === environment.id) ||
-    Boolean(environment.is_preview && variable.include_in_preview)
+    (environment.is_preview
+      ? Boolean(variable.include_in_preview)
+      : variable.environments.length === 0)
+  )
+}
+
+/**
+ * The variables a deployment in `environment` receives: one per key, where a
+ * binding to that environment overrides an inherited or project-wide value.
+ * Mirrors `select_effective_environment_variables` in the deployment resolver.
+ */
+function receivedVariables(
+  variables: EnvironmentVariableResponse[],
+  environment: EnvironmentResponse
+) {
+  const isBound = (variable: EnvironmentVariableResponse) =>
+    variable.environments.some((entry) => entry.id === environment.id)
+  const received = new Map<string, EnvironmentVariableResponse>()
+  for (const variable of variables) {
+    if (!variableAppliesToEnvironment(variable, environment)) continue
+    const current = received.get(variable.key)
+    const wins =
+      !current ||
+      (isBound(variable) === isBound(current)
+        ? variable.id > current.id
+        : isBound(variable))
+    if (wins) received.set(variable.key, variable)
+  }
+  return [...received.values()]
+}
+
+/**
+ * The variables to list for `selected`: those it receives, plus those no
+ * environment receives (bound only to deleted ones, say), which would
+ * otherwise be out of reach.
+ */
+export function variablesToList(
+  variables: EnvironmentVariableResponse[],
+  environments: EnvironmentResponse[],
+  selected: EnvironmentResponse | undefined
+) {
+  if (!selected) return variables
+  const here = new Set(receivedVariables(variables, selected))
+  const anywhere = new Set(
+    environments.flatMap((environment) =>
+      receivedVariables(variables, environment)
+    )
+  )
+  return variables.filter(
+    (variable) => here.has(variable) || !anywhere.has(variable)
   )
 }
 

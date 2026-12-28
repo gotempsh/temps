@@ -2754,7 +2754,7 @@ pub async fn update_git_settings(
     // On a task of its own: the save commits before its webhooks move at the
     // provider, and a client that disconnects in between must not leave the
     // project without one, or the change without its audit entry.
-    let saved = tokio::spawn(async move {
+    let saved = tokio::spawn(temps_core::saves::note_for_caller(async move {
         let updated_project = state
             .project_service
             .update_git_settings_checked(
@@ -2816,7 +2816,7 @@ pub async fn update_git_settings(
             // Continue with the operation even if audit logging fails
         }
         Ok::<_, Problem>(updated_project)
-    });
+    }));
     let updated_project = saved.await.map_err(|error| {
         temps_core::error_builder::internal_server_error()
             .title("Saving Git Settings Did Not Complete")

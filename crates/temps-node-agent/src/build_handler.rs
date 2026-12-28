@@ -440,6 +440,7 @@ async fn receive_build(
         })
     });
     let request = BuildRequest {
+        pull_base_images: spec.pull_base_images,
         // Validated with the spec: `sh.temps.image.*` ownership labels only.
         labels: spec.labels.into_iter().collect(),
         registry_credentials: Default::default(),
@@ -1333,6 +1334,7 @@ mod tests {
             &remote,
             BuildRequestWithCallback {
                 request: BuildRequest {
+                    pull_base_images: false,
                     // An ownership label travels; a label outside the image
                     // namespace is dropped by the control plane.
                     labels: std::collections::HashMap::from([
@@ -1582,6 +1584,7 @@ mod tests {
         })
         .with_build_limits_version(19);
         let request = || BuildRequest {
+            pull_base_images: false,
             labels: Default::default(),
             registry_credentials: Default::default(),
             build_secrets: Default::default(),
@@ -1944,6 +1947,7 @@ mod tests {
                 std::fs::write(source.path().join("Dockerfile"), "FROM scratch\nWORKDIR /srv\nCOPY public /srv/public\nEXPOSE 8080\nENV PUBLIC_MARKER=fixture-value\nUSER 10001\nENTRYPOINT [\"/app\"]\n").unwrap();
                 let remote = temps_deployer::remote::RemoteNodeDeployer::new(format!("http://{address}"), "node-token".into(), "real-worker".into()).unwrap();
                 let result = remote.build_image(BuildRequest {
+                    pull_base_images: false,
                     labels: Default::default(),
                     registry_credentials: Default::default(),
                     build_secrets: Default::default(),

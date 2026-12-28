@@ -184,6 +184,7 @@ where
     T: Send + 'static,
     F: std::future::Future<Output = Result<T, Problem>> + Send + 'static,
 {
+    let work = temps_core::saves::note_for_caller(work);
     let task = tokio::spawn(async move {
         let result = work.await;
         // Logged here: once the client is gone, nobody else sees a failure.

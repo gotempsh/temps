@@ -184,6 +184,7 @@ pub async fn logout(
         (status = 204, description = "MFA verification successful"),
         (status = 401, description = "Invalid MFA code"),
         (status = 400, description = "Invalid request"),
+        (status = 409, description = "The stored second factor does not open with the server's encryption key"),
         (status = 429, description = "Second factor locked after repeated wrong codes"),
         (status = 500, description = "Internal server error")
     ),
@@ -431,6 +432,10 @@ pub async fn verify_mfa_challenge(
                 .with_title("Session Creation Failed")
                 .with_detail("Could not create session. Please try logging in again."))
         }
+        Err(error @ crate::auth_service::MfaChallengeError::SecretUnreadable { .. }) => {
+            error!(%error, "A sign-in cannot be completed");
+            Err(second_factor_unreadable())
+        }
         Err(error) => {
             error!("MFA verification infrastructure failed: {}", error);
             Err(problem_new(StatusCode::INTERNAL_SERVER_ERROR)
@@ -438,6 +443,22 @@ pub async fn verify_mfa_challenge(
                 .with_detail("MFA verification could not be completed. Please try again."))
         }
     }
+}
+
+/// No code helps. The key can be the wrong one, so this names the command that
+/// needs no second factor.
+pub(crate) fn second_factor_unreadable() -> Problem {
+    temps_core::error_builder::ErrorBuilder::new(StatusCode::CONFLICT)
+        .type_("https://temps.sh/probs/second-factor-unreadable")
+        .title("Second Factor Unreadable")
+        .detail(
+            "Your stored second factor does not open with this server's encryption key, so no code \
+             can be checked. Put the original encryption_key file back. If it is lost, run \
+             these on the server: `temps encryption-key keep`, then `temps reset-admin-password \
+             --clear-mfa`",
+        )
+        .value("error_code", "SECOND_FACTOR_UNREADABLE")
+        .build()
 }
 
 #[utoipa::path(
@@ -449,6 +470,7 @@ pub async fn verify_mfa_challenge(
         (status = 400, description = "Verification code is empty"),
         (status = 401, description = "Invalid code or expired session"),
         (status = 403, description = "Browser session required"),
+        (status = 409, description = "The stored second factor does not open with the server's encryption key"),
         (status = 429, description = "Too many verification attempts"),
         (status = 428, description = "MFA setup required"),
         (status = 500, description = "Verification infrastructure failed")
@@ -517,6 +539,7 @@ pub async fn verify_step_up(
         Err(crate::StepUpError::LockedOut { .. }) => (false, Some("locked_out")),
         Err(crate::StepUpError::UserNotFound { .. }) => (false, Some("user_not_found")),
         Err(crate::StepUpError::SessionNotFound { .. }) => (false, Some("session_not_found")),
+        Err(crate::StepUpError::SecretUnreadable { .. }) => (false, Some("secret_unreadable")),
         Err(crate::StepUpError::Verification { .. }) => (false, Some("verification_failed")),
         Err(crate::StepUpError::Database { .. }) => (false, Some("database_failed")),
     };
@@ -558,6 +581,10 @@ pub async fn verify_step_up(
                 .detail("The authenticated browser session is no longer active")
                 .value("error_code", "STEP_UP_SESSION_EXPIRED")
                 .build())
+        }
+        Err(crate::StepUpError::SecretUnreadable { user_id, reason }) => {
+            warn!(user_id, %reason, "The stored second factor cannot be read");
+            Err(second_factor_unreadable())
         }
         Err(crate::StepUpError::Verification { user_id, reason }) => {
             error!(user_id, %reason, "Sensitive-action MFA verification failed");
@@ -5782,6 +5809,49 @@ mod tests {
                 StatusCode::UNAUTHORIZED,
                 "a recovery code is single use: {body}"
             );
+        }
+
+        /// The server runs with another key file than the one the secret was
+        /// sealed with: neither code can be right, and the answer says what helps.
+        #[tokio::test]
+        async fn a_sign_in_says_when_the_second_factor_does_not_open() {
+            let Some(test_db) = test_db().await else {
+                return;
+            };
+            let db = test_db.db.clone();
+            let state = auth_state(db.clone());
+            let app = router(state.clone(), db.clone());
+            let (user, secret) = mfa_user(&db, true, &["482915"]).await;
+            let original = temps_core::EncryptionService::new(&"9".repeat(64)).unwrap();
+            users::ActiveModel {
+                id: Set(user.id),
+                mfa_secret: Set(Some(format!(
+                    "{}{}",
+                    crate::mfa_guard::MFA_SECRET_ENCRYPTED_PREFIX,
+                    original.encrypt_string(&secret).unwrap()
+                ))),
+                ..Default::default()
+            }
+            .update(db.as_ref())
+            .await
+            .unwrap();
+
+            for code in [code_at(&secret, Utc::now()), "482915".to_string()] {
+                let challenge = mfa_challenge_cookie(&state, user.id).await;
+                let (status, body) = send(
+                    &app,
+                    "POST",
+                    "/auth/verify-mfa",
+                    Some(("cookie", &challenge)),
+                    Some(serde_json::json!({ "code": code })),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CONFLICT, "{body}");
+                let body = body.to_string();
+                for command in ["temps encryption-key keep", "--clear-mfa"] {
+                    assert!(body.contains(command), "{command}: {body}");
+                }
+            }
         }
 
         #[tokio::test]

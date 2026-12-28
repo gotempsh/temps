@@ -40,7 +40,12 @@ backup → cloud protocol, not the reverse).
    database connection and `BackupService`) as the implementation; the Cloud
    plugin looks it up optionally in `initialize_plugin_services`, after every
    plugin has registered. Same shape as `CloudTelemetryActivationTrigger`
-   (ADR-042).
+   (ADR-042). A fourth method, `renew_archive_keys_for_source`, runs after
+   each renewal of the managed key: continuous WAL archiving uses the copy a
+   base backup left in `walg.env`, so the backup plugin swaps the key there
+   for every database on this server that archives to the managed bucket,
+   the control-plane one included. Databases on worker nodes have their own
+   key and refresh (ADR-102).
 
 2. **The default schedule is an ordinary schedule.** Name "Temps Cloud
    nightly", six-field cron `0 0 2 * * *`, full backup of every service plus

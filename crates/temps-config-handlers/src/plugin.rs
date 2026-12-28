@@ -13,7 +13,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use temps_core::plugin::{
-    PluginContext, PluginError, PluginRoutes, ServiceRegistrationContext, TempsPlugin,
+    MiddlewareCondition, MiddlewarePriority, PluginContext, PluginError,
+    PluginMiddlewareCollection, PluginRoutes, ServiceRegistrationContext, TempsPlugin,
 };
 use temps_core::{WorkloadSourceGate, WorkloadSources};
 use utoipa::{openapi::OpenApi, OpenApi as OpenApiTrait};
@@ -150,6 +151,10 @@ impl TempsPlugin for ConfigPlugin {
                              (POST /api/settings/cluster-ca/rotate) and enroll the nodes again"
                         );
                     }
+                    // Made at the first start with the right key.
+                    Err(error @ temps_config::cluster_ca::ClusterCaError::KeyDoubted) => {
+                        tracing::error!(%error, "Nodes cannot be enrolled until there is one");
+                    }
                     Err(error) => {
                         return Err(PluginError::PluginRegistrationFailed {
                             plugin_name: self.name().to_string(),
@@ -232,6 +237,23 @@ impl TempsPlugin for ConfigPlugin {
             audit_service: audit_service.clone(),
         });
 
+        // The standalone proxy's plugin context has no data keys.
+        let data_keys = context.get_service::<temps_config::data_keys::DataKeys>();
+        let encryption_key_state = Arc::new(crate::encryption_key::EncryptionKeyHandlerState {
+            config_service: config_service.clone(),
+            encryption_service: encryption_service.clone(),
+            data_keys: data_keys.clone(),
+        });
+        let keep_encryption_key_state = data_keys.map(|data_keys| {
+            Arc::new(crate::encryption_key::keep::KeepEncryptionKeyState {
+                config_service: config_service.clone(),
+                encryption_service: encryption_service.clone(),
+                data_keys,
+                sensitive_action_authorizer: sensitive_action_authorizer.clone(),
+                audit_service: context.require_service::<temps_audit::AuditService>(),
+            })
+        });
+
         // Create SettingsState
         let settings_state = Arc::new(SettingsState {
             config_service,
@@ -258,10 +280,44 @@ impl TempsPlugin for ConfigPlugin {
             )
             .merge(crate::outbound::configure_outbound_routes().with_state(outbound_state))
             .merge(
+                crate::encryption_key::configure_encryption_key_routes()
+                    .with_state(encryption_key_state),
+            )
+            .merge(
                 crate::plugin_rules::configure_plugin_rules_routes().with_state(plugin_rules_state),
             );
 
+        let routes = match keep_encryption_key_state {
+            Some(state) => routes.merge(
+                crate::encryption_key::keep::configure_keep_encryption_key_routes()
+                    .with_state(state),
+            ),
+            None => routes,
+        };
+
         Some(PluginRoutes::new(routes))
+    }
+
+    fn configure_middleware(&self, context: &PluginContext) -> Option<PluginMiddlewareCollection> {
+        // The standalone proxy's plugin context has none.
+        let data_keys = context.get_service::<temps_config::data_keys::DataKeys>()?;
+        let mut middleware = PluginMiddlewareCollection::new();
+        middleware.add_middleware(
+            "refused_saves",
+            self.name(),
+            MiddlewarePriority::Business,
+            MiddlewareCondition::Always,
+            move |request, next| {
+                let data_keys = data_keys.clone();
+                Box::pin(async move {
+                    Ok(crate::encryption_key::refused_saves::explain_refused_saves(
+                        data_keys, request, next,
+                    )
+                    .await)
+                })
+            },
+        );
+        Some(middleware)
     }
 
     fn openapi_schema(&self) -> Option<OpenApi> {
@@ -269,6 +325,7 @@ impl TempsPlugin for ConfigPlugin {
         doc.merge(crate::onboarding::OnboardingApiDoc::openapi());
         doc.merge(crate::private_ingress::PrivateIngressApiDoc::openapi());
         doc.merge(crate::outbound::OutboundApiDoc::openapi());
+        doc.merge(crate::encryption_key::EncryptionKeyApiDoc::openapi());
         doc.merge(crate::plugin_rules::PluginRulesApiDoc::openapi());
         Some(doc)
     }
@@ -355,6 +412,7 @@ mod tests {
         expected.merge(crate::private_ingress::PrivateIngressApiDoc::openapi());
         expected.merge(crate::outbound::OutboundApiDoc::openapi());
         expected.merge(crate::plugin_rules::PluginRulesApiDoc::openapi());
+        expected.merge(crate::encryption_key::EncryptionKeyApiDoc::openapi());
         assert_eq!(
             schema.paths.paths.keys().collect::<Vec<_>>(),
             expected.paths.paths.keys().collect::<Vec<_>>()
@@ -371,6 +429,7 @@ mod tests {
             .paths
             .paths
             .contains_key("/settings/unenforced-rules"));
+        assert!(schema.paths.paths.contains_key("/settings/encryption-key"));
         assert!(schema
             .paths
             .paths
@@ -463,10 +522,13 @@ mod tests {
             updated_at: chrono::Utc::now(),
         };
         let db = MockDatabase::new(DatabaseBackend::Postgres)
-            // `ensure_cluster_ca` first reads settings, then locks and reads
-            // the singleton row inside the initialization transaction. The
-            // final result lets the assertion read what startup persisted.
+            // `ensure_cluster_ca` first reads settings, then asks whether the
+            // encryption key is recorded or doubted, then locks and reads the
+            // singleton row inside the initialization transaction. The final
+            // result lets the assertion read what startup persisted.
             .append_query_results([
+                Vec::<temps_entities::settings::Model>::new(),
+                Vec::<temps_entities::settings::Model>::new(),
                 Vec::<temps_entities::settings::Model>::new(),
                 Vec::<temps_entities::settings::Model>::new(),
                 vec![initialized_row.clone()],

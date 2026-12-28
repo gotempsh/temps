@@ -316,6 +316,7 @@ fn provider_err(e: AgentError) -> ApiError {
         | AgentError::AgentReportUnfinished { .. }
         | AgentError::GitError { .. }
         | AgentError::EncryptionError { .. }
+        | AgentError::StoredValueUnreadable { .. }
         | AgentError::SecretNotFound { .. }
         | AgentError::SkillDefinitionNotFound { .. }
         | AgentError::McpDefinitionNotFound { .. }
