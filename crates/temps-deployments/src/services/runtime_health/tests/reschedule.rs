@@ -451,12 +451,12 @@ async fn a_long_sleep_is_not_lost_monitoring_when_the_node_answers(
         seconds_pass(service, 110).await;
         round(service).await;
         assert_eq!(lost_monitoring(service).await, fired(&[]));
+        let samples = count(service, "runtime_health_samples").await;
+        host.run_due().await;
+        round(service).await;
+        assert_eq!(count(service, "runtime_health_samples").await, samples + 1);
+        assert_eq!(lost_monitoring(service).await, fired(&[]));
     }
-    let samples = count(service, "runtime_health_samples").await;
-    host.run_due().await;
-    round(service).await;
-    assert_eq!(count(service, "runtime_health_samples").await, samples + 1);
-    assert_eq!(lost_monitoring(service).await, fired(&[]));
     Ok(())
 }
 
@@ -529,6 +529,116 @@ async fn silence_since_the_deployment_counts_after_a_wake_up(
     Ok(())
 }
 
+/// Monitoring had been lost for ten seconds when the environment went to sleep,
+/// and the node is not reached until its lease has ended. That time asleep is
+/// not lost monitoring. The node may have refused a grant before, which takes
+/// its right to report and leaves the lease.
+#[tokio::test]
+async fn time_asleep_under_a_running_lease_does_not_count_after_a_wake_up(
+) -> Result<(), Box<dyn std::error::Error>> {
+    for loss in [
+        "reason='runtime_unavailable'",
+        "reason='authorization_failed',execution_owner=NULL",
+    ] {
+        let Some(mut monitored) = monitored().await? else {
+            return Ok(());
+        };
+        monitored.go_on.send(())?;
+        let service = &mut monitored.service;
+        service.db.execute_unprepared(&format!("UPDATE runtime_health_assignments SET state='unknown',unknown_since=clock_timestamp()-interval '10 seconds',{loss}")).await?;
+        disconnect(service);
+        set_sleeping(service, true).await;
+        service.reconcile().await?;
+        assert!(!schedule(service).await.parked);
+        for _ in 0..2 {
+            seconds_pass(service, 70).await;
+            round(service).await;
+        }
+        assert!(schedule(service).await.parked);
+
+        wake(service).await;
+        seconds_pass(service, 100).await;
+        round(service).await;
+        assert_eq!(lost_monitoring(service).await, fired(&[]), "{loss}");
+        seconds_pass(service, 15).await;
+        round(service).await;
+        assert_eq!(lost_monitoring(service).await, fired(&["fire_lost"]));
+    }
+    Ok(())
+}
+
+/// A node that hangs: its round is cut off after the lease was recorded and
+/// before the node accepted it.
+#[tokio::test]
+async fn a_lease_the_node_never_accepted_does_not_hide_its_silence(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(mut monitored) = monitored().await? else {
+        return Ok(());
+    };
+    monitored.go_on.send(())?;
+    let service = &mut monitored.service;
+    disconnect(service);
+    for (awake, events) in [(70, vec![]), (50, vec![]), (70, vec!["fire_lost"])] {
+        set_sleeping(service, true).await;
+        service.reconcile().await?;
+        ten_minutes_pass(service).await;
+        round(service).await;
+        assert!(schedule(service).await.parked);
+        wake(service).await;
+        service.db.execute(sql("UPDATE runtime_health_assignments SET execution_owner='{}',session=$1,lease_until=clock_timestamp()+interval '2 minutes'",vec![Uuid::new_v4().into()])).await?;
+        seconds_pass(service, awake).await;
+        round(service).await;
+        assert_eq!(lost_monitoring(service).await, fired(&events));
+    }
+    Ok(())
+}
+
+/// Accepts no container.
+struct Refusing;
+
+#[async_trait::async_trait]
+impl RuntimeInspector for Refusing {
+    fn claim(&self, _assignment: &Assignment) -> Result<Box<dyn ProbePermit>, InspectFailure> {
+        Err(InspectFailure::Unauthorized)
+    }
+    async fn inspect(&self, _assignment: &Assignment) -> Result<RuntimeSnapshot, InspectFailure> {
+        Err(InspectFailure::Unauthorized)
+    }
+}
+
+/// The node answers, and refuses every grant. That was reported before the
+/// sleep and is again, 60 seconds after the wake-up.
+#[tokio::test]
+async fn a_node_that_refuses_every_grant_is_reported_again_after_a_wake_up(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some((_database, service)) = saved().await? else {
+        return Ok(());
+    };
+    let directory = tempfile::tempdir()?;
+    let host = Arc::new(ProbeHost::open(
+        ExecutionOwner::Embedded(Uuid::new_v4()),
+        directory.path().join("journal"),
+        Arc::new(Refusing),
+    )?);
+    assert!(service.embedded.set(host).is_ok());
+    round(&service).await;
+    seconds_pass(&service, 125).await;
+    round(&service).await;
+    assert_eq!(lost_monitoring(&service).await, fired(&["fire_lost"]));
+
+    sleep_long(&service).await;
+    wake(&service).await;
+    seconds_pass(&service, 50).await;
+    round(&service).await;
+    let resolved = fired(&["fire_lost", "resolve_lost"]);
+    assert_eq!(lost_monitoring(&service).await, resolved);
+    seconds_pass(&service, 15).await;
+    round(&service).await;
+    let again = fired(&["fire_lost", "resolve_lost", "fire_lost"]);
+    assert_eq!(lost_monitoring(&service).await, again);
+    Ok(())
+}
+
 /// The outage was reported before the sleep, which resolves the alarm. The
 /// wake-up does not fire it again before the node had a chance to answer.
 #[tokio::test]
@@ -553,6 +663,8 @@ async fn a_node_that_answers_again_after_the_sleep_is_not_reported_as_lost(
     round(service).await;
     assert_eq!(lost_monitoring(service).await, resolved);
     assert!(service.embedded.set(monitored.host.clone()).is_ok());
+    round(service).await;
+    monitored.host.run_due().await;
     round(service).await;
     assert!(schedule(service).await.leased);
     seconds_pass(service, 80).await;
