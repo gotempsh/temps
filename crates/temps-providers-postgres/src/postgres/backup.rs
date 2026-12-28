@@ -380,14 +380,14 @@ fn dump_key(subpath: &str, started: chrono::DateTime<chrono::Utc>, attempt: uuid
 
 /// Where a [`pg_dumpall_container`] connects, and with what.
 pub(super) struct PgDumpallSidecar<'a> {
-    image: &'a str,
+    pub(super) image: &'a str,
     /// Docker network shared with the database container.
-    network: &'a str,
-    host: &'a str,
-    port: &'a str,
-    username: &'a str,
-    password: &'a str,
-    database: &'a str,
+    pub(super) network: &'a str,
+    pub(super) host: &'a str,
+    pub(super) port: &'a str,
+    pub(super) username: &'a str,
+    pub(super) password: &'a str,
+    pub(super) database: &'a str,
 }
 
 /// Why a pg_dumpall full backup of a PostgreSQL service failed. Every
@@ -419,7 +419,9 @@ pub(super) enum PgDumpallBackupError {
 }
 
 /// The sidecar that writes `pg_dumpall | gzip` to its standard output.
-fn pg_dumpall_container(spec: &PgDumpallSidecar<'_>) -> bollard::models::ContainerCreateBody {
+pub(super) fn pg_dumpall_container(
+    spec: &PgDumpallSidecar<'_>,
+) -> bollard::models::ContainerCreateBody {
     // pg_dumpall dumps the entire cluster (all DBs, roles, tablespaces);
     // `--database` is just the bootstrap connection target.
     let connection = format!(
