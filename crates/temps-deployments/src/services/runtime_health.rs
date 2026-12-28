@@ -544,22 +544,20 @@ impl RuntimeHealthService {
     /// Silence from before that did not end counts for up to 60 of the 120
     /// seconds, or a node that stays silent would never be noticed in an
     /// environment that is awake for less than that each time. It is what lies
-    /// between the end of the last lease and the time monitoring became
-    /// inactive. A node that answers gets a new lease in its first round, and
+    /// between the end of the last lease, or the start of a container that never
+    /// had one, and the time monitoring became inactive. A node that answers gets a new lease in its first round, and
     /// then has the whole time to report. A lease that still runs is left as it
     /// is: the node may be probing under it.
     async fn restart_clock(&self, rows: &[Placement], term: i64) -> Result<(), RuntimeHealthError> {
         let wanted = rows
             .iter()
             .filter(|row| row.current && row.monitoring && row.reason == INACTIVE)
-            .map(|row| row.id)
+            .map(|row| serde_json::json!(row.id))
             .collect::<Vec<_>>();
         if wanted.is_empty() {
             return Ok(());
         }
-        let wanted = serde_json::to_value(wanted)
-            .map_err(|_| RuntimeHealthError::Configuration { deployment_id: 0 })?;
-        self.db.execute(sql("UPDATE runtime_health_assignments SET reason='not_checked',valid_until=clock_timestamp(),lease_until=CASE WHEN lease_until>clock_timestamp() THEN lease_until ELSE clock_timestamp()-LEAST(GREATEST(valid_until-lease_until,interval '0'),interval '60 seconds') END,unknown_since=clock_timestamp()-LEAST(GREATEST(valid_until-unknown_since,interval '0'),interval '60 seconds') WHERE id IN (SELECT value::uuid FROM jsonb_array_elements_text($1)) AND reason=$4 AND EXISTS(SELECT 1 FROM runtime_health_coordinator WHERE owner=$2 AND term=$3 AND expires_at>clock_timestamp())",vec![wanted.into(),self.coordinator.into(),term.into(),INACTIVE.into()])).await.map_err(|e| db_error("restart monitoring that was inactive",e))?;
+        self.db.execute(sql("UPDATE runtime_health_assignments SET reason='not_checked',valid_until=clock_timestamp(),lease_until=CASE WHEN lease_until>clock_timestamp() THEN lease_until ELSE clock_timestamp()-LEAST(GREATEST(valid_until-COALESCE(lease_until,activated_at,created_at),interval '0'),interval '60 seconds') END,unknown_since=clock_timestamp()-LEAST(GREATEST(valid_until-unknown_since,interval '0'),interval '60 seconds') WHERE id IN (SELECT value::uuid FROM jsonb_array_elements_text($1)) AND reason=$4 AND EXISTS(SELECT 1 FROM runtime_health_coordinator WHERE owner=$2 AND term=$3 AND expires_at>clock_timestamp())",vec![serde_json::Value::Array(wanted).into(),self.coordinator.into(),term.into(),INACTIVE.into()])).await.map_err(|e| db_error("restart monitoring that was inactive",e))?;
         Ok(())
     }
 

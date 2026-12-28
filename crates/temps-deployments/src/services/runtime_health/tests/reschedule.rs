@@ -506,6 +506,29 @@ async fn short_times_awake_do_not_hide_a_silent_node() -> Result<(), Box<dyn std
     Ok(())
 }
 
+/// The same without any lease: the node was silent since the deployment.
+#[tokio::test]
+async fn silence_since_the_deployment_counts_after_a_wake_up(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some((_database, service)) = saved().await? else {
+        return Ok(());
+    };
+    service.reconcile().await?;
+    seconds_pass(&service, 90).await;
+    round(&service).await;
+    assert_eq!(lost_monitoring(&service).await, fired(&[]));
+
+    sleep_long(&service).await;
+    wake(&service).await;
+    seconds_pass(&service, 50).await;
+    round(&service).await;
+    assert_eq!(lost_monitoring(&service).await, fired(&[]));
+    seconds_pass(&service, 20).await;
+    round(&service).await;
+    assert_eq!(lost_monitoring(&service).await, fired(&["fire_lost"]));
+    Ok(())
+}
+
 /// The outage was reported before the sleep, which resolves the alarm. The
 /// wake-up does not fire it again before the node had a chance to answer.
 #[tokio::test]
