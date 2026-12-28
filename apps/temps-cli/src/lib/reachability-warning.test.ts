@@ -100,6 +100,9 @@ describe('how far an address reaches', () => {
     ).toBe(
       'Not reachable from the internet any more. Reachable on your network, not from the internet',
     )
+    expect(
+      environmentReachLabel([web, { ...lan, lost_internet_at: '2026-12-01T00:00:00Z' }], false),
+    ).toBe('Reachable, but one of its addresses is no longer open from the internet')
     expect(environmentReachLabel([{ state: 'not_reachable' }], false)).toBe('Not reachable')
     expect(environmentReachLabel([{ state: 'unknown' }], false)).toBeNull()
     expect(environmentReachLabel([], false)).toBeNull()

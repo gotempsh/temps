@@ -152,6 +152,27 @@ test('an app that lost the internet is broken, whatever still opens', () => {
   expect(reachStatus(lost)?.detail).toContain('DNS points it')
 })
 
+test('a lost address is said while another still lets the internet in', () => {
+  // The lost one opens on the server only, so the count leaves it out.
+  const lost = {
+    state: 'reachable',
+    reachable: 1,
+    total: 1,
+    internal: 0,
+    extent: 'internet' as const,
+    lost_internet: true,
+    reason: null,
+  }
+  expect(reachStatus(lost)).toMatchObject({
+    tone: 'warn',
+    label: 'Partly reachable',
+  })
+  expect(reachNote(lost)?.detail).toContain(
+    'was open from the internet and no longer is'
+  )
+  expect(reachNote({ ...lost, lost_internet: false })).toBeUndefined()
+})
+
 test('addresses are counted for the people each is for', () => {
   // One public, one internal, both open: nothing is wrong.
   const both = {

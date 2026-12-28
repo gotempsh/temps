@@ -139,6 +139,20 @@ export function reachStatus(
         reach.reason
       ),
     }
+  if (reach?.lost_internet)
+    // Another address still lets the internet in, so the app is not cut off;
+    // whoever uses the one that moved is.
+    return {
+      tone: 'warn',
+      label:
+        reach.state === 'partly_reachable'
+          ? `${reach.reachable} of ${reach.total} reachable`
+          : 'Partly reachable',
+      detail: withReason(
+        'One of its addresses was open from the internet and no longer is. Visitors can still get to it at another.',
+        reach.reason
+      ),
+    }
   // `reachable` counts the addresses that open for the people each is for,
   // private ones too; `internal` the others that open inside only.
   const internal = reach?.internal ?? 0
@@ -146,7 +160,6 @@ export function reachStatus(
   if (
     reach?.state === 'partly_reachable' &&
     reach.extent === 'internet' &&
-    !reach.lost_internet &&
     opens >= reach.total
   )
     return {
