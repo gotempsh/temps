@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::Arc;
+use temps_service_protocol::ServiceOperation;
 
 use chrono::{DateTime, Utc};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
@@ -27,7 +28,7 @@ use super::cluster_members::{monitor_names, retry_node_busy, MEMBER_EXEC_BUSY_BA
 use super::unwritable_primary::UnwritablePrimaryFailoverError;
 use crate::externalsvc::postgres_role_reconciler::{query_monitor, MonitorNode, SwitchoverEpoch};
 use crate::externalsvc::postgres_switchover::command::{
-    CommandError, MemberScriptError, PROMOTION_OUTCOME_SETTLES,
+    CommandError, MemberScriptError, OperationRefusal, PROMOTION_OUTCOME_SETTLES,
 };
 use crate::externalsvc::postgres_switchover::driver::{
     lift_fence_once_standby, start_switchover, supervise_promotion, OldPrimaryFence,
@@ -35,11 +36,11 @@ use crate::externalsvc::postgres_switchover::driver::{
     SwitchoverStage, SwitchoverStarted, SwitchoverTimings,
 };
 use crate::externalsvc::postgres_switchover::fence::{
-    fence_script, parse_fence, parse_restore, restore_if_fenced_script, FenceReport, FenceToken,
-    RestoreOutcome,
+    parse_fence, parse_restore, FenceReport, FenceToken, RestoreOutcome,
 };
 use crate::externalsvc::postgres_switchover::{
     format_lsn, perform_promotion_on_monitor, primary_may_resume_writes, stuck_demotions,
+    SwitchoverRefusal,
 };
 use crate::services::*;
 
@@ -467,7 +468,9 @@ impl SwitchoverRegistry {
     /// primary's refusals, dated from `since`, until a writable reading or a
     /// later switchover replaces it. A lift that succeeded leaves no fence
     /// but a later switchover's (the lift leaves those alone), so it clears
-    /// the record of this switchover or any earlier one.
+    /// the record of this switchover or any earlier one. The same goes for
+    /// the target, whose own earlier fence was lifted once the preflight
+    /// checks passed.
     pub fn switchover_failed_to_start(
         &self,
         service_id: i32,
@@ -476,27 +479,31 @@ impl SwitchoverRegistry {
         since: DateTime<Utc>,
         error: &SwitchoverError,
     ) {
-        let SwitchoverError::Failed {
-            stage,
-            primary,
-            primary_after,
-            ..
-        } = error
-        else {
-            return;
+        let (stage, primary, primary_after) = match error {
+            SwitchoverError::Failed {
+                stage,
+                primary,
+                primary_after,
+                ..
+            } => (stage, primary, primary_after),
+            SwitchoverError::Refused(refusal) => {
+                if let SwitchoverRefusal::OperationRefused {
+                    lifted_from: Some(member),
+                    ..
+                } = refusal
+                {
+                    self.switchover_fence_lifted_by(service_id, switchover, member);
+                }
+                return;
+            }
         };
+        if *stage != SwitchoverStage::Preflight {
+            self.switchover_fence_lifted_by(service_id, switchover, target);
+        }
         let kept = match primary_after {
             PrimaryAfterFailure::Untouched => return,
             PrimaryAfterFailure::WritableAgain => {
-                return self.with(service_id, |state| {
-                    if state
-                        .switchover_fences
-                        .get(primary.as_str())
-                        .is_some_and(|fence| fence.switchover <= switchover)
-                    {
-                        state.switchover_fences.remove(primary.as_str());
-                    }
-                })
+                return self.switchover_fence_lifted_by(service_id, switchover, primary);
             }
             PrimaryAfterFailure::KeptReadOnly { .. } => FenceKeptAfterFailure::Unconfirmed,
             PrimaryAfterFailure::StillReadOnly { .. } => FenceKeptAfterFailure::LiftFailed,
@@ -513,6 +520,20 @@ impl SwitchoverRegistry {
                 kept,
             },
         );
+    }
+
+    /// Record that switchover number `switchover` left `member` without the
+    /// fence it or any earlier one put there. A later one's record is kept.
+    fn switchover_fence_lifted_by(&self, service_id: i32, switchover: u64, member: &str) {
+        self.with(service_id, |state| {
+            if state
+                .switchover_fences
+                .get(member)
+                .is_some_and(|fence| fence.switchover <= switchover)
+            {
+                state.switchover_fences.remove(member);
+            }
+        })
     }
 
     /// Record that the fence switchover number `switchover` put on `member`
@@ -663,10 +684,22 @@ fn promotion_end_status(
 /// The phase and sentence a failed switchover ends with.
 fn failure_status(error: &SwitchoverError, target: &str) -> (SwitchoverPhase, String) {
     match error {
-        SwitchoverError::Refused(refusal) => (
-            SwitchoverPhase::Refused,
-            format!("Switchover to '{target}' refused, nothing changed: {refusal}"),
-        ),
+        SwitchoverError::Refused(refusal) => {
+            let changed = match refusal {
+                SwitchoverRefusal::OperationRefused {
+                    lifted_from: Some(member),
+                    ..
+                } => format!(
+                    "the primary was not changed, and a read-only fence '{member}' kept from an \
+                     earlier switchover was lifted"
+                ),
+                _ => "nothing changed".to_string(),
+            };
+            (
+                SwitchoverPhase::Refused,
+                format!("Switchover to '{target}' refused, {changed}: {refusal}"),
+            )
+        }
         SwitchoverError::Failed {
             stage,
             primary,
@@ -683,6 +716,44 @@ fn failure_status(error: &SwitchoverError, target: &str) -> (SwitchoverPhase, St
                 })
             ),
         ),
+    }
+}
+
+/// The error a promotion that did not start answers with. A member's node that
+/// does not run a step keeps its own answer, the one every endpoint gives.
+fn start_failure(service_id: i32, member: String, error: SwitchoverError) -> ExternalServiceError {
+    match error {
+        SwitchoverError::Refused(SwitchoverRefusal::OperationRefused {
+            refusal,
+            lifted_from: None,
+            ..
+        }) => refusal.into(),
+        SwitchoverError::Refused(SwitchoverRefusal::OperationRefused {
+            refusal,
+            lifted_from: Some(target),
+            ..
+        }) => ExternalServiceError::SwitchoverRefusedAfterLift {
+            target,
+            refusal: refusal.with_remedy(),
+            source: Box::new(refusal.into()),
+        },
+        SwitchoverError::Refused(refusal) => ExternalServiceError::SwitchoverRefused {
+            service_id,
+            member,
+            reason: refusal.to_string(),
+        },
+        SwitchoverError::Failed {
+            stage,
+            primary,
+            reason,
+            primary_after,
+        } => ExternalServiceError::SwitchoverFailed {
+            service_id,
+            member,
+            stage: stage.as_str(),
+            reason,
+            outcome: primary_after.describe(&primary),
+        },
     }
 }
 
@@ -789,7 +860,22 @@ fn script_output(
 /// the command started.
 fn member_command_error(error: ExternalServiceError) -> CommandError {
     match error {
-        ExternalServiceError::NodeBusy { .. } => CommandError::NotStarted {
+        // The node never runs it: its host policy denies it, or its agent is
+        // too old to have it.
+        ExternalServiceError::HostPolicyDenied { source } => CommandError::TurnedDown {
+            command: "the member command".to_string(),
+            refusal: source.into(),
+        },
+        ExternalServiceError::ServiceOperationUnsupported { node, operation } => {
+            CommandError::TurnedDown {
+                command: "the member command".to_string(),
+                refusal: OperationRefusal::AgentOutdated { node, operation },
+            }
+        }
+        // Turned away before it ran: another operation holds the container,
+        // or a parameter was refused.
+        ExternalServiceError::NodeBusy { .. }
+        | ExternalServiceError::InvalidServiceOperation { .. } => CommandError::NotStarted {
             command: "the member command".to_string(),
             reason: error.to_string(),
         },
@@ -819,7 +905,7 @@ impl SwitchoverHost for ManagerHost<'_> {
     async fn run_in_member(
         &self,
         nodename: &str,
-        script: &str,
+        operation: &ServiceOperation,
     ) -> Result<ScriptOutput, CommandError> {
         let member = self
             .member(nodename)
@@ -827,7 +913,7 @@ impl SwitchoverHost for ManagerHost<'_> {
                 command: "the member command".to_string(),
                 reason: error.to_string(),
             })?;
-        self.manager.run_script_in_member(&member, script).await
+        self.manager.run_switchover_step(&member, operation).await
     }
 
     async fn perform_promotion(
@@ -988,57 +1074,19 @@ where
 }
 
 impl ExternalServiceManager {
-    /// Run `script` with `sh -c` as `postgres` in `member`'s container,
-    /// through the node's agent for a member on a worker, saying what a
-    /// failure may have done.
-    pub(super) async fn run_script_in_member(
+    /// Run `operation` in `member`'s container, through the node's agent for
+    /// a member on a worker, saying what a failure may have done.
+    pub(super) async fn run_switchover_step(
         &self,
         member: &service_members::Model,
-        script: &str,
+        operation: &ServiceOperation,
     ) -> Result<ScriptOutput, CommandError> {
-        self.run_script_in_member_as(member, "postgres", script)
-            .await
-    }
-
-    /// [`Self::run_script_in_member`] as `user`.
-    pub(super) async fn run_script_in_member_as(
-        &self,
-        member: &service_members::Model,
-        user: &str,
-        script: &str,
-    ) -> Result<ScriptOutput, CommandError> {
-        let (exit_code, stdout, stderr) = self
-            .exec_script_in_member(member, user, script)
+        let run = || self.run_service_operation(member.node_id, &member.container_name, operation);
+        // Only a worker's agent answers `NodeBusy`.
+        let (exit_code, stdout, stderr) = retry_node_busy(&MEMBER_EXEC_BUSY_BACKOFF, run)
             .await
             .map_err(member_command_error)?;
         script_output(exit_code, stdout, stderr)
-    }
-
-    async fn exec_script_in_member(
-        &self,
-        member: &service_members::Model,
-        user: &str,
-        script: &str,
-    ) -> Result<(i64, String, String), ExternalServiceError> {
-        let cmd = vec!["sh".to_string(), "-c".to_string(), script.to_string()];
-        Ok(if let Some(node_id) = member.node_id {
-            let client = self.get_remote_client(node_id).await?;
-            let params = crate::remote_service_client::RemoteExecParams {
-                container_name: member.container_name.clone(),
-                command: cmd,
-                environment: HashMap::new(),
-                user: Some(user.to_string()),
-                detach: false,
-            };
-            let result = retry_node_busy(&MEMBER_EXEC_BUSY_BACKOFF, || {
-                client.exec_in_service(params.clone())
-            })
-            .await?;
-            (result.exit_code, result.stdout, result.stderr)
-        } else {
-            self.exec_in_local_container(&member.container_name, &cmd, Some(user))
-                .await?
-        })
     }
 
     /// The switchover host of a cluster: its members and how to reach its
@@ -1257,30 +1305,7 @@ impl ExternalServiceManager {
                     service_id, switchover, &target, started_at, &error,
                 );
                 warn!(service_id, member_id, target = %target, %detail, "Switchover did not start");
-                return reply(
-                    answer,
-                    Err(match error {
-                        SwitchoverError::Refused(refusal) => {
-                            ExternalServiceError::SwitchoverRefused {
-                                service_id,
-                                member: target,
-                                reason: refusal.to_string(),
-                            }
-                        }
-                        SwitchoverError::Failed {
-                            stage,
-                            primary,
-                            reason,
-                            primary_after,
-                        } => ExternalServiceError::SwitchoverFailed {
-                            service_id,
-                            member: target,
-                            stage: stage.as_str(),
-                            reason,
-                            outcome: primary_after.describe(&primary),
-                        },
-                    }),
-                );
+                return reply(answer, Err(start_failure(service_id, target, error)));
             }
         };
 
@@ -1427,18 +1452,20 @@ impl ExternalServiceManager {
     }
 }
 
-/// Run `script` in `member` for the write guard and read its result.
+/// Run `step` in `member` and read its result.
 async fn guard_script<T>(
     manager: &ExternalServiceManager,
     member: &service_members::Model,
     nodename: &str,
     what: &str,
-    script: &str,
+    step: WriteGuardStep,
     parse: impl FnOnce(&str) -> Result<T, String>,
 ) -> Result<T, MemberScriptError> {
-    let output = manager
-        .run_script_in_member(member, script)
+    let run = || manager.run_write_guard_step(member.node_id, &member.container_name, step);
+    let output = retry_node_busy(&MEMBER_EXEC_BUSY_BACKOFF, run)
         .await
+        .map_err(member_command_error)
+        .and_then(|(exit_code, stdout, stderr)| script_output(exit_code, stdout, stderr))
         .map_err(|source| MemberScriptError::Command {
             what: what.to_string(),
             member: nodename.to_string(),
@@ -1489,7 +1516,7 @@ impl crate::externalsvc::postgres_role_reconciler::MemberFence for ExternalServi
             &member,
             &node.nodename,
             WHAT,
-            &fence_script(self.switchovers.issue_token()),
+            WriteGuardStep::Fence(self.switchovers.issue_token().into()),
             parse_fence,
         )
         .await?;
@@ -1554,7 +1581,7 @@ impl crate::externalsvc::postgres_role_reconciler::MemberFence for ExternalServi
                 &member,
                 &node.nodename,
                 WHAT,
-                &restore_if_fenced_script(self.switchovers.issue_token()),
+                WriteGuardStep::Restore(self.switchovers.issue_token().into()),
                 parse_restore,
             )
             .await
@@ -1570,18 +1597,14 @@ impl crate::externalsvc::postgres_role_reconciler::MemberFence for ExternalServi
         service_id: i32,
         node: &MonitorNode,
     ) -> Result<u64, MemberScriptError> {
-        use crate::externalsvc::postgres_cluster_walg_backup::CLUSTER_PGDATA;
-        use crate::externalsvc::postgres_walg_backup::{
-            ownership_repair_command, parse_ownership_repair,
-        };
+        use crate::externalsvc::postgres_walg_backup::parse_ownership_repair;
         const WHAT: &str = "the data directory's ownership repair";
         let member = self
             .member_by_monitor_name(service_id, &node.nodename)
             .await
             .map_err(|error| not_run(WHAT, &node.nodename, error))?;
-        // As root: only root can give back what root owns.
         let output = self
-            .run_script_in_member_as(&member, "root", &ownership_repair_command(CLUSTER_PGDATA))
+            .run_switchover_step(&member, &ServiceOperation::RepairDataOwnership {})
             .await
             .map_err(|source| MemberScriptError::Command {
                 what: WHAT.to_string(),
@@ -1611,6 +1634,9 @@ impl crate::externalsvc::postgres_role_reconciler::MemberFence for ExternalServi
         self.switchovers.retain_fenced(service_id, nodenames);
     }
 }
+
+#[cfg(test)]
+mod guard_worker_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2338,6 +2364,67 @@ mod tests {
         assert!(cause.contains("switchover to 'pg-3'"), "{cause}");
     }
 
+    /// A switchover that stops after lifting an earlier fence from its target
+    /// takes that fence's record with it: were the target the primary later,
+    /// read-only by an operator's hand, Temps would not be named as the
+    /// cause. Stopping before the lift, or a record written by a later
+    /// switchover, keeps it.
+    #[tokio::test]
+    async fn a_switchover_that_stops_after_lifting_its_targets_fence_clears_the_record() {
+        let refused = |lifted_from: Option<&str>| {
+            SwitchoverError::Refused(SwitchoverRefusal::OperationRefused {
+                member: "pg-1".to_string(),
+                refusal: crate::externalsvc::postgres_switchover::command::OperationRefusal::AgentOutdated {
+                    node: "worker-1".to_string(),
+                    operation: "fence_primary",
+                },
+                lifted_from: lifted_from.map(str::to_string),
+            })
+        };
+        let failed = |stage| SwitchoverError::Failed {
+            stage,
+            primary: "pg-1".to_string(),
+            reason: "it never ran".to_string(),
+            primary_after: PrimaryAfterFailure::Untouched,
+        };
+        for (error, record_is_later, cleared) in [
+            (refused(Some("pg-2")), false, true),
+            (failed(SwitchoverStage::Fence), false, true),
+            (failed(SwitchoverStage::CatchUp), false, true),
+            (failed(SwitchoverStage::Preflight), false, false),
+            (refused(None), false, false),
+            (refused(Some("pg-2")), true, false),
+        ] {
+            let registry = SwitchoverRegistry::default();
+            let switchover = registry.begin(8, "pg-2").await.expect("begun");
+            let since = registry.switchover(8).expect("status").started_at;
+            // An earlier (or a later) switchover fenced today's target.
+            registry.switchover_fence_kept(
+                8,
+                if record_is_later {
+                    switchover + 1
+                } else {
+                    switchover - 1
+                },
+                "pg-2",
+                "pg-1",
+                since,
+                SwitchoverFenceState::Promoting,
+            );
+            registry.switchover_failed_to_start(8, switchover, "pg-2", since, &error);
+            let cause = registry
+                .note_primary_access(
+                    8,
+                    Some("pg-2"),
+                    Some(PrimaryAppAccess::ReadOnly),
+                    registry.access_probe_begins(8),
+                )
+                .expect("refusing")
+                .cause;
+            assert_eq!(cause.is_none(), cleared, "{error}: {cause:?}");
+        }
+    }
+
     /// A health check's writable reading of a primary that a switchover
     /// fenced while the check was still running (between its app login and
     /// its report) is out of date: it leaves that fence's record, and the
@@ -2420,6 +2507,79 @@ mod tests {
             .map(|f| f.member)
             .collect();
         assert_eq!(names, ["pg-2"]);
+    }
+
+    /// The driver undoes a step it may have run and moves on from one it did
+    /// not: a refusal is the second, any other failure may be the first.
+    #[test]
+    fn a_refused_member_operation_ran_nothing_and_keeps_its_answer() {
+        let denied = ExternalServiceError::HostPolicyDenied {
+            source: temps_host_policy::HostPolicyDenied {
+                capability: temps_host_policy::HostCapability::ContainerExec,
+                node: "worker-1".into(),
+            },
+        };
+        let outdated = ExternalServiceError::ServiceOperationUnsupported {
+            node: "worker-1".into(),
+            operation: "fence_primary",
+        };
+        for (refused, status) in [(denied, 403), (outdated, 409)] {
+            let error = member_command_error(refused);
+            assert!(error.changed_nothing(), "{error:?}");
+            let CommandError::TurnedDown { refusal, .. } = error else {
+                panic!("{error:?}");
+            };
+            let refused = |lifted_from| {
+                SwitchoverError::Refused(SwitchoverRefusal::OperationRefused {
+                    member: "pg-1".into(),
+                    refusal: refusal.clone(),
+                    lifted_from,
+                })
+            };
+            let stopped = refused(Some("pg-2".to_string()));
+            let (phase, detail) = failure_status(&stopped, "pg-2");
+            assert_eq!(phase, SwitchoverPhase::Refused);
+            assert!(detail.contains("worker-1"), "{detail}");
+            assert!(!detail.contains("nothing changed"), "{detail}");
+            assert!(detail.contains("'pg-2' kept"), "{detail}");
+            // What the promote endpoint answers: the same refusal either way,
+            // which says "nothing was run" only when that is so.
+            let answer = |error| {
+                temps_providers_core::service_errors::service_operation_refused(&start_failure(
+                    7,
+                    "pg-2".into(),
+                    error,
+                ))
+                .expect("a typed refusal")
+            };
+            let (untouched, lifted) = (answer(refused(None)), answer(stopped));
+            for problem in [&untouched, &lifted] {
+                assert_eq!(problem.status_code.as_u16(), status);
+            }
+            for key in ["error_code", "code", "node", "operation"] {
+                assert_eq!(untouched.body.get(key), lifted.body.get(key), "{key}");
+            }
+            let detail = |problem: &temps_core::problemdetails::Problem| {
+                problem.body["detail"].as_str().unwrap().to_string()
+            };
+            assert!(!detail(&untouched).contains("lifted"));
+            assert!(!untouched.body.contains_key("fence_lifted_from"));
+            let detail = detail(&lifted);
+            assert!(!detail.contains("Nothing was run"), "{detail}");
+            assert!(
+                detail.contains("primary was not changed")
+                    && detail.contains("fence 'pg-2' kept from an earlier switchover was lifted")
+                    && detail.contains("worker-1"),
+                "{detail}"
+            );
+            assert_eq!(lifted.body["fence_lifted_from"], "pg-2");
+        }
+        assert!(matches!(
+            member_command_error(ExternalServiceError::InternalError {
+                reason: "connection reset".into()
+            }),
+            CommandError::OutcomeUnknown { .. }
+        ));
     }
 
     #[test]

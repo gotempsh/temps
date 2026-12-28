@@ -105,6 +105,8 @@ describe('environmentAccess', () => {
       { source: 'tunnel_host' },
       { way_in: 'cdn:cloudflare' },
       { way_in: 'forwarded' },
+      // A public custom domain too, perhaps from a worker with other ports.
+      { source: 'custom_domain', way_in: 'direct:edge-1' },
     ])
       expect(url({ ...web, ...inFront } as AddressReachability, 'http://shop.localho.st:8080')).toBe(
         'https://shop.example.com'

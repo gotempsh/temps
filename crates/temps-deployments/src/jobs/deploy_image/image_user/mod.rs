@@ -420,7 +420,7 @@ impl DeployImageJob {
                 "Writing the refusal of a root image to the deployment log took too long"
             ),
         }
-        Err(WorkflowError::JobExecutionFailed(message))
+        Err(WorkflowError::ImageRefused { reason: message })
     }
 
     /// For a project that refuses images that run as root: check the copy a
@@ -457,9 +457,12 @@ impl DeployImageJob {
                 check = ?copy.check,
                 "Refused a replica whose image runs as root, or may"
             );
-            return Err(WorkflowError::JobExecutionFailed(format!(
-                "{message} (checked on node '{node_name}')"
-            )));
+            let message = format!("{message} (checked on node '{node_name}')");
+            return Err(match copy.check {
+                ImageUserCheck::Checked { .. } => WorkflowError::ImageRefused { reason: message },
+                // The image was not looked at, which says nothing about it.
+                ImageUserCheck::NotChecked { .. } => WorkflowError::JobExecutionFailed(message),
+            });
         }
         let (Some(store), Some(id)) = (store, copy.id) else {
             return Err(WorkflowError::JobExecutionFailed(format!(

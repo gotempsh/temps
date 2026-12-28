@@ -339,6 +339,36 @@ fn the_alarm_the_recorded_state_asks_for() {
     assert_eq!(standing(&BTreeMap::new(), &judgment), Episode::Closed);
 }
 
+/// An alarm asked for again tells what was lost: the internet only for an
+/// address that was open from it, or whose row is older than the extent.
+#[test]
+fn an_alarm_asked_for_again_says_the_internet_only_when_that_was_lost() {
+    let judgment = judged(&[inside("a.example.com", false)]);
+    for (extent, for_the_internet) in [
+        (Some(ReachExtent::Internet), true),
+        (None, true),
+        (Some(ReachExtent::Network), false),
+        (Some(ReachExtent::ThisComputer), false),
+    ] {
+        let broken = BTreeMap::from([(
+            "a.example.com".to_string(),
+            Recorded {
+                from: Some(true),
+                reachable: false,
+                extent,
+            },
+        )]);
+        let Episode::Opened { reason, .. } = standing(&broken, &judgment) else {
+            panic!("{extent:?}: a break has its alarm");
+        };
+        assert_eq!(
+            reason.contains("was open from the internet"),
+            for_the_internet,
+            "{extent:?}: {reason}"
+        );
+    }
+}
+
 #[test]
 fn the_first_judgment_is_recorded_and_raises_nothing() {
     let plan = plan(

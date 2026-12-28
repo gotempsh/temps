@@ -17,6 +17,7 @@ import type {
 } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { registerAdvancedSettingsCommands } from './advanced.js'
+import { registerEncryptionKeyCommand } from './encryption-key.js'
 import { registerOutboundCommand } from './outbound.js'
 import { registerUnenforcedRulesCommand } from './unenforced-rules.js'
 import { promptText, promptConfirm, promptSelect, promptNumber, promptPassword } from '../../ui/prompts.js'
@@ -358,6 +359,7 @@ export function registerSettingsCommands(program: Command): void {
     .action(setPreviewDomain)
 
   registerAdvancedSettingsCommands(settings)
+  registerEncryptionKeyCommand(settings)
   registerOutboundCommand(settings)
   registerUnenforcedRulesCommand(settings)
 }

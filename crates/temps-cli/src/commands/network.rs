@@ -277,15 +277,11 @@ async fn execute_setup_multi_node(cmd: SetupMultiNodeCommand) -> anyhow::Result<
     database.announce_discovery();
     // The data directory and the server's encryption key before any change
     // is made, so a missing one fails with nothing half-applied.
-    let data_dir = match cmd
-        .data_dir
-        .or_else(|| std::env::var_os("TEMPS_DATA_DIR").map(PathBuf::from))
-    {
-        Some(dir) => dir,
-        None => crate::server_secrets::service_data_dir(&database)?
-            .or_else(|| dirs::home_dir().map(|home| home.join(".temps")))
-            .ok_or_else(|| anyhow::anyhow!("could not determine the Temps data directory"))?,
-    };
+    let data_dir = crate::server_secrets::data_dir(
+        cmd.data_dir
+            .or_else(|| std::env::var_os("TEMPS_DATA_DIR").map(PathBuf::from)),
+        &database,
+    )?;
 
     // Before connecting, so a missing or malformed key fails with the pool,
     // mesh and overlay unchanged.

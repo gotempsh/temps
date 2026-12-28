@@ -2870,11 +2870,12 @@ async fn record_restored_login(
     let plain = serde_json::to_string(&origin).map_err(|e| RestoreError::Internal {
         reason: format!("restore run {run_id}: serializing the restored login: {e}"),
     })?;
-    let sealed = enc
-        .encrypt_string(&plain)
-        .map_err(|e| RestoreError::Encryption {
-            reason: format!("restore run {run_id}: encrypting the restored login: {e}"),
-        })?;
+    let sealed =
+        enc.made_by_temps()
+            .encrypt_string(&plain)
+            .map_err(|e| RestoreError::Encryption {
+                reason: format!("restore run {run_id}: encrypting the restored login: {e}"),
+            })?;
     let updated = temps_entities::restore_runs::Entity::update_many()
         .col_expr(
             temps_entities::restore_runs::Column::RestoredLoginEncrypted,

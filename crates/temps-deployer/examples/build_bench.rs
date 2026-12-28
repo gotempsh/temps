@@ -42,6 +42,7 @@ async fn main() {
     let runtime = DockerRuntime::new(docker, true, "temps-bench".to_string());
 
     let request = BuildRequest {
+        pull_base_images: false,
         labels: Default::default(),
         registry_credentials: Default::default(),
         build_secrets: Default::default(),

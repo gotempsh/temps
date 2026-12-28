@@ -9,7 +9,9 @@ use std::path::Path;
 use sea_orm::{DatabaseConnection, DbErr};
 use temps_config::data_keys::{open_data_keys, probe, OpenedKeys, Unopened};
 use temps_config::key_provider_file::{KeyProviderFileError, KEY_PROVIDER_FILE};
-use temps_config::{try_installation_key, ConfigServiceError, InspectedSecret, KeyEvidence};
+use temps_config::{
+    try_installation_key, ConfigServiceError, InspectedSecret, KeyEvidence, Unclear,
+};
 use temps_core::key_provider::LOCAL_KEY_PROVIDER;
 use temps_core::EncryptionService;
 
@@ -98,24 +100,38 @@ pub(super) async fn check(
 /// Before the first is stored, the secrets show whether the key is the right one.
 fn none_stored(evidence: Result<KeyEvidence, DbErr>) -> CheckResult {
     match evidence {
-        Ok(KeyEvidence::OpensNone { columns }) => CheckResult::Warn(format!(
-            "This server's encryption key opens none of the secrets in the database (tried in \
-             {}). Put the original encryption_key file back",
-            columns.join(", ")
-        )),
+        Ok(KeyEvidence::Unclear(unclear)) => CheckResult::Warn(in_doubt(&unclear)),
         Ok(KeyEvidence::NothingStored | KeyEvidence::Opens) => CheckResult::Info(
             "None stored yet: `temps serve` stores the first when it starts".to_string(),
-        ),
-        Ok(KeyEvidence::CannotTell) => CheckResult::Info(
-            "None stored yet. `temps serve` stores the first once a secret in the database shows \
-             that this server's encryption key is the right one: those there now do not"
-                .to_string(),
         ),
         Err(error) => CheckResult::Info(format!(
             "None stored yet, and whether the encryption key opens the secrets in the database \
              could not be checked: {error}"
         )),
     }
+}
+
+fn in_doubt(unclear: &Unclear) -> String {
+    let mut text = format!(
+        "It is not clear whether this server's encryption key is the right one: it opens {} of \
+         the {} stored secrets",
+        unclear.opened, unclear.tried
+    );
+    if !unclear.columns.is_empty() {
+        text.push_str(&format!(" (not some in {})", unclear.columns.join(", ")));
+    }
+    if !unclear.not_judged.is_empty() {
+        text.push_str(&format!(
+            ". Some in {} cannot be judged",
+            unclear.not_judged.join(", ")
+        ));
+    }
+    text.push_str(
+        ". If another encryption_key file belongs here, put that one back. If this is the right \
+         one, or the original is lost, keep it with `temps encryption-key keep` and enter the \
+         secrets that do not open again",
+    );
+    text
 }
 
 fn would_not_start(error: &dyn std::error::Error) -> CheckResult {
@@ -158,7 +174,27 @@ mod tests {
         for stores_it in [KeyEvidence::NothingStored, KeyEvidence::Opens] {
             assert!(text(stores_it).ends_with("when it starts"));
         }
-        assert!(text(KeyEvidence::CannotTell).contains("once a secret"));
+    }
+
+    #[test]
+    fn a_key_in_doubt_is_reported_with_what_speaks_against_it() {
+        let checked = none_stored(Ok(KeyEvidence::Unclear(Unclear {
+            opened: 1,
+            tried: 4,
+            columns: vec!["secrets.value".into(), "s3_sources.secret_key".into()],
+            not_judged: vec!["git_providers.auth_config".into()],
+        })));
+        let CheckResult::Warn(text) = checked else {
+            panic!("{checked:?}");
+        };
+        for part in [
+            "1 of the 4 stored secrets",
+            "not some in secrets.value, s3_sources.secret_key",
+            "git_providers.auth_config cannot be judged",
+            "temps encryption-key keep",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
     }
 
     #[tokio::test]

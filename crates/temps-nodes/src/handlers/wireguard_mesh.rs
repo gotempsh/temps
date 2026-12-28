@@ -662,6 +662,7 @@ pub mod admin_test_support {
         pub retired: Vec<crate::services::hosted_services::RetiredMember>,
         pub fail: bool,
         pub kept: bool,
+        pub refusal: Option<temps_core::problemdetails::Problem>,
     }
 
     #[async_trait::async_trait]
@@ -687,6 +688,7 @@ pub mod admin_test_support {
                         "monitor lookup failed".to_string()
                     },
                     member_kept: self.kept,
+                    refusal: self.refusal.clone().map(Box::new),
                     retired: self.retired.clone(),
                 });
             }

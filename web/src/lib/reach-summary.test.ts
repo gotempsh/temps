@@ -264,3 +264,27 @@ test('a local address that opens does not hide a broken one beside it', () => {
     expect(reachStatus(broken, onServer)?.detail).toContain('no DNS record')
   }
 })
+
+test('a local address that opens is no success while the others are undecided', () => {
+  const undecided = {
+    state: 'unknown',
+    reachable: 0,
+    total: 2,
+    internal: 0,
+    extent: 'this_computer' as const,
+    reason: 'shop.example.com has no DNS record.',
+  }
+  for (const onServer of [true, false]) {
+    for (const said of [
+      reachStatus(undecided, onServer),
+      reachNote(undecided, onServer),
+    ]) {
+      expect(said?.tone).toBe('idle')
+      expect(said?.detail).toContain('no DNS record')
+    }
+  }
+  // An app with no other address is one that simply works here.
+  expect(
+    reachStatus({ ...undecided, state: 'local_only', total: 1 }, true)
+  ).toMatchObject({ tone: 'ok', label: 'Reachable on this computer' })
+})

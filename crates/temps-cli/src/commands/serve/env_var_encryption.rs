@@ -40,7 +40,7 @@ pub(super) fn encrypt_plain_text_env_vars(
         loop {
             match backfill.run_until(&stopping).await {
                 Ok(_) => return,
-                Err(error @ EnvVarEncryptionBackfillError::KeyDoesNotOpenStoredValues { .. }) => {
+                Err(error @ EnvVarEncryptionBackfillError::KeyNotRecorded) => {
                     tracing::error!(task = NAME, "{error}");
                     return;
                 }
@@ -153,6 +153,14 @@ mod tests {
              INSERT INTO env_vars(project_id, key, value, created_at, updated_at) \
              SELECT id, 'TOKEN', 'plain', NOW(), NOW() FROM projects",
         )
+        .await
+        .unwrap();
+        temps_config::data_keys::DataKeys::new(
+            database.connection_arc(),
+            encryption(),
+            Arc::new(encryption().local_key_provider()),
+        )
+        .ensure_derivation_key()
         .await
         .unwrap();
 

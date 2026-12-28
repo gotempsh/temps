@@ -167,6 +167,8 @@ impl ExternalServiceManager {
             request.node_id,
             &parameters,
         );
+        self.check_initial_tls_mode(&request.name, default_tls_mode)
+            .await?;
 
         // Start transaction
         let service = self
@@ -285,8 +287,9 @@ impl ExternalServiceManager {
             // -- never `pending` with nobody working on it (#2503).
             let manager = self.clone();
             let service_id = service.id;
-            let creation =
-                tokio::spawn(async move { manager.finish_standalone_creation(service).await });
+            let creation = tokio::spawn(temps_core::saves::note_for_caller(async move {
+                manager.finish_standalone_creation(service).await
+            }));
             match creation.await {
                 Ok(result) => result,
                 Err(join_error) => Err(ExternalServiceError::InitializationFailed {

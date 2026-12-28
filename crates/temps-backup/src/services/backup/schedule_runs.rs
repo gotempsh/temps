@@ -5,6 +5,55 @@
 //! cancelling runs.
 
 use super::*;
+use crate::engines::dispatch::ResolveEngineError;
+use crate::execution::executor::REFUSED_PARAM;
+use futures::StreamExt;
+
+/// How many of a run's services have their engine picked at once. Picking it
+/// can ask a worker's agent, which holds one service's place for up to 18 s
+/// when it does not answer.
+const CONCURRENT_ENGINE_CHOICES: usize = 8;
+
+/// In a backup's metadata: it was recorded as failed without any engine having
+/// run, so it left nothing in the backup storage. Deleting it relies on this:
+/// only [`BackupService::insert_pending_external_service_backup_in_txn`] writes
+/// it, in the insert that records the backup as failed.
+pub(super) const NEVER_RAN_KEY: &str = "never_ran";
+
+/// What a scheduled run does with a service: the engine to back it up with
+/// and, when its worker gave no answer to the check that picks one, why the
+/// backup is recorded as failed instead. `Err`: the service is left out of the run.
+fn scheduled_engine(
+    resolved: Result<&'static str, ResolveEngineError>,
+) -> Result<(&'static str, Option<String>), ResolveEngineError> {
+    match resolved {
+        Ok(engine) => Ok((engine, None)),
+        Err(ref error @ ResolveEngineError::WorkerCheckFailed { engine, .. }) => {
+            Ok((engine, Some(error.recorded_reason())))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The trigger parameters of one service's backup in a scheduled run.
+fn service_params(
+    service_id: i32,
+    schedule: &temps_entities::backup_schedules::Model,
+    run_id: i64,
+    refused: Option<&str>,
+) -> serde_json::Value {
+    let mut params = serde_json::json!({
+        "service_id": service_id,
+        "s3_source_id": schedule.s3_source_id,
+        "backup_type": schedule.backup_type,
+        "schedule_id": schedule.id,
+        "run_id": run_id,
+    });
+    if let Some(reason) = refused {
+        params[REFUSED_PARAM] = serde_json::Value::from(reason);
+    }
+    params
+}
 
 fn schedule_run_aggregate_state(
     total_jobs: i64,
@@ -690,14 +739,38 @@ UPDATE schedule_runs sr
             );
         }
 
-        // Resolve engine keys outside the transaction (async Docker probes).
-        let mut resolved_services: Vec<(temps_entities::external_services::Model, &'static str)> =
-            Vec::with_capacity(external_services.len());
+        // Resolve engine keys outside the transaction (async Docker probes),
+        // several at once: one worker that does not answer must not hold the
+        // others, nor the schedules that come after this one.
+        // A service whose worker gave no answer to the check keeps its place in
+        // the run with the reason, and fails there: skipping it would leave a
+        // schedule that looks healthy and backs nothing up.
+        let mut resolved_services: Vec<(
+            temps_entities::external_services::Model,
+            &'static str,
+            Option<String>,
+        )> = Vec::with_capacity(external_services.len());
 
-        for svc in external_services {
-            match self.resolve_engine_key(&svc).await {
-                Ok(engine_key) => {
-                    resolved_services.push((svc, engine_key));
+        let resolutions: Vec<_> = futures::stream::iter(external_services)
+            .map(|svc| async move {
+                let resolved = self.resolve_engine_key(&svc).await;
+                (svc, resolved)
+            })
+            .buffered(CONCURRENT_ENGINE_CHOICES)
+            .collect()
+            .await;
+        for (svc, resolved) in resolutions {
+            match scheduled_engine(resolved) {
+                Ok((engine_key, refused)) => {
+                    if let Some(reason) = &refused {
+                        warn!(
+                            service_id = svc.id,
+                            service_type = %svc.service_type,
+                            reason = %reason,
+                            "enqueue_scheduled_run: recording a failed backup for a service that cannot be backed up",
+                        );
+                    }
+                    resolved_services.push((svc, engine_key, refused));
                 }
                 Err(e) => {
                     warn!(
@@ -711,7 +784,7 @@ UPDATE schedule_runs sr
         }
         let expected_service_ids = resolved_services
             .iter()
-            .map(|(service, _)| service.id)
+            .map(|(service, _, _)| service.id)
             .collect::<Vec<_>>();
 
         if !schedule.include_control_plane && resolved_services.is_empty() {
@@ -850,16 +923,10 @@ RETURNING id
 
         // ── Step 5: external service backups ──────────────────────────────────
 
-        for (svc, engine_key) in &resolved_services {
+        for (svc, engine_key, refused) in &resolved_services {
             let trigger = BackupTriggerParams {
                 engine: engine_key.to_string(),
-                params: serde_json::json!({
-                    "service_id": svc.id,
-                    "s3_source_id": schedule.s3_source_id,
-                    "backup_type": schedule.backup_type,
-                    "schedule_id": schedule.id,
-                    "run_id": run_id,
-                }),
+                params: service_params(svc.id, schedule, run_id, refused.as_deref()),
                 max_runtime_secs: schedule.max_runtime_secs,
             };
 
@@ -1039,6 +1106,10 @@ RETURNING id
     /// must call `executor.spawn` AFTER committing the transaction so the
     /// engine never sees a row the txn might roll back.
     ///
+    /// A trigger that carries [`REFUSED_PARAM`] is recorded as failed at once,
+    /// with [`NEVER_RAN_KEY`]: no engine will run, and a `pending` row would
+    /// block the schedule's later runs if nothing got to fail it.
+    ///
     /// Used by `enqueue_scheduled_run`'s fan-out. Manual triggers go through
     /// [`create_pending_external_service_backup_row`] instead, which handles
     /// the txn lifecycle internally.
@@ -1064,6 +1135,17 @@ RETURNING id
 
         let backup_uuid = Uuid::new_v4().to_string();
         let now = chrono::Utc::now();
+        let refused = trigger
+            .params
+            .get(REFUSED_PARAM)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let state = if refused.is_some() {
+            "failed"
+        } else {
+            "pending"
+        };
+        let finished_at = refused.is_some().then_some(now);
         let source_service = temps_entities::external_services::Entity::find_by_id(service_id)
             .one(txn)
             .await?
@@ -1081,6 +1163,9 @@ RETURNING id
             serde_json::Value::String(trigger.engine.clone()),
         );
         backups_metadata.insert("async_runner".to_string(), serde_json::Value::Bool(true));
+        if refused.is_some() {
+            backups_metadata.insert(NEVER_RAN_KEY.to_string(), serde_json::Value::Bool(true));
+        }
         backups_metadata.insert(
             "external_service_id".to_string(),
             serde_json::Value::Number(service_id.into()),
@@ -1142,9 +1227,9 @@ RETURNING id
             schedule_id: Set(schedule_ctx.map(|c| c.schedule_id)),
             schedule_run_id: Set(schedule_ctx.map(|c| c.schedule_run_id)),
             backup_type: Set(backup_type.to_string()),
-            state: Set("pending".to_string()),
+            state: Set(state.to_string()),
             started_at: Set(now),
-            finished_at: Set(None),
+            finished_at: Set(finished_at),
             s3_source_id: Set(s3_source_id),
             s3_location: Set(String::new()),
             compression_type: Set(compression_type.to_string()),
@@ -1152,7 +1237,7 @@ RETURNING id
             tags: Set("[]".to_string()),
             size_bytes: Set(None),
             file_count: Set(None),
-            error_message: Set(None),
+            error_message: Set(refused.clone()),
             expires_at: Set(expires_at),
             checksum: Set(None),
             metadata: Set(serde_json::Value::Object(backups_metadata).to_string()),
@@ -1165,12 +1250,12 @@ RETURNING id
             service_id: Set(service_id),
             backup_id: Set(parent.id),
             backup_type: Set(backup_type.to_string()),
-            state: Set("pending".to_string()),
+            state: Set(state.to_string()),
             started_at: Set(now),
-            finished_at: Set(None),
+            finished_at: Set(finished_at),
             size_bytes: Set(None),
             s3_location: Set(String::new()),
-            error_message: Set(None),
+            error_message: Set(refused),
             metadata: Set(serde_json::Value::Object(esb_metadata)),
             checksum: Set(None),
             compression_type: Set(compression_type.to_string()),
@@ -1187,8 +1272,9 @@ RETURNING id
             service_id,
             s3_source_id,
             parent_row_id = parent.id,
+            state,
             child_row_id = child.id,
-            "BackupService: inserted pending external-service backup rows (engine task pending)",
+            "BackupService: inserted external-service backup rows",
         );
 
         Ok((parent, child))

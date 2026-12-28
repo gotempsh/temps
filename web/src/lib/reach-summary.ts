@@ -176,6 +176,18 @@ export function reachStatus(
         reach.reason
       ),
     }
+  // The same while one of the addresses for others is still undecided: that
+  // it opens here settles nothing about them, and the reason says what is
+  // known. `local_only` is the state of an app without such an address.
+  if (reach?.state === 'unknown' && reach.extent === 'this_computer')
+    return {
+      tone: 'idle',
+      label: extentLabel(reach.extent, onServer) ?? '',
+      detail: withReason(
+        'It is not known to open outside the computer Temps runs on.',
+        reach.reason
+      ),
+    }
   if (reach && inside)
     return {
       // An address that opens only on the server is no use from here.

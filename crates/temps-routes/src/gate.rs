@@ -238,6 +238,20 @@ impl GateService {
         {
             return self.open_key(&row);
         }
+        // It has to last, and once the right key is back this one could not be
+        // read.
+        if temps_config::installation_key_is_doubted(self.db.as_ref(), &self.encryption)
+            .await
+            .map_err(db("reading whether the encryption key fits"))?
+        {
+            return Err(GateServiceError::Key {
+                operation: "made",
+                reason: "it is not clear that this server runs with the right encryption key. \
+                         Put the original encryption_key file back and restart, or keep this one \
+                         as the notice in the console says"
+                    .into(),
+            });
+        }
         let key = gate::generate_signing_key()?;
         let sealed =
             self.encryption
@@ -832,6 +846,50 @@ fn db_insert(source: DbErr) -> GateServiceError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The gate key has to last, and one sealed with the wrong encryption_key
+    /// file could not be read once the right one is back.
+    #[tokio::test]
+    async fn no_gate_key_is_made_while_the_encryption_key_does_not_fit() {
+        use temps_entities::encryption_key_doubts;
+        let doubt = encryption_key_doubts::Model {
+            id: encryption_key_doubts::ROW_ID,
+            key_refs: serde_json::json!([]),
+            judged_by: serde_json::json!([]),
+            unopened_columns: serde_json::json!([]),
+            values_opened: 0,
+            values_tried: 1,
+            remembers_all: true,
+            not_judged: serde_json::json!([]),
+            noted_at: Utc::now(),
+            last_start_at: Utc::now(),
+        };
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([Vec::<gate_keys::Model>::new()])
+                .append_query_results([
+                    Vec::<std::collections::BTreeMap<&str, sea_orm::Value>>::new(),
+                ])
+                .append_query_results([[doubt]])
+                .into_connection(),
+        );
+        let service = GateService::new(
+            db.clone(),
+            Arc::new(EncryptionService::new_from_password("gate-test")),
+        );
+        let error = service.load_or_create_key().await.unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                GateServiceError::Key { operation: "made", reason }
+                    if reason.contains("encryption_key file")
+            ),
+            "{error}"
+        );
+        drop(service);
+        let log = Arc::try_unwrap(db).unwrap().into_transaction_log();
+        assert!(!format!("{log:?}").contains("INSERT"), "{log:?}");
+    }
 
     /// A wildcard row never gets a sign-in callback, however it became
     /// signed-in: `https://*.example.com/...` names no host to return to.
