@@ -59,7 +59,6 @@ pub(crate) struct TestWorker {
     /// The settings row holding the CA the worker's certificate is from.
     pub settings: settings::Model,
     asked: Arc<Mutex<Vec<String>>>,
-    operations: Arc<Mutex<Vec<(String, String)>>>,
     agent: tokio::task::JoinHandle<()>,
 }
 
@@ -103,23 +102,14 @@ impl TestWorker {
         let address = listener.local_addr().unwrap();
         let asked = Arc::new(Mutex::new(Vec::new()));
         let paths = asked.clone();
-        let operations = Arc::new(Mutex::new(Vec::new()));
-        let named = operations.clone();
         let (private_key, public_key) = temps_core::worker_ingress::generate_ingress_key().unwrap();
         let agent = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let mut stream = acceptor.accept(stream).await.unwrap();
                 let (path, body) = read_request(&mut stream).await;
                 if path == OPERATION {
-                    let request =
-                        temps_core::sealed_request::open_request(&private_key, &path, &body)
-                            .unwrap();
-                    let request: serde_json::Value = serde_json::from_slice(&request).unwrap();
-                    let text = |value: &serde_json::Value| value.as_str().unwrap().to_string();
-                    named.lock().unwrap().push((
-                        text(&request["operation"]["name"]),
-                        text(&request["container_name"]),
-                    ));
+                    temps_core::sealed_request::open_request(&private_key, &path, &body)
+                        .expect("an operation is sealed for this worker");
                 }
                 let (status, body) = if path == EXEC {
                     (
@@ -161,7 +151,6 @@ impl TestWorker {
             node,
             settings,
             asked,
-            operations,
             agent,
         }
     }
@@ -169,11 +158,6 @@ impl TestWorker {
     /// The paths the agent was asked for, in order.
     pub fn asked(&self) -> Vec<String> {
         self.asked.lock().unwrap().clone()
-    }
-
-    /// The operations it was asked to run, each with its container, in order.
-    pub fn operations(&self) -> Vec<(String, String)> {
-        self.operations.lock().unwrap().clone()
     }
 }
 
