@@ -117,7 +117,7 @@ def main():
                 "POSTGRES_DB": "temps", "POSTGRES_USER": "temps", "POSTGRES_PASSWORD": "temps"},
                 "networks": {"underlay": {"ipv4_address": subnet + ".5"}},
                 "volumes": ["postgres:/home/postgres/pgdata"],
-                "healthcheck": {"test": ["CMD", "pg_isready", "-U", "temps", "-d", "temps"], "interval": "2s", "timeout": "2s", "retries": 60}},
+                "healthcheck": {"test": ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "temps", "-d", "temps"], "interval": "2s", "timeout": "2s", "retries": 60}},
             # Override the DinD entrypoint: this process has neither dockerd,
             # a socket mount nor a privileged container. It starts empty.
             "control-plane": {"image": args.image, "entrypoint": ["bash"],

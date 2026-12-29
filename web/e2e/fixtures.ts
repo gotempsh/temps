@@ -345,12 +345,13 @@ export function servicesListBody(
  * An empty, well-formed answer to what the console's shell asks on every
  * page: the sidebar's projects and groups, the health and icon it shows
  * beside the open service, the header's operations, and the rules the
- * banner above it warns about.
+ * banner above it warns about. Every page of a service also asks for its
+ * deployments, to know whether to introduce a first one.
  *
  * A spec that stubs every request with one default body asks this first, so
  * the shell renders as it does on an install with nothing in it. A body of
- * the wrong shape makes the sidebar or the header fail, and their error
- * panels then cover or push down the page under test.
+ * the wrong shape makes the sidebar, the header or the whole page fail, and
+ * their error panels then cover, push down or replace what is under test.
  */
 export function emptyShellBody(url: URL): unknown {
   const path = url.pathname.replace(/^\/api/, '')
@@ -370,5 +371,7 @@ export function emptyShellBody(url: URL): unknown {
   )
     return { projects: {} }
   if (path === '/settings/unenforced-rules') return { rules: [] }
+  if (/^\/projects\/\d+\/deployments$/.test(path))
+    return { deployments: [], total: 0, page: 1, per_page: 10 }
   return undefined
 }

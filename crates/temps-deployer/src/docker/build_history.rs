@@ -218,6 +218,31 @@ impl SecretHistoryCleanup {
         }
     }
 
+    /// Remove the record a build left when its connection broke, before the
+    /// same build runs again. BuildKit may only now be stopping the first run, so
+    /// this waits for its record as long as after a cancelled build. What it
+    /// cannot remove is left to the removal after the second run, which finds the
+    /// records of both and says in the build log when it fails.
+    pub(super) async fn remove_before_next_run(&self, output: &mut BuildOutput) {
+        if self.secret_args.is_empty() {
+            return;
+        }
+        match remove_secret_build_history(&self.image_name, &self.secret_args, AFTER_CANCEL).await {
+            removed @ HistoryCleanup::Removed(_) => {
+                report_outcome(&self.image_name, &self.secret_args, removed, output).await;
+            }
+            HistoryCleanup::NotFound => info!(
+                image = %self.image_name,
+                "Found no BuildKit history record to remove before running a build again"
+            ),
+            HistoryCleanup::Failed(reason) => warn!(
+                image = %self.image_name,
+                reason = %reason,
+                "Could not remove a BuildKit history record before running a build again"
+            ),
+        }
+    }
+
     /// Remove the record and say in the build log what happened and, when it
     /// could not be removed, how to remove it.
     pub(super) async fn report(mut self, output: &mut BuildOutput) {
