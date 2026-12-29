@@ -10,7 +10,8 @@ use std::collections::{BTreeSet, HashMap};
 use crate::services::credential_delivery::SecretVariables;
 use crate::services::deployment_token_service::DeploymentTokenService;
 use crate::services::env_resolver::{
-    telemetry_credential, telemetry_token_for_deploy, InjectedDeploymentToken, TelemetryCredential,
+    insert_deployment_token, telemetry_credential, telemetry_token_for_deploy,
+    without_deployment_token, InjectedDeploymentToken, TelemetryCredential,
 };
 
 /// Values the planner knows to be public: the project's variables that are
@@ -75,6 +76,44 @@ pub(super) enum DeploymentTokenAccess {
 }
 
 impl DeploymentTokenAccess {
+    /// Put the environment's `TEMPS_API_TOKEN` into `env`, minted only by a
+    /// deploy. Without a usable one, `env` keeps what the project set.
+    pub(super) async fn inject_token(
+        self,
+        tokens: &DeploymentTokenService,
+        env: &mut HashMap<String, String>,
+        project_id: i32,
+        environment_id: i32,
+        deployment_id: i32,
+    ) -> InjectedDeploymentToken {
+        let outcome = match self {
+            Self::MintIfMissing => Some(
+                tokens
+                    .get_or_create_deployment_token(
+                        project_id,
+                        Some(environment_id),
+                        Some(deployment_id),
+                    )
+                    .await,
+            ),
+            Self::ExistingOnly => tokens
+                .find_token_to_inject(project_id, Some(environment_id))
+                .await
+                .transpose(),
+        };
+        let Some(outcome) = outcome else {
+            tracing::info!(
+                project_id,
+                environment_id,
+                deployment_id,
+                "The environment has no usable injected deployment token, and none is minted \
+                 outside a deploy; TEMPS_API_TOKEN is left as the project set it"
+            );
+            return without_deployment_token(env);
+        };
+        insert_deployment_token(env, outcome, project_id, environment_id)
+    }
+
     /// What the OTLP exporter authenticates with: the environment's telemetry
     /// token, minted only by a deploy, or what `injected` leaves it.
     pub(super) async fn telemetry_credential(

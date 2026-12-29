@@ -911,48 +911,15 @@ impl WorkflowPlanner {
                 env_vars_map.insert("TEMPS_API_URL".to_string(), format!("{}/api", base_url));
                 public_values.record_present(&env_vars_map, &["TEMPS_API_URL"]);
 
-                let injected = match token_access {
-                    DeploymentTokenAccess::MintIfMissing => {
-                        let outcome = self
-                            .deployment_token_service
-                            .get_or_create_deployment_token(
-                                project.id,
-                                Some(environment.id),
-                                Some(deployment.id),
-                            )
-                            .await;
-                        super::env_resolver::insert_deployment_token(
-                            &mut env_vars_map,
-                            outcome,
-                            project.id,
-                            environment.id,
-                        )
-                    }
-                    DeploymentTokenAccess::ExistingOnly => match self
-                        .deployment_token_service
-                        .find_token_to_inject(project.id, Some(environment.id))
-                        .await
-                        .transpose()
-                    {
-                        Some(outcome) => super::env_resolver::insert_deployment_token(
-                            &mut env_vars_map,
-                            outcome,
-                            project.id,
-                            environment.id,
-                        ),
-                        None => {
-                            info!(
-                                project_id = project.id,
-                                environment_id = environment.id,
-                                deployment_id = deployment.id,
-                                "The environment has no usable injected deployment token, and \
-                                 none is minted outside a deploy; TEMPS_API_TOKEN is left as the \
-                                 project set it"
-                            );
-                            super::env_resolver::without_deployment_token(&env_vars_map)
-                        }
-                    },
-                };
+                let injected = token_access
+                    .inject_token(
+                        &self.deployment_token_service,
+                        &mut env_vars_map,
+                        project.id,
+                        environment.id,
+                        deployment.id,
+                    )
+                    .await;
                 let telemetry = token_access
                     .telemetry_credential(
                         &self.deployment_token_service,
