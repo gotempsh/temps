@@ -381,7 +381,7 @@ if [ ! -s /etc/temps/temps.env ]; then
   chmod 600 /etc/temps/temps.env
 fi
 for i in $(seq 1 60); do
-  if docker exec "$name" pg_isready -U temps >/dev/null 2>&1; then echo "database=ready"; exit 0; fi
+  if docker exec "$name" pg_isready -h 127.0.0.1 -U temps >/dev/null 2>&1; then echo "database=ready"; exit 0; fi
   sleep 2
 done
 echo "database=failed not ready after two minutes"; exit 1
