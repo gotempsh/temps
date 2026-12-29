@@ -496,6 +496,10 @@ impl ExternalServiceManager {
                             Expr::value(Utc::now()),
                         )
                         .filter(orphaned_service_containers::Column::Id.eq(orphan.id))
+                        // One written afresh meanwhile has not been tried yet.
+                        .filter(
+                            orphaned_service_containers::Column::UpdatedAt.eq(orphan.updated_at),
+                        )
                         .exec(self.db.as_ref())
                         .await?;
                     outcome.still_pending.push((orphan.id, reason));
@@ -597,6 +601,53 @@ mod tests {
         for column in ["\"id\"", "\"status\"", "\"updated_at\""] {
             assert!(only.contains(column), "{only}");
         }
+        let values = &update.values.as_ref().expect("values").0;
+        assert_eq!(values.last(), Some(&sea_orm::Value::from(since)));
+    }
+
+    /// A clean-up that fails counts its try only on the record it read. One written
+    /// afresh meanwhile, for a later container of that name, is due at once.
+    #[tokio::test]
+    async fn a_failed_clean_up_leaves_a_newer_record_alone() {
+        let read = orphan(None);
+        let since = read.updated_at;
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![read]])
+                // The clean-up ends at its first read.
+                .append_query_errors([sea_orm::DbErr::Custom("reset".to_string())])
+                .append_query_results([Vec::<service_members::Model>::new()])
+                .append_exec_results([MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 0,
+                }])
+                .into_connection(),
+        );
+        let manager = mock_service_manager_with_db(db.clone());
+        let outcome = manager
+            .finish_member_removals_on_recovered_nodes()
+            .await
+            .expect("the pass runs");
+        assert_eq!(outcome.still_pending.len(), 1, "{outcome:?}");
+        drop(manager);
+
+        let log = Arc::try_unwrap(db)
+            .expect("database released")
+            .into_transaction_log();
+        let update = log
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .find(|statement| {
+                statement
+                    .sql
+                    .starts_with("UPDATE \"orphaned_service_containers\"")
+            })
+            .expect("the try is counted");
+        let only = update.sql.split_once(" WHERE ").expect("a condition").1;
+        assert!(
+            only.contains("\"id\"") && only.contains("\"updated_at\""),
+            "{only}"
+        );
         let values = &update.values.as_ref().expect("values").0;
         assert_eq!(values.last(), Some(&sea_orm::Value::from(since)));
     }
