@@ -67,6 +67,14 @@ impl From<RestoreError> for Problem {
                     .with_detail(error.to_string())
                     .with_value("active_restore_run_id", restore_run_id)
             }
+            // To a client the same conflict: that run says when it ended.
+            RestoreError::EarlierRestoreMayRun { restore_run_id, .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_type("https://temps.sh/probs/restore-already-active")
+                    .with_title("Earlier Restore May Still Be Running")
+                    .with_detail(error.to_string())
+                    .with_value("active_restore_run_id", restore_run_id)
+            }
             RestoreError::DataImportActive {
                 data_import_run_id, ..
             } => problemdetails::new(StatusCode::CONFLICT)
@@ -1248,6 +1256,7 @@ mod tests {
                     "databases": ["app", "postgres", "shop_prod"],
                     "roles": [{"name": "origin-admin", "superuser": true}],
                 })),
+                login_rules: None,
             }
         }
 
@@ -1474,6 +1483,26 @@ mod tests {
             .unwrap_or_default();
         assert!(detail.contains("run 42"), "{detail}");
         assert!(detail.contains("Service 7"), "{detail}");
+    }
+
+    #[test]
+    fn a_restore_that_may_still_run_is_a_409_that_names_it() {
+        let problem: Problem = RestoreError::EarlierRestoreMayRun {
+            service_id: 7,
+            restore_run_id: 42,
+        }
+        .into();
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        assert_eq!(
+            problem.body.get("active_restore_run_id"),
+            Some(&serde_json::json!(42))
+        );
+        let detail = problem.body.get("detail").and_then(|d| d.as_str());
+        let detail = detail.unwrap_or_default();
+        assert!(
+            detail.contains("run 42") && detail.contains("service 7"),
+            "{detail}"
+        );
     }
 
     #[test]

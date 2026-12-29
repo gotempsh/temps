@@ -14,7 +14,9 @@
 use super::*;
 use crate::dump_filter::{is_cluster_dump, PG_DUMPALL_RESTORE_FILTER_AWK};
 use crate::externalsvc::exec_util::{keep_tail, restore_tool_outcome, RESTORE_ERROR_TAIL};
-use crate::externalsvc::{ExternalService, RestoreCancelled, RestoreGate, ServiceConfig};
+use crate::externalsvc::{
+    ExternalService, LoginRules, RestoreCancelled, RestoreGate, ServiceConfig,
+};
 use aws_sdk_s3::error::DisplayErrorContext;
 use aws_sdk_s3::operation::get_object::GetObjectOutput;
 use aws_sdk_s3::primitives::ByteStream;
@@ -78,7 +80,7 @@ enum DumpReadError {
         bucket: String,
         key: String,
         actual: u64,
-        recorded: i64,
+        recorded: u64,
     },
     #[error("s3://{bucket}/{key} is not a complete gzip file: {reason}")]
     Damaged {
@@ -98,6 +100,30 @@ impl DumpReadError {
     }
 }
 
+/// What is known of a backup's size before it is requested.
+#[derive(Debug, Clone, Copy)]
+enum KnownSize {
+    /// As it was recorded, sometimes wrongly: it refutes another size the store
+    /// sends, but does not say where a backup without one ends.
+    Recorded(Option<i64>),
+    /// As [`check_dump`] counted it.
+    Checked(u64),
+}
+
+impl KnownSize {
+    /// The size this backup should have when an object of `actual` bytes cannot be
+    /// it.
+    fn expected_instead_of(self, actual: u64) -> Option<u64> {
+        match self {
+            // Some backups are recorded with 0 for an unknown size.
+            Self::Recorded(recorded) => recorded
+                .filter(|recorded| *recorded > 0 && !is_recorded_size(actual, *recorded))
+                .and_then(|recorded| u64::try_from(recorded).ok()),
+            Self::Checked(size) => (size != actual).then_some(size),
+        }
+    }
+}
+
 /// A backup being read from S3. A connection that drops (a store closes
 /// one that is idle while PostgreSQL builds an index) is continued from the
 /// next byte, only if the object is still the same.
@@ -106,41 +132,42 @@ struct DumpObject {
     bucket: String,
     key: String,
     etag: Option<String>,
-    /// `None` when neither the store nor Temps knows it: the response's own
-    /// end is then the backup's, and gzip finds one that was cut.
+    /// `None` when the store did not say and the backup was not read before:
+    /// the response's own end is then the backup's, and gzip finds one that was
+    /// cut.
     size: Option<u64>,
     read: u64,
     body: ByteStream,
 }
 
 impl DumpObject {
-    /// Request the backup, and refuse one that has another size than was
-    /// recorded, or another ETag than `etag`.
+    /// Request the backup, and refuse one that has another size than is known,
+    /// or another ETag than `etag`.
     async fn open(
         client: &aws_sdk_s3::Client,
         bucket: &str,
         key: &str,
-        recorded_size: Option<i64>,
+        known: KnownSize,
         etag: Option<&str>,
     ) -> Result<Self, DumpReadError> {
-        // Some backups are recorded with 0 for an unknown size.
-        let recorded_size = recorded_size.filter(|size| *size > 0);
         let response = get_from(client, bucket, key, 0, etag).await?;
-        // A proxy that sends the object in chunks leaves its length out.
-        let size = response
+        let sent = response
             .content_length()
-            .or(recorded_size)
             .and_then(|size| u64::try_from(size).ok());
-        if let (Some(recorded), Some(actual)) = (recorded_size, size) {
-            if !is_recorded_size(actual, recorded) {
-                return Err(DumpReadError::SizeMismatch {
-                    bucket: bucket.to_string(),
-                    key: key.to_string(),
-                    actual,
-                    recorded,
-                });
-            }
+        let refuted = sent.and_then(|actual| Some((actual, known.expected_instead_of(actual)?)));
+        if let Some((actual, recorded)) = refuted {
+            return Err(DumpReadError::SizeMismatch {
+                bucket: bucket.to_string(),
+                key: key.to_string(),
+                actual,
+                recorded,
+            });
         }
+        // A proxy that sends the object in chunks leaves its length out.
+        let size = sent.or(match known {
+            KnownSize::Checked(size) => Some(size),
+            KnownSize::Recorded(_) => None,
+        });
         Ok(Self {
             client: client.clone(),
             bucket: bucket.to_string(),
@@ -315,8 +342,9 @@ async fn check_dump(
     bucket: &str,
     key: &str,
     recorded_size: Option<i64>,
-) -> Result<(Option<i64>, Option<String>), DumpReadError> {
-    let mut object = DumpObject::open(client, bucket, key, recorded_size, None).await?;
+) -> Result<(KnownSize, Option<String>), DumpReadError> {
+    let recorded = KnownSize::Recorded(recorded_size);
+    let mut object = DumpObject::open(client, bucket, key, recorded, None).await?;
     let mut decoder = MultiGzDecoder::new(std::io::sink());
     while let Some(chunk) = object.next().await? {
         decoder
@@ -326,7 +354,7 @@ async fn check_dump(
     decoder
         .try_finish()
         .map_err(|error| object.damaged(error))?;
-    Ok((i64::try_from(object.read).ok(), object.etag))
+    Ok((KnownSize::Checked(object.read), object.etag))
 }
 
 /// Open the backup and check its size, and that it starts as (or, when it
@@ -335,10 +363,10 @@ async fn open_dump(
     client: &aws_sdk_s3::Client,
     bucket: &str,
     key: &str,
-    recorded_size: Option<i64>,
+    known: KnownSize,
     etag: Option<&str>,
 ) -> Result<(DumpObject, DumpHead), DumpReadError> {
-    let mut object = DumpObject::open(client, bucket, key, recorded_size, etag).await?;
+    let mut object = DumpObject::open(client, bucket, key, known, etag).await?;
     let mut decoder = MultiGzDecoder::new(HeadScan::default());
     let mut chunks = Vec::new();
     let mut held = 0;
@@ -525,6 +553,8 @@ struct DumpTarget<'a> {
     /// Whether it is a service that already holds data, which the restore
     /// replaces.
     in_place: bool,
+    /// How long Docker may fail to say whether the replay ended.
+    unknown_timeout: Duration,
 }
 
 /// Returns once `gate` reports a cancellation.
@@ -568,6 +598,7 @@ impl PostgresService {
                 username: &postgres_config.username,
                 password: &postgres_config.password,
                 in_place,
+                unknown_timeout: REPLAY_UNKNOWN_TIMEOUT,
             },
             gate,
         )
@@ -588,7 +619,8 @@ impl PostgresService {
     ) -> Result<()> {
         let opening = async {
             if !target.in_place {
-                return open_dump(s3_client, bucket, key, recorded_size, None).await;
+                let recorded = KnownSize::Recorded(recorded_size);
+                return open_dump(s3_client, bucket, key, recorded, None).await;
             }
             info!(%bucket, %key, "Checking the whole backup before the current databases are replaced");
             let (size, etag) = check_dump(s3_client, bucket, key, recorded_size).await?;
@@ -671,6 +703,15 @@ impl PostgresService {
             .map_err(|e| {
                 EngineError::failed(&self.name, format!("Failed to create exec: {}", e))
             })?;
+        // From here on the replay may run without Temps knowing how it ends.
+        let removes_rules = cluster && target.in_place;
+        if removes_rules {
+            gate.record_login_rules(LoginRules::Removed)
+                .await
+                .map_err(|error| {
+                    EngineError::failed(&self.name, format!("{error}. No data was changed"))
+                })?;
+        }
         let StartExecResults::Attached {
             mut output,
             mut input,
@@ -739,7 +780,8 @@ impl PostgresService {
                 () = &mut feed => drain.await,
                 () = &mut drain => {}
             }
-            self.replay_exit_code(&exec.id).await
+            self.replay_exit_code(&exec.id, target.unknown_timeout)
+                .await
         };
         let exit_code = tokio::select! {
             biased;
@@ -768,7 +810,14 @@ impl PostgresService {
                 &self.name,
                 format!(
                     "Could not confirm the end of the PostgreSQL dump replay in '{container}'; it \
-                     may still be running"
+                     may still be running{}",
+                    if removes_rules {
+                        ". Apps that use a project login cannot connect until it ended; Temps \
+                         checks every minute and then restores their access. Until then this \
+                         service cannot be restored in place again"
+                    } else {
+                        ""
+                    }
                 ),
             )),
             (None, exit_code) => restore_tool_outcome(
@@ -800,6 +849,16 @@ impl PostgresService {
                 "postgres",
             )
             .await;
+            if removes_rules {
+                let state = match &rules {
+                    Ok(()) => LoginRules::Rebuilt,
+                    Err(_) => LoginRules::NotRebuilt,
+                };
+                // Left as removed, they are checked and rebuilt again.
+                if let Err(error) = gate.record_login_rules(state).await {
+                    warn!(%container, %error, "the project login rules will be rebuilt once more");
+                }
+            }
             if let (Err(replay_error), Err(rules_error)) = (&replay, &rules) {
                 return Err(EngineError::failed(
                     &self.name,
@@ -814,7 +873,7 @@ impl PostgresService {
     /// Wait for the replay to end and return its exit code: a broken
     /// connection to Docker looks like the end of its output. `None` when the
     /// end could not be confirmed in time.
-    async fn replay_exit_code(&self, exec_id: &str) -> Option<i64> {
+    async fn replay_exit_code(&self, exec_id: &str, unknown_timeout: Duration) -> Option<i64> {
         let started = tokio::time::Instant::now();
         let mut last_known = started;
         loop {
@@ -826,13 +885,50 @@ impl PostgresService {
                 Ok(_) => {}
                 Err(error) => debug!(%exec_id, %error, "could not inspect the restore's exec"),
             }
-            if started.elapsed() > REPLAY_END_TIMEOUT
-                || last_known.elapsed() > REPLAY_UNKNOWN_TIMEOUT
-            {
+            if started.elapsed() > REPLAY_END_TIMEOUT || last_known.elapsed() > unknown_timeout {
                 return None;
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
+    }
+
+    /// Whether the replay of a whole-server dump may still be running in this
+    /// service's container, whoever started it. An error means that it could
+    /// not be told.
+    pub async fn dump_replay_may_run(&self, service_config: ServiceConfig) -> Result<bool> {
+        let config = self.get_postgres_config(service_config)?;
+        self.dump_replay_may_run_in(&self.get_live_container_name(&config))
+            .await
+    }
+
+    async fn dump_replay_may_run_in(&self, container: &str) -> Result<bool> {
+        let options = None::<bollard::query_parameters::InspectContainerOptions>;
+        let running = match self.docker.inspect_container(container, options).await {
+            Ok(found) => found.state.and_then(|state| state.running),
+            // Its processes went with it.
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => Some(false),
+            Err(error) => return Err(error.into()),
+        };
+        if running == Some(false) {
+            return Ok(false);
+        }
+        super::project_login::ProjectLoginAccess::replay_holds_lock(&self.docker, container).await
+    }
+
+    /// Put the access rules of the project logins back after the replay of a
+    /// whole-server dump ended.
+    pub async fn rebuild_login_rules(&self, service_config: ServiceConfig) -> Result<()> {
+        let config = self.get_postgres_config(service_config)?;
+        super::project_login::ProjectLoginAccess::restore_database_rules(
+            &self.docker,
+            &self.get_live_container_name(&config),
+            &config.username,
+            &config.password,
+            "postgres",
+        )
+        .await
     }
 }
 

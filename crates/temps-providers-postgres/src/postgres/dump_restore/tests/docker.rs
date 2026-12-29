@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::externalsvc::exec_util::run_exec;
+use crate::postgres::project_login::ProjectLoginAccess;
 use temps_test_containers::TestContainerExt;
 use testcontainers::core::Mount;
 use testcontainers::runners::AsyncRunner;
@@ -178,6 +179,7 @@ impl Database {
                     username: "postgres",
                     password: PASSWORD,
                     in_place,
+                    unknown_timeout: Duration::from_secs(2),
                 },
                 gate,
             )
@@ -396,20 +398,25 @@ async fn an_old_server_refuses_project_logins_before_anything_is_dropped() {
     assert_eq!(database.orders().await, orders);
 }
 
-/// Forwards connections to the Docker daemon, and cuts one that starts an
-/// exec once it carried `limit` bytes to it. `None` when the daemon has no
-/// Unix socket.
-async fn docker_cut_after(limit: usize) -> Option<Docker> {
+/// The daemon's Unix socket, when it has one.
+fn docker_socket() -> Option<String> {
     #[allow(
         clippy::disallowed_methods,
         reason = "test: the daemon the Docker client itself connects to"
     )]
     let host = std::env::var("DOCKER_HOST").unwrap_or_default();
-    let socket = match host.strip_prefix("unix://") {
-        Some(path) => path.to_string(),
-        None if host.is_empty() => "/var/run/docker.sock".to_string(),
-        None => return None,
-    };
+    match host.strip_prefix("unix://") {
+        Some(path) => Some(path.to_string()),
+        None if host.is_empty() => Some("/var/run/docker.sock".to_string()),
+        None => None,
+    }
+}
+
+/// Forwards connections to the Docker daemon, and cuts one that starts an
+/// exec once it carried `limit` bytes to it. `None` when the daemon has no
+/// Unix socket.
+async fn docker_cut_after(limit: usize) -> Option<Docker> {
+    let socket = docker_socket()?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
@@ -436,6 +443,50 @@ async fn docker_cut_after(limit: usize) -> Option<Docker> {
                 let mut limited = from_client.take(limit as u64);
                 tokio::select! {
                     _ = tokio::io::copy(&mut limited, &mut to_daemon) => {}
+                    _ = tokio::io::copy(&mut from_daemon, &mut to_client) => {}
+                }
+            });
+        }
+    });
+    let url = format!("http://{address}");
+    Some(Docker::connect_with_http(&url, 120, bollard::API_DEFAULT_VERSION).expect("a client"))
+}
+
+/// The same daemon, except that the connection of an exec breaks soon after its
+/// input ended, and that it never says how the exec ended.
+async fn docker_silent_about_ends() -> Option<Docker> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    let socket = docker_socket()?;
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let mut daemon = tokio::net::UnixStream::connect(&socket)
+                .await
+                .expect("the daemon");
+            tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let (mut from_client, mut to_client) = client.split();
+                let (mut from_daemon, mut to_daemon) = daemon.split();
+                let requests = async {
+                    let mut request = vec![0; 16 * 1024];
+                    while let Ok(read @ 1..) = from_client.read(&mut request).await {
+                        let line = String::from_utf8_lossy(&request[..read.min(200)]).into_owned();
+                        let line = line.lines().next().unwrap_or_default();
+                        if line.contains("/exec/") && line.contains("/json") {
+                            return;
+                        }
+                        if to_daemon.write_all(&request[..read]).await.is_err() {
+                            return;
+                        }
+                    }
+                    // The input ended: the connection breaks before the output does.
+                    let _ = to_daemon.shutdown().await;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                };
+                tokio::select! {
+                    () = requests => {}
                     _ = tokio::io::copy(&mut from_daemon, &mut to_client) => {}
                 }
             });
@@ -614,4 +665,179 @@ async fn pg_dump_restores_stream_into_the_container() {
         .await
         .expect_err("an invalid cluster dump restored successfully");
     assert_restricted().await;
+}
+
+/// Docker does not say how the replay ended: apps stay locked out while it may
+/// still run, that is remembered, and once it ended their access comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_logins_come_back_after_a_replay_whose_end_was_unknown() {
+    let Some(database) = Database::start("postgres:17-alpine").await else {
+        return;
+    };
+    let Some(silent) = docker_silent_about_ends().await else {
+        println!("The Docker daemon has no Unix socket, skipping");
+        return;
+    };
+    database.sql("postgres", "CREATE DATABASE orders").await;
+    let roles = format!(
+        "CREATE ROLE temps_project_login_guard NOLOGIN;
+         CREATE ROLE {PROJECT_ROLE} LOGIN;
+         GRANT temps_project_login_guard TO {PROJECT_ROLE};
+         ALTER DATABASE orders OWNER TO {PROJECT_ROLE};"
+    );
+    database.sql("postgres", &roles).await;
+    let backup = database.backup().await;
+    let login = || async {
+        let connect = [
+            "psql",
+            "-Xw",
+            "-U",
+            PROJECT_ROLE,
+            "-d",
+            "orders",
+            "-tAc",
+            "SELECT 1",
+        ];
+        database.exec(&connect).await
+    };
+    let container = database.container.id();
+    let service = PostgresService::new("orders".to_string(), Arc::new(database.docker.clone()));
+
+    // Nothing is replayed when it could not be remembered.
+    let gate = Gate {
+        records_nothing: true,
+        ..Gate::default()
+    };
+    let (refused, _) = database
+        .restore_gated(&database.docker, "db.sql.gz", &backup, true, |_| {}, &gate)
+        .await;
+    let error = refused.expect_err("not recorded").to_string();
+    assert!(error.contains("No data was changed"), "{error}");
+    assert!(!service
+        .dump_replay_may_run_in(container)
+        .await
+        .expect("no replay"));
+
+    // A dump whose last statement takes a while, sent whole.
+    let mut slow = String::new();
+    std::io::Read::read_to_string(
+        &mut flate2::read::MultiGzDecoder::new(backup.as_slice()),
+        &mut slow,
+    )
+    .expect("a dump");
+    slow.push_str("\nSELECT pg_sleep(20);\n");
+    let slow = gzip(slow.as_bytes());
+    let gate = Gate::default();
+    let restore = database.restore_gated(&silent, "db.sql.gz", &slow, true, |_| {}, &gate);
+    // The output of the replay ends for Temps before the replay does.
+    let (result, _) = tokio::time::timeout(TIMEOUT, restore)
+        .await
+        .expect("the restore gives up");
+    let error = result.expect_err("an unknown end").to_string();
+    assert!(error.contains("may still be running"), "{error}");
+    assert!(error.contains("project login"), "{error}");
+    let recorded = gate.login_rules.lock().expect("rules").clone();
+    assert_eq!(recorded, [LoginRules::Removed]);
+    login().await.expect_err("the rules are gone");
+
+    // Known only from the container itself, so also after a restart of Temps.
+    for _ in 0..120 {
+        let running = service.dump_replay_may_run_in(container).await;
+        if !running.expect("the container answers") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let running = service.dump_replay_may_run_in(container).await;
+    assert!(!running.expect("the container answers"), "it never ended");
+    ProjectLoginAccess::restore_database_rules(
+        &database.docker,
+        container,
+        "postgres",
+        PASSWORD,
+        "postgres",
+    )
+    .await
+    .expect("rebuilt");
+    login().await.expect("the access is back");
+
+    // The usual restore leaves nothing to do.
+    let gate = Gate::default();
+    let (restored, _) = database
+        .restore_gated(&database.docker, "db.sql.gz", &backup, true, |_| {}, &gate)
+        .await;
+    restored.expect("restored");
+    let recorded = gate.login_rules.lock().expect("rules").clone();
+    assert_eq!(recorded, [LoginRules::Removed, LoginRules::Rebuilt]);
+    login().await.expect("still there");
+}
+
+/// A replay is known to run or to have ended from its container alone, and a
+/// second one does not start next to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_running_replay_is_seen_and_keeps_another_out() {
+    let Some(database) = Database::start("postgres:17-alpine").await else {
+        return;
+    };
+    let service = PostgresService::new("orders".to_string(), Arc::new(database.docker.clone()));
+    let container = database.container.id();
+    let command = ProjectLoginAccess::guarded_cluster_dump_command("sleep 600");
+    let environment = "export PGUSER=postgres PGHOST= TEMPS_RESTORE_HAS_PROJECT_LOGINS=0";
+    let replay = format!("{environment}\n{command}");
+    let exec = database
+        .docker
+        .create_exec(
+            container,
+            CreateExecOptions {
+                cmd: Some(vec!["sh", "-c", replay.as_str()]),
+                user: Some("postgres"),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create the replay");
+    let detached = bollard::exec::StartExecOptions {
+        detach: true,
+        ..Default::default()
+    };
+    database
+        .docker
+        .start_exec(&exec.id, Some(detached))
+        .await
+        .expect("start the replay");
+    let mut running = false;
+    for _ in 0..50 {
+        running = service
+            .dump_replay_may_run_in(container)
+            .await
+            .expect("the container answers");
+        if running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(running, "the replay was not seen");
+
+    let dump = format!(
+        "{}\nCREATE ROLE late;\n",
+        crate::dump_filter::PG_DUMPALL_HEADER
+    );
+    let error = database
+        .restore("db.sql.gz", &gzip(dump.as_bytes()))
+        .await
+        .expect_err("next to another")
+        .to_string();
+    assert!(
+        error.contains("Another restore is still running"),
+        "{error}"
+    );
+    let late = "SELECT count(*) FROM pg_roles WHERE rolname = 'late'";
+    assert_eq!(database.sql("postgres", late).await, "0");
+
+    // A container that went away took its processes with it.
+    let absent = format!("temps-test-absent-{}", uuid::Uuid::new_v4());
+    assert!(!service
+        .dump_replay_may_run_in(&absent)
+        .await
+        .expect("it does not exist"));
 }

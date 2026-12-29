@@ -1373,6 +1373,7 @@ mod tests {
                     cancel_requested_by: Set(None),
                     restored_login_encrypted: Set(None),
                     restored_inventory: Set(None),
+                    login_rules: Set(None),
                 },
                 Some(self.backup_id),
                 self.service_id,
@@ -1741,6 +1742,7 @@ mod tests {
             cancel_requested_by: None,
             restored_login_encrypted: None,
             restored_inventory: None,
+            login_rules: None,
         }
     }
 
@@ -2133,6 +2135,7 @@ mod tests {
         let before_upgrade = temps_entities::restore_runs::Model {
             restored_login_encrypted: None,
             restored_inventory: None,
+            login_rules: None,
             ..none_recorded.clone()
         };
         assert_eq!(
@@ -2147,6 +2150,7 @@ mod tests {
         let unreadable = temps_entities::restore_runs::Model {
             restored_login_encrypted: Some("not-a-sealed-value".to_string()),
             restored_inventory: None,
+            login_rules: None,
             ..none_recorded
         };
         assert_eq!(

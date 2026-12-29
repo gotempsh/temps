@@ -27,6 +27,9 @@ pub(super) const ADOPT_DATABASE_CONNECT: &str = include_str!("project_login_adop
 pub(super) const ROLE_PREFIX: &str = "temps_project_";
 const GUARD_ROLE: &str = "temps_project_login_guard";
 const STANDALONE_PORT: u16 = 5432;
+/// Held by the replay of a whole-server dump for as long as it runs. A restart of
+/// the container ends the replay and with it the lock.
+const REPLAY_LOCK: &str = "/tmp/temps-replay.lock";
 pub(super) const MIN_PROJECT_LOGIN_MAJOR: u32 = 16;
 pub(super) const INITIALIZING_DATABASE_PREFIX: &str = "temps_project_init_";
 pub(super) const INSTALL_COMMON_EXTENSIONS: &str = r#"
@@ -923,11 +926,39 @@ impl ProjectLoginAccess {
     /// The dump arrives on that exec's standard input, so the guard gets none.
     /// `TEMPS_RESTORE_HAS_PROJECT_LOGINS=1` in the exec's environment makes the
     /// guard refuse a server that cannot restrict those logins.
+    ///
+    /// Every process of the replay holds [`REPLAY_LOCK`] until it ends, so
+    /// [`Self::replay_holds_lock`] can tell without the exec's ID.
     pub(super) fn guarded_cluster_dump_command(replay: &str) -> String {
         format!(
-            "set -e\n(export TEMPS_PROJECT_ROLE='' TEMPS_PROJECT_HBA_RULES='' \
+            "set -e\nexec 8>>{REPLAY_LOCK}\nflock -n 8 || {{ \
+             echo 'Another restore is still running in this database' >&2; exit 1; }}\n(export TEMPS_PROJECT_ROLE='' TEMPS_PROJECT_HBA_RULES='' \
              TEMPS_RESET_PROJECT_HBA=1\n{INSTALL_HBA}\n) </dev/null\nset +e\n{replay}"
         )
+    }
+
+    /// Whether a replay started by [`Self::guarded_cluster_dump_command`] is
+    /// still running in `container`.
+    pub(super) async fn replay_holds_lock(docker: &Docker, container: &str) -> Result<bool> {
+        let probe =
+            format!("exec 8>>{REPLAY_LOCK}; if flock -n 8; then echo ended; else echo running; fi");
+        let result = run_exec_as(
+            docker,
+            container,
+            vec!["sh".into(), "-c".into(), probe],
+            None,
+            Duration::from_secs(30),
+            Some("postgres"),
+        )
+        .await?;
+        match result.output.trim() {
+            "ended" => Ok(false),
+            "running" => Ok(true),
+            other => Err(EngineError::failed(
+                container,
+                format!("Could not tell whether a restore is still running: {other}"),
+            )),
+        }
     }
 
     /// WAL and logical dumps preserve role membership and database ownership,

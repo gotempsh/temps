@@ -1243,6 +1243,28 @@ pub struct StagedRestoreStillRunning {
     pub reason: String,
 }
 
+/// Where a restore stands with the access rules of the project logins, which the
+/// replay of a whole-server PostgreSQL dump removes and which are rebuilt once
+/// it ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginRules {
+    /// The replay starts now, and may be running until it is known to have ended.
+    Removed,
+    /// The replay ended, but the rules could not be rebuilt.
+    NotRebuilt,
+    /// The rules are in place again.
+    Rebuilt,
+}
+
+/// [`RestoreGate::record_login_rules`] could not record its state.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("Could not record the state of the project login rules of {target}: {reason}")]
+pub struct LoginRulesNotRecorded {
+    /// Name of the service (or container) the restore is writing to.
+    pub target: String,
+    pub reason: String,
+}
+
 /// Hooks a restore orchestrator hands to an engine so a restore can be
 /// cancelled while it is still only *reading* the backup.
 ///
@@ -1260,6 +1282,16 @@ pub trait RestoreGate: Send + Sync {
 
     /// Enter the write phase. `Err` means a cancellation was recorded first.
     async fn begin_target_writes(&self) -> std::result::Result<(), RestoreCancelled>;
+
+    /// Remember, also across a restart, where an in-place restore stands with
+    /// the access rules of the project logins. An engine must not remove them
+    /// when [`LoginRules::Removed`] was not recorded.
+    async fn record_login_rules(
+        &self,
+        _state: LoginRules,
+    ) -> std::result::Result<(), LoginRulesNotRecorded> {
+        Ok(())
+    }
 }
 
 /// A gate for callers with no cancellation (CLI restores, tests): never

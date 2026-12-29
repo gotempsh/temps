@@ -13960,6 +13960,60 @@ async fn test_orphaned_service_containers_migration_up_down_up() -> anyhow::Resu
     Ok(())
 }
 
+/// Restores from before the upgrade have nothing left to do; `down` drops only
+/// what was remembered.
+#[tokio::test]
+async fn test_restore_login_rules_migration_up_down_up() -> anyhow::Result<()> {
+    let container = start_pg_container!("test_restore_login_rules_migration_up_down_up");
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+
+    let target = "m20261230_000010_restore_login_rules";
+    let before = Migrator::migrations().len() as u32 - steps_back_to(target);
+    Migrator::up(&db, Some(before)).await?;
+    assert!(!column_exists(&db, "restore_runs", "login_rules").await?);
+    db.execute_unprepared(
+        "INSERT INTO users (name, email, email_verified) \
+         VALUES ('Tester', 'tester@example.com', true); \
+         INSERT INTO external_services (name, service_type, status, created_at, updated_at) \
+         VALUES ('orders', 'postgres', 'running', now(), now()); \
+         INSERT INTO restore_runs (source_service_id, mode, status, phase, log_id, created_by) \
+         SELECT s.id, 'in_place', 'failed', 'failed', 'log-1', u.id \
+         FROM external_services s, users u",
+    )
+    .await?;
+
+    Migrator::up(&db, Some(1)).await?;
+    let count = |condition: &'static str| {
+        let sql = format!("SELECT COUNT(*) AS n FROM restore_runs WHERE {condition}");
+        let statement = sea_orm::Statement::from_string(sea_orm::DatabaseBackend::Postgres, sql);
+        let db = &db;
+        async move {
+            let row = db.query_one(statement).await?.expect("count returns a row");
+            anyhow::Ok(row.try_get::<i64>("", "n")?)
+        }
+    };
+    assert_eq!(count("login_rules IS NULL").await?, 1);
+    for (state, accepted) in [("removed", true), ("not_rebuilt", true), ("other", false)] {
+        let update = format!("UPDATE restore_runs SET login_rules = '{state}'");
+        assert_eq!(
+            db.execute_unprepared(&update).await.is_ok(),
+            accepted,
+            "{state}"
+        );
+    }
+    assert_eq!(count("login_rules = 'not_rebuilt'").await?, 1);
+
+    roll_back_through(&db, target).await?;
+    assert!(!column_exists(&db, "restore_runs", "login_rules").await?);
+    Migrator::up(&db, Some(1)).await?;
+    assert_eq!(count("login_rules IS NULL").await?, 1);
+    Ok(())
+}
+
 /// A clean-up recorded before the container's ID was kept has none after the
 /// upgrade and stays pending; `down` drops the ID and keeps the clean-ups.
 #[tokio::test]
