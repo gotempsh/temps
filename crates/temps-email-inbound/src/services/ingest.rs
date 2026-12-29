@@ -961,7 +961,7 @@ impl IngestQueue {
                         // Kept on the message's own row; the health check
                         // lists these on their own.
                         if let Err(error) = service.process_missed(missed_id).await {
-                            warn!(missed_id, %error, "Could not take in a stored message");
+                            error!(missed_id, %error, "Could not take in a stored message");
                         }
                         continue;
                     }
@@ -1013,7 +1013,7 @@ impl IngestQueue {
                             }
                         }
                     }
-                    Err(error) => warn!(%error, "Could not look for missed messages to take in"),
+                    Err(error) => error!(%error, "Could not look for missed messages to take in"),
                 }
             }
             debug!("Inbound email sweep stopped");

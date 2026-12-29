@@ -15,7 +15,7 @@ use temps_core::plugin::{
 use temps_core::{AuditLogger, JobQueue};
 use temps_email::ProviderService;
 use temps_email_tracking::SnsVerifier;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 use utoipa::openapi::OpenApi;
 use utoipa::OpenApi as OpenApiTrait;
 
@@ -152,7 +152,7 @@ impl TempsPlugin for EmailInboundPlugin {
                 loop {
                     tick.tick().await;
                     if let Err(error) = recovery.run_once().await {
-                        warn!(
+                        error!(
                             %error,
                             "Looking for received mail without a notification failed; retrying \
                              next interval"

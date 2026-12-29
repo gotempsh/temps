@@ -45,7 +45,7 @@ use temps_email::ProviderService;
 use temps_entities::{
     email_inbound_domains, email_inbound_handled, email_inbound_missed, email_inbound_recovery,
 };
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info};
 
 use super::ingest::{given_up, DEAD_RECEIPT_DAYS};
 use super::{AwsFactory, OBJECT_PREFIX};
@@ -143,7 +143,7 @@ impl RecoveryService {
             match self.sweep(&domain).await {
                 Ok(count) => found += count,
                 Err(error) => {
-                    warn!(
+                    error!(
                         inbound_domain_id = domain.id,
                         %error,
                         "Could not look for received mail without a notification"
