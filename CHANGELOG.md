@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.0-beta.70] - 2026-12-28
+## [0.1.0-beta.70] - 2026-12-29
 
 ### Added
 
@@ -66,6 +66,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **host-policy:** Run managed-service maintenance as typed operations the worker builds itself ([#2643](https://github.com/gotempsh/temps/issues/2643))
 - **deployments:** Remove names from archives of images uploaded to older versions ([#2745](https://github.com/gotempsh/temps/issues/2745))
 - **deployments:** Make image updates wait for rollbacks, pauses and failover recovery ([#2675](https://github.com/gotempsh/temps/issues/2675))
+- **web:** Make the first deploy on a fresh instance end in a link that opens ([#2708](https://github.com/gotempsh/temps/issues/2708))
+- **deployments:** Tell a plugin's deployment check when a scan chose the image ([#2771](https://github.com/gotempsh/temps/issues/2771))
+- **otel:** Store the logs apps send in ClickHouse when it is turned on ([#2765](https://github.com/gotempsh/temps/issues/2765))
+- **deployments:** Choose what a project's apps may do in the Temps API ([#2658](https://github.com/gotempsh/temps/issues/2658))
 
 ### Build
 
@@ -82,6 +86,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **release:** Retry image signing when Sigstore is briefly unavailable ([#2398](https://github.com/gotempsh/temps/issues/2398))
 - **workflows:** Try image downloads again in the workflow template tests ([#2633](https://github.com/gotempsh/temps/issues/2633))
 - **release:** Run the first-run and upgrade tests on Linux ARM64 for every published nightly ([#2635](https://github.com/gotempsh/temps/issues/2635))
+- Run every GitHub Action from a fixed commit ([#2770](https://github.com/gotempsh/temps/issues/2770))
 
 ### Documentation
 
@@ -91,6 +96,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **adr:** ADR-133, chat channels for the Temps assistant, starting with Slack ([#2594](https://github.com/gotempsh/temps/issues/2594))
 - PostgreSQL provides POSTGRES_URL, and describe auto-resolve as it works ([#2618](https://github.com/gotempsh/temps/issues/2618))
 - **cli:** Document every command group in the generated CLI reference ([#2688](https://github.com/gotempsh/temps/issues/2688))
+- **ci:** Deploy the commit CI tested in the CI gate examples ([#2778](https://github.com/gotempsh/temps/issues/2778))
 
 ### Fixed
 
@@ -232,6 +238,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **web:** List the selected environment's variables on the Variables page ([#2718](https://github.com/gotempsh/temps/issues/2718))
 - **cli:** Keep the /api prefix when Swagger UI adds its trailing slash ([#2734](https://github.com/gotempsh/temps/issues/2734))
 - **backup:** Stream PostgreSQL restores from S3 without staging them on disk ([#2709](https://github.com/gotempsh/temps/issues/2709))
+- **reachability:** Show an app that opens on its own network as reachable ([#2707](https://github.com/gotempsh/temps/issues/2707))
+- **providers:** Refuse major version upgrades of PostgreSQL clusters and say what to do instead ([#2753](https://github.com/gotempsh/temps/issues/2753))
+- **deployments:** Deliver project-wide environment variables on normal deploys ([#2769](https://github.com/gotempsh/temps/issues/2769))
+- **deployments:** Raise no monitoring lost alarm when an environment wakes up ([#2756](https://github.com/gotempsh/temps/issues/2756))
+- **providers:** Stop advising to recreate a database container that would lose its data ([#2720](https://github.com/gotempsh/temps/issues/2720))
+- **providers:** Delete a service container only if it is still the same one ([#2754](https://github.com/gotempsh/temps/issues/2754))
+- **deployments:** Replace API tokens this installation can no longer read, and refuse certificates sealed with the wrong key ([#2766](https://github.com/gotempsh/temps/issues/2766))
+- **providers:** Check a worker database's data before advising a new container ([#2722](https://github.com/gotempsh/temps/issues/2722))
+- **proxy:** Get certificates for sandbox previews with on-demand TLS ([#2773](https://github.com/gotempsh/temps/issues/2773))
+- **providers:** Never let a cluster take or delete another service's container ([#2755](https://github.com/gotempsh/temps/issues/2755))
 
 ### Miscellaneous
 
