@@ -528,6 +528,9 @@ async fn a_slower_run_does_not_undo_a_finished_scan() {
     let Some((h, recovery)) = receiving().await else {
         return;
     };
+    // The row starts at the time the harness set the domain up, just now.
+    recovery.state(&h.domain).await.unwrap();
+    rewind(&h).await;
     let before = recovery.state(&h.domain).await.unwrap();
     recovery.run_once().await.unwrap();
     recovery
