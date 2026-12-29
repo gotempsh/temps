@@ -108,7 +108,7 @@ pub enum InboundError {
     #[error(
         "Stored message s3://{bucket}/{key} arrived within {minutes} minutes of the creation of \
          receiving address {address_id}, so it may have been sent to someone who had the address \
-         before; it is not taken in"
+         before; that address does not get it"
     )]
     AddressTooNew {
         bucket: String,

@@ -409,6 +409,7 @@ async fn an_address_made_at_about_the_time_the_mail_came_does_not_get_it() {
         )
         .await;
         execute(&h, "DELETE FROM email_inbound_missed").await;
+        execute(&h, "DELETE FROM email_inbound_handled").await;
         rewind(&h).await;
         assert_eq!(recovery.run_once().await.unwrap(), 1);
         let errors = work(&h).await;
@@ -427,6 +428,61 @@ async fn an_address_made_at_about_the_time_the_mail_came_does_not_get_it() {
     h.ingest.accept(&h.topic(), "sns-1", &body).await.unwrap();
     assert!(work(&h).await.is_empty());
     assert_eq!(stored_for(&h, SUPPORT).await, 1);
+    assert_eq!(found(&h).await.unrecoverable, 0);
+}
+
+/// One recipient's address is too new to tell whose mail it was. The other's
+/// is not, and must not miss the message for it.
+#[tokio::test]
+async fn one_doubtful_address_does_not_hold_the_message_back_from_the_others() {
+    let Some((h, recovery)) = receiving().await else {
+        return;
+    };
+    const SALES: &str = "sales@in.example.com";
+    const NOBODY: &str = "nobody@in.example.com";
+    h.address("sales", false).await;
+    execute(
+        &h,
+        "UPDATE email_inbound_addresses SET created_at = now() - interval '65 minutes' \
+         WHERE local_part = 'sales'",
+    )
+    .await;
+    let recipients = [SALES, SUPPORT, NOBODY];
+    store(&h, "both", &recipients, Span::hours(1));
+    assert_eq!(recovery.run_once().await.unwrap(), 1);
+    let errors = work(&h).await;
+    assert!(
+        matches!(errors[..], [InboundError::AddressTooNew { .. }]),
+        "{errors:?}"
+    );
+    assert_eq!(stored_for(&h, SUPPORT).await, 1);
+    assert_eq!(stored_for(&h, SALES).await, 0);
+    assert_eq!(outbox(&h).await.len(), 1);
+    let unrouted: Vec<String> = email_inbound_unrouted::Entity::find()
+        .select_only()
+        .column(email_inbound_unrouted::Column::Recipient)
+        .into_tuple()
+        .all(h.db.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(unrouted, [NOBODY], "the doubtful one has no outcome yet");
+    let status = found(&h).await;
+    assert_eq!((status.recovered, status.unrecoverable), (1, 1));
+    assert_eq!(status.waiting, 0);
+
+    // Neither the worker nor a later run starts it again.
+    rewind(&h).await;
+    assert_eq!(recovery.run_once().await.unwrap(), 0);
+    assert!(work(&h).await.is_empty());
+    assert_eq!(found(&h).await.unrecoverable, 1);
+
+    // Its notification still settles it, and only for the doubtful one.
+    let body = receipt_json("both", &recipients, &h.bucket(), "mail/both", &h.topic());
+    h.ingest.accept(&h.topic(), "sns-1", &body).await.unwrap();
+    assert!(work(&h).await.is_empty());
+    assert_eq!(stored_for(&h, SUPPORT).await, 1);
+    assert_eq!(stored_for(&h, SALES).await, 1);
+    assert_eq!(outbox(&h).await.len(), 2);
     assert_eq!(found(&h).await.unrecoverable, 0);
 }
 

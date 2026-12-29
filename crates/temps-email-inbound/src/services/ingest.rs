@@ -104,6 +104,14 @@ struct Routed {
     address: email_inbound_addresses::Model,
 }
 
+/// Recipients of a recovered message for whom it is not known whose address
+/// it was. They get nothing and leave no trace of an outcome, so a
+/// notification that still comes decides about them.
+struct SetAside {
+    recipients: Vec<String>,
+    reason: InboundError,
+}
+
 impl IngestService {
     pub fn new(
         db: Arc<DatabaseConnection>,
@@ -134,6 +142,11 @@ impl IngestService {
     /// again in the meantime, possibly for another project, is not who the
     /// mail was sent to, so its recipient is logged as unrouted instead.
     /// Both times come from this host's clock, so no skew allowance is needed.
+    ///
+    /// The notification itself may be late too (SNS retries for about an
+    /// hour), so an address created clearly after SES received the mail does
+    /// not get it either. That time is from another clock, hence the
+    /// allowance of [`SETTLE_MINUTES`].
     async fn ingest_accepted(
         &self,
         envelope_topic: &str,
@@ -246,6 +259,7 @@ impl IngestService {
 
         let mut routed = Vec::new();
         let mut unrouted = Vec::new();
+        let mut set_aside: Option<SetAside> = None;
         let mut probes = 0;
         let mut already_stored = 0;
         for (recipient, base, tag) in parsed_recipients {
@@ -266,25 +280,33 @@ impl IngestService {
                 already_stored += 1;
                 continue;
             }
+            let allowance = chrono::Duration::minutes(SETTLE_MINUTES);
             let existed_on_arrival = |address: &email_inbound_addresses::Model| {
                 accepted_at.is_none_or(|accepted| address.created_at <= accepted)
+                    && address.created_at <= mail.received_at + allowance
             };
             // A recovered message has S3's arrival time and an address this
             // host's creation time. Between clocks AWS still accepts, neither
             // order is certain, and the address may have been another
-            // project's. Nothing is written, so a notification that still
-            // comes, accepted by this host's clock, decides as always.
+            // project's. The other recipients still get the message.
             if let (true, Some(arrived), Some(address)) =
                 (recovered, accepted_at, addresses.get(&base))
             {
                 let apart = (address.created_at - arrived).abs();
-                if apart < chrono::Duration::minutes(SETTLE_MINUTES) {
-                    return Err(InboundError::AddressTooNew {
-                        bucket: mail.bucket,
-                        key: mail.key,
-                        address_id: address.id,
-                        minutes: SETTLE_MINUTES,
-                    });
+                if apart < allowance {
+                    set_aside
+                        .get_or_insert_with(|| SetAside {
+                            recipients: Vec::new(),
+                            reason: InboundError::AddressTooNew {
+                                bucket: mail.bucket.clone(),
+                                key: mail.key.clone(),
+                                address_id: address.id,
+                                minutes: SETTLE_MINUTES,
+                            },
+                        })
+                        .recipients
+                        .push(recipient);
+                    continue;
                 }
             }
             match addresses.get(&base).filter(|a| existed_on_arrival(a)) {
@@ -310,11 +332,13 @@ impl IngestService {
                 self.delete_object(&domain, &mail).await;
             }
             let txn = self.db.begin().await?;
-            finish(&txn, domain.id, &mail, recovered).await?;
+            finish(&txn, domain.id, &mail, recovered, set_aside.as_ref()).await?;
             txn.commit().await?;
             (0, already_stored)
         } else {
-            let (stored, duplicates) = self.store(&domain, &mail, routed, stored).await?;
+            let (stored, duplicates) = self
+                .store(&domain, &mail, routed, stored, set_aside.as_ref())
+                .await?;
             (stored, duplicates + already_stored)
         };
 
@@ -328,6 +352,9 @@ impl IngestService {
             recovered,
             "Received email processed"
         );
+        if let Some(SetAside { reason, .. }) = set_aside {
+            return Err(reason);
+        }
         Ok(IngestOutcome::Processed {
             stored,
             duplicates,
@@ -435,6 +462,7 @@ impl IngestService {
         mail: &ReceivedMail,
         routed: Vec<Routed>,
         stored: Option<Bytes>,
+        set_aside: Option<&SetAside>,
     ) -> Result<(usize, usize), InboundError> {
         let recovered = stored.is_some();
         let raw = match stored {
@@ -587,7 +615,7 @@ impl IngestService {
         }
         // With the message, so a restart or an error can neither store it
         // uncounted nor bring it back after it was deleted.
-        finish(&txn, domain.id, mail, recovered).await?;
+        finish(&txn, domain.id, mail, recovered, set_aside).await?;
         if recovered && inserted_count > 0 {
             super::recovery::count_recovered(&txn, domain.id).await?;
         }
@@ -768,14 +796,21 @@ impl IngestService {
 /// - Who it was handled for. Deleting the message later leaves its object in
 ///   the bucket, and neither the recovery sweep nor a late notification may
 ///   bring it back.
-/// - If the sweep queued it, that is done too.
+/// - If the sweep queued it, that is done too, or given up for the recipients
+///   that were set aside, so the health check counts it.
 /// - The domain receives. A recovered message arrived long before now.
 async fn finish(
     txn: &DatabaseTransaction,
     domain_id: i32,
     mail: &ReceivedMail,
     recovered: bool,
+    set_aside: Option<&SetAside>,
 ) -> Result<(), InboundError> {
+    let recipients: Vec<&String> = mail
+        .recipients
+        .iter()
+        .filter(|r| set_aside.is_none_or(|aside| !aside.recipients.contains(r)))
+        .collect();
     txn.execute(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
         "INSERT INTO email_inbound_handled AS h \
@@ -788,16 +823,34 @@ async fn finish(
             domain_id.into(),
             mail.ses_message_id.clone().into(),
             mail.received_at.into(),
-            serde_json::json!(mail.recipients).into(),
+            serde_json::json!(recipients).into(),
         ],
     ))
     .await?;
-    email_inbound_missed::Entity::delete_many()
-        .filter(email_inbound_missed::Column::InboundDomainId.eq(domain_id))
-        .filter(email_inbound_missed::Column::SesMessageId.eq(mail.ses_message_id.clone()))
-        .exec(txn)
-        .await?;
     let now = chrono::Utc::now();
+    let queued = email_inbound_missed::Column::InboundDomainId
+        .eq(domain_id)
+        .and(email_inbound_missed::Column::SesMessageId.eq(mail.ses_message_id.clone()));
+    if let Some(SetAside { reason, .. }) = set_aside {
+        email_inbound_missed::Entity::update_many()
+            .col_expr(
+                email_inbound_missed::Column::Failures,
+                Expr::value(MAX_RECEIPT_ATTEMPTS),
+            )
+            .col_expr(
+                email_inbound_missed::Column::LastError,
+                Expr::value(reason.to_string()),
+            )
+            .col_expr(email_inbound_missed::Column::UpdatedAt, Expr::value(now))
+            .filter(queued)
+            .exec(txn)
+            .await?;
+    } else {
+        email_inbound_missed::Entity::delete_many()
+            .filter(queued)
+            .exec(txn)
+            .await?;
+    }
     let received_at = if recovered { mail.received_at } else { now };
     email_inbound_domains::Entity::update_many()
         .col_expr(

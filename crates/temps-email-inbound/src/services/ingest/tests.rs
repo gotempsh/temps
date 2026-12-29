@@ -670,6 +670,44 @@ async fn a_delayed_receipt_never_reaches_an_address_recreated_for_another_projec
     assert_eq!(stored[0].project_id, other_project);
 }
 
+/// SNS was late, not Temps: the address was created before the notification
+/// came, but well after SES received the mail.
+#[tokio::test]
+async fn a_late_notification_never_reaches_an_address_created_after_the_mail_came() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    h.address("support", false).await;
+    let time = |at: chrono::DateTime<chrono::Utc>| serde_json::to_string(&at).unwrap();
+    let received_at = crate::notification::fixtures::received_at();
+    let earlier = |body: &str, minutes: i64| {
+        let at = received_at - chrono::Duration::minutes(minutes);
+        let changed = body.replace(&time(received_at), &time(at));
+        assert_ne!(changed, body);
+        changed
+    };
+
+    let body = earlier(&h.deliver("ses-late", &["support@in.example.com"]), 30);
+    let id = h.ingest.accept(&h.topic(), "sns-late", &body).await;
+    let id = id.unwrap().unwrap();
+    h.ingest.process_receipt(id).await.unwrap();
+    assert_eq!(stored_for(&h, "support@in.example.com").await, 0);
+    assert!(outbox(&h).await.is_empty(), "no webhook queued");
+    let unrouted = email_inbound_unrouted::Entity::find()
+        .count(h.db.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(unrouted, 1, "logged as unrouted instead");
+
+    // A server clock that runs a few minutes ahead must not cost a new
+    // address its first mail.
+    let body = earlier(&h.deliver("ses-first", &["support@in.example.com"]), 5);
+    let id = h.ingest.accept(&h.topic(), "sns-first", &body).await;
+    let id = id.unwrap().unwrap();
+    h.ingest.process_receipt(id).await.unwrap();
+    assert_eq!(stored_for(&h, "support@in.example.com").await, 1);
+}
+
 #[tokio::test]
 async fn a_database_error_loading_the_provider_is_retried_not_abandoned() {
     let Some(h) = Harness::new().await else {
