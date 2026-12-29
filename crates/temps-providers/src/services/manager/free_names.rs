@@ -21,10 +21,12 @@
 
 use std::collections::HashSet;
 
+use sea_orm::{ActiveValue::Set, EntityTrait};
+use temps_entities::service_members;
 use temps_service_protocol::LeftDataVolume;
 use tracing::warn;
 
-use super::cluster_members::{within, MEMBER_CONTAINER_REMOVAL_TIMEOUT};
+use super::cluster_members::{cluster_ordinals, within, MEMBER_CONTAINER_REMOVAL_TIMEOUT};
 use super::member_ownership::{machine, planned_containers, planned_monitors, PlannedContainer};
 use crate::services::{
     is_role_monitor, ClusterMemberRequest, ExternalServiceError, ExternalServiceManager,
@@ -83,7 +85,58 @@ fn is_missing(error: &bollard::errors::Error) -> bool {
     )
 }
 
+/// What the container name of a member ends in that was only asked for.
+const NOT_CREATED: &str = "-not-created";
+
 impl ExternalServiceManager {
+    /// Keep which `members` were asked for of cluster `service_id` (named
+    /// `cluster`) when no names were found for them, so that a Retry without a
+    /// list builds them on the same nodes and not in the default layout.
+    ///
+    /// They get names that nothing has. Under those they would have had, a
+    /// clean-up would take what is in the way for theirs, and remove it.
+    pub(super) async fn record_requested_members(
+        &self,
+        service_id: i32,
+        cluster: &str,
+        members: &[ClusterMemberRequest],
+    ) {
+        let ordinals = cluster_ordinals(members, |_| false);
+        let planned = planned_containers(cluster, members, &ordinals);
+        let now = chrono::Utc::now();
+        let rows = members.iter().zip(ordinals).zip(planned).map(
+            |((member, ordinal), (container_name, _))| {
+                let role = if is_role_monitor(&member.role) {
+                    "monitor"
+                } else {
+                    "replica"
+                };
+                service_members::ActiveModel {
+                    service_id: Set(service_id),
+                    node_id: Set(member.node_id),
+                    role: Set(role.to_string()),
+                    container_name: Set(format!("{container_name}{NOT_CREATED}")),
+                    status: Set("failed".to_string()),
+                    ordinal: Set(ordinal),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                    ..Default::default()
+                }
+            },
+        );
+        if let Err(error) = service_members::Entity::insert_many(rows)
+            .exec_without_returning(self.db.as_ref())
+            .await
+        {
+            warn!(
+                service_id,
+                %cluster,
+                %error,
+                "Could not keep which members were asked for; a Retry needs the list of members"
+            );
+        }
+    }
+
     /// What has the container name `name`, or its data volume's, on worker
     /// `node_id`, or on this server.
     pub(super) async fn in_the_way(

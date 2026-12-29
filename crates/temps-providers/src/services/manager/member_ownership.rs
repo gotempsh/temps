@@ -749,6 +749,9 @@ impl ExternalServiceManager {
     /// `service` really is. The other way round: a cluster that was there
     /// first, and a service that never got its container. The data of a member
     /// whose container is gone for now is still the member's.
+    ///
+    /// Here the labels count beside a recorded ID: a container that was created
+    /// for a member is not `service`'s to remove, whichever member it is.
     pub(super) async fn cluster_with_container_of(
         &self,
         service: &external_services::Model,

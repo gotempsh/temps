@@ -583,10 +583,17 @@ impl ExternalServiceManager {
         let ordinals: Vec<i32> = if let Some(seed) = restore_seed {
             seed.ordinals.clone()
         } else {
-            let (ordinals, _) = self
+            let free = self
                 .free_cluster_ordinals(service_id, &service.name, member_requests, &[])
-                .await?;
-            ordinals
+                .await;
+            match free {
+                Ok((ordinals, _)) => ordinals,
+                Err(error) => {
+                    self.record_requested_members(service_id, &service.name, member_requests)
+                        .await;
+                    return Err(error);
+                }
+            }
         };
         let mut member_specs = Vec::new();
         for (member, ordinal) in member_requests.iter().zip(ordinals) {

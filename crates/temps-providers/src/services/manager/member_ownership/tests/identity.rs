@@ -322,3 +322,38 @@ async fn a_worker_on_this_server_has_its_labels_read_here() {
     assert!(refused.to_string().contains("by hand"), "{refused}");
     assert!(worker.asked().iter().all(|path| path.ends_with("/status")));
 }
+
+/// A service that never got its container is deleted. The one under its name was
+/// created for a cluster member, though it is not the one on that member's record,
+/// so it is not the service's: it stays, with its data. The worker runs on this
+/// very server, which has the labels its agent does not report.
+#[tokio::test]
+async fn deleting_a_service_leaves_a_container_with_a_members_labels() {
+    for node_id in [None, Some(3)] {
+        let Some(host) = Installation::new("deleting a service beside a replacement").await else {
+            return;
+        };
+        let worker = host.worker(agent).await;
+        let standalone = host.service("orders-1", "standalone", "failed").await;
+        if let Some(node_id) = node_id {
+            host.place(&standalone, node_id).await;
+        }
+        host.failed_cluster(1).await;
+        host.know_container(SHARED, "lost-id").await;
+        host.container(SHARED, "standalone-id", "postgres-cluster");
+
+        host.manager
+            .delete_service(standalone.id)
+            .await
+            .expect("the service is deleted");
+
+        assert!(host.find(standalone.id).await.is_none());
+        assert_eq!(host.changes_to(SHARED), Vec::<String>::new());
+        let of_member = |path: &String| path.contains(SHARED) && !path.ends_with("/status");
+        assert!(
+            !worker.asked().iter().any(of_member),
+            "{node_id:?}: {:?}",
+            worker.asked()
+        );
+    }
+}

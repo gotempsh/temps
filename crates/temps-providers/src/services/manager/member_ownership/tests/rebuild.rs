@@ -7,6 +7,7 @@
 use super::super::super::cluster_restore::restore_seed_index;
 use super::super::super::cluster_superuser::SuperuserGate;
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 impl Installation {
     async fn initialize(
@@ -283,7 +284,6 @@ async fn a_volume_a_worker_cannot_look_up_stops_a_new_member() {
 
     let everywhere = ["monitor", "primary"].map(|role| placed(role, Some(3)));
     host.initialize(&cluster, &everywhere).await;
-    assert_eq!(host.built(cluster.id).await, []);
     let asked = worker.asked();
     assert!(
         asked.iter().all(|path| path.ends_with("/status")),
@@ -411,4 +411,82 @@ async fn a_restore_that_needs_a_name_in_use_removes_nothing() {
         "{refused:?}"
     );
     host.assert_untouched(&cluster, &members).await;
+}
+
+/// The worker's Docker does not answer while a cluster is created. The members
+/// that were asked for are kept, so a Retry without a list goes to the same
+/// worker. By then an old volume is seen under the name of member 1: it was never
+/// the cluster's, so the Retry does not remove it.
+#[tokio::test]
+async fn a_retry_keeps_the_nodes_of_a_cluster_whose_names_could_not_be_checked() {
+    let Some(host) = Installation::new("a creation that could not check its names").await else {
+        return;
+    };
+    let answers = Arc::new(AtomicBool::new(false));
+    let answering = answers.clone();
+    let worker = host
+        .worker(move |path| {
+            if !path.ends_with("/postgres-orders-1/status") {
+                agent_without_containers(path)
+            } else if answering.load(Ordering::SeqCst) {
+                VOLUME_ONLY
+            } else {
+                VOLUME_UNKNOWN
+            }
+        })
+        .await;
+    let cluster = host.service("orders", "cluster", "creating").await;
+    let requested = ["monitor", "primary"].map(|role| placed(role, Some(3)));
+    host.initialize(&cluster, &requested).await;
+    let kept: Vec<_> = host
+        .members_of(cluster.id)
+        .await
+        .into_iter()
+        .map(|member| (member.role, member.node_id))
+        .collect();
+    let roles = ["monitor", "replica"].map(str::to_string);
+    assert_eq!(
+        kept,
+        roles.into_iter().zip([Some(3); 2]).collect::<Vec<_>>()
+    );
+
+    answers.store(true, Ordering::SeqCst);
+    external_services::Entity::update_many()
+        .col_expr(external_services::Column::Status, Expr::value("failed"))
+        .filter(external_services::Column::Id.eq(cluster.id))
+        .exec(host.db())
+        .await
+        .expect("the creation has failed");
+    host.manager
+        .retry_cluster(cluster.id, &[])
+        .await
+        .expect("the worker answers again");
+    host.settled(cluster.id).await;
+
+    assert_eq!(
+        host.built(cluster.id).await,
+        [
+            ("postgres-orders-monitor".to_string(), Some(3)),
+            ("postgres-orders-2".to_string(), Some(3)),
+        ]
+    );
+    let of_volume =
+        |path: &String| path.contains("/postgres-orders-1") && !path.ends_with("/status");
+    let asked: Vec<_> = worker.asked().into_iter().filter(of_volume).collect();
+    assert!(
+        asked.iter().all(|path| path.contains("-not-created")),
+        "{asked:?}"
+    );
+    assert_eq!(
+        host.changes_to("postgres-orders-1_data"),
+        Vec::<String>::new()
+    );
+}
+
+fn agent_without_containers(path: &str) -> (&'static str, &'static str) {
+    if path.ends_with("/status") {
+        NOT_FOUND
+    } else {
+        agent(path)
+    }
 }
