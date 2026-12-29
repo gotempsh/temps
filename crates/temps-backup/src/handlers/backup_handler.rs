@@ -253,6 +253,35 @@ impl From<BackupError> for Problem {
                 )
             }
 
+            BackupError::BackupStorageUnreadable { .. } => {
+                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("Backup Storage Could Not Be Read")
+                    .with_value("failure", "object_storage")
+                    .with_detail(error.to_string())
+            }
+
+            // As above: the runtime's message is logged, not sent.
+            BackupError::BackupCleanupUnavailable {
+                ref backup_id,
+                ref problem,
+                ref reason,
+            } => {
+                error!(
+                    backup_id = %backup_id,
+                    problem = %problem,
+                    reason = %reason,
+                    "the control plane could not run the backup cleanup container"
+                );
+                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("Backup Cleanup Container Could Not Run")
+                    .with_value("failure", "cleanup_container")
+                    .with_detail(format!(
+                        "Backup {backup_id} was not deleted: {problem}. The control plane \
+                         deletes this backup with a temporary container, which needs Docker \
+                         there. The backup is kept, and the server log has the details"
+                    ))
+            }
+
             // A pool that could not hand out a connection, or a connection
             // that dropped, clears by itself: tell the client to retry
             // instead of reporting a failure it cannot act on.
@@ -374,6 +403,8 @@ fn internal_failure_summary(error: &BackupError) -> (&'static str, &'static str)
         | BackupError::DefaultSourceConflict { .. }
         | BackupError::TemporarilyUnavailable { .. }
         | BackupError::ServiceContainerUnavailable { .. }
+        | BackupError::BackupStorageUnreadable { .. }
+        | BackupError::BackupCleanupUnavailable { .. }
         | BackupError::ServiceClusterDnsUnavailable { .. }
         | BackupError::ServiceOperationRefused { .. }
         | BackupError::Forbidden { .. } => {
@@ -4167,6 +4198,36 @@ mod tests {
             problem.body["detail"],
             "The backup operation could not be completed"
         );
+    }
+
+    /// A deletion that cannot work yet says what is wrong instead of asking for
+    /// a retry, and keeps the container runtime's message in the log.
+    #[test]
+    fn a_backup_that_cannot_be_deleted_says_why() {
+        let problem = Problem::from(BackupError::BackupStorageUnreadable {
+            backup_id: "backup-7".to_string(),
+            s3_source: "offsite".to_string(),
+            reader: "the control plane".to_string(),
+            reason: "it did not answer within 35 seconds".to_string(),
+        });
+        assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(problem.body["failure"], "object_storage");
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        for part in ["backup-7", "'offsite'", "the control plane", "35 seconds"] {
+            assert!(detail.contains(part), "{part} in {detail}");
+        }
+
+        let problem = Problem::from(BackupError::BackupCleanupUnavailable {
+            backup_id: "backup-7".to_string(),
+            problem: "Docker on the control plane did not answer".to_string(),
+            reason: "connect /internal/docker.sock".to_string(),
+        });
+        assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(problem.body["failure"], "cleanup_container");
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("backup-7"), "{detail}");
+        assert!(detail.contains("Docker on the control plane"), "{detail}");
+        assert!(!detail.contains("internal"), "{detail}");
     }
 
     /// A container that vanished under a WAL-G command (its service being

@@ -114,9 +114,12 @@ pub fn takes_job_path(service: &temps_entities::external_services::Model) -> boo
 /// The worker node `service` lives on: `None` for the control plane (NULL,
 /// or node 0).
 pub fn worker_node(service: &temps_entities::external_services::Model) -> Option<i32> {
-    service
-        .node_id
-        .filter(|node_id| *node_id != CONTROL_PLANE_NODE_ID)
+    worker_node_id(service.node_id)
+}
+
+/// [`worker_node`] for a stored `node_id`, as a cluster member has its own.
+pub fn worker_node_id(node_id: Option<i32>) -> Option<i32> {
+    node_id.filter(|node_id| *node_id != CONTROL_PLANE_NODE_ID)
 }
 
 fn is_postgres(service_type: &str) -> bool {

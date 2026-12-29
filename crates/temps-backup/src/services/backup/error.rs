@@ -184,6 +184,35 @@ pub enum BackupError {
         reason: String,
     },
 
+    /// The repository of a WAL-G backup could not be listed, so nothing was
+    /// deleted: whether the backup is still there cannot be told. `reader`
+    /// says where the listing ran, `reason` is what WAL-G answered.
+    #[error(
+        "Backup {backup_id} was not deleted: its storage (S3 source '{s3_source}') could not be \
+         read from {reader}: {reason}. The backup is kept; delete it again once the storage can \
+         be reached from there"
+    )]
+    BackupStorageUnreadable {
+        backup_id: String,
+        s3_source: String,
+        reader: String,
+        reason: String,
+    },
+
+    /// The control plane could not run the temporary container that deletes a
+    /// WAL-G backup when the database's own container is not on this host.
+    /// Nothing was deleted. `problem` is for clients; `reason` is the
+    /// container runtime's message, which is logged and never sent to them.
+    #[error(
+        "Backup {backup_id} was not deleted: {problem} ({reason}). The control plane deletes this \
+         backup with a temporary container, which needs Docker there. The backup is kept"
+    )]
+    BackupCleanupUnavailable {
+        backup_id: String,
+        problem: String,
+        reason: String,
+    },
+
     /// A schedule would back up nothing: it targets neither all databases
     /// nor any selected one, and it does not include the Temps control
     /// plane. A schedule that includes only the control plane is valid.

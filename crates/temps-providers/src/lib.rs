@@ -11,7 +11,7 @@
     )
 )]
 use temps_providers_core::utils;
-pub use temps_providers_core::{readiness, workload};
+pub use temps_providers_core::{cluster_dns, readiness, workload};
 
 mod alert_rule_service;
 pub mod continuous_archive;

@@ -136,6 +136,28 @@ fn backup_never_ran(
         && children.iter().all(|child| child.s3_location.is_empty())
 }
 
+/// Whether the containers of `service` are on a worker node, where the control
+/// plane's Docker cannot run WAL-G. A cluster counts as soon as one of its data
+/// members is on a worker: any of them may be the primary.
+async fn runs_on_worker<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    service: &temps_entities::external_services::Model,
+) -> Result<bool, BackupError> {
+    use temps_entities::service_members;
+
+    if service.topology != "cluster" {
+        return Ok(crate::engines::workload_job::worker_node(service).is_some());
+    }
+    let members = service_members::Entity::find()
+        .filter(service_members::Column::ServiceId.eq(service.id))
+        .filter(service_members::Column::Role.ne("monitor"))
+        .all(db)
+        .await?;
+    Ok(members
+        .iter()
+        .any(|member| crate::engines::workload_job::worker_node_id(member.node_id).is_some()))
+}
+
 impl BackupService {
     pub async fn delete_backup(&self, backup_id: &str) -> Result<(Backup, u64), BackupError> {
         info!(backup_id, "Deleting backup");
@@ -249,10 +271,16 @@ impl BackupService {
                 &service_name,
             )?;
             let container = if let Some(service) = service.as_ref() {
-                Some(if deletion_engine == WalgDeletionEngine::PostgresCluster {
-                    // The monitor knows the primary; `service_members.role`
-                    // is `replica` for every data node.
-                    self.external_service_manager
+                if runs_on_worker(&transaction, service).await? {
+                    // This host's Docker does not have the container, and
+                    // workers get no permission to delete (ADR-102): the
+                    // helper on the control plane needs only the storage.
+                    None
+                } else {
+                    Some(if deletion_engine == WalgDeletionEngine::PostgresCluster {
+                        // The monitor knows the primary; `service_members.role`
+                        // is `replica` for every data node.
+                        self.external_service_manager
                         .get_cluster_primary_member(service_id)
                         .await
                         .map_err(|e| {
@@ -268,9 +296,10 @@ impl BackupService {
                             ))
                         })?
                         .container_name
-                } else {
-                    crate::engines::dispatch::service_container_name(service)
-                })
+                    } else {
+                        crate::engines::dispatch::service_container_name(service)
+                    })
+                }
             } else {
                 if !matches!(
                     deletion_engine,
@@ -614,6 +643,64 @@ mod tests {
     use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
     use temps_core::EncryptionService;
     use temps_entities::s3_sources;
+
+    fn database(topology: &str, node_id: Option<i32>) -> temps_entities::external_services::Model {
+        serde_json::from_value(serde_json::json!({
+            "id": 101, "name": "orders", "service_type": "postgres", "version": null,
+            "status": "running", "created_at": Utc::now(), "updated_at": Utc::now(),
+            "slug": null, "config": null, "node_id": node_id, "topology": topology,
+            "error_message": null, "health_status": null, "last_health_check_at": null,
+            "last_health_error": null, "consecutive_health_failures": 0,
+            "health_metadata": null, "metrics_enabled": false,
+            "default_backup_provisioned": true, "container_name": null,
+            "created_by_user_id": null, "continuous_archive_s3_source_id": null,
+            "continuous_archive_pinned_at": null, "log_ingest_lines_per_sec": null,
+            "log_ingest_kib_per_sec": null, "healthcheck_interval_secs": null,
+            "healthcheck_start_interval_secs": null, "healthcheck_start_period_secs": null,
+            "healthcheck_timeout_secs": null, "healthcheck_retries": null,
+            "claim_token": null, "claim_heartbeat_at": null,
+        }))
+        .expect("service row")
+    }
+
+    fn member(ordinal: i32, node_id: Option<i32>) -> temps_entities::service_members::Model {
+        serde_json::from_value(serde_json::json!({
+            "id": ordinal, "service_id": 101, "node_id": node_id, "role": "replica",
+            "container_id": null, "container_name": format!("orders-{ordinal}"),
+            "hostname": null, "port": null, "compute_ip": null, "status": "running",
+            "ordinal": ordinal, "config": null, "provisioning_step": null,
+            "provisioning_error": null, "monitor_dropped_at": null,
+            "created_at": Utc::now(), "updated_at": Utc::now(),
+        }))
+        .expect("member row")
+    }
+
+    /// A database on a worker has no container here, so its backups are deleted
+    /// by the control plane's helper; one on the control plane keeps using its
+    /// own container.
+    #[tokio::test]
+    async fn only_a_database_with_a_container_on_a_worker_needs_the_helper() {
+        let no_query = MockDatabase::new(DatabaseBackend::Postgres).into_connection();
+        for (node_id, expected) in [(None, false), (Some(0), false), (Some(3), true)] {
+            let service = database("standalone", node_id);
+            let on_worker = runs_on_worker(&no_query, &service).await.expect("no query");
+            assert_eq!(on_worker, expected, "{node_id:?}");
+        }
+        for (nodes, expected) in [
+            ([None, Some(0)], false),
+            ([None, Some(3)], true),
+            ([Some(3), Some(4)], true),
+        ] {
+            let members: Vec<_> = (1..).zip(nodes).map(|(i, n)| member(i, n)).collect();
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![members])
+                .into_connection();
+            let on_worker = runs_on_worker(&db, &database("cluster", None))
+                .await
+                .expect("members");
+            assert_eq!(on_worker, expected, "{nodes:?}");
+        }
+    }
 
     /// A WAL-G delete whose service was deleted mid-request continues through
     /// the orphan helper, exactly as the retry that used to succeed did; a
