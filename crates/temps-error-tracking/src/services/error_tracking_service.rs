@@ -50,7 +50,6 @@ pub struct ErrorTrackingService {
     pub alerts: ErrorAlertService,
     pub feedback: super::feedback_service::FeedbackService,
     pub client_outcomes: super::client_outcome_service::ClientOutcomeService,
-    pub releases: super::release_service::ReleaseService,
     /// Crash-free sessions and users per release (ADR 111, D3).
     pub release_health: Arc<super::release_health::ReleaseHealthService>,
     /// Files sent with events and feedback (ADR 111, D4).
@@ -106,7 +105,6 @@ impl ErrorTrackingService {
             analytics: ErrorAnalyticsService::new(db.clone()),
             feedback: super::feedback_service::FeedbackService::new(db.clone()),
             client_outcomes: super::client_outcome_service::ClientOutcomeService::new(db.clone()),
-            releases: super::release_service::ReleaseService::new(db.clone()),
             release_health: Arc::new(super::release_health::ReleaseHealthService::new(db.clone())),
             attachments: Arc::new(super::attachments::AttachmentService::new(db.clone())),
             source_control,

@@ -80,6 +80,8 @@ pub enum RetentionTable {
     Spans,
     /// OTel metric points table (`metrics`). Default TTL: 90 days.
     Metrics,
+    /// OTel log events table (`log_events`). Default TTL: 90 days.
+    Logs,
     /// Proxy / request-log table (`proxy_logs`). Default TTL: 30 days.
     ProxyLogs,
 }
@@ -93,7 +95,7 @@ impl RetentionTable {
     /// project context (e.g. unrouted proxy requests).
     pub fn default_days(self) -> u16 {
         match self {
-            Self::Spans | Self::Metrics => 90,
+            Self::Spans | Self::Metrics | Self::Logs => 90,
             Self::ProxyLogs => 30,
         }
     }
@@ -176,8 +178,9 @@ const MAX_RETENTION_DAYS: u32 = 3650;
 /// instance-wide `observability_retention` setting.
 ///
 /// Without it, ClickHouse rows were always stamped with the table default
-/// (90 days for spans and metrics, 30 for proxy logs), so changing
-/// `otel_spans_days`, `otel_metrics_days` or `proxy_logs_days` only affected
+/// (90 days for spans, metrics and logs, 30 for proxy logs), so changing
+/// `otel_spans_days`, `otel_metrics_days`, `otel_logs_days` or
+/// `proxy_logs_days` only affected
 /// TimescaleDB: lowering it did not free ClickHouse disk, and raising it past
 /// the default still deleted data at the default.
 ///
@@ -189,6 +192,7 @@ const MAX_RETENTION_DAYS: u32 = 3650;
 pub struct SettingsRetentionResolver {
     spans: std::sync::atomic::AtomicU16,
     metrics: std::sync::atomic::AtomicU16,
+    logs: std::sync::atomic::AtomicU16,
     proxy_logs: std::sync::atomic::AtomicU16,
 }
 
@@ -198,6 +202,7 @@ impl SettingsRetentionResolver {
         Self {
             spans: std::sync::atomic::AtomicU16::new(RetentionTable::Spans.default_days()),
             metrics: std::sync::atomic::AtomicU16::new(RetentionTable::Metrics.default_days()),
+            logs: std::sync::atomic::AtomicU16::new(RetentionTable::Logs.default_days()),
             proxy_logs: std::sync::atomic::AtomicU16::new(RetentionTable::ProxyLogs.default_days()),
         }
     }
@@ -218,6 +223,8 @@ impl SettingsRetentionResolver {
             .store(clamp_retention_days(settings.otel_spans_days), Relaxed);
         self.metrics
             .store(clamp_retention_days(settings.otel_metrics_days), Relaxed);
+        self.logs
+            .store(clamp_retention_days(settings.otel_logs_days), Relaxed);
         self.proxy_logs
             .store(clamp_retention_days(settings.proxy_logs_days), Relaxed);
     }
@@ -240,6 +247,7 @@ impl RetentionResolver for SettingsRetentionResolver {
         match table {
             RetentionTable::Spans => self.spans.load(Relaxed),
             RetentionTable::Metrics => self.metrics.load(Relaxed),
+            RetentionTable::Logs => self.logs.load(Relaxed),
             RetentionTable::ProxyLogs => self.proxy_logs.load(Relaxed),
         }
     }
@@ -425,6 +433,7 @@ mod tests {
         for table in [
             RetentionTable::Spans,
             RetentionTable::Metrics,
+            RetentionTable::Logs,
             RetentionTable::ProxyLogs,
         ] {
             assert_eq!(r.resolve(1, table), table.default_days());
@@ -436,6 +445,7 @@ mod tests {
         for table in [
             RetentionTable::Spans,
             RetentionTable::Metrics,
+            RetentionTable::Logs,
             RetentionTable::ProxyLogs,
         ] {
             assert_eq!(
@@ -457,6 +467,22 @@ mod tests {
         assert_eq!(r.resolve(42, RetentionTable::Spans), 365);
         assert_eq!(r.resolve(42, RetentionTable::Metrics), 180);
         assert_eq!(r.resolve(42, RetentionTable::ProxyLogs), 60);
+    }
+
+    #[test]
+    fn settings_resolver_follows_the_log_setting() {
+        let days = |otel_logs_days| ObservabilityRetentionSettings {
+            otel_logs_days,
+            ..Default::default()
+        };
+        let r = SettingsRetentionResolver::from_settings(&days(12));
+        assert_eq!(r.resolve(1, RetentionTable::Logs), 12);
+        assert_eq!(r.resolve_unscoped(RetentionTable::Logs), 12);
+        assert_eq!(r.resolve(1, RetentionTable::Spans), 90);
+        r.apply(&days(0));
+        assert_eq!(r.resolve(1, RetentionTable::Logs), 1);
+        r.apply(&days(100_000));
+        assert_eq!(r.resolve(1, RetentionTable::Logs), 3650);
     }
 
     #[test]

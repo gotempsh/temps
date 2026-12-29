@@ -823,11 +823,11 @@ export function MonitoringSettingsPage() {
                 <Info className="h-4 w-4" />
                 <AlertTitle>ClickHouse applies changes to new data</AlertTitle>
                 <AlertDescription>
-                  Proxy logs, spans and metric points are stored in ClickHouse,
-                  where each row keeps the retention window in effect when it
-                  was received. A new value applies to data received after you
-                  save it; rows already stored expire on their original
-                  schedule.
+                  Proxy logs, OTel logs, spans and metric points are stored in
+                  ClickHouse, where each row keeps the retention window in
+                  effect when it was received. A new value applies to data
+                  received after you save it; rows already stored expire on
+                  their original schedule.
                 </AlertDescription>
               </Alert>
             )}

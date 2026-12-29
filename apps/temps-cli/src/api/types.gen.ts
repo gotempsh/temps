@@ -85624,6 +85624,10 @@ export type ListAlertsErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type ListAlertsError = ListAlertsErrors[keyof ListAlertsErrors];
@@ -85669,6 +85673,10 @@ export type CreateAlertErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type CreateAlertError = CreateAlertErrors[keyof CreateAlertErrors];
@@ -85706,6 +85714,10 @@ export type PreviewAlertErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type PreviewAlertError = PreviewAlertErrors[keyof PreviewAlertErrors];
@@ -85753,6 +85765,10 @@ export type DeleteAlertErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type DeleteAlertError = DeleteAlertErrors[keyof DeleteAlertErrors];
@@ -85800,6 +85816,10 @@ export type GetAlertErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type GetAlertError = GetAlertErrors[keyof GetAlertErrors];
@@ -85851,6 +85871,10 @@ export type UpdateAlertErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type UpdateAlertError = UpdateAlertErrors[keyof UpdateAlertErrors];
@@ -86255,6 +86279,10 @@ export type ListDashboardsErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type ListDashboardsError = ListDashboardsErrors[keyof ListDashboardsErrors];
@@ -86292,6 +86320,10 @@ export type CreateDashboardErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type CreateDashboardError = CreateDashboardErrors[keyof CreateDashboardErrors];
@@ -86339,6 +86371,10 @@ export type DeleteDashboardErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type DeleteDashboardError = DeleteDashboardErrors[keyof DeleteDashboardErrors];
@@ -86386,6 +86422,10 @@ export type GetDashboardErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type GetDashboardError = GetDashboardErrors[keyof GetDashboardErrors];
@@ -86437,6 +86477,10 @@ export type UpdateDashboardErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type UpdateDashboardError = UpdateDashboardErrors[keyof UpdateDashboardErrors];
@@ -86665,6 +86709,10 @@ export type QueryGenaiTracesErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type QueryGenaiTracesError = QueryGenaiTracesErrors[keyof QueryGenaiTracesErrors];
@@ -86716,6 +86764,10 @@ export type GetGenaiTraceErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type GetGenaiTraceError = GetGenaiTraceErrors[keyof GetGenaiTraceErrors];
@@ -86768,6 +86820,10 @@ export type QueryGlobalTracesData = {
 
 export type QueryGlobalTracesErrors = {
     403: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type QueryGlobalTracesError = QueryGlobalTracesErrors[keyof QueryGlobalTracesErrors];
@@ -86817,6 +86873,10 @@ export type QueryGlobalTraceSummariesData = {
 
 export type QueryGlobalTraceSummariesErrors = {
     403: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type QueryGlobalTraceSummariesError = QueryGlobalTraceSummariesErrors[keyof QueryGlobalTraceSummariesErrors];
@@ -86865,6 +86925,10 @@ export type GetUnifiedTraceErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type GetUnifiedTraceError = GetUnifiedTraceErrors[keyof GetUnifiedTraceErrors];
@@ -86903,6 +86967,10 @@ export type HasTracesErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type HasTracesError = HasTracesErrors[keyof HasTracesErrors];
@@ -86946,6 +87014,10 @@ export type GetHealthErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type GetHealthError = GetHealthErrors[keyof GetHealthErrors];
@@ -86984,6 +87056,10 @@ export type GetIngestErrorsErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type GetIngestErrorsError = GetIngestErrorsErrors[keyof GetIngestErrorsErrors];
@@ -87035,6 +87111,10 @@ export type ListInsightsErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type ListInsightsError = ListInsightsErrors[keyof ListInsightsErrors];
@@ -87137,6 +87217,10 @@ export type QueryLogsErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type QueryLogsError = QueryLogsErrors[keyof QueryLogsErrors];
@@ -87187,6 +87271,10 @@ export type ListMetricLabelKeysErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type ListMetricLabelKeysError = ListMetricLabelKeysErrors[keyof ListMetricLabelKeysErrors];
@@ -87245,6 +87333,10 @@ export type ListMetricLabelValuesErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type ListMetricLabelValuesError = ListMetricLabelValuesErrors[keyof ListMetricLabelValuesErrors];
@@ -87283,6 +87375,10 @@ export type ListMetricNamesErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type ListMetricNamesError = ListMetricNamesErrors[keyof ListMetricNamesErrors];
@@ -87369,6 +87465,10 @@ export type QueryMetricsErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type QueryMetricsError = QueryMetricsErrors[keyof QueryMetricsErrors];
@@ -87431,6 +87531,10 @@ export type GetOperationBreakdownErrors = {
      * Internal server error
      */
     500: unknown;
+    /**
+     * Storage unavailable, try again
+     */
+    503: unknown;
 };
 
 export type GetOperationBreakdownResponses = {
@@ -87473,6 +87577,10 @@ export type GetDeploymentRegressionsErrors = {
      * Internal server error
      */
     500: unknown;
+    /**
+     * Storage unavailable, try again
+     */
+    503: unknown;
 };
 
 export type GetDeploymentRegressionsResponses = {
@@ -87523,6 +87631,10 @@ export type GetOperationTrendErrors = {
      * Internal server error
      */
     500: unknown;
+    /**
+     * Storage unavailable, try again
+     */
+    503: unknown;
 };
 
 export type GetOperationTrendResponses = {
@@ -87572,6 +87684,10 @@ export type GetPageBackendErrors = {
      * Internal server error
      */
     500: unknown;
+    /**
+     * Storage unavailable, try again
+     */
+    503: unknown;
 };
 
 export type GetPageBackendResponses = {
@@ -87687,6 +87803,10 @@ export type GetQuotaErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type GetQuotaError = GetQuotaErrors[keyof GetQuotaErrors];
@@ -87801,6 +87921,10 @@ export type QuerySpanStatsErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type QuerySpanStatsError = QuerySpanStatsErrors[keyof QuerySpanStatsErrors];
@@ -87899,6 +88023,10 @@ export type QueryTraceSummariesErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type QueryTraceSummariesError = QueryTraceSummariesErrors[keyof QueryTraceSummariesErrors];
@@ -87985,6 +88113,10 @@ export type QueryTracesErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type QueryTracesError = QueryTracesErrors[keyof QueryTracesErrors];
@@ -88032,6 +88164,10 @@ export type GetCrossProjectTraceSiblingsErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type GetCrossProjectTraceSiblingsError = GetCrossProjectTraceSiblingsErrors[keyof GetCrossProjectTraceSiblingsErrors];
@@ -88083,6 +88219,10 @@ export type GetTraceErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type GetTraceError = GetTraceErrors[keyof GetTraceErrors];
@@ -88127,6 +88267,10 @@ export type IngestLogs2Errors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Ingest is saturated or the telemetry store is unavailable; send the batch again
+     */
+    503: ProblemDetails;
 };
 
 export type IngestLogs2Error = IngestLogs2Errors[keyof IngestLogs2Errors];
@@ -88169,6 +88313,10 @@ export type IngestMetricsErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Ingest is saturated or the telemetry store is unavailable; send the batch again
+     */
+    503: ProblemDetails;
 };
 
 export type IngestMetricsError = IngestMetricsErrors[keyof IngestMetricsErrors];
@@ -88211,6 +88359,10 @@ export type IngestTracesErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Ingest is saturated or the telemetry store is unavailable; send the batch again
+     */
+    503: ProblemDetails;
 };
 
 export type IngestTracesError = IngestTracesErrors[keyof IngestTracesErrors];
@@ -88270,6 +88422,10 @@ export type IngestLogsByPathErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Ingest is saturated or the telemetry store is unavailable; send the batch again
+     */
+    503: ProblemDetails;
 };
 
 export type IngestLogsByPathError = IngestLogsByPathErrors[keyof IngestLogsByPathErrors];
@@ -88329,6 +88485,10 @@ export type IngestMetricsByPathErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Ingest is saturated or the telemetry store is unavailable; send the batch again
+     */
+    503: ProblemDetails;
 };
 
 export type IngestMetricsByPathError = IngestMetricsByPathErrors[keyof IngestMetricsByPathErrors];
@@ -88388,6 +88548,10 @@ export type IngestTracesByPathErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Ingest is saturated or the telemetry store is unavailable; send the batch again
+     */
+    503: ProblemDetails;
 };
 
 export type IngestTracesByPathError = IngestTracesByPathErrors[keyof IngestTracesByPathErrors];
@@ -116623,6 +116787,10 @@ export type ListTelemetryReleasesErrors = {
      * Project and telemetry permissions required
      */
     403: unknown;
+    /**
+     * The store of spans, metrics and logs cannot be read right now
+     */
+    503: unknown;
 };
 
 export type ListTelemetryReleasesResponses = {

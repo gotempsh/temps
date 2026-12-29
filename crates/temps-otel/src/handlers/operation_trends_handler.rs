@@ -605,7 +605,8 @@ fn trend_response(
         (status = 400, description = "Missing operation, or a window over 30 days"),
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Missing otel:read or project access"),
-        (status = 500, description = "Internal server error")
+        (status = 500, description = "Internal server error"),
+        (status = 503, description = "Storage unavailable, try again")
     ),
     tag = "OpenTelemetry",
     security(("bearer_auth" = []))
@@ -645,7 +646,8 @@ pub async fn get_operation_trend(
         (status = 400, description = "Missing operation, unknown sample, or a window over 7 days"),
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Missing otel:read or project access"),
-        (status = 500, description = "Internal server error")
+        (status = 500, description = "Internal server error"),
+        (status = 503, description = "Storage unavailable, try again")
     ),
     tag = "OpenTelemetry",
     security(("bearer_auth" = []))
@@ -697,7 +699,8 @@ pub async fn get_operation_breakdown(
         (status = 400, description = "A path not starting with /, or a window over 7 days"),
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Missing otel:read or project access"),
-        (status = 500, description = "Internal server error")
+        (status = 500, description = "Internal server error"),
+        (status = 503, description = "Storage unavailable, try again")
     ),
     tag = "OpenTelemetry",
     security(("bearer_auth" = []))
@@ -735,7 +738,8 @@ pub async fn get_page_backend(
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Missing otel:read or project access"),
         (status = 404, description = "No such deployment in the project"),
-        (status = 500, description = "Internal server error")
+        (status = 500, description = "Internal server error"),
+        (status = 503, description = "Storage unavailable, try again")
     ),
     tag = "OpenTelemetry",
     security(("bearer_auth" = []))
