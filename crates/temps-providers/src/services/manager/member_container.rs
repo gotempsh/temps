@@ -350,8 +350,9 @@ mod tests {
     ) -> (Result<(), MemberStepError>, Vec<String>) {
         let nobody = Vec::<temps_entities::service_members::Model>::new;
         let mock = MockDatabase::new(DatabaseBackend::Postgres)
-            // Who holds the name, before and after the monitor.
-            .append_query_results([nobody(), nobody()]);
+            // Which member holds the name, before and after the monitor, and
+            // which other service.
+            .append_query_results([nobody(), nobody(), nobody()]);
         let mock = client_reads(mock, worker);
         let mock = match delete {
             Ok(()) => mock.append_exec_results([MockExecResult {
@@ -522,8 +523,11 @@ mod tests {
         for answer in [KEPT, REMOVED_UNCHECKED] {
             let worker = TestWorker::answering(move |_| answer).await;
             let nobody = Vec::<temps_entities::service_members::Model>::new;
-            let mock = MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results([nobody(), nobody()]);
+            let mock = MockDatabase::new(DatabaseBackend::Postgres).append_query_results([
+                nobody(),
+                nobody(),
+                nobody(),
+            ]);
             let mock = client_reads(mock, &worker).append_exec_results([MockExecResult {
                 last_insert_id: 0,
                 rows_affected: 1,

@@ -55270,6 +55270,32 @@
         ],
         "type": "string"
       },
+      "KeptVolumeInfo": {
+        "description": "A data volume Temps did not remove and no longer keeps track of.",
+        "properties": {
+          "node_id": {
+            "description": "The worker node it is on; absent for the control plane.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "Why it was left, and how to remove it.",
+            "type": "string"
+          },
+          "volume_name": {
+            "example": "postgres-orders-1_data",
+            "type": "string"
+          }
+        },
+        "required": [
+          "volume_name",
+          "reason"
+        ],
+        "type": "object"
+      },
       "KeyMaterialLocation": {
         "description": "Where the control plane read the installation key from.",
         "enum": [
@@ -79589,6 +79615,21 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "RemovalWithKeptVolumes": {
+        "description": "What removing a cluster member, or a whole cluster, left in place.",
+        "properties": {
+          "kept_volumes": {
+            "items": {
+              "$ref": "#/components/schemas/KeptVolumeInfo"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "kept_volumes"
+        ],
         "type": "object"
       },
       "RemoveNodeResponse": {
@@ -144386,6 +144427,16 @@
           }
         ],
         "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RemovalWithKeptVolumes"
+                }
+              }
+            },
+            "description": "Service deleted, but data volumes of its members were left in place because another service may use them; they are listed"
+          },
           "204": {
             "description": "Service deleted successfully"
           },
@@ -144492,7 +144543,7 @@
             "description": "Service not found"
           },
           "409": {
-            "description": "A major upgrade is in progress, duplicate service names prevent safe resource control, or the service runs on a worker node and the change needs a new container (then nothing was changed)"
+            "description": "The new name, or the container name that goes with it, belongs to another service or an active restore, a major upgrade is in progress, duplicate service names prevent safe resource control, or the service runs on a worker node and the change needs a new container (then nothing was changed)"
           },
           "422": {
             "content": {
@@ -145822,6 +145873,16 @@
           }
         ],
         "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RemovalWithKeptVolumes"
+                }
+              }
+            },
+            "description": "Cluster member removed, but its data volume was left in place because another service may use it; it is listed"
+          },
           "204": {
             "description": "Cluster member removed"
           },
@@ -147676,13 +147737,16 @@
             "description": "Cluster retry initiated"
           },
           "400": {
-            "description": "Service is not a failed cluster"
+            "description": "Service is not a failed cluster; another Retry, the removal of a member or an in-place restore of it is running; there are too many members, or they cannot be placed as requested (an unknown node, for example); a member's data volume may be another service's; or something the failed attempt left could not be cleared. `detail` says what to do before the next Retry; in the last case other members' containers may already have been removed"
           },
           "403": {
             "description": "Insufficient permissions or deployment-token caller"
           },
           "404": {
             "description": "Service not found"
+          },
+          "409": {
+            "description": "Another service has the container name of the monitor on its node, or too few member numbers are free"
           },
           "500": {
             "description": "Internal server error"
@@ -174362,7 +174426,7 @@
             "description": "Insufficient permissions: `projects:create`, plus `deployment_tokens:write` and every permission given for `deployment_api_access`, `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; `git_repositories:read` and a git connection you connected or one shared with the team (`code: connection_not_shared` otherwise); or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045); or the project now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been created"
           },
           "409": {
-            "description": "Expected project slug, or a managed service name, is already in use, or approvals were turned on after the request was checked (`error_code` `APPROVAL_NOW_REQUIRED`: send it again to have it approved); no project was created"
+            "description": "Expected project slug, or the name of a managed service or of its container, is already in use, or approvals were turned on after the request was checked (`error_code` `APPROVAL_NOW_REQUIRED`: send it again to have it approved); no project was created"
           },
           "422": {
             "content": {
@@ -230125,7 +230189,7 @@
             "description": "Template or project not found"
           },
           "409": {
-            "description": "The idempotency key was used for a different request"
+            "description": "The idempotency key was used for a different request, or the name of a database to create, or its container, belongs to another service; nothing was created"
           },
           "422": {
             "content": {

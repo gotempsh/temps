@@ -236,15 +236,12 @@ export function ImportService() {
       toast.success('Service imported successfully')
       navigate('/storage')
     },
-    onError: (error) => {
-      toast.error(error?.message || 'Failed to import service')
-    },
   })
 
-  const onSubmit = async (values: FormValues) => {
+  const onSubmit = (values: FormValues) => {
     if (!selectedContainer || !selectedServiceType) return
 
-    await importServiceMut.mutateAsync({
+    importServiceMut.mutate({
       body: {
         container_id: selectedContainer.container_id,
         name: values.name,

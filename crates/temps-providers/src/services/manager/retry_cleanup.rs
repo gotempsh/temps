@@ -20,15 +20,19 @@
 //! container does not stop a Retry. The name of a data member is recorded, and so
 //! reserved, until an updated agent has cleared the volume.
 
+use std::collections::HashMap;
+
 use chrono::Utc;
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, TransactionTrait};
 use temps_entities::{external_services, service_members};
+use temps_providers_core::externalsvc::naming::postgres_cluster_monitor_container_name;
 use temps_service_protocol::removal::GONE_CONTAINER_ID;
 use tracing::{debug, error, info, warn};
 
 use super::cluster_members::MemberStepError;
 use super::member_container::RemovedContainer;
+use super::member_ownership::{planned_containers, volume_to_keep, MemberRemains};
 use crate::services::{
     is_role_monitor, rollback_before_error, ClusterMemberRequest, ExternalServiceError,
     ExternalServiceManager,
@@ -169,6 +173,73 @@ impl ExternalServiceManager {
         cleared
     }
 
+    /// [`Self::clear_failed_attempt`], but only of the members whose names are
+    /// theirs: another service may have one (`member_ownership`). Nothing is
+    /// removed while that cannot be told, nor if a volume would be lost track of.
+    pub(super) async fn clear_own_failed_attempt(
+        &self,
+        service_id: i32,
+        leftover: Vec<service_members::Model>,
+        rebuilt: &[ClusterMemberRequest],
+    ) -> Result<(), ExternalServiceError> {
+        let remains = match self
+            .remains_before_retry(service_id, &leftover, rebuilt)
+            .await
+        {
+            Ok(remains) => remains,
+            Err(error) => {
+                self.mark_retry_failed(service_id, &error).await;
+                return Err(error);
+            }
+        };
+        let own: Vec<service_members::Model> = leftover
+            .into_iter()
+            .filter(|member| remains.get(&member.id) == Some(&MemberRemains::ContainerAndVolume))
+            .collect();
+        self.clear_failed_attempt(service_id, &own, rebuilt).await
+    }
+
+    /// What a claimed Retry of cluster `service_id` may remove of each of its
+    /// `leftover` members. `Err` if it must not remove any: the cluster could
+    /// not be rebuilt as `rebuilt`, or something would be lost track of, since
+    /// the members' rows go with them.
+    async fn remains_before_retry(
+        &self,
+        service_id: i32,
+        leftover: &[service_members::Model],
+        rebuilt: &[ClusterMemberRequest],
+    ) -> Result<HashMap<i32, MemberRemains>, ExternalServiceError> {
+        let not_rebuilt = |error: ExternalServiceError| match error {
+            taken @ ExternalServiceError::ServiceContainerNameConflict { .. } => taken,
+            error => ExternalServiceError::InternalError {
+                reason: format!(
+                    "{error}. The cluster was not rebuilt; retry it again, or delete it"
+                ),
+            },
+        };
+        let service = self.get_service(service_id).await?;
+        // A data member takes another number instead.
+        let mut monitor = planned_containers(&service.name, rebuilt);
+        monitor.retain(|(name, _)| *name == postgres_cluster_monitor_container_name(&service.name));
+        self.refuse_names_on_shared_machines(&service, &monitor)
+            .await
+            .map_err(not_rebuilt)?;
+        let remains = self
+            .remains_by_member(service_id, leftover)
+            .await
+            .map_err(not_rebuilt)?;
+        match volume_to_keep(leftover, &remains) {
+            None => Ok(remains),
+            Some(reason) => Err(ExternalServiceError::ParameterValidationFailed {
+                service_id,
+                reason: format!(
+                    "{reason}, so the cluster was not rebuilt and nothing was removed. Delete \
+                     this cluster, which keeps that volume, and create it again with another name"
+                ),
+            }),
+        }
+    }
+
     /// Delete the member rows of cluster `service_id` and record the containers
     /// `to_record`, in one transaction, once the names of `rebuilt` are known
     /// to be free beside those records.
@@ -199,7 +270,8 @@ impl ExternalServiceManager {
                 .filter(service_members::Column::ServiceId.eq(service_id))
                 .exec(&txn)
                 .await?;
-            Self::new_cluster_ordinals(&txn, service_id, &service.name, rebuilt).await
+            self.new_cluster_ordinals(&txn, service_id, &service.name, rebuilt)
+                .await
         }
         .await;
         if let Err(error) = replaced {
@@ -296,6 +368,9 @@ mod tests {
         member
     }
 
+    /// No other service has a name of the cluster.
+    const NOBODY: Vec<external_services::Model> = Vec::new();
+
     fn on(role: &str, node_id: Option<i32>) -> ClusterMemberRequest {
         ClusterMemberRequest {
             role: role.to_string(),
@@ -339,11 +414,10 @@ mod tests {
             last_insert_id: 0,
             rows_affected: 1,
         };
-        let mock = mock.append_query_results([reserved]).append_exec_results([
-            done.clone(),
-            done.clone(),
-            done,
-        ]);
+        let mock = mock
+            .append_query_results([reserved])
+            .append_query_results([NOBODY])
+            .append_exec_results([done.clone(), done.clone(), done]);
         let db = Arc::new(mock.into_connection());
         let manager = mock_service_manager_with_db(db.clone());
         let rebuilt = [
@@ -492,6 +566,7 @@ mod tests {
                 .append_query_results([vec![service]])
                 .append_query_results([vec![record(RECORDED, 1)]])
                 .append_query_results([vec![record(RECORDED, 1)]])
+                .append_query_results([NOBODY])
                 .append_exec_results([MockExecResult {
                     last_insert_id: 0,
                     rows_affected: 1,
@@ -643,15 +718,11 @@ mod tests {
         ids.sort_unstable();
         assert_eq!(ids, [(None, Some("00d0")), (None, Some("01d0"))]);
         let ordinals = |members: [ClusterMemberRequest; 2]| {
-            let db = db.clone();
+            let (db, manager) = (db.clone(), manager.clone());
             async move {
-                ExternalServiceManager::new_cluster_ordinals(
-                    db.as_ref(),
-                    service.id,
-                    "orders",
-                    &members,
-                )
-                .await
+                manager
+                    .new_cluster_ordinals(db.as_ref(), service.id, "orders", &members)
+                    .await
             }
         };
         assert_eq!(ordinals(elsewhere.clone()).await.unwrap(), [0, 2]);
@@ -707,13 +778,18 @@ mod tests {
             .append_query_results([vec![service.clone()]])
             .append_query_results([Vec::<temps_entities::restore_runs::Model>::new()])
             .append_query_results([vec![left(1)]])
+            .append_query_results([vec![worker.node.clone()]])
             .append_query_results([no_records()])
+            .append_query_results([NOBODY])
             .append_query_results([vec![service.clone()]])
             // The clean-up.
+            .append_query_results([vec![service.clone()]])
+            .append_query_results([NOBODY])
             .append_query_results([vec![worker.node.clone()]])
             .append_query_results([vec![worker.settings.clone()]])
             .append_query_results([vec![service]])
             .append_query_results([no_records()])
+            .append_query_results([NOBODY])
             // The rebuild ends at its first read.
             .append_query_errors([sea_orm::DbErr::Custom("rebuild".to_string())])
             .append_exec_results([done.clone(), done]);

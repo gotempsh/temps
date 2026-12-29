@@ -27,6 +27,22 @@ pub(super) enum PublishedHostPorts {
     Unknown,
 }
 
+/// Reserve the container names `service` gets as `name`. Resending the name it
+/// has is not a rename: one that shares a container name with another service
+/// since before that was refused stays editable.
+async fn reserve_renamed_containers(
+    txn: &sea_orm::DatabaseTransaction,
+    encryption: &temps_core::EncryptionService,
+    service: &external_services::Model,
+    name: &str,
+) -> Result<(), ExternalServiceError> {
+    if name == service.name {
+        return Ok(());
+    }
+    let containers = container_names_of(&service.service_type, &service.topology, name);
+    Ok(reserve_container_names(txn, encryption, name, containers, Some(service.id), None).await?)
+}
+
 impl ExternalServiceManager {
     /// A service's parameters as the encrypted JSON its `config` column
     /// stores.
@@ -541,14 +557,37 @@ impl ExternalServiceManager {
         Ok(updated)
     }
 
+    /// Refuses `name` for a new standalone service as creating it would. For a
+    /// caller that has more to create first: nothing is kept reserved.
+    pub async fn check_new_service_name(
+        &self,
+        service_type: crate::externalsvc::ServiceType,
+        name: &str,
+    ) -> Result<(), ExternalServiceError> {
+        let txn = sea_orm::TransactionTrait::begin(self.db.as_ref()).await?;
+        let reserved = async {
+            reserve_service_name(&txn, name, None).await?;
+            let containers = container_names_of(&service_type.to_string(), "standalone", name);
+            reserve_container_names(&txn, &self.encryption_service, name, containers, None, None)
+                .await?;
+            Ok::<_, ExternalServiceError>(())
+        };
+        if let Err(error) = reserved.await {
+            return Err(rollback_before_error(txn, error).await);
+        }
+        txn.rollback().await?;
+        Ok(())
+    }
+
     /// Refuse a service name that is already taken or reserved, without
     /// keeping any lock: the check runs in a short transaction that is rolled
     /// back before this returns, so callers can go on to Docker work.
     pub(super) async fn ensure_service_name_available(
         &self,
-        service_id: i32,
+        service: &external_services::Model,
         name: &str,
     ) -> Result<(), ExternalServiceError> {
+        let service_id = service.id;
         let txn = begin_bounded_transaction(
             &self.db,
             service_id,
@@ -556,7 +595,11 @@ impl ExternalServiceManager {
             SERVICE_LOCK_TIMEOUT,
         )
         .await?;
-        if let Err(error) = reserve_service_name(&txn, name, Some(service_id)).await {
+        let reserved = async {
+            reserve_service_name(&txn, name, Some(service_id)).await?;
+            reserve_renamed_containers(&txn, &self.encryption_service, service, name).await
+        };
+        if let Err(error) = reserved.await {
             let error = lock_timeout_or_database_error(
                 service_id,
                 "checking the new name of",
@@ -583,6 +626,9 @@ impl ExternalServiceManager {
             .one(txn)
             .await?
             .ok_or(ExternalServiceError::ServiceNotFound { id: service_id })?;
+        if let sea_orm::ActiveValue::Set(name) = &active.name {
+            reserve_renamed_containers(txn, &self.encryption_service, &current, name).await?;
+        }
         let parse =
             |encrypted: &str| -> Result<HashMap<String, serde_json::Value>, ExternalServiceError> {
                 let json = self

@@ -568,7 +568,25 @@ impl ExternalServiceManager {
         // Before tearing anything down: a member list that cannot fit would
         // only fail again after the leftover members were removed.
         validate_cluster_member_count(&service.name, effective_members.len())?;
-        Self::new_cluster_ordinals(lock, service_id, &service.name, &effective_members).await?;
+        // So would one with a node that is gone, or whose network is down.
+        let effective_members =
+            Self::resolve_member_placement(lock, service_id, &effective_members)
+                .await
+                .map_err(|error| match error {
+                    ExternalServiceError::ParameterValidationFailed { service_id, reason } => {
+                        ExternalServiceError::ParameterValidationFailed {
+                            service_id,
+                            reason: format!(
+                                "{reason} Nothing was changed: retry with a list of members on \
+                                 nodes that can have them, or delete this cluster and create it \
+                                 again"
+                            ),
+                        }
+                    }
+                    other => other,
+                })?;
+        self.new_cluster_ordinals(lock, service_id, &service.name, &effective_members)
+            .await?;
 
         // Update status to "creating" and clear previous error
         let mut service_update: external_services::ActiveModel = service.into();
@@ -582,7 +600,7 @@ impl ExternalServiceManager {
     /// Retry a failed cluster service initialization.
     ///
     /// Cleans up any leftover containers and service_members from the previous
-    /// attempt ([`Self::clear_failed_attempt`]), then re-runs
+    /// attempt ([`Self::clear_own_failed_attempt`]), then re-runs
     /// `initialize_cluster`.
     ///
     /// If `member_requests` is empty, the original member configuration is
@@ -632,7 +650,7 @@ impl ExternalServiceManager {
         tokio::spawn(async move {
             let _retry_claim = retry_claim;
             let clean_up = manager
-                .clear_failed_attempt(service_id, &leftover_members, &effective_members)
+                .clear_own_failed_attempt(service_id, leftover_members, &effective_members)
                 .await;
             let rebuild = clean_up.is_ok();
             if let Err(Err(refused)) = cleared.send(clean_up) {
@@ -1303,6 +1321,18 @@ impl ExternalServiceManager {
         member: &service_members::Model,
         action: ClusterLifecycleAction,
     ) -> Result<(), String> {
+        // Where the container under its name is not the member's, there is
+        // nothing of it to stop, nor to start.
+        match self.not_the_members_container(member.into()).await {
+            Ok(None) => {}
+            Ok(Some(reason)) => {
+                return match action {
+                    ClusterLifecycleAction::Stop => Ok(()),
+                    ClusterLifecycleAction::Start => Err(reason),
+                };
+            }
+            Err(error) => return Err(error.to_string()),
+        }
         if let Some(node_id) = member.node_id {
             let client = self
                 .get_remote_client(node_id)

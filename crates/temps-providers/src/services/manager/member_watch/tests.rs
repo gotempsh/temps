@@ -589,6 +589,7 @@ mod docker {
                 bollard::models::ContainerCreateBody {
                     image: Some(IMAGE.to_string()),
                     cmd: Some(vec!["sleep".to_string(), "300".to_string()]),
+                    labels: Some(crate::services::member_labels(name)),
                     ..Default::default()
                 },
             )
@@ -1027,9 +1028,7 @@ mod docker {
             .await
             .expect("a retried removal finishes, even once its node is back");
         assert!(retried.already_admitted, "decided from the locked row");
-        use crate::services::manager::cluster_members::{
-            removal_not_confirmed, DropFailure, MemberContainer,
-        };
+        use crate::services::manager::cluster_members::{removal_not_confirmed, DropFailure};
         let failed_drop = Err(DropFailure {
             error: ExternalServiceError::InternalError {
                 reason: "pg_autoctl drop node failed".to_string(),
@@ -1037,13 +1036,7 @@ mod docker {
             may_have_run: true,
         });
         assert!(
-            removal_not_confirmed(
-                &failed_drop,
-                &MemberContainer::Orphaned,
-                false,
-                retried.already_admitted,
-            )
-            .is_some(),
+            removal_not_confirmed(&failed_drop, true, false, retried.already_admitted,).is_some(),
             "a retried removal whose drop failed keeps the member"
         );
 

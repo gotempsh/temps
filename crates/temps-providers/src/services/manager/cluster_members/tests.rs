@@ -1972,6 +1972,20 @@ fn reserved_names(names: &[String]) -> Vec<orphaned_service_containers::Model> {
     names.iter().map(record).collect()
 }
 
+/// The numbers a new cluster `orders` of `members` gets, where `db` has the
+/// records of pending clean-ups.
+async fn new_ordinals(
+    db: sea_orm::MockDatabase,
+    members: &[ClusterMemberRequest],
+) -> Result<Vec<i32>, ExternalServiceError> {
+    // No other service has one of its names.
+    let db = db.append_query_results([Vec::<external_services::Model>::new()]);
+    let manager = mock_service_manager_with_db(Arc::new(db.into_connection()));
+    manager
+        .new_cluster_ordinals(manager.db.as_ref(), 7, "orders", members)
+        .await
+}
+
 /// A cluster built from scratch, by a Retry or under a deleted cluster's name,
 /// leaves out the names whose old containers are still to be removed: the
 /// clean-up would otherwise find a new member under one.
@@ -1988,9 +2002,8 @@ async fn a_new_cluster_leaves_out_the_names_a_clean_up_has_reserved() {
         let members = members.clone();
         async move {
             let db = MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results([reserved_names(&reserved)])
-                .into_connection();
-            ExternalServiceManager::new_cluster_ordinals(&db, 7, "orders", &members).await
+                .append_query_results([reserved_names(&reserved)]);
+            new_ordinals(db, &members).await
         }
     };
     let name = |ordinal: i32| format!("postgres-orders-{ordinal}");
@@ -2017,9 +2030,8 @@ async fn a_new_cluster_leaves_out_the_names_a_clean_up_has_reserved() {
     );
 
     let db = MockDatabase::new(DatabaseBackend::Postgres)
-        .append_query_errors([DbErr::Custom("reset".to_string())])
-        .into_connection();
-    let unread = ExternalServiceManager::new_cluster_ordinals(&db, 7, "orders", &members).await;
+        .append_query_errors([DbErr::Custom("reset".to_string())]);
+    let unread = new_ordinals(db, &members).await;
     assert!(
         matches!(unread, Err(ExternalServiceError::DatabaseError { .. })),
         "{unread:?}"
@@ -2034,11 +2046,9 @@ async fn a_monitor_is_not_placed_where_an_earlier_one_may_be_left() {
     let place = |node_id: Option<i32>| async move {
         // On node 4.
         let reserved = reserved_names(&["postgres-orders-monitor".to_string()]);
-        let db = MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results([reserved])
-            .into_connection();
+        let db = MockDatabase::new(DatabaseBackend::Postgres).append_query_results([reserved]);
         let members = [member("monitor", node_id), member("primary", Some(4))];
-        ExternalServiceManager::new_cluster_ordinals(&db, 7, "orders", &members).await
+        new_ordinals(db, &members).await
     };
     let error = place(Some(4)).await.expect_err("still to be removed");
     assert!(
@@ -2076,6 +2086,7 @@ async fn a_retry_without_free_names_tears_nothing_down() {
                 service_member_model(2, 1, "primary"),
             ]])
             .append_query_results([reserved_names(&taken)])
+            .append_query_results([Vec::<external_services::Model>::new()])
             .into_connection(),
     );
     let manager = mock_service_manager_with_db(db.clone());

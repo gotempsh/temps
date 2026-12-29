@@ -4,6 +4,7 @@
 //! Create, read, list, update and delete of managed services.
 
 use super::deleted_members::LeftContainers;
+use super::member_ownership::MembersToDelete;
 use super::persistence::PublishedHostPorts;
 use super::remote::expected_remote_container_name;
 use crate::externalsvc::postgres_cluster::DEFAULT_CLUSTER_IMAGE;
@@ -189,12 +190,27 @@ impl ExternalServiceManager {
         self.check_initial_tls_mode(&request.name, default_tls_mode)
             .await?;
 
+        let encryption = self.encryption_service.clone();
         // Start transaction
         let service = self
             .db
             .transaction::<_, external_services::Model, ExternalServiceError>(|txn| {
                 Box::pin(async move {
                     reserve_service_name(txn, &request.name, None).await?;
+                    let containers = container_names_of(
+                        &request.service_type.to_string(),
+                        &topology_for_txn,
+                        &request.name,
+                    );
+                    reserve_container_names(
+                        txn,
+                        &encryption,
+                        &request.name,
+                        containers,
+                        None,
+                        None,
+                    )
+                    .await?;
                     // Create service record with encrypted config
                     let new_service = external_services::ActiveModel {
                         name: Set(request.name.clone()),
@@ -1208,7 +1224,7 @@ impl ExternalServiceManager {
                     ExternalServiceError::ParameterValidationFailed { service_id, reason }
                 })?;
             }
-            self.ensure_service_name_available(service_id, new_name)
+            self.ensure_service_name_available(&service, new_name)
                 .await?;
         }
 
@@ -1407,7 +1423,7 @@ impl ExternalServiceManager {
 
         // Every node the deletion touches is resolved first, so a failed
         // lookup leaves the service intact and the delete retryable.
-        let mut members = service_members::Entity::find()
+        let members = service_members::Entity::find()
             .filter(service_members::Column::ServiceId.eq(service_id))
             .all(self.db.as_ref())
             .await?;
@@ -1419,11 +1435,53 @@ impl ExternalServiceManager {
                     .chain(members.iter().filter_map(|member| member.node_id)),
             )
             .await?;
-        self.identify_deleted_members(service_id, &mut members, &lost_nodes)
+        let is_cluster = !members.is_empty();
+        // Whose the names are comes first: a container looked up by a name that
+        // is another service's would pass for the member's.
+        let mut to_delete = self
+            .members_to_delete(service_id, members, |id| lost_nodes.contains_key(&id))
             .await?;
+        self.identify_deleted_members(service_id, &mut to_delete.own, &lost_nodes)
+            .await?;
+        deletion.kept_volumes = std::mem::take(&mut to_delete.kept_volumes);
         let service_node_lost = service
             .node_id
             .and_then(|node_id| lost_nodes.get(&node_id).cloned());
+
+        let parameters = self.get_service_parameters(service_id).await?;
+
+        // Deleting an imported service only forgets it. An engine's removal
+        // works on the derived name, which an imported service has no container
+        // under, or worse, one the operator happens to own.
+        let imported_container = service
+            .node_id
+            .is_none()
+            .then(|| imported_container_name(&parameters))
+            .flatten();
+
+        // Of a standalone service too, before anything is revoked or deleted.
+        // What is left on a lost node is only recorded, further down.
+        let removed_by_name =
+            !is_cluster && imported_container.is_none() && service_node_lost.is_none();
+        let clusters_containers = if removed_by_name {
+            self.containers_of_clusters(&service, service_type_enum, &parameters)
+                .await?
+        } else {
+            Vec::new()
+        };
+
+        // The older names whose containers go as well, further down.
+        let mut legacy_names = Vec::new();
+        if service.node_id.is_none() && imported_container.is_none() {
+            for name in legacy_managed_instance_names(&service.name, service_type_enum) {
+                if !self
+                    .local_instance_is_anothers(service_type_enum, &name, service_id)
+                    .await?
+                {
+                    legacy_names.push(name);
+                }
+            }
+        }
 
         // Credentials minted for a linked project must not outlive its link
         // (see `unlink_service_from_project`): revoke them before anything is
@@ -1475,25 +1533,6 @@ impl ExternalServiceManager {
             }
         }
 
-        // Cluster members were loaded above, before any record is deleted
-        // (needed for container cleanup).
-        let is_cluster = !members.is_empty();
-
-        // Fetch parameters BEFORE deleting the DB row -- they're needed below to
-        // reconstruct the service instance for container removal, and
-        // get_service_parameters looks the service up by ID, which would fail
-        // once the row is gone.
-        let parameters = self.get_service_parameters(service_id).await?;
-
-        // Deleting an imported service only forgets it. An engine's removal
-        // works on the derived name, which an imported service has no container
-        // under, or worse, one the operator happens to own.
-        let imported_container = service
-            .node_id
-            .is_none()
-            .then(|| imported_container_name(&parameters))
-            .flatten();
-
         // What a standalone service leaves on its lost node, named before
         // anything is deleted so a failure here leaves the delete retryable.
         let lost_container = match &service_node_lost {
@@ -1516,9 +1555,9 @@ impl ExternalServiceManager {
 
         // Delete from database first
         let unreachable = lost_nodes.clone();
-        let (members, left_containers) = self
+        let (members, to_delete, mut with_container, left_containers) = self
             .db
-            .transaction::<_, (Vec<_>, LeftContainers), ExternalServiceError>(|txn| {
+            .transaction::<_, (Vec<_>, MembersToDelete, Vec<_>, LeftContainers), ExternalServiceError>(|txn| {
                 Box::pin(async move {
                     // Restore admission holds this source row while it
                     // records its active run. Never cascade that reservation
@@ -1598,7 +1637,8 @@ impl ExternalServiceManager {
                         .exec(txn)
                         .await?;
 
-                    let members = Self::lock_deleted_members(txn, service_id, members).await?;
+                    let members =
+                        Self::lock_deleted_members(txn, service_id, to_delete.all()).await?;
                     service_members::Entity::delete_many()
                         .filter(service_members::Column::ServiceId.eq(service_id))
                         .exec(txn)
@@ -1610,8 +1650,10 @@ impl ExternalServiceManager {
 
                     // From here on only these records know the members'
                     // containers.
-                    let left = Self::record_deleted_members(txn, &members, &unreachable).await?;
-                    Ok((members, left))
+                    let with_container = to_delete.with_a_container(members.clone());
+                    let left =
+                        Self::record_deleted_members(txn, &with_container, &unreachable).await?;
+                    Ok((members, to_delete, with_container, left))
                 })
             })
             .await
@@ -1667,15 +1709,25 @@ impl ExternalServiceManager {
                 members.len(),
                 service_id
             );
-            let errors = self
+            let partial = to_delete.take_partial(&mut with_container);
+            let mut errors = self
                 .remove_containers_of_deleted_members(
                     service_id,
-                    &members,
+                    &with_container,
                     &lost_nodes,
                     &left_containers,
                     &mut deletion,
                 )
                 .await;
+            for (member, remains) in partial {
+                if let Err(error) = self.remove_remains(&member, &remains).await {
+                    let name = &member.container_name;
+                    error!(service_id, member_id = member.id, %error, "Failed to remove a container");
+                    errors.push(format!(
+                        "Failed to remove local container '{name}': {error}"
+                    ));
+                }
+            }
             if !errors.is_empty() {
                 return Err(ExternalServiceError::DeletionFailed {
                     id: service_id,
@@ -1714,18 +1766,24 @@ impl ExternalServiceManager {
                         &parameters,
                     )
                     .await?;
-                client.remove_service(&container_name).await.map_err(|e| {
-                    ExternalServiceError::DeletionFailed {
-                        id: service_id,
-                        reason: e.to_string(),
-                    }
-                })?;
+                if !clusters_containers.contains(&container_name) {
+                    client.remove_service(&container_name).await.map_err(|e| {
+                        ExternalServiceError::DeletionFailed {
+                            id: service_id,
+                            reason: e.to_string(),
+                        }
+                    })?;
+                }
             } else {
                 let service_instance = self.create_service_instance_for_parameters(
                     service.name.clone(),
                     service_type_enum,
                     &parameters,
                 )?;
+                if clusters_containers.contains(&service_instance.get_docker_container_name()) {
+                    // What follows is not for an engine that has clusters.
+                    return Ok(deletion);
+                }
                 // An original kept aside by an interrupted recreate still
                 // mounts the data volume and would make removing it fail.
                 // Deleting the service deletes that data anyway.
@@ -1760,33 +1818,82 @@ impl ExternalServiceManager {
         // Best-effort. A missing legacy container is the normal case on any
         // install created after the fix, and a Docker hiccup here must not
         // turn an otherwise successful delete into a 500.
-        if service.node_id.is_none() && imported_container.is_none() {
-            for legacy_name in legacy_managed_instance_names(&service.name, service_type_enum) {
-                match self.create_service_instance(legacy_name.clone(), service_type_enum) {
-                    Ok(instance) => match instance.remove().await {
-                        Ok(()) => info!(
-                            service_id,
-                            legacy_name,
-                            "Removed duplicate container left behind by the earlier managed-service naming split"
-                        ),
-                        Err(e) => debug!(
-                            service_id,
-                            legacy_name,
-                            error = %e,
-                            "No legacy duplicate container to remove (expected on installs created after the naming fix)"
-                        ),
-                    },
+        for legacy_name in legacy_names {
+            // The answer from before the deletion may be old by now: a service
+            // made since then can have the name.
+            match self
+                .local_instance_is_anothers(service_type_enum, &legacy_name, service_id)
+                .await
+            {
+                Ok(false) => {}
+                Ok(true) => continue,
+                Err(error) => {
+                    warn!(service_id, legacy_name, %error, "Skipping legacy container cleanup");
+                    continue;
+                }
+            }
+            match self.create_service_instance(legacy_name.clone(), service_type_enum) {
+                Ok(instance) => match instance.remove().await {
+                    Ok(()) => info!(
+                        service_id,
+                        legacy_name,
+                        "Removed duplicate container left behind by the earlier managed-service naming split"
+                    ),
                     Err(e) => debug!(
                         service_id,
                         legacy_name,
                         error = %e,
-                        "Skipping legacy container cleanup (Docker unavailable or disabled)"
+                        "No legacy duplicate container to remove (expected on installs created after the naming fix)"
                     ),
-                }
+                },
+                Err(e) => debug!(
+                    service_id,
+                    legacy_name,
+                    error = %e,
+                    "Skipping legacy container cleanup (Docker unavailable or disabled)"
+                ),
             }
         }
 
         Ok(deletion)
+    }
+
+    /// Those of the container names standalone `service` can have whose
+    /// container is a cluster member's, and stays when `service` is deleted.
+    /// `Err` while that cannot be told: the service is not deleted then.
+    async fn containers_of_clusters(
+        &self,
+        service: &external_services::Model,
+        service_type: ServiceType,
+        parameters: &HashMap<String, serde_json::Value>,
+    ) -> Result<Vec<String>, ExternalServiceError> {
+        // Without a name there is no clean-up by name either.
+        let Ok((name, older_name)) =
+            expected_remote_container_name(service.id, &service.name, service_type, parameters)
+        else {
+            return Ok(Vec::new());
+        };
+        let mut of_clusters = Vec::new();
+        for name in std::iter::once(name).chain(older_name) {
+            let owner = self
+                .cluster_with_container_of(service, &name)
+                .await
+                .map_err(|error| ExternalServiceError::DeletionFailed {
+                    id: service.id,
+                    reason: format!("{error}. The service was not deleted; delete it again"),
+                })?;
+            if let Some(owner) = owner {
+                warn!(
+                    service_id = service.id,
+                    container = %name,
+                    %owner,
+                    "Deleting the service only: the container under its name is a member of \
+                     another one"
+                );
+                of_clusters.push(name);
+            }
+        }
+        Ok(of_clusters)
     }
 
     pub(super) async fn get_service_info(
@@ -1993,6 +2100,17 @@ fn cleanup_failure_reason(errors: &[String], deletion: &ServiceDeletion) -> Stri
         reason.push_str(&format!(
             "; also left on offline nodes (remove them there if those hosts return): {}",
             orphaned.join("; ")
+        ));
+    }
+    if !deletion.kept_volumes.is_empty() {
+        let kept: Vec<String> = deletion
+            .kept_volumes
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        reason.push_str(&format!(
+            "; data volumes left in place because another service may use them: {}",
+            kept.join("; ")
         ));
     }
     reason

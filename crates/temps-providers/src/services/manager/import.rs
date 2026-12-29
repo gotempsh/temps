@@ -148,6 +148,39 @@ impl ExternalServiceManager {
             .await
     }
 
+    /// Reserve the container names of the service `request` imports as, and the
+    /// name of its container. What is done to the service by name must not reach
+    /// another one.
+    async fn reserve_import_names(
+        &self,
+        txn: &sea_orm::DatabaseTransaction,
+        request: &ImportExternalServiceRequest,
+        container_name: &str,
+    ) -> Result<(), ExternalServiceError> {
+        let service_type = request.service_type.to_string();
+        let mut containers = container_names_of(&service_type, "standalone", &request.name);
+        containers.push(container_name.to_string());
+        let encryption = &self.encryption_service;
+        reserve_container_names(txn, encryption, &request.name, containers, None, None)
+            .await
+            .map_err(|error| match error {
+                // Another service name would not free the container's own.
+                ServiceIdentityReservationError::ContainerNameTaken {
+                    name,
+                    container,
+                    owner,
+                } if container == container_name => {
+                    ExternalServiceError::ServiceContainerNameConflict {
+                        name,
+                        container,
+                        owner: Box::new(owner),
+                        advice: RENAME_THE_CONTAINER,
+                    }
+                }
+                error => error.into(),
+            })
+    }
+
     async fn import_service_with_creator(
         &self,
         request: ImportExternalServiceRequest,
@@ -188,6 +221,8 @@ impl ExternalServiceManager {
         // Name and ID aliases of the same Docker workload share this lock,
         // even when concurrent callers choose different service names.
         self.reserve_imported_container(&name_transaction, container_id, container_name)
+            .await?;
+        self.reserve_import_names(&name_transaction, &request, container_name)
             .await?;
 
         let _image = container.config.and_then(|c| c.image).ok_or_else(|| {

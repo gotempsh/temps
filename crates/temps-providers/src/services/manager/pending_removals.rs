@@ -312,6 +312,7 @@ impl ExternalServiceManager {
                 source: Box::new(source),
             })?;
         self.orphans_name_is_free(Some(orphan)).await?;
+        self.orphans_container_is_its_own(orphan).await?;
         let removed = super::cluster_members::within(
             super::cluster_members::MEMBER_CONTAINER_REMOVAL_TIMEOUT,
             "removing the orphaned container on its node",
@@ -389,6 +390,35 @@ impl ExternalServiceManager {
         Ok(())
     }
 
+    /// `Err` while another service has the container of `orphan` on its node:
+    /// what is there then is that service's.
+    pub(crate) async fn orphans_container_is_its_own(
+        &self,
+        orphan: &orphaned_service_containers::Model,
+    ) -> Result<(), ExternalServiceError> {
+        let owner = self
+            .owner_of_left_container(orphan.service_id, orphan.node_id, &orphan.container_name)
+            .await?;
+        match owner {
+            None => Ok(()),
+            Some(owner) => {
+                info!(
+                    node_id = orphan.node_id,
+                    container = %orphan.container_name,
+                    %owner,
+                    "Keeping an orphaned container: its name is another service's"
+                );
+                Err(ExternalServiceError::InternalError {
+                    reason: format!(
+                        "the container name '{}' on node {} belongs to another service; nothing \
+                         is removed there while it does",
+                        orphan.container_name, orphan.node_id
+                    ),
+                })
+            }
+        }
+    }
+
     /// `Err`, naming the member, while one holds the name of `orphan`, `Ok`
     /// without an orphan.
     pub(crate) async fn orphans_name_is_free(
@@ -402,22 +432,18 @@ impl ExternalServiceManager {
             .filter(holds_the_name_of(orphan))
             .one(self.db.as_ref())
             .await?;
-        match holder {
-            None => Ok(()),
-            Some(holder) => Err(ExternalServiceError::InternalError {
-                reason: format!(
-                    "member {} (status '{}') of service {} holds the name '{}'; the orphaned \
-                     container on node {} is kept until that member is gone. If the cluster was \
-                     restored since, nothing uses the container: remove it on that node by hand \
-                     once its data is not needed",
-                    holder.id,
-                    holder.status,
-                    holder.service_id,
-                    orphan.container_name,
-                    orphan.node_id
-                ),
-            }),
-        }
+        let Some(holder) = holder else {
+            return Ok(());
+        };
+        Err(ExternalServiceError::InternalError {
+            reason: format!(
+                "member {} (status '{}') of service {} holds the name '{}'; the orphaned \
+                 container on node {} is kept until that member is gone. If the cluster was \
+                 restored since, nothing uses the container: remove it on that node by hand \
+                 once its data is not needed",
+                holder.id, holder.status, holder.service_id, orphan.container_name, orphan.node_id
+            ),
+        })
     }
 
     /// Whether the monitor no longer lists the member `orphan` belonged to,

@@ -22,6 +22,7 @@
 
 use super::*;
 use crate::services::manager::member_container::known as known_id;
+use crate::services::manager::member_ownership::{MemberName, MemberRemains};
 use crate::services::manager::member_watch::MemberContainerState;
 use crate::services::manager::node_loss::LostNode;
 use temps_core::retry::RetryConfig;
@@ -39,6 +40,12 @@ const RELEASE_RETRY: RetryConfig = RetryConfig {
 /// names. What deleting the member's data requires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DroppedFromMonitor(());
+
+#[cfg(test)]
+impl DroppedFromMonitor {
+    /// For a test of what follows the drop.
+    pub(crate) const FOR_TESTS: Self = Self(());
+}
 
 /// Why a member is not known to be dropped from the monitor.
 #[derive(Debug)]
@@ -288,6 +295,9 @@ async fn settle_refused_drop(
 pub(crate) enum MemberContainer {
     /// Removed, or never there.
     Gone,
+    /// The container is gone, and its volume, which may be another service's,
+    /// was left.
+    VolumeLeft(KeptVolume),
     /// Removed by an agent too old to say whether its data volume is gone too.
     /// The member is finished, and its name stays reserved until an updated
     /// agent has cleared the volume.
@@ -312,14 +322,15 @@ pub(crate) enum MemberContainer {
 /// What is left is a first removal with the monitor unreadable from the
 /// start, of a member on a lost node (any other is not admitted then, see
 /// [`ExternalServiceManager::read_removal_quorum`]). It ends with the
-/// container recorded and nothing deleted, so a dead node can be deleted.
+/// container, if it has one there, recorded and nothing deleted, so a dead node
+/// can be deleted. That its node is lost (`on_lost_node`) has to come from the
+/// node: a container that is `Gone` can have been on any.
 pub(crate) fn removal_not_confirmed(
     dropped: &Result<DroppedFromMonitor, DropFailure>,
-    container: &MemberContainer,
+    on_lost_node: bool,
     monitor_readable: bool,
     retried: bool,
 ) -> Option<String> {
-    let on_lost_node = matches!(container, MemberContainer::Orphaned);
     match dropped {
         Err(failure) if !on_lost_node || monitor_readable || retried => Some(failure.to_string()),
         _ => None,
@@ -339,6 +350,8 @@ pub(crate) struct MemberDrop<'a> {
     service: &'a external_services::Model,
     node_id: Option<i32>,
     container_name: &'a str,
+    /// The member whose name this goes by, unless it is an `orphan`.
+    member: Option<MemberName<'a>>,
     /// What Docker is asked to stop: the name, or for an `orphan`, whose name
     /// no row holds, the container's ID where it is known. Docker takes either.
     container: &'a str,
@@ -360,6 +373,7 @@ impl<'a> MemberDrop<'a> {
             service,
             node_id: member.node_id,
             container_name: &member.container_name,
+            member: Some(member.into()),
             container: &member.container_name,
             legacy_name: format!("node-{}", member.ordinal),
             orphan: None,
@@ -383,6 +397,7 @@ impl<'a> MemberDrop<'a> {
             service,
             node_id: Some(orphan.node_id),
             container_name: &orphan.container_name,
+            member: None,
             container: known_id(orphan.container_id.as_deref()).unwrap_or(&orphan.container_name),
             legacy_name,
             orphan: Some(orphan),
@@ -401,6 +416,16 @@ impl DropSteps for MemberDrop<'_> {
 
     async fn stop_container(&self) -> Result<(), MemberStepError> {
         self.manager.orphans_name_is_free(self.orphan).await?;
+        if let Some(orphan) = self.orphan {
+            self.manager.orphans_container_is_its_own(orphan).await?;
+        } else if let Some(name) = self.member {
+            if name.container_is_gone() {
+                return Ok(());
+            }
+            if let MemberRemains::NotTheMembers(_) = self.manager.member_remains(name).await? {
+                return Ok(());
+            }
+        }
         let stop = async {
             if let Some(node_id) = self.node_id {
                 self.manager
@@ -718,9 +743,25 @@ impl ExternalServiceManager {
         member: &service_members::Model,
         _dropped: &DroppedFromMonitor,
     ) -> MemberContainer {
+        let remains = match self.member_remains(member.into()).await {
+            Ok(remains) => remains,
+            Err(error) => return MemberContainer::Kept(error.to_string()),
+        };
+        let kept_volume = remains.kept_volume(member.into());
+        if let Some(volume) = &kept_volume {
+            warn!(
+                service_id = member.service_id,
+                member_id = member.id,
+                %volume,
+                "Keeping a volume"
+            );
+        }
+        let without_volume = kept_volume.map_or(MemberContainer::Gone, MemberContainer::VolumeLeft);
+        if matches!(remains, MemberRemains::NotTheMembers(_)) {
+            return without_volume;
+        }
         let name = &member.container_name;
-        let remove =
-            self.remove_container_of_member(member.node_id, name, member.container_id.as_deref());
+        let remove = self.remove_remains(member, &remains);
         let (removed, place) = match member.node_id {
             Some(node_id) => (
                 within(
@@ -734,7 +775,7 @@ impl ExternalServiceManager {
             None => (remove.await, String::new()),
         };
         let reason = match removed {
-            Ok(RemovedContainer::Gone { volumes_left: None }) => return MemberContainer::Gone,
+            Ok(RemovedContainer::Gone { volumes_left: None }) => return without_volume,
             Ok(RemovedContainer::Gone {
                 volumes_left: Some(volumes),
             }) => format!(

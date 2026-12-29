@@ -107,6 +107,7 @@ fn healthcheck_specific_problem(error: &ExternalServiceError) -> Option<Problem>
         | E::ServiceNameConflict { .. }
         | E::ServiceNameRestoreConflict { .. }
         | E::ServiceContainerRestoreConflict { .. }
+        | E::ServiceContainerNameConflict { .. }
         | E::AmbiguousServiceName { .. }
         | E::ServiceResourceConflict { .. }
         | E::ServiceContainerConflict { .. }

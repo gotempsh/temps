@@ -167,7 +167,18 @@ impl From<InstantiationError> for Problem {
             ),
             InstantiationError::SlugsExhausted { .. }
             | InstantiationError::DatabaseNameTaken { .. }
+            | InstantiationError::DatabaseBeingRestored { .. }
             | InstantiationError::RouteTaken { .. } => {
+                instantiation_problem(StatusCode::CONFLICT, "Name Already In Use", &error)
+            }
+            InstantiationError::ExternalService(source)
+                if matches!(
+                    source.as_ref(),
+                    temps_providers::ExternalServiceError::ServiceNameConflict { .. }
+                        | temps_providers::ExternalServiceError::ServiceNameRestoreConflict { .. }
+                        | temps_providers::ExternalServiceError::ServiceContainerNameConflict { .. }
+                ) =>
+            {
                 instantiation_problem(StatusCode::CONFLICT, "Name Already In Use", &error)
             }
             InstantiationError::ServiceProjectDeleted { .. }
@@ -265,14 +276,14 @@ fn origin(metadata: &RequestMetadata) -> RequestOrigin {
 /// The stored instantiation for this key, if the caller sent it before.
 /// A key reused for something else is a client bug, reported as a conflict.
 async fn replay(
-    state: &InstantiationAppState,
+    engine: &InstantiationEngine,
     user_id: i32,
     key: &str,
     kind: &str,
     subject: Option<&str>,
     group_id: Option<i32>,
 ) -> Result<Option<InstantiationResponse>, Problem> {
-    let Some(existing) = state.engine.find_by_key(user_id, key.trim()).await? else {
+    let Some(existing) = engine.find_by_key(user_id, key.trim()).await? else {
         return Ok(None);
     };
     let same = existing.kind == kind
@@ -287,7 +298,27 @@ async fn replay(
             .detail("This idempotency_key was already used for a different request; send a new key")
             .build());
     }
-    Ok(Some(state.engine.describe(&existing)))
+    Ok(Some(engine.describe(&existing)))
+}
+
+/// Are the names of the databases `plan` creates free? If not, that may be
+/// because another request with the same `key`, stored since this one looked,
+/// has created them: `Some` is its instantiation, to return as any repetition
+/// does.
+pub(crate) async fn check_database_names_or_replay(
+    engine: &InstantiationEngine,
+    user_id: i32,
+    key: &str,
+    template_slug: &str,
+    plan: &crate::instantiation::InstantiationPlan,
+) -> Result<Option<InstantiationResponse>, Problem> {
+    let Err(taken) = engine.check_database_names(plan).await else {
+        return Ok(None);
+    };
+    match replay(engine, user_id, key, "template", Some(template_slug), None).await? {
+        Some(existing) => Ok(Some(existing)),
+        None => Err(taken.into()),
+    }
 }
 
 /// Store a new instantiation, handling the idempotency race.
@@ -319,7 +350,7 @@ async fn store_or_replay(
             if matches!(source.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) =>
         {
             // Race: the other requester won. Return their instantiation.
-            let replayed = replay(state, user_id, key, kind, subject, group_id)
+            let replayed = replay(&state.engine, user_id, key, kind, subject, group_id)
                 .await?
                 .ok_or_else(|| {
                     Problem::from(crate::error::ProjectGroupError::Internal {
@@ -400,7 +431,7 @@ async fn plan_service_slugs(
         (status = 400, description = "Invalid request"),
         (status = 403, description = "Insufficient permissions, or a reserved slug only an instance admin may claim"),
         (status = 404, description = "Template or project not found"),
-        (status = 409, description = "The idempotency key was used for a different request"),
+        (status = 409, description = "The idempotency key was used for a different request, or the name of a database to create, or its container, belongs to another service; nothing was created"),
         (status = 428, description = "A reserved slug requires a recently MFA-verified session"),
         (status = 422, description = "A plugin does not allow the source of one of the services; nothing was created", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
     ),
@@ -422,7 +453,7 @@ pub async fn instantiate_template(
         _ => None,
     };
     if let Some(existing) = replay(
-        &state,
+        &state.engine,
         auth.user_id(),
         &request.idempotency_key,
         "template",
@@ -725,6 +756,11 @@ pub async fn instantiate_template(
     validate_plan_variables(&plan, &secrets)?;
 
     let key = request.idempotency_key.trim();
+    if let Some(existing) =
+        check_database_names_or_replay(&state.engine, auth.user_id(), key, &slug, &plan).await?
+    {
+        return Ok((StatusCode::OK, Json(existing)));
+    }
     state.engine.check_sources(&plan).await?;
     let (status, response) = store_or_replay(
         &state,
@@ -776,7 +812,7 @@ pub async fn import_project_services(
     require_creation_not_held(state.sensitive_action_authorizer.as_ref(), &auth).await?;
     validate_idempotency_key(&request.idempotency_key)?;
     if let Some(existing) = replay(
-        &state,
+        &state.engine,
         auth.user_id(),
         &request.idempotency_key,
         "import",
@@ -1200,6 +1236,30 @@ mod tests {
             }),
         });
         assert_eq!(problem.status_code, StatusCode::CONFLICT);
+    }
+
+    /// The database's name is free, but its container is another service's.
+    #[test]
+    fn a_taken_container_name_is_a_conflict_that_says_what_to_do() {
+        let refused: temps_providers::ExternalServiceError =
+            temps_providers::ServiceIdentityReservationError::ContainerNameTaken {
+                name: "orders-1".into(),
+                container: "postgres-orders-1".into(),
+                owner: temps_providers::ContainerNameOwner::Service {
+                    id: 7,
+                    name: "orders".into(),
+                },
+            }
+            .into();
+        let problem = Problem::from(InstantiationError::StepFailed {
+            step: "database".into(),
+            source: Box::new(refused.into()),
+        });
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("another service"), "{detail}");
+        assert!(!detail.contains("id 7"), "{detail}");
+        assert!(detail.contains("Choose another name"), "{detail}");
     }
 
     #[test]

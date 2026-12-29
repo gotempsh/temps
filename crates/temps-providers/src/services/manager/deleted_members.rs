@@ -833,14 +833,15 @@ mod tests {
                 role: role.to_string(),
                 node_id: Some(3),
             };
-            ExternalServiceManager::new_cluster_ordinals(
-                db.as_ref(),
-                service.id + 1,
-                "orders",
-                &[on_worker("monitor"), on_worker("primary")],
-            )
-            .await
-            .expect("names")
+            manager
+                .new_cluster_ordinals(
+                    db.as_ref(),
+                    service.id + 1,
+                    "orders",
+                    &[on_worker("monitor"), on_worker("primary")],
+                )
+                .await
+                .expect("names")
         };
         assert_eq!(ordinals().await, [0, 3]);
 

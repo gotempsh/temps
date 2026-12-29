@@ -27,6 +27,8 @@ mod image_source;
 #[cfg(test)]
 pub(crate) use healthcheck::HEALTHCHECK_REGISTRY_TEST_LOCK;
 pub(crate) use healthcheck::{HEALTHCHECK_CHANNEL, HEALTHCHECK_WRITES};
+#[cfg(all(test, feature = "docker-tests"))]
+pub(crate) use member_ownership::member_labels;
 mod import;
 mod interrupted_creations;
 mod lifecycle;
@@ -36,6 +38,7 @@ mod lost_node_members;
 mod managed_s3;
 mod member_addresses;
 mod member_container;
+mod member_ownership;
 mod member_watch;
 mod networking;
 mod node_loss;
@@ -90,7 +93,7 @@ pub use member_watch::{
     MEMBER_RESTART_MAX_DELAY, MEMBER_RESTART_STABLE_AFTER,
 };
 pub use node_loss::{
-    ClusterMemberRemoval, LostNode, OrphanedServiceContainer, RestoredLostServices,
+    ClusterMemberRemoval, KeptVolume, LostNode, OrphanedServiceContainer, RestoredLostServices,
     ServiceDeletion, ServiceOnLostNode, LOST_NODE_ALARM_REASON, LOST_NODE_RECOVERY_HEARTBEAT_SECS,
     MEMBER_STATUS_UNREACHABLE, SERVICE_STATUS_UNAVAILABLE,
 };

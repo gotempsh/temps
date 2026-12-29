@@ -113,6 +113,7 @@ async fn a_removal_is_audited_after_the_console_disconnects() {
         .reads_up_to_the_drop(&gone, mock)
         // Its own node, still gone: the container left there is recorded.
         .append_query_results([vec![gone.clone()]])
+        .append_query_results([no_other_service()])
         .append_query_results([vec![orphaned_service_containers::Model {
             id: 5,
             node_id: 4,

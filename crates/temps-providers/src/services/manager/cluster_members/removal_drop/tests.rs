@@ -24,6 +24,11 @@ const FAILED: (&str, &str) = (
     r#"{"success":false,"data":null,"error":"no answer from the engine"}"#,
 );
 
+/// No other service has the member's container name.
+fn no_other_service() -> Vec<service_members::Model> {
+    Vec::new()
+}
+
 fn failed(reason: &str) -> ExternalServiceError {
     ExternalServiceError::InternalError {
         reason: reason.to_string(),
@@ -419,30 +424,26 @@ fn only_a_missing_node_reads_as_absent() {
 #[test]
 fn a_removal_keeps_the_member_until_its_drop_is_confirmed() {
     let not_dropped = || Err(unanswered());
-    let kept = MemberContainer::Kept("still there".to_string());
-    let (orphaned, no_daemon) = (MemberContainer::Orphaned, MemberContainer::NoLocalDaemon);
-    for (container, readable, retried) in [
-        (&kept, true, false),
-        (&kept, false, false),
-        (&kept, false, true),
-        (&orphaned, true, false),
-        (&orphaned, false, true),
-        (&no_daemon, true, false),
-        (&no_daemon, false, false),
-        (&no_daemon, false, true),
+    let (lost, reachable) = (true, false);
+    for (node, readable, retried) in [
+        (reachable, true, false),
+        (reachable, false, false),
+        (reachable, false, true),
+        (lost, true, false),
+        (lost, false, true),
     ] {
         assert!(
-            removal_not_confirmed(&not_dropped(), container, readable, retried)
+            removal_not_confirmed(&not_dropped(), node, readable, retried)
                 .is_some_and(|reason| reason.contains("timed out")),
-            "{container:?} {readable} {retried}"
+            "{node} {readable} {retried}"
         );
     }
     assert_eq!(
-        removal_not_confirmed(&not_dropped(), &orphaned, false, false),
+        removal_not_confirmed(&not_dropped(), lost, false, false),
         None
     );
     let dropped = Ok(DroppedFromMonitor(()));
-    assert_eq!(removal_not_confirmed(&dropped, &kept, true, true), None);
+    assert_eq!(removal_not_confirmed(&dropped, reachable, true, true), None);
 }
 
 /// The worker that runs both the monitor and member 8 of cluster 7.
@@ -551,8 +552,12 @@ impl Cluster {
                 None => mock.append_query_errors([sea_orm::DbErr::Custom("reset".to_string())]),
             };
         }
-        // Whether the member's own node is lost.
-        mock = self.client_reads(mock.append_query_results([node()]));
+        // Whether the member's own node is lost, and whether another service
+        // has its container name.
+        mock = self.client_reads(
+            mock.append_query_results([node()])
+                .append_query_results([no_other_service()]),
+        );
         // What a record written of its container reads as.
         mock = mock.append_query_results([vec![self.leftover()]]);
         for write in writes {
@@ -680,7 +685,8 @@ impl Cluster {
     async fn clean_up_a_leftover(&self) -> (Result<(), MemberStepError>, bool) {
         let mock = MockDatabase::new(DatabaseBackend::Postgres)
             // No member under the name on that node, looked up twice.
-            .append_query_results([Vec::<service_members::Model>::new(), vec![]]);
+            .append_query_results([Vec::<service_members::Model>::new(), vec![]])
+            .append_query_results([no_other_service()]);
         let db = Arc::new(
             self.client_reads(mock)
                 .append_exec_results([MockExecResult {
@@ -1110,7 +1116,8 @@ async fn a_member_is_stopped_without_removing_it() {
                 },
             )
             .await;
-        let mut mock = MockDatabase::new(DatabaseBackend::Postgres);
+        let mut mock =
+            MockDatabase::new(DatabaseBackend::Postgres).append_query_results([no_other_service()]);
         for _ in 0..2 {
             mock = cluster.client_reads(mock);
         }
@@ -1473,7 +1480,7 @@ async fn a_clean_up_stops_the_container_that_was_recorded() {
             updated_at: Utc::now(),
         };
         let mock = MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results([Vec::<service_members::Model>::new()]);
+            .append_query_results([Vec::<service_members::Model>::new(), no_other_service()]);
         let manager =
             mock_service_manager_with_db(Arc::new(cluster.client_reads(mock).into_connection()));
         let steps = MemberDrop::of_orphan(&manager, &cluster.service, &orphan);
@@ -1530,7 +1537,7 @@ async fn a_failed_stop_by_id_is_settled_only_by_a_container_that_is_gone() {
             updated_at: Utc::now(),
         };
         let mock = MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results([Vec::<service_members::Model>::new()]);
+            .append_query_results([Vec::<service_members::Model>::new(), no_other_service()]);
         let mock = cluster.client_reads(cluster.client_reads(mock));
         let manager = mock_service_manager_with_db(Arc::new(mock.into_connection()));
         let stopped = MemberDrop::of_orphan(&manager, &cluster.service, &orphan)

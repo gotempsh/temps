@@ -8,6 +8,48 @@ use temps_core::problemdetails::Problem;
 use temps_core::DockerUnavailable;
 use thiserror::Error;
 
+/// What has a Docker container name that a service would take. For the server's
+/// log: whoever asked for the name may not be allowed to see that service, so no
+/// error message names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContainerNameOwner {
+    Service {
+        id: i32,
+        name: String,
+    },
+    /// A restore that is creating a new service, which has no row yet.
+    Restore {
+        restore_run_id: i32,
+        service_name: String,
+    },
+}
+
+impl std::fmt::Display for ContainerNameOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Service { id, name } => write!(f, "service '{name}' (id {id})"),
+            Self::Restore {
+                restore_run_id,
+                service_name,
+            } => write!(
+                f,
+                "service '{service_name}', which restore run {restore_run_id} is creating"
+            ),
+        }
+    }
+}
+
+/// What to do about a container name that is taken, for a service that has no
+/// container yet.
+pub const CHOOSE_ANOTHER_NAME: &str = "Choose another name";
+/// The same for a cluster that exists: it cannot be renamed.
+pub const RECREATE_WITH_ANOTHER_NAME: &str =
+    "Nothing was changed. Delete this cluster and create it again with another name";
+
+/// The same for the own name of a container that is being imported.
+pub const RENAME_THE_CONTAINER: &str = "It is the name of the container to import: rename that \
+     container with `docker rename`, or import another one";
+
 /// A short database reservation shared by every service-name writer,
 /// including restore admission and final clone registration.
 #[derive(Debug, thiserror::Error)]
@@ -21,6 +63,12 @@ pub enum ServiceIdentityReservationError {
     },
     #[error("Service name '{name}' is reserved by restore run {restore_run_id}. Wait for that restore to finish or choose a unique name.")]
     Restoring { name: String, restore_run_id: i32 },
+    #[error("Service '{name}' would use the Docker container name '{container}', which another service already has. {CHOOSE_ANOTHER_NAME}.")]
+    ContainerNameTaken {
+        name: String,
+        container: String,
+        owner: ContainerNameOwner,
+    },
 }
 
 #[derive(Error, Debug)]
@@ -52,6 +100,17 @@ pub enum ExternalServiceError {
 
     #[error("Service name '{name}' is reserved by restore run {restore_run_id}. Wait for that restore to finish or choose a unique name.")]
     ServiceNameRestoreConflict { name: String, restore_run_id: i32 },
+
+    /// Two services with different names can still derive the same container
+    /// name: `orders-1`, and member 1 of the cluster `orders`.
+    #[error("Service '{name}' would use the Docker container name '{container}', which another service already has. {advice}.")]
+    ServiceContainerNameConflict {
+        name: String,
+        container: String,
+        /// Boxed, like [`Self::Engine`]'s source.
+        owner: Box<ContainerNameOwner>,
+        advice: &'static str,
+    },
 
     #[error("Docker container '{container}' is being created by restore run {restore_run_id}. Wait for that restore to finish before importing an unowned container.")]
     ServiceContainerRestoreConflict {
@@ -765,6 +824,16 @@ impl From<ServiceIdentityReservationError> for ExternalServiceError {
                 name,
                 restore_run_id,
             },
+            ServiceIdentityReservationError::ContainerNameTaken {
+                name,
+                container,
+                owner,
+            } => Self::ServiceContainerNameConflict {
+                name,
+                container,
+                owner: Box::new(owner),
+                advice: CHOOSE_ANOTHER_NAME,
+            },
         }
     }
 }
@@ -901,6 +970,7 @@ pub fn worker_node_required(error: &ExternalServiceError) -> Option<Problem> {
         | E::AmbiguousServiceName { .. }
         | E::ServiceResourceConflict { .. }
         | E::ServiceContainerConflict { .. }
+        | E::ServiceContainerNameConflict { .. }
         | E::ServiceNotFound { .. }
         | E::ServiceNotFoundByName { .. }
         | E::ServiceNotFoundBySlug { .. }

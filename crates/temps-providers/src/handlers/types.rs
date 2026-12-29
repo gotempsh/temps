@@ -14,6 +14,39 @@ pub struct SensitiveValueResponse {
     pub value: String,
 }
 
+/// What removing a cluster member, or a whole cluster, left in place.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct RemovalWithKeptVolumes {
+    pub kept_volumes: Vec<KeptVolumeInfo>,
+}
+
+/// A data volume Temps did not remove and no longer keeps track of.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct KeptVolumeInfo {
+    #[schema(example = "postgres-orders-1_data")]
+    pub volume_name: String,
+    /// The worker node it is on; absent for the control plane.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<i32>,
+    /// Why it was left, and how to remove it.
+    pub reason: String,
+}
+
+impl From<crate::services::KeptVolume> for KeptVolumeInfo {
+    fn from(volume: crate::services::KeptVolume) -> Self {
+        Self {
+            reason: format!(
+                "Another service has a container name that goes with this volume, so it may hold \
+                 that service's data. Once you have checked that no service uses it, remove it \
+                 there with `docker volume rm {}`.",
+                volume.volume_name
+            ),
+            volume_name: volume.volume_name,
+            node_id: volume.node_id,
+        }
+    }
+}
+
 use sea_orm::DatabaseConnection;
 use temps_auth::ApiKeyService;
 use temps_core::AuditLogger;

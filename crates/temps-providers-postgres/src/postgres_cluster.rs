@@ -935,7 +935,9 @@ impl PostgresClusterService {
 
     /// Container name for the monitor member.
     fn monitor_container_name(&self) -> String {
-        format!("postgres-{}-monitor", self.name)
+        temps_providers_core::externalsvc::naming::postgres_cluster_monitor_container_name(
+            &self.name,
+        )
     }
 
     /// Container name for a data node member by ordinal.

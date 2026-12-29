@@ -1583,7 +1583,8 @@ impl From<ProjectError> for Problem {
                     .with_detail(err.to_string())
             }
 
-            err @ ProjectError::ManagedServiceNameTaken { .. } => {
+            err @ (ProjectError::ManagedServiceNameTaken { .. }
+            | ProjectError::ManagedServiceContainerNameTaken { .. }) => {
                 problemdetails::new(StatusCode::CONFLICT)
                     .with_title("Managed Service Name Taken")
                     .with_detail(err.to_string())

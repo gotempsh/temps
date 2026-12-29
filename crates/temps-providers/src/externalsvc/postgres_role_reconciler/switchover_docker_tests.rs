@@ -115,6 +115,7 @@ impl Fixture {
             env: Some(env.iter().map(|(k, v)| format!("{k}={v}")).collect()),
             hostname: Some(name.to_string()),
             exposed_ports: Some(vec![key.clone()]),
+            labels: Some(crate::services::member_labels(name)),
             host_config: Some(HostConfig {
                 network_mode: Some(self.network.clone()),
                 binds: data.map(|path| vec![format!("{volume}:{path}")]),
