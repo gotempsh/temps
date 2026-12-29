@@ -3,12 +3,14 @@
 
 //! Email sending handlers
 
+mod body;
+
 use std::{collections::BTreeMap, sync::Arc};
 
 use axum::{
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::{HeaderMap, StatusCode},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -23,6 +25,8 @@ use temps_core::{
 use tracing::error;
 use uuid::Uuid;
 
+use body::{read_send_body, SendBody};
+
 use super::audit::{
     DeploymentEmailPrincipal, EmailResendCompletedAudit, EmailResendRequestedAudit,
     EmailSendRequestedAudit, EmailSentAudit,
@@ -31,6 +35,8 @@ use super::types::{
     AppState, EmailResponse, EmailStatsResponse, ListEmailsQuery, PaginatedEmailsResponse,
     SendEmailRequestBody, SendEmailResponseBody,
 };
+use crate::attachments::{EmailAttachment, MAX_SEND_BODY_BYTES};
+use crate::services::attachment_store::StoredAttachment;
 use crate::services::{ListEmailsOptions, SendEmailRequest};
 
 #[derive(Serialize)]
@@ -45,12 +51,18 @@ struct CanonicalEmailAuditRequest<'a> {
     html: &'a Option<String>,
     text: &'a Option<String>,
     headers: BTreeMap<&'a str, &'a str>,
+    in_reply_to: &'a Option<String>,
+    references: &'a Option<Vec<String>>,
+    attachments: Vec<StoredAttachment>,
     tags: &'a Option<Vec<String>>,
     track_opens: Option<bool>,
     track_clicks: Option<bool>,
 }
 
-fn email_request_fingerprint(request: &SendEmailRequestBody) -> Result<String, serde_json::Error> {
+fn email_request_fingerprint(
+    request: &SendEmailRequestBody,
+    attachments: &[EmailAttachment],
+) -> Result<String, serde_json::Error> {
     let headers = request
         .headers
         .as_ref()
@@ -72,6 +84,9 @@ fn email_request_fingerprint(request: &SendEmailRequestBody) -> Result<String, s
         html: &request.html,
         text: &request.text,
         headers,
+        in_reply_to: &request.in_reply_to,
+        references: &request.references,
+        attachments: attachments.iter().map(Into::into).collect(),
         tags: &request.tags,
         track_opens: request.track_opens,
         track_clicks: request.track_clicks,
@@ -82,7 +97,12 @@ fn email_request_fingerprint(request: &SendEmailRequestBody) -> Result<String, s
 /// Configure email routes
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/emails", post(send_email).get(list_emails))
+        // Only sending takes a large body; see `body`.
+        .route(
+            "/emails",
+            post(send_email).layer(DefaultBodyLimit::max(MAX_SEND_BODY_BYTES)),
+        )
+        .route("/emails", get(list_emails))
         .route("/emails/{id}", get(get_email))
         .route("/emails/{id}/resend", post(resend_email))
         .route("/emails/stats", get(get_email_stats))
@@ -102,8 +122,11 @@ pub fn routes() -> Router<Arc<AppState>> {
         (status = 400, description = "Invalid request or domain not verified"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions, or a deployment token sending from a domain not granted to its project while an email provider is configured"),
+        (status = 408, description = "The body did not arrive in time"),
         (status = 409, description = "Idempotency key was already used with a different payload"),
-        (status = 500, description = "Internal server error")
+        (status = 413, description = "The request is larger than 10 MiB, counting its attachments as base64"),
+        (status = 500, description = "Internal server error"),
+        (status = 503, description = "Too many large emails are being sent at once; repeat the request after the `Retry-After` delay")
     ),
     security(("bearer_auth" = []))
 )]
@@ -112,9 +135,18 @@ pub async fn send_email(
     State(state): State<Arc<AppState>>,
     axum::Extension(metadata): axum::Extension<RequestMetadata>,
     headers: HeaderMap,
-    Json(request): Json<SendEmailRequestBody>,
-) -> Result<impl IntoResponse, Problem> {
+    request: Request,
+) -> Result<Response, Problem> {
     permission_guard!(auth, EmailsSend);
+
+    let SendBody {
+        request,
+        attachments,
+        _permit,
+    } = match read_send_body(&state.email_service, request).await {
+        Ok(body) => body,
+        Err(error) => return Ok(error.into_response()),
+    };
 
     // Validate request
     if request.to.is_empty() {
@@ -136,6 +168,12 @@ pub async fn send_email(
             request.bcc.as_deref(),
             request.reply_to.as_deref(),
         )
+        .and_then(|()| {
+            crate::threading::validate_reply_ids(
+                request.in_reply_to.as_deref(),
+                request.references.as_deref(),
+            )
+        })
     {
         return Err(bad_request().detail(msg).build());
     }
@@ -151,6 +189,9 @@ pub async fn send_email(
         html: request.html.clone(),
         text: request.text.clone(),
         headers: request.headers.clone(),
+        in_reply_to: request.in_reply_to.clone(),
+        references: request.references.clone(),
+        attachments: attachments.clone(),
         tags: request.tags.clone(),
         track_opens: request.track_opens.unwrap_or(false),
         track_clicks: request.track_clicks.unwrap_or(false),
@@ -180,7 +221,7 @@ pub async fn send_email(
         + request.cc.as_ref().map_or(0, Vec::len)
         + request.bcc.as_ref().map_or(0, Vec::len);
     let request_fingerprint =
-        email_request_fingerprint(&request).map_err(|serialization_error| {
+        email_request_fingerprint(&request, &attachments).map_err(|serialization_error| {
             error!("Could not fingerprint email request for auditing: {serialization_error}");
             internal_server_error()
                 .title("Email Audit Preparation Failed")
@@ -265,7 +306,7 @@ pub async fn send_email(
         provider_message_id: result.provider_message_id,
     };
 
-    Ok((StatusCode::CREATED, Json(response)))
+    Ok((StatusCode::CREATED, Json(response)).into_response())
 }
 
 fn deployment_idempotency_key(headers: &HeaderMap) -> Result<String, Problem> {
@@ -346,37 +387,7 @@ pub async fn list_emails(
             .build()
     })?;
 
-    let data: Vec<EmailResponse> = emails
-        .into_iter()
-        .map(|e| EmailResponse {
-            id: e.id.to_string(),
-            domain_id: e.domain_id,
-            project_id: e.project_id,
-            from_address: e.from_address,
-            from_name: e.from_name,
-            to_addresses: parse_json_array(e.to_addresses),
-            cc_addresses: e.cc_addresses.map(parse_json_array),
-            bcc_addresses: e.bcc_addresses.map(parse_json_array),
-            reply_to: e.reply_to,
-            subject: e.subject,
-            html_body: e.html_body,
-            tracked_html_body: e.tracked_html_body,
-            text_body: e.text_body,
-            headers: e.headers.and_then(parse_json_map),
-            tags: e.tags.map(parse_json_array),
-            status: e.status,
-            provider_message_id: e.provider_message_id,
-            error_message: e.error_message,
-            sent_at: e.sent_at.map(|dt| dt.to_rfc3339()),
-            created_at: e.created_at.to_rfc3339(),
-            track_opens: e.track_opens,
-            track_clicks: e.track_clicks,
-            open_count: e.open_count,
-            click_count: e.click_count,
-            first_opened_at: e.first_opened_at.map(|dt| dt.to_rfc3339()),
-            first_clicked_at: e.first_clicked_at.map(|dt| dt.to_rfc3339()),
-        })
-        .collect();
+    let data: Vec<EmailResponse> = emails.into_iter().map(EmailResponse::from).collect();
 
     let response = PaginatedEmailsResponse {
         data,
@@ -417,36 +428,7 @@ pub async fn get_email(
 
     let email = visible_email(&state, &auth, email_id).await?;
 
-    let response = EmailResponse {
-        id: email.id.to_string(),
-        domain_id: email.domain_id,
-        project_id: email.project_id,
-        from_address: email.from_address,
-        from_name: email.from_name,
-        to_addresses: parse_json_array(email.to_addresses),
-        cc_addresses: email.cc_addresses.map(parse_json_array),
-        bcc_addresses: email.bcc_addresses.map(parse_json_array),
-        reply_to: email.reply_to,
-        subject: email.subject,
-        html_body: email.html_body,
-        tracked_html_body: email.tracked_html_body,
-        text_body: email.text_body,
-        headers: email.headers.and_then(parse_json_map),
-        tags: email.tags.map(parse_json_array),
-        status: email.status,
-        provider_message_id: email.provider_message_id,
-        error_message: email.error_message,
-        sent_at: email.sent_at.map(|dt| dt.to_rfc3339()),
-        created_at: email.created_at.to_rfc3339(),
-        track_opens: email.track_opens,
-        track_clicks: email.track_clicks,
-        open_count: email.open_count,
-        click_count: email.click_count,
-        first_opened_at: email.first_opened_at.map(|dt| dt.to_rfc3339()),
-        first_clicked_at: email.first_clicked_at.map(|dt| dt.to_rfc3339()),
-    };
-
-    Ok(Json(response))
+    Ok(Json(EmailResponse::from(email)))
 }
 
 /// Load email `email_id` if this caller may see it, for every `/emails/{id}`
@@ -539,8 +521,9 @@ async fn hidden_email_project_ids(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions, or a deployment token"),
         (status = 404, description = "Email not found"),
-        (status = 409, description = "The email cannot be resent in its current state (already sent, delivery outcome unknown, still sending, or suppressed recipients)"),
-        (status = 500, description = "Internal server error")
+        (status = 409, description = "The email cannot be resent in its current state (already sent, delivery outcome unknown, still sending, suppressed recipients, or attached files that are no longer kept: they are deleted 7 days after the email was captured)"),
+        (status = 500, description = "Internal server error"),
+        (status = 503, description = "Too many large emails are being sent at once; repeat the request after the `Retry-After` delay")
     ),
     params(
         ("id" = String, Path, description = "Email ID (UUID)")
@@ -665,35 +648,6 @@ pub async fn get_email_stats(
 #[derive(Debug, serde::Deserialize)]
 pub struct StatsQuery {
     pub domain_id: Option<i32>,
-}
-
-/// Parse a serde_json::Value array to Vec<String>
-fn parse_json_array(value: serde_json::Value) -> Vec<String> {
-    match value {
-        serde_json::Value::Array(arr) => arr
-            .into_iter()
-            .filter_map(|v| v.as_str().map(|s| s.to_string()))
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-/// Parse a serde_json::Value object to HashMap<String, String>
-fn parse_json_map(value: serde_json::Value) -> Option<std::collections::HashMap<String, String>> {
-    match value {
-        serde_json::Value::Object(obj) => {
-            let map: std::collections::HashMap<String, String> = obj
-                .into_iter()
-                .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string())))
-                .collect();
-            if map.is_empty() {
-                None
-            } else {
-                Some(map)
-            }
-        }
-        _ => None,
-    }
 }
 
 #[cfg(test)]

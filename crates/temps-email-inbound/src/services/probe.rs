@@ -121,6 +121,9 @@ impl ProbeService {
                             .to_string(),
                     ),
                     headers: None,
+                    in_reply_to: None,
+                    references: None,
+                    attachments: Vec::new(),
                 })
                 .await
         }

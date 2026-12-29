@@ -47,6 +47,10 @@ fn domain_operation_problem(operation: &str, error: EmailError) -> Problem {
     problem
 }
 
+/// Seconds a caller waits before repeating a send refused because too many
+/// large emails were under way.
+const LARGE_SEND_RETRY_AFTER_SECS: u64 = 5;
+
 /// Map every EmailError variant to its correct HTTP status + real error message.
 ///
 /// Previously every email-domain handler did a manual `map_err` that collapsed every
@@ -93,6 +97,13 @@ impl From<EmailError> for Problem {
             EmailError::NotResendable { .. } => problemdetails::new(StatusCode::CONFLICT)
                 .with_title("Email Not Resendable")
                 .with_detail(error.to_string()),
+
+            EmailError::LargeSendsBusy { .. } => {
+                problemdetails::new(StatusCode::SERVICE_UNAVAILABLE)
+                    .with_title("Too Many Large Emails")
+                    .with_detail(error.to_string())
+                    .with_retry_after(LARGE_SEND_RETRY_AFTER_SECS)
+            }
 
             EmailError::Validation(_) | EmailError::InvalidProviderType(_) => {
                 problemdetails::new(StatusCode::BAD_REQUEST)

@@ -1,0 +1,189 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! What the database keeps of the files attached to an email.
+//!
+//! Their names, types and sizes stay on the email. Their content is kept only
+//! for an email that was captured instead of delivered, because that is the
+//! only one that can be resent, and only for [`KEPT_DAYS`] days. A delivered
+//! email never has its files written at all.
+
+use bytes::Bytes;
+use sea_orm::{
+    sea_query::OnConflict, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseBackend,
+    DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder, Statement,
+};
+use serde::{Deserialize, Serialize};
+use temps_entities::{email_attachment_contents, emails};
+use uuid::Uuid;
+
+use crate::attachments::EmailAttachment;
+use crate::errors::EmailError;
+
+/// How long the files of a captured email are kept for a resend.
+pub const KEPT_DAYS: i64 = 7;
+/// Most bytes kept for all captured emails together. Past it the files of a
+/// newly captured email are not kept, so an application that sends while
+/// delivery is broken cannot fill the disk within the retention.
+const MAX_KEPT_BYTES: i64 = 1024 * 1024 * 1024;
+
+/// One entry of `emails.attachments`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredAttachment {
+    pub filename: String,
+    pub content_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_id: Option<String>,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+impl From<&EmailAttachment> for StoredAttachment {
+    fn from(file: &EmailAttachment) -> Self {
+        Self {
+            filename: file.filename().to_string(),
+            content_type: file.content_type().to_string(),
+            content_id: file.content_id().map(str::to_string),
+            size_bytes: file.content().len() as u64,
+            sha256: file.sha256().to_string(),
+        }
+    }
+}
+
+/// The value of `emails.attachments`: `None` for an email without files.
+pub fn describe(
+    attachments: &[EmailAttachment],
+) -> Result<Option<serde_json::Value>, serde_json::Error> {
+    if attachments.is_empty() {
+        return Ok(None);
+    }
+    let stored: Vec<StoredAttachment> = attachments.iter().map(Into::into).collect();
+    serde_json::to_value(stored).map(Some)
+}
+
+/// The files an email was sent with, as its history describes them.
+pub fn described(email: &emails::Model) -> Result<Vec<StoredAttachment>, serde_json::Error> {
+    match &email.attachments {
+        Some(value) => serde_json::from_value(value.clone()),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Keep the content of a captured email's files. `Ok(false)` when too much
+/// is kept already and nothing was written. Content that is already kept
+/// stays as it is, with its original age.
+pub async fn keep(
+    db: &DatabaseConnection,
+    email_id: Uuid,
+    attachments: &[EmailAttachment],
+) -> Result<bool, DbErr> {
+    // `octet_length` of an uncompressed, out-of-line value reads its size
+    // from the pointer in the row, not the content.
+    let kept: i64 = db
+        .query_one(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT COALESCE(SUM(octet_length(content)), 0)::bigint AS kept \
+             FROM email_attachment_contents WHERE email_id <> $1",
+            [email_id.into()],
+        ))
+        .await?
+        .map(|row| row.try_get("", "kept"))
+        .transpose()?
+        .unwrap_or(0);
+    let adding: i64 = attachments.iter().map(|f| f.content().len() as i64).sum();
+    if kept.saturating_add(adding) > MAX_KEPT_BYTES {
+        return Ok(false);
+    }
+    let rows = attachments.iter().enumerate().map(|(position, file)| {
+        email_attachment_contents::ActiveModel {
+            email_id: Set(email_id),
+            position: Set(position as i32),
+            content: Set(file.content().to_vec()),
+            ..Default::default()
+        }
+    });
+    // One statement, so either every file is kept or none is.
+    email_attachment_contents::Entity::insert_many(rows)
+        .on_conflict(
+            OnConflict::columns([
+                email_attachment_contents::Column::EmailId,
+                email_attachment_contents::Column::Position,
+            ])
+            .do_nothing()
+            .to_owned(),
+        )
+        .exec_without_returning(db)
+        .await?;
+    Ok(true)
+}
+
+/// The files of an email about to be resent.
+pub async fn load(
+    db: &DatabaseConnection,
+    email: &emails::Model,
+) -> Result<Vec<EmailAttachment>, EmailError> {
+    let described = described(email)?;
+    if described.is_empty() {
+        return Ok(Vec::new());
+    }
+    let contents = email_attachment_contents::Entity::find()
+        .filter(email_attachment_contents::Column::EmailId.eq(email.id))
+        .order_by_asc(email_attachment_contents::Column::Position)
+        .all(db)
+        .await?;
+    let gone = || EmailError::NotResendable {
+        email_id: email.id,
+        status: email.status.clone(),
+        reason: format!(
+            "its attached files are gone. Temps keeps the files of a captured email for up to \
+             {KEPT_DAYS} days; send the email again from your application instead"
+        ),
+    };
+    if contents.len() != described.len() {
+        return Err(gone());
+    }
+    described
+        .into_iter()
+        .zip(contents)
+        .enumerate()
+        .map(|(index, (file, row))| {
+            let loaded = EmailAttachment::new(
+                index + 1,
+                &file.filename,
+                &file.content_type,
+                file.content_id.as_deref(),
+                Bytes::from(row.content),
+            )?;
+            if row.position == index as i32 && loaded.sha256() == file.sha256 {
+                Ok(loaded)
+            } else {
+                Err(gone())
+            }
+        })
+        .collect()
+}
+
+/// Delete the content of an email that will not be sent again.
+pub async fn discard(db: &DatabaseConnection, email_id: Uuid) -> Result<(), DbErr> {
+    email_attachment_contents::Entity::delete_many()
+        .filter(email_attachment_contents::Column::EmailId.eq(email_id))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
+/// Delete content past its retention, and content left behind by an email
+/// that has since been delivered. Returns the number of files deleted.
+pub async fn sweep(db: &DatabaseConnection) -> Result<u64, DbErr> {
+    let result = db
+        .execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "DELETE FROM email_attachment_contents c USING emails e \
+             WHERE e.id = c.email_id \
+               AND (c.created_at < now() - make_interval(days => $1) \
+                 OR e.status IN ('sent', 'delivery_unknown'))",
+            [(KEPT_DAYS as i32).into()],
+        ))
+        .await?;
+    Ok(result.rows_affected())
+}

@@ -11,7 +11,10 @@
 
 use async_trait::async_trait;
 use lettre::{
-    message::{header::ContentType, Mailbox, MultiPart, SinglePart},
+    message::{
+        header::{ContentTransferEncoding, ContentType, HeaderName, HeaderValue},
+        Attachment, Body, Mailbox, MultiPart, MultiPartBuilder, SinglePart,
+    },
     transport::smtp::{
         authentication::Credentials, client::TlsParametersBuilder, Error as SmtpError,
     },
@@ -25,6 +28,7 @@ use super::traits::{
     DomainIdentity, DomainIdentityDetails, EmailProvider, EmailProviderType,
     ProviderDomainIdentity, SendEmailRequest, SendEmailResponse, VerificationStatus,
 };
+use crate::attachments::EmailAttachment;
 use crate::errors::EmailError;
 
 /// Ceiling on a whole SMTP session: connect, greeting, EHLO, STARTTLS, AUTH,
@@ -210,6 +214,151 @@ fn parse_mailbox(address: &str, name: Option<&str>) -> Result<Mailbox, EmailErro
     ))
 }
 
+/// The MIME message for `email`, as it goes to the relay.
+fn build_message(email: &SendEmailRequest) -> Result<Message, EmailError> {
+    let from = parse_mailbox(&email.from, email.from_name.as_deref())?;
+
+    if email.to.is_empty() {
+        return Err(EmailError::Smtp(
+            "At least one recipient is required".to_string(),
+        ));
+    }
+
+    let mut builder = Message::builder()
+        .from(from.clone())
+        .subject(&email.subject);
+
+    for to in &email.to {
+        builder = builder.to(parse_mailbox(to, None)?);
+    }
+    if let Some(cc) = &email.cc {
+        for addr in cc {
+            builder = builder.cc(parse_mailbox(addr, None)?);
+        }
+    }
+    if let Some(bcc) = &email.bcc {
+        for addr in bcc {
+            builder = builder.bcc(parse_mailbox(addr, None)?);
+        }
+    }
+    if let Some(reply_to) = &email.reply_to {
+        builder = builder.reply_to(parse_mailbox(reply_to, None)?);
+    }
+    if let Some(headers) = &email.headers {
+        for (name, value) in headers {
+            let is_application_metadata = name.len() > "X-Temps-".len()
+                && name
+                    .get(.."X-Temps-".len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("X-Temps-"))
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                && !value.bytes().any(|byte| byte == b'\r' || byte == b'\n');
+            if !is_application_metadata {
+                return Err(EmailError::Smtp(
+                    "A custom header is not allowed; only single-line X-Temps-* metadata headers are accepted"
+                        .to_string(),
+                ));
+            }
+            // lettre rejects malformed header names with an Err — surface that
+            // as a typed SMTP error instead of swallowing.
+            let header_name = HeaderName::new_from_ascii(name.clone())
+                .map_err(|e| EmailError::Smtp(format!("Invalid header name '{}': {}", name, e)))?;
+            builder = builder.raw_header(HeaderValue::new(header_name, value.clone()));
+        }
+    }
+
+    for (name, value) in email.reply_headers() {
+        builder = builder.raw_header(HeaderValue::new(
+            HeaderName::new_from_ascii_str(name),
+            value,
+        ));
+    }
+
+    // A file with a content id belongs to the HTML that shows it; without
+    // HTML it is a file like any other.
+    let (inline, files): (Vec<_>, Vec<_>) = email
+        .attachments
+        .iter()
+        .partition(|file| email.html.is_some() && file.content_id().is_some());
+    let mut content = message_body(email)?;
+    if !inline.is_empty() {
+        content = Part::Multi(with_files(MultiPart::related(), content, &inline, true)?);
+    }
+    if !files.is_empty() {
+        content = Part::Multi(with_files(MultiPart::mixed(), content, &files, false)?);
+    }
+    match content {
+        Part::Single(content_type, body) => builder.header(content_type).body(body),
+        Part::Multi(part) => builder.multipart(part),
+    }
+    .map_err(|e| EmailError::Smtp(format!("Failed to build MIME message: {}", e)))
+}
+
+/// A body of one type, or an already assembled multipart.
+enum Part {
+    Single(ContentType, String),
+    Multi(MultiPart),
+}
+
+/// The text of the email: HTML, plain text, or both as alternatives.
+fn message_body(email: &SendEmailRequest) -> Result<Part, EmailError> {
+    let single = |content_type: ContentType, body: &str| {
+        SinglePart::builder()
+            .header(content_type)
+            .body(body.to_string())
+    };
+    match (email.html.as_deref(), email.text.as_deref()) {
+        (Some(html), Some(text)) => Ok(Part::Multi(
+            MultiPart::alternative()
+                .singlepart(single(ContentType::TEXT_PLAIN, text))
+                .singlepart(single(ContentType::TEXT_HTML, html)),
+        )),
+        (Some(html), None) => Ok(Part::Single(ContentType::TEXT_HTML, html.to_string())),
+        (None, Some(text)) => Ok(Part::Single(ContentType::TEXT_PLAIN, text.to_string())),
+        (None, None) => Err(EmailError::Smtp(
+            "Email must contain either an HTML or text body".to_string(),
+        )),
+    }
+}
+
+/// `content` followed by `files`, in one multipart of the given kind. `inline`
+/// files are shown by the HTML; the others are listed to be opened.
+fn with_files(
+    kind: MultiPartBuilder,
+    content: Part,
+    files: &[&EmailAttachment],
+    inline: bool,
+) -> Result<MultiPart, EmailError> {
+    let content = match content {
+        Part::Single(content_type, body) => {
+            kind.singlepart(SinglePart::builder().header(content_type).body(body))
+        }
+        Part::Multi(part) => kind.multipart(part),
+    };
+    files.iter().try_fold(content, |multipart, file| {
+        let content_type = ContentType::parse(file.content_type()).map_err(|e| {
+            EmailError::Smtp(format!(
+                "Invalid attachment content type '{}': {}",
+                file.content_type(),
+                e
+            ))
+        })?;
+        let part = match file.content_id().filter(|_| inline) {
+            Some(id) => Attachment::new_inline_with_name(id.to_string(), file.filename().into()),
+            None => Attachment::new(file.filename().into()),
+        };
+        // Always base64: any other encoding may rewrite line endings, and
+        // the file would no longer be the one that was attached.
+        let body =
+            Body::new_with_encoding(file.content().to_vec(), ContentTransferEncoding::Base64)
+                .map_err(|_| {
+                    EmailError::Smtp("An attachment could not be encoded as base64".to_string())
+                })?;
+        Ok(multipart.singlepart(part.body(body, content_type)))
+    })
+}
+
 #[async_trait]
 impl EmailProvider for SmtpProvider {
     /// SMTP has no domain-management API. We accept the domain as-is and treat
@@ -274,93 +423,7 @@ impl EmailProvider for SmtpProvider {
             self.host, email.from
         );
 
-        let from = parse_mailbox(&email.from, email.from_name.as_deref())?;
-
-        if email.to.is_empty() {
-            return Err(EmailError::Smtp(
-                "At least one recipient is required".to_string(),
-            ));
-        }
-
-        let mut builder = Message::builder()
-            .from(from.clone())
-            .subject(&email.subject);
-
-        for to in &email.to {
-            builder = builder.to(parse_mailbox(to, None)?);
-        }
-        if let Some(cc) = &email.cc {
-            for addr in cc {
-                builder = builder.cc(parse_mailbox(addr, None)?);
-            }
-        }
-        if let Some(bcc) = &email.bcc {
-            for addr in bcc {
-                builder = builder.bcc(parse_mailbox(addr, None)?);
-            }
-        }
-        if let Some(reply_to) = &email.reply_to {
-            builder = builder.reply_to(parse_mailbox(reply_to, None)?);
-        }
-        if let Some(headers) = &email.headers {
-            for (name, value) in headers {
-                let is_application_metadata = name.len() > "X-Temps-".len()
-                    && name
-                        .get(.."X-Temps-".len())
-                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("X-Temps-"))
-                    && name
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-                    && !value.bytes().any(|byte| byte == b'\r' || byte == b'\n');
-                if !is_application_metadata {
-                    return Err(EmailError::Smtp(
-                        "A custom header is not allowed; only single-line X-Temps-* metadata headers are accepted"
-                            .to_string(),
-                    ));
-                }
-                // lettre rejects malformed header names with an Err — surface that
-                // as a typed SMTP error instead of swallowing.
-                let header_name = lettre::message::header::HeaderName::new_from_ascii(name.clone())
-                    .map_err(|e| {
-                        EmailError::Smtp(format!("Invalid header name '{}': {}", name, e))
-                    })?;
-                builder = builder.raw_header(lettre::message::header::HeaderValue::new(
-                    header_name,
-                    value.clone(),
-                ));
-            }
-        }
-
-        let message = match (email.html.as_deref(), email.text.as_deref()) {
-            (Some(html), Some(text)) => builder
-                .multipart(
-                    MultiPart::alternative()
-                        .singlepart(
-                            SinglePart::builder()
-                                .header(ContentType::TEXT_PLAIN)
-                                .body(text.to_string()),
-                        )
-                        .singlepart(
-                            SinglePart::builder()
-                                .header(ContentType::TEXT_HTML)
-                                .body(html.to_string()),
-                        ),
-                )
-                .map_err(|e| EmailError::Smtp(format!("Failed to build MIME message: {}", e)))?,
-            (Some(html), None) => builder
-                .header(ContentType::TEXT_HTML)
-                .body(html.to_string())
-                .map_err(|e| EmailError::Smtp(format!("Failed to build HTML message: {}", e)))?,
-            (None, Some(text)) => builder
-                .header(ContentType::TEXT_PLAIN)
-                .body(text.to_string())
-                .map_err(|e| EmailError::Smtp(format!("Failed to build text message: {}", e)))?,
-            (None, None) => {
-                return Err(EmailError::Smtp(
-                    "Email must contain either an HTML or text body".to_string(),
-                ));
-            }
-        };
+        let message = build_message(email)?;
 
         let message_id = message
             .headers()
@@ -548,6 +611,9 @@ mod tests {
             html: None,
             text: Some("hi".to_string()),
             headers: None,
+            in_reply_to: None,
+            references: None,
+            attachments: Vec::new(),
         };
         let err = provider.send(&req).await.unwrap_err();
         assert!(matches!(err, EmailError::Smtp(_)));
@@ -575,6 +641,9 @@ mod tests {
             html: None,
             text: None,
             headers: None,
+            in_reply_to: None,
+            references: None,
+            attachments: Vec::new(),
         };
         let err = provider.send(&req).await.unwrap_err();
         match err {
@@ -604,6 +673,9 @@ mod tests {
             subject: "x".to_string(),
             html: None,
             text: Some("hi".to_string()),
+            in_reply_to: None,
+            references: None,
+            attachments: Vec::new(),
             headers: Some(std::collections::HashMap::from([(
                 "From".to_string(),
                 "attacker@example.test".to_string(),
@@ -615,6 +687,73 @@ mod tests {
             EmailError::Smtp(message) => assert!(message.contains("not allowed")),
             other => panic!("expected protected-header error, got {other:?}"),
         }
+    }
+
+    fn reply(in_reply_to: Option<&str>, references: &[String]) -> SendEmailRequest {
+        SendEmailRequest {
+            from: "sender@example.com".to_string(),
+            from_name: None,
+            to: vec!["recipient@example.net".to_string()],
+            cc: None,
+            bcc: None,
+            reply_to: None,
+            subject: "Re: subject".to_string(),
+            html: None,
+            text: Some("body".to_string()),
+            headers: None,
+            in_reply_to: in_reply_to.map(str::to_string),
+            references: (!references.is_empty()).then(|| references.to_vec()),
+            attachments: Vec::new(),
+        }
+    }
+
+    /// The header block of the message, unfolded.
+    fn header_lines(email: &SendEmailRequest) -> Vec<String> {
+        let message = String::from_utf8(build_message(email).unwrap().formatted()).unwrap();
+        let (headers, _) = message.split_once("\r\n\r\n").unwrap();
+        assert!(headers.lines().all(|line| line.len() <= 998), "{headers}");
+        headers
+            .replace("\r\n ", " ")
+            .split("\r\n")
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn a_reply_carries_in_reply_to_and_references() {
+        let references = ["<first@example.net>", "<second@example.net>"].map(String::from);
+        let lines = header_lines(&reply(Some("<second@example.net>"), &references));
+        assert!(
+            lines.contains(&"In-Reply-To: <second@example.net>".to_string()),
+            "{lines:?}"
+        );
+        assert!(
+            lines.contains(&"References: <first@example.net> <second@example.net>".to_string()),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_long_conversation_is_folded_without_breaking_an_id() {
+        let references: Vec<String> = (0..12)
+            .map(|n| format!("<{n:02}{}@example.net>", "x".repeat(50)))
+            .collect();
+        let lines = header_lines(&reply(None, &references));
+        assert!(
+            lines.contains(&format!("References: {}", references.join(" "))),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn an_email_that_answers_nothing_has_no_reply_headers() {
+        let lines = header_lines(&reply(None, &[]));
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.starts_with("In-Reply-To") || line.starts_with("References")),
+            "{lines:?}"
+        );
     }
 
     /// A relay that completes the TCP handshake and then never writes a
@@ -665,6 +804,9 @@ mod tests {
             html: None,
             text: Some("body".to_string()),
             headers: None,
+            in_reply_to: None,
+            references: None,
+            attachments: Vec::new(),
         };
 
         // Generous guard: the provider's own ceiling is far below this, so a
@@ -693,5 +835,84 @@ mod tests {
         }
 
         accepted.abort();
+    }
+
+    fn file(name: &str, kind: &str, id: Option<&str>, content: &'static [u8]) -> EmailAttachment {
+        EmailAttachment::new(1, name, kind, id, content.into()).unwrap()
+    }
+
+    /// The structure of the message: the type of every part, indented by how
+    /// deep it is nested, and the headers that describe a file.
+    fn outline(email: &SendEmailRequest) -> (Vec<String>, String) {
+        let message = String::from_utf8(build_message(email).unwrap().formatted()).unwrap();
+        let mut open: Vec<String> = Vec::new();
+        let mut lines = Vec::new();
+        for line in message.replace("\r\n ", " ").split("\r\n") {
+            if open.iter().any(|b| line == format!("--{b}--")) {
+                open.pop();
+            }
+            let depth = "  ".repeat(open.len());
+            if let Some(kind) = line.strip_prefix("Content-Type: ") {
+                let kind_only = kind.split(';').next().unwrap();
+                lines.push(format!("{depth}{kind_only}"));
+                if let Some((_, rest)) = kind.split_once("boundary=\"") {
+                    open.push(rest.split('"').next().unwrap().to_string());
+                }
+            } else if line.starts_with("Content-Disposition:") || line.starts_with("Content-ID:") {
+                lines.push(format!("{depth}{line}"));
+            }
+        }
+        (lines, message)
+    }
+
+    #[test]
+    fn files_follow_the_body_and_inline_images_stay_with_the_html() {
+        let mut email = reply(None, &[]);
+        email.html = Some("<img src=\"cid:logo\">".to_string());
+        email.attachments = vec![
+            file("report.csv", "text/csv", None, b"a,b\n1,2\n"),
+            file("logo.png", "image/png", Some("logo"), b"\x89PNG"),
+        ];
+        let (lines, message) = outline(&email);
+        assert_eq!(
+            lines,
+            [
+                "multipart/mixed",
+                "  multipart/related",
+                "    multipart/alternative",
+                "      text/plain",
+                "      text/html",
+                "    Content-ID: <logo>",
+                "    Content-Disposition: inline; filename=\"logo.png\"",
+                "    image/png",
+                "  Content-Disposition: attachment; filename=\"report.csv\"",
+                "  text/csv",
+            ],
+            "{message}"
+        );
+        // Line endings of a text file are kept: it is sent as base64.
+        assert!(message.contains("\r\n\r\nYSxiCjEsMgo=\r\n"), "{message}");
+        assert!(message.contains("\r\n\r\niVBORw==\r\n"), "{message}");
+    }
+
+    #[test]
+    fn without_html_every_file_is_an_ordinary_one() {
+        let mut email = reply(None, &[]);
+        email.attachments = vec![file("logo.png", "image/png", Some("logo"), b"\x89PNG")];
+        let (lines, message) = outline(&email);
+        assert_eq!(lines[..2], ["multipart/mixed", "  text/plain"], "{message}");
+        assert!(
+            lines.contains(&"  Content-Disposition: attachment; filename=\"logo.png\"".into()),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_file_name_outside_ascii_is_encoded() {
+        let mut email = reply(None, &[]);
+        email.attachments = vec![file("Übersicht März.pdf", "application/pdf", None, b"%PDF")];
+        let (_, message) = outline(&email);
+        assert!(message.is_ascii(), "{message}");
+        assert!(message.contains("%C3%9Cbersicht"), "{message}");
     }
 }

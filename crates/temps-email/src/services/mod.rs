@@ -3,6 +3,7 @@
 
 //! Email services
 
+pub(crate) mod attachment_store;
 mod dns_setup;
 mod domain_service;
 mod email_service;

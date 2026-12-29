@@ -8,7 +8,11 @@ use aws_config::BehaviorVersion;
 use aws_sdk_sesv2::{
     config::{Credentials, Region},
     error::ProvideErrorMetadata,
-    types::{Body, Content, Destination, EmailContent, IdentityType, Message},
+    primitives::Blob,
+    types::{
+        Attachment, AttachmentContentDisposition, AttachmentContentTransferEncoding, Body, Content,
+        Destination, EmailContent, IdentityType, Message, MessageHeader,
+    },
     Client,
 };
 use serde::{Deserialize, Serialize};
@@ -19,8 +23,29 @@ use super::traits::{
     EmailProviderType, ProviderDomainIdentity, SendEmailRequest, SendEmailResponse,
     VerificationStatus, DEFAULT_MAIL_FROM_SUBDOMAIN,
 };
+use crate::attachments::EmailAttachment;
 use crate::dns::DnsVerifier;
 use crate::errors::EmailError;
+
+/// One attached file as SES takes it. Files with a content id are inline when
+/// there is an HTML body to show them. SES defaults to 7-bit transfer
+/// encoding, which would corrupt every file that is not plain ASCII.
+fn ses_attachment(file: &EmailAttachment, has_html: bool) -> Result<Attachment, EmailError> {
+    let disposition = if has_html && file.content_id().is_some() {
+        AttachmentContentDisposition::Inline
+    } else {
+        AttachmentContentDisposition::Attachment
+    };
+    Attachment::builder()
+        .file_name(file.filename())
+        .content_type(file.content_type())
+        .set_content_id(file.content_id().map(str::to_string))
+        .content_disposition(disposition)
+        .content_transfer_encoding(AttachmentContentTransferEncoding::Base64)
+        .raw_content(Blob::new(file.content().to_vec()))
+        .build()
+        .map_err(|e| EmailError::AwsSes(format!("Failed to build an attachment: {e}")))
+}
 
 /// AWS error codes that mean the credentials themselves are wrong, so no retry
 /// and no later call can ever succeed with them.
@@ -745,8 +770,30 @@ impl EmailProvider for SesProvider {
                 })?);
         }
 
+        let reply_headers = email
+            .reply_headers()
+            .into_iter()
+            .map(|(name, value)| {
+                MessageHeader::builder()
+                    .name(name)
+                    .value(value)
+                    .build()
+                    .map_err(|e| {
+                        EmailError::AwsSes(format!("Failed to build the {name} header: {e}"))
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let attachments = email
+            .attachments
+            .iter()
+            .map(|file| ses_attachment(file, email.html.is_some()))
+            .collect::<Result<Vec<_>, _>>()?;
+
         // Build the message
         let message = Message::builder()
+            .set_headers((!reply_headers.is_empty()).then_some(reply_headers))
+            .set_attachments((!attachments.is_empty()).then_some(attachments))
             .subject(
                 Content::builder()
                     .data(&email.subject)
@@ -893,6 +940,153 @@ mod tests {
         });
 
         (format!("http://127.0.0.1:{port}"), handle)
+    }
+
+    /// Accept one `SendEmail` call and return its JSON body.
+    async fn capture_send(
+        email: &SendEmailRequest,
+    ) -> (Result<SendEmailResponse, EmailError>, serde_json::Value) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a loopback listener");
+        let endpoint = format!("http://{}", listener.local_addr().expect("local addr"));
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut request = Vec::new();
+                let (head, body) = loop {
+                    let mut chunk = [0_u8; 16 * 1024];
+                    let read = stream.read(&mut chunk).await.expect("read the request");
+                    assert!(read > 0, "the request ended early");
+                    request.extend_from_slice(&chunk[..read]);
+                    let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                    let length: usize = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .map_or(0, |value| value.trim().parse().expect("content-length"));
+                    if request.len() >= end + 4 + length {
+                        break (head, request[end + 4..].to_vec());
+                    }
+                };
+                let answer = br#"{"MessageId":"ses-1"}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n",
+                    answer.len()
+                );
+                stream.write_all(response.as_bytes()).await.expect("answer");
+                stream.write_all(answer).await.expect("answer");
+                // The provider creates its configuration set first.
+                if head.starts_with("post /v2/email/outbound-emails") {
+                    return serde_json::from_slice(&body).expect("a JSON body");
+                }
+            }
+        });
+        let provider = SesProvider::new(
+            &SesCredentials {
+                access_key_id: "AKIAEXAMPLEKEY000000".to_string(),
+                secret_access_key: "secret".to_string(),
+                endpoint_url: Some(endpoint),
+            },
+            "eu-west-1",
+        )
+        .await
+        .expect("build the provider");
+        let result = provider.send(email).await;
+        (result, server.await.expect("the stand-in server"))
+    }
+
+    fn text_email() -> SendEmailRequest {
+        SendEmailRequest {
+            from: "sender@example.com".to_string(),
+            from_name: None,
+            to: vec!["recipient@example.net".to_string()],
+            cc: None,
+            bcc: None,
+            reply_to: None,
+            subject: "Re: subject".to_string(),
+            html: None,
+            text: Some("body".to_string()),
+            headers: None,
+            in_reply_to: None,
+            references: None,
+            attachments: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reply_carries_in_reply_to_and_references() {
+        let (result, body) = capture_send(&SendEmailRequest {
+            in_reply_to: Some("<second@example.net>".to_string()),
+            references: Some(vec![
+                "<first@example.net>".to_string(),
+                "<second@example.net>".to_string(),
+            ]),
+            ..text_email()
+        })
+        .await;
+
+        assert_eq!(result.expect("sent").message_id, "ses-1");
+        assert_eq!(
+            body["Content"]["Simple"]["Headers"],
+            serde_json::json!([
+                { "Name": "In-Reply-To", "Value": "<second@example.net>" },
+                { "Name": "References", "Value": "<first@example.net> <second@example.net>" },
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn an_email_that_answers_nothing_sends_no_headers() {
+        let (_, body) = capture_send(&text_email()).await;
+        let simple = &body["Content"]["Simple"];
+        assert!(simple.get("Headers").is_none(), "{body}");
+        assert!(simple.get("Attachments").is_none(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn files_are_sent_with_their_type_and_an_encoding_that_keeps_every_byte() {
+        let mut email = text_email();
+        email.html = Some("<img src=\"cid:logo\">".to_string());
+        email.attachments = vec![
+            EmailAttachment::new(1, "report.pdf", "application/pdf", None, "%PDF".into())
+                .expect("a file"),
+            EmailAttachment::new(2, "logo.png", "image/png", Some("logo"), "png".into())
+                .expect("a file"),
+        ];
+        let (result, body) = capture_send(&email).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            body["Content"]["Simple"]["Attachments"],
+            serde_json::json!([
+                {
+                    "RawContent": "JVBERg==",
+                    "ContentDisposition": "ATTACHMENT",
+                    "FileName": "report.pdf",
+                    "ContentTransferEncoding": "BASE64",
+                    "ContentType": "application/pdf",
+                },
+                {
+                    "RawContent": "cG5n",
+                    "ContentDisposition": "INLINE",
+                    "FileName": "logo.png",
+                    "ContentId": "logo",
+                    "ContentTransferEncoding": "BASE64",
+                    "ContentType": "image/png",
+                },
+            ])
+        );
+
+        // Without HTML nothing shows the image, so it must not be hidden.
+        email.html = None;
+        let (_, body) = capture_send(&email).await;
+        assert_eq!(
+            body["Content"]["Simple"]["Attachments"][1]["ContentDisposition"],
+            "ATTACHMENT"
+        );
     }
 
     /// AWS answers a bogus access key with `UnrecognizedClientException`, which

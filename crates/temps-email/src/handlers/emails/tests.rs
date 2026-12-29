@@ -62,6 +62,9 @@ fn audit_fingerprint_is_independent_of_header_insertion_order() {
         html: None,
         text: Some("body".to_string()),
         headers: Some(headers),
+        in_reply_to: None,
+        references: None,
+        attachments: None,
         tags: Some(vec!["audit".to_string()]),
         track_opens: Some(false),
         track_clicks: Some(false),
@@ -76,8 +79,8 @@ fn audit_fingerprint_is_independent_of_header_insertion_order() {
     ]));
 
     assert_eq!(
-        email_request_fingerprint(&first).unwrap(),
-        email_request_fingerprint(&second).unwrap()
+        email_request_fingerprint(&first, &[]).unwrap(),
+        email_request_fingerprint(&second, &[]).unwrap()
     );
 }
 
@@ -1168,6 +1171,26 @@ async fn send_email_rejects_malformed_recipients_with_400_before_audit_or_delive
             }),
             "to",
         ),
+        (
+            serde_json::json!({
+                "from": "hi@mail.example.com",
+                "to": ["valid@example.net"],
+                "in_reply_to": "<nope@example.net>\r\nBcc: other@example.net",
+                "subject": "s",
+                "text": "t"
+            }),
+            "in_reply_to",
+        ),
+        (
+            serde_json::json!({
+                "from": "hi@mail.example.com",
+                "to": ["valid@example.net"],
+                "references": ["<a@example.net>", "nope"],
+                "subject": "s",
+                "text": "t"
+            }),
+            "references entry 2",
+        ),
     ];
 
     for (payload, expected_needle) in cases {
@@ -1197,4 +1220,194 @@ async fn send_email_rejects_malformed_recipients_with_400_before_audit_or_delive
             );
         }
     }
+}
+
+/// A valid send whose only file is `encoded`.
+fn email_with_file(filename: &str, encoded: &str) -> String {
+    serde_json::json!({
+        "from": "hi@mail.example.com",
+        "to": ["valid@example.net"],
+        "subject": "s",
+        "text": "t",
+        "attachments": [
+            { "filename": filename, "content_type": "text/plain", "content": encoded }
+        ],
+    })
+    .to_string()
+}
+
+fn post_email(body: Body, content_length: Option<usize>) -> Request<Body> {
+    let mut request = Request::builder()
+        .method("POST")
+        .uri("/emails")
+        .header("content-type", "application/json");
+    if let Some(length) = content_length {
+        request = request.header("content-length", length);
+    }
+    request.body(body).unwrap()
+}
+
+/// `body` in pieces, as a client sends it that does not announce its size.
+fn streamed(body: String) -> Body {
+    let chunks: Vec<_> = body
+        .into_bytes()
+        .chunks(64 * 1024)
+        .map(|chunk| Ok::<_, std::io::Error>(axum::body::Bytes::copy_from_slice(chunk)))
+        .collect();
+    Body::from_stream(futures::stream::iter(chunks))
+}
+
+#[tokio::test]
+async fn an_email_over_the_size_limit_answers_413_whether_or_not_it_says_so() {
+    let app = build_session_app_as(
+        build_mock_db_state(Arc::new(FailingAuditLogger)),
+        Role::Admin,
+    );
+    let body = email_with_file("a.txt", &"A".repeat(MAX_SEND_BODY_BYTES));
+    let announced = post_email(Body::empty(), Some(body.len()));
+    for request in [announced, post_email(streamed(body), None)] {
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let problem = json_body(response).await;
+        assert_eq!(problem["title"], "Email Too Large");
+        assert_eq!(problem["max_bytes"], MAX_SEND_BODY_BYTES);
+    }
+}
+
+#[tokio::test]
+async fn a_large_email_within_the_limit_is_read() {
+    // The failing audit log is the first thing after the body was accepted.
+    let app = build_session_app_as(
+        build_mock_db_state(Arc::new(FailingAuditLogger)),
+        Role::Admin,
+    );
+    let body = email_with_file("a.txt", &"A".repeat(8 * 1024 * 1024));
+    let length = body.len();
+    for request in [
+        post_email(Body::from(body.clone()), Some(length)),
+        post_email(streamed(body), None),
+    ] {
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(json_body(response).await["title"], "Audit Log Unavailable");
+    }
+}
+
+#[tokio::test]
+async fn a_bad_attachment_answers_400_before_audit_or_delivery() {
+    let app = build_session_app_as(
+        build_mock_db_state(Arc::new(FailingAuditLogger)),
+        Role::Admin,
+    );
+    for (filename, content, expected) in [
+        (
+            "a.txt\r\nBcc: x@example.net",
+            "aA==",
+            "filename of attachment 1",
+        ),
+        ("a.txt", "not base64", "content of attachment 1"),
+    ] {
+        let body = email_with_file(filename, content);
+        let length = body.len();
+        let response = app
+            .clone()
+            .oneshot(post_email(Body::from(body), Some(length)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let detail = json_body(response).await["detail"].to_string();
+        assert!(detail.contains(expected), "{detail}");
+    }
+}
+
+#[tokio::test]
+async fn a_body_that_is_not_an_email_is_refused_as_before() {
+    let app = build_session_app_as(
+        build_mock_db_state(Arc::new(FailingAuditLogger)),
+        Role::Admin,
+    );
+    for (body, status) in [
+        ("{", StatusCode::BAD_REQUEST),
+        ("{}", StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(post_email(Body::from(body), Some(body.len())))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+    }
+}
+
+#[tokio::test]
+async fn a_caller_who_may_not_send_is_refused_before_the_body_is_read() {
+    let app = build_session_app_as(
+        build_mock_db_state(Arc::new(FailingAuditLogger)),
+        Role::Reader,
+    );
+    let unread = Body::from_stream(futures::stream::poll_fn(
+        |_| -> std::task::Poll<Option<Result<axum::body::Bytes, std::io::Error>>> {
+            panic!("the body was read")
+        },
+    ));
+    let response = app.oneshot(post_email(unread, None)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_large_email_waits_for_its_turn_and_a_small_one_does_not() {
+    let state = build_mock_db_state(Arc::new(FailingAuditLogger));
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(state.email_service.large_send_permit().await.unwrap());
+    }
+    let app = build_session_app_as(state, Role::Admin);
+    let body = email_with_file("a.txt", "aA==");
+    let length = body.len();
+
+    let response = app
+        .clone()
+        .oneshot(post_email(streamed(body.clone()), None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(response.headers().contains_key("retry-after"));
+
+    let small = post_email(Body::from(body.clone()), Some(length));
+    let response = app.clone().oneshot(small).await.unwrap();
+    assert_eq!(json_body(response).await["title"], "Audit Log Unavailable");
+
+    held.pop();
+    let response = app.oneshot(post_email(streamed(body), None)).await.unwrap();
+    assert_eq!(json_body(response).await["title"], "Audit Log Unavailable");
+}
+
+#[tokio::test]
+async fn the_sent_email_lists_the_names_and_sizes_of_its_files() {
+    let Some((_db, state)) = setup_test_env_with_audit(Arc::new(MockAuditLogger)).await else {
+        return;
+    };
+    let app = build_session_app(state);
+    let body = email_with_file("notes.txt", "aGVsbG8=");
+    let length = body.len();
+    let response = app
+        .clone()
+        .oneshot(post_email(Body::from(body), Some(length)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let sent = json_body(response).await;
+    let response = app
+        .oneshot(get(&format!("/emails/{}", sent["id"].as_str().unwrap())))
+        .await
+        .unwrap();
+    assert_eq!(
+        json_body(response).await["attachments"],
+        serde_json::json!([{
+            "filename": "notes.txt",
+            "content_type": "text/plain",
+            "content_id": null,
+            "size_bytes": 5,
+        }])
+    );
 }

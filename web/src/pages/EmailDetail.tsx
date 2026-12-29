@@ -28,6 +28,7 @@ import {
   PageContainer,
   PageState,
   Status,
+  fmtBytes,
   fmtDateTime,
   fmtDuration,
   fmtNumber,
@@ -290,6 +291,15 @@ function EmailDetailContent({ email }: { email: EmailResponse }) {
   if (email.reply_to) {
     messageDetails.push({ key: 'Reply-To', value: email.reply_to })
   }
+  if (email.in_reply_to) {
+    messageDetails.push({ key: 'In-Reply-To', value: email.in_reply_to })
+  }
+  if (email.references && email.references.length > 0) {
+    messageDetails.push({
+      key: 'References',
+      value: email.references.join(' '),
+    })
+  }
   if (email.tags && email.tags.length > 0) {
     messageDetails.push({
       key: 'Tags',
@@ -446,6 +456,32 @@ function EmailDetailContent({ email }: { email: EmailResponse }) {
                 </TabsContent>
               )}
             </Tabs>
+          </CardContent>
+        </Card>
+      ) : null}
+
+      {email.attachments.length > 0 ? (
+        <Card>
+          <CardHeader className="pb-3">
+            <CardTitle className="text-base">Attachments</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <ul className="divide-y divide-border text-sm">
+              {email.attachments.map((file, index) => (
+                <li key={index} className="py-2 first:pt-0 last:pb-0">
+                  <p className="[overflow-wrap:anywhere]">{file.filename}</p>
+                  <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                    {file.content_type} · {fmtBytes(file.size_bytes)}
+                  </p>
+                </li>
+              ))}
+            </ul>
+            {canResend(email) ? (
+              <p className="mt-3 text-xs text-muted-foreground">
+                The files are kept for 7 days. After that, this email can&apos;t
+                be resent from here.
+              </p>
+            ) : null}
           </CardContent>
         </Card>
       ) : null}

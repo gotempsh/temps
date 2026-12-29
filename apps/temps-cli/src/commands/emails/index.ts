@@ -17,7 +17,9 @@ import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
 import { promptText, promptConfirm } from '../../ui/prompts.js'
 import { newline, header, icons, json, colors, success, info, warning, keyValue, formatDate, cancelled } from '../../ui/output.js'
 import { fieldFlags } from '../../lib/endpoint.js'
-import type { SendEmailRequestBody } from '../../api/types.gen.js'
+import { contentTypeOf, openFile } from '../../lib/files.js'
+import type { EmailAttachmentBody, SendEmailRequestBody } from '../../api/types.gen.js'
+import { basename } from 'node:path'
 
 interface ListOptions {
   json?: boolean
@@ -34,6 +36,7 @@ interface SendOptions {
   subject?: string
   body?: string
   from?: string
+  attach?: string[]
   yes?: boolean
 }
 
@@ -108,6 +111,11 @@ export function registerEmailsCommands(program: Command): void {
       .option('--subject <subject>', 'Email subject')
       .option('--body <body>', 'Email body')
       .option('--from <email>', 'Sender email address')
+      .option(
+        '--attach <file>',
+        'File to attach (repeatable; about 7.5 MB in total)',
+        (path: string, paths: string[] = []) => [...paths, path],
+      )
       .option('-y, --yes', 'Skip confirmation prompts (for automation)'),
   ).action(sendEmailAction)
 
@@ -182,11 +190,29 @@ export const SEND_EXTRA = fieldFlags<SendEmailRequestBody>({
   bcc: { kind: 'strings', help: 'BCC recipient (repeatable)' },
   reply_to: { kind: 'string', help: 'Reply-to address' },
   html: { kind: 'string', help: 'HTML body, sent alongside the text body' },
-  headers: { kind: 'json', help: 'Extra headers as a JSON object, e.g. {"X-Campaign":"spring"}' },
+  headers: { kind: 'json', help: 'Extra X-Temps-* headers as a JSON object, e.g. {"X-Temps-Campaign":"spring"}' },
+  in_reply_to: { kind: 'string', help: 'Message id of the email this one answers' },
+  references: { kind: 'strings', help: 'Message id of the conversation, oldest first' },
 })
+
+/** The files of `--attach`, as the API takes them. */
+async function readAttachments(paths: string[]): Promise<EmailAttachmentBody[]> {
+  return Promise.all(
+    paths.map(async (path) => {
+      const file = await openFile(path)
+      if (!file) throw new Error(`--attach: no such file: ${path}`)
+      return {
+        filename: basename(path),
+        content_type: contentTypeOf(path) || 'application/octet-stream',
+        content: Buffer.from(await file.arrayBuffer()).toString('base64'),
+      }
+    }),
+  )
+}
 
 async function sendEmailAction(options: SendOptions): Promise<void> {
   const extra = await SEND_EXTRA.read(options)
+  const attachments = await readAttachments(options.attach ?? [])
   await requireAuth()
   await setupClient()
 
@@ -228,6 +254,7 @@ async function sendEmailAction(options: SendOptions): Promise<void> {
       info(`To: ${to}`)
       info(`Subject: ${subject}`)
       if (from) info(`From: ${from}`)
+      if (attachments.length > 0) info(`Attachments: ${attachments.map((a) => a.filename).join(', ')}`)
       newline()
 
       const confirmed = await promptConfirm({
@@ -250,6 +277,7 @@ async function sendEmailAction(options: SendOptions): Promise<void> {
         text: body,
         from: from ?? to,
         ...extra,
+        ...(attachments.length > 0 && { attachments }),
       },
     })
     if (error) {
@@ -307,6 +335,15 @@ async function showEmail(options: ShowOptions): Promise<void> {
   }
   if (email.tags && email.tags.length > 0) {
     keyValue('Tags', email.tags.join(', '))
+  }
+  if (email.in_reply_to) {
+    keyValue('In Reply To', email.in_reply_to)
+  }
+  if (email.references && email.references.length > 0) {
+    keyValue('References', email.references.join(' '))
+  }
+  for (const file of email.attachments ?? []) {
+    keyValue('Attachment', `${sanitizeEmailBody(file.filename)} (${file.content_type}, ${file.size_bytes.toLocaleString('en')} bytes)`)
   }
 
   newline()

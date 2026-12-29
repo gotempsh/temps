@@ -14,12 +14,17 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use temps_core::retry::RetryConfig;
 use temps_entities::{email_idempotency_keys, emails};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
+use crate::attachments::{validate_attachments, EmailAttachment};
 use crate::errors::EmailError;
 use crate::providers::{EmailProvider, SendEmailRequest as ProviderSendRequest};
-use crate::services::{DomainService, ProviderService, SuppressionService, TrackingService};
+use crate::services::{
+    attachment_store, DomainService, ProviderService, SuppressionService, TrackingService,
+};
+use crate::threading::{normalize_in_reply_to, normalize_references};
 
 /// Trait for rewriting HTML to inject tracking (pixel + click links).
 /// Implemented by `temps-email-tracking::HtmlTrackingRewriter`.
@@ -36,7 +41,15 @@ pub struct EmailService {
     tracking_rewriter: Option<Arc<dyn TrackingRewriter>>,
     tracking_service: Arc<TrackingService>,
     suppression_service: Arc<SuppressionService>,
+    large_sends: Arc<Semaphore>,
 }
+
+/// Emails with large content sent at the same time. Each holds its files in
+/// memory up to four times over (as received, decoded, encoded for the
+/// provider, and on its way out), so this bounds them all to about 160 MB.
+const MAX_LARGE_SENDS: usize = 4;
+/// How long an email with large content waits for one of those to finish.
+const LARGE_SEND_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Request to send an email
 #[derive(Debug, Clone)]
@@ -52,6 +65,13 @@ pub struct SendEmailRequest {
     pub html: Option<String>,
     pub text: Option<String>,
     pub headers: Option<std::collections::HashMap<String, String>>,
+    /// Message id this email answers (`In-Reply-To`)
+    pub in_reply_to: Option<String>,
+    /// Message ids of the conversation this email continues, oldest first
+    /// (`References`)
+    pub references: Option<Vec<String>>,
+    /// Attached files
+    pub attachments: Vec<EmailAttachment>,
     pub tags: Option<Vec<String>>,
     /// Enable open tracking (tracking pixel injection)
     pub track_opens: bool,
@@ -283,7 +303,8 @@ fn validate_custom_headers(
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
         if !valid_name {
             return Err(EmailError::Validation(
-                "A custom email header is not allowed; only X-Temps-* metadata headers are accepted"
+                "A custom email header is not allowed; only X-Temps-* metadata headers are \
+                 accepted (to answer an email, use in_reply_to and references)"
                     .to_string(),
             ));
         }
@@ -449,6 +470,20 @@ impl EmailService {
             tracking_rewriter: None,
             tracking_service,
             suppression_service,
+            large_sends: Arc::new(Semaphore::new(MAX_LARGE_SENDS)),
+        }
+    }
+
+    /// Wait for the right to hold one email with large content in memory.
+    /// Take it before reading the content, and keep it until the email has
+    /// been handed to the provider.
+    pub(crate) async fn large_send_permit(&self) -> Result<OwnedSemaphorePermit, EmailError> {
+        match tokio::time::timeout(LARGE_SEND_WAIT, self.large_sends.clone().acquire_owned()).await
+        {
+            Ok(Ok(permit)) => Ok(permit),
+            Ok(Err(_)) | Err(_) => Err(EmailError::LargeSendsBusy {
+                limit: MAX_LARGE_SENDS,
+            }),
         }
     }
 
@@ -524,7 +559,13 @@ impl EmailService {
     pub async fn resend(&self, email_id: Uuid) -> Result<SendEmailResponse, EmailError> {
         let email = self.get(email_id).await?;
         ensure_resendable(&email, Utc::now())?;
-        let request = stored_email_request(&email)?;
+        // Held until the delivery ends, as for a first send with files.
+        let permit = match email.attachments {
+            Some(_) => Some(self.large_send_permit().await?),
+            None => None,
+        };
+        let mut request = stored_email_request(&email)?;
+        request.attachments = attachment_store::load(&self.db, &email).await?;
         // An email recorded before custom headers were restricted can carry
         // one the send pipeline now rejects; every resend of it would fail
         // the same way, so refuse it before claiming the email.
@@ -552,7 +593,7 @@ impl EmailService {
         }
 
         let Some(project_id) = email.project_id else {
-            return self.resend_without_project(email, request).await;
+            return self.resend_without_project(email, request, permit).await;
         };
 
         let claim = email_idempotency_keys::Entity::find()
@@ -607,6 +648,7 @@ impl EmailService {
         &self,
         email: emails::Model,
         request: SendEmailRequest,
+        permit: Option<OwnedSemaphorePermit>,
     ) -> Result<SendEmailResponse, EmailError> {
         let email_id = email.id;
         let now = Utc::now();
@@ -655,6 +697,7 @@ impl EmailService {
         let service = self.clone();
         let original_error = email.error_message;
         let delivery = tokio::spawn(async move {
+            let _permit = permit;
             let attempt = ResendAttempt::new(claim);
             let result = match service.get(email_id).await {
                 Ok(queued) => {
@@ -911,12 +954,81 @@ impl EmailService {
         })
     }
 
+    /// Send an email, record it, and settle what is kept of its files.
+    ///
     /// `resend_of` resumes an existing, already-claimed email (see `resend`)
     /// instead of recording a new one; it is only used without a project
     /// context, since project emails resume through their idempotency claim.
     async fn send_with_context(
         &self,
         request: SendEmailRequest,
+        project_context: Option<(i32, String)>,
+        resend_of: Option<(emails::Model, &ResendAttempt)>,
+        history: History,
+    ) -> Result<SendEmailResponse, EmailError> {
+        let attachments = match history {
+            History::Full => request.attachments.clone(),
+            History::Withheld => Vec::new(),
+        };
+        let response = self
+            .record_and_deliver(request, project_context, resend_of, history)
+            .await?;
+        if !attachments.is_empty() {
+            self.settle_attachments(&response, &attachments).await;
+        }
+        Ok(response)
+    }
+
+    /// Keep the files of an email that can be resent, and drop those of one
+    /// that was delivered. The email has been dealt with by now, so a failure
+    /// here only costs a later resend its files and is not an error of the
+    /// send; content left behind goes with the hourly sweep.
+    async fn settle_attachments(
+        &self,
+        response: &SendEmailResponse,
+        attachments: &[EmailAttachment],
+    ) {
+        let email_id = response.id;
+        let settled = match response.status.as_str() {
+            "sent" | "delivery_unknown" => attachment_store::discard(&self.db, email_id)
+                .await
+                .map_err(EmailError::from),
+            "captured" => self.keep_attachments(email_id, attachments).await,
+            _ => Ok(()),
+        };
+        if let Err(error) = settled {
+            warn!(
+                email_id = %email_id,
+                status = %response.status,
+                %error,
+                "Failed to update the kept files of an email"
+            );
+        }
+    }
+
+    async fn keep_attachments(
+        &self,
+        email_id: Uuid,
+        attachments: &[EmailAttachment],
+    ) -> Result<(), EmailError> {
+        // Not every captured email can be resent (see `ensure_resendable`).
+        if ensure_resendable(&self.get(email_id).await?, Utc::now()).is_err() {
+            return Ok(());
+        }
+        if !attachment_store::keep(&self.db, email_id, attachments).await? {
+            warn!(
+                email_id = %email_id,
+                "The files of a captured email were not kept: the files of earlier captured \
+                 emails already use all the space set aside for them"
+            );
+        }
+        Ok(())
+    }
+
+    /// The pipeline behind every send, up to the recorded outcome.
+    async fn record_and_deliver(
+        &self,
+        mut request: SendEmailRequest,
         project_context: Option<(i32, String)>,
         resend_of: Option<(emails::Model, &ResendAttempt)>,
         history: History,
@@ -929,6 +1041,9 @@ impl EmailService {
         debug!("Sending email from {} to {:?}", request.from, request.to);
 
         validate_custom_headers(request.headers.as_ref())?;
+        request.in_reply_to = normalize_in_reply_to(request.in_reply_to.as_deref())?;
+        request.references = normalize_references(request.references.as_deref())?;
+        validate_attachments(&request.attachments)?;
         validate_email_recipients(
             &request.to,
             request.cc.as_deref(),
@@ -1064,6 +1179,13 @@ impl EmailService {
                 .as_ref()
                 .map(serde_json::to_value)
                 .transpose()?),
+            in_reply_to: Set(stored.in_reply_to),
+            reference_ids: Set(stored
+                .references
+                .as_ref()
+                .map(serde_json::to_value)
+                .transpose()?),
+            attachments: Set(attachment_store::describe(&stored.attachments)?),
             tags: Set(stored.tags.as_ref().map(serde_json::to_value).transpose()?),
             status: Set("queued".to_string()),
             track_opens: Set(track_opens),
@@ -1346,6 +1468,9 @@ impl EmailService {
             html: tracked_html,
             text: request.text,
             headers: request.headers,
+            in_reply_to: request.in_reply_to,
+            references: request.references,
+            attachments: request.attachments,
         };
 
         if project_context.is_some() {
@@ -1938,6 +2063,9 @@ struct StoredCopy {
     tracked_html: Option<String>,
     text: Option<String>,
     headers: Option<std::collections::HashMap<String, String>>,
+    in_reply_to: Option<String>,
+    references: Option<Vec<String>>,
+    attachments: Vec<EmailAttachment>,
     tags: Option<Vec<String>>,
 }
 
@@ -1952,6 +2080,9 @@ impl StoredCopy {
                 tracked_html,
                 text: request.text.clone(),
                 headers: request.headers.clone(),
+                in_reply_to: request.in_reply_to.clone(),
+                references: request.references.clone(),
+                attachments: request.attachments.clone(),
                 tags: request.tags.clone(),
             },
             History::Withheld => {
@@ -1965,6 +2096,9 @@ impl StoredCopy {
                     tracked_html: None,
                     text: Some(WITHHELD_BODY.to_string()),
                     headers: None,
+                    in_reply_to: None,
+                    references: None,
+                    attachments: Vec::new(),
                     tags: Some(tags),
                 }
             }
@@ -2068,7 +2202,7 @@ fn ensure_resendable(email: &emails::Model, now: chrono::DateTime<Utc>) -> Resul
     })
 }
 
-/// Rebuild the send request an email was recorded from.
+/// Rebuild the send request an email was recorded from, without its files.
 fn stored_email_request(email: &emails::Model) -> Result<SendEmailRequest, EmailError> {
     let addresses =
         |value: &serde_json::Value| serde_json::from_value::<Vec<String>>(value.clone());
@@ -2087,6 +2221,9 @@ fn stored_email_request(email: &emails::Model) -> Result<SendEmailRequest, Email
             .as_ref()
             .map(|value| serde_json::from_value(value.clone()))
             .transpose()?,
+        in_reply_to: email.in_reply_to.clone(),
+        references: email.reference_ids.as_ref().map(addresses).transpose()?,
+        attachments: Vec::new(),
         tags: email.tags.as_ref().map(addresses).transpose()?,
         track_opens: email.track_opens,
         track_clicks: email.track_clicks,
@@ -2100,7 +2237,7 @@ fn email_payload_hash(request: &SendEmailRequest) -> String {
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect::<BTreeMap<_, _>>()
     });
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "from": request.from,
         "from_name": request.from_name,
         "to": request.to,
@@ -2115,6 +2252,28 @@ fn email_payload_hash(request: &SendEmailRequest) -> String {
         "track_opens": request.track_opens,
         "track_clicks": request.track_clicks,
     });
+    // Added only when set: a key claimed by a version without these fields
+    // must still match the same request repeated after an upgrade.
+    if let Some(in_reply_to) = &request.in_reply_to {
+        payload["in_reply_to"] = serde_json::json!(in_reply_to);
+    }
+    if let Some(references) = &request.references {
+        payload["references"] = serde_json::json!(references);
+    }
+    if !request.attachments.is_empty() {
+        payload["attachments"] = request
+            .attachments
+            .iter()
+            .map(|file| {
+                serde_json::json!({
+                    "filename": file.filename(),
+                    "content_type": file.content_type(),
+                    "content_id": file.content_id(),
+                    "sha256": file.sha256(),
+                })
+            })
+            .collect();
+    }
     let mut hasher = Sha256::new();
     hasher.update(payload.to_string().as_bytes());
     hex::encode(hasher.finalize())
@@ -2164,6 +2323,7 @@ fn filter_suppressed_recipients(
 mod tests {
     use super::*;
     use crate::providers::ses_test_endpoint;
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
     #[test]
     fn ambiguous_provider_transport_error_is_never_retryable() {
@@ -2195,6 +2355,9 @@ mod tests {
             html: None,
             text: Some("body".to_string()),
             headers: None,
+            in_reply_to: None,
+            references: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -2296,6 +2459,9 @@ mod tests {
             html: Some("<p>Test</p>".to_string()),
             text: Some("Test".to_string()),
             headers: None,
+            in_reply_to: None,
+            references: None,
+            attachments: Vec::new(),
             tags: None,
             track_opens: false,
             track_clicks: false,
@@ -2432,6 +2598,9 @@ mod tests {
             subject: "Test Subject".to_string(),
             html: Some("<h1>Hello</h1>".to_string()),
             text: Some("Hello".to_string()),
+            in_reply_to: None,
+            references: None,
+            attachments: Vec::new(),
             headers: Some(std::collections::HashMap::from([(
                 "X-Temps-Custom".to_string(),
                 "value".to_string(),
@@ -2712,6 +2881,66 @@ mod tests {
         assert_eq!(email_payload_hash(&first), email_payload_hash(&second));
     }
 
+    /// A claim written before `in_reply_to`, `references` and `attachments`
+    /// existed must still match the same request repeated after an upgrade.
+    #[test]
+    fn idempotency_hash_of_an_email_without_the_newer_fields_never_changes() {
+        let request = test_send_request("stable");
+        let payload = serde_json::json!({
+            "from": request.from,
+            "from_name": request.from_name,
+            "to": request.to,
+            "cc": null,
+            "bcc": null,
+            "reply_to": null,
+            "subject": request.subject,
+            "html": request.html,
+            "text": request.text,
+            "headers": null,
+            "tags": null,
+            "track_opens": false,
+            "track_clicks": false,
+        });
+        assert_eq!(
+            email_payload_hash(&request),
+            hex::encode(Sha256::digest(payload.to_string().as_bytes()))
+        );
+    }
+
+    #[test]
+    fn idempotency_hash_covers_the_message_being_answered() {
+        let plain = test_send_request("reply");
+        let mut answering = plain.clone();
+        answering.in_reply_to = Some("<a@example.com>".to_string());
+        let mut referencing = plain.clone();
+        referencing.references = Some(vec!["<a@example.com>".to_string()]);
+        let hashes: std::collections::BTreeSet<_> = [&plain, &answering, &referencing]
+            .map(email_payload_hash)
+            .into();
+        assert_eq!(hashes.len(), 3);
+    }
+
+    #[test]
+    fn idempotency_hash_covers_the_attached_files() {
+        let with = |name: &str, kind: &str, id: Option<&str>, content: &'static str| {
+            let mut request = test_send_request("files");
+            request.attachments =
+                vec![EmailAttachment::new(1, name, kind, id, content.into()).unwrap()];
+            email_payload_hash(&request)
+        };
+        let hash = with("a.txt", "text/plain", None, "one");
+        assert_eq!(hash, with("a.txt", "text/plain", None, "one"));
+        for other in [
+            email_payload_hash(&test_send_request("files")),
+            with("b.txt", "text/plain", None, "one"),
+            with("a.txt", "text/csv", None, "one"),
+            with("a.txt", "text/plain", Some("a"), "one"),
+            with("a.txt", "text/plain", None, "two"),
+        ] {
+            assert_ne!(hash, other);
+        }
+    }
+
     #[test]
     fn custom_headers_reject_envelope_and_routing_overrides() {
         for protected in [
@@ -2969,6 +3198,9 @@ mod tests {
             html: Some("<p>Test</p>".to_string()),
             text: None,
             headers: None,
+            in_reply_to: None,
+            references: None,
+            attachments: Vec::new(),
             tags: None,
             track_opens: false,
             track_clicks: false,
@@ -3572,6 +3804,9 @@ mod tests {
             html: None,
             text: Some("body".to_string()),
             headers: None,
+            in_reply_to: None,
+            references: None,
+            attachments: Vec::new(),
         };
 
         let first =
@@ -3710,6 +3945,9 @@ mod tests {
             html: Some("<p>Test</p>".to_string()),
             text: None,
             headers: None,
+            in_reply_to: None,
+            references: None,
+            attachments: Vec::new(),
             tags: None,
             track_opens: false,
             track_clicks: false,
@@ -3721,6 +3959,136 @@ mod tests {
         assert!(result.is_ok());
         let response = result.unwrap();
         assert_eq!(response.status, "captured");
+    }
+
+    async fn kept_files(db: &TestDatabase, email_id: Uuid) -> u64 {
+        use temps_entities::email_attachment_contents;
+        email_attachment_contents::Entity::find()
+            .filter(email_attachment_contents::Column::EmailId.eq(email_id))
+            .count(db.db.as_ref())
+            .await
+            .expect("count kept files")
+    }
+
+    #[tokio::test]
+    async fn a_captured_email_keeps_its_files_for_a_resend_until_they_are_deleted() {
+        let Some((db, email_service, _provider_service, _domain_service)) = setup_test_env().await
+        else {
+            return;
+        };
+        let mut request = test_send_request("with files");
+        request.attachments = vec![
+            EmailAttachment::new(1, "a.txt", "text/plain", None, "one".into()).unwrap(),
+            EmailAttachment::new(2, "b.png", "image/png", Some("b"), "three".into()).unwrap(),
+        ];
+        let sent = email_service.send(request.clone()).await.expect("captured");
+        assert_eq!(sent.status, "captured");
+
+        let stored = email_service.get(sent.id).await.expect("history row");
+        assert_eq!(
+            attachment_store::load(db.db.as_ref(), &stored)
+                .await
+                .expect("kept files"),
+            request.attachments
+        );
+        let described = attachment_store::described(&stored).expect("described files");
+        assert_eq!(
+            described
+                .iter()
+                .map(|f| (f.filename.as_str(), f.size_bytes))
+                .collect::<Vec<_>>(),
+            [("a.txt", 3), ("b.png", 5)]
+        );
+
+        // Captured again: the files stay for the next attempt.
+        let again = email_service.resend(sent.id).await.expect("resend");
+        assert_eq!(again.status, "captured");
+        assert_eq!(kept_files(&db, sent.id).await, 2);
+
+        db.db
+            .execute(Statement::from_string(
+                DatabaseBackend::Postgres,
+                format!(
+                    "UPDATE email_attachment_contents \
+                     SET created_at = now() - interval '8 days' WHERE email_id = '{}'",
+                    sent.id
+                ),
+            ))
+            .await
+            .expect("age the files");
+        assert_eq!(
+            attachment_store::sweep(db.db.as_ref())
+                .await
+                .expect("sweep"),
+            2
+        );
+        let refused = email_service
+            .resend(sent.id)
+            .await
+            .expect_err("files are gone");
+        assert!(
+            matches!(refused, EmailError::NotResendable { .. })
+                && refused.to_string().contains("attached files are gone"),
+            "{refused}"
+        );
+        assert_eq!(
+            email_service
+                .get(sent.id)
+                .await
+                .expect("history row")
+                .status,
+            "captured",
+            "a refused resend must not touch the email"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_an_email_that_can_be_resent_keeps_its_files() {
+        let Some((db, email_service, _provider_service, _domain_service)) = setup_test_env().await
+        else {
+            return;
+        };
+        let files = [EmailAttachment::new(1, "a.txt", "text/plain", None, "one".into()).unwrap()];
+
+        // Its recipients and content are withheld, so its files are too.
+        let mut request = test_send_request("withheld");
+        request.attachments = files.to_vec();
+        let withheld = email_service
+            .send_without_history(request)
+            .await
+            .expect("captured");
+        assert_eq!(kept_files(&db, withheld.id).await, 0);
+        let stored = email_service.get(withheld.id).await.expect("history row");
+        assert_eq!(stored.attachments, None);
+
+        // Delivered since: the sweep takes what was left behind, whatever
+        // its age, and leaves the files of another email alone.
+        let delivered = insert_email(&db.db, "sent", None).await;
+        let captured = insert_email(&db.db, "captured", None).await;
+        for email_id in [delivered, captured] {
+            assert!(attachment_store::keep(db.db.as_ref(), email_id, &files)
+                .await
+                .expect("keep"));
+        }
+        assert_eq!(
+            attachment_store::sweep(db.db.as_ref())
+                .await
+                .expect("sweep"),
+            1
+        );
+        assert_eq!(kept_files(&db, delivered).await, 0);
+        assert_eq!(kept_files(&db, captured).await, 1);
+
+        let suppressed = insert_email(&db.db, "captured", Some(SUPPRESSED_RECIPIENTS_ERROR)).await;
+        for (id, status) in [(suppressed, "captured"), (captured, "sent")] {
+            let response = SendEmailResponse {
+                id,
+                status: status.to_string(),
+                provider_message_id: None,
+            };
+            email_service.settle_attachments(&response, &files).await;
+            assert_eq!(kept_files(&db, id).await, 0, "{status}");
+        }
     }
 
     #[tokio::test]
@@ -3741,6 +4109,9 @@ mod tests {
             html: Some(format!("<a href=\"{link}\">Unsubscribe</a>")),
             text: Some(format!("Unsubscribe: {link}")),
             headers: None,
+            in_reply_to: None,
+            references: None,
+            attachments: Vec::new(),
             tags: Some(vec!["status-page".to_string()]),
             track_opens: true,
             track_clicks: true,
@@ -3852,6 +4223,9 @@ mod tests {
             html: None,
             text: Some("body".to_string()),
             headers: None,
+            in_reply_to: None,
+            references: None,
+            attachments: Vec::new(),
             tags: None,
             track_opens: false,
             track_clicks: false,
@@ -4715,11 +5089,25 @@ mod tests {
             .collect(),
         );
         request.tags = Some(vec!["welcome".to_string()]);
+        request.in_reply_to = Some("second@example.net".to_string());
+        request.references = Some(vec![
+            "<first@example.net>".to_string(),
+            "second@example.net".to_string(),
+        ]);
         let first = email_service
             .send_for_project(request, project_id, "resend-1".into())
             .await
             .unwrap();
         assert_eq!(first.status, "captured");
+        let stored = email_service.get(first.id).await.unwrap();
+        assert_eq!(stored.in_reply_to.as_deref(), Some("<second@example.net>"));
+        assert_eq!(
+            stored.reference_ids,
+            Some(serde_json::json!([
+                "<first@example.net>",
+                "<second@example.net>"
+            ]))
+        );
 
         let too_soon = email_service.resend(first.id).await;
         assert!(
