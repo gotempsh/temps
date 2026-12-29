@@ -35,8 +35,7 @@ export function ProjectApiAccessOption({
         Access to the Temps API
       </h3>
       <p className="mb-3 text-sm text-muted-foreground">
-        Needed for feature flags, KV, Blob, email and other Temps features. You
-        can change it later in Settings, under Deployment tokens.
+        Needed for feature flags, KV, Blob, email and other Temps features.
       </p>
       <div className="space-y-4">
         <DeploymentApiAccessFields
