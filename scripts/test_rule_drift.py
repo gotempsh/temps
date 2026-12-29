@@ -417,6 +417,70 @@ class ProviderBoundaryTests(unittest.TestCase):
         self.assertLess(time.perf_counter() - started, 1)
 
 
+class UnmountedHandlerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def unmounted(self, files: dict[str, str]) -> list[tuple[str, int, str]]:
+        write_crate(self.root, "temps-demo", files)
+        return [
+            (finding.path.removeprefix("crates/temps-demo/src/"), finding.line, finding.detail)
+            for finding in rule_drift.collect(self.root)["temps-demo"].findings
+            if finding.metric == "unmounted_handler"
+        ]
+
+    @staticmethod
+    def handler(name: str) -> str:
+        return f'#[utoipa::path(get, path = "/{name}")]\npub async fn {name}() {{}}\n'
+
+    def test_a_handler_that_no_route_mounts_is_reported(self) -> None:
+        source = self.handler("mounted") + self.handler("forgotten")
+        # The OpenAPI list and a lookup by the same name mount nothing.
+        source += "#[openapi(paths(mounted, forgotten))]\nstruct Doc;\n"
+        source += "fn f() { map.get(forgotten); }\n"
+        source += 'fn routes() { Router::new().route("/mounted", get(mounted)) } // .route("/x", get(forgotten))\n'
+        self.assertEqual(self.unmounted({"src/lib.rs": source}), [("lib.rs", 4, "forgotten")])
+
+    def test_every_way_to_mount_counts(self) -> None:
+        names = ["bare", "chained", "layered", "qualified", "typed", "filtered", "absolute", "elsewhere"]
+        routes = """\
+            fn routes() -> Router {
+                Router::new()
+                    .route("/a", get(bare).post(chained))
+                    .route(
+                        "/b",
+                        put(layered).layer(DefaultBodyLimit::max(limit())),
+                    )
+                    .route("/c", delete(handlers::qualified))
+                    .route("/d", patch(typed::<State>))
+                    .route("/e", on(MethodFilter::GET, filtered))
+                    .route("/f", axum::routing::get(crate::handlers::absolute))
+                    .fallback(any(elsewhere))
+            }
+            """
+        self.assertEqual(
+            self.unmounted({"src/handlers.rs": "".join(map(self.handler, names)), "src/lib.rs": routes}), []
+        )
+
+    def test_a_route_in_a_test_does_not_mount(self) -> None:
+        source = self.handler("only_in_tests")
+        source += '#[cfg(test)]\nmod tests {\n    fn app() { Router::new().route("/x", get(only_in_tests)); }\n}\n'
+        self.assertEqual(self.unmounted({"src/lib.rs": source}), [("lib.rs", 2, "only_in_tests")])
+
+    def test_a_route_counts_only_for_the_handler_it_means(self) -> None:
+        # Four modules with a `list` handler: `a` mounts its own, `lib.rs`
+        # mounts those of `b` and `d`, and nothing mounts the one of `c`.
+        files = {f"src/{module}.rs": self.handler("list") for module in ("a", "b", "c")}
+        files["src/a.rs"] += 'fn routes() { Router::new().route("/a", get(list)) }\n'
+        files["src/d/mod.rs"] = self.handler("list")
+        files["src/lib.rs"] = 'fn routes() { Router::new().route("/b", get(b::list)).route("/d", get(d::list)) }\n'
+        self.assertEqual(self.unmounted(files), [("c.rs", 2, "list")])
+
+
 class BaselineTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()

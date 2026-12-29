@@ -28,6 +28,7 @@ hook and in CI in a couple of seconds.
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import re
@@ -59,6 +60,7 @@ METRICS: dict[str, str] = {
     "rcgen_default_key": "certificates from rcgen::generate_simple_self_signed, whose key algorithm is rcgen's default (name one with KeyPair::generate_for, ADR-129)",
     "provider_named_outside_module": "temps-ingress code naming an ingress provider outside its module (go through the registry and the provider traits, ADR-117 D1)",
     "settings_row_written_directly": "the settings row written without temps_config::settings_guard::store_settings_document (a plugin's guard never sees the change)",
+    "unmounted_handler": "`#[utoipa::path]` handlers that no `.route(..)` in their crate mounts (mount the handler or remove it)",
 }
 
 SKIPPED_DIRS = frozenset({"tests", "benches", "examples", "target", "fuzz"})
@@ -185,12 +187,21 @@ def _end_of_string(text: str, start: int) -> int:
 
 def matching_brace(masked: str, open_index: int) -> int:
     """Offset of the `}` closing the `{` at `open_index` (or end of text)."""
+    return _matching(masked, open_index, "{", "}")
+
+
+def matching_paren(masked: str, open_index: int) -> int:
+    """Offset of the `)` closing the `(` at `open_index` (or end of text)."""
+    return _matching(masked, open_index, "(", ")")
+
+
+def _matching(masked: str, open_index: int, opener: str, closer: str) -> int:
     depth = 0
     for k in range(open_index, len(masked)):
         ch = masked[k]
-        if ch == "{":
+        if ch == opener:
             depth += 1
-        elif ch == "}":
+        elif ch == closer:
             depth -= 1
             if depth == 0:
                 return k
@@ -254,6 +265,14 @@ def strip_test_items(text: str) -> tuple[str, list[str]]:
         out.extend([""] * (end - i + 1))
         i = end + 1
     return "\n".join(out), test_modules
+
+
+# Masking is most of the run time and one file goes through several rules.
+@functools.lru_cache(maxsize=1)
+def production_code(text: str) -> tuple[str, str]:
+    """The text without its test items, and the same with `mask_source`."""
+    stripped, _ = strip_test_items(text)
+    return stripped, mask_source(stripped)
 
 
 def line_of(text: str, offset: int) -> int:
@@ -461,6 +480,75 @@ def is_provider_module(rel: str) -> bool:
 _IGNORE = re.compile(r"#\[ignore(\s*=\s*\"[^\"]*\"|\s*\])")
 
 
+_UTOIPA_PATH = re.compile(r"#\[\s*utoipa::path\s*\(")
+_FN_NAME = re.compile(r"\bfn\s+(\w+)")
+_ROUTE_CALL = re.compile(r"\.(?:route|fallback)\s*\(")
+# `get(list)`, `.post(handlers::create)`, `on(MethodFilter::GET, list)`.
+_METHOD_ROUTER = re.compile(
+    r"(?<!\w)(?:any|connect|delete|get|head|on|options|patch|post|put|trace)\s*\(\s*"
+    r"(?:(?:\w+::)*MethodFilter\b[^,]*,\s*)?((?:\w+::)*\w+)"
+)
+
+
+@dataclass
+class RouteUse:
+    """What one file documents with `#[utoipa::path]` and what it mounts."""
+
+    rel: str
+    handlers: list[tuple[str, int]]  # function name, line
+    mounted: set[str]  # as written: `list` or `handlers::list`
+
+
+def route_use(source: SourceFile, text: str) -> RouteUse:
+    if not source.production or ("utoipa::path" not in text and "route" not in text and "fallback" not in text):
+        return RouteUse(source.rel, [], set())
+    _, masked = production_code(text)
+    handlers = []
+    for attribute in _UTOIPA_PATH.finditer(masked):
+        function = _FN_NAME.search(masked, attribute.end())
+        if function:
+            handlers.append((function.group(1), line_of(masked, function.start())))
+    mounted = set()
+    for call in _ROUTE_CALL.finditer(masked):
+        arguments = masked[call.end() : matching_paren(masked, call.end() - 1)]
+        mounted.update(router.group(1) for router in _METHOD_ROUTER.finditer(arguments))
+    return RouteUse(source.rel, handlers, mounted)
+
+
+def unmounted_handlers(uses: list[RouteUse]) -> list[Finding]:
+    """The documented handlers of one crate that none of its routes mount.
+
+    Handlers in different modules may share a name, so a route counts only for
+    the one it can mean: the handler of its own file when the name is bare, or
+    of the module it names.
+    """
+    defined: dict[str, set[str]] = {}
+    for use in uses:
+        for name, _ in use.handlers:
+            defined.setdefault(name, set()).add(use.rel)
+    mounted: set[tuple[str, str]] = set()
+    for use in uses:
+        for route in use.mounted:
+            *modules, name = route.split("::")
+            files = defined.get(name, set())
+            if modules:
+                files = {rel for rel in files if module_name(rel) == modules[-1]} or files
+            elif use.rel in files:
+                files = {use.rel}
+            mounted.update((rel, name) for rel in files)
+    return [
+        Finding("unmounted_handler", use.rel, line, name)
+        for use in uses
+        for name, line in use.handlers
+        if (use.rel, name) not in mounted
+    ]
+
+
+def module_name(rel: str) -> str:
+    path = Path(rel)
+    return path.parent.name if path.name == "mod.rs" else path.stem
+
+
 def is_handler_file(rel: str) -> bool:
     return "/handlers/" in rel or rel.endswith("/handlers.rs")
 
@@ -482,8 +570,7 @@ def analyze_file(source: SourceFile, text: str) -> list[Finding]:
     if not source.production:
         return findings
 
-    stripped_text, _ = strip_test_items(text)
-    masked = mask_source(stripped_text)
+    stripped_text, masked = production_code(text)
     lines = masked.split("\n")
 
     nonblank = sum(1 for line in stripped_text.split("\n") if line.strip())
@@ -623,6 +710,7 @@ def lazy_variants(rel: str, original: str, masked: str, open_index: int, close: 
 
 def collect(root: Path) -> dict[str, CrateCounts]:
     results: dict[str, CrateCounts] = {}
+    routes: dict[str, list[RouteUse]] = {}
     for source in discover_files(root):
         try:
             text = source.path.read_text(encoding="utf-8")
@@ -632,6 +720,10 @@ def collect(root: Path) -> dict[str, CrateCounts]:
         crate = results.setdefault(source.crate, CrateCounts())
         for finding in analyze_file(source, text):
             crate.add(finding)
+        routes.setdefault(source.crate, []).append(route_use(source, text))
+    for name, uses in routes.items():
+        for finding in unmounted_handlers(uses):
+            results[name].add(finding)
     return results
 
 
