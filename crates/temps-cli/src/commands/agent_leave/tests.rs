@@ -95,6 +95,7 @@ fn the_plan_follows_the_recorded_overlay_and_removes_the_config_last() {
         LeaveStep::NftTable { name, .. }
             if name == "filter" || name == "nat" || name == "temps_unknown_future"
     )));
+    assert!(steps.contains(&LeaveStep::MeshInputRules));
     assert!(steps.contains(&LeaveStep::FirewalldZone("temps-mesh".to_string())));
     assert!(steps.contains(&LeaveStep::Path(dir.path().join("node.key.pem"))));
     assert!(steps.contains(&LeaveStep::Path(dir.path().join("wireguard"))));
@@ -144,6 +145,7 @@ fn a_co_located_control_plane_keeps_everything_it_shares() {
         assert!(steps.contains(&shared(LeaveStep::Interface("temps-wg0".to_string()))));
         assert!(steps.contains(&shared(LeaveStep::DockerNetwork("temps0".to_string()))));
         assert!(steps.contains(&shared(table("inet", "temps_mesh"))));
+        assert!(steps.contains(&shared(LeaveStep::MeshInputRules)));
         assert!(steps.contains(&shared(LeaveStep::FirewalldZone("temps-mesh".to_string()))));
         assert!(steps.contains(&shared(LeaveStep::Path(dir.path().join("wireguard")))));
         // The agent's own are still removed.

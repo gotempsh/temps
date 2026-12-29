@@ -76,6 +76,35 @@ docker exec "$NODE" sh -c '
   fi
 '
 
+# What Temps tells an operator whose service does not run as root
+# (src/iptables_user.rs): iptables-legacy refuses the lock file it creates for
+# root in the words Temps looks for, and accepts a user whose group may read it
+# and who has both capabilities.
+log "checking the fix Temps names for iptables refusing its user"
+docker exec "$NODE" sh -c '
+  set -e
+  apk add --no-cache setpriv iptables-legacy >/dev/null
+  lock=/run/xtables.lock
+  as_temps() {
+    caps=$1; shift
+    setpriv --reuid 1500 --regid 1500 --clear-groups \
+      --inh-caps "$caps" --ambient-caps "$caps" iptables-legacy "$@" 2>&1
+  }
+  # Owner and mode as the tmpfiles.d line the operator gets sets them.
+  chown_lock() { touch $lock; chown "root:$1" $lock; chmod "$2" $lock; }
+
+  chown_lock root 0600
+  out=$(as_temps +net_admin,+net_raw -w 5 -S INPUT) && { echo "root-only lock accepted: $out"; exit 1; }
+  echo "$out" | grep -qF "can'"'"'t open lock file $lock: Permission denied" || { echo "unexpected refusal: $out"; exit 1; }
+
+  chown_lock 1500 0640
+  out=$(as_temps +net_admin -w 5 -S INPUT) && { echo "accepted without CAP_NET_RAW: $out"; exit 1; }
+  echo "$out" | grep -qF "Permission denied (you must be root)" || { echo "unexpected refusal: $out"; exit 1; }
+  as_temps +net_admin,+net_raw -w 5 -S INPUT
+  as_temps +net_admin,+net_raw -w 5 -A INPUT -s 192.0.2.77/32 -j ACCEPT
+  as_temps +net_admin,+net_raw -w 5 -D INPUT -s 192.0.2.77/32 -j ACCEPT
+' || fail "the fix for iptables refusing a user other than root does not work"
+
 log "running unit tests (no kernel access required)"
 docker exec "$NODE" sh -c '
   cd /workspace

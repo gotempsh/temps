@@ -125,7 +125,8 @@ impl ResolverReachability {
                 force_probe = true;
             }
             if let FirewallState::Failed(reason) = &firewall {
-                if self.firewall.as_ref() != Some(&firewall) {
+                if self.firewall.as_ref() != Some(&firewall) && !report.failures_to_log().is_empty()
+                {
                     warn!(
                         bridge = access.bridge(),
                         gateway = %access.gateway(),

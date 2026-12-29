@@ -325,7 +325,7 @@ async fn tend_mesh(end: &MeshEnd, db: &DatabaseConnection) -> bool {
 async fn ensure_mesh_host_access(end: &MeshEnd, relay: bool) {
     match crate::mesh_host_access::MeshHostAccess::new(end.interface.address, &end.lockdown(relay))
     {
-        Ok(access) => crate::mesh_host_access::ensure(Some(&access)).await,
+        Ok(access) => crate::mesh_host_access::ensure(&access).await,
         Err(error) => warn!(
             error = %error,
             address = %end.interface.address,
@@ -451,7 +451,7 @@ pub async fn setup_mesh_only(
 ) -> Result<Option<ControlPlaneMesh>, ControlPlaneSetupError> {
     let Some(settings) = crate::mesh::load_settings(db).await? else {
         // Mesh off: take back what was opened for it in the host firewall.
-        crate::mesh_host_access::ensure(None).await;
+        crate::mesh_host_access::remove(mesh_key_dir).await;
         return Ok(None);
     };
     let end = setup_mesh(
@@ -713,7 +713,9 @@ pub async fn setup(
         }
         None => {
             // Mesh off: take back what was opened for it in the host firewall.
-            crate::mesh_host_access::ensure(None).await;
+            if let Some(key_dir) = mesh_key_dir {
+                crate::mesh_host_access::remove(key_dir).await;
+            }
             let underlay_address = underlay_address.unwrap_or_default();
             let address: IpAddr =
                 underlay_address

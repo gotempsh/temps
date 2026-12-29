@@ -828,7 +828,7 @@ async fn run(
                     publish_mesh_address(&mesh_address, None);
                     // Take back what was opened for the mesh in the host
                     // firewall; a no-op once done.
-                    temps_network::mesh_host_access::ensure(None).await;
+                    temps_network::mesh_host_access::remove(&config.mesh_key_dir).await;
                 }
                 if let Some(wire) = &payload.wireguard {
                     let compute_pool = payload
@@ -1633,7 +1633,7 @@ async fn reconcile_mesh(
     // firewalld): VXLAN, and the agent API from the control plane. Best
     // effort and throttled; a failure is logged with the rules to add.
     match temps_network::mesh_host_access::MeshHostAccess::new(address, &lockdown) {
-        Ok(access) => temps_network::mesh_host_access::ensure(Some(&access)).await,
+        Ok(access) => temps_network::mesh_host_access::ensure(&access).await,
         Err(error) => warn!(
             error = %error,
             %address,
@@ -2911,7 +2911,7 @@ async fn ensure_worker_resolver_access(bridge: &str, subnet: Ipv4Net, gateway: s
     if !report.changed.is_empty() {
         info!(bridge, subnet = %subnet, gateway = %gateway, backends = ?report.changed, "Allowed container DNS and internal-name calls to this node through the host firewall");
     }
-    let failure = resolver_access_failure(&access, &report);
+    let failure = resolver_access_failure(&access, &report.failures_to_log());
     if failure != *last_failure {
         match failure.as_ref().map(|(_, reason)| reason) {
             Some(reason) => warn!(
@@ -2937,11 +2937,10 @@ async fn ensure_worker_resolver_access(bridge: &str, subnet: Ipv4Net, gateway: s
 /// bridge's rule.
 fn resolver_access_failure(
     access: &temps_network::resolver_access::ResolverAccess,
-    report: &temps_network::resolver_access::ResolverAccessReport,
+    failed: &[(&'static str, String)],
 ) -> Option<(temps_network::resolver_access::ResolverAccess, String)> {
-    (!report.failed.is_empty()).then(|| {
-        let reason = report
-            .failed
+    (!failed.is_empty()).then(|| {
+        let reason = failed
             .iter()
             .map(|(backend, reason)| format!("{backend}: {reason}"))
             .collect::<Vec<_>>()
@@ -3147,9 +3146,7 @@ mod tests {
 
     #[test]
     fn the_same_firewall_failure_on_a_replacement_bridge_is_reported_again() {
-        use temps_network::resolver_access::{
-            ResolverAccess, ResolverAccessOwner, ResolverAccessReport,
-        };
+        use temps_network::resolver_access::{ResolverAccess, ResolverAccessOwner};
         let on = |bridge: &str| {
             ResolverAccess::new(
                 ResolverAccessOwner::Node,
@@ -3159,10 +3156,7 @@ mod tests {
             )
             .unwrap()
         };
-        let denied = ResolverAccessReport {
-            failed: vec![("iptables", "Permission denied".into())],
-            ..Default::default()
-        };
+        let denied = [("iptables", "Permission denied".to_string())];
         let first = resolver_access_failure(&on("br-temps0"), &denied);
         assert_eq!(
             first.as_ref().map(|(_, reason)| reason.as_str()),
@@ -3173,10 +3167,7 @@ mod tests {
         // Same error on a replacement bridge: a new failure to log.
         assert_ne!(resolver_access_failure(&on("br-temps1"), &denied), first);
         // Success clears it.
-        assert_eq!(
-            resolver_access_failure(&on("br-temps0"), &ResolverAccessReport::default()),
-            None
-        );
+        assert_eq!(resolver_access_failure(&on("br-temps0"), &[]), None);
     }
 
     #[test]

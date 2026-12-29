@@ -300,9 +300,9 @@ impl ReachState {
                  through the host firewall"
             );
         }
-        let failure = (!report.failed.is_empty()).then(|| {
-            report
-                .failed
+        let failed = report.failures_to_log();
+        let failure = (!failed.is_empty()).then(|| {
+            failed
                 .iter()
                 .map(|(backend, reason)| format!("{backend}: {reason}"))
                 .collect::<Vec<_>>()
