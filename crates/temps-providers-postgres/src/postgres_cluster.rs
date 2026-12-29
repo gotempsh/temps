@@ -4105,6 +4105,28 @@ cat "$L"/* 2>/dev/null || true"#,
             }
         }
 
+        /// Wait until `login`, a `psql` run in `from`, is let in by `node`.
+        /// The managed superuser's password is set by a background loop of
+        /// `node`'s entrypoint, some time after the monitor calls it primary.
+        async fn wait_for_login(&self, from: &str, login: &str, node: &str, timeout: Duration) {
+            let start = Instant::now();
+            let mut attempts = 0;
+            loop {
+                attempts += 1;
+                let (code, out) = self.sh(from, login).await;
+                if code == 0 && out.contains('1') {
+                    return;
+                }
+                assert!(
+                    start.elapsed() < timeout,
+                    "{node} never let the managed superuser in ({attempts} logins from {from} in \
+                     {timeout:?}); the last one exited {code}: {out}\n{}",
+                    self.describe(node).await
+                );
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+
         async fn cleanup(&self) {
             for name in &self.containers {
                 let _ = self
@@ -4356,6 +4378,20 @@ cat "$L"/* 2>/dev/null || true"#,
             assert_infrastructure_roles_require_passwords(&fx, &n2, &monitor, &[&n1, &n2], &auth)
                 .await;
 
+            // The first primary sets the application user's password in the
+            // background. Failing over before it did leaves the promoted node
+            // to set it, up to 15 s later (covered by the next test); here
+            // the user must reach it through replication.
+            let login = |host: &str| {
+                format!(
+                    "PGPASSWORD=AppUserSecret123 psql -X -At \
+                     \"host={host} port=5432 user=appuser dbname=appdb sslmode=require\" \
+                     -c 'SELECT 1' 2>&1"
+                )
+            };
+            fx.wait_for_login(&n2, &login(&n1), &n1, Duration::from_secs(120))
+                .await;
+
             controlled_failover(&fx, &monitor).await;
             fx.wait_for(&monitor, &n2, "primary", Duration::from_secs(180))
                 .await;
@@ -4400,16 +4436,7 @@ cat "$L"/* 2>/dev/null || true"#,
                 );
             }
             // The application user still authenticates over TCP afterwards.
-            let (code, out) = fx
-                .sh(
-                    &n2,
-                    &format!(
-                        "PGPASSWORD=AppUserSecret123 psql -X -At \
-                         \"host={n2} port=5432 user=appuser dbname=appdb sslmode=require\" \
-                         -c 'SELECT 1'"
-                    ),
-                )
-                .await;
+            let (code, out) = fx.sh(&n2, &login(&n2)).await;
             assert!(code == 0 && out.contains('1'), "app user login after upgrade: {out}");
         })
         .catch_unwind()
@@ -4504,19 +4531,8 @@ cat "$L"/* 2>/dev/null || true"#,
             controlled_failover(&fx, &monitor).await;
             fx.wait_for(&monitor, &n2, "primary", Duration::from_secs(240))
                 .await;
-            let start = Instant::now();
-            loop {
-                let (code, out) = fx.sh(&n1, &login(&n2)).await;
-                if code == 0 && out.contains('1') {
-                    break;
-                }
-                assert!(
-                    start.elapsed() < Duration::from_secs(120),
-                    "the promoted primary never set the managed superuser: {out}\n{}",
-                    fx.describe(&n2).await
-                );
-                tokio::time::sleep(Duration::from_secs(3)).await;
-            }
+            fx.wait_for_login(&n1, &login(&n2), &n2, Duration::from_secs(120))
+                .await;
 
             // The control plane's repair refuses on the demoted member...
             fx.wait_for(&monitor, &n1, "secondary", Duration::from_secs(240))

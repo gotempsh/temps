@@ -48,7 +48,7 @@ services:
       POSTGRES_HOST_AUTH_METHOD: trust
     volumes: [ "pg:/home/postgres/pgdata" ]
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "temps", "-d", "temps"]
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "temps", "-d", "temps"]
       interval: 2s
       timeout: 2s
       retries: 60

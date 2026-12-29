@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { test, expect, type Page } from '@playwright/test'
+import { emptyShellBody } from '../fixtures'
 
 const environments = [
   { id: 1, name: 'production', slug: 'production', is_preview: false },
@@ -87,13 +88,11 @@ async function mockApi(page: Page) {
                       },
                     },
                   ]
-                : path === '/projects'
-                  ? { projects: [], total: 0 }
-                  : path === '/git-connections'
-                    ? { connections: [] }
-                    : path === '/platform/access-info'
-                      ? { access_mode: 'local' }
-                      : []
+                : path === '/git-connections'
+                  ? { connections: [] }
+                  : path === '/platform/access-info'
+                    ? { access_mode: 'local' }
+                    : (emptyShellBody(url) ?? [])
     await route.fulfill({ json })
   })
   return { revealed, deleted }
