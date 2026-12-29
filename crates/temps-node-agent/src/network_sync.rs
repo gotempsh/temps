@@ -2912,12 +2912,7 @@ async fn ensure_worker_resolver_access(bridge: &str, subnet: Ipv4Net, gateway: s
     if !report.changed.is_empty() {
         info!(bridge, subnet = %subnet, gateway = %gateway, backends = ?report.changed, "Allowed container DNS and internal-name calls to this node through the host firewall");
     }
-    // Keyed by the access it was for: the same error on a replacement overlay
-    // bridge is reported again, with that bridge's rule.
-    let failure = report
-        .failure_to_log()
-        .map(|reason| (access.clone(), reason));
-    if note_failure(last_failure, failure, !report.failed.is_empty()) {
+    if note_resolver_access(last_failure, &access, &report) {
         match last_failure.as_ref().map(|(_, reason)| reason) {
             Some(reason) => warn!(
                 bridge,
@@ -2933,6 +2928,21 @@ async fn ensure_worker_resolver_access(bridge: &str, subnet: Ipv4Net, gateway: s
             }
         }
     }
+}
+
+/// Remember what a resolver-access pass has to log, keyed by the access it was
+/// for, and return whether that is news. A repeat is not logged while both are
+/// unchanged, so the same error on a replacement overlay bridge is reported
+/// again with that bridge's rule.
+fn note_resolver_access(
+    last_failure: &mut Option<(temps_network::resolver_access::ResolverAccess, String)>,
+    access: &temps_network::resolver_access::ResolverAccess,
+    report: &temps_network::resolver_access::ResolverAccessReport,
+) -> bool {
+    let failure = report
+        .failure_to_log()
+        .map(|reason| (access.clone(), reason));
+    note_failure(last_failure, failure, !report.failed.is_empty())
 }
 
 /// Build a [`DnsResolverHeartbeat`] snapshot and publish it to `dns_health`.
@@ -3132,7 +3142,9 @@ mod tests {
 
     #[test]
     fn the_same_firewall_failure_on_a_replacement_bridge_is_reported_again() {
-        use temps_network::resolver_access::{ResolverAccess, ResolverAccessOwner};
+        use temps_network::resolver_access::{
+            ResolverAccess, ResolverAccessOwner, ResolverAccessReport,
+        };
         let on = |bridge: &str| {
             ResolverAccess::new(
                 ResolverAccessOwner::Node,
@@ -3142,15 +3154,23 @@ mod tests {
             )
             .unwrap()
         };
-        let denied = |bridge: &str| Some((on(bridge), "iptables: exit status 4".to_string()));
+        let failed = ResolverAccessReport {
+            failed: vec![("iptables", "exit status 4".into())],
+            ..Default::default()
+        };
         let mut last = None;
-        assert!(note_failure(&mut last, denied("br-temps0"), true));
+        assert!(note_resolver_access(&mut last, &on("br-temps0"), &failed));
+        assert_eq!(
+            last,
+            Some((on("br-temps0"), "iptables: exit status 4".to_string()))
+        );
         // Same bridge, same error: unchanged, so it stays quiet.
-        assert!(!note_failure(&mut last, denied("br-temps0"), true));
+        assert!(!note_resolver_access(&mut last, &on("br-temps0"), &failed));
         // Same error on a replacement bridge: a new failure to log.
-        assert!(note_failure(&mut last, denied("br-temps1"), true));
+        assert!(note_resolver_access(&mut last, &on("br-temps1"), &failed));
         // Success clears it.
-        assert!(note_failure(&mut last, None, false));
+        let fixed = ResolverAccessReport::default();
+        assert!(note_resolver_access(&mut last, &on("br-temps1"), &fixed));
         assert_eq!(last, None);
     }
 

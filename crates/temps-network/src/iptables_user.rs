@@ -180,11 +180,15 @@ pub(crate) fn tell_refusals<R: Display>(failed: Vec<(&'static str, R)>) -> Vec<(
 }
 
 /// Remember `failure`, what a firewall step has to log after a pass, in
-/// `last`, and return whether that is news. `failed` says whether the pass
-/// failed at all: one with nothing to log can still have been refused (told
-/// once, above), which is no recovery from the failure before it.
-pub fn note_failure<F: PartialEq>(last: &mut Option<F>, failure: Option<F>, failed: bool) -> bool {
-    if failure == *last || (failure.is_none() && failed) {
+/// `last`, and return whether that is news. `unfinished` says whether the pass
+/// left anything to retry: one with nothing to log can still have been refused
+/// (told once, above), which is no recovery from the failure before it.
+pub fn note_failure<F: PartialEq>(
+    last: &mut Option<F>,
+    failure: Option<F>,
+    unfinished: bool,
+) -> bool {
+    if failure == *last || (failure.is_none() && unfinished) {
         return false;
     }
     *last = failure;

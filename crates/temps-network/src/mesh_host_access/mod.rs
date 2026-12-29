@@ -611,7 +611,8 @@ fn log_report(
     mut report: MeshAccessReport,
     last_failure: &mut Option<String>,
 ) {
-    let failed = report.failure().is_some();
+    // Refused, or a removal that waits for firewalld to start.
+    let unfinished = !report.settled(desired.is_none());
     report.failed = crate::iptables_user::tell_refusals(report.failed);
     if report.changed_anything() {
         match desired {
@@ -630,7 +631,7 @@ fn log_report(
             ),
         }
     }
-    if !crate::iptables_user::note_failure(last_failure, report.failure(), failed) {
+    if !crate::iptables_user::note_failure(last_failure, report.failure(), unfinished) {
         return;
     }
     match (&*last_failure, desired) {
