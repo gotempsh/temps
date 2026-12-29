@@ -103562,7 +103562,7 @@
       "UpdateExternalServiceRequest": {
         "properties": {
           "docker_image": {
-            "description": "Docker image to use for the service (e.g., \"gotempsh/postgres-walg:18-bookworm\", \"timescale/timescaledb-ha:pg18\")\nOn the control plane, the container is recreated with the new image and keeps its data; the\nchange is refused when it would not. On a worker node Temps does not replace the container, so\nanother image is refused with a 409 and nothing is changed.",
+            "description": "Docker image to use for the service (e.g., \"gotempsh/postgres-walg:18-bookworm\", \"timescale/timescaledb-ha:pg18\")\nOn the control plane, the container is recreated with the new image and keeps its data; the\nchange is refused when it would not. On a worker node Temps does not replace a container that\nexists: an image other than the one it runs is refused with a 409 and nothing is changed.",
             "type": [
               "string",
               "null"
