@@ -80,3 +80,6 @@ pub mod client_reports;
 pub mod security;
 
 pub(crate) mod identities;
+
+#[cfg(test)]
+mod golden_tests;

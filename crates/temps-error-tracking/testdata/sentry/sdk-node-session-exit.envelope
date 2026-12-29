@@ -1,0 +1,3 @@
+{"sent_at":"2026-12-29T13:30:26.891Z","sdk":{"name":"sentry.javascript.node","version":"11.29.0"}}
+{"type":"session"}
+{"sid":"4dad6834066844c48b66b98ceab94f05","init":false,"started":"2026-12-29T13:30:26.889Z","timestamp":"2026-12-29T13:30:26.891Z","status":"exited","errors":0,"did":"42","duration":0.0021386146545410156,"attrs":{"release":"synthetic-app@1.2.3","environment":"staging","user_agent":"Node.js/24"}}

@@ -1,0 +1,3 @@
+{"sent_at":"2026-12-29T13:31:03.620Z","sdk":{"name":"sentry.javascript.browser","version":"11.29.0"}}
+{"type":"session"}
+{"sid":"6fa05cfb5caf4d5e824c51646c095bf5","init":false,"started":"2026-12-29T13:31:03.595Z","timestamp":"2026-12-29T13:31:03.615Z","status":"ok","errors":1,"attrs":{"release":"synthetic-web@4.5.6","environment":"production","ip_address":"{{auto}}","user_agent":"Mozilla/5.0 (linux) AppleWebKit/537.36 (KHTML, like Gecko) jsdom/31.3.0"}}
