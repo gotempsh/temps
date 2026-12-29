@@ -58,11 +58,6 @@ impl GitProviderManager {
         is_default: bool,
     ) -> Result<git_providers::Model, GitProviderManagerError> {
         self.ensure_git_is_accepted().await?;
-        // If setting as default, unset other defaults
-        if is_default {
-            let _ = self.unset_default_providers().await;
-        }
-
         // Serialize and encrypt auth config
         let auth_config_json = serde_json::to_value(&auth_method)?;
         let encrypted_config = self.encrypt_sensitive_data(&auth_config_json).await?;
@@ -73,6 +68,12 @@ impl GitProviderManager {
         } else {
             None
         };
+
+        // If setting as default, unset other defaults. Only now: the
+        // credentials can be refused.
+        if is_default {
+            let _ = self.unset_default_providers().await;
+        }
 
         let new_provider = git_providers::ActiveModel {
             name: Set(name),
@@ -633,14 +634,7 @@ impl GitProviderManager {
     // Helper methods
 
     fn get_auth_method_type(&self, auth_method: &AuthMethod) -> String {
-        match auth_method {
-            AuthMethod::GitHubApp { .. } => "github_app".to_string(),
-            AuthMethod::GitLabApp { .. } => "gitlab_app".to_string(),
-            AuthMethod::OAuth { .. } => "oauth".to_string(),
-            AuthMethod::PersonalAccessToken { .. } => "pat".to_string(),
-            AuthMethod::BasicAuth { .. } => "basic".to_string(),
-            AuthMethod::SSHKey { .. } => "ssh".to_string(),
-        }
+        super::credentials::auth_method_name(auth_method).to_string()
     }
 
     /// Partial credential update for an existing provider. Each `Some`
@@ -669,13 +663,22 @@ impl GitProviderManager {
             .ok_or_else(|| GitProviderManagerError::ProviderNotFound(provider_id.to_string()))?;
 
         // Decrypt current auth config and parse to enum so we can merge per-variant.
-        let current_json = self.decrypt_sensitive_data(&provider.auth_config).await?;
+        // A stored credential that does not open is no obstacle when this
+        // update replaces it: entering it again is the way out.
+        let (current_json, unreadable) =
+            provider_secrets::open_readable(&self.encryption_service, &provider.auth_config);
         let current_method: AuthMethod = serde_json::from_value(current_json)?;
 
         let new_token = update.token.clone();
         let new_password = update.password.clone();
         let (updated_method, updated_fields) =
             super::credentials::merge_credentials(provider_id, current_method, update)?;
+        super::credentials::require_replacements(
+            provider_id,
+            &updated_method,
+            &unreadable,
+            &updated_fields,
+        )?;
 
         // A PAT provider's connections each hold their own encrypted copy of
         // the token, and that copy is what repository sync and clones use

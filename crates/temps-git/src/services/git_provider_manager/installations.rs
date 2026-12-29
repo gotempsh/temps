@@ -5,6 +5,15 @@
 
 use super::*;
 
+/// The App id of a GitHub App provider. It is not encrypted, so an App is also
+/// found when its credentials do not open, and does not hide the others.
+fn github_app_id(provider: &git_providers::Model) -> Option<i32> {
+    match serde_json::from_value(provider.auth_config.clone()) {
+        Ok(AuthMethod::GitHubApp { app_id, .. }) => Some(app_id),
+        Ok(_) | Err(_) => None,
+    }
+}
+
 impl GitProviderManager {
     /// Find git provider by GitHub App ID
     pub async fn find_provider_by_github_app_id(
@@ -20,16 +29,8 @@ impl GitProviderManager {
 
         // Check each provider's auth config for matching app_id
         for provider in providers {
-            if let Ok(auth_config) = self.decrypt_sensitive_data(&provider.auth_config).await {
-                if let Ok(AuthMethod::GitHubApp {
-                    app_id: provider_app_id,
-                    ..
-                }) = serde_json::from_value::<AuthMethod>(auth_config)
-                {
-                    if provider_app_id == app_id {
-                        return Ok(provider);
-                    }
-                }
+            if github_app_id(&provider) == Some(app_id) {
+                return Ok(provider);
             }
         }
 
@@ -51,17 +52,10 @@ impl GitProviderManager {
             .await?;
 
         // Filter to only include GitHub App providers (not OAuth or PAT)
-        let mut github_app_providers = Vec::new();
-        for provider in providers {
-            let auth_config = self.decrypt_sensitive_data(&provider.auth_config).await?;
-            if let Ok(auth_method) = serde_json::from_value::<AuthMethod>(auth_config) {
-                if matches!(auth_method, AuthMethod::GitHubApp { .. }) {
-                    github_app_providers.push(provider);
-                }
-            }
-        }
-
-        Ok(github_app_providers)
+        Ok(providers
+            .into_iter()
+            .filter(|provider| github_app_id(provider).is_some())
+            .collect())
     }
 
     /// Get a GitHub App provider by app_id
@@ -72,15 +66,8 @@ impl GitProviderManager {
         let providers = self.get_github_app_providers().await?;
 
         for provider in providers {
-            let auth_config = self.decrypt_sensitive_data(&provider.auth_config).await?;
-            if let Ok(AuthMethod::GitHubApp {
-                app_id: provider_app_id,
-                ..
-            }) = serde_json::from_value::<AuthMethod>(auth_config)
-            {
-                if provider_app_id == app_id {
-                    return Ok(provider);
-                }
+            if github_app_id(&provider) == Some(app_id) {
+                return Ok(provider);
             }
         }
 

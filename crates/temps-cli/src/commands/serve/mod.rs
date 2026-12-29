@@ -6,6 +6,7 @@ mod admin_gate_handler;
 pub(crate) mod admin_gate_service;
 pub mod console;
 mod env_var_encryption;
+mod git_credential_encryption;
 mod internal_routing;
 mod listener_probe;
 mod node_api;
@@ -1279,6 +1280,13 @@ impl ServeCommand {
                 db.clone(),
                 encryption_service.clone(),
             ));
+            rt.spawn(
+                git_credential_encryption::encrypt_plain_text_git_credentials(
+                    &handoff_gates,
+                    db.clone(),
+                    encryption_service.clone(),
+                ),
+            );
 
             let backfill_db = db.clone();
             rt.spawn(self_update::handoff::scoped(

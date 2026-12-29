@@ -5,7 +5,9 @@ use chrono::Utc;
 use octocrab::models::{AppId, InstallationId, InstallationRepositories, InstallationToken};
 use octocrab::params::apps::CreateInstallationAccessToken;
 use octocrab::Octocrab;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set, TransactionTrait};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QuerySelect, Set, TransactionTrait,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -433,13 +435,8 @@ impl GithubAppService {
                 webhook_secret,
             }) => {
                 // Extract slug from auth_config or derive from name
-                let decrypted_config = self
-                    .git_provider_manager
-                    .decrypt_sensitive_data(&provider.auth_config)
-                    .await
-                    .map_err(|e| GithubAppServiceError::DecryptionFailed(e.to_string()))?;
-
-                let slug = decrypted_config
+                let slug = provider
+                    .auth_config
                     .get("slug")
                     .and_then(|s| s.as_str())
                     .unwrap_or(&provider.name)
@@ -538,24 +535,15 @@ impl GithubAppService {
                     // Token is still valid, decrypt and use it
                     let access_token = self
                         .git_provider_manager
-                        .decrypt_sensitive_data(&serde_json::json!(token))
+                        .decrypt_string(token)
                         .await
                         .map_err(|e| GithubAppServiceError::DecryptionFailed(e.to_string()))?;
 
-                    let access_token_str = access_token
-                        .as_str()
-                        .ok_or_else(|| {
-                            GithubAppServiceError::DecryptionFailed(
-                                "Invalid token format".to_string(),
-                            )
-                        })?
-                        .to_string();
-
                     let octocrab = Octocrab::builder()
-                        .personal_token(access_token_str.clone())
+                        .personal_token(access_token.clone())
                         .build()
                         .map_err(|e| GithubAppServiceError::GithubApiError(e.to_string()))?;
-                    return Ok((octocrab, app_data, access_token_str));
+                    return Ok((octocrab, app_data, access_token));
                 }
             }
         }
@@ -1444,7 +1432,24 @@ impl GithubAppService {
                 ))
             })?;
 
-        // Update auth_config with ping_received_at
+        // The time is stored in the same document as the credentials. Read it
+        // again under the row lock, so that credentials replaced or encrypted
+        // meanwhile are not written back as they were.
+        let txn = self
+            .db
+            .begin()
+            .await
+            .map_err(GithubAppServiceError::DatabaseError)?;
+        let provider = git_providers::Entity::find_by_id(provider.id)
+            .lock_exclusive()
+            .one(&txn)
+            .await
+            .map_err(GithubAppServiceError::DatabaseError)?
+            .ok_or_else(|| {
+                GithubAppServiceError::NotFound(format!(
+                    "GitHub App with app_id {app_id_p} was deleted"
+                ))
+            })?;
         let mut auth_config = provider.auth_config.clone();
         auth_config["ping_received_at"] = serde_json::json!(ping_time.to_rfc3339());
 
@@ -1453,7 +1458,10 @@ impl GithubAppService {
         active_provider.auth_config = Set(auth_config);
         active_provider.updated_at = Set(chrono::Utc::now());
         active_provider
-            .update(self.db.as_ref())
+            .update(&txn)
+            .await
+            .map_err(GithubAppServiceError::DatabaseError)?;
+        txn.commit()
             .await
             .map_err(GithubAppServiceError::DatabaseError)?;
 
@@ -1582,8 +1590,15 @@ impl GithubAppService {
 
         let mut apps = Vec::new();
         for provider in providers {
-            if let Ok(app_data) = self.extract_github_app_data(&provider).await {
-                apps.push(app_data);
+            match self.extract_github_app_data(&provider).await {
+                Ok(app_data) => apps.push(app_data),
+                // Every webhook delivery comes here, so not a warning: the start
+                // and the connection's health check report it.
+                Err(error) => debug!(
+                    provider_id = provider.id,
+                    %error,
+                    "Leaving out a GitHub App whose credentials cannot be used"
+                ),
             }
         }
 

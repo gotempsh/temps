@@ -122,6 +122,13 @@ const fn field(path: &'static [&'static str]) -> JsonField {
     }
 }
 
+const fn git_credential(path: &'static [&'static str]) -> JsonField {
+    JsonField {
+        path,
+        form: Form::Marked("temps-encrypted-v1:"),
+    }
+}
+
 const AGENT_CONFIG: Placement = Placement::Json(&[JsonField {
     path: &[],
     form: Form::Marked("temps-encrypted-agent-config-v1:"),
@@ -176,14 +183,31 @@ pub const ENCRYPTED_COLUMNS: &[EncryptedColumn] = &[
     whole("gate_keys", "private_key_encrypted"),
     whole("git_provider_connections", "access_token"),
     whole("git_provider_connections", "refresh_token"),
-    // A sealed and a plain token are both read.
+    // The credentials of a provider, in the document or, in older rows, one
+    // level down, below the name of the auth method.
     placed(
         "git_providers",
         "auth_config",
-        Placement::Json(&[JsonField {
-            path: &["token"],
-            form: Form::SealedOrPlain,
-        }]),
+        Placement::Json(&[
+            git_credential(&["app_secret"]),
+            git_credential(&[ANY_KEY, "app_secret"]),
+            git_credential(&["client_secret"]),
+            git_credential(&[ANY_KEY, "client_secret"]),
+            git_credential(&["password"]),
+            git_credential(&[ANY_KEY, "password"]),
+            git_credential(&["private_key"]),
+            git_credential(&[ANY_KEY, "private_key"]),
+            git_credential(&["token"]),
+            git_credential(&[ANY_KEY, "token"]),
+            git_credential(&["webhook_secret"]),
+            git_credential(&[ANY_KEY, "webhook_secret"]),
+            // `temps setup` of an earlier release sealed it without the marker,
+            // until a start replaces it.
+            JsonField {
+                path: &["token"],
+                form: Form::SealedOrPlain,
+            },
+        ]),
     ),
     placed(
         "git_providers",

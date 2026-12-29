@@ -526,6 +526,16 @@ When you start the newer release again, its links, provider switches and session
 
 **If you restore the database**, sign-in state is what it was when the backup was taken. Repeat any SSO link reset, provider change or sign-out you made after the upgrade.
 
+### Git providers after a rollback {{ anchor: true, id: 'git-providers-after-a-rollback' }}
+
+Temps encrypts the credentials of Git providers in the database: GitHub App keys and secrets, OAuth client secrets, tokens, passwords and SSH keys. Earlier releases stored them as plain text. The first start of a release that encrypts them also encrypts the ones already stored, a moment after the server is up.
+
+**If you roll back only the binary** to a release that stored them as plain text, it cannot use the encrypted ones. GitHub Apps and OAuth providers stop working: repositories do not sync, private repositories may not deploy, and webhooks of a GitHub App are refused. Start the newer release again, and everything works as before. If you have to stay on the older one, enter all the credentials of each provider again on the **Git providers** page.
+
+**If you restore the database** from before the upgrade, the older release works with it.
+
+Database backups taken before the upgrade still contain the plain text. If somebody else may have read one, replace the credentials at the Git provider and enter the new ones in Temps.
+
 ---
 
 ## Upgrading the database

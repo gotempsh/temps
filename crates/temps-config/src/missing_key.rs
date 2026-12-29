@@ -55,8 +55,9 @@ impl Sealed {
 }
 
 /// The columns with values encrypted with the installation key. A test fails
-/// when a column named `*_encrypted` is missing here. `git_providers` is left
-/// out: the check cannot recognise its values.
+/// when a column named `*_encrypted` is missing here. The webhook secret of
+/// `git_providers` is left out: the check cannot tell an encrypted one from a
+/// plain one.
 const ENCRYPTED: &[(&str, &str, Sealed)] = &[
     ("access_services", "credential_encrypted", Sealed::Whole),
     ("agent_secrets", "encrypted_value", Sealed::Whole),
@@ -122,6 +123,11 @@ const ENCRYPTED: &[(&str, &str, Sealed)] = &[
     ("gate_keys", "private_key_encrypted", Sealed::Whole),
     ("git_provider_connections", "access_token", Sealed::Whole),
     ("git_provider_connections", "refresh_token", Sealed::Whole),
+    (
+        "git_providers",
+        "auth_config",
+        Sealed::MarkedAt("$.**", "temps-encrypted-v1:"),
+    ),
     ("http_checks", "encrypted_credential", Sealed::Whole),
     ("http_checks", "encrypted_spec", Sealed::Whole),
     ("ingress_connectors", "secret_encrypted", Sealed::Whole),
