@@ -349,6 +349,7 @@ async fn a_worker_postgres_is_not_to_be_recreated_before_its_data_is_found() {
         "docker exec postgres-orders printenv PGDATA",
         "must be the service's volume 'postgres-orders_data'",
         "pg_dumpall",
+        "an earlier release may have named it 'orders'",
     ] {
         assert!(reason.contains(part), "'{part}' is missing: {reason}");
     }

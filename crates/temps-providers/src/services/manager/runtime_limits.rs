@@ -630,7 +630,7 @@ impl ExternalServiceManager {
             ));
         }
         let parameters = self.get_service_parameters(id).await?;
-        let (container, _) =
+        let (container, legacy) =
             expected_remote_container_name(id, &service.name, ServiceType::Postgres, &parameters)?;
         let [volume] = postgres_volume_names(&service.name);
         let advice = AdvisedContainer {
@@ -644,7 +644,12 @@ impl ExternalServiceManager {
         );
         Ok(format!(
             "Service {id} runs on node {node_id}, where Temps does not replace its container, and \
-             only a new container applies {what}. {advice}"
+             only a new container applies {what}. {advice}{}",
+            legacy.map_or_else(String::new, |legacy| format!(
+                ". If node {node_id} has no container '{container}', an earlier release may have \
+                 named it '{legacy}'. Before you use that name in these commands, check that the \
+                 container is this service's: another one can have it"
+            ))
         ))
     }
 
