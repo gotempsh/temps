@@ -3234,42 +3234,6 @@ impl Analytics for AnalyticsService {
         })
     }
 
-    /// Get the count of active visitors in real-time
-    /// Active visitors are defined as unique sessions with events in the last 5 minutes
-    async fn get_active_visitors_count(
-        &self,
-        project_id: i32,
-        environment_id: Option<i32>,
-        minutes: Option<i32>,
-    ) -> Result<i64, AnalyticsError> {
-        let window = minutes.unwrap_or(5);
-        // Define active window as last 5 minutes
-        let query = r#"SELECT COUNT(DISTINCT session_id) as active_visitors
-FROM events
-WHERE project_id = $1
-  AND ($2::int IS NULL OR environment_id = $2)
-  AND ($3::int IS NULL OR deployment_id = $3)
-  AND timestamp >= NOW() - INTERVAL '5 minutes'"#;
-
-        #[derive(FromQueryResult)]
-        struct ActiveVisitorsResult {
-            active_visitors: i64,
-        }
-
-        let params = vec![project_id.into(), environment_id.into(), window.into()];
-
-        let result = ActiveVisitorsResult::find_by_statement(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            query,
-            params,
-        ))
-        .one(self.db.as_ref())
-        .await?
-        .unwrap_or(ActiveVisitorsResult { active_visitors: 0 });
-
-        Ok(result.active_visitors)
-    }
-
     /// Get real-time active visitors with session details
     /// Returns sessions with activity in the last N minutes
     async fn get_active_visitors_details(

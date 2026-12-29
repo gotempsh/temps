@@ -185,7 +185,10 @@ into one colour.
     turns it off. The component shows an outage while the environment has
     an address recorded as not reachable and none recorded as reachable;
     with one address broken and another still working, the alarm is raised
-    and the component stays up. It changes the component's current status
+    and the component stays up. An address that only opens on a private
+    network does not count as still working for visitors who lost one that
+    was open from the internet (`reachability_transitions.extent`), and the
+    page never says which addresses there are. It changes the component's current status
     only, not its uptime history.
 - Reachability judges the certificate of an address whose TLS ends at this
   Temps (the control plane's proxy or a worker's direct ingress), from what

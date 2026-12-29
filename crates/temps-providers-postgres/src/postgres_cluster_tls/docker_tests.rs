@@ -638,13 +638,13 @@ async fn unreadable_or_mismatched_settings_change_nothing(
 ) {
     let before = served_state(h, node_name).await;
 
-    // `pg_autoctl config get ssl.key_file` fails (the keeper rewriting its
-    // configuration); every other pg_autoctl call goes through.
+    // `pg_autoctl config get ssl.key_file` fails on every attempt, as on a
+    // configuration file that stays broken; every other pg_autoctl call goes through.
     let (code, out) = h
         .sh(
             node_name,
             "mkdir -p /tmp/fakebin && REAL=$(command -v pg_autoctl) && \
-             printf '#!/bin/sh\ncase \"$*\" in *\"config get\"*ssl.key_file*) exit 1 ;; esac\nexec %s \"$@\"\n' \"$REAL\" \
+             printf '#!/bin/sh\ncase \"$*\" in *\"config get\"*ssl.key_file*) echo \"Failed to parse configuration file\" >&2; exit 1 ;; esac\nexec %s \"$@\"\n' \"$REAL\" \
                > /tmp/fakebin/pg_autoctl && chmod 755 /tmp/fakebin/pg_autoctl && echo \"$PATH\"",
         )
         .await;
