@@ -726,7 +726,11 @@ impl IngestService {
     pub async fn unfinished_receipts(&self) -> Result<Vec<i64>, InboundError> {
         let now = chrono::Utc::now();
         email_inbound_receipts::Entity::delete_many()
-            .filter(given_up())
+            .filter(
+                Condition::any()
+                    .add(email_inbound_receipts::Column::Failures.gte(MAX_RECEIPT_ATTEMPTS))
+                    .add(email_inbound_receipts::Column::Attempts.gte(MAX_RECEIPT_PASSES)),
+            )
             .filter(
                 email_inbound_receipts::Column::UpdatedAt
                     .lt(now - chrono::Duration::days(DEAD_RECEIPT_DAYS)),
@@ -818,7 +822,7 @@ fn should_announce(mail: &ReceivedMail, address: &email_inbound_addresses::Model
 const EMAIL_RECEIVED: &str = "email.received";
 
 /// What the worker does next, by the ID of its row.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Work {
     Receipt(i64),
     /// A message without a notification.

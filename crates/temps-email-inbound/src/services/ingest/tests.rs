@@ -830,3 +830,51 @@ async fn accepting_a_receipt_stamps_it_with_this_hosts_clock() {
         .expect("a timestamp value");
     assert!(before <= stamped && stamped <= after, "{stamped}");
 }
+
+/// Mail that is arriving goes ahead of mail found without a notification, and
+/// what was given up long ago leaves both queues.
+#[tokio::test]
+async fn the_worker_gets_receipts_first_and_then_missed_messages() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    let statement = |sql: String| Statement::from_string(sea_orm::DbBackend::Postgres, sql);
+    h.db.execute(statement(format!(
+        "INSERT INTO email_inbound_missed \
+             (id, inbound_domain_id, ses_message_id, s3_key, stored_at, failures, updated_at) \
+         SELECT n, {}, 'm' || n, 'mail/m' || n, now(), CASE n WHEN 2 THEN {MAX_RECEIPT_ATTEMPTS} \
+             ELSE 0 END, now() - interval '9 days' FROM generate_series(1, 60) AS n",
+        h.domain.id
+    )))
+    .await
+    .unwrap();
+    h.db.execute(statement(format!(
+        "INSERT INTO email_inbound_receipts \
+             (id, topic_arn, sns_message_id, body, attempts, failures, created_at, updated_at) \
+         VALUES (101, 't', 'sns-1', '{{}}', 0, 0, now(), now() - interval '9 days'), \
+             (102, 't', 'sns-2', '{{}}', {MAX_RECEIPT_PASSES}, 0, now(), now() - interval '9 days')"
+    )))
+    .await
+    .unwrap();
+
+    let work = h.ingest.unfinished().await.unwrap();
+    assert_eq!(work.len() as u64, SWEEP_BATCH);
+    assert_eq!(
+        work[..3],
+        [Work::Receipt(101), Work::Missed(1), Work::Missed(3)]
+    );
+    let left = |table: &str| {
+        let sql = format!("SELECT count(*) AS n FROM {table}");
+        let query = h.db.query_one(statement(sql));
+        async move {
+            query
+                .await
+                .unwrap()
+                .unwrap()
+                .try_get::<i64>("", "n")
+                .unwrap()
+        }
+    };
+    assert_eq!(left("email_inbound_receipts").await, 1);
+    assert_eq!(left("email_inbound_missed").await, 59);
+}
