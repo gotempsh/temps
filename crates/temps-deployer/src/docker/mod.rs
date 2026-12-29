@@ -23,6 +23,7 @@ mod build_failure;
 mod build_history;
 mod build_limits;
 mod build_output;
+mod build_stream;
 mod deployer;
 pub(crate) mod file_capabilities;
 mod guards;

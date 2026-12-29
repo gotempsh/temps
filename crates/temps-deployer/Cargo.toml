@@ -72,6 +72,7 @@ regex = { workspace = true }
 shlex = { workspace = true }
 
 [dev-dependencies]
+base64 = { workspace = true }
 nix = { workspace = true, features = ["user"] }
 temps-test-containers = { path = "../temps-test-containers" }
 temps-test-utils = { path = "../temps-test-utils" }
