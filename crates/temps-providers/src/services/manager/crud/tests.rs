@@ -3501,10 +3501,19 @@ fn a_delete_asks_whose_the_containers_are_before_it_changes_anything() {
         ".containers_of_clusters(",
         ".local_instance_is_anothers(",
     ] {
-        assert_eq!(body.matches(question).count(), 1, "{question}");
         let asked = body.find(question).expect("it is asked");
         assert!(asked < revocation, "{question}");
     }
+    // Another service can take an older name meanwhile, so this one is asked
+    // again right before the container goes.
+    let sweep = &body[body
+        .find("for legacy_name in legacy_names {")
+        .expect("the delete removes the containers with an older name")..];
+    let asked = sweep
+        .find(".local_instance_is_anothers(")
+        .expect("it is asked again");
+    let removed = sweep.find("instance.remove()").expect("it is removed");
+    assert!(asked < removed);
 }
 
 fn standalone_request(

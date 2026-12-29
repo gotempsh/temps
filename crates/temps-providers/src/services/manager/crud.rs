@@ -1881,6 +1881,19 @@ impl ExternalServiceManager {
         // install created after the fix, and a Docker hiccup here must not
         // turn an otherwise successful delete into a 500.
         for legacy_name in legacy_names {
+            // The answer from before the deletion may be old by now: a service
+            // made since then can have the name.
+            match self
+                .local_instance_is_anothers(service_type_enum, &legacy_name, service_id)
+                .await
+            {
+                Ok(false) => {}
+                Ok(true) => continue,
+                Err(error) => {
+                    warn!(service_id, legacy_name, %error, "Skipping legacy container cleanup");
+                    continue;
+                }
+            }
             match self.create_service_instance(legacy_name.clone(), service_type_enum) {
                 Ok(instance) => match instance.remove().await {
                     Ok(()) => info!(
