@@ -45,6 +45,7 @@ members = [
     "crates/temps-domains",
     "crates/temps-proxy",
     "crates/temps-shield",
+    "crates/temps-sentry-protocol",
     "crates/temps-signatures",
     "crates/temps-providers",
     "crates/temps-providers-core",

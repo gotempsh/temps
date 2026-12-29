@@ -28,3 +28,15 @@ of spammers.txt from the Matomo referrer-spam-list project
 (https://github.com/matomo-org/referrer-spam-list, commit
 eaaa5eaa6990be274fb560488a155459f735318d), which its maintainers publish in
 the Public Domain (no copyright).
+
+
+---------------------------------------------------------------------------
+Third-party code: Sentry Relay 24.12.1
+---------------------------------------------------------------------------
+
+The crate crates/temps-sentry-protocol contains code adapted from Relay 24.12.1
+(https://github.com/getsentry/relay, commit
+a0baec224b407fc12aef3e57250f535a6f6d6a57), Copyright 2018-2024 Functional
+Software, Inc. dba Sentry, and changed by Temps Contributors. It is used under
+the Apache License 2.0, which is also the license of that crate. The file
+PROVENANCE.md in the crate says which parts were adapted.

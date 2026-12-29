@@ -16382,6 +16382,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "temps-sentry-protocol"
+version = "0.1.0-beta.71"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "temps-service-access"
 version = "0.1.0-beta.71"
 dependencies = [

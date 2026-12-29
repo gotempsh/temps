@@ -20,6 +20,29 @@ class SourceAttributionTests(unittest.TestCase):
         self.assertTrue(source_attribution.is_source_file(root / "crates/temps-credential-checks/Cargo.toml"))
         self.assertTrue(source_attribution.is_source_file(root / "catalog/gitleaks.toml"))
 
+    def test_files_adapted_from_relay_keep_its_notice_and_licence(self) -> None:
+        root = source_attribution.repository_root()
+        temps = "// SPDX-FileCopyrightText: 2024-2026 Temps Contributors\n"
+        sentry = "// SPDX-FileCopyrightText: 2018-2024 Functional Software, Inc. dba Sentry\n"
+        apache = "// SPDX-License-Identifier: Apache-2.0\n"
+        dual = "// SPDX-License-Identifier: MIT OR Apache-2.0\n"
+        changed = "// Adapted from Sentry's Relay 24.12.1 and changed by Temps Contributors:\n"
+        complete = sentry + temps + apache + changed
+
+        adapted = root / "crates/temps-sentry-protocol/src/event.rs"
+        self.assertTrue(source_attribution.has_attribution(adapted, complete))
+        for missing in (sentry, temps, apache, changed):
+            self.assertFalse(source_attribution.has_attribution(adapted, complete.replace(missing, "")))
+
+        new = root / "crates/temps-sentry-protocol/src/lib.rs"
+        self.assertTrue(source_attribution.has_attribution(new, temps + apache))
+        self.assertFalse(source_attribution.has_attribution(new, temps + dual))
+        self.assertIn("Identifier: Apache-2.0", source_attribution.render_header(new, "\n"))
+
+        elsewhere = root / "crates/temps-core/src/lib.rs"
+        self.assertTrue(source_attribution.has_attribution(elsewhere, temps + dual))
+        self.assertFalse(source_attribution.has_attribution(elsewhere, temps + apache))
+
     def test_rust_header_is_added_before_inner_attributes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "lib.rs"
@@ -28,7 +51,7 @@ class SourceAttributionTests(unittest.TestCase):
             self.assertTrue(source_attribution.annotate_file(path))
 
             contents = path.read_text(encoding="utf-8")
-            self.assertTrue(source_attribution.has_attribution(contents))
+            self.assertTrue(source_attribution.has_attribution(path, contents))
             self.assertLess(contents.index("SPDX-FileCopyrightText"), contents.index("#![forbid"))
 
     def test_shell_header_preserves_shebang_as_first_line(self) -> None:
@@ -40,7 +63,7 @@ class SourceAttributionTests(unittest.TestCase):
 
             contents = path.read_text(encoding="utf-8")
             self.assertEqual(contents.splitlines()[0], "#!/bin/sh")
-            self.assertTrue(source_attribution.has_attribution(contents))
+            self.assertTrue(source_attribution.has_attribution(path, contents))
 
     def test_existing_header_is_idempotent(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -88,7 +111,7 @@ class SourceAttributionTests(unittest.TestCase):
 
             contents = path.read_text(encoding="utf-8")
             self.assertEqual(contents.splitlines()[0], "<!doctype html>")
-            self.assertTrue(source_attribution.has_attribution(contents))
+            self.assertTrue(source_attribution.has_attribution(path, contents))
 
 
 if __name__ == "__main__":
