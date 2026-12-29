@@ -372,6 +372,8 @@ pub fn directory_upload_files(
     let mut plan = DirectoryUploadPlan::default();
     let mut walker = walkdir::WalkDir::new(local_dir)
         .follow_links(true)
+        // How deep the directories go is up to the repository.
+        .max_open(10)
         .into_iter();
     while let Some(next) = walker.next() {
         let entry = match next {

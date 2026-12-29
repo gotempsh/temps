@@ -519,7 +519,7 @@ fn generate_mfa_setup_candidate(email: &str) -> Result<MfaSetupCandidate, UserSe
     use argon2::PasswordHasher;
 
     let secret: Vec<u8> = (0..20).map(|_| rand::rng().random::<u8>()).collect();
-    let secret_key = base32::encode(base32::Alphabet::Rfc4648 { padding: true }, &secret);
+    let secret_key = base32::RFC4648.encode(&secret);
     // Each code is shown grouped (`XXXXX-XXXXX`) but hashed in canonical
     // form, which is what `mfa_guard::normalize_recovery_code` reduces the
     // typed code to before comparing.

@@ -215,6 +215,8 @@ pub(super) fn prepare_application_drop_archive(
     let mut source_bytes = 0_u64;
     let entries = walkdir::WalkDir::new(project_root)
         .follow_links(false)
+        // How deep the directories go is up to the workspace.
+        .max_open(10)
         .into_iter()
         .filter_entry(|entry| !drop_ignored_directory(entry));
     for entry in entries {
