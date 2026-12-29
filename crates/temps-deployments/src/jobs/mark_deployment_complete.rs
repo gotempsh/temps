@@ -35,6 +35,7 @@ use tracing::{debug, info, warn};
 const WORKER_APPLY_TIMEOUT_SECS: u64 = temps_core::worker_sync::WORKER_SYNC_RECOVERY_SECS + 5;
 
 mod paused_sweep;
+mod promotion;
 mod read_at_switch;
 mod rejection;
 mod stop_grace;
@@ -44,6 +45,7 @@ mod workflow_warning;
 pub(crate) use paused_sweep::{
     deployment_still_swept, environment_lifecycle_lock, MAX_CONCURRENT_REPLICA_STOPS,
 };
+use promotion::PromotionError;
 pub(crate) use stop_grace::{environment_stop_grace, stop_graces, teardown_budget};
 
 /// Deployment states the previous-deployment teardown sweeps pick up. "deployed"
@@ -1773,24 +1775,26 @@ WHERE project.id = $2
     /// newest running generation. Creation paths lock the same environment row,
     /// so either the newer deployment commits first and wins, or it waits and
     /// cancels this generation immediately after this transaction commits.
-    async fn promote_if_latest(&self, deployment_id: i32) -> Result<bool, WorkflowError> {
+    ///
+    /// One attempt; [`promote_if_latest`](Self::promote_if_latest) runs it
+    /// again when PostgreSQL aborts it. Everything it decides on is read here,
+    /// so nothing read by an aborted attempt survives into the next one.
+    async fn promote_once(&self, deployment_id: i32) -> Result<bool, PromotionError> {
         let candidate = deployments::Entity::find_by_id(deployment_id)
             .one(self.db.as_ref())
             .await
             .map_err(|error| {
-                WorkflowError::JobExecutionFailed(format!(
-                    "Failed to load deployment {deployment_id} before promotion: {error}"
-                ))
+                PromotionError::database(
+                    format!("Failed to load deployment {deployment_id} before promotion"),
+                    error,
+                )
             })?
-            .ok_or_else(|| {
-                WorkflowError::JobExecutionFailed(format!(
-                    "Deployment {deployment_id} disappeared before promotion"
-                ))
-            })?;
+            .ok_or(PromotionError::DeploymentGone { deployment_id })?;
         let transaction = self.db.begin().await.map_err(|error| {
-            WorkflowError::JobExecutionFailed(format!(
-                "Failed to begin promotion transaction for deployment {deployment_id}: {error}"
-            ))
+            PromotionError::database(
+                format!("Failed to begin promotion transaction for deployment {deployment_id}"),
+                error,
+            )
         })?;
         let environment = environments::Entity::find_by_id(candidate.environment_id)
             .filter(environments::Column::DeletedAt.is_null())
@@ -1798,37 +1802,36 @@ WHERE project.id = $2
             .one(&transaction)
             .await
             .map_err(|error| {
-                WorkflowError::JobExecutionFailed(format!(
-                    "Failed to lock environment {} for deployment {deployment_id} promotion: {error}",
-                    candidate.environment_id
-                ))
+                PromotionError::database(
+                    format!(
+                        "Failed to lock environment {} for deployment {deployment_id} promotion",
+                        candidate.environment_id
+                    ),
+                    error,
+                )
             })?
-            .ok_or_else(|| {
-                WorkflowError::JobExecutionFailed(format!(
-                    "Environment {} was deleted before deployment {deployment_id} promotion",
-                    candidate.environment_id
-                ))
+            .ok_or(PromotionError::EnvironmentDeleted {
+                environment_id: candidate.environment_id,
+                deployment_id,
             })?;
         let deployment = deployments::Entity::find_by_id(deployment_id)
             .lock(sea_orm::sea_query::LockType::Update)
             .one(&transaction)
             .await
             .map_err(|error| {
-                WorkflowError::JobExecutionFailed(format!(
-                    "Failed to lock deployment {deployment_id} for promotion: {error}"
-                ))
+                PromotionError::database(
+                    format!("Failed to lock deployment {deployment_id} for promotion"),
+                    error,
+                )
             })?
-            .ok_or_else(|| {
-                WorkflowError::JobExecutionFailed(format!(
-                    "Deployment {deployment_id} disappeared before promotion"
-                ))
-            })?;
+            .ok_or(PromotionError::DeploymentGone { deployment_id })?;
         let newer_deployment_id = Self::newer_deployment_id(&transaction, &deployment)
             .await
             .map_err(|error| {
-                WorkflowError::JobExecutionFailed(format!(
-                    "Failed to check newer deployments before promoting deployment {deployment_id}: {error}"
-                ))
+                PromotionError::database(
+                    format!("Failed to check newer deployments before promoting deployment {deployment_id}"),
+                    error,
+                )
             })?;
 
         if deployment.state != "running" || newer_deployment_id.is_some() {
@@ -1852,15 +1855,17 @@ WHERE project.id = $2
                     .exec(&transaction)
                     .await
                     .map_err(|error| {
-                        WorkflowError::JobExecutionFailed(format!(
-                            "Failed to stop superseded deployment {deployment_id}: {error}"
-                        ))
+                        PromotionError::database(
+                            format!("Failed to stop superseded deployment {deployment_id}"),
+                            error,
+                        )
                     })?;
             }
             transaction.commit().await.map_err(|error| {
-                WorkflowError::JobExecutionFailed(format!(
-                    "Failed to finish rejected promotion for deployment {deployment_id}: {error}"
-                ))
+                PromotionError::database(
+                    format!("Failed to finish rejected promotion for deployment {deployment_id}"),
+                    error,
+                )
             })?;
             info!(
                 deployment_id,
@@ -1878,15 +1883,19 @@ WHERE project.id = $2
             .update(&transaction)
             .await
             .map_err(|error| {
-                WorkflowError::JobExecutionFailed(format!(
-                    "Failed to promote deployment {deployment_id} onto environment {}: {error}",
-                    deployment.environment_id
-                ))
+                PromotionError::database(
+                    format!(
+                        "Failed to promote deployment {deployment_id} onto environment {}",
+                        deployment.environment_id
+                    ),
+                    error,
+                )
             })?;
         transaction.commit().await.map_err(|error| {
-            WorkflowError::JobExecutionFailed(format!(
-                "Failed to commit promotion for deployment {deployment_id}: {error}"
-            ))
+            PromotionError::database(
+                format!("Failed to commit promotion for deployment {deployment_id}"),
+                error,
+            )
         })?;
         Ok(true)
     }
@@ -3401,7 +3410,7 @@ mod teardown_tests {
     /// Minimal ContainerDeployer that records stop/remove calls and otherwise
     /// no-ops. Used to assert that teardown stopped the expected containers
     /// without needing a real Docker daemon.
-    struct RecordingDeployer {
+    pub(super) struct RecordingDeployer {
         stopped: Arc<StdMutex<Vec<String>>>,
         removed: Arc<StdMutex<Vec<String>>>,
         /// When set, `remove_container` fails like a busy/unreachable daemon.
@@ -3433,7 +3442,7 @@ mod teardown_tests {
     }
 
     impl RecordingDeployer {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             Self {
                 stopped: Arc::new(StdMutex::new(Vec::new())),
                 removed: Arc::new(StdMutex::new(Vec::new())),
@@ -3596,7 +3605,9 @@ mod teardown_tests {
         }
     }
 
-    async fn seed_project_env(db: &Arc<DbConnection>) -> (projects::Model, environments::Model) {
+    pub(super) async fn seed_project_env(
+        db: &Arc<DbConnection>,
+    ) -> (projects::Model, environments::Model) {
         let project = projects::ActiveModel {
             name: Set("Teardown Test".to_string()),
             slug: Set("teardown-test".to_string()),
@@ -3628,7 +3639,7 @@ mod teardown_tests {
         (project, environment)
     }
 
-    async fn insert_deployment(
+    pub(super) async fn insert_deployment(
         db: &Arc<DbConnection>,
         project_id: i32,
         environment_id: i32,
@@ -3650,7 +3661,7 @@ mod teardown_tests {
         .unwrap()
     }
 
-    async fn insert_container(
+    pub(super) async fn insert_container(
         db: &Arc<DbConnection>,
         deployment_id: i32,
         container_id: &str,
@@ -3670,7 +3681,7 @@ mod teardown_tests {
         .unwrap()
     }
 
-    fn make_job(
+    pub(super) fn make_job(
         db: Arc<DbConnection>,
         deployment_id: i32,
         deployer: Arc<RecordingDeployer>,
@@ -4075,7 +4086,7 @@ mod teardown_tests {
 
     /// Fixture database, skipping only where no container can be started for
     /// it: a database that cannot be set up is a failure, not a pass.
-    async fn fixture_database_or_skip() -> Option<TestDatabase> {
+    pub(super) async fn fixture_database_or_skip() -> Option<TestDatabase> {
         match TestDatabase::with_migrations().await {
             Ok(db) => Some(db),
             Err(error)
