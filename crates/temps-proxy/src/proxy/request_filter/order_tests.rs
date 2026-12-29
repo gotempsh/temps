@@ -915,6 +915,30 @@ async fn preview_host_answers_before_the_gate_and_project_routing() {
     assert!(reply.ctx.project.is_none(), "project routing must not run");
 }
 
+/// Let's Encrypt never signs in to a preview: the challenge stored for its
+/// hostname is answered before the preview's own check. Any other token meets
+/// that check, so the path is no way past it.
+#[tokio::test]
+async fn a_stored_challenge_is_answered_before_the_previews_sign_in() {
+    let mut f = fixture();
+    let preview = "ws-7702c56bfb804b49-3000.localho.st";
+    f.lb.acme_challenges = Arc::new(AcmeChallengeCache::with_pending_for_tests(vec![
+        PendingChallenge {
+            domain: preview.to_string(),
+            token: ACME_TOKEN.to_string(),
+            key_authorization: "stored-token.thumbprint".to_string(),
+        },
+    ]));
+    let reply = send(&f.lb, &get_on(preview, ACME_PATH), CLEAN_IP).await;
+    reply.assert_answered("acme_challenge", "200");
+    assert_eq!(reply.body, "stored-token.thumbprint");
+
+    let other = "/.well-known/acme-challenge/other-token";
+    send(&f.lb, &get_on(preview, other), CLEAN_IP)
+        .await
+        .assert_answered("preview_not_found", "404");
+}
+
 /// A running proxy takes the local gateway address and credential from the
 /// same settings snapshot on each newly admitted preview request.
 #[tokio::test]

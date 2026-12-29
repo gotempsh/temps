@@ -35,8 +35,8 @@ impl PreviewUrlParts {
     /// just the 16-hex-char suffix. The gateway re-adds the `sbx_`
     /// prefix when it resolves the container name.
     pub fn url_for(&self, public_id: &str, port: u16) -> String {
-        let label = public_id.strip_prefix("sbx_").unwrap_or(public_id);
-        let host = format!("ws-{}-{}.{}", label, port, self.domain);
+        let host =
+            temps_core::public_hostname::sandbox_preview_hostname(public_id, port, &self.domain);
         let host_with_port = match self.port {
             Some(p) => format!("{}:{}", host, p),
             None => host,

@@ -1037,6 +1037,56 @@ async fn preview_renewal_hides_unowned_sandbox() {
     assert!(matches!(error, SandboxError::NotFound { .. }));
 }
 
+/// Asking for a preview link is what lets the proxy get a certificate for that
+/// one port, and only where on-demand TLS issues them.
+#[tokio::test]
+async fn a_preview_link_allows_its_ports_certificate_only_with_on_demand_tls() {
+    for enabled in [true, false] {
+        let mut app_settings = temps_config::AppSettings::default();
+        app_settings.on_demand_tls.enabled = enabled;
+        let now = Utc::now();
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![protected_preview_row(1)]])
+                .append_query_results([vec![temps_entities::settings::Model {
+                    id: 1,
+                    data: serde_json::to_value(app_settings).expect("settings serialise"),
+                    created_at: now,
+                    updated_at: now,
+                }]])
+                .append_query_results([vec![sandbox_events::Model {
+                    id: 1,
+                    sandbox_id: 7,
+                    event_type: "preview_share_link_created".into(),
+                    detail: None,
+                    created_at: now,
+                }]])
+                .append_exec_results([sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+        let service = preview_test_service_with_db(db.clone());
+        service
+            .preview_share_link(
+                "sbx_deadbeef01234567",
+                1,
+                3000,
+                "/",
+                Duration::from_secs(60),
+            )
+            .await
+            .expect("protected sandbox should mint a link");
+        let statements = statements_of(service, db);
+        assert_eq!(
+            statements.contains("INSERT INTO sandbox_preview_hosts"),
+            enabled,
+            "on-demand TLS {enabled}: {statements}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn preview_share_link_requires_a_preview_password() {
     let row = agent_run_row(None);

@@ -16894,3 +16894,101 @@ async fn test_account_email_flag_starts_unset_for_every_provider() -> anyhow::Re
     assert_eq!(survivors.len(), 4, "down must keep the providers");
     Ok(())
 }
+
+/// A port is recorded once, and only a new one makes the proxies reload their
+/// routes. The rows go with their sandbox, and `down` removes the table.
+#[tokio::test]
+async fn test_sandbox_preview_hosts_announce_only_new_ports() -> anyhow::Result<()> {
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping sandbox preview host migration test: Docker unavailable");
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let url = format!("postgresql://postgres:postgres@localhost:{port}/postgres");
+    let db = connect_with_retries(&url).await?;
+    let name = "m20261229_000001_create_sandbox_preview_hosts";
+    let before = Migrator::migrations().len() as u32 - steps_back_to(name);
+    Migrator::up(&db, Some(before)).await?;
+    db.execute_unprepared(
+        "INSERT INTO sandboxes (id, public_id, name) VALUES (9101, 'sbx_00000000000000aa', 'a')",
+    )
+    .await?;
+    Migrator::up(&db, Some(1)).await?;
+
+    let mut listener = sqlx::postgres::PgListener::connect(&url).await?;
+    listener.listen("route_table_changes").await?;
+    let ask = "INSERT INTO sandbox_preview_hosts (sandbox_id, port) VALUES (9101, 3000) \
+               ON CONFLICT (sandbox_id, port) DO NOTHING";
+    for announced in [true, false] {
+        db.execute_unprepared(ask).await?;
+        let wait = std::time::Duration::from_millis(if announced { 5000 } else { 300 });
+        let heard = tokio::time::timeout(wait, listener.recv()).await.is_ok();
+        assert_eq!(heard, announced);
+    }
+    for bad in [0, 65536] {
+        assert!(
+            db.execute_unprepared(&format!(
+                "INSERT INTO sandbox_preview_hosts (sandbox_id, port) VALUES (9101, {bad})"
+            ))
+            .await
+            .is_err(),
+            "port {bad} must be refused"
+        );
+    }
+
+    db.execute_unprepared("DELETE FROM sandboxes WHERE id = 9101")
+        .await?;
+    let count = |sql: &'static str| {
+        let db = &db;
+        async move {
+            db.query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                sql.to_string(),
+            ))
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("no count row"))?
+            .try_get::<i64>("", "n")
+            .map_err(anyhow::Error::from)
+        }
+    };
+    assert_eq!(
+        count("SELECT count(*) AS n FROM sandbox_preview_hosts").await?,
+        0
+    );
+
+    Migrator::down(&db, Some(1)).await?;
+    assert_eq!(
+        count(
+            "SELECT count(*) AS n FROM information_schema.tables \
+             WHERE table_name = 'sandbox_preview_hosts'"
+        )
+        .await?,
+        0
+    );
+    Ok(())
+}

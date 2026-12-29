@@ -705,6 +705,27 @@ practice.
 
 ---
 
+## Amendment (2026-12-29): sandbox previews
+
+A sandbox preview (`ws-<id>-<port>.<domain>`) goes through the preview gateway
+and has no route, so check 2 of the gate refused it. On an install without a
+wildcard certificate, which is what `*.sslip.io` always is, no browser could
+open a preview.
+
+A preview hostname is now cert-eligible once someone with access to the
+sandbox gets a URL or link for that exact port. That writes a
+`sandbox_preview_hosts` row, which the proxy reads with its routes; at most 20
+ports per sandbox. The hostname's shape alone is never enough: every port from
+1 to 65535 parses, so a stranger who learned one name could otherwise spend the
+hourly order cap that applications share. All other checks and the cap apply
+unchanged.
+
+A stored ACME challenge for a preview hostname is answered before the
+preview's sign-in, as for signed-in addresses. The certificate of a destroyed
+sandbox's preview is not renewed.
+
+---
+
 ## Implementation Notes
 
 **Affected crates:**
