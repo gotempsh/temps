@@ -156,11 +156,36 @@ impl InboundError {
             access_denied,
         }
     }
+
+    /// S3 did not list or read the bucket. A later run tries again, so one
+    /// such failure is a warning; the last one, and any other, is an error.
+    pub(crate) fn is_s3_failure(&self) -> bool {
+        matches!(self, Self::MessageFetch { .. } | Self::BucketList { .. })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_failure_of_s3_is_tried_again_quietly() {
+        let (bucket, key) = ("mail".to_string(), "mail/1".to_string());
+        assert!(InboundError::MessageFetch {
+            bucket: bucket.clone(),
+            key: key.clone(),
+            reason: "timeout".to_string(),
+        }
+        .is_s3_failure());
+        assert!(InboundError::BucketList {
+            bucket: bucket.clone(),
+            reason: "AccessDenied".to_string(),
+        }
+        .is_s3_failure());
+        assert!(!InboundError::RecipientUnknown { bucket, key }.is_s3_failure());
+        let database = InboundError::Database(sea_orm::DbErr::Custom("down".to_string()));
+        assert!(!database.is_s3_failure());
+    }
 
     #[test]
     fn access_denied_names_the_iam_action_to_grant() {

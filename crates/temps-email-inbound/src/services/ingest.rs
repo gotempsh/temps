@@ -960,8 +960,14 @@ impl IngestQueue {
                     Work::Missed(missed_id) => {
                         // Kept on the message's own row; the health check
                         // lists these on their own.
-                        if let Err(error) = service.process_missed(missed_id).await {
-                            error!(missed_id, %error, "Could not take in a stored message");
+                        match service.process_missed(missed_id).await {
+                            Err(error) if error.is_s3_failure() => {
+                                warn!(missed_id, %error, "Could not read a stored message");
+                            }
+                            Err(error) => {
+                                error!(missed_id, %error, "Could not take in a stored message");
+                            }
+                            Ok(()) => {}
                         }
                         continue;
                     }

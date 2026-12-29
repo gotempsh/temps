@@ -55,6 +55,14 @@ impl IngestService {
                 if let Err(db_error) = failed.update(self.db.as_ref()).await {
                     error!(missed_id, %db_error, "Could not record a recovery failure");
                 }
+                if failures >= MAX_RECEIPT_ATTEMPTS && error.is_s3_failure() {
+                    error!(
+                        missed_id,
+                        failures,
+                        %error,
+                        "Stored message could not be read; giving up on it"
+                    );
+                }
                 Err(error)
             }
         }
