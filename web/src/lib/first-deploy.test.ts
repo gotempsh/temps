@@ -81,6 +81,8 @@ describe('hasCompletedDeployment', () => {
 describe('firstDeployPhase', () => {
   test('maps terminal success states', () => {
     expect(firstDeployPhase('completed')).toBe('succeeded')
+    // What a resumed deployment is.
+    expect(firstDeployPhase('deployed')).toBe('succeeded')
     expect(firstDeployPhase('superseded')).toBe('succeeded')
   })
 
@@ -88,6 +90,10 @@ describe('firstDeployPhase', () => {
     expect(firstDeployPhase('failed')).toBe('failed')
     expect(firstDeployPhase('cancelled')).toBe('failed')
     expect(firstDeployPhase('stopped')).toBe('failed')
+  })
+
+  test('a paused deployment is neither running nor failed', () => {
+    expect(firstDeployPhase('paused')).toBe('paused')
   })
 
   test('treats everything else, including unknown states, as in progress', () => {

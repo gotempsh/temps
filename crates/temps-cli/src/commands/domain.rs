@@ -1879,6 +1879,29 @@ pub(crate) fn storable_domain_name(name: &str) -> anyhow::Result<String> {
     Ok(normalized)
 }
 
+/// The private key of an imported certificate, as it is stored. Refused like one
+/// uploaded in the console when the encryption key does not fit: once the right key
+/// file is back, the certificate would be lost.
+async fn encrypt_imported_key(
+    db: &sea_orm::DatabaseConnection,
+    encryption: &temps_core::EncryptionService,
+    private_key_pem: &str,
+) -> anyhow::Result<String> {
+    temps_config::settle_for_command(db, encryption)
+        .await
+        .map_err(|error| anyhow::anyhow!("Failed to check the encryption key: {error}"))?;
+    encryption
+        .encrypt_string(private_key_pem)
+        .map_err(|error| match error {
+            temps_core::EncryptionError::AnotherKeyIsOnRecord => anyhow::anyhow!(
+                "Nothing was imported: another encryption key than this one is on record as the \
+                 one of this installation. Name the data directory with that encryption_key file \
+                 with --data-dir"
+            ),
+            error => anyhow::anyhow!("Failed to encrypt private key: {error}"),
+        })
+}
+
 async fn execute_import(mut cmd: ImportCertificateCommand) -> anyhow::Result<()> {
     cmd.domain = storable_domain_name(&cmd.domain)?;
     println!();
@@ -1948,15 +1971,14 @@ async fn execute_import(mut cmd: ImportCertificateCommand) -> anyhow::Result<()>
     // Validate private key format
     validate_private_key(&private_key_pem)?;
 
-    // Encrypt the private key
-    println!("{} Encrypting private key...", "→".bright_blue());
-    let encrypted_private_key = encryption_service
-        .encrypt_string(&private_key_pem)
-        .map_err(|e| anyhow::anyhow!("Failed to encrypt private key: {}", e))?;
-
     // Connect to database
     println!("{} Connecting to database...", "→".bright_blue());
     let db = establish_connection(database.url()).await?;
+
+    // Encrypt the private key
+    println!("{} Encrypting private key...", "→".bright_blue());
+    let encrypted_private_key =
+        encrypt_imported_key(db.as_ref(), &encryption_service, &private_key_pem).await?;
 
     // Check if domain already exists
     let existing = domains::find_live(db.as_ref(), &cmd.domain).await?;
@@ -2669,5 +2691,96 @@ MIIBkTCB+wIJAKHBfpeg...
             !message.contains("not JSON"),
             "response body leaked: {message}"
         );
+    }
+
+    /// Files of a server: its data directory with `key`, a certificate and its
+    /// private key.
+    fn certificate_files(key: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(temps_config::ENCRYPTION_KEY_FILE), key).unwrap();
+        std::fs::write(dir.path().join("auth_secret"), "a".repeat(64)).unwrap();
+        let made = rcgen::generate_simple_self_signed(["shop.example.com".to_string()]).unwrap();
+        std::fs::write(dir.path().join("cert.pem"), made.cert.pem()).unwrap();
+        std::fs::write(dir.path().join("key.pem"), made.signing_key.serialize_pem()).unwrap();
+        dir
+    }
+
+    /// A certificate sealed with the wrong key would be lost once the right key
+    /// file is back, so it is refused as in the console, and nothing changes.
+    #[tokio::test]
+    async fn a_certificate_is_not_imported_with_a_key_that_does_not_fit() {
+        const ORIGINAL: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        const OTHER: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        if !crate::server_secrets::shell_secret_variables().is_empty() {
+            eprintln!("Skipping: this environment sets the installation secrets");
+            return;
+        }
+        let database = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&format!("{error:#}")) =>
+            {
+                eprintln!("Skipping: no database and no container runtime: {error:#}");
+                return;
+            }
+            Err(error) => panic!("could not migrate a test database: {error:#}"),
+        };
+        let original = std::sync::Arc::new(temps_core::EncryptionService::new(ORIGINAL).unwrap());
+        database
+            .execute_sql(&format!(
+                "INSERT INTO notification_providers \
+                 (name, provider_type, config, enabled, created_at, updated_at) \
+                 VALUES ('mail', 'email', '{}', true, now(), now())",
+                original.encrypt_string("{}").unwrap()
+            ))
+            .await
+            .unwrap();
+        let import = |key: &str| {
+            let files = certificate_files(key);
+            let command = ImportCertificateCommand {
+                domain: "shop.example.com".to_string(),
+                certificate: files.path().join("cert.pem"),
+                private_key: files.path().join("key.pem"),
+                database_url: Some(database.database_url.clone()),
+                data_dir: Some(files.path().to_path_buf()),
+                force: true,
+            };
+            async move {
+                let result = execute_import(command).await;
+                drop(files);
+                result
+            }
+        };
+        let db = database.connection_arc();
+        let stored = || async {
+            domains::find_live(db.as_ref(), "shop.example.com")
+                .await
+                .unwrap()
+                .and_then(|domain| domain.private_key)
+        };
+
+        // No key is on record, and this one opens nothing that was entered.
+        let refused = import(OTHER).await.unwrap_err().to_string();
+        assert!(
+            refused.contains("original encryption_key file"),
+            "{refused}"
+        );
+        assert_eq!(stored().await, None);
+
+        import(ORIGINAL).await.expect("the right key imports it");
+        let imported = stored().await.expect("it is stored");
+        assert!(original.decrypt_string(&imported).is_ok());
+
+        // The command itself decides nothing about the key. A start does.
+        let provider = std::sync::Arc::new(original.local_key_provider());
+        let keys = temps_config::data_keys::DataKeys::new(db.clone(), original.clone(), provider);
+        assert!(keys.unclear().is_none());
+        keys.ensure_derivation_key().await.unwrap();
+        let refused = import(OTHER).await.unwrap_err().to_string();
+        assert!(refused.contains("is on record"), "{refused}");
+        assert_eq!(stored().await, Some(imported));
+        import(ORIGINAL)
+            .await
+            .expect("the key on record imports it");
     }
 }

@@ -221,7 +221,7 @@ async fn list_deployment_tokens(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "The project, or the requested environment or deployment in it, was not found"),
-        (status = 409, description = "Token with this name already exists"),
+        (status = 409, description = "Token with this name already exists, or the encryption key this installation runs with does not fit its stored values; nothing was created"),
         (status = 428, description = "This installation asks for the second factor before a token is created; nothing was created"),
         (status = 500, description = "Internal server error")
     ),
@@ -478,6 +478,7 @@ async fn delete_deployment_token(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Deployment token not found"),
+        (status = 409, description = "The encryption key this installation runs with does not fit its stored values; the token was not changed"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -592,6 +593,25 @@ mod tests {
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn storing_a_token_documents_the_conflict_with_the_encryption_key() {
+        let paths = DeploymentTokensApiDoc::openapi().paths.paths;
+        for path in [
+            "/projects/{project_id}/deployment-tokens",
+            "/projects/{project_id}/deployment-tokens/{token_id}/rotate",
+        ] {
+            let operation = paths[path].post.as_ref().unwrap();
+            let utoipa::openapi::RefOr::T(conflict) = &operation.responses.responses["409"] else {
+                panic!("{path} documents its 409 inline");
+            };
+            assert!(
+                conflict.description.contains("encryption key"),
+                "{path}: {}",
+                conflict.description
+            );
+        }
     }
 
     #[test]

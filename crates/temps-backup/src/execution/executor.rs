@@ -55,6 +55,11 @@ use crate::execution::engine_v2::{BackupContext, BackupEngine, BackupError, Back
 use crate::execution::notifier::{BackupFailureContext, BackupFailureNotifier};
 use crate::execution::queue::{fail_live_backup, mark_schedule_run_finished_if_done};
 
+/// Trigger parameter of a scheduled backup that cannot run: why. Its rows are
+/// inserted as failed; the executor announces that like any failure and runs no
+/// engine.
+pub(crate) const REFUSED_PARAM: &str = "refused";
+
 /// Recorded on a backup that stopped as cancelled with no reason written yet.
 const CANCELLED_REASON: &str = "cancelled";
 
@@ -228,6 +233,9 @@ pub enum SpawnError {
         reason: String,
     },
 
+    #[error("Backup {backup_id} cannot run: {reason}")]
+    Refused { backup_id: i32, reason: String },
+
     #[error("Database error: {0}")]
     Database(#[from] sea_orm::DbErr),
 }
@@ -275,6 +283,33 @@ impl BackupExecutor {
             };
             self.try_finalize_failed(params.backup_id, &params.engine, &err.to_string())
                 .await?;
+            return Err(err);
+        }
+
+        // The trigger already knew this backup cannot run, and recorded it as
+        // failed with its rows. What is left is to tell the operator, and to
+        // close the schedule run if no other backup of it is live. The run is
+        // also closed by the schedule's next trigger, so that failing is only
+        // logged.
+        if let Some(reason) = params
+            .params
+            .get(REFUSED_PARAM)
+            .and_then(serde_json::Value::as_str)
+        {
+            let err = SpawnError::Refused {
+                backup_id: params.backup_id,
+                reason: reason.to_string(),
+            };
+            if let Err(error) =
+                mark_schedule_run_finished_if_done(self.inner.db.as_ref(), params.backup_id).await
+            {
+                error!(
+                    backup_id = params.backup_id,
+                    %error,
+                    "BackupExecutor: could not finish a refused backup's schedule run"
+                );
+            }
+            self.announce_failure(params.backup_id, &params.engine, reason);
             return Err(err);
         }
 
@@ -941,6 +976,9 @@ async fn run_with_retries(
 }
 
 #[cfg(test)]
+mod refused_tests;
+
+#[cfg(test)]
 pub(super) mod tests {
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
@@ -954,7 +992,9 @@ pub(super) mod tests {
 
     use super::*;
 
-    struct CapturingNotifier(tokio::sync::mpsc::UnboundedSender<BackupFailureContext>);
+    pub(super) struct CapturingNotifier(
+        pub(super) tokio::sync::mpsc::UnboundedSender<BackupFailureContext>,
+    );
     #[async_trait]
     impl BackupFailureNotifier for CapturingNotifier {
         async fn notify_failed(&self, context: BackupFailureContext) {
@@ -1459,7 +1499,7 @@ pub(super) mod tests {
             .expect("parent-only transition"));
     }
 
-    /// The counterpart: a key nothing in the product answers to really is a
+    /// The counterpart of a refused backup: a key nothing in the product answers to really is a
     /// bad request, and must still fail fast rather than wait forever.
     #[tokio::test]
     async fn an_unknown_engine_still_fails_the_backup() {

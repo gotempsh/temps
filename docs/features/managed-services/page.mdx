@@ -771,6 +771,101 @@ sudo ufw allow in on br-0123456789ab from 172.20.0.0/16 to 172.20.0.1 proto tcp 
 - Environment overrides are not available for clusters yet: the console shows
   the field read-only, and the API rejects `env` for a cluster.
 
+### Major versions of a cluster {{ anchor: true, id: 'cluster-major-version' }}
+
+The PostgreSQL major version of a cluster cannot be upgraded. The console shows
+**Major Version Upgrade…** as unavailable, and the API answers `409` (`400` when
+a new image is set with **Edit** or **Upgrade**). Nothing is stopped, backed up or
+changed. A cluster's backups do not help here either: they only restore into the
+same major version.
+
+To move to another major version, as an instance administrator:
+
+1. Create a new service on that version. A standalone service lets you pick it;
+   new clusters run PostgreSQL 18. Projects and environments with a
+   [login of their own](/docs/howto/set-up-managed-services#limit-database-access)
+   need PostgreSQL 16 or newer.
+2. For every project linked to the cluster, write down its database setting and
+   its variable aliases. Unlinking forgets them.
+3. Stop the apps, and keep them stopped until step 8. In these projects, and
+   without deploying by hand in the meantime:
+   - Write down **Deploy on push** of the project and of each environment, and
+     turn all of them off. An environment's own setting wins over the project's.
+   - Pause every [image source](/docs/howto/follow-an-image-in-a-registry#pause-or-stop).
+   - Where an environment uses **Scale to zero**, open the app so that it is
+     awake, then turn the setting off. Otherwise a visit can start it again.
+   - Let running deployments finish, then choose **Pause deployment** on the
+     current deployment of each environment.
+
+   Stop anything else that writes to the cluster too.
+4. Copy each database that `\l` lists, except the templates, to one of the same
+   name. Use the tools of the newer version, and the administrator login of each
+   service. For a database `app`:
+
+   ```bash
+   OLD=postgresql://USER:PASSWORD@CLUSTER_PRIMARY:PORT
+   NEW=postgresql://USER:PASSWORD@NEW_SERVICE:PORT
+
+   psql "$OLD/postgres" -c '\l'
+   createdb --maintenance-db="$NEW/postgres" app
+   pg_dump --format=custom --no-owner --no-acl --file=app.dump "$OLD/app"
+   pg_restore --no-owner --no-acl --exit-on-error --dbname="$NEW/app" app.dump
+   ```
+
+   Skip `createdb` for a database the new service already has: `postgres`, and
+   the one it was created with. No other command may end with an error. Logins,
+   grants and `ALTER DATABASE … SET` settings are not copied: add those you made
+   yourself again.
+5. Unlink each project from the cluster and link it to the new service with the
+   settings from step 2. Only clusters set `POSTGRES_PRIMARY_URL`: on a standalone
+   service, use `POSTGRES_URL` instead, in aliases too.
+6. Where a project uses a login of its own, turn that setting off, save, turn it
+   on and save again. Do the same for each environment that has its own. This
+   lets the login take over the copied databases.
+7. Check each project before you redeploy it:
+
+   ```bash
+   bunx @temps-sdk/cli projects preview-postgres-login --project my-app
+   ```
+
+   Every database must be `ready`, or `already_scoped` if the login owns
+   everything in it already. `new` means that no copy has that name, and
+   the app would start with an empty one. `blocked` comes with its reason, and
+   only stops a project or environment that uses its own login. PostgreSQL 15 has
+   no such logins and always answers `unsupported`: compare the names yourself.
+8. Redeploy every environment and check that the apps show their data. Then put
+   the settings from step 3 back as they were.
+
+Keep the cluster until then. To go back, repeat step 3, and then steps 5 to 8
+from the new service to the cluster. What was written to the new service in the
+meantime is not in the cluster.
+
+<Note>
+  Earlier releases accepted a major upgrade of a cluster, and its first step
+  could turn on WAL archiving, which clusters do not use. WAL that cannot be
+  archived stays on the disk and can fill it. If a major upgrade was ever
+  started on your cluster, connect to each data member as a superuser and run
+  this, which also shows a setting that only takes effect at the next restart:
+
+  ```sql
+  SELECT name, setting FROM pg_file_settings
+  WHERE name IN ('archive_command', 'archive_mode');
+  ```
+
+  Where an `archive_command` mentions `walg.env`, turn it off:
+
+  ```sql
+  ALTER SYSTEM SET archive_command = '/bin/true';
+  ALTER SYSTEM RESET archive_mode;
+  SELECT pg_reload_conf();
+  ```
+
+  From then on nothing waits to be archived, and archiving itself goes off at
+  the member's next restart. The setting is not replicated, so run it on every
+  member that shows it. You can then delete `/var/lib/postgresql/walg.env` in
+  that member's container. The cluster's own backups use neither.
+</Note>
+
 ---
 
 ## Security Best Practices {{ anchor: true, id: 'security-best-practices' }}

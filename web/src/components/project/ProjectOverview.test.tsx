@@ -104,6 +104,38 @@ test('Refresh also refetches the latest deployment the project page loads', asyn
   await waitFor(() => expect(lastDeploymentReads).toBe(2))
 })
 
+test('a project that was never live shows its first deployment first', async () => {
+  mockApi({
+    'GET /projects/7/deployments': () =>
+      jsonResponse({
+        total: 1,
+        deployments: [
+          {
+            id: 1,
+            project_id: 7,
+            environment_id: 3,
+            status: 'running',
+            created_at: '2026-01-01T00:00:00Z',
+            environment: { id: 3, domains: [], primary_extent: 'internet' },
+          },
+        ],
+      }),
+  })
+  const project = { id: 7, slug: 'example', name: 'Example' } as ProjectResponse
+  const view = render(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      <MemoryRouter>
+        <ProjectOverview project={project} />
+      </MemoryRouter>
+    </QueryClientProvider>
+  )
+  await view.findByRole('heading', { name: 'Deploying your app' })
+})
+
 test("the returning rate never divides the previous window's returning visitors by the moved window's visitors", async () => {
   const reads = { visitors: 0, returning_visitors: 0 }
   mockApi({

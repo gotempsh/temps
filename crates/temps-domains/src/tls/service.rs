@@ -442,6 +442,17 @@ impl TlsService {
         &self,
         renewal_threshold_days: i32,
     ) -> Result<RenewalReport, TlsError> {
+        let (report, _) = self.check(renewal_threshold_days, false).await?;
+        Ok(report)
+    }
+
+    /// The check, or with `only_lost_keys` the part of it for certificates that
+    /// cannot be served. Also returns whether replacing one of those failed.
+    async fn check(
+        &self,
+        renewal_threshold_days: i32,
+        only_lost_keys: bool,
+    ) -> Result<(RenewalReport, bool), TlsError> {
         // Read instance preferences once per cycle. A read failure must not silently
         // replace configured alert choices with defaults.
         let preferences = if let Some(db) = &self.db {
@@ -469,6 +480,7 @@ impl TlsService {
             manual_action_needed: Vec::new(),
         };
 
+        let mut lost_key_failed = false;
         let mut after_id = -1;
         loop {
             let batch = self
@@ -505,7 +517,10 @@ impl TlsService {
             } else {
                 std::collections::HashMap::new()
             };
-            for stored_cert in &batch {
+            let due = batch
+                .iter()
+                .filter(|cert| !only_lost_keys || cert.has_lost_its_key());
+            for stored_cert in due {
                 let mut cert = stored_cert.clone();
                 let policy = policies.get(&cert.id);
                 if let Some(policy) = policy.filter(|_| cert.verification_method != "manual") {
@@ -521,8 +536,8 @@ impl TlsService {
                 let now = Utc::now();
                 // One without its private key cannot be served, however long it
                 // is valid.
-                let has_no_key =
-                    cert.private_key_pem.is_empty() && !cert.certificate_pem.is_empty();
+                let has_no_key = cert.has_lost_its_key();
+                let failed_before = report.renewal_failed.len();
                 let (renew_due, alert_due) = certificate_policy_due(
                     cert.expiration_time,
                     now,
@@ -586,12 +601,12 @@ impl TlsService {
                         self.handle_dns01_notification(
                             &cert,
                             &mut report,
-                            alert_due,
+                            alert_due || has_no_key,
                             automatic_renewal_due,
                         )
                         .await;
                     }
-                    "manual" if alert_due => {
+                    "manual" if alert_due || has_no_key => {
                         // Manual-renewal notification: TlsCertExpiring (escalating to
                         // Critical inside 7 days), not TlsRenewalFailed. The certificate
                         // was not ACME-issued; the operator must renew it themselves.
@@ -605,13 +620,14 @@ impl TlsService {
                     "manual" => {}
                     _ => unreachable!("matched from a fixed set above"),
                 }
+                lost_key_failed |= has_no_key && report.renewal_failed.len() > failed_before;
             }
         }
 
         // Send summary notification
         self.send_renewal_summary(&report).await;
 
-        Ok(report)
+        Ok((report, lost_key_failed))
     }
 
     /// Get the ACME contact email from `letsencrypt.email` settings.
@@ -1092,7 +1108,7 @@ impl TlsService {
             container_id: None,
             service_id: None,
             alarm_type: AlarmType::TlsCertExpiring,
-            severity: if days_remaining <= 7 {
+            severity: if days_remaining <= 7 || cert.has_lost_its_key() {
                 AlarmSeverity::Critical
             } else if days_remaining <= 14 {
                 AlarmSeverity::Warning
@@ -1100,7 +1116,10 @@ impl TlsService {
                 AlarmSeverity::Info
             },
             title: format!("Action Required: Renew Certificate for {}", cert.domain),
-            message: format!(
+            message: if cert.has_lost_its_key() {
+                lost_key_message(cert, cert_type)
+            } else {
+                format!(
                 "Your {} for {} will expire in {} days.\n\nOpen Temps Dashboard → Domains → {} to check renewal status. {} Your current certificate remains active during renewal.",
                 cert_type,
                 cert.domain,
@@ -1111,7 +1130,8 @@ impl TlsService {
                     "manual" => "Upload a replacement certificate before expiry.",
                     _ => "Check the automatic renewal schedule and any failed attempts; renew now if needed.",
                 }
-            ),
+                )
+            },
             metadata: Some(serde_json::json!({
                 "domain": cert.domain,
                 "expires_at": cert.expiration_time.to_rfc3339(),
@@ -1282,28 +1302,13 @@ impl TlsService {
 
         info!("Starting certificate renewal scheduler");
 
-        // Run initial check on startup
-        match self.check_and_renew_certificates(30).await {
-            Ok(report) => {
-                for event in renewal_telemetry_events(&report) {
-                    telemetry.report(event);
-                }
-                if report.total_checked > 0 {
-                    info!(
-                        "Initial certificate check: {} checked, {} renewed, {} failed, {} manual",
-                        report.total_checked,
-                        report.auto_renewed.len(),
-                        report.renewal_failed.len(),
-                        report.manual_action_needed.len()
-                    );
-                }
-            }
-            Err(e) => {
-                error!("Initial certificate renewal check failed: {}", e);
-            }
-        }
-
+        let mut only_lost_keys = false;
+        let mut failures = 0;
         loop {
+            // Asked before the check: what is decided meanwhile is not missed.
+            let waits_for_key = self.waits_for_key().await;
+            let failed = self.checked(only_lost_keys, telemetry.as_ref()).await;
+            failures = if failed { failures + 1 } else { 0 };
             let now = chrono::Utc::now();
 
             // Calculate time until next 3:00 AM UTC
@@ -1326,27 +1331,19 @@ impl TlsService {
                 sleep_duration.num_hours()
             );
 
+            let retry = retry_lost_keys_after(failures);
             tokio::select! {
                 _ = time::sleep(time::Duration::from_secs(sleep_secs)) => {
                     info!("Running scheduled certificate renewal check");
-
-                    match self.check_and_renew_certificates(30).await {
-                        Ok(report) => {
-                            for event in renewal_telemetry_events(&report) {
-                                telemetry.report(event);
-                            }
-                            info!(
-                                "Certificate renewal check: {} checked, {} renewed, {} failed, {} manual",
-                                report.total_checked,
-                                report.auto_renewed.len(),
-                                report.renewal_failed.len(),
-                                report.manual_action_needed.len()
-                            );
-                        }
-                        Err(e) => {
-                            error!("Certificate renewal check failed: {}", e);
-                        }
-                    }
+                    only_lost_keys = false;
+                }
+                _ = time::sleep(retry.unwrap_or_default()), if retry.is_some() => {
+                    info!("Trying again to replace the certificates that cannot be served");
+                    only_lost_keys = true;
+                }
+                _ = self.encryption_key_recorded(), if waits_for_key => {
+                    info!("The encryption key is on record: replacing the certificates it does not open");
+                    only_lost_keys = true;
                 }
                 _ = cancellation_token.cancelled() => {
                     info!("Certificate renewal scheduler shutting down");
@@ -1355,6 +1352,89 @@ impl TlsService {
             }
         }
     }
+
+    /// One check of the scheduler. Returns whether a certificate that cannot be
+    /// served could not be replaced, so that it is worth to try again soon.
+    async fn checked(
+        &self,
+        only_lost_keys: bool,
+        telemetry: &dyn temps_core::telemetry::TelemetryReporter,
+    ) -> bool {
+        match self.check(30, only_lost_keys).await {
+            Ok((report, failed)) => {
+                for event in renewal_telemetry_events(&report) {
+                    telemetry.report(event);
+                }
+                info!(
+                    "Certificate renewal check: {} checked, {} renewed, {} failed, {} manual",
+                    report.total_checked,
+                    report.auto_renewed.len(),
+                    report.renewal_failed.len(),
+                    report.manual_action_needed.len()
+                );
+                failed
+            }
+            Err(e) => {
+                error!("Certificate renewal check failed: {}", e);
+                false
+            }
+        }
+    }
+
+    async fn waits_for_key(&self) -> bool {
+        self.repository.waits_for_key().await.unwrap_or_else(|e| {
+            error!(
+                "Could not read whether the encryption key is recorded: {}",
+                e
+            );
+            true
+        })
+    }
+
+    /// Waits until this server's encryption key is on record: then nothing opens a
+    /// private key any more that it does not. One small query a minute, and none
+    /// once a key is recorded.
+    async fn encryption_key_recorded(&self) {
+        loop {
+            tokio::time::sleep(KEY_INTERVAL).await;
+            if !self.waits_for_key().await {
+                return;
+            }
+        }
+    }
+}
+
+/// For a certificate that Temps cannot replace on its own.
+fn lost_key_message(cert: &Certificate, cert_type: &str) -> String {
+    format!(
+        "Your {} for {} cannot be served, so the domain is offline over HTTPS. Its private key \
+         was encrypted with another encryption key than this server's, and Temps cannot replace \
+         it on its own.\n\nOpen Temps Dashboard → Domains → {}. {}",
+        cert_type,
+        cert.domain,
+        cert.domain,
+        match cert.verification_method.as_str() {
+            "dns-01" =>
+                "Start renewal, publish the displayed TXT records, then verify and finalize.",
+            _ => "Upload the certificate and its private key again.",
+        }
+    )
+}
+
+const KEY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// When to try again to replace certificates that cannot be served, after
+/// `failures` checks in a row that could not. Their sites are offline, so not only
+/// the next night; but a certificate authority counts failed attempts (Let's
+/// Encrypt allows five an hour for a name), so after a few it is once a night.
+fn retry_lost_keys_after(failures: u32) -> Option<std::time::Duration> {
+    let minutes = match failures {
+        1 => 15,
+        2 => 60,
+        3 => 240,
+        _ => return None,
+    };
+    Some(std::time::Duration::from_secs(minutes * 60))
 }
 
 /// Anonymous telemetry for one automatic renewal pass: one
@@ -1498,6 +1578,91 @@ mod tests {
         };
         assert_eq!(renewals("key").await, 0);
         assert_eq!(renewals("").await, 1);
+    }
+
+    /// One Temps cannot replace on its own is reported at once: its site is offline.
+    #[tokio::test]
+    async fn a_certificate_nobody_can_serve_is_reported_when_temps_cannot_replace_it() {
+        for method in ["manual", "dns-01"] {
+            for (private_key_pem, expected) in [("key", 0), ("", 1)] {
+                let mut cert = expiring_cert("offline.example.test", method);
+                cert.expiration_time = Utc::now() + chrono::Duration::days(80);
+                cert.private_key_pem = private_key_pem.to_string();
+                let repo = Arc::new(MockCertificateRepository::new());
+                repo.save_certificate(cert.clone()).await.unwrap();
+                let report = TlsService::new(repo, Arc::new(MockCertificateProvider::new()))
+                    .unwrap()
+                    .check_and_renew_certificates(90)
+                    .await
+                    .unwrap();
+                assert_eq!(report.manual_action_needed.len(), expected, "{method}");
+                let message = lost_key_message(&cert, "certificate");
+                assert!(message.contains("offline over HTTPS"), "{message}");
+                assert!(!message.contains("remains active"), "{message}");
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct Attempts(std::sync::atomic::AtomicUsize);
+
+    impl temps_core::telemetry::TelemetryReporter for Attempts {
+        fn is_enabled(&self) -> bool {
+            true
+        }
+
+        fn report(&self, _event: temps_core::telemetry::TelemetryEvent) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Nobody waits for the next night while a site is offline: neither after a
+    /// failed attempt, nor for a decision about the encryption key.
+    #[tokio::test(start_paused = true)]
+    async fn a_certificate_nobody_can_serve_is_tried_again_soon() {
+        use std::sync::atomic::Ordering;
+        let repo = Arc::new(MockCertificateRepository::new());
+        repo.waits_for_key.store(true, Ordering::SeqCst);
+        // Without an address for the account each attempt fails.
+        let service =
+            TlsService::new(repo.clone(), Arc::new(MockCertificateProvider::new())).unwrap();
+        let attempts = Arc::new(Attempts::default());
+        let stop = tokio_util::sync::CancellationToken::new();
+        let scheduler = {
+            let (stop, attempts) = (stop.clone(), attempts.clone());
+            tokio::spawn(async move {
+                service
+                    .start_certificate_renewal_scheduler(stop, attempts)
+                    .await
+            })
+        };
+        let minutes =
+            |minutes: u64| tokio::time::sleep(std::time::Duration::from_secs(minutes * 60 + 1));
+        let count = || attempts.0.load(Ordering::SeqCst);
+        minutes(1).await;
+        assert_eq!(count(), 0, "it opens, as far as anybody knows");
+
+        // An administrator keeps the key, so this one is lost.
+        let mut cert = expiring_cert("offline.example.test", "http-01");
+        cert.expiration_time = Utc::now() + chrono::Duration::days(80);
+        cert.private_key_pem.clear();
+        repo.save_certificate(cert).await.unwrap();
+        repo.waits_for_key.store(false, Ordering::SeqCst);
+        minutes(2).await;
+        assert_eq!(count(), 1);
+        minutes(16).await;
+        assert_eq!(count(), 2);
+
+        stop.cancel();
+        scheduler.await.unwrap().unwrap();
+    }
+
+    /// An authority counts failed attempts.
+    #[test]
+    fn a_few_attempts_follow_a_failed_one() {
+        let minutes = |failures| retry_lost_keys_after(failures).map(|wait| wait.as_secs() / 60);
+        let waits: Vec<_> = (0..6).map(minutes).collect();
+        assert_eq!(waits, [None, Some(15), Some(60), Some(240), None, None]);
     }
 
     #[tokio::test]

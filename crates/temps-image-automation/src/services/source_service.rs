@@ -47,6 +47,7 @@ use crate::error::{
 use crate::image_ref::ImageRepository;
 use crate::policy::{Policy, PolicyKind};
 use crate::registry::ResolvedImage;
+use crate::services::history::{self, SourceHistory};
 
 /// Longest failure message stored on a source.
 const MAX_STORED_ERROR_CHARS: usize = 500;
@@ -84,7 +85,9 @@ pub struct ImageSourceConfig {
     pub tag_pattern: Option<String>,
     /// Seconds between scans; the default when `None`.
     pub interval_seconds: Option<i32>,
-    pub paused: bool,
+    /// `None` leaves a saved source paused or running as it is, and starts a
+    /// new one running.
+    pub paused: Option<bool>,
 }
 
 /// An environment's source, and whether it could have one.
@@ -95,6 +98,7 @@ pub struct ImageSourceStatus {
     /// saved before the project changed can exist alongside a reason; its
     /// scans fail with the same reason.
     pub unavailable_reason: Option<String>,
+    pub history: SourceHistory,
 }
 
 /// The row before and after a configuration write, for the audit entry.
@@ -168,6 +172,14 @@ impl ImageSourceService {
             .map_err(ImageAutomationError::database("load the image source"))
     }
 
+    /// What became of the deployments the source asked for.
+    pub async fn history(
+        &self,
+        source: &sources::Model,
+    ) -> Result<SourceHistory, ImageAutomationError> {
+        history::of_source(self.db.as_ref(), source).await
+    }
+
     /// The environment's source together with the reason it cannot have
     /// one, if any. What the console reads: it offers the form only where
     /// saving it would be accepted.
@@ -184,8 +196,13 @@ impl ImageSourceService {
             .one(self.db.as_ref())
             .await
             .map_err(ImageAutomationError::database("load the image source"))?;
+        let history = match &source {
+            Some(source) => self.history(source).await?,
+            None => SourceHistory::default(),
+        };
         Ok(ImageSourceStatus {
             source,
+            history,
             unavailable_reason: refuse_ineligible(&project, &environment)
                 .err()
                 .map(|refusal| refusal.to_string()),
@@ -282,7 +299,9 @@ impl ImageSourceService {
                     || current.tag != tag
                     || current.semver_range != semver_range
                     || current.tag_pattern != tag_pattern;
-                let resumed = current.paused && !config.paused;
+                let paused = config.paused.unwrap_or(current.paused);
+                let resumed = current.paused && !paused;
+                let pause_changed = current.paused != paused;
                 let shortened = interval_seconds < current.interval_seconds;
                 let moved_registry = current.registry_host != repository.registry_host;
                 let generation = current.generation.wrapping_add(1);
@@ -295,7 +314,12 @@ impl ImageSourceService {
                 model.semver_range = Set(semver_range);
                 model.tag_pattern = Set(tag_pattern);
                 model.interval_seconds = Set(interval_seconds);
-                model.paused = Set(config.paused);
+                model.paused = Set(paused);
+                if pause_changed {
+                    // Whoever pauses or resumes it does so by hand. A change
+                    // that leaves it paused leaves the reason too.
+                    model.pause_reason = Set(None);
+                }
                 model.generation = Set(generation);
                 model.configured_by = Set(configured_by);
                 if moved_registry {
@@ -346,7 +370,7 @@ impl ImageSourceService {
                     semver_range: Set(semver_range),
                     tag_pattern: Set(tag_pattern),
                     interval_seconds: Set(interval_seconds),
-                    paused: Set(config.paused),
+                    paused: Set(config.paused.unwrap_or(false)),
                     generation: Set(0),
                     // `next_scan_at` is left to its column default, `now()`.
                     consecutive_failures: Set(0),
@@ -732,6 +756,26 @@ RETURNING s.*
         Ok(())
     }
 
+    /// There is an image to deploy and `reason` it is not deployed now. The
+    /// attempt was given back before, so a later scan decides again; that
+    /// scan is soon even for a source that is read once a day.
+    pub(crate) async fn record_held(
+        &self,
+        source: &sources::Model,
+        reason: &str,
+    ) -> Result<bool, ImageAutomationError> {
+        let result = still_claimed(
+            sources::hold(sources::Entity::update_many(), reason),
+            source,
+        )
+        .exec(self.db.as_ref())
+        .await
+        .map_err(ImageAutomationError::database(
+            "store why the image is held back",
+        ))?;
+        Ok(result.rows_affected == 1)
+    }
+
     /// Undo [`Self::mark_attempted`] after the deployment could not be
     /// queued, so the next scan tries the digest again. Restores what the
     /// source held before, and only while the attempt is still this one.
@@ -822,6 +866,36 @@ RETURNING s.*
         Ok(result.rows_affected == 1)
     }
 
+    /// The source's attempt has no deployment yet and is not `after` old:
+    /// scan again when it is, if the next scan is later than that. Never
+    /// before the registry's own wait has passed.
+    pub(crate) async fn scan_when_lost(
+        &self,
+        source: &sources::Model,
+        after: Duration,
+    ) -> Result<(), ImageAutomationError> {
+        let seconds = i64::try_from(after.as_secs()).unwrap_or(i64::MAX / 2);
+        still_claimed(
+            sources::Entity::update_many().col_expr(
+                sources::Column::NextScanAt,
+                Expr::cust_with_values(
+                    "LEAST(next_scan_at, GREATEST(last_attempted_at + $1 * interval '1 second', \
+                     registry_wait_until))",
+                    [seconds],
+                ),
+            ),
+            source,
+        )
+        .filter(sources::Column::LastAttemptSettledAt.is_null())
+        .filter(sources::Column::LastAttemptResentAt.is_null())
+        .exec(self.db.as_ref())
+        .await
+        .map_err(ImageAutomationError::database(
+            "schedule the scan that sends a lost request again",
+        ))?;
+        Ok(())
+    }
+
     /// Give back the chance [`Self::claim_resend`] took, after the second
     /// send could not be queued either.
     pub(crate) async fn release_resend(
@@ -845,15 +919,16 @@ RETURNING s.*
         Ok(())
     }
 
-    /// Store a failed scan and when to try again. Returns whether it was
-    /// stored: `false` when the scan no longer holds its claim, so a slow
-    /// scan's failure never replaces what a newer scan found.
+    /// Store a failed scan and when to try again. Returns how many
+    /// scans in a row have failed now, or `None` when nothing was stored: the
+    /// scan no longer holds its claim, so a slow scan's failure never
+    /// replaces what a newer scan found.
     pub(crate) async fn record_failure(
         &self,
         source: &sources::Model,
         message: &str,
         retry_in: Duration,
-    ) -> Result<bool, ImageAutomationError> {
+    ) -> Result<Option<i32>, ImageAutomationError> {
         let now = chrono::Utc::now();
         let message: String = message
             .chars()
@@ -875,10 +950,13 @@ RETURNING s.*
                 .col_expr(sources::Column::NextScanAt, after_wait(retry_in)),
             source,
         )
-        .exec(self.db.as_ref())
+        .exec_with_returning(self.db.as_ref())
         .await
         .map_err(ImageAutomationError::database("store the scan failure"))?;
-        Ok(result.rows_affected == 1)
+        Ok(result
+            .into_iter()
+            .next()
+            .map(|source| source.consecutive_failures))
     }
 
     /// A registry asked the scan of `source` to wait: no source on that host
@@ -1026,6 +1104,31 @@ WHERE environment.id = $1
         })
     }
 
+    /// Why the image must not be deployed to the environment now, if so
+    /// ([`sources::deployment_hold`]).
+    pub(crate) async fn deployment_hold(
+        &self,
+        source: &sources::Model,
+    ) -> Result<Option<String>, ImageAutomationError> {
+        sources::deployment_hold(self.db.as_ref(), source)
+            .await
+            .map_err(ImageAutomationError::database(
+                "look for work in progress in the environment",
+            ))
+    }
+
+    /// The names of the source's project and environment.
+    pub(crate) async fn names(
+        &self,
+        source: &sources::Model,
+    ) -> Result<(String, String), ImageAutomationError> {
+        let project = self.project(source.project_id).await?;
+        let environment = self
+            .environment(source.project_id, source.environment_id)
+            .await?;
+        Ok((project.name, environment.name))
+    }
+
     /// Refuse to deploy `image` to a protected environment while second-person
     /// approvals are on (ADR-136), as a push to a branch is never deployed
     /// there: nobody is behind a scan who could ask for an approval, and one
@@ -1062,13 +1165,14 @@ WHERE environment.id = $1
         Ok(())
     }
 
-    /// Refuse to ask for the deployment of `image` when it may not run in this
-    /// environment, to say why on the source. The deployment itself is asked
-    /// about again when it starts.
+    /// Refuse to ask for the deployment of `image`, which `tag` names now, when
+    /// it may not run in this environment, to say why on the source. The
+    /// deployment itself is asked about again when it starts.
     pub(crate) async fn refuse_disallowed(
         &self,
         source: &sources::Model,
         image: &str,
+        tag: &str,
     ) -> Result<(), ImageAutomationError> {
         let scope = temps_core::WorkloadSourceScope {
             project_id: Some(source.project_id),
@@ -1078,8 +1182,18 @@ WHERE environment.id = $1
             reference: image.to_string(),
             role: temps_core::ImageRole::Application,
         };
-        self.workload_sources
-            .check(scope, &[requested])
+        let repository = ImageRepository::from_parts(&source.registry_host, &source.repository);
+        let followed = temps_core::FollowedImage {
+            reference: image.to_string(),
+            follows: format!("{}:{tag}", repository.name()),
+        };
+        let answer = async {
+            self.workload_sources.check(scope, &[requested]).await?;
+            self.workload_sources
+                .check_followed_image(scope, &followed)
+                .await
+        };
+        answer
             .await
             .map_err(|refusal| ImageAutomationError::SourceRefused {
                 project_id: source.project_id,

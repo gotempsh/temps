@@ -619,7 +619,8 @@ async fn a_request_is_held_to_the_registry_where_it_leaves() {
     let origin = Origin::Fixed(Url::parse(&registry.uri()).expect("mock registry URL"));
     let repository = repository();
     let access = with_credentials();
-    let mut session = Session::open(&origin, &repository, &access)
+    let tokens = TokenCache::default();
+    let mut session = Session::open(&origin, &tokens, &repository, &access)
         .await
         .expect("session");
 
@@ -1141,4 +1142,174 @@ async fn a_relative_next_link_is_resolved_against_its_page() {
         .expect("the second page is found")
         .expect("a tag");
     assert_eq!(resolved.tag, "1.10.0");
+}
+
+/// Two scans of a repository exchange one token; one the registry stopped
+/// accepting is replaced within the same scan.
+#[tokio::test]
+async fn a_token_is_reused_until_the_registry_refuses_it() {
+    let server = MockServer::start().await;
+    let accepted = Mock::given(method("HEAD"))
+        .and(bearer_token("first"))
+        .respond_with(ResponseTemplate::new(200).insert_header("docker-content-digest", DIGEST_A))
+        .mount_as_scoped(&server)
+        .await;
+    let first_token = Mock::given(method("GET"))
+        .and(path("/token"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"token": "first", "expires_in": 300})),
+        )
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    Mock::given(method("HEAD"))
+        .and(bearer_token("second"))
+        .respond_with(ResponseTemplate::new(200).insert_header("docker-content-digest", DIGEST_B))
+        .mount(&server)
+        .await;
+    Mock::given(method("HEAD"))
+        .respond_with(bearer_challenge(&server))
+        .mount(&server)
+        .await;
+
+    let registry = HttpImageRegistry::for_test_server(&server.uri());
+    let digest = || async {
+        registry
+            .resolve(&repository(), &with_credentials(), &follow("latest"))
+            .await
+            .expect("resolves")
+            .expect("a tag")
+            .digest
+    };
+    assert_eq!(digest().await, DIGEST_A);
+    assert_eq!(digest().await, DIGEST_A);
+
+    // The first token is revoked.
+    drop(accepted);
+    drop(first_token);
+    Mock::given(method("GET"))
+        .and(path("/token"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"token": "second", "expires_in": 300})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert_eq!(digest().await, DIGEST_B);
+    assert_eq!(digest().await, DIGEST_B);
+}
+
+/// A registry may answer a token it no longer accepts with 403 as well. The
+/// scan that reused it asks for another one, as it would have without the
+/// cache, instead of failing.
+#[tokio::test]
+async fn a_reused_token_that_is_forbidden_is_replaced_in_the_same_scan() {
+    let server = MockServer::start().await;
+    let accepted = Mock::given(method("HEAD"))
+        .and(bearer_token("token"))
+        .respond_with(ResponseTemplate::new(200).insert_header("docker-content-digest", DIGEST_A))
+        .up_to_n_times(1)
+        .mount_as_scoped(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/token"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"token": "token", "expires_in": 300})),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+    let registry = HttpImageRegistry::for_test_server(&server.uri());
+    let digest = || async {
+        registry
+            .resolve(&repository(), &with_credentials(), &follow("latest"))
+            .await
+            .expect("resolves")
+            .expect("a tag")
+            .digest
+    };
+    Mock::given(method("HEAD"))
+        .and(bearer_token("token"))
+        .respond_with(ResponseTemplate::new(403))
+        .up_to_n_times(1)
+        .with_priority(6)
+        .mount(&server)
+        .await;
+    Mock::given(method("HEAD"))
+        .and(bearer_token("token"))
+        .respond_with(ResponseTemplate::new(200).insert_header("docker-content-digest", DIGEST_B))
+        .with_priority(7)
+        .mount(&server)
+        .await;
+    Mock::given(method("HEAD"))
+        .respond_with(bearer_challenge(&server))
+        .with_priority(8)
+        .mount(&server)
+        .await;
+
+    assert_eq!(digest().await, DIGEST_A);
+    drop(accepted);
+    assert_eq!(digest().await, DIGEST_B);
+}
+
+#[test]
+fn retry_after_is_seconds_or_a_date() {
+    let wait = |value: &str| {
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, value.parse().unwrap());
+        retry_after_seconds(&headers)
+    };
+    assert_eq!(wait("120"), Some(120));
+
+    let in_ten_minutes = chrono::Utc::now() + chrono::Duration::minutes(10);
+    let seconds = wait(
+        &in_ten_minutes
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string(),
+    )
+    .expect("a date");
+    assert!((590..=600).contains(&seconds), "{seconds}");
+
+    assert_eq!(wait("Wed, 21 Oct 2015 07:28:00 GMT"), None, "in the past");
+    assert_eq!(wait("soon"), None);
+}
+
+/// A token issued before access was granted does not outlive the refusal:
+/// the next scan asks for another one.
+#[tokio::test]
+async fn a_token_the_registry_forbids_is_not_kept() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/token"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"token": "early", "expires_in": 300})),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("HEAD"))
+        .and(bearer_token("early"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&server)
+        .await;
+    Mock::given(method("HEAD"))
+        .respond_with(bearer_challenge(&server))
+        .mount(&server)
+        .await;
+
+    let registry = HttpImageRegistry::for_test_server(&server.uri());
+    for _ in 0..2 {
+        let error = registry
+            .resolve(&repository(), &with_credentials(), &follow("latest"))
+            .await
+            .expect_err("forbidden");
+        assert!(
+            matches!(error, RegistryError::Unauthorized { .. }),
+            "{error:?}"
+        );
+    }
 }

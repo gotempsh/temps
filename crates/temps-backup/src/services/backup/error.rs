@@ -69,6 +69,18 @@ pub enum BackupError {
     #[error("Notification error: {0}")]
     NotificationError(String),
 
+    /// The inline service backup was asked for a cluster, whose backups only
+    /// the cluster engine takes. Refused before anything is recorded.
+    #[error(
+        "Service '{service_name}' (id {service_id}) is a cluster, which cannot be backed up as \
+         part of another operation. Nothing was backed up; run a backup from the service's page \
+         or on a schedule"
+    )]
+    ClusterBackupUnsupported {
+        service_id: i32,
+        service_name: String,
+    },
+
     /// A backup job for the same engine + target is already in flight.
     ///
     /// Returned by `run_schedule_now` when the runner's concurrency guard fires.
@@ -145,6 +157,17 @@ pub enum BackupError {
         service_name: String,
         endpoint: String,
         reason: String,
+    },
+
+    /// The worker the service runs on turned down a check in its container:
+    /// its host policy denies it, or its agent is too old to have it. Nothing
+    /// was run.
+    #[error("Cannot check service {service_id} on its worker node: {source}")]
+    ServiceOperationRefused {
+        service_id: i32,
+        /// Boxed: this enum's `Err` is returned from nearly every method.
+        #[source]
+        source: Box<temps_providers::ExternalServiceError>,
     },
 
     /// A command could not be started in a managed service's container: the

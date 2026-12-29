@@ -24,6 +24,7 @@ impl ApiAddressSource for FakeUrl {
 struct FakeVantage {
     answer: Mutex<ContainerConnect>,
     tried: Mutex<Vec<Vec<SocketAddr>>>,
+    docker_host: Mutex<Option<IpAddr>>,
 }
 
 impl FakeVantage {
@@ -41,6 +42,10 @@ impl ContainerVantage for FakeVantage {
             | ContainerConnect::Failed { container, .. }
             | ContainerConnect::Unverified { container, .. } => Some(container.clone()),
         }
+    }
+
+    async fn docker_host(&self) -> Option<IpAddr> {
+        *self.docker_host.lock().unwrap()
     }
 
     async fn connect(&self, targets: &[SocketAddr], _timeout: Duration) -> ContainerConnect {
@@ -78,6 +83,7 @@ impl ReachAlarm for FakeAlarm {
         detail: serde_json::Value,
     ) -> Result<(), AlarmError> {
         let api_url = detail["api_url"].as_str().map(str::to_string);
+        let error = detail["error"].as_str().map(str::to_string);
         let id = {
             let mut raised = self.raised.lock().unwrap();
             raised.push((cause.to_string(), message, detail));
@@ -87,6 +93,7 @@ impl ReachAlarm for FakeAlarm {
             id,
             cause: Some(cause.to_string()),
             api_url,
+            error,
             fired_at: Utc::now(),
         });
         Ok(())
@@ -129,6 +136,7 @@ fn fixture(base: &str, configured: bool, answer: ContainerConnect) -> Fixture {
     let vantage = Arc::new(FakeVantage {
         answer: Mutex::new(answer),
         tried: Mutex::new(Vec::new()),
+        docker_host: Mutex::new(Some("172.17.0.1".parse().unwrap())),
     });
     let lookup = Arc::new(FakeLookup(Mutex::new(Ok(vec![target()]))));
     let alarm = Arc::new(FakeAlarm::default());
@@ -447,6 +455,70 @@ async fn a_name_that_does_not_resolve_counts_as_a_failed_connection() {
         raised[0].2["error"],
         "temps.example.com does not resolve: no such host"
     );
+}
+
+/// What a new instance gives its apps until an external URL is set.
+const DOCKER_HOST: &str = "http://host.docker.internal:3000";
+
+#[tokio::test]
+async fn the_name_docker_gives_containers_is_tried_where_they_find_it() {
+    let f = fixture(DOCKER_HOST, true, running("shop-1"));
+    // This machine does not know the name, and is not asked.
+    *f.lookup.0.lock().unwrap() = Err("no such host".to_string());
+
+    assert!(!f.reach.check_once().await);
+    assert_eq!(
+        *f.vantage.tried.lock().unwrap(),
+        vec![vec!["172.17.0.1:3000".parse::<SocketAddr>().unwrap()]]
+    );
+    let status = f.reach.status().await.unwrap();
+    assert_eq!(status.state, ControlPlaneReachState::Reachable);
+
+    // A refused connection to it still counts.
+    f.vantage.set(refused("shop-1"));
+    assert!(f.reach.check_once().await);
+    assert!(f.reach.check_once().await);
+    assert_eq!(f.alarm.raised.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_address_docker_does_not_tell_is_unknown_not_an_alarm() {
+    let f = fixture(DOCKER_HOST, true, running("shop-1"));
+    *f.lookup.0.lock().unwrap() = Err("no such host".to_string());
+    *f.vantage.docker_host.lock().unwrap() = None;
+
+    for _ in 0..3 {
+        assert!(!f.reach.check_once().await);
+    }
+    assert!(f.alarm.raised.lock().unwrap().is_empty());
+    let status = f.reach.status().await.unwrap();
+    assert_eq!(status.state, ControlPlaneReachState::Unknown);
+}
+
+#[tokio::test]
+async fn an_alarm_raised_because_this_machine_does_not_know_the_name_is_withdrawn() {
+    let unverified = || ContainerConnect::Unverified {
+        container: "shop-1".to_string(),
+        reason: "not Linux".to_string(),
+    };
+    let alarm = |error: &str| OpenReachAlarm {
+        id: 1,
+        cause: Some(CAUSE_CONNECTION.to_string()),
+        api_url: Some(format!("{DOCKER_HOST}/api")),
+        error: Some(error.to_string()),
+        fired_at: Utc::now(),
+    };
+    let f = fixture(DOCKER_HOST, true, unverified());
+    *f.alarm.open.lock().unwrap() =
+        Some(alarm("host.docker.internal does not resolve: no such host"));
+    f.reach.check_once().await;
+    assert_eq!(*f.alarm.cleared.lock().unwrap(), 1);
+
+    // One about a connection that was really refused stays.
+    let f = fixture(DOCKER_HOST, true, unverified());
+    *f.alarm.open.lock().unwrap() = Some(alarm("172.17.0.1:3000: connection refused"));
+    f.reach.check_once().await;
+    assert_eq!(*f.alarm.cleared.lock().unwrap(), 0);
 }
 
 #[tokio::test]

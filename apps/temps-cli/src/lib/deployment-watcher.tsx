@@ -10,7 +10,9 @@ import { isRefusedStatus } from './refused-status.js'
 import { EXIT_FAILURE, EXIT_OUTCOME_UNKNOWN, markFailed } from '../utils/exit-status.js'
 import {
   primaryEnvironmentUrl,
+  primaryExtentNote,
   reachabilityWarningLines,
+  type ReachExtent,
   type ReachabilityWarning,
 } from './reachability-warning.js'
 import {
@@ -25,6 +27,8 @@ interface DeploymentEnvironment {
   domains: string[]
   /** The environment's primary address (ADR 068 D4), as a URL. */
   primary_url?: string | null
+  /** Who can open the primary address, as far as the server checked. */
+  primary_extent?: ReachExtent | null
   /** Why nobody can reach the environment yet, when the server knows. */
   no_address_reason?: string | null
   /** Public Docker Compose service URLs, one per public port. */
@@ -583,6 +587,15 @@ export function DeploymentWatcher({
                     <Text>Domain: </Text>
                     <Text color="cyan" bold>
                       {primaryEnvironmentUrl(deployment.environment)}
+                    </Text>
+                  </Box>
+                )}
+              {!plugin &&
+                deployment?.environment &&
+                primaryExtentNote(deployment.environment, webUrl) && (
+                  <Box marginLeft={3}>
+                    <Text color="gray">
+                      {primaryExtentNote(deployment.environment, webUrl)}
                     </Text>
                   </Box>
                 )}

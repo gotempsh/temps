@@ -37,89 +37,194 @@
 //! or, for a worker's PostgreSQL, ask its node's agent.
 //! [`resolve_engine_key_on_this_host`] opens the local daemon only for a
 //! local probe, so a server without one (`--profile control-plane`) still
-//! resolves every worker service.
+//! resolves every worker service. [`resolve_engine_key_for_request`] is what a
+//! manual run and its preflight call: it also asks the worker of a Redis or a
+//! MongoDB, so a refusal answers the request.
 
 use async_trait::async_trait;
+use std::time::Duration;
+use temps_core::retry::RetryConfig;
+use temps_providers::remote_service_client::BackupTools;
+use temps_providers::{ExternalServiceError, ExternalServiceManager, MARIADB_PITR_TOOLS_PROBE};
 use thiserror::Error;
 
 /// Asks a worker node whether a tool exists in one of its containers.
+///
+/// `Ok(false)` only when the check ran and found the tool missing. `Err` when
+/// there is no answer: the node turned the check down (its host policy denies
+/// it, its agent is too old to have it), was busy, or could not be reached.
+/// The caller must then not pick the lesser backup a missing tool would mean.
 #[async_trait]
 pub trait WorkerToolProbe: Send + Sync {
     /// Whether `wal-g` runs in `container_name` on worker `node_id`: the
-    /// check [`container_has_walg`] runs on this host. `false` on any error,
-    /// like that one.
-    async fn worker_has_walg(&self, node_id: i32, container_name: &str) -> bool;
+    /// check [`container_has_walg`] runs on this host.
+    async fn worker_has_walg(
+        &self,
+        node_id: i32,
+        container_name: &str,
+    ) -> Result<bool, ExternalServiceError>;
 
     /// Whether every MariaDB physical-backup and PITR tool resolves in
     /// `container_name` on worker `node_id`: the check
     /// [`container_has_mariadb_pitr_tools`] runs on this host, the same
-    /// [`MARIADB_PITR_TOOLS_PROBE`]. `false` on any error, like that one.
-    async fn worker_has_mariadb_pitr_tools(&self, node_id: i32, container_name: &str) -> bool;
+    /// [`MARIADB_PITR_TOOLS_PROBE`].
+    async fn worker_has_mariadb_pitr_tools(
+        &self,
+        node_id: i32,
+        container_name: &str,
+    ) -> Result<bool, ExternalServiceError>;
 }
 
-/// How long the agent's WAL-G check may take, as the local one.
-const WORKER_WALG_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long the agent's tool check may take, as the local one.
+const WORKER_TOOL_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A check that got no answer is asked again: a dropped connection or a full
+/// exec slot passes, and the run fails without an answer. Three tries, so an
+/// agent that never answers holds a caller for 18 s at most.
+fn worker_probe_retry() -> RetryConfig {
+    RetryConfig::new(3)
+}
 
 #[async_trait]
-impl WorkerToolProbe for temps_providers::ExternalServiceManager {
-    async fn worker_has_mariadb_pitr_tools(&self, node_id: i32, container_name: &str) -> bool {
-        let probe = self.exec_in_worker_service(
-            node_id,
-            container_name,
-            vec![
-                "sh".to_string(),
-                "-c".to_string(),
-                MARIADB_PITR_TOOLS_PROBE.to_string(),
-            ],
-        );
-        match tokio::time::timeout(WORKER_WALG_PROBE_TIMEOUT, probe).await {
-            Ok(Ok(exit_code)) => exit_code == 0,
-            Ok(Err(error)) => {
-                tracing::warn!(
-                    node_id,
-                    container = container_name,
-                    %error,
-                    "Could not ask the node's agent whether the MariaDB backup tools are installed"
-                );
-                false
-            }
-            Err(_) => {
-                tracing::warn!(
-                    node_id,
-                    container = container_name,
-                    "The node's agent did not answer whether the MariaDB backup tools are \
-                     installed in time"
-                );
-                false
-            }
-        }
+impl WorkerToolProbe for ExternalServiceManager {
+    async fn worker_has_mariadb_pitr_tools(
+        &self,
+        node_id: i32,
+        container_name: &str,
+    ) -> Result<bool, ExternalServiceError> {
+        worker_probe_answer(node_id, &worker_probe_retry(), || {
+            self.worker_has_backup_tools(node_id, container_name, BackupTools::MariadbPitr)
+        })
+        .await
     }
 
-    async fn worker_has_walg(&self, node_id: i32, container_name: &str) -> bool {
-        let probe = self.exec_in_worker_service(
-            node_id,
-            container_name,
-            vec!["which".to_string(), "wal-g".to_string()],
-        );
-        match tokio::time::timeout(WORKER_WALG_PROBE_TIMEOUT, probe).await {
-            Ok(Ok(exit_code)) => exit_code == 0,
-            Ok(Err(error)) => {
-                tracing::warn!(
-                    node_id,
-                    container = container_name,
-                    %error,
-                    "Could not ask the node's agent whether WAL-G is installed"
-                );
-                false
-            }
-            Err(_) => {
-                tracing::warn!(
-                    node_id,
-                    container = container_name,
-                    "The node's agent did not answer whether WAL-G is installed in time"
-                );
-                false
-            }
+    async fn worker_has_walg(
+        &self,
+        node_id: i32,
+        container_name: &str,
+    ) -> Result<bool, ExternalServiceError> {
+        worker_probe_answer(node_id, &worker_probe_retry(), || {
+            self.worker_has_backup_tools(node_id, container_name, BackupTools::WalG)
+        })
+        .await
+    }
+}
+
+/// A run that stops because its worker gave no answer to the tool check: a
+/// lesser backup is not taken in its place. The executor tries again unless
+/// the worker refused or rejected the check, which no retry changes.
+pub(super) fn tool_check_failed(
+    service: &temps_entities::external_services::Model,
+    error: &ExternalServiceError,
+) -> crate::execution::BackupError {
+    let reason = format!(
+        "Could not check the backup tools of {} service {} ('{}') on its worker node, so no \
+         backup was taken: {}",
+        service.service_type,
+        service.id,
+        service.name,
+        recorded_reason(service.id, error)
+    );
+    if error.answered_without_running() {
+        crate::execution::BackupError::PermanentFailure { reason }
+    } else {
+        crate::execution::BackupError::Failed { reason }
+    }
+}
+
+/// What a failed backup records of a tool check without an answer: a refusal
+/// as it is, why the agent rejected the request, and of anything else only that
+/// there was no answer. The error's own message can name the agent's address,
+/// and the reason is also sent in notifications, so that goes to the server log.
+fn recorded_reason(service_id: i32, error: &ExternalServiceError) -> String {
+    if error.refused_service_operation() {
+        return error.to_string();
+    }
+    tracing::warn!(service_id, %error, "A worker gave no answer to the backup tool check");
+    rejected_check(error).unwrap_or_else(|| {
+        "the node gave no answer. Check that the node and the service are running; the server log \
+         has the details"
+            .to_string()
+    })
+}
+
+/// Why a worker's agent rejected the tool check, and what to look at: asking
+/// again gets the same answer. `None` for any other error. The agent's own
+/// words are left out: they can name its address.
+pub(crate) fn rejected_check(error: &ExternalServiceError) -> Option<String> {
+    let ExternalServiceError::ServiceOperationRejected { node, status, .. } = error else {
+        return None;
+    };
+    Some(match status {
+        401 => format!(
+            "the agent of node '{node}' did not accept this server's token (HTTP 401). A retry \
+             gets the same answer: check that the node is still joined to this server"
+        ),
+        404 => format!(
+            "node '{node}' has no container of the service (HTTP 404). A retry gets the same \
+             answer: check that the service still runs there"
+        ),
+        status => format!(
+            "the agent of node '{node}' rejected the check (HTTP {status}). A retry gets the same \
+             answer; the server log has the details"
+        ),
+    })
+}
+
+/// Ask a worker for its tool check, again after a failure that can pass: see
+/// [`WorkerToolProbe`].
+async fn worker_probe_answer<Probe, Answer>(
+    node_id: i32,
+    retry: &RetryConfig,
+    probe: Probe,
+) -> Result<bool, ExternalServiceError>
+where
+    Probe: Fn() -> Answer,
+    Answer: std::future::Future<Output = Result<bool, ExternalServiceError>>,
+{
+    retry
+        .retry_if(
+            || async {
+                tokio::time::timeout(WORKER_TOOL_PROBE_TIMEOUT, probe())
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(ExternalServiceError::AgentUnanswered {
+                            node: node_id.to_string(),
+                            route: "the backup tool check".to_string(),
+                            detail: format!(
+                                "no answer within {}s",
+                                WORKER_TOOL_PROBE_TIMEOUT.as_secs()
+                            ),
+                        })
+                    })
+            },
+            // Neither a refusal, a request the agent rejects nor a node that
+            // stopped sending heartbeats changes within seconds.
+            |error| {
+                !error.answered_without_running()
+                    && !matches!(error, ExternalServiceError::ServiceNodeLost { .. })
+            },
+        )
+        .await
+}
+
+impl ResolveEngineError {
+    /// The reason a scheduled backup is recorded as failed with: see
+    /// [`recorded_reason`]. Every other variant is its own message.
+    pub(crate) fn recorded_reason(&self) -> String {
+        match self {
+            Self::WorkerCheckFailed {
+                service_id,
+                service_type,
+                node_id,
+                source,
+                ..
+            } => format!(
+                "Could not check the backup tools of {service_type} service {service_id} on \
+                 worker node {node_id}, so no backup was taken: {}",
+                recorded_reason(*service_id, source)
+            ),
+            other => other.to_string(),
         }
     }
 }
@@ -153,6 +258,25 @@ pub enum ResolveEngineError {
         service_id: i32,
         service_type: String,
         reason: String,
+    },
+
+    /// The worker the service runs on gave no answer to the check for backup
+    /// tools in its container: it refused, was busy or could not be reached.
+    /// Falling back to a logical dump would end WAL
+    /// archiving and point-in-time recovery without anyone being told.
+    #[error(
+        "Choosing the backup engine of {service_type} service {service_id} needs a check in its \
+         container on worker node {node_id}, which gave no answer: {source}"
+    )]
+    WorkerCheckFailed {
+        service_id: i32,
+        service_type: String,
+        node_id: i32,
+        /// The engine the check decides for or against, which a scheduled
+        /// backup that cannot run is recorded under.
+        engine: &'static str,
+        #[source]
+        source: Box<ExternalServiceError>,
     },
 }
 
@@ -226,10 +350,10 @@ pub async fn resolve_engine_key_on_this_host(
     match engine_choice(service)? {
         EngineChoice::Known(key) => return Ok(key),
         EngineChoice::ProbeWorkerPostgres { node_id } => {
-            return Ok(worker_postgres_engine(service, node_id, workers).await)
+            return worker_postgres_engine(service, node_id, workers).await
         }
         EngineChoice::ProbeWorkerMariadb { node_id } => {
-            return Ok(worker_mariadb_engine(service, node_id, workers).await)
+            return worker_mariadb_engine(service, node_id, workers).await
         }
         EngineChoice::ProbePostgres | EngineChoice::ProbeMariadb => {}
     }
@@ -243,21 +367,55 @@ pub async fn resolve_engine_key_on_this_host(
     resolve_engine_key(service, &docker, workers).await
 }
 
+/// [`resolve_engine_key_on_this_host`] for a backup someone asks for now. The
+/// Redis and MongoDB engines check their worker for WAL-G once they run, so a
+/// worker that turns the check down would fail a backup already accepted. It is
+/// asked here first, and what it says is the answer to the request. The engine
+/// still checks for itself: the worker can change in between.
+pub async fn resolve_engine_key_for_request(
+    service: &temps_entities::external_services::Model,
+    workers: &dyn WorkerToolProbe,
+) -> Result<&'static str, ResolveEngineError> {
+    let engine = resolve_engine_key_on_this_host(service, workers).await?;
+    if matches!(engine, "redis" | "mongodb") {
+        if let Some(node_id) = super::workload_job::worker_node(service) {
+            workers
+                .worker_has_walg(node_id, &service_container_name(service))
+                .await
+                .map_err(|source| ResolveEngineError::WorkerCheckFailed {
+                    service_id: service.id,
+                    service_type: service.service_type.clone(),
+                    node_id,
+                    engine,
+                    source: Box::new(source),
+                })?;
+        }
+    }
+    Ok(engine)
+}
+
 /// The engine of a standalone PostgreSQL on a worker: WAL-G as on the
 /// control plane when its image has it, else the node's dump job.
 async fn worker_postgres_engine(
     service: &temps_entities::external_services::Model,
     node_id: i32,
     workers: &dyn WorkerToolProbe,
-) -> &'static str {
-    if workers
+) -> Result<&'static str, ResolveEngineError> {
+    let installed = workers
         .worker_has_walg(node_id, &service_container_name(service))
         .await
-    {
+        .map_err(|source| ResolveEngineError::WorkerCheckFailed {
+            service_id: service.id,
+            service_type: service.service_type.clone(),
+            node_id,
+            engine: super::postgres_walg::ENGINE_KEY,
+            source: Box::new(source),
+        })?;
+    Ok(if installed {
         super::postgres_walg::ENGINE_KEY
     } else {
         super::workload_job::ENGINE_KEY
-    }
+    })
 }
 
 /// The engine of a standalone MariaDB on a worker: the one the control
@@ -266,15 +424,22 @@ async fn worker_mariadb_engine(
     service: &temps_entities::external_services::Model,
     node_id: i32,
     workers: &dyn WorkerToolProbe,
-) -> &'static str {
-    if workers
+) -> Result<&'static str, ResolveEngineError> {
+    let installed = workers
         .worker_has_mariadb_pitr_tools(node_id, &service_container_name(service))
         .await
-    {
+        .map_err(|source| ResolveEngineError::WorkerCheckFailed {
+            service_id: service.id,
+            service_type: service.service_type.clone(),
+            node_id,
+            engine: super::mariadb_physical::ENGINE_KEY,
+            source: Box::new(source),
+        })?;
+    Ok(if installed {
         super::mariadb_physical::ENGINE_KEY
     } else {
         super::mariadb_dump::ENGINE_KEY
-    }
+    })
 }
 
 /// Resolve the engine key for a given external service.
@@ -293,10 +458,10 @@ pub async fn resolve_engine_key(
     match engine_choice(service)? {
         EngineChoice::Known(key) => Ok(key),
         EngineChoice::ProbeWorkerPostgres { node_id } => {
-            Ok(worker_postgres_engine(service, node_id, workers).await)
+            worker_postgres_engine(service, node_id, workers).await
         }
         EngineChoice::ProbeWorkerMariadb { node_id } => {
-            Ok(worker_mariadb_engine(service, node_id, workers).await)
+            worker_mariadb_engine(service, node_id, workers).await
         }
         // Probe for WAL-G in the running container. Container naming must
         // match the legacy provider's `get_container_name()` —
@@ -407,16 +572,6 @@ pub(crate) async fn container_has_walg(docker: &bollard::Docker, container_name:
 /// `mariadb-binlog`/`mysqlbinlog` for replay. Returns `false` on any error or
 /// if any tool is missing, so existing stock MariaDB containers keep the
 /// logical `mariadb_dump` fallback while new managed images use WAL-G.
-/// Shell test that exits 0 only if every MariaDB physical PITR tool resolves.
-/// `mariadb-binlog` and `mysqlbinlog` are the same tool (symlink); either
-/// counts, as do `mariadb-backup` and `mariabackup`.
-pub(crate) const MARIADB_PITR_TOOLS_PROBE: &str = "command -v wal-g >/dev/null 2>&1; w=$?; \
-     command -v mariadb-backup >/dev/null 2>&1 || command -v mariabackup >/dev/null 2>&1; \
-     a=$?; \
-     command -v mariadb-binlog >/dev/null 2>&1 || command -v mysqlbinlog >/dev/null 2>&1; \
-     b=$?; \
-     [ $w -eq 0 ] && [ $a -eq 0 ] && [ $b -eq 0 ]";
-
 pub(crate) async fn container_has_mariadb_pitr_tools(
     docker: &bollard::Docker,
     container_name: &str,
@@ -473,19 +628,270 @@ pub(crate) async fn container_has_mariadb_pitr_tools(
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     /// A fleet whose agents find no WAL-G, or cannot be asked.
     struct NoWorkers;
 
     #[async_trait]
     impl WorkerToolProbe for NoWorkers {
-        async fn worker_has_walg(&self, _node_id: i32, _container_name: &str) -> bool {
-            false
+        async fn worker_has_walg(
+            &self,
+            _node_id: i32,
+            _container: &str,
+        ) -> Result<bool, ExternalServiceError> {
+            Ok(false)
         }
-        async fn worker_has_mariadb_pitr_tools(&self, _node_id: i32, _container: &str) -> bool {
-            false
+        async fn worker_has_mariadb_pitr_tools(
+            &self,
+            _node_id: i32,
+            _container: &str,
+        ) -> Result<bool, ExternalServiceError> {
+            Ok(false)
+        }
+    }
+
+    /// A fleet whose agents predate the tool check.
+    struct OutdatedWorkers;
+
+    #[async_trait]
+    impl WorkerToolProbe for OutdatedWorkers {
+        async fn worker_has_walg(
+            &self,
+            _node_id: i32,
+            _container: &str,
+        ) -> Result<bool, ExternalServiceError> {
+            Err(ExternalServiceError::ServiceOperationUnsupported {
+                node: "worker-3".to_string(),
+                operation: "check_backup_tools",
+            })
+        }
+        async fn worker_has_mariadb_pitr_tools(
+            &self,
+            node_id: i32,
+            container: &str,
+        ) -> Result<bool, ExternalServiceError> {
+            self.worker_has_walg(node_id, container).await
+        }
+    }
+
+    /// A worker that turned the check down gives no answer, and no answer is
+    /// not "WAL-G is missing": the caller hears why instead of getting a
+    /// logical dump that silently ends point-in-time recovery.
+    #[tokio::test]
+    async fn a_refused_tool_check_never_picks_the_logical_dump() {
+        for (service_type, engine) in [
+            ("postgres", super::super::postgres_walg::ENGINE_KEY),
+            ("mariadb", super::super::mariadb_physical::ENGINE_KEY),
+        ] {
+            let mut service = make_service(service_type, "standalone");
+            service.node_id = Some(3);
+            let error = resolve_engine_key_on_this_host(&service, &OutdatedWorkers)
+                .await
+                .expect_err("the check was refused");
+            assert!(
+                matches!(
+                    &error,
+                    ResolveEngineError::WorkerCheckFailed { node_id: 3, engine: recorded, .. }
+                        if *recorded == engine
+                ),
+                "{error:?}"
+            );
+            assert!(
+                error.to_string().contains("Update the node's agent"),
+                "{error}"
+            );
+        }
+    }
+
+    /// A Redis or MongoDB on a worker asks it for its tools once the backup runs.
+    /// Someone asking for the backup now hears the worker's refusal instead of
+    /// an accepted backup that then fails; a schedule keeps the engine's own check.
+    #[tokio::test]
+    async fn a_requested_redis_or_mongodb_backup_asks_its_worker_first() {
+        for (service_type, container) in [
+            ("redis", "redis-test-svc"),
+            ("mongodb", "temps-mongodb-test-svc"),
+        ] {
+            let mut service = make_service(service_type, "standalone");
+            // On this server nobody is asked.
+            assert_eq!(
+                resolve_engine_key_for_request(&service, &OutdatedWorkers)
+                    .await
+                    .ok(),
+                Some(service_type)
+            );
+
+            service.node_id = Some(3);
+            let error = resolve_engine_key_for_request(&service, &OutdatedWorkers)
+                .await
+                .expect_err("the worker turned the check down");
+            assert!(
+                matches!(
+                    &error,
+                    ResolveEngineError::WorkerCheckFailed { node_id: 3, engine, .. }
+                        if *engine == service_type
+                ),
+                "{error:?}"
+            );
+            assert_eq!(
+                resolve_engine_key_on_this_host(&service, &OutdatedWorkers)
+                    .await
+                    .ok(),
+                Some(service_type)
+            );
+
+            // Either answer will do: the engine picks its kind of backup from it.
+            let workers = WalgWorkers::default();
+            assert_eq!(
+                resolve_engine_key_for_request(&service, &workers)
+                    .await
+                    .ok(),
+                Some(service_type)
+            );
+            assert_eq!(
+                *workers.0.lock().expect("asked"),
+                vec![(3, container.to_string())]
+            );
+            assert_eq!(
+                resolve_engine_key_for_request(&service, &NoWorkers)
+                    .await
+                    .ok(),
+                Some(service_type)
+            );
+        }
+    }
+
+    /// A rejected request says what to look at, and none of it is the agent's
+    /// own text. An agent that never answered has rejected nothing.
+    #[test]
+    fn a_rejected_check_is_not_reported_as_no_answer() {
+        for (status, says) in [
+            (401, "did not accept this server's token"),
+            (404, "has no container of the service"),
+            (400, "rejected the check (HTTP 400)"),
+        ] {
+            let error = ExternalServiceError::ServiceOperationRejected {
+                node: "worker-3".to_string(),
+                operation: "check_backup_tools",
+                status,
+                detail: "http://10.0.0.9:3100: refused".to_string(),
+            };
+            let reason = recorded_reason(7, &error);
+            assert!(reason.contains(says), "{reason}");
+            assert!(reason.contains("'worker-3'"), "{reason}");
+            assert!(!reason.contains("gave no answer"), "{reason}");
+            assert!(!reason.contains("10.0.0.9"), "{reason}");
+        }
+        assert_eq!(rejected_check(&unreachable()), None);
+        assert!(recorded_reason(7, &unreachable()).contains("gave no answer"));
+    }
+
+    fn quick_retry() -> RetryConfig {
+        RetryConfig::new(3).with_base_delay(Duration::from_millis(1))
+    }
+
+    fn unreachable() -> ExternalServiceError {
+        ExternalServiceError::InternalError {
+            reason: "http://10.0.0.9:3100: connection refused".to_string(),
+        }
+    }
+
+    /// A check with no answer is asked again, and what the node then says is
+    /// the answer, a missing tool included.
+    #[tokio::test]
+    async fn a_worker_check_that_fails_once_is_asked_again() {
+        for installed in [true, false] {
+            let calls = AtomicU32::new(0);
+            let answer = worker_probe_answer(3, &quick_retry(), || async {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(unreachable())
+                } else {
+                    Ok(installed)
+                }
+            })
+            .await;
+            assert_eq!(answer.expect("answered the second time"), installed);
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+        }
+    }
+
+    /// An agent that is down, busy or slow never said the tool is missing, so
+    /// the answer is the failure and not `false`, which would mean a dump.
+    #[tokio::test(start_paused = true)]
+    async fn a_worker_that_never_answers_is_not_a_missing_tool() {
+        let calls = AtomicU32::new(0);
+        let down = worker_probe_answer(3, &quick_retry(), || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(unreachable())
+        })
+        .await;
+        assert!(
+            matches!(&down, Err(ExternalServiceError::InternalError { .. })),
+            "{down:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        let slow = worker_probe_answer(3, &quick_retry(), std::future::pending).await;
+        assert!(
+            matches!(&slow, Err(ExternalServiceError::AgentUnanswered { node, .. }) if node == "3"),
+            "{slow:?}"
+        );
+    }
+
+    /// Neither a refusal nor a rejected request changes within seconds, so
+    /// each is asked for once.
+    #[tokio::test]
+    async fn a_refused_worker_check_is_not_asked_again() {
+        for refusal in [host_policy_denied, rejected] {
+            let calls = AtomicU32::new(0);
+            let refused = worker_probe_answer(3, &quick_retry(), || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(refusal())
+            })
+            .await
+            .expect_err("no answer");
+            assert_eq!(refused.to_string(), refusal().to_string());
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    fn rejected() -> ExternalServiceError {
+        ExternalServiceError::ServiceOperationRejected {
+            node: "worker-3".to_string(),
+            operation: "check_backup_tools",
+            status: 404,
+            detail: "http://10.0.0.9:3100: no such container".to_string(),
+        }
+    }
+
+    fn host_policy_denied() -> ExternalServiceError {
+        ExternalServiceError::HostPolicyDenied {
+            source: temps_host_policy::HostPolicyDenied {
+                capability: temps_host_policy::HostCapability::ContainerExec,
+                node: "worker-3".to_string(),
+            },
+        }
+    }
+
+    /// Redis and MongoDB ask while the backup runs: the executor retries a
+    /// check that found nobody, and stops at a refusal. Neither is a dump.
+    #[test]
+    fn a_run_without_a_tool_check_answer_fails_and_retries_only_what_can_pass() {
+        let service = make_service("redis", "standalone");
+        for (error, permanent, named) in [
+            (unreachable(), false, false),
+            (host_policy_denied(), true, true),
+            (rejected(), true, true),
+        ] {
+            let failed = tool_check_failed(&service, &error);
+            assert_eq!(failed.is_permanent(), permanent, "{failed}");
+            let failed = failed.to_string();
+            assert!(failed.contains("no backup was taken"), "{failed}");
+            assert_eq!(failed.contains("worker-3"), named, "{failed}");
+            assert!(!failed.contains("10.0.0.9"), "{failed}");
         }
     }
 
@@ -495,14 +901,22 @@ mod tests {
 
     #[async_trait]
     impl WorkerToolProbe for WalgWorkers {
-        async fn worker_has_walg(&self, node_id: i32, container_name: &str) -> bool {
+        async fn worker_has_walg(
+            &self,
+            node_id: i32,
+            container_name: &str,
+        ) -> Result<bool, ExternalServiceError> {
             self.0
                 .lock()
                 .expect("asked")
                 .push((node_id, container_name.to_string()));
-            true
+            Ok(true)
         }
-        async fn worker_has_mariadb_pitr_tools(&self, node_id: i32, container_name: &str) -> bool {
+        async fn worker_has_mariadb_pitr_tools(
+            &self,
+            node_id: i32,
+            container_name: &str,
+        ) -> Result<bool, ExternalServiceError> {
             self.worker_has_walg(node_id, container_name).await
         }
     }
@@ -571,7 +985,7 @@ mod tests {
         assert!(workers.0.lock().expect("asked").is_empty());
     }
 
-    fn make_service(
+    pub(crate) fn make_service(
         service_type: &str,
         topology: &str,
     ) -> temps_entities::external_services::Model {

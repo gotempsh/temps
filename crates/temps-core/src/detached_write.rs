@@ -31,6 +31,7 @@ where
 {
     let operation = operation.into();
     let task_operation = operation.clone();
+    let work = crate::saves::note_for_caller(work);
     let task = tokio::spawn(
         async move {
             let result = work.await;

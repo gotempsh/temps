@@ -3,6 +3,7 @@
 
 import { expect, test } from 'bun:test'
 import {
+  activeChangeNotice,
   activeToggleTitle,
   canToggleActive,
   DEPLOYMENT_TOKEN_PERMISSIONS,
@@ -93,6 +94,45 @@ test('says which token deploys inject, and that an inactive or expired one stops
       )
     ).toBe('Expired: Temps injects no TEMPS_API_TOKEN into deploys')
   }
+})
+
+test('says that deploys get no token while Temps cannot read the stored one', () => {
+  const token = { auto_injected: true, is_active: true, unreadable: true }
+  expect(injectedTokenNote(token)).toBe(
+    'Stored with another encryption key: deploys get no TEMPS_API_TOKEN until one of them replaces it'
+  )
+  expect(injectedTokenTitle(token)).toContain(
+    'the next deploy that would inject it replaces it'
+  )
+  // It expired after the list was read: it does not work any more.
+  const now = Date.parse('2026-12-10T12:00:00Z')
+  const expired = { ...token, expires_at: '2026-12-10T11:59:00Z' }
+  expect(injectedTokenTitle(expired, [], true, now)).not.toContain(
+    'still works'
+  )
+  expect(injectedTokenNote(expired, now)).toContain('Expired')
+  // Its owner stopped it: that is why deploys get none.
+  expect(injectedTokenNote({ ...token, is_active: false })).toContain(
+    'while this is inactive'
+  )
+})
+
+test('says so when the token somebody stopped is not the injected one any more', () => {
+  const stopped = { is_active: false, auto_injected: true }
+  expect(activeChangeNotice(stopped, true)).toEqual({
+    level: 'success',
+    message: 'Deployment token deactivated',
+  })
+  const replaced = activeChangeNotice(
+    { ...stopped, auto_injected: false },
+    true
+  )
+  expect(replaced.level).toBe('warning')
+  expect(replaced.message).toContain('later deploys inject the new token')
+  // An ordinary token never was the injected one.
+  expect(
+    activeChangeNotice({ is_active: true, auto_injected: false }, false)
+  ).toEqual({ level: 'success', message: 'Deployment token activated' })
 })
 
 test('says what deleting the injected token leads to on the next deploy', () => {

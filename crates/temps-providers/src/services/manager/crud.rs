@@ -3,8 +3,11 @@
 
 //! Create, read, list, update and delete of managed services.
 
+use super::deleted_members::LeftContainers;
 use super::persistence::PublishedHostPorts;
 use super::remote::expected_remote_container_name;
+use crate::externalsvc::postgres_cluster::DEFAULT_CLUSTER_IMAGE;
+use crate::externalsvc::postgres_upgrade::{changes_major_version, cluster_major_change_refusal};
 use crate::externalsvc::{
     legacy_managed_instance_names, ExternalService, ManagedS3BackendKind,
     ManagedS3BackendSelection, ServiceConfig, ServiceType,
@@ -61,6 +64,22 @@ struct CreationPlan {
     /// The request's parameters with environment overrides normalized, before
     /// optional values are generated.
     parameters: std::collections::HashMap<String, serde_json::Value>,
+}
+
+/// Refuse changing the image of cluster `service` to one of another PostgreSQL
+/// major version, whichever request asks for it. Its members always run
+/// [`DEFAULT_CLUSTER_IMAGE`], whatever image an earlier request stored.
+fn refuse_cluster_major_change(
+    service: &external_services::Model,
+    image: &str,
+) -> Result<(), ExternalServiceError> {
+    if service.topology == "cluster" && changes_major_version(DEFAULT_CLUSTER_IMAGE, image) {
+        return Err(ExternalServiceError::UpgradeRejected {
+            id: service.id,
+            reason: cluster_major_change_refusal(service.id),
+        });
+    }
+    Ok(())
 }
 
 impl ExternalServiceManager {
@@ -287,8 +306,9 @@ impl ExternalServiceManager {
             // -- never `pending` with nobody working on it (#2503).
             let manager = self.clone();
             let service_id = service.id;
-            let creation =
-                tokio::spawn(async move { manager.finish_standalone_creation(service).await });
+            let creation = tokio::spawn(temps_core::saves::note_for_caller(async move {
+                manager.finish_standalone_creation(service).await
+            }));
             match creation.await {
                 Ok(result) => result,
                 Err(join_error) => Err(ExternalServiceError::InitializationFailed {
@@ -912,6 +932,7 @@ impl ExternalServiceManager {
         }
         self.ensure_unambiguous_service_name(&service).await?;
         let old_parameters = self.get_service_parameters(service_id).await?;
+        refuse_cluster_major_change(&service, &new_docker_image)?;
         self.check_service_image(
             &Self::update_strategy_key(&service.service_type, &old_parameters),
             &new_docker_image,
@@ -1125,6 +1146,9 @@ impl ExternalServiceManager {
         // or stopping the service when that container would not see the
         // current one's data (#1415).
         if existing_params.get("docker_image") != previous_image.as_ref() {
+            if let Some(image) = existing_params.get("docker_image").and_then(|v| v.as_str()) {
+                refuse_cluster_major_change(&service, image)?;
+            }
             self.check_image_parameter(&strategy_key, &existing_params)
                 .await?;
             self.ensure_recreate_keeps_data(&service, &existing_params, "changing its image")
@@ -1383,7 +1407,7 @@ impl ExternalServiceManager {
 
         // Every node the deletion touches is resolved first, so a failed
         // lookup leaves the service intact and the delete retryable.
-        let members = service_members::Entity::find()
+        let mut members = service_members::Entity::find()
             .filter(service_members::Column::ServiceId.eq(service_id))
             .all(self.db.as_ref())
             .await?;
@@ -1394,6 +1418,8 @@ impl ExternalServiceManager {
                     .into_iter()
                     .chain(members.iter().filter_map(|member| member.node_id)),
             )
+            .await?;
+        self.identify_deleted_members(service_id, &mut members, &lost_nodes)
             .await?;
         let service_node_lost = service
             .node_id
@@ -1489,8 +1515,10 @@ impl ExternalServiceManager {
         };
 
         // Delete from database first
-        self.db
-            .transaction::<_, (), ExternalServiceError>(|txn| {
+        let unreachable = lost_nodes.clone();
+        let (members, left_containers) = self
+            .db
+            .transaction::<_, (Vec<_>, LeftContainers), ExternalServiceError>(|txn| {
                 Box::pin(async move {
                     // Restore admission holds this source row while it
                     // records its active run. Never cascade that reservation
@@ -1570,6 +1598,7 @@ impl ExternalServiceManager {
                         .exec(txn)
                         .await?;
 
+                    let members = Self::lock_deleted_members(txn, service_id, members).await?;
                     service_members::Entity::delete_many()
                         .filter(service_members::Column::ServiceId.eq(service_id))
                         .exec(txn)
@@ -1579,7 +1608,10 @@ impl ExternalServiceManager {
                         .exec(txn)
                         .await?;
 
-                    Ok(())
+                    // From here on only these records know the members'
+                    // containers.
+                    let left = Self::record_deleted_members(txn, &members, &unreachable).await?;
+                    Ok((members, left))
                 })
             })
             .await
@@ -1635,96 +1667,15 @@ impl ExternalServiceManager {
                 members.len(),
                 service_id
             );
-            let mut errors = Vec::new();
-
-            for member in &members {
-                if let Some(node_id) = member.node_id {
-                    // An offline node's agent would only time out: record
-                    // the member's container as left on it instead.
-                    if let Some(lost) = lost_nodes.get(&node_id).cloned() {
-                        warn!(
-                            service_id,
-                            member_id = member.id,
-                            node_id,
-                            node_name = %lost.node_name,
-                            container = %member.container_name,
-                            "Node is offline; not removing the cluster member's container, \
-                             recording it as orphaned"
-                        );
-                        deletion.orphaned_containers.push(OrphanedServiceContainer {
-                            node_id,
-                            node_name: lost.node_name,
-                            container_name: member.container_name.clone(),
-                            legacy_container_name: None,
-                        });
-                        continue;
-                    }
-                    match self.get_remote_client(node_id).await {
-                        Ok(client) => {
-                            if let Err(e) = client.remove_service(&member.container_name).await {
-                                let msg = format!(
-                                    "Failed to remove remote container '{}' on node {}: {}",
-                                    member.container_name, node_id, e
-                                );
-                                error!("{}", msg);
-                                errors.push(msg);
-                            }
-                        }
-                        Err(e) => {
-                            let msg = format!(
-                                "Failed to connect to node {} to remove '{}': {}",
-                                node_id, member.container_name, e
-                            );
-                            error!("{}", msg);
-                            errors.push(msg);
-                        }
-                    }
-                } else {
-                    // Local container. If this process has no local Docker
-                    // daemon (control-plane profile), there is nothing local
-                    // to clean up here — that's expected, not a failure.
-                    match self.docker.get() {
-                        Some(docker) => {
-                            if let Err(e) = docker
-                                .remove_container(
-                                    &member.container_name,
-                                    Some(bollard::query_parameters::RemoveContainerOptions {
-                                        force: true,
-                                        ..Default::default()
-                                    }),
-                                )
-                                .await
-                            {
-                                let msg = format!(
-                                    "Failed to remove local container '{}': {}",
-                                    member.container_name, e
-                                );
-                                error!("{}", msg);
-                                errors.push(msg);
-                            }
-
-                            // Also remove the volume
-                            let volume_name = format!("{}_data", member.container_name);
-                            if let Err(e) = docker
-                                .remove_volume(
-                                    &volume_name,
-                                    None::<bollard::query_parameters::RemoveVolumeOptions>,
-                                )
-                                .await
-                            {
-                                warn!("Failed to remove volume '{}': {}", volume_name, e);
-                            }
-                        }
-                        None => {
-                            debug!(
-                                container_name = %member.container_name,
-                                "No local Docker daemon in this process; skipping local cleanup for member"
-                            );
-                        }
-                    }
-                }
-            }
-
+            let errors = self
+                .remove_containers_of_deleted_members(
+                    service_id,
+                    &members,
+                    &lost_nodes,
+                    &left_containers,
+                    &mut deletion,
+                )
+                .await;
             if !errors.is_empty() {
                 return Err(ExternalServiceError::DeletionFailed {
                     id: service_id,

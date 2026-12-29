@@ -8,6 +8,11 @@ import {
 import { defaultDeployEnvironment } from '@/lib/project-deploy-action'
 import { isActiveDeploymentStatus } from '@/lib/recent-deployments'
 import type { ReachabilityHeadline } from '@/lib/reachability'
+import {
+  extentDetail,
+  extentLabel,
+  isOnServerComputer,
+} from '@/lib/reach-summary'
 
 /** URL search parameter that carries the selected environment's slug. */
 export const ENVIRONMENT_PARAM = 'env'
@@ -287,6 +292,24 @@ export function withReachability(
       return {
         ...status,
         detail: `Private at ${headline.address}${headline.network ? ` (${headline.network})` : ''}.`,
+      }
+    case 'inside': {
+      const usable = headline.extent === 'network' || isOnServerComputer()
+      return {
+        tone: usable ? 'ok' : 'warn',
+        label: extentLabel(headline.extent) ?? status.label,
+        detail: `${headline.address}: ${extentDetail(headline.extent)}`,
+        explainedAt: 'reachability',
+      }
+    }
+    case 'lost_internet':
+      return {
+        tone: 'warn',
+        label: 'Not reachable from the internet',
+        detail: headline.opens
+          ? `${extentLabel(headline.opens)}. ${headline.reason}`
+          : headline.reason,
+        explainedAt: 'reachability',
       }
     case 'not_reachable':
       return {

@@ -5,6 +5,7 @@
 //! initialization.
 
 use super::cluster_superuser::SuperuserGate;
+use super::member_container::RemovedContainer;
 use crate::externalsvc::{
     postgres_cluster::PostgresClusterService, ClusterMemberResult, ClusterMemberSpec,
     ExternalService, ServiceConfig, ServiceType,
@@ -17,7 +18,7 @@ use sea_orm::{
     Set, TransactionTrait,
 };
 use std::collections::{BTreeSet, HashMap};
-use temps_entities::{external_services, nodes, service_members};
+use temps_entities::{external_services, nodes, orphaned_service_containers, service_members};
 use tracing::{debug, error, info, warn};
 
 /// Whether a cluster member's container is ready: running, and healthy when
@@ -576,10 +577,19 @@ impl ExternalServiceManager {
             MemberAddressing::SingleHost => {}
         }
 
+        // A restore keeps the ordinals of the cluster it replaces: its data is
+        // staged under them, and it runs on this server only, where no
+        // clean-up has a name reserved.
+        let ordinals: Vec<i32> = if restore_seed.is_some() {
+            (0..).take(member_requests.len()).collect()
+        } else {
+            Self::new_cluster_ordinals(self.db.as_ref(), service_id, &service.name, member_requests)
+                .await?
+        };
         let mut member_specs = Vec::new();
-        for (i, member) in member_requests.iter().enumerate() {
+        for (member, ordinal) in member_requests.iter().zip(ordinals) {
             let hostname: Option<String> = if addressing == MemberAddressing::OverlayNames {
-                Some(cluster_member_fqdn(&service.name, i as i32))
+                Some(cluster_member_fqdn(&service.name, ordinal))
             } else if let Some(node_id) = member.node_id {
                 // Look up the node's private address for inter-member communication
                 let node = nodes::Entity::find_by_id(node_id)
@@ -598,7 +608,7 @@ impl ExternalServiceManager {
             member_specs.push(ClusterMemberSpec {
                 role: member.role.clone(),
                 node_id: member.node_id,
-                ordinal: i as i32,
+                ordinal,
                 hostname,
             });
         }
@@ -708,6 +718,7 @@ impl ExternalServiceManager {
         // Track successfully created members for rollback on failure
         struct CreatedMember {
             container_name: String,
+            container_id: String,
             node_id: Option<i32>,
         }
         let mut created_members: Vec<CreatedMember> = Vec::new();
@@ -887,8 +898,13 @@ impl ExternalServiceManager {
                 // Track this member for potential rollback
                 created_members.push(CreatedMember {
                     container_name: result.container_name.clone(),
+                    container_id: container_id.clone(),
                     node_id: spec.node_id,
                 });
+                // Recorded at once: a member that fails from here on, and whose
+                // container the rollback cannot reach, is still known by it.
+                self.store_created_container(&member_model, &container_id)
+                    .await?;
 
                 // Compute the FQDN for this member (ADR-011). Registered in the
                 // internal DNS registry below regardless of topology — cheap,
@@ -1109,80 +1125,44 @@ impl ExternalServiceManager {
             }
 
             for member in &created_members {
-                if let Some(node_id) = member.node_id {
-                    // Remote: ask agent to remove the container
-                    match self.get_remote_client(node_id).await {
-                        Ok(client) => {
-                            if let Err(rm_err) = client.remove_service(&member.container_name).await
-                            {
-                                error!(
-                                    "Rollback: failed to remove remote container '{}' on node {}: {}",
-                                    member.container_name, node_id, rm_err
-                                );
-                            } else {
-                                info!(
-                                    "Rollback: removed remote container '{}' on node {}",
-                                    member.container_name, node_id
-                                );
-                            }
-                        }
-                        Err(client_err) => {
-                            error!(
-                                "Rollback: failed to get remote client for node {}: {}",
-                                node_id, client_err
+                let removed = self
+                    .remove_container_of_member(
+                        member.node_id,
+                        &member.container_name,
+                        Some(&member.container_id),
+                    )
+                    .await;
+                match removed {
+                    Ok(RemovedContainer::Gone { volumes_left }) => {
+                        info!(
+                            node_id = ?member.node_id,
+                            "Rollback: removed container '{}'", member.container_name
+                        );
+                        if let Some(volumes) = volumes_left {
+                            warn!(
+                                node_id = ?member.node_id,
+                                "Rollback: failed to remove the data volume of '{}': {}",
+                                member.container_name, volumes
                             );
                         }
                     }
-                } else {
-                    // Local: remove container directly via Docker. If this
-                    // process has no local Docker daemon (control-plane
-                    // profile), there is nothing local to roll back — the
-                    // member was never actually created here.
-                    match self.docker.get() {
-                        Some(docker) => {
-                            if let Err(rm_err) = docker
-                                .remove_container(
-                                    &member.container_name,
-                                    Some(bollard::query_parameters::RemoveContainerOptions {
-                                        force: true,
-                                        ..Default::default()
-                                    }),
-                                )
-                                .await
-                            {
-                                error!(
-                                    "Rollback: failed to remove local container '{}': {}",
-                                    member.container_name, rm_err
-                                );
-                            } else {
-                                info!(
-                                    "Rollback: removed local container '{}'",
-                                    member.container_name
-                                );
-                            }
-
-                            // Also remove the volume
-                            let volume_name = format!("{}_data", member.container_name);
-                            if let Err(vol_err) = docker
-                                .remove_volume(
-                                    &volume_name,
-                                    None::<bollard::query_parameters::RemoveVolumeOptions>,
-                                )
-                                .await
-                            {
-                                warn!(
-                                    "Rollback: failed to remove volume '{}': {}",
-                                    volume_name, vol_err
-                                );
-                            }
-                        }
-                        None => {
-                            debug!(
-                                container_name = %member.container_name,
-                                "Rollback: no local Docker daemon in this process; nothing to remove locally"
-                            );
-                        }
-                    }
+                    Ok(RemovedContainer::VolumesNotReported) => warn!(
+                        node_id = ?member.node_id,
+                        "Rollback: removed container '{}', but its node's agent is too old to \
+                         report whether a data volume was left; update the agent",
+                        member.container_name
+                    ),
+                    // Nothing local to roll back: the member was never
+                    // actually created here.
+                    Ok(RemovedContainer::NoLocalDaemon) => debug!(
+                        container_name = %member.container_name,
+                        "Rollback: no local Docker daemon in this process; nothing to remove locally"
+                    ),
+                    Err(rm_err) => error!(
+                        node_id = ?member.node_id,
+                        "Rollback: failed to remove container '{}': {}",
+                        member.container_name, rm_err
+                    ),
                 }
             }
 
@@ -1272,16 +1252,6 @@ impl ExternalServiceManager {
 
         info!("Cluster service {} initialized successfully", service_id);
         Ok(())
-    }
-
-    pub(super) async fn exec_in_local_container(
-        &self,
-        container_name: &str,
-        cmd: &[String],
-        user: Option<&str>,
-    ) -> Result<(i64, String, String), ExternalServiceError> {
-        self.exec_in_local_container_with_env(container_name, cmd, user, None)
-            .await
     }
 
     /// Run `cmd` in a container on this host, keeping stdout and stderr apart
@@ -1859,7 +1829,10 @@ impl ExternalServiceManager {
 ///
 /// With `replace_existing` (an in-place restore rebuilding the cluster), the
 /// service's previous member rows are deleted in the same transaction, so
-/// the service never has no member layout on record.
+/// the service never has no member layout on record. The containers its
+/// removed members left on lost nodes are released from the service there too:
+/// the restore removed the monitor they were registered with, and the one it
+/// builds never had them.
 async fn precreate_cluster_members(
     db: &DatabaseConnection,
     service_id: i32,
@@ -1879,6 +1852,14 @@ async fn precreate_cluster_members(
     if replace_existing {
         service_members::Entity::delete_many()
             .filter(service_members::Column::ServiceId.eq(service_id))
+            .exec(&transaction)
+            .await?;
+        orphaned_service_containers::Entity::update_many()
+            .col_expr(
+                orphaned_service_containers::Column::ServiceId,
+                sea_orm::sea_query::Expr::value(Option::<i32>::None),
+            )
+            .filter(orphaned_service_containers::Column::ServiceId.eq(service_id))
             .exec(&transaction)
             .await?;
     }

@@ -23,6 +23,7 @@ pub mod private_ingress;
 pub mod private_server;
 pub mod public_ingress;
 mod retention;
+mod saves;
 mod service;
 pub mod settings_guard;
 pub mod vault_key_provider;
@@ -66,9 +67,10 @@ pub use disk_status::{
     DiskSpaceCheckResult, DiskStatusError,
 };
 pub use enrollment_tokens::{EnrollmentError, EnrollmentTokenService, MintParams};
-pub use installation_key_check::{try_installation_key, KeyEvidence};
+pub use installation_key_check::{try_installation_key, KeyEvidence, Unclear};
 pub use installation_key_doubt::{
-    installation_key_is_doubted, installation_key_is_recorded, InstallationKeyStatus,
+    installation_key_is_doubted, installation_key_is_recorded, replaceable_values,
+    InstallationKeyStatus, ReplaceableValues,
 };
 pub use installation_secrets::{
     bootstrap_stateless_requested, inspect_installation_secrets_with, installation_key_source,
@@ -81,6 +83,7 @@ pub use missing_key::{
     would_create_key, MissingKeyError,
 };
 pub use retention::{settings_retention_resolver, RETENTION_REFRESH_INTERVAL};
+pub use saves::settle_for_command;
 pub use service::{
     anonymous_telemetry_preference, data_dir_from_environment, installation_mode,
     stateless_instance_id, stateless_telemetry_anonymous_id, stored_clickhouse_compression,

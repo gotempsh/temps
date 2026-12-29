@@ -286,8 +286,8 @@ pub use workflow_control::{
     WorkflowRunPhase, WorkflowRunState, WorkflowStart,
 };
 pub use workload_source::{
-    ImageRole, WorkloadSource, WorkloadSourceError, WorkloadSourceGate, WorkloadSourceScope,
-    WorkloadSources,
+    FollowedImage, ImageRole, WorkloadSource, WorkloadSourceError, WorkloadSourceGate,
+    WorkloadSourceScope, WorkloadSources,
 };
 
 // Re-export external dependencies
@@ -297,6 +297,7 @@ pub use chrono;
 pub use cookie_crypto::{CookieCrypto, CryptoError};
 pub use encryption::keys as data_keys;
 pub use encryption::provider as key_provider;
+pub use encryption::saves;
 pub use encryption::stored as stored_encryption;
 pub use encryption::{EncryptionError, EncryptionService, PasswordEncryptionError};
 pub use preview_grant::{
