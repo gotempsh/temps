@@ -46,6 +46,10 @@ pub const CHOOSE_ANOTHER_NAME: &str = "Choose another name";
 pub const RECREATE_WITH_ANOTHER_NAME: &str =
     "Nothing was changed. Delete this cluster and create it again with another name";
 
+/// The same for the own name of a container that is being imported.
+pub const RENAME_THE_CONTAINER: &str = "It is the name of the container to import: rename that \
+     container with `docker rename`, or import another one";
+
 /// A short database reservation shared by every service-name writer,
 /// including restore admission and final clone registration.
 #[derive(Debug, thiserror::Error)]

@@ -189,6 +189,7 @@ impl ExternalServiceManager {
         self.check_initial_tls_mode(&request.name, default_tls_mode)
             .await?;
 
+        let encryption = self.encryption_service.clone();
         // Start transaction
         let service = self
             .db
@@ -200,7 +201,15 @@ impl ExternalServiceManager {
                         &topology_for_txn,
                         &request.name,
                     );
-                    reserve_container_names(txn, &request.name, containers, None, None).await?;
+                    reserve_container_names(
+                        txn,
+                        &encryption,
+                        &request.name,
+                        containers,
+                        None,
+                        None,
+                    )
+                    .await?;
                     // Create service record with encrypted config
                     let new_service = external_services::ActiveModel {
                         name: Set(request.name.clone()),
@@ -1692,14 +1701,15 @@ impl ExternalServiceManager {
 
             for (member, remains) in members.iter().zip(member_remains) {
                 let lost_node = member.node_id.and_then(|id| lost_nodes.get(&id));
-                let volume_too = match remains {
-                    MemberRemains::ContainerAndVolume => true,
-                    MemberRemains::ContainerOnly(reason) => {
-                        warn!(service_id, member_id = member.id, %reason, "Keeping a volume");
-                        false
-                    }
-                    MemberRemains::NotTheMembers(_) => continue,
-                };
+                let kept_volume = remains.kept_volume(member.into());
+                let volume_too = kept_volume.is_none();
+                if let Some(volume) = kept_volume {
+                    warn!(service_id, member_id = member.id, %volume, "Keeping a volume");
+                    deletion.kept_volumes.push(volume);
+                }
+                if matches!(remains, MemberRemains::NotTheMembers(_)) {
+                    continue;
+                }
                 if let Some(node_id) = member.node_id {
                     // An offline node's agent would only time out: record
                     // the member's container as left on it instead.
@@ -2162,6 +2172,17 @@ fn cleanup_failure_reason(errors: &[String], deletion: &ServiceDeletion) -> Stri
         reason.push_str(&format!(
             "; also left on offline nodes (remove them there if those hosts return): {}",
             orphaned.join("; ")
+        ));
+    }
+    if !deletion.kept_volumes.is_empty() {
+        let kept: Vec<String> = deletion
+            .kept_volumes
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        reason.push_str(&format!(
+            "; data volumes left in place because another service may use them: {}",
+            kept.join("; ")
         ));
     }
     reason

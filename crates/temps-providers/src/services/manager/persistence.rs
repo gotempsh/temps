@@ -32,6 +32,7 @@ pub(super) enum PublishedHostPorts {
 /// since before that was refused stays editable.
 async fn reserve_renamed_containers(
     txn: &sea_orm::DatabaseTransaction,
+    encryption: &temps_core::EncryptionService,
     service: &external_services::Model,
     name: &str,
 ) -> Result<(), ExternalServiceError> {
@@ -39,7 +40,7 @@ async fn reserve_renamed_containers(
         return Ok(());
     }
     let containers = container_names_of(&service.service_type, &service.topology, name);
-    Ok(reserve_container_names(txn, name, containers, Some(service.id), None).await?)
+    Ok(reserve_container_names(txn, encryption, name, containers, Some(service.id), None).await?)
 }
 
 impl ExternalServiceManager {
@@ -556,9 +557,6 @@ impl ExternalServiceManager {
         Ok(updated)
     }
 
-    /// Refuse a service name that is already taken or reserved, without
-    /// keeping any lock: the check runs in a short transaction that is rolled
-    /// back before this returns, so callers can go on to Docker work.
     /// Refuses `name` for a new standalone service as creating it would. For a
     /// caller that has more to create first: nothing is kept reserved.
     pub async fn check_new_service_name(
@@ -570,7 +568,8 @@ impl ExternalServiceManager {
         let reserved = async {
             reserve_service_name(&txn, name, None).await?;
             let containers = container_names_of(&service_type.to_string(), "standalone", name);
-            reserve_container_names(&txn, name, containers, None, None).await?;
+            reserve_container_names(&txn, &self.encryption_service, name, containers, None, None)
+                .await?;
             Ok::<_, ExternalServiceError>(())
         };
         if let Err(error) = reserved.await {
@@ -580,6 +579,9 @@ impl ExternalServiceManager {
         Ok(())
     }
 
+    /// Refuse a service name that is already taken or reserved, without
+    /// keeping any lock: the check runs in a short transaction that is rolled
+    /// back before this returns, so callers can go on to Docker work.
     pub(super) async fn ensure_service_name_available(
         &self,
         service: &external_services::Model,
@@ -595,7 +597,7 @@ impl ExternalServiceManager {
         .await?;
         let reserved = async {
             reserve_service_name(&txn, name, Some(service_id)).await?;
-            reserve_renamed_containers(&txn, service, name).await
+            reserve_renamed_containers(&txn, &self.encryption_service, service, name).await
         };
         if let Err(error) = reserved.await {
             let error = lock_timeout_or_database_error(
@@ -625,7 +627,7 @@ impl ExternalServiceManager {
             .await?
             .ok_or(ExternalServiceError::ServiceNotFound { id: service_id })?;
         if let sea_orm::ActiveValue::Set(name) = &active.name {
-            reserve_renamed_containers(txn, &current, name).await?;
+            reserve_renamed_containers(txn, &self.encryption_service, &current, name).await?;
         }
         let parse =
             |encrypted: &str| -> Result<HashMap<String, serde_json::Value>, ExternalServiceError> {

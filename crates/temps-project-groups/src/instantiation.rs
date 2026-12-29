@@ -131,6 +131,13 @@ pub enum InstantiationError {
     )]
     DatabaseNameTaken { name: String },
 
+    /// Not a database yet, so there is nothing to link.
+    #[error(
+        "A restore is creating a managed database named '{name}'; wait for it to finish or \
+         choose another name"
+    )]
+    DatabaseBeingRestored { name: String },
+
     #[error(
         "Service '{service}' of instantiation {instantiation_id} was created as project \
          {project_id} ('{slug}') and has since been deleted; start a new instantiation"
@@ -4497,6 +4504,49 @@ services:
             assert!(!detail.contains("used by service"), "{detail}");
         }
 
+        // A name a restore is creating is no database yet that could be linked.
+        // Neither the run nor the service it restores is named.
+        let source = temps_entities::external_services::Entity::find()
+            .filter(temps_entities::external_services::Column::Name.eq("orders"))
+            .one(conn.as_ref())
+            .await
+            .expect("read the service")
+            .expect("the service");
+        temps_entities::users::ActiveModel {
+            id: Set(1),
+            name: Set("Operator".to_string()),
+            email: Set("operator@example.test".to_string()),
+            ..Default::default()
+        }
+        .insert(conn.as_ref())
+        .await
+        .expect("insert a user");
+        temps_entities::restore_runs::ActiveModel {
+            source_service_id: Set(source.id),
+            target_service_name: Set(Some("archive".to_string())),
+            mode: Set("new_service".to_string()),
+            status: Set("running".to_string()),
+            phase: Set("restore".to_string()),
+            log_id: Set("log".to_string()),
+            attempt: Set(1),
+            created_by: Set(1),
+            ..Default::default()
+        }
+        .insert(conn.as_ref())
+        .await
+        .expect("insert a restore run");
+        plan.databases = database(Some("archive"));
+        let being_restored = engine
+            .check_database_names(&plan)
+            .await
+            .expect_err("the restore has the name");
+        assert_eq!(
+            being_restored.to_string(),
+            "A restore is creating a managed database named 'archive'; wait for it to finish or \
+             choose another name"
+        );
+        assert_eq!(Problem::from(being_restored).status_code, 409);
+
         // Two databases of the plan cannot have one name either, chosen for
         // both or chosen for one and the default of the other. Two types of
         // one kind are one database.
@@ -4556,15 +4606,6 @@ services:
         };
         let refused = check().await.expect_err("nothing is stored yet");
         assert_eq!(refused.status_code, 409);
-        temps_entities::users::ActiveModel {
-            id: Set(1),
-            name: Set("Operator".to_string()),
-            email: Set("operator@example.test".to_string()),
-            ..Default::default()
-        }
-        .insert(conn.as_ref())
-        .await
-        .expect("insert a user");
         let stored = engine
             .store(1, "key-1", "template", &plan, &PlanSecrets::default())
             .await

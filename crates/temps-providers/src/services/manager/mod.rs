@@ -90,7 +90,7 @@ pub use member_watch::{
     MEMBER_RESTART_MAX_DELAY, MEMBER_RESTART_STABLE_AFTER,
 };
 pub use node_loss::{
-    ClusterMemberRemoval, LostNode, OrphanedServiceContainer, RestoredLostServices,
+    ClusterMemberRemoval, KeptVolume, LostNode, OrphanedServiceContainer, RestoredLostServices,
     ServiceDeletion, ServiceOnLostNode, LOST_NODE_ALARM_REASON, LOST_NODE_RECOVERY_HEARTBEAT_SECS,
     MEMBER_STATUS_UNREACHABLE, SERVICE_STATUS_UNAVAILABLE,
 };

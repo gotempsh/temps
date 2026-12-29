@@ -140,6 +140,10 @@ pub struct ExternalServiceDeletedAudit {
     /// container.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unrevoked_credential_project_ids: Vec<i32>,
+    /// Data volumes of a cluster's members left in place because another
+    /// service may use them (`'name' on node N`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub kept_volumes: Vec<String>,
     /// Why the service was deleted when no one asked for it: set when a
     /// failed create rolled it back.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -318,6 +322,10 @@ pub struct ExternalServiceClusterMemberRemovedAudit {
     /// offline (`'name' on node 'worker' (id N)`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub orphaned_container: Option<String>,
+    /// The member's data volume, left in place because another service may use
+    /// it (`'name' on node N`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kept_volume: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

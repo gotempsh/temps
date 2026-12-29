@@ -799,10 +799,16 @@ impl ExternalServiceManager {
         // refused. The next ordinal does as well.
         let names = container_names_of("postgres", "cluster", service_name);
         reserved.extend(
-            container_name_holders(self.db.as_ref(), &names, Some(service_id), None)
-                .await?
-                .into_iter()
-                .map(|holder| holder.container),
+            container_name_holders(
+                self.db.as_ref(),
+                &self.encryption_service,
+                &names,
+                Some(service_id),
+                None,
+            )
+            .await?
+            .into_iter()
+            .map(|holder| holder.container),
         );
         Ok(lowest_free_ordinal(&used, &reserved, |ordinal| {
             temps_providers_core::externalsvc::naming::postgres_cluster_member_container_name(
@@ -2040,7 +2046,9 @@ impl ExternalServiceManager {
         //    node comes back (`remove_orphaned_containers_on_recovered_nodes`):
         //    the member is finished, so the dead node can be deleted.
         let incomplete = match &container {
-            MemberContainer::Gone | MemberContainer::NoLocalDaemon => {
+            MemberContainer::Gone
+            | MemberContainer::VolumeLeft(_)
+            | MemberContainer::NoLocalDaemon => {
                 service_members::Entity::delete_by_id(member_id)
                     .exec(self.db.as_ref())
                     .await?;
@@ -2202,7 +2210,15 @@ impl ExternalServiceManager {
             }
             (Ok(dropped), None) => {
                 let container = self.remove_member_container(member, dropped).await;
-                (ClusterMemberRemoval::default(), container)
+                let kept_volume = match &container {
+                    MemberContainer::VolumeLeft(volume) => Some(volume.clone()),
+                    _ => None,
+                };
+                let removal = ClusterMemberRemoval {
+                    kept_volume,
+                    ..Default::default()
+                };
+                (removal, container)
             }
             (Err(_), None) if member.node_id.is_none() && self.docker.get().is_none() => (
                 ClusterMemberRemoval::default(),

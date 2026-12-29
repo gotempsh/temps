@@ -15,7 +15,8 @@ import {
 } from '@/lib/cluster-member-status'
 import { serviceRefreshQueryKeys } from '@/lib/service-refresh-keys'
 import { announceMutationFailure } from '@/lib/mutation-error-toast'
-import type { ProblemDetails } from '@/api/client'
+import { announceKeptVolumes } from '@/lib/kept-volumes'
+import type { ProblemDetails, RemovalWithKeptVolumes } from '@/api/client'
 import { serviceDeletionPlan } from '@/lib/lost-service-deletion'
 import { ROUTE_FAILURE_IGNORE_REFUSAL } from '@/lib/route-query-failures'
 import { formatParameterValue } from '@/components/storage/edit-service-payload'
@@ -596,9 +597,13 @@ export function ServiceDetail() {
         const err = await response.json().catch(() => ({}))
         throw new Error(err.detail || 'Failed to remove member')
       }
+      return response.status === 204
+        ? null
+        : ((await response.json()) as RemovalWithKeptVolumes)
     },
-    onSuccess: () => {
+    onSuccess: (removal) => {
       toast.success('Cluster member removed')
+      announceKeptVolumes(removal)
       setMemberToRemove(null)
       refetch()
       queryClient.invalidateQueries({
@@ -654,8 +659,9 @@ export function ServiceDetail() {
     meta: {
       errorTitle: 'Failed to delete service',
     },
-    onSuccess: () => {
+    onSuccess: (removal) => {
       toast.success('Service deleted successfully')
+      announceKeptVolumes(removal)
       navigate('/storage')
     },
     onError: (error: any) => {

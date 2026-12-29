@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder, Set,
+    TransactionTrait,
 };
 use serde_json::json;
 use temps_docker_capture::{FakeDocker, Method};
@@ -214,9 +215,55 @@ impl Installation {
     async fn members_of(&self, service_id: i32) -> Vec<service_members::Model> {
         service_members::Entity::find()
             .filter(service_members::Column::ServiceId.eq(service_id))
+            .order_by_asc(service_members::Column::Ordinal)
             .all(self.db())
             .await
             .expect("read the members")
+    }
+
+    /// Replace `cluster` with a staged backup, its data in member 1.
+    async fn restore_in_place(
+        &self,
+        cluster: &external_services::Model,
+    ) -> Result<(), ExternalServiceError> {
+        let members = self.members_of(cluster.id).await;
+        let specs: Vec<ClusterMemberRequest> = members
+            .iter()
+            .map(|member| placed(&member.role, member.node_id))
+            .collect();
+        let seed = RestoreSeed {
+            ordinal: 1,
+            container_name: SHARED.to_string(),
+            staged: StagedClusterBackup {
+                volume: "staged".to_string(),
+                system_identifier: "7400000000000000001".to_string(),
+                databases: Vec::new(),
+            },
+        };
+        self.manager
+            .replace_cluster_with_staged(
+                cluster,
+                &self.docker.docker(),
+                &members,
+                &specs,
+                seed,
+                &HashMap::new(),
+                &crate::externalsvc::NoopRestoreGate,
+            )
+            .await
+    }
+
+    /// Cluster `before` is as it was, and nothing named like its members was
+    /// touched on this server.
+    async fn assert_untouched(
+        &self,
+        before: &external_services::Model,
+        members: &[service_members::Model],
+    ) {
+        let kept = self.find(before.id).await.expect("the cluster");
+        assert_eq!(kept.status, before.status);
+        assert_eq!(self.members_of(before.id).await, members);
+        assert_eq!(self.changes_to("postgres-orders"), Vec::<String>::new());
     }
 
     async fn find(&self, service_id: i32) -> Option<external_services::Model> {
@@ -236,6 +283,13 @@ impl Installation {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         panic!("the rebuild of cluster {service_id} did not end");
+    }
+}
+
+fn placed(role: &str, node_id: Option<i32>) -> ClusterMemberRequest {
+    ClusterMemberRequest {
+        role: role.to_string(),
+        node_id,
     }
 }
 
@@ -320,6 +374,298 @@ async fn a_retry_without_the_taken_name_cleans_up_only_what_is_the_clusters() {
             ],
         );
     }
+}
+
+/// The control plane is node 0 in a request and has no number in the database.
+/// The name is as taken there, and nothing of the cluster is removed.
+#[tokio::test]
+async fn a_retry_on_the_control_plane_by_number_finds_the_taken_name() {
+    let Some(host) = Installation::new("retrying on node 0").await else {
+        return;
+    };
+    host.service("orders-1", "standalone", "running").await;
+    host.container(SHARED, "standalone-id", "postgres");
+    host.container("postgres-orders-monitor", "monitor-id", "postgres-cluster");
+    let cluster = host.failed_cluster(1).await;
+    let members = host.members_of(cluster.id).await;
+
+    let refused = host
+        .manager
+        .retry_cluster(
+            cluster.id,
+            &[placed("monitor", Some(0)), placed("primary", Some(0))],
+        )
+        .await
+        .map(|service| service.status)
+        .expect_err("the name is taken");
+
+    assert_taken(&refused, "orders", "orders-1");
+    host.assert_untouched(&cluster, &members).await;
+}
+
+/// A node that is not there is refused before anything is removed, whether the
+/// request names it or the members were on it.
+#[tokio::test]
+async fn a_retry_on_an_unknown_node_removes_nothing() {
+    let Some(host) = Installation::new("retrying on an unknown node").await else {
+        return;
+    };
+    for name in ["postgres-orders-monitor", SHARED] {
+        host.container(name, name, "postgres-cluster");
+    }
+    let cluster = host.failed_cluster(1).await;
+    let mut members = host.members_of(cluster.id).await;
+
+    for requested in [
+        vec![placed("monitor", None), placed("primary", Some(99))],
+        Vec::new(),
+    ] {
+        if requested.is_empty() {
+            let mut moved = members.remove(1).into_active_model();
+            moved.node_id = Set(Some(99));
+            members.push(moved.update(host.db()).await.expect("a gone node"));
+        }
+        let refused = host
+            .manager
+            .retry_cluster(cluster.id, &requested)
+            .await
+            .map(|service| service.status)
+            .expect_err("there is no node 99");
+        assert!(
+            matches!(
+                &refused,
+                ExternalServiceError::ParameterValidationFailed { reason, .. }
+                    if reason.contains("[99]") && reason.contains("Nothing was changed")
+            ),
+            "{refused:?}"
+        );
+        host.assert_untouched(&cluster, &members).await;
+    }
+}
+
+/// The other service is on a worker whose agent runs on this very server: a
+/// Retry and an in-place restore are refused before a member is removed. On
+/// another machine the name is free here.
+#[tokio::test]
+async fn a_rebuild_beside_a_worker_on_the_same_host_removes_nothing() {
+    let Some(host) = Installation::new("a rebuild beside a worker").await else {
+        return;
+    };
+    let worker = host.worker(agent).await;
+    let standalone = host.service("orders-1", "standalone", "running").await;
+    host.place(&standalone, 3).await;
+    host.container(SHARED, "standalone-id", "postgres");
+    host.container("postgres-orders-monitor", "monitor-id", "postgres-cluster");
+    let cluster = host.failed_cluster(1).await;
+    let members = host.members_of(cluster.id).await;
+
+    let refused = host
+        .restore_in_place(&cluster)
+        .await
+        .expect_err("the name is taken on this machine");
+    assert!(
+        matches!(
+            &refused,
+            ExternalServiceError::ClusterRestoreFailed { outcome, .. } if outcome == OUTCOME_UNTOUCHED
+        ),
+        "{refused:?}"
+    );
+    host.assert_untouched(&cluster, &members).await;
+
+    let refused = host
+        .manager
+        .retry_cluster(cluster.id, &[])
+        .await
+        .map(|service| service.status)
+        .expect_err("the name is taken on this machine");
+    assert_taken(&refused, "orders", "orders-1");
+    host.assert_untouched(&cluster, &members).await;
+    let kept = host.find(cluster.id).await.expect("the cluster");
+    assert_eq!(kept.error_message, Some(refused.to_string()));
+    assert!(worker.asked().iter().all(|path| path.ends_with("/status")));
+
+    host.container(SHARED, "member-id", "postgres-cluster");
+    host.manager
+        .retry_cluster(cluster.id, &[])
+        .await
+        .expect("the worker is another machine");
+    host.settled(cluster.id).await;
+    assert!(!host.changes_to(SHARED).is_empty());
+}
+
+/// A member keeps the place it is asked for at, wherever the primary is in the
+/// list: the check before the Retry and the rebuild agree on its node.
+#[tokio::test]
+async fn a_retry_with_a_replica_before_the_primary_keeps_each_members_node() {
+    let Some(host) = Installation::new("a replica before the primary").await else {
+        return;
+    };
+    let _worker = host.worker(agent).await;
+    let standalone = host.service("orders-2", "standalone", "running").await;
+    host.container("postgres-orders-2", "here", "postgres");
+    for name in ["postgres-orders-monitor", SHARED] {
+        host.container(name, name, "postgres-cluster");
+    }
+    let cluster = host.failed_cluster(1).await;
+    let members = host.members_of(cluster.id).await;
+    let requested = [
+        placed("monitor", None),
+        placed("replica", Some(3)),
+        placed("primary", None),
+    ];
+
+    let refused = host
+        .manager
+        .retry_cluster(cluster.id, &requested)
+        .await
+        .map(|service| service.status)
+        .expect_err("the primary would have the name of a service here");
+    assert_taken(&refused, "orders", "orders-2");
+    host.assert_untouched(&cluster, &members).await;
+
+    // The same name on the replica's node, another machine, is not the primary's.
+    host.place(&standalone, 3).await;
+    host.manager
+        .retry_cluster(cluster.id, &requested)
+        .await
+        .expect("no member would have the taken name");
+    host.settled(cluster.id).await;
+    let rebuilt: Vec<(String, Option<i32>)> = host
+        .members_of(cluster.id)
+        .await
+        .into_iter()
+        .map(|member| (member.container_name, member.node_id))
+        .collect();
+    assert_eq!(
+        rebuilt,
+        [
+            ("postgres-orders-monitor".to_string(), None),
+            (SHARED.to_string(), Some(3)),
+            ("postgres-orders-2".to_string(), None),
+        ]
+    );
+}
+
+/// The member's container is its own, but the volume may be the data of the
+/// service with the same name. The cluster cannot be rebuilt on that volume,
+/// and would lose track of it: it stays whole.
+#[tokio::test]
+async fn a_rebuild_that_must_keep_a_volume_removes_nothing() {
+    let Some(host) = Installation::new("a volume that must be kept").await else {
+        return;
+    };
+    host.service("orders-1", "standalone", "running").await;
+    host.container(SHARED, "member-id", "postgres-cluster");
+    host.container("postgres-orders-monitor", "monitor-id", "postgres-cluster");
+    let cluster = host.failed_cluster(1).await;
+    host.know_container(SHARED, "member-id").await;
+    let members = host.members_of(cluster.id).await;
+
+    let refused = host
+        .restore_in_place(&cluster)
+        .await
+        .expect_err("the volume cannot be cleared");
+    assert!(
+        matches!(
+            &refused,
+            ExternalServiceError::ClusterRestoreFailed { outcome, reason, .. }
+                if outcome == OUTCOME_UNTOUCHED && reason.contains("postgres-orders-1_data")
+        ),
+        "{refused:?}"
+    );
+    host.assert_untouched(&cluster, &members).await;
+
+    // Even when the new members would not have the name.
+    host.manager
+        .retry_cluster(
+            cluster.id,
+            &[placed("primary", None), placed("monitor", None)],
+        )
+        .await
+        .map(|service| service.status)
+        .expect_err("the volume would be lost track of");
+    host.assert_untouched(&cluster, &members).await;
+}
+
+/// The other service's worker is gone for good, so nobody can tell whether its
+/// container is the one here. The cluster can still be deleted, and the
+/// deletion says which volume it left.
+#[tokio::test]
+async fn a_volume_a_deletion_leaves_is_reported() {
+    let Some(host) = Installation::new("a volume that is left").await else {
+        return;
+    };
+    let standalone = host.service("orders-1", "standalone", "unavailable").await;
+    let mut worker = nodes::ActiveModel::from(test_support::nodes_test_model(3)).reset_all();
+    worker.status = Set("offline".to_string());
+    nodes::Entity::insert(worker)
+        .exec(host.db())
+        .await
+        .expect("insert the lost node");
+    host.place(&standalone, 3).await;
+    host.container(SHARED, "member-id", "postgres-cluster");
+    host.container("postgres-orders-monitor", "monitor-id", "postgres-cluster");
+    let cluster = host.failed_cluster(1).await;
+    host.know_container(SHARED, "member-id").await;
+
+    let deletion = host
+        .manager
+        .delete_service(cluster.id)
+        .await
+        .expect("the cluster can be deleted");
+
+    assert!(host.find(cluster.id).await.is_none());
+    assert_eq!(
+        host.changes_to(SHARED),
+        [format!("DELETE /containers/{SHARED}")]
+    );
+    assert_eq!(
+        deletion.kept_volumes,
+        [KeptVolume {
+            volume_name: format!("{SHARED}_data"),
+            node_id: None,
+        }]
+    );
+}
+
+/// The same for the removal of one member, also when its container is gone.
+#[tokio::test]
+async fn a_volume_a_members_removal_leaves_is_reported() {
+    let Some(host) = Installation::new("a member's volume that is left").await else {
+        return;
+    };
+    host.service("orders-1", "standalone", "running").await;
+    let cluster = host.failed_cluster(1).await;
+    host.know_container(SHARED, "member-id").await;
+    let member = host.members_of(cluster.id).await.pop().expect("member 1");
+    let left = MemberContainer::VolumeLeft(KeptVolume {
+        volume_name: format!("{SHARED}_data"),
+        node_id: None,
+    });
+
+    host.docker.respond(
+        Method::GET,
+        &format!("/containers/{SHARED}/json"),
+        404,
+        json!({ "message": "no such container" }),
+    );
+    let removed = host
+        .manager
+        .remove_member_container(&member, &DroppedFromMonitor::FOR_TESTS)
+        .await;
+    assert_eq!(removed, left);
+    assert_eq!(host.changes_to(SHARED), Vec::<String>::new());
+
+    host.container(SHARED, "member-id", "postgres-cluster");
+    let removed = host
+        .manager
+        .remove_member_container(&member, &DroppedFromMonitor::FOR_TESTS)
+        .await;
+    assert_eq!(removed, left);
+    assert_eq!(
+        host.changes_to(SHARED),
+        [format!("DELETE /containers/{SHARED}")]
+    );
 }
 
 /// So does removing the member that failed.
@@ -500,30 +846,8 @@ async fn a_cluster_stays_whole_while_a_containers_owner_cannot_be_read() {
         .await
         .expect_err("the owner is not known");
     assert!(refused.to_string().contains("was not deleted"), "{refused}");
-    let seed = RestoreSeed {
-        ordinal: 1,
-        container_name: SHARED.to_string(),
-        staged: StagedClusterBackup {
-            volume: "staged".to_string(),
-            system_identifier: "7400000000000000001".to_string(),
-            databases: Vec::new(),
-        },
-    };
-    let specs = ["monitor", "replica"].map(|role| ClusterMemberRequest {
-        role: role.to_string(),
-        node_id: None,
-    });
     let refused = host
-        .manager
-        .replace_cluster_with_staged(
-            &cluster,
-            &host.docker.docker(),
-            &members,
-            &specs,
-            seed,
-            &HashMap::new(),
-            &crate::externalsvc::NoopRestoreGate,
-        )
+        .restore_in_place(&cluster)
         .await
         .expect_err("the owner is not known");
     assert!(
@@ -922,6 +1246,51 @@ async fn another_engine_may_have_the_name_of_a_cluster_member() {
     );
 }
 
+/// A service on a worker may run under its bare name if it is from before
+/// container names were recorded. One whose container is recorded under another
+/// name does not have the name it is called.
+#[tokio::test]
+async fn a_worker_service_has_its_bare_name_only_if_no_other_is_recorded() {
+    let Some(host) = Installation::new("a worker service's bare name").await else {
+        return;
+    };
+    let _worker = host.worker(agent).await;
+    let service = host.service(SHARED, "standalone", "running").await;
+    host.place(&service, 3).await;
+    let encryption = host.manager.encryption_service.clone();
+    let holders = || async {
+        let names = container_names_of("postgres", "cluster", "orders");
+        container_name_holders(host.db(), &encryption, &names, None, None)
+            .await
+            .expect("who has the names")
+            .into_iter()
+            .map(|holder| (holder.container, holder.held_as))
+            .collect::<Vec<_>>()
+    };
+    let bare = [(SHARED.to_string(), HeldAs::ItsContainer)];
+    assert_eq!(holders().await, bare);
+
+    for (recorded, expected) in [
+        (format!("postgres-{SHARED}"), &bare[..0]),
+        (SHARED.to_string(), &bare[..]),
+    ] {
+        let config = host
+            .manager
+            .encrypt_parameters(&HashMap::from([(
+                "container_name".to_string(),
+                json!(recorded),
+            )]))
+            .expect("encrypt the parameters");
+        external_services::Entity::update_many()
+            .col_expr(external_services::Column::Config, Expr::value(config))
+            .filter(external_services::Column::Id.eq(service.id))
+            .exec(host.db())
+            .await
+            .expect("record the container");
+        assert_eq!(holders().await, expected, "{recorded}");
+    }
+}
+
 /// A rename takes the container names of the new name. Saving a service under
 /// the name it has does not, so two services that clash since before stay
 /// editable.
@@ -987,7 +1356,19 @@ async fn an_import_is_refused_a_name_of_a_cluster() {
             .await
             .map(|service| service.name)
             .expect_err("the name is refused");
-        assert_taken(&refused, name, "billing");
+        if name == "imported" {
+            // Another service name would change nothing.
+            let message = refused.to_string();
+            assert!(message.contains("rename that container"), "{message}");
+            assert!(!message.contains("another name"), "{message}");
+            assert!(!message.contains("'billing'"), "{message}");
+            assert!(matches!(
+                refused,
+                ExternalServiceError::ServiceContainerNameConflict { .. }
+            ));
+        } else {
+            assert_taken(&refused, name, "billing");
+        }
     }
 
     // And the other way round: an imported container has a member's name.
@@ -1052,13 +1433,25 @@ async fn a_cluster_is_refused_a_name_a_restore_is_creating() {
 
     // The run's own service is no conflict, a cluster that exists is.
     let txn = host.db().begin().await.expect("a transaction");
-    reserve_restored_service_containers(&txn, "postgres", "orders-2", Some(run.id))
-        .await
-        .expect("its own name");
+    reserve_restored_service_containers(
+        &txn,
+        &host.manager.encryption_service,
+        "postgres",
+        "orders-2",
+        Some(run.id),
+    )
+    .await
+    .expect("its own name");
     host.service("orders", "cluster", "running").await;
-    let refused = reserve_restored_service_containers(&txn, "postgres", "orders-2", Some(run.id))
-        .await
-        .expect_err("the cluster has the name");
+    let refused = reserve_restored_service_containers(
+        &txn,
+        &host.manager.encryption_service,
+        "postgres",
+        "orders-2",
+        Some(run.id),
+    )
+    .await
+    .expect_err("the cluster has the name");
     assert_taken(&refused.into(), "orders-2", "orders");
     txn.rollback().await.expect("roll back");
 }
@@ -1093,7 +1486,15 @@ async fn two_requests_at_once_do_not_both_take_a_container_name() {
             let txn = host.db().begin().await.expect("a transaction");
             reserve_service_name(&txn, name, None).await?;
             let containers = container_names_of("postgres", topology, name);
-            reserve_container_names(&txn, name, containers, None, None).await?;
+            reserve_container_names(
+                &txn,
+                &host.manager.encryption_service,
+                name,
+                containers,
+                None,
+                None,
+            )
+            .await?;
             // Long enough for the other request to have read what is taken.
             tokio::time::sleep(Duration::from_millis(400)).await;
             external_services::ActiveModel {

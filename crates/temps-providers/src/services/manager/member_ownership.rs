@@ -54,6 +54,22 @@ pub(super) enum MemberRemains {
     NotTheMembers(String),
 }
 
+impl MemberRemains {
+    /// The volume of `member` that a removal of these remains leaves. A member
+    /// that had a container had a volume too, also if the container is gone.
+    pub(super) fn kept_volume(&self, member: MemberName<'_>) -> Option<KeptVolume> {
+        let kept = match self {
+            Self::ContainerAndVolume => false,
+            Self::ContainerOnly(_) => true,
+            Self::NotTheMembers(_) => member.container_id.is_some(),
+        };
+        kept.then(|| KeptVolume {
+            volume_name: format!("{}_data", member.container_name),
+            node_id: member.node_id,
+        })
+    }
+}
+
 /// A container found under a name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Found {
@@ -272,9 +288,14 @@ impl ExternalServiceManager {
         name: &str,
         own_service_id: Option<i32>,
     ) -> Result<Vec<ContainerNameHolder>, ExternalServiceError> {
-        let mut holders =
-            container_name_holders(self.db.as_ref(), &[name.to_string()], own_service_id, None)
-                .await?;
+        let mut holders = container_name_holders(
+            self.db.as_ref(),
+            &self.encryption_service,
+            &[name.to_string()],
+            own_service_id,
+            None,
+        )
+        .await?;
         holders.retain(ContainerNameHolder::may_have_a_container);
         Ok(holders)
     }
@@ -357,11 +378,17 @@ impl ExternalServiceManager {
         service_id: i32,
         members: &[service_members::Model],
     ) -> Result<Vec<ContainerNameHolder>, ExternalServiceError> {
-        let names: Vec<String> = members.iter().map(|m| m.container_name.clone()).collect();
-        let mut holders =
-            container_name_holders(self.db.as_ref(), &names, Some(service_id), None).await?;
-        holders.retain(ContainerNameHolder::may_have_a_container);
-        Ok(holders)
+        let members: Vec<(String, Option<i32>)> = members
+            .iter()
+            .map(|m| (m.container_name.clone(), m.node_id))
+            .collect();
+        containers_of_others(
+            self.db.as_ref(),
+            &self.encryption_service,
+            service_id,
+            &members,
+        )
+        .await
     }
 
     async fn remains_beside(
@@ -499,62 +526,141 @@ impl ExternalServiceManager {
         own_service_id: i32,
     ) -> Result<bool, ExternalServiceError> {
         let names = container_names_of(&service_type.to_string(), "standalone", instance);
-        Ok(
-            container_name_holders(self.db.as_ref(), &names, Some(own_service_id), None)
-                .await?
-                .iter()
-                .any(|holder| holder.node_id.is_none() && holder.may_have_a_container()),
+        Ok(container_name_holders(
+            self.db.as_ref(),
+            &self.encryption_service,
+            &names,
+            Some(own_service_id),
+            None,
         )
+        .await?
+        .iter()
+        .any(|holder| holder.node_id.is_none() && holder.may_have_a_container()))
     }
 
     /// Refuse to rebuild cluster `service` with `members`, in this order,
-    /// where another service on a member's machine has the member's container
+    /// where another service on a member's node has the member's container
     /// name. Asked before anything of the cluster is removed. No service takes
     /// a name of a cluster that exists, so nothing has to be locked.
+    ///
+    /// Reads the database only, so it can run in a transaction. What it cannot
+    /// tell, [`Self::refuse_member_names_on_shared_machines`] does.
     pub(super) async fn refuse_taken_member_names<C: sea_orm::ConnectionTrait>(
+        &self,
         db: &C,
         service: &external_services::Model,
         members: &[ClusterMemberRequest],
     ) -> Result<(), ExternalServiceError> {
-        let members: Vec<(String, Option<i32>)> = members
-            .iter()
-            .zip(0i32..)
-            .map(|(member, ordinal)| {
-                let name = if is_role_monitor(&member.role) {
-                    postgres_cluster_monitor_container_name(&service.name)
-                } else {
-                    postgres_cluster_member_container_name(&service.name, ordinal)
-                };
-                (name, member.node_id)
-            })
-            .collect();
-        let names: Vec<String> = members.iter().map(|(name, _)| name.clone()).collect();
-        let taken = container_name_holders(db, &names, Some(service.id), None)
+        let members = planned_containers(&service.name, members);
+        let holder = containers_of_others(db, &self.encryption_service, service.id, &members)
             .await?
             .into_iter()
             .find(|holder| {
-                holder.may_have_a_container()
-                    && members.iter().any(|(name, node_id)| {
-                        *name == holder.container && *node_id == holder.node_id
-                    })
+                members
+                    .iter()
+                    .any(|(name, node_id)| *name == holder.container && *node_id == holder.node_id)
             });
-        match taken {
-            None => Ok(()),
-            Some(holder) => {
-                info!(
-                    service_id = service.id,
-                    container = %holder.container,
-                    owner = %holder.owner,
-                    "Refusing to rebuild a cluster: another service has a member's container name"
-                );
-                Err(ExternalServiceError::ServiceContainerNameConflict {
-                    name: service.name.clone(),
-                    container: holder.container,
-                    owner: Box::new(holder.owner),
-                    advice: RECREATE_WITH_ANOTHER_NAME,
-                })
+        holder.map_or(Ok(()), |holder| Err(name_taken(service, holder)))
+    }
+
+    /// [`Self::refuse_taken_member_names`], also where the other service is
+    /// on another node of the same machine: a worker's agent may run on this
+    /// very server. Asks Docker and the workers, so no transaction may be open.
+    pub(super) async fn refuse_member_names_on_shared_machines(
+        &self,
+        service: &external_services::Model,
+        members: &[ClusterMemberRequest],
+    ) -> Result<(), ExternalServiceError> {
+        let members = planned_containers(&service.name, members);
+        let others = containers_of_others(
+            self.db.as_ref(),
+            &self.encryption_service,
+            service.id,
+            &members,
+        )
+        .await?;
+        for (name, node_id) in &members {
+            let others = holders_of(&others, name);
+            if others.is_empty() {
+                continue;
+            }
+            let found = self.container_under(*node_id, name).await?;
+            let holder = self
+                .on_the_same_machine(others, *node_id, name, found.as_ref())
+                .await
+                .into_iter()
+                .next();
+            if let Some(holder) = holder {
+                return Err(name_taken(service, holder));
             }
         }
+        Ok(())
+    }
+}
+
+/// Why the volume of one of `members` cannot be removed, by what `remains`.
+pub(super) fn volume_to_keep(
+    members: &[service_members::Model],
+    remains: &HashMap<i32, MemberRemains>,
+) -> Option<String> {
+    members.iter().find_map(|member| {
+        let kept = remains.get(&member.id)?.kept_volume(member.into())?;
+        Some(format!(
+            "the data volume {kept} may be another service's and cannot be cleared"
+        ))
+    })
+}
+
+/// The container and the node of each of `members`, in the order they are asked
+/// for, of a cluster named `cluster`.
+pub(super) fn planned_containers(
+    cluster: &str,
+    members: &[ClusterMemberRequest],
+) -> Vec<(String, Option<i32>)> {
+    members
+        .iter()
+        .zip(0i32..)
+        .map(|(member, ordinal)| {
+            let name = if is_role_monitor(&member.role) {
+                postgres_cluster_monitor_container_name(cluster)
+            } else {
+                postgres_cluster_member_container_name(cluster, ordinal)
+            };
+            (name, member.node_id)
+        })
+        .collect()
+}
+
+/// The services, other than `service_id`, that can have a container under the
+/// name of one of `members` on some machine.
+async fn containers_of_others<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    encryption: &temps_core::EncryptionService,
+    service_id: i32,
+    members: &[(String, Option<i32>)],
+) -> Result<Vec<ContainerNameHolder>, ExternalServiceError> {
+    let names: Vec<String> = members.iter().map(|(name, _)| name.clone()).collect();
+    let mut holders =
+        container_name_holders(db, encryption, &names, Some(service_id), None).await?;
+    holders.retain(ContainerNameHolder::may_have_a_container);
+    Ok(holders)
+}
+
+fn name_taken(
+    service: &external_services::Model,
+    holder: ContainerNameHolder,
+) -> ExternalServiceError {
+    info!(
+        service_id = service.id,
+        container = %holder.container,
+        owner = %holder.owner,
+        "Refusing to rebuild a cluster: another service has a member's container name"
+    );
+    ExternalServiceError::ServiceContainerNameConflict {
+        name: service.name.clone(),
+        container: holder.container,
+        owner: Box::new(holder.owner),
+        advice: RECREATE_WITH_ANOTHER_NAME,
     }
 }
 

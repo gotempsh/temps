@@ -343,9 +343,10 @@ impl ExternalServiceManager {
     /// remaining id has no `nodes` row.
     ///
     /// Runs before any container is created so an unknown node is a rejected
-    /// request rather than a half-built cluster.
-    async fn resolve_member_placement(
-        db: &DatabaseConnection,
+    /// request rather than a half-built cluster. A Retry also runs it before it
+    /// removes the previous members.
+    pub(super) async fn resolve_member_placement<C: sea_orm::ConnectionTrait>(
+        db: &C,
         service_id: i32,
         member_requests: &[ClusterMemberRequest],
     ) -> Result<Vec<ClusterMemberRequest>, ExternalServiceError> {
@@ -627,6 +628,7 @@ impl ExternalServiceManager {
                     }
                 })
             })?;
+        let members = pair_by_ordinal(service_id, member_results, &member_specs)?;
 
         // Record the intended membership before building anything.
         //
@@ -651,8 +653,7 @@ impl ExternalServiceManager {
         let (pre_created, base_port) = precreate_cluster_members(
             self.db.as_ref(),
             service_id,
-            &member_results,
-            &member_specs,
+            &members,
             restore_seed.is_some(),
         )
         .await?;
@@ -720,10 +721,13 @@ impl ExternalServiceManager {
         // Create each member container (in order: monitor first, then data nodes)
         let create_result: Result<(), ExternalServiceError> = async {
             let roles: Vec<&str> = member_specs.iter().map(|m| m.role.as_str()).collect();
-            let seed_index = restore_seed.and_then(|seed| usize::try_from(seed.ordinal).ok());
-            for index in super::cluster_restore::member_creation_order(&roles, seed_index) {
-                let (Some(result), Some(spec)) = (member_results.get(index), member_specs.get(index))
-                else {
+            // The data member created first becomes the primary.
+            let first = match restore_seed {
+                Some(seed) => usize::try_from(seed.ordinal).ok(),
+                None => roles.iter().position(|role| *role == "primary"),
+            };
+            for index in super::cluster_restore::member_creation_order(&roles, first) {
+                let Some((result, spec)) = members.get(index) else {
                     return Err(ExternalServiceError::InternalError {
                         reason: format!(
                             "cluster init of service {service_id} returned no member for index {index}"
@@ -1223,10 +1227,10 @@ impl ExternalServiceManager {
         superuser_gate.verdict(service_id, gate)?;
         if let Some(seed) = restore_seed {
             // Every other data member must have cloned the seed.
-            let standbys: Vec<String> = member_results
+            let standbys: Vec<String> = members
                 .iter()
-                .filter(|m| is_role_data_member(&m.role) && m.ordinal != seed.ordinal)
-                .map(|m| m.container_name.clone())
+                .filter(|(m, _)| is_role_data_member(&m.role) && m.ordinal != seed.ordinal)
+                .map(|(m, _)| m.container_name.clone())
                 .collect();
             self.verify_restored_cluster(&service, seed, &standbys)
                 .await?;
@@ -1828,6 +1832,38 @@ impl ExternalServiceManager {
     }
 }
 
+/// What the engine planned for each of `specs`, in their order. An engine lists
+/// its members as it wants them created, so only the ordinal says which spec a
+/// result is for.
+fn pair_by_ordinal(
+    service_id: i32,
+    results: Vec<ClusterMemberResult>,
+    specs: &[ClusterMemberSpec],
+) -> Result<Vec<(ClusterMemberResult, ClusterMemberSpec)>, ExternalServiceError> {
+    let planned: Vec<i32> = results.iter().map(|result| result.ordinal).collect();
+    let mismatch = || ExternalServiceError::InitializationFailed {
+        id: service_id,
+        reason: format!(
+            "the cluster's members were planned with ordinals {planned:?} instead of {:?}",
+            specs.iter().map(|spec| spec.ordinal).collect::<Vec<_>>()
+        ),
+    };
+    if results.len() != specs.len() {
+        return Err(mismatch());
+    }
+    let mut by_ordinal: HashMap<i32, ClusterMemberResult> = results
+        .into_iter()
+        .map(|result| (result.ordinal, result))
+        .collect();
+    specs
+        .iter()
+        .map(|spec| {
+            let result = by_ordinal.remove(&spec.ordinal).ok_or_else(mismatch)?;
+            Ok((result, spec.clone()))
+        })
+        .collect()
+}
+
 /// Persist the complete intended topology as one transaction so a database
 /// failure cannot leave a retry with only a prefix of the requested members.
 ///
@@ -1847,8 +1883,7 @@ impl ExternalServiceManager {
 async fn precreate_cluster_members(
     db: &DatabaseConnection,
     service_id: i32,
-    member_results: &[ClusterMemberResult],
-    member_specs: &[ClusterMemberSpec],
+    members: &[(ClusterMemberResult, ClusterMemberSpec)],
     replace_existing: bool,
 ) -> Result<(HashMap<i32, service_members::Model>, u16), ExternalServiceError> {
     use sea_orm::ConnectionTrait;
@@ -1889,7 +1924,7 @@ async fn precreate_cluster_members(
     let mut pre_created = HashMap::new();
     let mut assigned: BTreeSet<u16> = BTreeSet::new();
 
-    for (result, spec) in member_results.iter().zip(member_specs.iter()) {
+    for (result, spec) in members {
         let port =
             cluster_member_host_port(base_port, result.ordinal, is_role_monitor(&result.role))
                 .ok_or_else(|| ExternalServiceError::ClusterPortsUnavailable {

@@ -295,6 +295,9 @@ async fn settle_refused_drop(
 pub(crate) enum MemberContainer {
     /// Removed, or never there.
     Gone,
+    /// The container is gone, and its volume, which may be another service's,
+    /// was left.
+    VolumeLeft(KeptVolume),
     /// On a lost node, which cannot be reached: they are removed when the
     /// node comes back.
     Orphaned,
@@ -726,15 +729,18 @@ impl ExternalServiceManager {
         _dropped: &DroppedFromMonitor,
     ) -> MemberContainer {
         let service_id = member.service_id;
-        let volume_too = match self.member_remains(member.into()).await {
-            Ok(MemberRemains::ContainerAndVolume) => true,
-            Ok(MemberRemains::ContainerOnly(reason)) => {
-                warn!(service_id, member_id = member.id, %reason, "Keeping a volume");
-                false
-            }
-            Ok(MemberRemains::NotTheMembers(_)) => return MemberContainer::Gone,
+        let remains = match self.member_remains(member.into()).await {
+            Ok(remains) => remains,
             Err(error) => return MemberContainer::Kept(error.to_string()),
         };
+        let kept_volume = remains.kept_volume(member.into());
+        if let Some(volume) = &kept_volume {
+            warn!(service_id, member_id = member.id, %volume, "Keeping a volume");
+        }
+        let without_volume = kept_volume.map_or(MemberContainer::Gone, MemberContainer::VolumeLeft);
+        if matches!(remains, MemberRemains::NotTheMembers(_)) {
+            return without_volume;
+        }
         if let Some(node_id) = member.node_id {
             // Remote: dispatch to the worker's agent, within a bound.
             let removed = within(
@@ -815,8 +821,8 @@ impl ExternalServiceManager {
                 member.container_name, reason
             ));
         }
-        if !volume_too {
-            return MemberContainer::Gone;
+        if without_volume != MemberContainer::Gone {
+            return without_volume;
         }
         let volume_name = format!("{}_data", member.container_name);
         let removed = docker

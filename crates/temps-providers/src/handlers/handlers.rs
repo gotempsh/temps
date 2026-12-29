@@ -9,7 +9,7 @@ use super::types::AppState;
 use axum::{
     extract::{Extension, Path, Query, State},
     http::{header, StatusCode},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::{delete, get, patch, post, put},
     Json, Router,
 };
@@ -43,12 +43,13 @@ use crate::handlers::types::{
     AddClusterMemberRequest, AvailableContainerInfo, ClusterHealthReportResponse,
     ClusterMemberHealthResponse, ContinuousArchiveSourceResponse, CreateExternalServiceRequest,
     EnvironmentVariableInfo, ExternalServiceDetails, ExternalServiceInfo, HealthCheckEntryResponse,
-    ImportExternalServiceRequest, LinkServiceRequest, MigrateS3ServiceRequest, ProjectServiceInfo,
-    ProviderMetadata, RepointContinuousArchiveSourceRequest, RetryClusterRequest,
-    RuntimeCredentialsResponse, SensitiveValueResponse, ServiceDownAlertResponse,
-    ServiceHealthResponse, ServiceHealthStatusBatchResponse, ServiceHealthStatusEntryResponse,
-    ServiceMemberInfo, ServiceParameter, ServiceTypeInfo, ServiceTypeParametersQuery,
-    ServiceTypeRoute, UpdateExternalServiceRequest, UpgradeExternalServiceRequest,
+    ImportExternalServiceRequest, KeptVolumeInfo, LinkServiceRequest, MigrateS3ServiceRequest,
+    ProjectServiceInfo, ProviderMetadata, RemovalWithKeptVolumes,
+    RepointContinuousArchiveSourceRequest, RetryClusterRequest, RuntimeCredentialsResponse,
+    SensitiveValueResponse, ServiceDownAlertResponse, ServiceHealthResponse,
+    ServiceHealthStatusBatchResponse, ServiceHealthStatusEntryResponse, ServiceMemberInfo,
+    ServiceParameter, ServiceTypeInfo, ServiceTypeParametersQuery, ServiceTypeRoute,
+    UpdateExternalServiceRequest, UpgradeExternalServiceRequest,
 };
 use crate::services::{DatabaseProvisioningConfig, EnvironmentVariableOptions, SwitchoverStatus};
 use temps_core::AuditContext;
@@ -1361,6 +1362,11 @@ fn service_deleted_audit(
             .map(ToString::to_string)
             .collect(),
         unrevoked_credential_project_ids: deletion.unrevoked_credential_project_ids.clone(),
+        kept_volumes: deletion
+            .kept_volumes
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
         rollback_reason,
     }
 }
@@ -1384,6 +1390,7 @@ async fn rollback_unlinked_service(
         Ok(deletion) => {
             if !deletion.orphaned_containers.is_empty()
                 || !deletion.unrevoked_credential_project_ids.is_empty()
+                || !deletion.kept_volumes.is_empty()
             {
                 let audit = service_deleted_audit(
                     context,
@@ -1427,7 +1434,7 @@ async fn rollback_unlinked_service(
         (status = 200, description = "Service updated successfully", body = ExternalServiceInfo),
         (status = 400, description = "Invalid request"),
         (status = 404, description = "Service not found"),
-        (status = 409, description = "A major upgrade is in progress, duplicate service names prevent safe resource control, or the service runs on a worker node and the change needs a new container (then nothing was changed)"),
+        (status = 409, description = "The new name, or the container name that goes with it, belongs to another service or an active restore, a major upgrade is in progress, duplicate service names prevent safe resource control, or the service runs on a worker node and the change needs a new container (then nothing was changed)"),
         (status = 422, description = "A plugin does not allow this image for a managed service; nothing was changed", body = temps_core::problemdetails::ProblemDetails, content_type = "application/problem+json"),
         (status = 500, description = "Internal server error")
     ),
@@ -1934,6 +1941,7 @@ pub struct DeleteServiceQuery {
     path = "/external-services/{id}",
     tag = "External Services",
     responses(
+        (status = 200, description = "Service deleted, but data volumes of its members were left in place because another service may use them; they are listed", body = RemovalWithKeptVolumes),
         (status = 204, description = "Service deleted successfully"),
         (status = 400, description = "Cannot delete: service is still linked to projects (pass unlink=true)"),
         (status = 401, description = "Authentication required"),
@@ -2021,6 +2029,16 @@ fn deletion_not_prepared(service_id: i32) -> Problem {
         .build()
 }
 
+/// The answer to a removal: 204, or 200 naming the volumes it `kept`, which
+/// nothing in Temps knows of from here on.
+fn removed(kept: impl IntoIterator<Item = crate::services::KeptVolume>) -> Response {
+    let kept_volumes: Vec<KeptVolumeInfo> = kept.into_iter().map(Into::into).collect();
+    if kept_volumes.is_empty() {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    Json(RemovalWithKeptVolumes { kept_volumes }).into_response()
+}
+
 /// Delete the service (and its links, if `unlink`), audit it and take it off
 /// the networks of the projects it was linked to.
 async fn delete_and_reconcile(
@@ -2030,7 +2048,7 @@ async fn delete_and_reconcile(
     unlinked_projects: Vec<i32>,
     user_id: i32,
     metadata: RequestMetadata,
-) -> Result<StatusCode, Problem> {
+) -> Result<Response, Problem> {
     let id = service.id;
     // So its down alarms can be matched to it after the deletion clears
     // their `service_id` (see `resolve_deleted_service_alarms`). Refused,
@@ -2120,7 +2138,7 @@ async fn delete_and_reconcile(
     )
     .await?;
 
-    Ok(StatusCode::NO_CONTENT)
+    Ok(removed(deletion.kept_volumes))
 }
 
 /// Reconcile the application network of every project service `service_id`
@@ -2810,9 +2828,10 @@ async fn start_service(
     request_body = RetryClusterRequest,
     responses(
         (status = 200, description = "Cluster retry initiated", body = ExternalServiceInfo),
-        (status = 400, description = "Service is not a failed cluster"),
+        (status = 400, description = "Service is not a failed cluster, the members cannot be placed as requested (an unknown node, for example), or a member's data volume may be another service's; nothing was removed"),
         (status = 403, description = "Insufficient permissions or deployment-token caller"),
         (status = 404, description = "Service not found"),
+        (status = 409, description = "Another service has the container name of one of the members, or another action on the cluster is in progress; nothing was removed"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -3013,6 +3032,7 @@ async fn get_cluster_member(
     path = "/external-services/{id}/members/{member_id}",
     tag = "External Services",
     responses(
+        (status = 200, description = "Cluster member removed, but its data volume was left in place because another service may use it; it is listed", body = RemovalWithKeptVolumes),
         (status = 204, description = "Cluster member removed"),
         (status = 400, description = "Validation failed (monitor, primary, or quorum violation)"),
         (status = 403, description = "Insufficient permissions, deployment-token caller, or the host policy of the failover monitor's worker node denies dropping the member. No data was removed; a member that stays `removing` may already be dropped from the monitor (an earlier attempt got no answer), so remove it again"),
@@ -3060,12 +3080,13 @@ async fn remove_cluster_member(
                 service_name,
                 member_id,
                 orphaned_container: removal.orphaned_container.map(|c| c.to_string()),
+                kept_volume: removal.kept_volume.as_ref().map(ToString::to_string),
             };
             if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
                 error!("Failed to create audit log: {}", e);
             }
 
-            Ok(StatusCode::NO_CONTENT)
+            Ok(removed(removal.kept_volume))
         }
         Err(e) => {
             error!(
@@ -4527,6 +4548,8 @@ async fn update_service_log_ingestion(
         UpdateExternalServiceRequest,
         UpgradeExternalServiceRequest,
         MigrateS3ServiceRequest,
+        RemovalWithKeptVolumes,
+        KeptVolumeInfo,
         crate::services::S3MigrationReport,
         RepointContinuousArchiveSourceRequest,
         ContinuousArchiveSourceResponse,
@@ -4649,6 +4672,10 @@ mod tests {
                 legacy_container_name: None,
             }],
             unrevoked_credential_project_ids: vec![3],
+            kept_volumes: vec![crate::services::KeptVolume {
+                volume_name: "postgres-orders-1_data".to_string(),
+                node_id: None,
+            }],
         };
         let audit = service_deleted_audit(
             context.clone(),
@@ -4664,6 +4691,10 @@ mod tests {
             "'s3-assets' on node 'worker-4' (id 4)"
         );
         assert_eq!(json["unrevoked_credential_project_ids"][0], 3);
+        assert_eq!(
+            json["kept_volumes"][0],
+            "'postgres-orders-1_data' on the control plane"
+        );
         assert_eq!(json["rollback_reason"], "could not link it to project 3");
 
         let clean = service_deleted_audit(
@@ -4678,6 +4709,7 @@ mod tests {
         for field in [
             "orphaned_containers",
             "unrevoked_credential_project_ids",
+            "kept_volumes",
             "rollback_reason",
         ] {
             assert!(json.get(field).is_none(), "{field} omitted: {json}");
@@ -4737,6 +4769,59 @@ mod tests {
                 "{method} {path} does not declare a 400"
             );
         }
+    }
+
+    /// These refuse a service whose container name another one has.
+    #[test]
+    fn handlers_that_can_refuse_a_container_name_declare_the_409() {
+        let spec = serde_json::to_value(<ExternalServiceApiDoc as OpenApi>::openapi())
+            .expect("the API document serializes");
+        for (method, path) in [
+            ("post", "/external-services"),
+            ("post", "/external-services/import"),
+            ("put", "/external-services/{id}"),
+            ("post", "/external-services/{id}/retry"),
+        ] {
+            let conflict = &spec["paths"][path][method]["responses"]["409"]["description"];
+            assert!(
+                conflict
+                    .as_str()
+                    .is_some_and(|text| text.contains("container")),
+                "{method} {path}: {conflict}"
+            );
+        }
+    }
+
+    /// A volume nothing in Temps knows of any more is named in the answer to
+    /// the request that left it.
+    #[tokio::test]
+    async fn a_removal_answers_with_the_volumes_it_left() {
+        assert_eq!(removed(None).status(), StatusCode::NO_CONTENT);
+
+        let answer = removed([
+            crate::services::KeptVolume {
+                volume_name: "postgres-orders-1_data".to_string(),
+                node_id: None,
+            },
+            crate::services::KeptVolume {
+                volume_name: "postgres-orders-2_data".to_string(),
+                node_id: Some(3),
+            },
+        ]);
+        assert_eq!(answer.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
+            .await
+            .expect("the body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+        let kept = &body["kept_volumes"];
+        assert_eq!(kept[0]["volume_name"], "postgres-orders-1_data");
+        assert_eq!(kept[0].get("node_id"), None);
+        assert_eq!(kept[1]["node_id"], 3);
+        let reason = kept[1]["reason"].as_str().unwrap_or_default();
+        assert!(
+            reason.contains("docker volume rm postgres-orders-2_data"),
+            "{reason}"
+        );
     }
 
     #[test]

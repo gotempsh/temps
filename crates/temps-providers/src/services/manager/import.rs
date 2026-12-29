@@ -197,7 +197,31 @@ impl ExternalServiceManager {
             &request.name,
         );
         containers.push(container_name.to_string());
-        reserve_container_names(&name_transaction, &request.name, containers, None, None).await?;
+        reserve_container_names(
+            &name_transaction,
+            &self.encryption_service,
+            &request.name,
+            containers,
+            None,
+            None,
+        )
+        .await
+        .map_err(|error| match error {
+            // Another service name would not free the container's own.
+            ServiceIdentityReservationError::ContainerNameTaken {
+                name,
+                container,
+                owner,
+            } if container == container_name => {
+                ExternalServiceError::ServiceContainerNameConflict {
+                    name,
+                    container,
+                    owner: Box::new(owner),
+                    advice: RENAME_THE_CONTAINER,
+                }
+            }
+            error => error.into(),
+        })?;
 
         let _image = container.config.and_then(|c| c.image).ok_or_else(|| {
             ExternalServiceError::InternalError {

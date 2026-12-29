@@ -3,7 +3,7 @@
 
 //! Cluster start/stop claims, role reconcilers and cluster retry.
 
-use super::member_ownership::MemberRemains;
+use super::member_ownership::{volume_to_keep, MemberRemains};
 use crate::services::*;
 use chrono::Utc;
 use sea_orm::sea_query::Expr;
@@ -570,7 +570,25 @@ impl ExternalServiceManager {
         // Before tearing anything down: a member list that cannot fit would
         // only fail again after the leftover members were removed.
         validate_cluster_member_count(&service.name, effective_members.len())?;
-        Self::refuse_taken_member_names(lock, &service, &effective_members).await?;
+        // So would one with a node that is gone, or whose network is down.
+        let effective_members =
+            Self::resolve_member_placement(lock, service_id, &effective_members)
+                .await
+                .map_err(|error| match error {
+                    ExternalServiceError::ParameterValidationFailed { service_id, reason } => {
+                        ExternalServiceError::ParameterValidationFailed {
+                            service_id,
+                            reason: format!(
+                                "{reason} Nothing was changed: retry with a list of members on \
+                                 nodes that can have them, or delete this cluster and create it \
+                                 again"
+                            ),
+                        }
+                    }
+                    other => other,
+                })?;
+        self.refuse_taken_member_names(lock, &service, &effective_members)
+            .await?;
 
         // Update status to "creating" and clear previous error
         let mut service_update: external_services::ActiveModel = service.into();
@@ -601,6 +619,44 @@ impl ExternalServiceManager {
         if let Err(unmarked) = marked {
             // `creating` can be retried and deleted as well.
             warn!(service_id, error = %unmarked, "Could not mark a refused Retry as failed");
+        }
+    }
+
+    /// What a claimed Retry of cluster `service_id` may remove of each of its
+    /// `leftover` members. `Err` if it must not remove any: the cluster could
+    /// not be rebuilt as `rebuilt`, or something would be lost track of, since
+    /// the members' rows go with them.
+    async fn remains_before_retry(
+        &self,
+        service_id: i32,
+        leftover: &[service_members::Model],
+        rebuilt: &[ClusterMemberRequest],
+    ) -> Result<HashMap<i32, MemberRemains>, ExternalServiceError> {
+        let not_rebuilt = |error: ExternalServiceError| match error {
+            taken @ ExternalServiceError::ServiceContainerNameConflict { .. } => taken,
+            error => ExternalServiceError::InternalError {
+                reason: format!(
+                    "{error}. The cluster was not rebuilt; retry it again, or delete it"
+                ),
+            },
+        };
+        let service = self.get_service(service_id).await?;
+        self.refuse_member_names_on_shared_machines(&service, rebuilt)
+            .await
+            .map_err(not_rebuilt)?;
+        let remains = self
+            .remains_by_member(service_id, leftover)
+            .await
+            .map_err(not_rebuilt)?;
+        match volume_to_keep(leftover, &remains) {
+            None => Ok(remains),
+            Some(reason) => Err(ExternalServiceError::ParameterValidationFailed {
+                service_id,
+                reason: format!(
+                    "{reason}, so the cluster was not rebuilt and nothing was removed. Delete \
+                     this cluster, which keeps that volume, and create it again with another name"
+                ),
+            }),
         }
     }
 
@@ -643,26 +699,23 @@ impl ExternalServiceManager {
         };
         lock.commit().await?;
 
-        // All of them before any is removed: the rows go below, and a container
-        // that is left without one is lost track of.
-        let remains = match self.remains_by_member(service_id, &leftover_members).await {
+        let remains = match self
+            .remains_before_retry(service_id, &leftover_members, &effective_members)
+            .await
+        {
             Ok(remains) => remains,
             Err(error) => {
-                let error = ExternalServiceError::InternalError {
-                    reason: format!(
-                        "{error}. The cluster was not rebuilt; retry it again, or delete it"
-                    ),
-                };
                 self.give_up_retry(service_id, &error).await;
                 return Err(error);
             }
         };
         for member in &leftover_members {
-            let volume_too = match remains.get(&member.id) {
-                Some(MemberRemains::ContainerAndVolume) => true,
-                Some(MemberRemains::ContainerOnly(_)) => false,
-                Some(MemberRemains::NotTheMembers(_)) | None => continue,
-            };
+            if !matches!(
+                remains.get(&member.id),
+                Some(MemberRemains::ContainerAndVolume)
+            ) {
+                continue;
+            }
             // Try to remove the container (ignore errors — it may not exist)
             if let Some(node_id) = member.node_id {
                 if let Ok(client) = self.get_remote_client(node_id).await {
@@ -685,15 +738,13 @@ impl ExternalServiceManager {
                     .await;
 
                 // Also remove the volume
-                if volume_too {
-                    let volume_name = format!("{}_data", member.container_name);
-                    let _ = docker
-                        .remove_volume(
-                            &volume_name,
-                            None::<bollard::query_parameters::RemoveVolumeOptions>,
-                        )
-                        .await;
-                }
+                let volume_name = format!("{}_data", member.container_name);
+                let _ = docker
+                    .remove_volume(
+                        &volume_name,
+                        None::<bollard::query_parameters::RemoveVolumeOptions>,
+                    )
+                    .await;
             } else {
                 debug!(
                     container_name = %member.container_name,

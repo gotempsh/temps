@@ -42,6 +42,7 @@ import {
 import type {
   CreatableServiceTypeRoute,
   ExternalServiceInfo,
+  RemovalWithKeptVolumes,
   ServiceClusterDnsStatus,
   ServiceTypeRoute,
   ServiceAlertRuleResponse,
@@ -1066,17 +1067,30 @@ async function removeService(options: RemoveOptions): Promise<void> {
     }
   }
 
-  await withSpinner('Removing service...', async () => {
-    const { error } = await deleteService({
+  const removal = await withSpinner('Removing service...', async () => {
+    const { data, error } = await deleteService({
       client,
       path: { id },
     })
     if (error) {
       throw new Error(getErrorMessage(error))
     }
+    return data
   })
 
   success('Service removed')
+  for (const line of keptVolumeLines(removal)) warning(line)
+}
+
+/**
+ * One line for each data volume of a cluster that its removal left on its host.
+ * Nothing in Temps lists them afterwards. An ordinary removal has no body.
+ */
+export function keptVolumeLines(removal: RemovalWithKeptVolumes | void | null): string[] {
+  return (removal?.kept_volumes ?? []).map((volume) => {
+    const place = volume.node_id == null ? 'the control plane' : `node ${volume.node_id}`
+    return sanitizeTerminalText(`Volume ${volume.volume_name} was left on ${place}. ${volume.reason}`)
+  })
 }
 
 async function startServiceAction(options: StartStopOptions): Promise<void> {

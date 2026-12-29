@@ -54,11 +54,13 @@ impl InstantiationEngine {
                 .check_new_service_name(service_type, &name)
                 .await
                 .map_err(|error| match error {
-                    temps_providers::ExternalServiceError::ServiceNameConflict { name, .. }
-                    | temps_providers::ExternalServiceError::ServiceNameRestoreConflict {
+                    temps_providers::ExternalServiceError::ServiceNameConflict { name, .. } => {
+                        InstantiationError::DatabaseNameTaken { name }
+                    }
+                    temps_providers::ExternalServiceError::ServiceNameRestoreConflict {
                         name,
                         ..
-                    } => InstantiationError::DatabaseNameTaken { name },
+                    } => InstantiationError::DatabaseBeingRestored { name },
                     error => error.into(),
                 })?;
         }

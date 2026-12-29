@@ -30,7 +30,7 @@ use std::time::Duration;
 use super::cluster_backup::{cluster_fetch_target, walg_env_entries};
 use super::cluster_members::{removal_may_still_run, MEMBER_REMOVAL_SETTLED_AFTER};
 use super::cluster_superuser::SuperuserGate;
-use super::member_ownership::MemberRemains;
+use super::member_ownership::{planned_containers, volume_to_keep, MemberRemains};
 use crate::externalsvc::postgres_cluster_walg_restore::{
     self as node, ClusterRestoreStage, StageFetch, StagedClusterBackup,
 };
@@ -539,6 +539,17 @@ impl ExternalServiceManager {
             .remains_by_member(service.id, members)
             .await
             .map_err(|error| restore_failed(service, step::TEARDOWN, error, OUTCOME_UNTOUCHED))?;
+        if let Some(reason) = name_not_cleared(&service.name, members, member_specs, &remains) {
+            return Err(restore_failed(
+                service,
+                step::TEARDOWN,
+                reason,
+                OUTCOME_UNTOUCHED,
+            ));
+        }
+        self.refuse_member_names_on_shared_machines(service, member_specs)
+            .await
+            .map_err(|error| restore_failed(service, step::TEARDOWN, error, OUTCOME_UNTOUCHED))?;
 
         // ---- teardown: the only destructive step ----
         // Staging may have taken hours with the service `running`: claim it
@@ -682,7 +693,7 @@ impl ExternalServiceManager {
                 MEMBER_REMOVAL_SETTLED_AFTER.num_minutes()
             ));
         }
-        Self::refuse_taken_member_names(&txn, &locked, rebuilt)
+        self.refuse_taken_member_names(&txn, &locked, rebuilt)
             .await
             .map_err(|error| error.to_string())?;
         let mut update: external_services::ActiveModel = locked.into();
@@ -742,7 +753,8 @@ impl ExternalServiceManager {
             {
                 warn!(member_id = m.id, error = %error, "Restore: could not drop a member's DNS records");
             }
-            if matches!(remains, MemberRemains::NotTheMembers(_)) {
+            // A volume to keep has already refused the restore.
+            if *remains != MemberRemains::ContainerAndVolume {
                 continue;
             }
             let _ = docker
@@ -754,10 +766,6 @@ impl ExternalServiceManager {
                     }),
                 )
                 .await;
-            if let MemberRemains::ContainerOnly(reason) = remains {
-                warn!(member_id = m.id, %reason, "Restore: keeping a volume");
-                continue;
-            }
             let volume_name = format!("{}_data", m.container_name);
             if let Err(error) = docker
                 .remove_volume(
@@ -1156,6 +1164,37 @@ pub(super) fn members_changed_since_staging(
         names(staged),
         names(current)
     ))
+}
+
+/// Why the teardown of `members` would not clear the names of the `rebuilt`
+/// cluster `cluster`, by what `remains` of each member: the seed needs an empty
+/// volume, and a container that is not a member's stays where it is.
+fn name_not_cleared(
+    cluster: &str,
+    members: &[service_members::Model],
+    rebuilt: &[ClusterMemberRequest],
+    remains: &HashMap<i32, MemberRemains>,
+) -> Option<String> {
+    let needed = planned_containers(cluster, rebuilt);
+    let kept = volume_to_keep(members, remains).or_else(|| {
+        members.iter().find_map(|member| {
+            let name = &member.container_name;
+            match remains.get(&member.id) {
+                Some(MemberRemains::NotTheMembers(reason))
+                    if needed.iter().any(|(needed, _)| needed == name) =>
+                {
+                    Some(reason.clone())
+                }
+                _ => None,
+            }
+        })
+    });
+    kept.map(|reason| {
+        format!(
+            "{reason}, so the cluster cannot be rebuilt in place. Restore the backup to a new \
+             service instead"
+        )
+    })
 }
 
 /// Why an in-place restore of a cluster with `members` is refused before

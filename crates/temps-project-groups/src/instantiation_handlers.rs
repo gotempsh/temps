@@ -167,6 +167,7 @@ impl From<InstantiationError> for Problem {
             ),
             InstantiationError::SlugsExhausted { .. }
             | InstantiationError::DatabaseNameTaken { .. }
+            | InstantiationError::DatabaseBeingRestored { .. }
             | InstantiationError::RouteTaken { .. } => {
                 instantiation_problem(StatusCode::CONFLICT, "Name Already In Use", &error)
             }

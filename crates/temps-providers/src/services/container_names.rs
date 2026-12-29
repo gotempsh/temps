@@ -20,6 +20,7 @@
 //! would find its name taken.
 
 use sea_orm::{ConnectionTrait, DbErr, FromQueryResult, Statement};
+use temps_core::EncryptionService;
 use temps_providers_core::externalsvc::naming::{
     postgres_cluster_member_container_name, postgres_cluster_monitor_container_name,
 };
@@ -121,12 +122,31 @@ struct HolderRow {
     name: String,
     node_id: Option<i32>,
     container_id: Option<String>,
+    /// The encrypted parameters of a `bare_name`, `NULL` for the others.
+    config: Option<String>,
+}
+
+/// The container name a service's encrypted parameters say it has. `None` for a
+/// service from before that was recorded, or if they cannot be read.
+fn recorded_container(encryption: &EncryptionService, config: Option<&str>) -> Option<String> {
+    let parameters = encryption.decrypt_string(config?).ok()?;
+    let parameters: serde_json::Value = serde_json::from_str(&parameters).ok()?;
+    let name = parameters.get("container_name")?.as_str()?;
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 impl HolderRow {
+    /// Whether this is a service on a worker that is only called like the
+    /// container: its own is recorded under another name.
+    fn has_another_container(&self, encryption: &EncryptionService) -> bool {
+        self.held_as == "bare_name"
+            && recorded_container(encryption, self.config.as_deref())
+                .is_some_and(|name| name != self.container)
+    }
+
     fn into_holder(self) -> Result<ContainerNameHolder, DbErr> {
         let held_as = match self.held_as.as_str() {
-            "container" => HeldAs::ItsContainer,
+            "container" | "bare_name" => HeldAs::ItsContainer,
             "name" => HeldAs::ItsName,
             "name_only" => HeldAs::ItsNameOnly,
             "member" => HeldAs::Member,
@@ -170,29 +190,33 @@ WITH wanted AS (
     SELECT * FROM jsonb_to_recordset($1::jsonb)
         AS w(container text, cluster text, service_type text, service text)
 )
-SELECT w.container, 'container' AS held_as, s.id, s.name, s.node_id, NULL::text AS container_id
-  FROM wanted w JOIN external_services s
-    ON s.container_name = w.container
-    OR (s.name = w.container AND s.node_id IS NOT NULL AND s.topology <> 'cluster')
+SELECT w.container, 'container' AS held_as, s.id, s.name, s.node_id, NULL::text AS container_id,
+       NULL::text AS config
+  FROM wanted w JOIN external_services s ON s.container_name = w.container
  WHERE w.service IS NULL AND s.id IS DISTINCT FROM $2
 UNION ALL
+SELECT w.container, 'bare_name', s.id, s.name, s.node_id, NULL, s.config
+  FROM wanted w JOIN external_services s ON s.name = w.container
+ WHERE w.service IS NULL AND s.id IS DISTINCT FROM $2
+   AND s.node_id IS NOT NULL AND s.topology <> 'cluster' AND s.container_name IS NULL
+UNION ALL
 SELECT w.container, CASE WHEN s.container_name IS NULL THEN 'name' ELSE 'name_only' END,
-       s.id, s.name, s.node_id, NULL
+       s.id, s.name, s.node_id, NULL, NULL
   FROM wanted w JOIN external_services s
     ON s.name = w.service AND s.service_type = w.service_type AND s.topology <> 'cluster'
  WHERE s.id IS DISTINCT FROM $2
 UNION ALL
-SELECT w.container, 'member', s.id, s.name, m.node_id, m.container_id
+SELECT w.container, 'member', s.id, s.name, m.node_id, m.container_id, NULL
   FROM wanted w
   JOIN service_members m ON m.container_name = w.container
   JOIN external_services s ON s.id = m.service_id
  WHERE w.service IS NULL AND s.id IS DISTINCT FROM $2
 UNION ALL
-SELECT w.container, 'range', s.id, s.name, s.node_id, NULL
+SELECT w.container, 'range', s.id, s.name, s.node_id, NULL, NULL
   FROM wanted w JOIN external_services s ON s.name = w.cluster AND s.topology = 'cluster'
  WHERE s.id IS DISTINCT FROM $2
 UNION ALL
-SELECT w.container, 'restore', r.id, r.target_service_name, NULL, NULL
+SELECT w.container, 'restore', r.id, r.target_service_name, NULL, NULL, NULL
   FROM wanted w
   JOIN restore_runs r ON r.target_service_name = w.service
   JOIN external_services s ON s.id = r.source_service_id AND s.service_type = w.service_type
@@ -203,9 +227,12 @@ SELECT w.container, 'restore', r.id, r.target_service_name, NULL, NULL
 /// and the new service of `own_restore_run_id`.
 ///
 /// A service imported before its container's name had a column of its own keeps
-/// it in its encrypted parameters only, and is not found by it.
+/// it in its encrypted parameters only, and is not found by it. `encryption`
+/// opens the parameters of a service on a worker that is called like one of
+/// `containers`, and of no other: only they tell whether it runs under that name.
 pub(crate) async fn container_name_holders<C: ConnectionTrait>(
     db: &C,
+    encryption: &EncryptionService,
     containers: &[String],
     own_service_id: Option<i32>,
     own_restore_run_id: Option<i32>,
@@ -238,6 +265,7 @@ pub(crate) async fn container_name_holders<C: ConnectionTrait>(
     .all(db)
     .await?
     .into_iter()
+    .filter(|row| !row.has_another_container(encryption))
     .map(HolderRow::into_holder)
     .collect()
 }
@@ -250,6 +278,7 @@ pub(crate) async fn container_name_holders<C: ConnectionTrait>(
 /// is read. Any row lock and the service name's own lock come first.
 pub(crate) async fn reserve_container_names(
     txn: &sea_orm::DatabaseTransaction,
+    encryption: &EncryptionService,
     name: &str,
     mut containers: Vec<String>,
     own_service_id: Option<i32>,
@@ -267,10 +296,16 @@ pub(crate) async fn reserve_container_names(
         [serde_json::json!(containers).into()],
     ))
     .await?;
-    let taken = container_name_holders(txn, &containers, own_service_id, own_restore_run_id)
-        .await?
-        .into_iter()
-        .next();
+    let taken = container_name_holders(
+        txn,
+        encryption,
+        &containers,
+        own_service_id,
+        own_restore_run_id,
+    )
+    .await?
+    .into_iter()
+    .next();
     match taken {
         None => Ok(()),
         Some(holder) => {
@@ -294,12 +329,13 @@ pub(crate) async fn reserve_container_names(
 /// `service_type`.
 pub async fn reserve_restored_service_containers(
     txn: &sea_orm::DatabaseTransaction,
+    encryption: &EncryptionService,
     service_type: &str,
     name: &str,
     run_id: Option<i32>,
 ) -> Result<(), ServiceIdentityReservationError> {
     let containers = container_names_of(service_type, "standalone", name);
-    reserve_container_names(txn, name, containers, None, run_id).await
+    reserve_container_names(txn, encryption, name, containers, None, run_id).await
 }
 
 #[cfg(test)]

@@ -21,7 +21,31 @@ import {
   linkEnvAliases,
   registerServicesCommands,
   clusterDnsHint,
+  keptVolumeLines,
 } from './index.js'
+
+describe('services remove', () => {
+  test('names every volume that was left, and where', () => {
+    expect(
+      keptVolumeLines({
+        kept_volumes: [
+          { volume_name: 'postgres-orders-1_data', reason: 'Another service may use it.' },
+          { volume_name: 'postgres-orders-2_data', node_id: 3, reason: 'Another service may use it.' },
+        ],
+      })
+    ).toEqual([
+      'Volume postgres-orders-1_data was left on the control plane. Another service may use it.',
+      'Volume postgres-orders-2_data was left on node 3. Another service may use it.',
+    ])
+  })
+
+  test('says nothing when nothing was left', () => {
+    // A 204 has no body, which the client reads as an empty object.
+    for (const removal of [undefined, null, {} as never]) {
+      expect(keptVolumeLines(removal)).toEqual([])
+    }
+  })
+})
 
 describe('services link --env-alias', () => {
   test('each flag maps the name the app reads to the injected one', () => {
