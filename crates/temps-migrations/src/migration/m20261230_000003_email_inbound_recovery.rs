@@ -26,6 +26,7 @@
 //! Rolling back is refused while found messages wait: `swept_through` would
 //! start after them the next time, and they would be lost.
 
+use sea_orm::TransactionTrait;
 use sea_orm_migration::prelude::*;
 
 #[derive(DeriveMigrationName)]
@@ -85,14 +86,17 @@ CREATE TABLE IF NOT EXISTS email_inbound_missed (
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        let db = manager.get_connection();
-        if manager.has_table("email_inbound_missed").await? {
+        let has_queue = manager.has_table("email_inbound_missed").await?;
+        // The lock lasts until the tables are gone, also when the caller has no
+        // transaction of its own.
+        let tx = manager.get_connection().begin().await?;
+        if has_queue {
             // Nothing is added between the check and the drop.
-            db.execute_unprepared("LOCK TABLE email_inbound_missed IN ACCESS EXCLUSIVE MODE")
+            tx.execute_unprepared("LOCK TABLE email_inbound_missed IN ACCESS EXCLUSIVE MODE")
                 .await?;
             // The worker gives up after 5 failed passes; those messages are
             // not taken in whatever happens here.
-            let waiting = db
+            let waiting = tx
                 .query_one(sea_orm::Statement::from_string(
                     sea_orm::DatabaseBackend::Postgres,
                     "SELECT count(*) AS waiting FROM email_inbound_missed \
@@ -111,7 +115,7 @@ CREATE TABLE IF NOT EXISTS email_inbound_missed (
                 )));
             }
         }
-        db.execute_unprepared(
+        tx.execute_unprepared(
             r#"
 DROP TABLE IF EXISTS email_inbound_missed;
 DROP TABLE IF EXISTS email_inbound_handled;
@@ -119,6 +123,6 @@ DROP TABLE IF EXISTS email_inbound_recovery;
 "#,
         )
         .await?;
-        Ok(())
+        tx.commit().await
     }
 }
