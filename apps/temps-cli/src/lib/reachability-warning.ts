@@ -80,7 +80,7 @@ export function isOnServerComputer(apiUrl: string): boolean {
 }
 
 /**
- * How far an address reaches, in the words the console uses. `null` when it
+ * How far an address reaches, close to the words the console uses. `null` when it
  * is not known to open for anyone.
  */
 export function extentLabel(
@@ -93,8 +93,9 @@ export function extentLabel(
     case 'network':
       return 'Reachable on your network, not from the internet'
     case 'this_computer':
+      // Not "this computer": an API at localhost can be an SSH tunnel's end.
       return onServer
-        ? 'Reachable on this computer'
+        ? 'Reachable on the computer Temps runs on'
         : 'Reachable on the server only. This computer was not checked'
     default:
       return null

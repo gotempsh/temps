@@ -11,7 +11,9 @@
 //! one, and everything that compares hostnames then treats it as a stranger's
 //! (no certificate for it, no route, so the console answered for the app).
 
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
+
+use temps_core::worker_ingress::{address_scope, AddressScope};
 
 use crate::onboarding::ip_name_service;
 
@@ -72,6 +74,51 @@ pub fn respelled_in_zone(zone: &str, host: &str) -> Option<String> {
     (!read_into_the_address).then(|| format!("{app}.{zone}"))
 }
 
+/// Whether `domain` is a name of one of the services for an address the
+/// internet cannot reach (`192-168-1-20.sslip.io`): a private network, a
+/// tailnet, this computer. It resolves everywhere and opens only inside.
+///
+/// What counts is the address the service answers with, which is not always
+/// the one the name was written for (`apps-1.10.0.0.4.sslip.io` is
+/// `1.10.0.0`).
+pub fn names_inside_address(domain: &str) -> bool {
+    let address = ip_name_service(domain)
+        .and_then(|service| domain.strip_suffix(service)?.strip_suffix('.'))
+        .and_then(answered_address);
+    address.is_some_and(|ip| address_scope(IpAddr::V4(ip)) != AddressScope::Public)
+}
+
+/// The address the services answer `name` with: the leftmost four numbers
+/// from 0 to 255 joined by dots only, or by dashes only.
+fn answered_address(name: &str) -> Option<Ipv4Addr> {
+    std::iter::once(0)
+        .chain(name.match_indices(['.', '-']).map(|(at, _)| at + 1))
+        .filter_map(|start| name.get(start..))
+        .find_map(|rest| four_numbers(rest, '.').or_else(|| four_numbers(rest, '-')))
+}
+
+/// The four numbers `text` starts with, joined by `separator`.
+fn four_numbers(text: &str, separator: char) -> Option<Ipv4Addr> {
+    let mut parts = text.splitn(4, separator);
+    let mut octet = |last: bool| -> Option<u8> {
+        let part = parts.next()?;
+        let part = if last {
+            part.split(['.', '-']).next()?
+        } else {
+            part
+        };
+        // `parse` alone would take `+1`.
+        (part.len() <= 3 && part.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| part.parse().ok())?
+    };
+    Some(Ipv4Addr::new(
+        octet(false)?,
+        octet(false)?,
+        octet(false)?,
+        octet(true)?,
+    ))
+}
+
 /// How the names of the services end.
 const SERVICE_TLDS: [&str; 2] = [".io", ".me"];
 
@@ -100,7 +147,38 @@ fn trailing_address(name: &str) -> Option<(&str, Ipv4Addr, bool)> {
 
 #[cfg(test)]
 mod tests {
-    use super::respelled_in_zone;
+    use super::{names_inside_address, respelled_in_zone};
+
+    #[test]
+    fn a_name_for_a_private_address_is_told_from_a_public_one() {
+        for inside in [
+            "192-168-1-20.sslip.io",
+            "10.0.0.4.sslip.io",
+            "apps.172-16-0-9.nip.io",
+            "100-64-0-7.sslip.io",
+            "127-0-0-1.sslip.io",
+            "app-10-9-8-7.traefik.me",
+            "apps-1.10-9-8-7.sslip.io",
+            "10-9-8-7.apps.sslip.io",
+            "10-9-8-7.203.0.113.7.sslip.io",
+        ] {
+            assert!(names_inside_address(inside), "{inside}");
+        }
+        for other in [
+            "8-8-4-4.sslip.io",
+            "sslip.io",
+            "apps.example.com",
+            "192-168-1-20.example.com",
+            "x.sslip.io",
+            // The services read the leftmost numbers: 1.192.168.1.
+            "apps-1.192.168.1.20.sslip.io",
+            "10.0.0.sslip.io",
+            "10.0-0.4.sslip.io",
+            "10.0.0.400.sslip.io",
+        ] {
+            assert!(!names_inside_address(other), "{other}");
+        }
+    }
 
     const DASHED: &str = "203-0-113-7.sslip.io";
     const DOTTED: &str = "203.0.113.7.sslip.io";

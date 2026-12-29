@@ -5987,4 +5987,6 @@ fn active_rows_cover(
 }
 
 #[cfg(test)]
-mod tests;
+mod inside_tests;
+#[cfg(test)]
+pub(super) mod tests;

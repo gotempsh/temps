@@ -42,11 +42,6 @@ export function GetStarted() {
             ? 'Deploy your first app'
             : 'What would you like to try first?'
         }
-        description={
-          projectSlug
-            ? 'Temps is pulling the image, starting the container and routing a URL to it.'
-            : undefined
-        }
       />
 
       {projectSlug ? (

@@ -5,8 +5,9 @@
 # Run the first-run suite against an instance started by temps-instance.sh:
 #   1. API scenario (apps/temps-e2e first-run-scenario): image, git Dockerfile,
 #      Node preset, compose, static site, managed Postgres + Redis
-#   2. Console flow (Playwright): create a Flexible project from a Docker
-#      image in the UI and reach it through the proxy
+#   2. Console flows (Playwright): deploy the sample app with one click, and
+#      create a Flexible project from a Docker image, in the UI; reach both
+#      through the proxy
 #
 # Environment:
 #   TEMPS_URL, TEMPS_API_KEY   instance + key (see temps-instance.sh mint-key)
@@ -40,13 +41,14 @@ read -r -a extra_args <<< "${FIRST_RUN_SCENARIO_ARGS:-}"
 ) || status=1
 
 if [[ "${FIRST_RUN_SKIP_UI:-0}" != "1" ]]; then
-  echo "== first-run console flow (Playwright) =="
+  echo "== first-run console flows (Playwright) =="
   (
     cd "$ROOT/web"
     FIRST_RUN_UI=1 \
       E2E_BASE_URL="${E2E_BASE_URL:-http://127.0.0.1:8761}" \
       FIRST_RUN_PROXY_URL="$TEMPS_URL" \
       bunx playwright test --project=setup --project=chromium \
+      e2e/authenticated/first-run-sample-app.spec.ts \
       e2e/authenticated/first-run-flexible-image.spec.ts
   ) || status=1
 fi

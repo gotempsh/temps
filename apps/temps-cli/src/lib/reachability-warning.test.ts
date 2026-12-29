@@ -78,9 +78,12 @@ describe('how far an address reaches', () => {
     expect(primaryExtentNote({}, 'http://localhost:3000')).toBeNull()
   })
 
-  test("the server's own computer is this one only when the API is local", () => {
+  test("the server's own computer is not said to be this one", () => {
     const local = { primary_extent: 'this_computer' as const }
-    expect(primaryExtentNote(local, 'http://localhost:3000')).toBe('Reachable on this computer')
+    // Here, or at the other end of an SSH tunnel: true of both.
+    expect(primaryExtentNote(local, 'http://localhost:3000')).toBe(
+      'Reachable on the computer Temps runs on',
+    )
     expect(primaryExtentNote(local, 'http://192.168.1.20:3000')).toBe(
       'Reachable on the server only. This computer was not checked',
     )
