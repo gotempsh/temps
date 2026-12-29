@@ -32,9 +32,12 @@ use bollard::query_parameters::BuildImageOptions;
 use bollard::Docker;
 use futures::{Stream, StreamExt};
 use std::time::{Duration, Instant};
+use temps_core::retry::RetryConfig;
 use tracing::{error, info, warn};
 
-/// Between a broken connection and the second run, so a daemon that is
+/// Runs of one build, the first included.
+const BUILD_MAX_ATTEMPTS: u32 = 2;
+/// Between a broken connection and the next run, so a daemon that is
 /// restarting its listener has a moment to come back.
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 
@@ -152,7 +155,8 @@ impl DockerRuntime {
         let memory_cap_bytes = i64::from(options.memory.unwrap_or_default());
         // Owed from the first request on, whichever way the build ends.
         let mut history_cleanup = None;
-        let mut may_run_again = true;
+        let retry = RetryConfig::new(BUILD_MAX_ATTEMPTS).with_base_delay(RETRY_DELAY);
+        let mut attempt = 0;
         loop {
             let context = self
                 .create_tar_context_body(
@@ -213,8 +217,7 @@ impl DockerRuntime {
                             ))
                             .await;
                         None
-                    } else if may_run_again {
-                        may_run_again = false;
+                    } else if attempt + 1 < retry.max_attempts {
                         warn!(
                             image = %request.image_name,
                             "The connection to Docker broke before the build's result was known, \
@@ -230,7 +233,8 @@ impl DockerRuntime {
                         if let Some(cleanup) = &history_cleanup {
                             cleanup.remove_before_next_run(output).await;
                         }
-                        tokio::time::sleep(RETRY_DELAY).await;
+                        tokio::time::sleep(retry.compute_delay(attempt)).await;
+                        attempt += 1;
                         continue;
                     } else {
                         Some(("ERROR: Build failed: ", error))
@@ -274,4 +278,475 @@ impl DockerRuntime {
 }
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    //! Builds against a daemon whose answer breaks off, before and after it
+    //! reported the image.
+
+    use super::*;
+    use crate::{BuildRequestWithCallback, BuildResult, ImageBuilder};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    /// The image an earlier build left under the name.
+    const EARLIER: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    const BUILT: &str = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+    const REBUILT: &str = "sha256:3333333333333333333333333333333333333333333333333333333333333333";
+
+    /// How a scripted answer to `POST /build` ends.
+    #[derive(Clone, Copy)]
+    enum Ending {
+        /// The chunked body is completed.
+        Complete,
+        /// The connection closes in the middle of the body.
+        Cut,
+        /// No answer follows: the build is still running.
+        Hang,
+    }
+
+    /// The answer to one `POST /build`.
+    #[derive(Clone)]
+    struct Answer {
+        status: &'static str,
+        /// Each arrives in a read of its own.
+        chunks: Vec<String>,
+        ending: Ending,
+        /// The image the name points at once the answer ended.
+        tags: Option<&'static str>,
+    }
+
+    /// One build step's output.
+    fn step() -> String {
+        "{\"stream\":\"Step 1/1 : FROM scratch\\n\"}\r\n".to_string()
+    }
+
+    /// BuildKit's last message: the image it exported and tagged.
+    fn exported(id: &str) -> String {
+        format!("{{\"id\":\"moby.image.id\",\"aux\":{{\"ID\":\"{id}\"}}}}\r\n")
+    }
+
+    fn answer(chunks: Vec<String>, ending: Ending, tags: Option<&'static str>) -> Answer {
+        Answer {
+            status: "200 OK",
+            chunks,
+            ending,
+            tags,
+        }
+    }
+
+    /// A build that finishes and reports `id`.
+    fn finished(id: &'static str) -> Answer {
+        answer(vec![step(), exported(id)], Ending::Complete, Some(id))
+    }
+
+    /// A build cut off before it exported anything.
+    fn cut_before_export() -> Answer {
+        answer(vec![step()], Ending::Cut, None)
+    }
+
+    struct Daemon {
+        docker: Docker,
+        state: Arc<Mutex<State>>,
+    }
+
+    struct State {
+        answers: std::collections::VecDeque<Answer>,
+        /// The image the build's name points at.
+        tagged: Option<String>,
+        /// The path and query of each `POST /build`.
+        builds: Vec<String>,
+    }
+
+    /// Start a daemon that answers each build with the next of `answers`.
+    async fn daemon(tagged: Option<&str>, answers: Vec<Answer>) -> Daemon {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = Arc::new(Mutex::new(State {
+            answers: answers.into(),
+            tagged: tagged.map(str::to_string),
+            builds: Vec::new(),
+        }));
+        let shared = state.clone();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                tokio::spawn(serve(socket, shared.clone()));
+            }
+        });
+        let docker = Docker::connect_with_http(
+            &format!("http://{address}"),
+            5,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .unwrap();
+        Daemon { docker, state }
+    }
+
+    /// Answer one request and close the connection.
+    async fn serve(mut socket: TcpStream, state: Arc<Mutex<State>>) {
+        let _ = socket.set_nodelay(true);
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 8192];
+        let mut read_until = async |request: &mut Vec<u8>, end: fn(&[u8]) -> bool| {
+            while !end(request) {
+                match socket.read(&mut buffer).await {
+                    Ok(0) | Err(_) => return false,
+                    Ok(read) => request.extend_from_slice(&buffer[..read]),
+                }
+            }
+            true
+        };
+        if !read_until(&mut request, |bytes| {
+            bytes.windows(4).any(|window| window == b"\r\n\r\n")
+        })
+        .await
+        {
+            return;
+        }
+        let head = String::from_utf8_lossy(&request).into_owned();
+        let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+        let is_build = head.starts_with("POST") && path.contains("/build?");
+        if is_build && !read_until(&mut request, |bytes| bytes.ends_with(b"0\r\n\r\n")).await {
+            return;
+        }
+
+        if is_build {
+            let answer = {
+                let mut state = state.lock().unwrap();
+                state.builds.push(path);
+                state.answers.pop_front().expect("an unexpected build")
+            };
+            let head = format!(
+                "HTTP/1.1 {}\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\
+                 connection: close\r\n\r\n",
+                answer.status
+            );
+            let _ = socket.write_all(head.as_bytes()).await;
+            for chunk in &answer.chunks {
+                let _ = socket
+                    .write_all(format!("{:x}\r\n{chunk}\r\n", chunk.len()).as_bytes())
+                    .await;
+                // Long enough for the client to read this chunk on its own.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            if let Some(id) = answer.tags {
+                state.lock().unwrap().tagged = Some(id.to_string());
+            }
+            match answer.ending {
+                Ending::Complete => {
+                    let _ = socket.write_all(b"0\r\n\r\n").await;
+                }
+                Ending::Cut => {}
+                Ending::Hang => std::future::pending().await,
+            }
+            return;
+        }
+
+        let tagged = state.lock().unwrap().tagged.clone();
+        let (status, body) = if path.contains("/images/json") {
+            let images = tagged
+                .iter()
+                .map(|id| {
+                    serde_json::json!({
+                        "Id": id, "ParentId": "", "RepoTags": ["app:1"], "RepoDigests": [],
+                        "Created": 0, "Size": 7, "SharedSize": -1, "Labels": {}, "Containers": -1,
+                    })
+                })
+                .collect::<Vec<_>>();
+            ("200 OK", serde_json::json!(images))
+        } else if path.contains("/images/app:1/json") {
+            match tagged {
+                Some(id) => ("200 OK", serde_json::json!({ "Id": id })),
+                None => (
+                    "404 Not Found",
+                    serde_json::json!({ "message": "No such image: app:1" }),
+                ),
+            }
+        } else if path.contains("/networks?") || path.ends_with("/networks") {
+            let network = serde_json::json!({
+                "Name": "temps-test-network", "Id": "network", "Driver": "bridge",
+            });
+            ("200 OK", serde_json::json!([network]))
+        } else {
+            ("200 OK", serde_json::json!({}))
+        };
+        let body = body.to_string();
+        let _ = socket
+            .write_all(
+                format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await;
+    }
+
+    /// What a build returned, how often it was requested, and its log.
+    struct Outcome {
+        result: Result<BuildResult, BuilderError>,
+        builds: Vec<String>,
+        log: String,
+    }
+
+    impl Outcome {
+        fn image(&self) -> &str {
+            match &self.result {
+                Ok(built) => &built.image_id,
+                Err(error) => panic!("the build failed: {error}\n{}", self.log),
+            }
+        }
+
+        fn error(&self) -> String {
+            match &self.result {
+                Ok(built) => panic!("the build succeeded with {}\n{}", built.image_id, self.log),
+                Err(error) => error.to_string(),
+            }
+        }
+    }
+
+    fn request(context: &std::path::Path) -> BuildRequest {
+        std::fs::write(context.join("Dockerfile"), "FROM scratch\n").unwrap();
+        BuildRequest {
+            pull_base_images: false,
+            labels: Default::default(),
+            registry_credentials: Default::default(),
+            build_secrets: Default::default(),
+            cache_from: Vec::new(),
+            image_name: "app:1".to_string(),
+            context_path: context.to_path_buf(),
+            dockerfile_path: None,
+            build_args: HashMap::new(),
+            build_args_buildkit: HashMap::new(),
+            platform: None,
+            log_path: context.join("build.log"),
+        }
+    }
+
+    fn runtime(docker: &Docker, use_buildkit: bool) -> DockerRuntime {
+        DockerRuntime::new(
+            Arc::new(docker.clone()),
+            use_buildkit,
+            "temps-test-network".to_string(),
+        )
+    }
+
+    /// Build with a log callback, the way deployments and worker nodes do.
+    async fn build(use_buildkit: bool, tagged: Option<&str>, answers: Vec<Answer>) -> Outcome {
+        let daemon = daemon(tagged, answers).await;
+        let context = tempfile::tempdir().unwrap();
+        let request = request(context.path());
+        let log_path = request.log_path.clone();
+        let result = runtime(&daemon.docker, use_buildkit)
+            .build_image_with_callback(BuildRequestWithCallback {
+                request,
+                log_callback: None,
+                output_secrets: Default::default(),
+            })
+            .await;
+        let state = daemon.state.lock().unwrap();
+        Outcome {
+            result,
+            builds: state.builds.clone(),
+            log: std::fs::read_to_string(log_path).unwrap_or_default(),
+        }
+    }
+
+    /// The reported failure (issue #2759): every step finished and the image was
+    /// reported, but the end of the last message came separately, which the client
+    /// reads as "bytes remaining on stream".
+    #[tokio::test]
+    async fn a_build_whose_stream_breaks_after_the_export_succeeds() {
+        let mut chunks = vec![step(), exported(BUILT)];
+        let last = chunks.pop().unwrap();
+        chunks.push(last.trim_end().to_string());
+        chunks.push("\r".to_string());
+        let outcome = build(
+            true,
+            Some(EARLIER),
+            vec![answer(chunks, Ending::Complete, Some(BUILT))],
+        )
+        .await;
+        assert_eq!(outcome.image(), BUILT);
+        assert_eq!(outcome.builds.len(), 1);
+        assert!(
+            outcome
+                .log
+                .contains("WARNING: The connection to Docker broke at the end of the build (bytes remaining on stream)"),
+            "{}",
+            outcome.log
+        );
+        assert!(!outcome.log.contains("ERROR"), "{}", outcome.log);
+    }
+
+    #[tokio::test]
+    async fn a_build_whose_connection_is_cut_after_the_export_succeeds() {
+        let cut = answer(vec![step(), exported(BUILT)], Ending::Cut, Some(BUILT));
+        let outcome = build(true, None, vec![cut]).await;
+        assert_eq!(outcome.image(), BUILT);
+        assert_eq!(outcome.builds.len(), 1);
+    }
+
+    /// The same for the build without a log callback.
+    #[tokio::test]
+    async fn a_build_without_a_callback_survives_a_broken_stream() {
+        let cut = answer(vec![exported(BUILT)], Ending::Cut, Some(BUILT));
+        let daemon = daemon(None, vec![cut_before_export(), cut]).await;
+        let context = tempfile::tempdir().unwrap();
+        let built = runtime(&daemon.docker, true)
+            .build_image(request(context.path()))
+            .await
+            .expect("the second build finishes");
+        assert_eq!(built.image_id, BUILT);
+        assert_eq!(daemon.state.lock().unwrap().builds.len(), 2);
+    }
+
+    /// An image an earlier build left under the name is not this build's result:
+    /// the build runs again and its own image is returned.
+    #[tokio::test]
+    async fn a_build_cut_before_the_export_runs_again_and_ignores_an_earlier_image() {
+        let outcome = build(
+            true,
+            Some(EARLIER),
+            vec![cut_before_export(), finished(REBUILT)],
+        )
+        .await;
+        assert_eq!(outcome.image(), REBUILT);
+        assert_eq!(outcome.builds.len(), 2);
+        assert!(
+            outcome.log.contains("Running the build again, once"),
+            "{}",
+            outcome.log
+        );
+        assert!(!outcome.log.contains("ERROR"), "{}", outcome.log);
+
+        // Each request opens a BuildKit session of its own.
+        let session = |query: &str| {
+            query
+                .split(['?', '&'])
+                .find(|pair| pair.starts_with("session="))
+                .map(str::to_string)
+                .expect("a session")
+        };
+        assert_ne!(session(&outcome.builds[0]), session(&outcome.builds[1]));
+    }
+
+    /// The reported image must also be the one the name points at.
+    #[tokio::test]
+    async fn a_reported_image_the_name_does_not_point_at_is_not_accepted() {
+        let untagged = answer(vec![step(), exported(BUILT)], Ending::Cut, None);
+        let outcome = build(true, Some(EARLIER), vec![untagged, finished(REBUILT)]).await;
+        assert_eq!(outcome.image(), REBUILT);
+        assert_eq!(outcome.builds.len(), 2);
+    }
+
+    /// The legacy builder reports an ID for every stage, so an ID that matches the
+    /// name can be an earlier build's.
+    #[tokio::test]
+    async fn a_legacy_builder_stage_is_not_taken_for_the_image() {
+        let stage = answer(vec![step(), exported(EARLIER)], Ending::Cut, None);
+        let outcome = build(false, Some(EARLIER), vec![stage, finished(REBUILT)]).await;
+        assert_eq!(outcome.image(), REBUILT);
+        assert_eq!(outcome.builds.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_build_that_breaks_twice_fails() {
+        let outcome = build(
+            true,
+            Some(EARLIER),
+            vec![cut_before_export(), cut_before_export()],
+        )
+        .await;
+        assert!(
+            outcome.error().starts_with("Build failed: "),
+            "{}",
+            outcome.error()
+        );
+        assert_eq!(outcome.builds.len(), 2);
+        assert!(
+            outcome.log.contains("ERROR: Build failed: "),
+            "{}",
+            outcome.log
+        );
+    }
+
+    /// Docker's own answers end the build at once: a failed step, and a refused
+    /// request. So does a failure in the second run.
+    #[tokio::test]
+    async fn a_build_docker_reports_as_failed_is_not_run_again() {
+        let reason = "process \"/bin/sh -c make\" did not complete successfully: exit code: 2";
+        let failure = answer(
+            vec![
+                step(),
+                serde_json::json!({ "errorDetail": { "message": reason }, "error": reason })
+                    .to_string()
+                    + "\r\n",
+            ],
+            Ending::Cut,
+            None,
+        );
+        let refused = Answer {
+            status: "500 Internal Server Error",
+            ..answer(
+                vec![serde_json::json!({ "message": reason }).to_string()],
+                Ending::Complete,
+                None,
+            )
+        };
+        for (answers, expected_builds) in [
+            (vec![failure.clone()], 1),
+            (vec![refused], 1),
+            (vec![cut_before_export(), failure], 2),
+        ] {
+            let outcome = build(true, Some(EARLIER), answers).await;
+            assert!(outcome.error().contains(reason), "{}", outcome.error());
+            assert_eq!(outcome.builds.len(), expected_builds);
+            assert!(outcome.log.contains(reason), "{}", outcome.log);
+        }
+    }
+
+    /// A cancelled or timed-out build is dropped by its caller, before or after its
+    /// connection broke, and starts nothing more.
+    #[tokio::test]
+    async fn a_dropped_build_is_not_run_again() {
+        for (answers, expected_builds) in [
+            (vec![answer(vec![step()], Ending::Hang, None)], 1),
+            // Dropped while it waits to run again.
+            (vec![cut_before_export()], 1),
+        ] {
+            let daemon = daemon(None, answers).await;
+            let context = tempfile::tempdir().unwrap();
+            let runtime = runtime(&daemon.docker, true);
+            let build = runtime.build_image_with_callback(BuildRequestWithCallback {
+                request: request(context.path()),
+                log_callback: None,
+                output_secrets: Default::default(),
+            });
+            let dropped = tokio::time::timeout(RETRY_DELAY / 2, build).await;
+            assert!(dropped.is_err(), "the build was still running");
+            tokio::time::sleep(RETRY_DELAY + Duration::from_millis(200)).await;
+            assert_eq!(daemon.state.lock().unwrap().builds.len(), expected_builds);
+        }
+    }
+
+    #[test]
+    fn only_a_broken_connection_leaves_the_result_unknown() {
+        use bollard::errors::Error;
+        let broken = Error::from(std::io::Error::other("bytes remaining on stream"));
+        assert!(is_broken_connection(&broken));
+        for answered in [
+            Error::DockerStreamError {
+                error: "exit code: 1".to_string(),
+            },
+            Error::DockerResponseServerError {
+                status_code: 500,
+                message: "refused".to_string(),
+            },
+            Error::RequestTimeoutError,
+        ] {
+            assert!(!is_broken_connection(&answered), "{answered}");
+        }
+    }
+}
