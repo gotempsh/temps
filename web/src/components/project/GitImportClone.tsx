@@ -676,7 +676,7 @@ export function GitImportClone({
             }
             branches={branches?.branches}
             mode="wizard"
-            onSubmit={async (data, deliveryProvider) => {
+            onSubmit={async (data, deliveryProvider, deploymentApiAccess) => {
               // A named local so the step-up retry below can re-run exactly
               // this submission after verification (ADR 045).
               const submit = async (): Promise<void> => {
@@ -684,6 +684,7 @@ export function GitImportClone({
                   await createProjectMutationM.mutateAsync({
                     body: {
                       delivery_provider: deliveryProvider,
+                      deployment_api_access: deploymentApiAccess,
                       name: data.name,
                       preset: data.preset,
                       directory: data.rootDirectory,

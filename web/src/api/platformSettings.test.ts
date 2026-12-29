@@ -222,4 +222,21 @@ describe('buildPlatformSettingsUpdateBody', () => {
       expect(unrelated[name]).toBeUndefined()
     }
   })
+
+  test('sends the API access of new projects only from the save that edits it', () => {
+    const changes: Partial<PlatformSettings> = {
+      default_deployment_api_access: 'none',
+    }
+    const stored = { session_lifetime_hours: 168 } as PlatformSettings
+    expect(
+      buildPlatformSettingsUpdateBody({ ...stored, ...changes }, changes)
+    ).toMatchObject(changes)
+    const unrelated = buildPlatformSettingsUpdateBody(
+      { ...stored, ...changes },
+      {}
+    ) as Record<string, unknown>
+    for (const name of Object.keys(changes)) {
+      expect(unrelated[name]).toBeUndefined()
+    }
+  })
 })

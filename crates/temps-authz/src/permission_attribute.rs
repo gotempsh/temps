@@ -86,10 +86,7 @@ where
             return Err(ErrorBuilder::new(StatusCode::FORBIDDEN)
                 .type_("https://temps.sh/probs/insufficient-permissions")
                 .title("Insufficient Permissions")
-                .detail(format!(
-                    "This operation requires the {} permission",
-                    P::PERMISSION
-                ))
+                .detail(context.missing_permission_detail(&P::PERMISSION))
                 .value("required_permission", P::PERMISSION.to_string())
                 .value("user_role", context.effective_role.to_string())
                 .build()

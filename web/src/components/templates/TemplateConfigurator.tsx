@@ -2,6 +2,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { DeliveryProjectOption } from '@/components/domains/DeliveryProjectOption'
+import { ProjectApiAccessOption } from '@/components/project/ProjectApiAccessOption'
+import {
+  apiAccessRequest,
+  noFeatureChosen,
+  type ApiAccessForm,
+} from '@/lib/deployment-api-access'
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import { useNavigate } from 'react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -287,6 +293,9 @@ function SingleServiceTemplateConfigurator({
   const [deliveryProvider, setDeliveryProvider] = useState<
     'none' | 'cloudflare' | 'bunny' | undefined
   >(undefined)
+  const [apiAccess, setApiAccess] = useState<ApiAccessForm | undefined>(
+    undefined
+  )
 
   // State
   const [showSecrets, setShowSecrets] = useState<Record<number, boolean>>({})
@@ -674,6 +683,10 @@ function SingleServiceTemplateConfigurator({
       toast.error('Reload the database list before creating this service.')
       return
     }
+    if (noFeatureChosen(apiAccess)) {
+      toast.error('Choose at least one feature under Access to the Temps API.')
+      return
+    }
     if (providedEnvironmentVariables === null) {
       toast.error('Wait for the provided environment variables to load.')
       return
@@ -720,6 +733,7 @@ function SingleServiceTemplateConfigurator({
     createFromTemplateMutation.mutate({
       body: {
         delivery_provider: deliveryProvider,
+        deployment_api_access: apiAccess && apiAccessRequest(apiAccess),
         template_slug: template.slug,
         project_name: data.projectName,
         git_provider_connection_id: data.gitProviderConnectionId ?? undefined,
@@ -2064,6 +2078,11 @@ function SingleServiceTemplateConfigurator({
           <DeliveryProjectOption
             value={deliveryProvider}
             onChange={setDeliveryProvider}
+          />
+          <ProjectApiAccessOption
+            value={apiAccess}
+            onChange={setApiAccess}
+            disabled={createFromTemplateMutation.isPending}
           />
           <div className="flex flex-col-reverse gap-3 sm:flex-row sm:items-center sm:justify-end">
             {targetGroup && (

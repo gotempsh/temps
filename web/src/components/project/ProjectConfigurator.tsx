@@ -2,6 +2,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { DeliveryProjectOption } from '@/components/domains/DeliveryProjectOption'
+import { ProjectApiAccessOption } from '@/components/project/ProjectApiAccessOption'
+import {
+  apiAccessRequest,
+  noFeatureChosen,
+  type ApiAccessForm,
+} from '@/lib/deployment-api-access'
 import {
   createProjectMutation,
   getRepositoryBranchesOptions,
@@ -625,7 +631,8 @@ interface ProjectConfiguratorProps {
   // Behavior
   onSubmit?: (
     data: ProjectFormValues,
-    deliveryProvider?: 'none' | 'cloudflare' | 'bunny'
+    deliveryProvider?: 'none' | 'cloudflare' | 'bunny',
+    deploymentApiAccess?: ApiAccessForm
   ) => Promise<void>
   onCancel?: () => void
   showSteps?: boolean
@@ -660,6 +667,9 @@ export function ProjectConfigurator({
   const [deliveryProvider, setDeliveryProvider] = useState<
     'none' | 'cloudflare' | 'bunny' | undefined
   >(undefined)
+  const [apiAccess, setApiAccess] = useState<ApiAccessForm | undefined>(
+    undefined
+  )
 
   // State management
   const [_currentStep, _setCurrentStep] = useState<WizardStep>('repo-config')
@@ -1354,6 +1364,12 @@ export function ProjectConfigurator({
     if (isSubmittingRef.current) return
     isSubmittingRef.current = true
     try {
+      if (noFeatureChosen(apiAccess)) {
+        toast.error(
+          'Choose at least one feature under Access to the Temps API.'
+        )
+        return
+      }
       if (providedEnvironmentVariables === null) {
         toast.error('Wait for the provided environment variables to load.')
         return
@@ -1385,12 +1401,17 @@ export function ProjectConfigurator({
       }
 
       if (onSubmit) {
-        await onSubmit(finalData, deliveryProvider)
+        await onSubmit(
+          finalData,
+          deliveryProvider,
+          apiAccess && apiAccessRequest(apiAccess)
+        )
       } else {
         // Use default mutation
         await projectMutation.mutateAsync({
           body: {
             delivery_provider: deliveryProvider,
+            deployment_api_access: apiAccess && apiAccessRequest(apiAccess),
             name: finalData.name,
             preset: finalData.preset,
             directory: finalData.rootDirectory,
@@ -2665,6 +2686,11 @@ export function ProjectConfigurator({
           <DeliveryProjectOption
             value={deliveryProvider}
             onChange={setDeliveryProvider}
+          />
+          <ProjectApiAccessOption
+            value={apiAccess}
+            onChange={setApiAccess}
+            disabled={isSubmitting}
           />
           <div className="flex justify-end gap-3">
             {onCancel && (

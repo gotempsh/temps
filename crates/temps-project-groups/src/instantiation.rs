@@ -2699,6 +2699,7 @@ impl InstantiationEngine {
                     deploy_mode,
                     cloudflare_enabled: None,
                     delivery_provider: None,
+                    deployment_api_access: None,
                 },
                 &caller,
             )

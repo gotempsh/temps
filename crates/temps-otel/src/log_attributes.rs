@@ -35,6 +35,21 @@ impl LogAttributeType {
     pub fn is_numeric(self) -> bool {
         matches!(self, Self::Integer | Self::Double)
     }
+
+    /// The type stored as [`Self::as_str`].
+    pub(crate) fn from_stored(text: &str) -> Option<Self> {
+        [
+            Self::String,
+            Self::Boolean,
+            Self::Integer,
+            Self::Double,
+            Self::Array,
+            Self::Object,
+            Self::Bytes,
+        ]
+        .into_iter()
+        .find(|ty| ty.as_str() == text)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]

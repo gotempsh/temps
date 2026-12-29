@@ -10,6 +10,7 @@ import { updateProjectAction, updateSettingsAction, updateGitAction, updateConfi
 import { projectSourceAction } from './source.js'
 import { projectHostingAction } from './hosting.js'
 import { projectContainerSecurityAction } from './container-security.js'
+import { projectDeploymentAccessAction } from './deployment-access.js'
 import { projectIdenticalBuildsAction } from './identical-builds.js'
 import { projectGroupAction } from './group.js'
 import { registerProjectSecretsCommands } from './secrets.js'
@@ -62,6 +63,10 @@ export function registerProjectsCommands(program: Command): void {
       .option(
         '--delivery-provider <provider>',
         'Delivery provider for the new service: none, cloudflare or bunny (default: instance setting; see `projects cloudflare-capability`)'
+      )
+      .option(
+        '--api-access <access>',
+        'What its apps may do in the Temps API: none, full, or the features they use, e.g. flags,email (default: instance setting, full unless changed; change it later with `projects deployment-access`)'
       )
       .option('-y, --yes', 'Skip optional prompts (services, env vars, set-default)'),
   ).action(create)
@@ -178,6 +183,18 @@ export function registerProjectsCommands(program: Command): void {
     .option('--json', 'Output in JSON format')
     .option('-y, --yes', 'Skip the confirmation (for automation)')
     .action(projectContainerSecurityAction)
+
+  projects
+    .command('deployment-access')
+    .description(
+      'Show or change what the project\'s apps may do in the Temps API with the TEMPS_API_TOKEN deploys give them: nothing, only the features they use, or everything. Their telemetry keeps arriving either way'
+    )
+    .option('-p, --project <project>', 'Project slug or ID')
+    .option('--mode <mode>', 'none, features or full (the default for new projects)')
+    .option('--features <list>', 'Comma-separated features the apps use, all of them, as the list replaces the one before: visitors, analytics, email, ai, flags, kv, blob, source_maps')
+    .option('--json', 'Output in JSON format')
+    .option('-y, --yes', 'Skip the confirmation (for automation)')
+    .action(projectDeploymentAccessAction)
 
   projects
     .command('identical-builds')

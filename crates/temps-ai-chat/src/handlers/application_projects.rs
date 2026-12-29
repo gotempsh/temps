@@ -34,6 +34,7 @@ pub(super) async fn create_starter_project(
             temps_projects::services::types::CreateProjectRequest {
                 cloudflare_enabled: None,
                 delivery_provider: None,
+                deployment_api_access: None,
                 name: request.name.trim().to_string(),
                 expected_slug: None,
                 repo_name: None,

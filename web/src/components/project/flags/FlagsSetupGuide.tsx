@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import type { ProjectResponse } from '@/api/client'
+import { ApiAccessNotice } from '@/components/project/ApiAccessNotice'
 import { HAND_OFF_LABEL } from '@/lib/agent-handoff'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import {
@@ -16,6 +18,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Info } from 'lucide-react'
 
 interface FlagsSetupGuideProps {
+  project: ProjectResponse
   /** Environment the flags table is currently showing, so the snippets ask for the same one. */
   environmentId?: number
   environmentName?: string
@@ -45,6 +48,7 @@ interface FlagsSetupGuideProps {
  *      any environment override.
  */
 export function FlagsSetupGuide({
+  project,
   environmentId,
   environmentName,
   sampleFlagKey,
@@ -58,19 +62,20 @@ export function FlagsSetupGuide({
 
   return (
     <div className="space-y-6">
+      <ApiAccessNotice project={project} feature="flags" />
       <Card>
         <CardHeader>
           <CardTitle className="text-base">1. Credentials</CardTitle>
           <CardDescription>
-            Apps deployed on this instance already have these. Set them yourself
-            only when running locally or somewhere else — a deployment token
-            pins the service and environment, so no app can read another
-            service&apos;s flags.
+            Apps deployed on this instance get these if the project allows
+            feature flags. Set them yourself only when running locally or
+            somewhere else — a deployment token pins the service and
+            environment, so no app can read another service&apos;s flags.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-3">
           <CodeBlock
-            code={`# Injected automatically into every deployment on Temps
+            code={`# Injected into deployments on Temps
 TEMPS_API_URL=https://your-instance.temps.dev/api
 TEMPS_API_TOKEN=dt_...`}
             language="bash"
@@ -707,7 +712,8 @@ bunx @temps-sdk/cli flags archive ${flagKey}`
 function aiPrompt(flagKey: string, envQuery: string): string {
   return `Add Temps feature flags to this application.
 
-Temps injects TEMPS_API_URL and TEMPS_API_TOKEN into deployments. Do not add a
+Temps injects TEMPS_API_URL into deployments, and TEMPS_API_TOKEN once the
+project allows feature flags (Project settings > Deployment tokens). Do not add a
 new SDK dependency — implement a small client using the HTTP endpoints below,
 in the language and idiom this codebase already uses.
 

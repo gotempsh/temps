@@ -11,10 +11,11 @@
  * await analytics.identify(request, { userId: user.id, traits: { plan: 'pro' } });
  * ```
  *
- * Zero configuration on Temps: the visitor is the request's
- * `_temps_visitor_id` cookie (set by the Temps proxy), and `TEMPS_API_URL`
- * and `TEMPS_API_TOKEN` are injected into every deployment. The token pins
- * the project. An identity set here is marked as vouched for by the backend:
+ * No configuration in the code on Temps: the visitor is the request's
+ * `_temps_visitor_id` cookie (set by the Temps proxy), `TEMPS_API_URL` is
+ * injected into every deployment, and `TEMPS_API_TOKEN` when the project
+ * allows visitors (its Settings, under Deployment tokens). The token pins the
+ * project. An identity set here is marked as vouched for by the backend:
  * a later `identify()` from the browser cannot replace it. Never throws;
  * the result says what happened.
  */
@@ -140,7 +141,7 @@ export async function identify(
       applied: false,
       outcome: 'not_configured',
       message:
-        'TEMPS_API_URL and TEMPS_API_TOKEN are required (both are injected automatically for apps deployed on Temps).',
+        'TEMPS_API_URL and TEMPS_API_TOKEN are required. On Temps, a project\'s apps get the token when visitors are allowed in its Settings, under Deployment tokens, and the token there is active; then deploy again.',
     };
   }
   const visitorPath = `analytics/visitors/${encodeURIComponent(visitorId)}/identify`;

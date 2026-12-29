@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+mod deployment_access_default;
 pub mod encryption_key;
 mod enrollment_audit;
 mod handler;

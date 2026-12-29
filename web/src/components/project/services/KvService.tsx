@@ -4,6 +4,7 @@
 import { PageTitle } from '@temps-sdk/ds'
 import { ProjectResponse } from '@/api/client'
 import { kvStatusOptions } from '@/api/client/@tanstack/react-query.gen'
+import { ApiAccessNotice } from '@/components/project/ApiAccessNotice'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { useEffect } from 'react'
 import { useQuery } from '@tanstack/react-query'
@@ -133,6 +134,8 @@ export function KvService({ project }: KvServiceProps) {
           </Badge>
         </div>
       </div>
+
+      <ApiAccessNotice project={project} feature="kv" />
 
       <Tabs defaultValue="overview" className="space-y-6">
         <TabsList>
@@ -295,9 +298,9 @@ await kv.del('user:123')`}
               <div className="space-y-3">
                 <h3 className="font-medium">Configuration</h3>
                 <p className="text-sm text-muted-foreground">
-                  These environment variables are injected automatically into
-                  deployments running on this instance. Set them yourself only
-                  when running locally or outside of Temps.
+                  Deployments on this instance get these once the project allows
+                  KV. Set them yourself only when running locally or outside of
+                  Temps.
                 </p>
                 <CodeBlock
                   code={`# Required
