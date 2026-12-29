@@ -308,6 +308,48 @@ async fn a_key_in_doubt_takes_no_credentials_and_the_default_stays() {
         .starts_with(ENCRYPTED_PREFIX));
 }
 
+#[tokio::test]
+async fn the_default_stays_when_the_new_one_cannot_be_stored() {
+    use sea_orm::ConnectionTrait;
+    let Some(server) = Server::new().await else {
+        return;
+    };
+    let first = server.create("First", app(1), true).await;
+    server
+        .db
+        .execute_unprepared(
+            "ALTER TABLE git_providers ADD CONSTRAINT reject_test_provider \
+             CHECK (name <> 'Second') NOT VALID",
+        )
+        .await
+        .unwrap();
+    let default = || async {
+        let provider = server.manager.get_default_provider().await.unwrap();
+        provider.map(|provider| provider.id)
+    };
+    let refused = server
+        .manager
+        .create_provider(
+            "Second".to_string(),
+            GitProviderType::GitHub,
+            app(2),
+            None,
+            None,
+            None,
+            true,
+        )
+        .await;
+    assert!(matches!(
+        refused,
+        Err(GitProviderManagerError::DatabaseError(_))
+    ));
+    assert_eq!(default().await, Some(first));
+
+    let third = server.create("Third", app(3), true).await;
+    assert_eq!(default().await, Some(third));
+    assert!(!server.stored(first).await.is_default);
+}
+
 /// Until the start-up job has encrypted them.
 #[tokio::test]
 async fn credentials_an_earlier_release_stored_still_work() {

@@ -443,6 +443,42 @@ mod tests {
         guard(&directory, &database.database_url).await.unwrap();
     }
 
+    /// They may be all that is stored. Plain ones are from an earlier release.
+    #[tokio::test]
+    async fn a_new_key_is_refused_over_the_credentials_of_a_git_provider() {
+        let Some(database) = migrated().await else {
+            return;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        for (config, refused) in [
+            (r#"{"token": "plain"}"#, false),
+            (r#"{"token": "temps-encrypted-v1:x"}"#, true),
+            (
+                r#"{"GitHubApp": {"app_id": 1, "private_key": "temps-encrypted-v1:x"}}"#,
+                true,
+            ),
+        ] {
+            database
+                .execute_sql("DELETE FROM git_providers")
+                .await
+                .unwrap();
+            database
+                .execute_sql(&format!(
+                    "INSERT INTO git_providers (name, provider_type, auth_method, auth_config, \
+                     is_active, is_default, created_at, updated_at) \
+                     VALUES ('g', 'github', 'pat', '{config}', true, false, now(), now())"
+                ))
+                .await
+                .unwrap();
+            let result = guard(&directory, &database.database_url).await;
+            assert_eq!(result.is_err(), refused, "{config}: {result:?}");
+            if let Err(error) = result {
+                let message = error.to_string();
+                assert!(message.contains("git_providers.auth_config"), "{message}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_new_key_is_refused_after_the_first_start() {
         let Some(database) = migrated().await else {

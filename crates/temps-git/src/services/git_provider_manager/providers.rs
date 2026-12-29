@@ -69,10 +69,11 @@ impl GitProviderManager {
             None
         };
 
-        // If setting as default, unset other defaults. Only now: the
-        // credentials can be refused.
+        // Together, so that the previous default stays when the new provider
+        // is not stored.
+        let txn = self.db.begin().await?;
         if is_default {
-            let _ = self.unset_default_providers().await;
+            Self::unset_default_providers(&txn).await?;
         }
 
         let new_provider = git_providers::ActiveModel {
@@ -88,7 +89,8 @@ impl GitProviderManager {
             ..Default::default()
         };
 
-        let provider = new_provider.insert(self.db.as_ref()).await?;
+        let provider = new_provider.insert(&txn).await?;
+        txn.commit().await?;
 
         // Clear cache to force reload
         self.providers_cache.write().await.clear();
@@ -742,17 +744,19 @@ impl GitProviderManager {
         })
     }
 
-    async fn unset_default_providers(&self) -> Result<(), GitProviderManagerError> {
+    async fn unset_default_providers(
+        db: &impl sea_orm::ConnectionTrait,
+    ) -> Result<(), GitProviderManagerError> {
         let default_providers = git_providers::Entity::find()
             .filter(git_providers::Column::IsDefault.eq(true))
             .order_by_desc(git_providers::Column::CreatedAt)
-            .all(self.db.as_ref())
+            .all(db)
             .await?;
 
         for provider in default_providers {
             let mut active_model: git_providers::ActiveModel = provider.into();
             active_model.is_default = Set(false);
-            active_model.update(self.db.as_ref()).await?;
+            active_model.update(db).await?;
         }
 
         Ok(())
