@@ -526,6 +526,49 @@ fn function() -> MethodRouter<S> {
 """
         self.assertEqual(self.unmounted({"src/lib.rs": source}), [("lib.rs", 10, "forgotten")])
 
+    def test_a_name_means_what_it_means_where_the_route_is(self) -> None:
+        source = "".join(map(self.handler, ["one", "two", "three", "forgotten"]))
+        source += """
+fn first() {
+    let router = get(one);
+    Router::new().route("/1", router)
+}
+fn second() {
+    let router = get(forgotten);
+    let router = get(two);
+    if nested() {
+        let router = get(forgotten);
+    }
+    Router::new().route("/2", router)
+}
+fn third() {
+    fn router() -> MethodRouter { get(three) }
+    Router::new().route("/3", router())
+}
+"""
+        self.assertEqual(self.unmounted({"src/lib.rs": source}), [("lib.rs", 8, "forgotten")])
+
+    def test_an_import_in_one_function_says_nothing_about_another(self) -> None:
+        files = {f"src/{module}.rs": self.handler("list") for module in ("a", "b", "c")}
+        files["src/lib.rs"] = """
+fn first() { use crate::a::list; Router::new().route("/a", get(list)) }
+fn second() { use crate::b::list; Router::new().route("/b", get(list)) }
+"""
+        self.assertEqual(self.unmounted(files), [("c.rs", 2, "list")])
+
+    def test_a_function_of_the_same_file_mounts_no_handler_of_another(self) -> None:
+        routes = 'fn routes() { Router::new().route("/a", get(list)) }\n'
+        for local, expected in [
+            ("async fn list() {}\n", [("a.rs", 2, "list")]),
+            # A method is not what `list` means, and these two may be `a::list`.
+            ("impl Service { fn list(&self) {} }\nuse crate::a::*;\n", []),
+            ("use crate::api::list;\n", []),
+        ]:
+            with self.subTest(local=local), tempfile.TemporaryDirectory() as root:
+                self.root = Path(root)
+                files = {"src/a.rs": self.handler("list"), "src/api.rs": "pub use crate::a::list;\n"}
+                self.assertEqual(self.unmounted({**files, "src/lib.rs": local + routes}), expected)
+
 
 class BaselineTests(unittest.TestCase):
     def setUp(self) -> None:

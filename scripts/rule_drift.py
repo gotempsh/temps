@@ -35,6 +35,7 @@ import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TypeVar
 
 BASELINE_VERSION = 1
 
@@ -492,6 +493,7 @@ _HANDLER_PATH = re.compile(r"\s*((?:\w+::)*\w+)\s*,?\s*")
 # A route's method router kept elsewhere: `.route("/x", events())`.
 _ROUTER_BINDING = re.compile(r"(?<![\w.:])(\w+)\s*(?:\(\s*\)\s*)?(?=[,.]|$)")
 _USE = re.compile(r"\buse\s+([^;]+);")
+T = TypeVar("T")
 
 
 @dataclass
@@ -512,36 +514,84 @@ def route_use(source: SourceFile, text: str) -> RouteUse:
         function = _FN_NAME.search(masked, attribute.end())
         if function:
             handlers.append((function.group(1), line_of(masked, function.start())))
-    written: set[str] = set()
+    documented = {name for name, _ in handlers}
+    blocks = brace_blocks(masked)
+    # Path of each handler a route takes, and where it is written.
+    written: list[tuple[str, int]] = []
     for call in _ROUTE_CALL.finditer(masked):
-        arguments = masked[call.end() : matching_paren(masked, call.end() - 1)]
-        routers = _METHOD_ROUTER.findall(arguments)
+        inside = call.end(), matching_paren(masked, call.end() - 1)
+        routers = method_routers(masked, *inside)
         if not routers and call.group(1) == "fallback":
-            direct = _HANDLER_PATH.fullmatch(arguments)
-            routers = [direct.group(1)] if direct else []
+            direct = _HANDLER_PATH.fullmatch(masked, *inside)
+            routers = [(direct.group(1), direct.start(1))] if direct else []
         elif not routers:
-            for name in _ROUTER_BINDING.findall(arguments):
-                routers += _METHOD_ROUTER.findall(binding(masked, name))
-        written.update(routers)
-    imports = imported_names(masked) if written else {}
+            for name in _ROUTER_BINDING.finditer(masked, *inside):
+                routers += method_routers(masked, *binding(masked, blocks, name.group(1), name.start()))
+        written += routers
+    imports: dict[str, list[tuple[int, tuple[str, ...]]]] = {}
+    for statement in _USE.finditer(masked) if written else ():
+        for name, full in imported_names(statement.group(1)).items():
+            imports.setdefault(name, []).append((statement.start(), full))
     mounted = set()
-    for path in written:
+    for path, at in written:
         first, *rest = path.split("::")
-        mounted.add((*imports.get(first, (first,)), *rest))
+        imported = visible(blocks, imports.get(first, []), at)
+        if imported:
+            mounted.add((*imported, *rest))
+        elif rest or first in documented or not local_function(masked, blocks, first, at):
+            mounted.add((first, *rest))
     return RouteUse(source.rel, handlers, mounted)
 
 
-def binding(masked: str, name: str) -> str:
-    """What `let name = ..;` or `fn name() {..}` holds in this file."""
-    held = re.search(rf"\blet\s+{name}\b[^=;]*=([^;]*);", masked)
-    if held:
-        return held.group(1)
-    function = re.search(rf"\bfn\s+{name}\b[^{{;]*\{{", masked)
-    return masked[function.end() : matching_brace(masked, function.end() - 1)] if function else ""
+def method_routers(masked: str, start: int, end: int) -> list[tuple[str, int]]:
+    return [(m.group(1), m.start(1)) for m in _METHOD_ROUTER.finditer(masked, start, end)]
 
 
-def imported_names(masked: str) -> dict[str, tuple[str, ...]]:
-    """Local name to full path, for every `use` in the file (globs aside)."""
+def brace_blocks(masked: str) -> list[tuple[int, int]]:
+    """Start and end of every `{..}`, the file itself first."""
+    blocks, opened = [(-1, len(masked) + 1)], []
+    for brace in re.finditer(r"[{}]", masked):
+        if brace.group() == "{":
+            opened.append(brace.start())
+        elif opened:
+            blocks.append((opened.pop(), brace.start()))
+    return blocks
+
+
+def visible(blocks: list[tuple[int, int]], declared: list[tuple[int, T]], at: int) -> T | None:
+    """Of what is declared under one name, each with its position, the one
+    that name means at `at`: the innermost whose block is still open there."""
+    best = None
+    for position, value in declared:
+        start, end = max(block for block in blocks if block[0] < position < block[1])
+        if start < at < end and (best is None or (start, position) >= best[0]):
+            best = (start, position), value
+    return best[1] if best else None
+
+
+def local_function(
+    masked: str, blocks: list[tuple[int, int]], name: str, at: int
+) -> tuple[int, int] | None:
+    """The body of the `fn name(..) {..}` of this file that `name` means at `at`."""
+    declared = [
+        (function.start(), (function.end(), matching_brace(masked, function.end() - 1)))
+        for function in re.finditer(rf"\bfn\s+{name}\b[^{{;]*\{{", masked)
+    ]
+    return visible(blocks, declared, at)
+
+
+def binding(masked: str, blocks: list[tuple[int, int]], name: str, at: int) -> tuple[int, int]:
+    """Where the value is that `name` has at `at`: that of the last
+    `let name = ..;` before it, or the body of `fn name() {..}`."""
+    held = [
+        (let.start(), let.span(1))
+        for let in re.finditer(rf"\blet\s+{name}\b[^=;]*=([^;]*);", masked[:at])
+    ]
+    return visible(blocks, held, at) or local_function(masked, blocks, name, at) or (0, 0)
+
+
+def imported_names(use_tree: str) -> dict[str, tuple[str, ...]]:
+    """Local name to full path, for what one `use` imports (globs aside)."""
     names: dict[str, tuple[str, ...]] = {}
 
     def add(tree: str, prefix: tuple[str, ...]) -> None:
@@ -563,8 +613,7 @@ def imported_names(masked: str) -> dict[str, tuple[str, ...]]:
         if parts and parts[-1] not in ("", "*"):
             names[alias.strip() or parts[-1]] = parts
 
-    for statement in _USE.finditer(masked):
-        add(" ".join(statement.group(1).split()), ())
+    add(" ".join(use_tree.split()), ())
     return names
 
 
