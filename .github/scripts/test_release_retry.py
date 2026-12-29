@@ -41,7 +41,11 @@ class FakeApi:
         self.artifacts = {item["name"]: [item] for item in saved["artifacts"]}
         self.runs = [run for run in saved["release_runs"] if rr.parse_time(run["created_at"]) < NOW]
         self.newer = [run for run in saved["release_runs"] if rr.parse_time(run["created_at"]) >= NOW]
+        self.unlisted = 0
         self.posts = []
+
+    def releases(self):
+        return {"total_count": len(self.runs) + self.unlisted, "workflow_runs": self.runs}
 
     def __call__(self, method, path):
         if method == "POST":
@@ -56,7 +60,7 @@ class FakeApi:
         if path.startswith("check-runs/"):
             return self.annotations[path.split("/")[1]]
         if path == "actions/workflows/release.yml/runs?per_page=100":
-            return {"workflow_runs": self.runs}
+            return self.releases()
         raise AssertionError(f"unexpected call: {method} {path}")
 
 
@@ -189,7 +193,10 @@ class NewerReleaseTests(unittest.TestCase):
         return {**copy.deepcopy(self.api.runs[1]), "id": 9, **changes}
 
     def newer(self, other):
-        return [run["id"] for run in rr.newer_releases(self.api.run, [*self.api.runs, other])]
+        self.api.runs.append(other)
+        found = [run["id"] for run in rr.newer_releases(self.api.run, self.api.releases())]
+        self.api.runs.remove(other)
+        return found
 
     def test_a_later_run_counts_whatever_its_channel_and_result(self):
         for ref in ("v0.1.0-nightly.20261228.31610208c", "v0.1.0-beta.70", "v0.1.0"):
@@ -209,7 +216,21 @@ class NewerReleaseTests(unittest.TestCase):
 
     def test_a_run_too_old_to_be_listed_is_an_error(self):
         with self.assertRaisesRegex(ValueError, "not among the latest"):
-            rr.newer_releases(self.api.run, self.api.newer)
+            rr.newer_releases(self.api.run, {"total_count": 1, "workflow_runs": self.api.newer})
+
+    def test_an_old_commit_is_an_error_when_a_newer_release_may_not_be_listed(self):
+        oldest = min(run["created_at"] for run in self.api.runs)
+        self.api.unlisted = 141
+        for committed, refused in ((oldest, False), ("2026-12-26T09:14:07Z", True)):
+            self.api.run["head_commit"]["timestamp"] = committed
+            with self.subTest(committed=committed):
+                if refused:
+                    with self.assertRaisesRegex(ValueError, "a newer release may not be listed"):
+                        rr.newer_releases(self.api.run, self.api.releases())
+                else:
+                    rr.newer_releases(self.api.run, self.api.releases())
+        self.api.unlisted = 0
+        rr.newer_releases(self.api.run, self.api.releases())
 
     def test_the_guard_lets_only_the_newest_release_publish(self):
         with contextlib.redirect_stdout(io.StringIO()):

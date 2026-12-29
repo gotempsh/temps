@@ -61,14 +61,21 @@ def is_server_tag(ref):
     return bool(SERVER_TAG.fullmatch(ref or ""))
 
 
-def newer_releases(run, listed):
-    """The runs in `listed` for a release newer than `run`, whatever their result.
+def newer_releases(run, answer):
+    """The runs in `answer` for a release newer than `run`, whatever their result.
 
     Newer means started later, or built from a later commit: a maintainer can
-    release an older tag again after a newer one.
+    release an older tag again after a newer one. `answer` holds the latest 100
+    runs. A run starts after its commit, so one that is not listed can only be
+    newer when this commit is older than the oldest listed run; refuse then.
     """
+    listed = answer["workflow_runs"]
     if run["id"] not in [other["id"] for other in listed]:
         raise ValueError(f"run {run['id']} is not among the latest {RELEASE_WORKFLOW} runs")
+    if answer["total_count"] > len(listed) and (
+            parse_time(run["head_commit"]["timestamp"]) < min(parse_time(other["created_at"]) for other in listed)):
+        raise ValueError(f"the commit of run {run['id']} is older than the latest {len(listed)} {RELEASE_WORKFLOW} runs, "
+                         "so a newer release may not be listed")
     return [
         other for other in listed
         if other["id"] != run["id"] and is_server_tag(other["head_branch"]) and (
@@ -86,7 +93,7 @@ def never_got_a_runner(job, annotations):
     )
 
 
-def blockers(repository, run, attempt, jobs, annotations, artifacts, listed, start):
+def blockers(repository, run, attempt, jobs, annotations, artifacts, releases, start):
     """Why attempt `attempt` of `run` must not be retried at `start`; empty if it may."""
     found = []
     if (run["path"] != f".github/workflows/{RELEASE_WORKFLOW}"
@@ -120,14 +127,14 @@ def blockers(repository, run, attempt, jobs, annotations, artifacts, listed, sta
         elif max(expiries) < start + ARTIFACT_MARGIN:
             found.append(f"the artifact {name} expires too soon ({max(expiries):%Y-%m-%d %H:%M} UTC)")
 
-    newer = newer_releases(run, listed)
+    newer = newer_releases(run, releases)
     if newer:
         found.append(f"a newer release run exists: {newer[0]['head_branch']} ({newer[0]['id']})")
     return found
 
 
 def release_runs(api):
-    return api("GET", f"actions/workflows/{RELEASE_WORKFLOW}/runs?per_page=100")["workflow_runs"]
+    return api("GET", f"actions/workflows/{RELEASE_WORKFLOW}/runs?per_page=100")
 
 
 def assess(api, repository, run_id, attempt, start):

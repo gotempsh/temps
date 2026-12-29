@@ -645,7 +645,7 @@ expected_release_permissions = {
   "promote-runtime-images" => publish_packages.merge("actions" => "read"),
   "build-web-assets" => read_contents,
   # OIDC uploads plus immutable package tags, isolated from SDK builds.
-  "publish-sdks" => {"contents" => "write", "id-token" => "write"},
+  "publish-sdks" => {"actions" => "read", "contents" => "write", "id-token" => "write"},
   "build-linux-amd64" => read_contents,
   "build-linux-arm64" => read_contents,
   "build-darwin-amd64" => read_contents,
@@ -673,14 +673,16 @@ end
 automatic = "github.run_attempt > 1 && github.triggering_actor == 'github-actions[bot]'"
 {"promote-runtime-images" => "Promote only after every binary build succeeds",
  "create-release" => "Create GitHub Release",
- "create-docker-manifest" => "Create and push manifest for channel"}.each do |name, title|
+ "create-docker-manifest" => "Create and push manifest for channel",
+ "publish-sdks" => "Stage npm artifacts for maintainer approval (trusted publishing)"}.each do |name, title|
   steps = release.dig("jobs", name, "steps")
   index = steps.index { |step| step["name"] == title }
   guard = steps[index - 1]
   abort "#{name}: an automatic retry can publish over a newer release" unless
     guard["if"] == automatic && !guard.key?("continue-on-error") &&
     guard["run"] == 'python3 .github/scripts/release_retry.py guard --run-id "$RUN_ID"' &&
-    guard.dig("env", "RUN_ID") == "${{ github.run_id }}" && steps[index]["timeout-minutes"] == 10
+    guard.dig("env", "RUN_ID") == "${{ github.run_id }}" &&
+    (steps[index]["timeout-minutes"] == 10 || name == "publish-sdks")
 end
 promote_if = release.dig("jobs", "promote-runtime-images", "steps")
   .find { |step| step["name"] == "Promote only after every binary build succeeds" }.fetch("if")
@@ -692,7 +694,7 @@ abort "release_retry.py looks for another job than the one that starts it" unles
   retry_script.include?("REQUEST_JOB = \"#{request["name"]}\"")
 abort "the retry is not asked for once every publishing job has ended" unless
   (%w[validate-release-ref require-tests database-images build-linux-amd64 build-linux-arm64 build-darwin-amd64
-      build-darwin-arm64 promote-runtime-images create-release build-and-push-docker create-docker-manifest] -
+      build-darwin-arm64 promote-runtime-images create-release build-and-push-docker create-docker-manifest publish-sdks] -
     request["needs"]).empty? &&
   request["if"] == "always() && inputs.dry_run != true && #{server_gate} && " \
     "(contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'failure'))" &&

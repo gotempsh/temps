@@ -379,6 +379,8 @@ jobs:
       group: sdk-registry-publication
       cancel-in-progress: false
     permissions:
+      # See whether a newer release started, in an automatic retry.
+      actions: read
       contents: write
       id-token: write
     env:
@@ -406,6 +408,12 @@ jobs:
           for kind in npm pypi crate; do
             python3 scripts/sdk_release.py check --tag "$RELEASE_TAG" --kind "$kind"
           done
+      - name: Refuse an automatic retry once a newer release started
+        if: github.run_attempt > 1 && github.triggering_actor == 'github-actions[bot]'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+        run: python3 .github/scripts/release_retry.py guard --run-id "$RUN_ID"
       # Staged, never published directly: each version becomes installable
       # only when a maintainer approves it with 2FA on npm. Approve them, then
       # rerun this job to verify them and create the package tags.
@@ -949,7 +957,8 @@ jobs:
       # An automatic retry (release-retry.yml) publishes an hour or more after
       # it was decided. The three steps that move something shared ask again,
       # right before: a release that starts after that needs far longer to
-      # publish than the ten minutes each of those steps may take.
+      # publish than the ten minutes each of those steps may take. publish-sdks
+      # asks before its first upload, and never moves an npm tag backwards.
       - name: Refuse an automatic retry once a newer release started
         if: github.run_attempt > 1 && github.triggering_actor == 'github-actions[bot]'
         env:
@@ -1789,7 +1798,7 @@ jobs:
   # `always()`, because the jobs it waits for did not succeed.
   request-retry:
     name: Ask for a retry if a job got no runner
-    needs: [validate-release-ref, require-tests, database-images, build-linux-amd64, build-linux-arm64, build-darwin-amd64, build-darwin-arm64, promote-runtime-images, create-release, build-and-push-docker, create-docker-manifest]
+    needs: [validate-release-ref, require-tests, database-images, build-linux-amd64, build-linux-arm64, build-darwin-amd64, build-darwin-arm64, promote-runtime-images, create-release, build-and-push-docker, create-docker-manifest, publish-sdks]
     if: >-
       always() && inputs.dry_run != true &&
       needs.validate-release-ref.outputs.server == 'true' &&
