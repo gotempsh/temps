@@ -654,9 +654,14 @@ fn log_report(
             "Could not remove the WireGuard mesh's host firewall rules after the mesh was \
              turned off; they only accept traffic on the mesh interface"
         ),
-        (None, _) => info!(
+        (None, Some(_)) => info!(
             interface = MESH_INTERFACE,
             "The WireGuard mesh's host firewall rules are in place again"
+        ),
+        (None, None) => info!(
+            interface = MESH_INTERFACE,
+            "The WireGuard mesh is off and none of its host firewall rules are left; an earlier \
+             attempt to remove them had failed"
         ),
     }
 }

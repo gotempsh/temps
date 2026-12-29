@@ -226,11 +226,13 @@ impl ControlPlaneOverlay {
                 }
                 // WireGuard first: a new node's VXLAN peer is useless until
                 // its tunnel exists.
-                if let Some(end) = &mesh {
-                    rebootstrap |= tend_mesh(end, &db).await;
-                } else if let Some(key_dir) = &mesh_off_key_dir {
-                    crate::mesh_host_access::remove(key_dir).await;
-                }
+                rebootstrap |= mesh_tick(
+                    mesh.as_ref(),
+                    mesh_off_key_dir.as_deref(),
+                    &db,
+                    crate::mesh_host_access::remove,
+                )
+                .await;
                 match allocator.control_plane_peer_list().await {
                     Ok(peers) => {
                         let peers: Vec<_> = peers
@@ -307,6 +309,29 @@ fn transport_changed(built: &Transport, stored: &network_config::Model) -> bool 
                 || i64::from(*port) != i64::from(stored.vxlan_port)
         }
         Transport::Native => false,
+    }
+}
+
+/// The mesh's part of one overlay tick. On: [`tend_mesh`]. Off: `remove`, given
+/// the mesh key's directory, takes back what was opened for the mesh in the
+/// host firewall, on every tick because an earlier attempt may have failed.
+async fn mesh_tick<'a, F, Fut>(
+    mesh: Option<&MeshEnd>,
+    mesh_off_key_dir: Option<&'a Path>,
+    db: &DatabaseConnection,
+    remove: F,
+) -> bool
+where
+    F: FnOnce(&'a Path) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    match (mesh, mesh_off_key_dir) {
+        (Some(end), _) => tend_mesh(end, db).await,
+        (None, Some(key_dir)) => {
+            remove(key_dir).await;
+            false
+        }
+        (None, None) => false,
     }
 }
 
@@ -1161,6 +1186,27 @@ mod tests {
             .append_query_results([Vec::<temps_entities::network_config::Model>::new()])
             .into_connection();
         assert!(!is_hub(&empty).await);
+    }
+
+    /// A clean-up that iptables refused at first works once the operator has
+    /// fixed that, without a restart: every tick asks for it again.
+    #[tokio::test]
+    async fn every_overlay_tick_with_the_mesh_off_removes_its_firewall_rules() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres).into_connection();
+        let removed = std::sync::Mutex::new(Vec::new());
+        let remove = |key_dir: &Path| {
+            removed.lock().unwrap().push(key_dir.to_path_buf());
+            std::future::ready(())
+        };
+        let key_dir = Path::new("/data/wireguard");
+        for _ in 0..2 {
+            // Nothing was rebuilt, so the overlay is not set up again.
+            assert!(!mesh_tick(None, Some(key_dir), &db, remove).await);
+        }
+        assert_eq!(*removed.lock().unwrap(), [key_dir, key_dir]);
+        // Nowhere to read whether this node was ever on the mesh.
+        assert!(!mesh_tick(None, None, &db, remove).await);
+        assert_eq!(removed.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
