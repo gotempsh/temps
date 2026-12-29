@@ -39,6 +39,25 @@ CREATE TRIGGER sandbox_preview_hosts_changes_trigger
 AFTER INSERT ON sandbox_preview_hosts
 FOR EACH ROW
 EXECUTE FUNCTION notify_route_table_change();
+
+-- A destroyed sandbox's previews stop being eligible at once. The rows stay:
+-- they are how the renewal knows whose certificates to leave alone.
+CREATE OR REPLACE FUNCTION sandbox_preview_hosts_sandbox_destroyed()
+RETURNS trigger AS $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM sandbox_preview_hosts WHERE sandbox_id = NEW.id) THEN
+        PERFORM pg_notify('route_table_changes', 'sandbox_preview_hosts');
+    END IF;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS sandbox_preview_hosts_sandbox_destroyed ON sandboxes;
+CREATE TRIGGER sandbox_preview_hosts_sandbox_destroyed
+AFTER UPDATE OF status ON sandboxes
+FOR EACH ROW
+WHEN (NEW.status = 'destroyed' AND OLD.status IS DISTINCT FROM 'destroyed')
+EXECUTE FUNCTION sandbox_preview_hosts_sandbox_destroyed();
 "#,
             )
             .await?;
@@ -48,7 +67,13 @@ EXECUTE FUNCTION notify_route_table_change();
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         manager
             .get_connection()
-            .execute_unprepared("DROP TABLE IF EXISTS sandbox_preview_hosts")
+            .execute_unprepared(
+                r#"
+DROP TRIGGER IF EXISTS sandbox_preview_hosts_sandbox_destroyed ON sandboxes;
+DROP FUNCTION IF EXISTS sandbox_preview_hosts_sandbox_destroyed();
+DROP TABLE IF EXISTS sandbox_preview_hosts;
+"#,
+            )
             .await?;
         Ok(())
     }

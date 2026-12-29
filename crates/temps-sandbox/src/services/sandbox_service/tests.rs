@@ -20,6 +20,7 @@ use super::{
 };
 use sea_orm::{DatabaseBackend, MockDatabase};
 use temps_core::{Job, JobQueue, JobReceiver, QueueError};
+use temps_entities::sandbox_preview_hosts;
 
 #[tokio::test]
 async fn application_workspace_mutations_serialize_only_the_same_application() {
@@ -1045,27 +1046,31 @@ async fn a_preview_link_allows_its_ports_certificate_only_with_on_demand_tls() {
         let mut app_settings = temps_config::AppSettings::default();
         app_settings.on_demand_tls.enabled = enabled;
         let now = Utc::now();
+        let mut mock = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![protected_preview_row(1)]])
+            .append_query_results([vec![temps_entities::settings::Model {
+                id: 1,
+                data: serde_json::to_value(app_settings).expect("settings serialise"),
+                created_at: now,
+                updated_at: now,
+            }]]);
+        mock = mock.append_query_results([vec![sandbox_events::Model {
+            id: 1,
+            sandbox_id: 7,
+            event_type: "preview_share_link_created".into(),
+            detail: None,
+            created_at: now,
+        }]]);
+        if enabled {
+            // The row lock the port is counted under.
+            mock = mock.append_query_results([vec![protected_preview_row(1)]]);
+        }
         let db = Arc::new(
-            MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results([vec![protected_preview_row(1)]])
-                .append_query_results([vec![temps_entities::settings::Model {
-                    id: 1,
-                    data: serde_json::to_value(app_settings).expect("settings serialise"),
-                    created_at: now,
-                    updated_at: now,
-                }]])
-                .append_query_results([vec![sandbox_events::Model {
-                    id: 1,
-                    sandbox_id: 7,
-                    event_type: "preview_share_link_created".into(),
-                    detail: None,
-                    created_at: now,
-                }]])
-                .append_exec_results([sea_orm::MockExecResult {
-                    last_insert_id: 0,
-                    rows_affected: 1,
-                }])
-                .into_connection(),
+            mock.append_exec_results([sea_orm::MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
+            .into_connection(),
         );
         let service = preview_test_service_with_db(db.clone());
         service
@@ -1085,6 +1090,76 @@ async fn a_preview_link_allows_its_ports_certificate_only_with_on_demand_tls() {
             "on-demand TLS {enabled}: {statements}"
         );
     }
+}
+
+/// Every call that answers with a port's URL records that port, up to the
+/// limit, which holds when the requests come at the same moment.
+#[tokio::test]
+async fn asking_for_a_ports_url_records_it_up_to_the_limit() {
+    let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error)
+            if !temps_test_utils::external_database_configured()
+                && !temps_test_utils::docker_available().await =>
+        {
+            eprintln!("Docker unavailable, skipping preview host test: {error}");
+            return;
+        }
+        Err(error) => panic!("the test database could not be prepared: {error}"),
+    };
+    let db = test_db.db.clone();
+    db.execute_unprepared(
+        "INSERT INTO users (id, name, email) VALUES (1, 'Owner', 'owner@example.com'); \
+         INSERT INTO sandboxes (id, public_id, name, status, user_id) VALUES \
+         (9101, 'sbx_00000000000000aa', 'a', 'running', 1); \
+         INSERT INTO sandbox_preview_hosts (sandbox_id, port) \
+         SELECT 9101, 4000 + n FROM generate_series(1, 16) AS n;",
+    )
+    .await
+    .expect("seed sandbox");
+    let mut app_settings = temps_config::AppSettings::default();
+    app_settings.on_demand_tls.enabled = true;
+    temps_entities::settings::ActiveModel {
+        id: Set(1),
+        data: Set(app_settings.to_json()),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .expect("seed settings");
+    let service = preview_test_service_with_db(db.clone());
+    let id = "sbx_00000000000000aa";
+    let recorded = || async {
+        sandbox_preview_hosts::Entity::find()
+            .order_by_asc(sandbox_preview_hosts::Column::Port)
+            .all(db.as_ref())
+            .await
+            .expect("read ports")
+            .into_iter()
+            .map(|row| row.port)
+            .collect::<Vec<_>>()
+    };
+
+    service.domain(id, 1, 3000).await.expect("preview URL");
+    service.domain(id, 1, 3000).await.expect("the same URL");
+    let rule = temps_workload::PublicPortRule {
+        port: 3001,
+        paths: None,
+    };
+    service
+        .set_public_port_rule(id, 1, rule)
+        .await
+        .expect("a public port");
+    let ports = recorded().await;
+    assert_eq!(ports.len(), 18, "{ports:?}");
+    assert_eq!(ports[..2], [3000, 3001]);
+
+    // Two places are left, and ten requests want one each.
+    let answers =
+        futures::future::join_all((5001..=5010).map(|port| service.domain(id, 1, port))).await;
+    assert!(answers.iter().all(Result::is_ok), "the URL is given anyway");
+    let ports = recorded().await;
+    assert_eq!(ports.len(), 20, "{ports:?}");
 }
 
 #[tokio::test]

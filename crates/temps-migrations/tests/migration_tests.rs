@@ -16961,6 +16961,21 @@ async fn test_sandbox_preview_hosts_announce_only_new_ports() -> anyhow::Result<
         );
     }
 
+    // Destroying it announces a reload, for a sandbox with a recorded port only.
+    db.execute_unprepared(
+        "INSERT INTO sandboxes (id, public_id, name) VALUES (9102, 'sbx_00000000000000bb', 'b')",
+    )
+    .await?;
+    for (sandbox, announced) in [(9102, false), (9101, true)] {
+        db.execute_unprepared(&format!(
+            "UPDATE sandboxes SET status = 'destroyed' WHERE id = {sandbox}"
+        ))
+        .await?;
+        let wait = std::time::Duration::from_millis(if announced { 5000 } else { 300 });
+        let heard = tokio::time::timeout(wait, listener.recv()).await.is_ok();
+        assert_eq!(heard, announced, "sandbox {sandbox}");
+    }
+
     db.execute_unprepared("DELETE FROM sandboxes WHERE id = 9101")
         .await?;
     let count = |sql: &'static str| {

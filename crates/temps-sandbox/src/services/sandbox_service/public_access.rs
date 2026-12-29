@@ -77,10 +77,22 @@ impl SandboxService {
         caller: impl Into<SandboxCaller>,
         requested: SandboxPublicAccess,
     ) -> Result<PublicAccessChange, SandboxError> {
-        self.write_public_access(public_id_value, caller, |_current, declared| {
-            validate(public_id_value, requested.clone(), declared)
-        })
-        .await
+        let change = self
+            .write_public_access(public_id_value, caller, |_current, declared| {
+                validate(public_id_value, requested.clone(), declared)
+            })
+            .await?;
+        self.allow_public_port_certificates(&change.view).await;
+        Ok(change)
+    }
+
+    /// The answer to a rule carries the address of its port, so that port's
+    /// hostname may get a certificate, as for [`SandboxService::domain`].
+    async fn allow_public_port_certificates(&self, view: &PublicAccessView) {
+        for rule in &view.access().rules {
+            self.allow_preview_certificate(view.sandbox.id, rule.port)
+                .await;
+        }
     }
 
     /// Set one port's rule, leaving every other port's alone.
@@ -93,17 +105,20 @@ impl SandboxService {
         caller: impl Into<SandboxCaller>,
         rule: PublicPortRule,
     ) -> Result<PublicAccessChange, SandboxError> {
-        self.write_public_access(public_id_value, caller, |current, declared| {
-            let mut rules: Vec<PublicPortRule> = current
-                .rules
-                .iter()
-                .filter(|existing| existing.port != rule.port)
-                .cloned()
-                .collect();
-            rules.push(rule.clone());
-            validate(public_id_value, SandboxPublicAccess { rules }, declared)
-        })
-        .await
+        let change = self
+            .write_public_access(public_id_value, caller, |current, declared| {
+                let mut rules: Vec<PublicPortRule> = current
+                    .rules
+                    .iter()
+                    .filter(|existing| existing.port != rule.port)
+                    .cloned()
+                    .collect();
+                rules.push(rule.clone());
+                validate(public_id_value, SandboxPublicAccess { rules }, declared)
+            })
+            .await?;
+        self.allow_public_port_certificates(&change.view).await;
+        Ok(change)
     }
 
     /// Remove one port's rule. Errors when the sandbox has none for that
