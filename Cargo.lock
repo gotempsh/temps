@@ -13719,6 +13719,7 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "aws-sdk-s3",
+ "base64 0.23.1",
  "bollard",
  "bytes",
  "chrono",

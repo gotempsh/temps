@@ -39,10 +39,11 @@ async fn local_context_stream_filters_ignored_files_and_preserves_exceptions() {
         std::fs::write(path, contents).unwrap();
     }
     let rt = runtime_for_diagnosis(true);
-    let mut stream = rt
-        .create_tar_context_body(dir.path().to_path_buf(), None)
+    let file = rt
+        .write_tar_context_file(dir.path().to_path_buf(), None)
         .await
         .unwrap();
+    let mut stream = crate::docker::build_stream::context_body(Arc::new(file));
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
         bytes.extend_from_slice(&chunk.unwrap());
@@ -122,13 +123,14 @@ async fn local_context_preserves_symlinks_and_dockerfile_specific_ignore() {
     std::fs::write(dir.path().join("drop.txt"), "drop").unwrap();
     std::os::unix::fs::symlink("keep.txt", dir.path().join("link")).unwrap();
     let rt = runtime_for_diagnosis(true);
-    let mut stream = rt
-        .create_tar_context_body(
+    let file = rt
+        .write_tar_context_file(
             dir.path().to_path_buf(),
             Some(dir.path().join("docker/Buildfile")),
         )
         .await
         .unwrap();
+    let mut stream = crate::docker::build_stream::context_body(Arc::new(file));
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
         bytes.extend_from_slice(&chunk.unwrap());
@@ -179,10 +181,11 @@ async fn local_workspace_archive_intersects_root_and_specific_rules() {
     )
     .unwrap();
     let rt = runtime_for_diagnosis(true);
-    let mut stream = rt
-        .create_tar_context_body(root.to_path_buf(), Some(root.join("apps/web/Dockerfile")))
+    let file = rt
+        .write_tar_context_file(root.to_path_buf(), Some(root.join("apps/web/Dockerfile")))
         .await
         .unwrap();
+    let mut stream = crate::docker::build_stream::context_body(Arc::new(file));
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
         bytes.extend_from_slice(&chunk.unwrap());

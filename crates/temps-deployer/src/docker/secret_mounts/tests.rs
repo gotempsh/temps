@@ -928,6 +928,99 @@ async fn assert_secret_build_arg_leaves_no_trace(mounted: bool) {
     );
 }
 
+/// The daemon behind a proxy that closes the first `POST /build` connection
+/// after two seconds, and passes everything else through.
+async fn daemon_cutting_the_first_build(socket: PathBuf) -> bollard::Docker {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let (socket, cut) = (socket.clone(), cut.clone());
+            tokio::spawn(async move {
+                let Ok(mut daemon) = tokio::net::UnixStream::connect(socket).await else {
+                    return;
+                };
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    match client.read_u8().await {
+                        Ok(byte) => head.push(byte),
+                        Err(_) => return,
+                    }
+                }
+                let is_build = String::from_utf8_lossy(&head).contains("/build?");
+                let cuts = is_build && !cut.swap(true, std::sync::atomic::Ordering::SeqCst);
+                if daemon.write_all(&head).await.is_err() {
+                    return;
+                }
+                let relay = tokio::io::copy_bidirectional(&mut client, &mut daemon);
+                if cuts {
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), relay).await;
+                } else {
+                    let _ = relay.await;
+                }
+            });
+        }
+    });
+    bollard::Docker::connect_with_http(
+        &format!("http://{address}"),
+        120,
+        bollard::API_DEFAULT_VERSION,
+    )
+    .unwrap()
+}
+
+/// Issue #2759: a build whose connection breaks runs a second time. Both runs
+/// leave a history record listing the secret build argument, and both go.
+#[tokio::test]
+async fn a_build_run_again_leaves_no_secret_in_the_build_history_of_either_run() {
+    let value = format!("run-again-secret-{}", uuid::Uuid::new_v4().simple());
+    let dockerfile = "FROM alpine:3.20 AS build\nARG API_KEY\n\
+                      RUN sleep 4 && echo \"$API_KEY\" | wc -c > /length\n\
+                      FROM alpine:3.20\nCOPY --from=build /length /length\n";
+    let Some(mut fixture) = SecretBuildFixture::new(dockerfile).await else {
+        return;
+    };
+    let Some(socket) = docker_unix_socket() else {
+        println!("Docker is not on a Unix socket, skipping");
+        return;
+    };
+    fixture.runtime = DockerRuntime::new(
+        Arc::new(daemon_cutting_the_first_build(socket).await),
+        true,
+        fixture.network.clone(),
+    );
+    let output_secrets = crate::BuildOutputSecrets {
+        redactor: crate::build_log_redaction::BuildLogRedactor::new([value.as_str()]),
+        history_secret_args: vec!["API_KEY".to_string()],
+    };
+    let (result, logged) = fixture
+        .build_with(
+            fixture.request(&[("API_KEY", &value)], &[], Vec::new()),
+            output_secrets,
+        )
+        .await;
+    let left = fixture.history_records_with("API_KEY", &value).await;
+    fixture.remove_history(&left).await;
+    fixture.cleanup().await;
+
+    assert!(result.is_ok(), "{result:?}\n{logged}");
+    assert!(
+        logged.contains("Running the build again, once"),
+        "the first run was cut:\n{logged}"
+    );
+    assert_eq!(
+        logged
+            .matches("Removed this build's BuildKit history record")
+            .count(),
+        2,
+        "one removal after each run:\n{logged}"
+    );
+    assert!(!logged.contains(&value), "{logged}");
+    assert!(left.is_empty(), "records listing the value: {left:?}");
+}
+
 #[tokio::test]
 async fn an_earlier_stage_secret_reaches_no_log_and_no_build_history() {
     assert_secret_build_arg_leaves_no_trace(false).await;
