@@ -1629,7 +1629,7 @@ pub async fn service_status(
             // Container not found = not running
             if e.to_string().contains("404") || e.to_string().contains("No such container") {
                 ok_response(ServiceStatus {
-                    data_volume: data_volume::exists(docker, &name).await,
+                    data_volume: Some(data_volume::look_up(docker, &name).await),
                     container_name: name,
                     ..Default::default()
                 })
@@ -4013,6 +4013,8 @@ mod failed_create_cleanup_tests {
         fail_start: bool,
         /// Volumes that exist before the create, made by nobody it knows.
         existing_volumes: std::collections::HashSet<String>,
+        /// Fail inspecting volumes.
+        fail_volumes: bool,
         events: std::sync::Mutex<Vec<String>>,
         /// Labels of the container under the requested name, once there is one.
         container_labels: std::sync::Mutex<Option<serde_json::Value>>,
@@ -4030,6 +4032,7 @@ mod failed_create_cleanup_tests {
                 fail_networks: false,
                 fail_start: false,
                 existing_volumes: Default::default(),
+                fail_volumes: false,
                 events: Default::default(),
                 container_labels: Default::default(),
                 joined: Default::default(),
@@ -4043,6 +4046,11 @@ mod failed_create_cleanup_tests {
 
         fn failing_start(mut self) -> Self {
             self.fail_start = true;
+            self
+        }
+
+        fn failing_volumes(mut self) -> Self {
+            self.fail_volumes = true;
             self
         }
 
@@ -4127,7 +4135,10 @@ mod failed_create_cleanup_tests {
             (Method::GET, p) if p.starts_with("volumes/") => {
                 let name = &p["volumes/".len()..];
                 daemon.record(format!("inspect volume {name}"));
-                if daemon.existing_volumes.contains(name) {
+                if daemon.fail_volumes {
+                    let failed = StatusCode::INTERNAL_SERVER_ERROR;
+                    (failed, message("cannot read volumes")).into_response()
+                } else if daemon.existing_volumes.contains(name) {
                     axum::Json(serde_json::json!({
                         "Name": name, "Driver": "local", "Mountpoint": "/stub",
                         "Labels": {}, "Scope": "local", "Options": {}
@@ -4320,15 +4331,21 @@ mod failed_create_cleanup_tests {
     #[tokio::test]
     async fn a_status_without_a_container_says_whether_its_volume_is_there() {
         use axum::response::IntoResponse;
-        for (volume, container, data_volume) in [
-            ("orders_data", false, serde_json::json!(true)),
-            ("other_data", false, serde_json::json!(false)),
-            ("orders_data", true, serde_json::Value::Null),
+        let docker_with = |volume| {
+            StubDaemon::new(Pull::Hang, ContainerCreate::Created, false)
+                .with_existing_volume(volume)
+        };
+        for (daemon, container, data_volume) in [
+            (docker_with("orders_data"), false, Some("present")),
+            (docker_with("other_data"), false, Some("absent")),
+            (
+                docker_with("orders_data").failing_volumes(),
+                false,
+                Some("unknown"),
+            ),
+            (docker_with("orders_data"), true, None),
         ] {
-            let daemon = std::sync::Arc::new(
-                StubDaemon::new(Pull::Hang, ContainerCreate::Created, false)
-                    .with_existing_volume(volume),
-            );
+            let daemon = std::sync::Arc::new(daemon);
             if container {
                 *daemon.container_labels.lock().expect("labels") = Some(serde_json::json!({}));
             }
@@ -4345,7 +4362,11 @@ mod failed_create_cleanup_tests {
                 .expect("the answer");
             let answer: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
 
-            assert_eq!(answer["data"]["data_volume"], data_volume, "{answer}");
+            assert_eq!(
+                answer["data"]["data_volume"].as_str(),
+                data_volume,
+                "{answer}"
+            );
             assert_eq!(
                 daemon.count("inspect volume"),
                 usize::from(!container),

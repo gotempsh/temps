@@ -207,7 +207,12 @@ async fn a_cluster_can_be_listed_with_its_monitor_later() {
 
 const VOLUME_ONLY: (&str, &str) = (
     "200 OK",
-    r#"{"success":true,"data":{"container_name":"x","container_id":null,"running":false,"health":null,"data_volume":true},"error":null}"#,
+    r#"{"success":true,"data":{"container_name":"x","container_id":null,"running":false,"health":null,"data_volume":"present"},"error":null}"#,
+);
+
+const VOLUME_UNKNOWN: (&str, &str) = (
+    "200 OK",
+    r#"{"success":true,"data":{"container_name":"x","container_id":null,"running":false,"health":null,"data_volume":"unknown"},"error":null}"#,
 );
 
 /// A worker's agent says that a volume is left, for a new cluster and for a
@@ -246,6 +251,44 @@ async fn a_volume_kept_on_a_worker_is_not_given_to_a_new_member() {
             ]
         );
     }
+}
+
+/// The agent knows the question, but its Docker does not answer: a volume may be
+/// left, so nothing is built until it is known.
+#[tokio::test]
+async fn a_volume_a_worker_cannot_look_up_stops_a_new_member() {
+    let Some(host) = Installation::new("a volume that cannot be looked up").await else {
+        return;
+    };
+    let worker = host
+        .worker(|path| {
+            if path.ends_with("/postgres-orders-1/status") {
+                VOLUME_UNKNOWN
+            } else {
+                NOT_FOUND
+            }
+        })
+        .await;
+    let cluster = host.service("orders", "cluster", "creating").await;
+
+    let refused = host
+        .manager
+        .next_member_ordinal(cluster.id, "orders", Some(3), &[])
+        .await
+        .expect_err("a volume may be left");
+    assert!(
+        refused.to_string().contains("'postgres-orders-1_data'"),
+        "{refused}"
+    );
+
+    let everywhere = ["monitor", "primary"].map(|role| placed(role, Some(3)));
+    host.initialize(&cluster, &everywhere).await;
+    assert_eq!(host.built(cluster.id).await, []);
+    let asked = worker.asked();
+    assert!(
+        asked.iter().all(|path| path.ends_with("/status")),
+        "{asked:?}"
+    );
 }
 
 /// The monitor has no other name to take: a new cluster is refused while it can

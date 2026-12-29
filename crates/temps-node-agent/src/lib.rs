@@ -820,10 +820,10 @@ pub struct ServiceStatus {
     /// with it whenever `compute_ip` is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed: Option<temps_service_protocol::ObservationStamp>,
-    /// Whether the data volume `{container_name}_data` is there although no
-    /// container has the name. `None` when one has, or when Docker did not say.
+    /// The data volume `{container_name}_data` when no container has the name.
+    /// `None` when one has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub data_volume: Option<bool>,
+    pub data_volume: Option<temps_service_protocol::LeftDataVolume>,
 }
 
 // ---------------------------------------------------------------------------

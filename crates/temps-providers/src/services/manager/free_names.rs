@@ -14,13 +14,15 @@
 //!
 //! A worker's agent says whether a container has the name. Only one that reports
 //! [`data_volume`] also says whether a volume is there without a container; with an
-//! older one that is not known, and the name counts as free, as it always did.
+//! older one that is not known, and the name counts as free, as it always did. One
+//! whose Docker does not answer is not older: nothing is built then.
 //!
 //! [`data_volume`]: crate::remote_service_client::RemoteServiceStatus::data_volume
 
 use std::collections::HashSet;
 
-use tracing::{debug, warn};
+use temps_service_protocol::LeftDataVolume;
+use tracing::warn;
 
 use super::cluster_members::{within, MEMBER_CONTAINER_REMOVAL_TIMEOUT};
 use super::member_ownership::{machine, planned_containers, planned_monitors, PlannedContainer};
@@ -109,21 +111,25 @@ impl ExternalServiceManager {
             )
             .await
             .map_err(|error| unread(error.to_string()))?;
-            return Ok(if status.running || status.container_id.is_some() {
-                Some(InTheWay::Container)
-            } else if status.data_volume == Some(true) {
-                Some(InTheWay::Volume)
-            } else {
-                if status.data_volume.is_none() {
-                    debug!(
+            if status.running || status.container_id.is_some() {
+                return Ok(Some(InTheWay::Container));
+            }
+            return match status.data_volume {
+                Some(LeftDataVolume::Present) => Ok(Some(InTheWay::Volume)),
+                Some(LeftDataVolume::Absent) => Ok(None),
+                Some(LeftDataVolume::Unknown) => Err(unread(format!(
+                    "Docker there does not say whether the data volume '{name}_data' is left"
+                ))),
+                None => {
+                    warn!(
                         node_id,
                         container = %name,
                         "The node's agent does not say whether a data volume is left under a new \
                          member's name; update the agent"
                     );
+                    Ok(None)
                 }
-                None
-            });
+            };
         }
         // Without a daemon nothing is created here either.
         let Some(docker) = self.docker.get() else {
@@ -160,7 +166,12 @@ impl ExternalServiceManager {
             match self.in_the_way(node_id, &monitor).await {
                 Ok(None) => {}
                 Ok(Some(what)) => return Err(monitor_refused(0, name, what, &monitor, node_id)),
-                Err(error) => debug!(cluster = %name, %error, "Creating a cluster unchecked"),
+                Err(error) => warn!(
+                    cluster = %name,
+                    container = %monitor,
+                    %error,
+                    "Creating a cluster before its monitor's name could be checked"
+                ),
             }
         }
         Ok(())

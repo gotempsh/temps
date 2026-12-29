@@ -3,9 +3,10 @@
 
 //! The data volume a service container leaves, or a new one would start on.
 
-/// Whether the data volume of service container `name` is there. `None` if
-/// Docker does not say.
-pub(super) async fn exists(docker: &bollard::Docker, name: &str) -> Option<bool> {
+use temps_service_protocol::LeftDataVolume;
+
+/// Whether the data volume of service container `name` is there.
+pub(super) async fn look_up(docker: &bollard::Docker, name: &str) -> LeftDataVolume {
     let volume = format!("{name}_data");
     let inspected = tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -13,17 +14,17 @@ pub(super) async fn exists(docker: &bollard::Docker, name: &str) -> Option<bool>
     )
     .await;
     match inspected {
-        Ok(Ok(_)) => Some(true),
+        Ok(Ok(_)) => LeftDataVolume::Present,
         Ok(Err(bollard::errors::Error::DockerResponseServerError {
             status_code: 404, ..
-        })) => Some(false),
+        })) => LeftDataVolume::Absent,
         Ok(Err(error)) => {
             tracing::warn!(%volume, %error, "Could not look up a service's data volume");
-            None
+            LeftDataVolume::Unknown
         }
         Err(_) => {
             tracing::warn!(%volume, "Looking up a service's data volume timed out");
-            None
+            LeftDataVolume::Unknown
         }
     }
 }
