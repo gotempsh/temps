@@ -926,6 +926,8 @@ jobs:
     needs: [require-tests, build-linux-amd64, build-linux-arm64, build-darwin-amd64, build-darwin-arm64, runtime-image-manifest, prepare-sandbox-context]
     runs-on: ubuntu-latest
     permissions:
+      # See whether a newer release started, in an automatic retry.
+      actions: read
       contents: read
       packages: write
     steps:
@@ -944,8 +946,25 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      # An automatic retry (release-retry.yml) publishes an hour or more after
+      # it was decided. The three steps that move something shared ask again,
+      # right before: a release that starts after that needs far longer to
+      # publish than the ten minutes each of those steps may take.
+      - name: Refuse an automatic retry once a newer release started
+        if: github.run_attempt > 1 && github.triggering_actor == 'github-actions[bot]'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+        run: python3 .github/scripts/release_retry.py guard --run-id "$RUN_ID"
+
+      # sandbox-images-beta.yml moves the beta aliases too, for every change on
+      # `main`, so a late prerelease could take them back. An automatic retry
+      # leaves them alone; the binaries embed digests and do not read them.
       - name: Promote only after every binary build succeeds
-        if: github.event_name != 'workflow_dispatch' || inputs.dry_run != true
+        if: >-
+          (github.event_name != 'workflow_dispatch' || inputs.dry_run != true) &&
+          !(contains(github.ref_name, '-') && github.run_attempt > 1 && github.triggering_actor == 'github-actions[bot]')
+        timeout-minutes: 10
         env:
           IMAGE_REVISION: ${{ github.sha }}
           IMAGE_CHANNEL: ${{ contains(github.ref_name, '-') && 'beta' || 'stable' }}
@@ -963,6 +982,8 @@ jobs:
     needs: [require-tests, build-linux-amd64, build-linux-arm64, build-darwin-amd64, build-darwin-arm64, runtime-image-manifest, promote-runtime-images, database-images]
     runs-on: ubuntu-latest
     permissions:
+      # See whether a newer release started, in an automatic retry.
+      actions: read
       contents: write
       # Keyless signing of the provenance/SBOM attestations (no secrets).
       id-token: write
@@ -1347,7 +1368,15 @@ jobs:
           fi
           cat release/release-notes.md
 
+      - name: Refuse an automatic retry once a newer release started
+        if: github.run_attempt > 1 && github.triggering_actor == 'github-actions[bot]'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+        run: python3 .github/scripts/release_retry.py guard --run-id "$RUN_ID"
+
       - name: Create GitHub Release
+        timeout-minutes: 10
         env:
           DRY_RUN: ${{ inputs.dry_run }}
           GH_TOKEN: ${{ github.token }}
@@ -1598,6 +1627,8 @@ jobs:
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.dry_run != true }}
     runs-on: ubuntu-latest
     permissions:
+      # See whether a newer release started, in an automatic retry.
+      actions: read
       contents: read
       # Push the cosign signature and the attestation to the registry.
       packages: write
@@ -1656,12 +1687,20 @@ jobs:
             printf '%s_ref=%s@%s\n' "$arch" "$IMAGE_REPOSITORY" "$digest" >> "$GITHUB_OUTPUT"
           done
 
+      - name: Refuse an automatic retry once a newer release started
+        if: github.run_attempt > 1 && github.triggering_actor == 'github-actions[bot]'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+        run: python3 .github/scripts/release_retry.py guard --run-id "$RUN_ID"
+
       # Merge scanned digests into a multi-arch manifest under the channel
       # ref (`:latest` for stable, `:beta` for betas/RCs, `:nightly` for
       # nightlies). Operators that pin to `:latest` never receive a
       # prerelease, and `:beta` never receives a nightly.
       - name: Create and push manifest for channel
         if: needs.create-release.outputs.channel_tag != ''
+        timeout-minutes: 10
         env:
           CHANNEL: ${{ needs.create-release.outputs.channel_tag }}
           AMD64_IMAGE: ${{ steps.scanned_images.outputs.amd64_ref }}
@@ -1743,6 +1782,35 @@ jobs:
           subject-digest: ${{ steps.image.outputs.channel_digest }}
           push-to-registry: true
           create-storage-record: false
+
+  # GitHub cancels a job that no hosted runner picks up, which happens to the
+  # macOS builds. release-retry.yml decides whether that was all that went
+  # wrong. Started here, not by `on: workflow_run`, for the reason given there.
+  # `always()`, because the jobs it waits for did not succeed.
+  request-retry:
+    name: Ask for a retry if a job got no runner
+    needs: [validate-release-ref, require-tests, database-images, build-linux-amd64, build-linux-arm64, build-darwin-amd64, build-darwin-arm64, promote-runtime-images, create-release, build-and-push-docker, create-docker-manifest]
+    if: >-
+      always() && inputs.dry_run != true &&
+      needs.validate-release-ref.outputs.server == 'true' &&
+      (contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'failure'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Start the retry workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          gh workflow run release-retry.yml \
+            --repo "$GITHUB_REPOSITORY" \
+            --ref "$DEFAULT_BRANCH" \
+            --field run_id="$RUN_ID" \
+            --field run_attempt="$RUN_ATTEMPT"
 
   # ─────────────────────────────────────────────────────────────────────────
   # Sandbox images and preview gateway

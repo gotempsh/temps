@@ -264,7 +264,8 @@ skipped = lambda do |name, seen = []|
   next false if seen.include?(name) || job["if"].to_s.match?(/always\(\)|cancelled\(\)|failure\(\)/)
   Array(job["needs"]).any? { |need| skipped.call(need, seen + [name]) }
 end
-(jobs.keys - sdk_jobs).each { |name| abort "#{name} can run for a libraries-only tag" unless skipped.call(name) }
+# request-retry runs past failed jobs, so it carries the server gate itself (checked below).
+(jobs.keys - sdk_jobs - %w[request-retry]).each { |name| abort "#{name} can run for a libraries-only tag" unless skipped.call(name) }
 sdk_jobs.each { |name| abort "#{name} would be skipped for a libraries-only tag" if skipped.call(name) }
 web = jobs.fetch("build-web-assets").fetch("steps")
 first_sdk_step = web.index { |step| step["name"] == "Install pinned SDK Bun" }
@@ -641,7 +642,7 @@ expected_release_permissions = {
   "validate-release-ref" => read_contents,
   "require-tests" => {"actions" => "read", "contents" => "read"},
   "runtime-image-manifest" => {"contents" => "read", "packages" => "read"},
-  "promote-runtime-images" => publish_packages,
+  "promote-runtime-images" => publish_packages.merge("actions" => "read"),
   "build-web-assets" => read_contents,
   # OIDC uploads plus immutable package tags, isolated from SDK builds.
   "publish-sdks" => {"contents" => "write", "id-token" => "write"},
@@ -649,10 +650,11 @@ expected_release_permissions = {
   "build-linux-arm64" => read_contents,
   "build-darwin-amd64" => read_contents,
   "build-darwin-arm64" => read_contents,
-  "create-release" => {"contents" => "write", "id-token" => "write", "attestations" => "write"},
+  "create-release" => {"actions" => "read", "contents" => "write", "id-token" => "write", "attestations" => "write"},
   "test-nightly-linux-arm64" => {"actions" => "write"},
   "build-and-push-docker" => publish_packages,
-  "create-docker-manifest" => publish_packages.merge("id-token" => "write", "attestations" => "write"),
+  "create-docker-manifest" => publish_packages.merge("actions" => "read", "id-token" => "write", "attestations" => "write"),
+  "request-retry" => {"actions" => "write"},
   "prepare-sandbox-context" => read_contents,
   "build-and-push-sandbox-images" => publish_packages.merge("id-token" => "write"),
   "build-and-push-preview-gateway" => publish_packages.merge("id-token" => "write"),
@@ -664,6 +666,57 @@ unless actual_release_permissions == expected_release_permissions
   abort "release job permissions differ from the least-privilege allowlist:\n" \
     "expected #{expected_release_permissions.inspect}\nactual #{actual_release_permissions.inspect}"
 end
+
+# A release that got no runner is retried, and an automatic retry never
+# publishes over a newer release: it asks right before every step that moves
+# something shared, and leaves the beta aliases `main` also moves alone.
+automatic = "github.run_attempt > 1 && github.triggering_actor == 'github-actions[bot]'"
+{"promote-runtime-images" => "Promote only after every binary build succeeds",
+ "create-release" => "Create GitHub Release",
+ "create-docker-manifest" => "Create and push manifest for channel"}.each do |name, title|
+  steps = release.dig("jobs", name, "steps")
+  index = steps.index { |step| step["name"] == title }
+  guard = steps[index - 1]
+  abort "#{name}: an automatic retry can publish over a newer release" unless
+    guard["if"] == automatic && !guard.key?("continue-on-error") &&
+    guard["run"] == 'python3 .github/scripts/release_retry.py guard --run-id "$RUN_ID"' &&
+    guard.dig("env", "RUN_ID") == "${{ github.run_id }}" && steps[index]["timeout-minutes"] == 10
+end
+promote_if = release.dig("jobs", "promote-runtime-images", "steps")
+  .find { |step| step["name"] == "Promote only after every binary build succeeds" }.fetch("if")
+abort "an automatic retry can move the beta image aliases back" unless
+  promote_if.end_with?("&& !(contains(github.ref_name, '-') && #{automatic})")
+retry_script = File.read(File.join(repository_root, ".github/scripts/release_retry.py"))
+request = release.dig("jobs", "request-retry")
+abort "release_retry.py looks for another job than the one that starts it" unless
+  retry_script.include?("REQUEST_JOB = \"#{request["name"]}\"")
+abort "the retry is not asked for once every publishing job has ended" unless
+  (%w[validate-release-ref require-tests database-images build-linux-amd64 build-linux-arm64 build-darwin-amd64
+      build-darwin-arm64 promote-runtime-images create-release build-and-push-docker create-docker-manifest] -
+    request["needs"]).empty? &&
+  request["if"] == "always() && inputs.dry_run != true && #{server_gate} && " \
+    "(contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'failure'))" &&
+  request.dig("steps", 0, "run").include?("gh workflow run release-retry.yml") &&
+  jobs.none? { |_, job| Array(job["needs"]).include?("request-retry") }
+artifact_steps = jobs.values.flat_map { |job| job.fetch("steps", []) }
+one_day = artifact_steps.select { |step| step["uses"].to_s.start_with?("actions/upload-artifact@") && step.dig("with", "retention-days") == 1 }
+  .map { |step| step.dig("with", "name") }
+late_downloads = %w[build-darwin-amd64 build-darwin-arm64 promote-runtime-images create-release build-and-push-docker create-docker-manifest]
+  .flat_map { |name| jobs.dig(name, "steps") }
+  .select { |step| step["uses"].to_s.start_with?("actions/download-artifact@") }.map { |step| step.dig("with", "name") }
+needed = retry_script[/^NEEDED_ARTIFACTS = \((.*)\)$/, 1].scan(/"([^"]+)"/).flatten
+abort "release_retry.py does not check every short-lived artifact a retry reads" unless
+  needed.sort == (one_day & late_downloads).sort
+# The retry workflow can write to Actions only, and runs the default branch.
+retry_workflow = YAML.safe_load(File.read(File.join(repository_root, ".github/workflows/release-retry.yml")), aliases: true)
+retry_job = retry_workflow.dig("jobs", "retry")
+abort "the retry workflow can do more than re-run a release" unless
+  retry_workflow["permissions"] == {} && retry_workflow["jobs"].keys == ["retry"] &&
+  retry_job["permissions"] == {"actions" => "write", "checks" => "read", "contents" => "read"} &&
+  retry_job["if"] == "github.ref_name == github.event.repository.default_branch" &&
+  !retry_job["steps"].first.fetch("with").key?("ref") &&
+  retry_job["steps"].none? { |step| step["run"].to_s.include?("${{") } &&
+  retry_job["timeout-minutes"] == 60
 
 # A full disk in this job must leave evidence of what filled it.
 # The three unit groups share one list of steps, written under unit-a.
