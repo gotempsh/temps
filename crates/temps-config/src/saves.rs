@@ -13,6 +13,7 @@ use temps_core::saves::Saves;
 use temps_core::EncryptionService;
 use tracing::error;
 
+use crate::installation_key_check::{judge, KeyEvidence};
 use crate::installation_key_doubt::{own_key, recorded_keys};
 
 /// At a start, once the key was judged. `opens_none_entered` is about a key in
@@ -40,6 +41,22 @@ pub(crate) async fn settle(
     };
     encryption.set_saves(saves);
     Ok(())
+}
+
+/// For a command that saves a secret somebody entered, and exits: find out what
+/// `encryption` may encrypt, as the start of a server does. It records no key and
+/// notes no doubt.
+pub async fn settle_for_command(
+    db: &DatabaseConnection,
+    encryption: &EncryptionService,
+) -> Result<(), DbErr> {
+    let opens_none_entered = if recorded_keys(db).await?.is_empty() {
+        let judgement = judge(db, encryption).await?;
+        matches!(judgement.evidence, KeyEvidence::Unclear(_)) && judgement.opens_none_entered
+    } else {
+        false
+    };
+    settle(db, encryption, opens_none_entered).await
 }
 
 /// An administrator starts this process although the key on record may be another

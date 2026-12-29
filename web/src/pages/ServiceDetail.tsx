@@ -15,6 +15,7 @@ import {
 } from '@/lib/cluster-member-status'
 import { serviceRefreshQueryKeys } from '@/lib/service-refresh-keys'
 import { announceMutationFailure } from '@/lib/mutation-error-toast'
+import { announceKeptVolumes } from '@/lib/kept-volumes'
 import type { ProblemDetails } from '@/api/client'
 import { serviceDeletionPlan } from '@/lib/lost-service-deletion'
 import { ROUTE_FAILURE_IGNORE_REFUSAL } from '@/lib/route-query-failures'
@@ -31,6 +32,7 @@ import {
   getServicePreviewEnvironmentVariablesMaskedOptions,
   linkServiceToProjectMutation,
   promoteClusterMemberMutation,
+  removeClusterMemberMutation,
   listServiceProjectsOptions,
   startServiceMutation,
   stopServiceMutation,
@@ -53,6 +55,7 @@ import { RestoredDatabasesPanel } from '@/components/storage/RestoredDatabasesPa
 import { ServiceHealthcheckCard } from '@/components/storage/ServiceHealthcheckCard'
 import { ResponsivePagination } from '@/components/ui/responsive-pagination'
 import { MajorUpgradeDialog } from '@/components/storage/MajorUpgradeDialog'
+import { MajorUpgradeMenuItem } from '@/components/storage/MajorUpgradeMenuItem'
 import {
   ServiceHealthBadge,
   ServiceHealthCard,
@@ -583,31 +586,19 @@ export function ServiceDetail() {
   // monitor / current primary / quorum-violating removals — surface the
   // detail message verbatim when that happens.
   const removeMember = useMutation({
-    mutationFn: async (options: { serviceId: number; memberId: number }) => {
-      const response = await fetch(
-        `/api/external-services/${options.serviceId}/members/${options.memberId}`,
-        {
-          method: 'DELETE',
-          credentials: 'include',
-        }
-      )
-      if (!response.ok) {
-        const err = await response.json().catch(() => ({}))
-        throw new Error(err.detail || 'Failed to remove member')
-      }
-    },
-    onSuccess: () => {
+    ...removeClusterMemberMutation(),
+    meta: { errorTitle: 'Failed to remove cluster member' },
+    onSuccess: (removal) => {
       toast.success('Cluster member removed')
+      announceKeptVolumes(removal)
       setMemberToRemove(null)
       refetch()
       queryClient.invalidateQueries({
         queryKey: getClusterHealthQueryKey({ path: { id: parseInt(id!) } }),
       })
     },
-    onError: (error: Error) => {
-      toast.error('Failed to remove cluster member', {
-        description: error.message,
-      })
+    onError: (error, _variables, _onMutateResult, context) => {
+      announceMutationFailure(error as unknown as ProblemDetails, context)
     },
   })
 
@@ -653,8 +644,9 @@ export function ServiceDetail() {
     meta: {
       errorTitle: 'Failed to delete service',
     },
-    onSuccess: () => {
+    onSuccess: (removal) => {
       toast.success('Service deleted successfully')
+      announceKeptVolumes(removal)
       navigate('/storage')
     },
     onError: (error: any) => {
@@ -1052,16 +1044,10 @@ export function ServiceDetail() {
                     Migrate data from another S3 service…
                   </DropdownMenuItem>
                 ) : null}
-                {service.service.service_type === 'postgres' &&
-                service.service.node_id == null ? (
-                  <DropdownMenuItem
-                    className="min-h-12 sm:min-h-8"
-                    onClick={() => setIsMajorUpgradeDialogOpen(true)}
-                  >
-                    <ArrowUpCircle className="h-4 w-4 mr-2" />
-                    Major Version Upgrade…
-                  </DropdownMenuItem>
-                ) : null}
+                <MajorUpgradeMenuItem
+                  service={service.service}
+                  onSelect={() => setIsMajorUpgradeDialogOpen(true)}
+                />
                 <DropdownMenuSeparator />
                 <DropdownMenuItem
                   onClick={handleServiceAction}
@@ -2138,8 +2124,7 @@ export function ServiceDetail() {
         onConfirm={() => {
           if (memberToRemove)
             removeMember.mutate({
-              serviceId: parseInt(id!),
-              memberId: memberToRemove.id,
+              path: { id: parseInt(id!), member_id: memberToRemove.id },
             })
         }}
       />

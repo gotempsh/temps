@@ -991,12 +991,20 @@ export type AddressReachability = {
      * The custom domain row, for a custom domain.
      */
     custom_domain_id?: number | null;
+    extent?: ReachExtent | null;
     /**
      * What the check noticed on an address that is reachable anyway
      * (ADR 070 D4). A `warning` is a problem and is also said in
      * `reason`; an `info` note is not.
      */
     findings?: Array<ReachFinding>;
+    internal?: InternalReach | null;
+    /**
+     * When it stopped being open from the internet, for an address that
+     * was and that DNS now points inside a network. It may open there
+     * (`internal`), and is still a break for its visitors.
+     */
+    lost_internet_at?: string | null;
     /**
      * For a private address: the network it is reachable from, `Tailscale`
      * or the range (ADR 064 D7).
@@ -3430,6 +3438,15 @@ export type AppSettings = {
      * through `PUT /nodes/0/resources`.
      */
     control_plane_resources?: ControlPlaneResourceSettings;
+    /**
+     * What the deployments of a project created from now on may do in the
+     * Temps API, until the project chooses for itself. `full`, the default,
+     * is what every project had before the choice existed; `none` gives them
+     * no `TEMPS_API_TOKEN`. A trigger on `projects` reads it from the stored
+     * settings row, by this name, and takes a missing one as `full` too.
+     * Projects that exist are not changed.
+     */
+    default_deployment_api_access?: DeploymentApiAccess;
     disk_space_alert?: DiskSpaceAlertSettings;
     dns_provider?: DnsProviderSettings;
     docker_registry?: DockerRegistrySettings;
@@ -3780,6 +3797,11 @@ export type AppSettingsResponse = {
      */
     console_force_https?: boolean | null;
     container_logs: ContainerLogSettings;
+    /**
+     * What the deployments of a new project may do in the Temps API until
+     * the project chooses for itself.
+     */
+    default_deployment_api_access: DeploymentApiAccess;
     disk_space_alert: DiskSpaceAlertSettings;
     dns_provider: DnsProviderSettingsMasked;
     docker_registry: DockerRegistrySettingsMasked;
@@ -7768,6 +7790,11 @@ export type CloudflareProjectCapability = {
     bunny_default_enabled: boolean;
     bunny_reason?: string | null;
     configured: boolean;
+    /**
+     * What a new project's apps may do in the Temps API when the creation
+     * does not say.
+     */
+    default_deployment_api_access: DeploymentApiAccess;
     default_enabled: boolean;
     reason?: string | null;
     setup_path?: string | null;
@@ -11763,6 +11790,7 @@ export type CreateProjectFromTemplateRequest = {
      */
     cpu_request?: number | null;
     delivery_provider?: string | null;
+    deployment_api_access?: SetDeploymentApiAccessRequest | null;
     /**
      * Environment variables to set (key-value pairs)
      */
@@ -11923,6 +11951,7 @@ export type CreateProjectRequest = {
      * Choose a delivery provider for this project. `none` disables the global default.
      */
     delivery_provider?: string | null;
+    deployment_api_access?: SetDeploymentApiAccessRequest | null;
     directory?: string;
     /**
      * Environment variables to seed the default (production) environment with.
@@ -13941,6 +13970,52 @@ export type DeployFromUploadedSourceQuery = {
     upload_request_id?: string | null;
 };
 
+export type DeploymentApiAccess = 'none' | 'features' | 'full';
+
+/**
+ * What a project's deployments may do in the Temps API.
+ */
+export type DeploymentApiAccessResponse = {
+    /**
+     * Every feature that can be chosen.
+     */
+    available_features: Array<DeploymentApiFeatureInfo>;
+    /**
+     * `false` for a project without a stored choice, which has full access:
+     * one from before the choice existed.
+     */
+    chosen: boolean;
+    /**
+     * The features chosen. Empty unless `mode` is `features`.
+     */
+    features: Array<DeploymentApiFeature>;
+    mode: DeploymentApiAccess;
+    /**
+     * What `TEMPS_API_TOKEN` carries. Empty when deployments get none.
+     */
+    permissions: Array<string>;
+    project_id: number;
+    /**
+     * Features Temps has a record of the project using. Only feature flags,
+     * email and the AI gateway leave one, so another feature missing here
+     * may still be in use.
+     */
+    used_features: Array<DeploymentApiFeature>;
+};
+
+/**
+ * A part of the Temps API a deployed application can use.
+ */
+export type DeploymentApiFeature = 'visitors' | 'analytics' | 'email' | 'ai' | 'flags' | 'kv' | 'blob' | 'source_maps';
+
+/**
+ * One feature and what choosing it lets a deployment do.
+ */
+export type DeploymentApiFeatureInfo = {
+    feature: DeploymentApiFeature;
+    permissions: Array<string>;
+};
+
 /**
  * Deployment configuration shared between projects and environments
  *
@@ -14303,9 +14378,12 @@ export type DeploymentEnvironmentResponse = {
      * Why nobody can reach the environment; set only when Temps is sure.
      */
     no_address_reason?: string | null;
+    primary_extent?: ReachExtent | null;
     /**
      * The environment's primary address as a URL. `null` while it is not
-     * known, or when nobody can reach the environment.
+     * known, or when nobody can reach the environment. One that opens only
+     * on this server's network, or on the computer Temps runs on, is given
+     * too: `primary_extent` says so.
      */
     primary_url?: string | null;
     /**
@@ -14320,7 +14398,7 @@ export type DeploymentEnvironmentResponse = {
  * Allowlisted failure codes. Wire values are `snake_case` and stable; add new
  * variants rather than renaming existing ones.
  */
-export type DeploymentFailureCode = 'out_of_memory' | 'disk_exhausted' | 'timeout' | 'health_check_failed' | 'repository_authentication' | 'repository_not_found' | 'repository_clone' | 'dns_resolution' | 'network_connection' | 'dependency_lockfile_out_of_sync' | 'dependency_resolution' | 'dependency_download' | 'runtime_version_unsupported' | 'missing_build_script' | 'compile_error' | 'dockerfile_invalid' | 'base_image_pull' | 'image_missing' | 'static_output_missing' | 'port_unavailable' | 'permission_denied' | 'invalid_configuration' | 'container_start' | 'build_error' | 'platform_internal' | 'cancelled' | 'build_timeout' | 'source_timeout' | 'image_pull_timeout' | 'health_check_timeout' | 'app_not_listening' | 'container_exited' | 'image_not_found' | 'registry_authentication' | 'registry_rate_limited' | 'image_platform_mismatch' | 'compose_file_invalid' | 'compose_variable_missing' | 'compose_policy_rejected' | 'compose_build_failed' | 'compose_up_failed' | 'compose_unavailable' | 'volume_mount' | 'route_activation' | 'registry_unavailable' | 'image_pull_failed' | 'dockerfile_copy_not_found' | 'static_output_rejected' | 'build_node_unreachable' | 'static_deploy_failed' | 'entrypoint_needs_capability' | 'compose_volumes_in_checkout' | 'unknown';
+export type DeploymentFailureCode = 'out_of_memory' | 'disk_exhausted' | 'timeout' | 'health_check_failed' | 'repository_authentication' | 'repository_not_found' | 'repository_clone' | 'dns_resolution' | 'network_connection' | 'dependency_lockfile_out_of_sync' | 'dependency_resolution' | 'dependency_download' | 'runtime_version_unsupported' | 'missing_build_script' | 'compile_error' | 'dockerfile_invalid' | 'base_image_pull' | 'image_missing' | 'static_output_missing' | 'port_unavailable' | 'permission_denied' | 'invalid_configuration' | 'container_start' | 'build_error' | 'platform_internal' | 'cancelled' | 'build_timeout' | 'source_timeout' | 'image_pull_timeout' | 'health_check_timeout' | 'app_not_listening' | 'container_exited' | 'image_not_found' | 'registry_authentication' | 'registry_rate_limited' | 'image_platform_mismatch' | 'compose_file_invalid' | 'compose_variable_missing' | 'compose_policy_rejected' | 'compose_build_failed' | 'compose_up_failed' | 'compose_unavailable' | 'volume_mount' | 'route_activation' | 'registry_unavailable' | 'image_pull_failed' | 'dockerfile_copy_not_found' | 'static_output_rejected' | 'build_node_unreachable' | 'static_deploy_failed' | 'entrypoint_needs_capability' | 'compose_volumes_in_checkout' | 'image_needs_root' | 'unknown';
 
 /**
  * API view of a failed deployment's classification.
@@ -14688,8 +14766,8 @@ export type DeploymentTokenListResponse = {
 export type DeploymentTokenResponse = {
     /**
      * Whether this is the token Temps minted and injects into this
-     * project's deployments as `TEMPS_API_TOKEN` (also the OTLP exporter's
-     * credential). Its state is respected on every deploy:
+     * project's deployments as `TEMPS_API_TOKEN`. Its state is respected on
+     * every deploy:
      * narrowed permissions are kept, and while it is deactivated or expired
      * Temps injects no token in its place (a `TEMPS_API_TOKEN` the project set
      * itself is left as it is). An environment's own injected token is used
@@ -14697,9 +14775,9 @@ export type DeploymentTokenResponse = {
      * one does not affect an environment that has its own. When a deploy finds
      * neither (the environment's was deleted and there is no project-wide
      * one, or the project-wide one was deleted and the environment has none
-     * of its own), it mints a new full-access token for the environment. At
-     * most one token per project and environment (or project-wide) carries
-     * it.
+     * of its own), it mints a new token for the environment, with what the
+     * project's deployments may do. At most one token per project and
+     * environment (or project-wide) carries it.
      */
     auto_injected: boolean;
     created_at: string;
@@ -14710,10 +14788,33 @@ export type DeploymentTokenResponse = {
     id: number;
     is_active: boolean;
     last_used_at?: string | null;
+    /**
+     * `telemetry` for the token Temps minted for the environment's OTLP
+     * exporter: it can only send telemetry. Deactivated or expired, the
+     * exporter gets no token; deleted, the next deploy mints a new one.
+     * `telemetry_replaced` for one Temps could not read any more: it still
+     * works for the deployments that have it, and can only send telemetry too.
+     * `api_replaced` for an injected token that was replaced for that reason:
+     * it follows the project's access to the Temps API like the new one.
+     * `null` for every other token.
+     */
+    managed_purpose?: string | null;
     name: string;
     permissions?: Array<string> | null;
     project_id: number;
     token_prefix: string;
+    /**
+     * Temps should inject this active, unexpired token into deployments, but
+     * cannot read its stored value: it was stored with another encryption key
+     * than this server's. The token itself still works for whoever has it. A
+     * deploy that would inject it replaces it with a new one once Temps knows
+     * that no other key reads it. Until then such a deploy gets no
+     * `TEMPS_API_TOKEN` from Temps; one of an environment that has its own
+     * injected token gets that one as before. Always false for a token that is
+     * inactive or has expired: no deploy injects or replaces it. Set in the
+     * list of tokens only.
+     */
+    unreadable?: boolean;
     /**
      * Somebody made this token, it works, and it was not used for the
      * `unused_warning_days` of `GET /api-keys/limits`. One never used
@@ -25837,6 +25938,22 @@ export type InternalProxyState = {
 };
 
 /**
+ * An address opened from this server, the way a visitor on its network
+ * would: its DNS answer, the listener, the certificate and the app's own
+ * answer. It does not say whether another network or a VPN client gets in.
+ */
+export type InternalReach = {
+    action?: ReachAction | null;
+    extent?: ReachExtent | null;
+    reason: string;
+    state: InternalState;
+    /**
+     * The URL it opened at, when it did.
+     */
+    url?: string | null;
+};
+
+/**
  * Whether a worker's port-80 redirect is in place.
  */
 export type InternalRedirectState = 'installed' | 'missing' | 'unsupported';
@@ -25845,6 +25962,11 @@ export type InternalRedirectState = 'installed' | 'missing' | 'unsupported';
  * How a worker serves port 80 of its bridge address (ADR-098 D5).
  */
 export type InternalRoutingMode = 'redirect' | 'direct' | 'down';
+
+/**
+ * What opening an address from this server found.
+ */
+export type InternalState = 'reachable' | 'not_reachable' | 'not_checked';
 
 /**
  * One CIDR in a policy, in canonical form (network address, explicit prefix).
@@ -26251,6 +26373,21 @@ export type KeptImageName = {
  * created from it.
  */
 export type KeptImageNameReason = 'deployment' | 'plugin' | 'build' | 'service' | 'temps' | 'container';
+
+/**
+ * A data volume Temps did not remove and no longer keeps track of.
+ */
+export type KeptVolumeInfo = {
+    /**
+     * The worker node it is on; absent for the control plane.
+     */
+    node_id?: number | null;
+    /**
+     * Why it was left, and how to remove it.
+     */
+    reason: string;
+    volume_name: string;
+};
 
 /**
  * Where the control plane read the installation key from.
@@ -34431,7 +34568,12 @@ export type PrimaryAddress = {
      * The hostname, without a scheme.
      */
     address: string;
+    extent?: ReachExtent | null;
     kind: AddressKind;
+    /**
+     * The URL Temps opened it at, for an address checked from this server.
+     */
+    url?: string | null;
     /**
      * How traffic gets in, as ADR 064 D3 names it (`tunnel:<name>`,
      * `direct:<node>`, `private:<node>`).
@@ -37520,6 +37662,12 @@ export type ReachAction = {
 export type ReachAudience = 'public' | 'private';
 
 /**
+ * How far away someone can be and still open an address, as far as Temps
+ * has checked. Ordered: a later value includes the earlier ones.
+ */
+export type ReachExtent = 'this_computer' | 'network' | 'internet';
+
+/**
  * Something about an address that visitors can still reach.
  */
 export type ReachFinding = {
@@ -37542,6 +37690,18 @@ export type ReachState = 'reachable' | 'not_reachable' | 'checking' | 'unknown';
  * only opens on this computer is left out once the environment has another.
  */
 export type ReachSummary = {
+    extent?: ReachExtent | null;
+    /**
+     * How many of `total` are not counted in `reachable` but do open on
+     * this server's network or on the computer Temps runs on.
+     */
+    internal?: number;
+    /**
+     * One of the addresses was open from the internet and no longer is,
+     * because DNS now points it inside a network. It is a break for its
+     * visitors, even while `extent` says it opens on that network.
+     */
+    lost_internet?: boolean;
     /**
      * How many of `total` are reachable.
      */
@@ -38480,6 +38640,13 @@ export type RemotePullCredentials = {
     password?: SecretString | null;
     server_address?: string | null;
     username?: string | null;
+};
+
+/**
+ * What removing a cluster member, or a whole cluster, left in place.
+ */
+export type RemovalWithKeptVolumes = {
+    kept_volumes: Array<KeptVolumeInfo>;
 };
 
 export type RemoveNodeResponse = {
@@ -43745,6 +43912,18 @@ export type SetCredentialDeliveryBody = {
      * only as files under `/run/secrets`.
      */
     mode: EnvironmentCredentialDelivery;
+};
+
+/**
+ * The access a project's deployments are given.
+ */
+export type SetDeploymentApiAccessRequest = {
+    /**
+     * The features the project's applications use. Required with
+     * `features`, refused with the other modes.
+     */
+    features?: Array<DeploymentApiFeature>;
+    mode: DeploymentApiAccess;
 };
 
 /**
@@ -50023,7 +50202,9 @@ export type UpdateExperimentSafetySettingsRequest = {
 export type UpdateExternalServiceRequest = {
     /**
      * Docker image to use for the service (e.g., "gotempsh/postgres-walg:18-bookworm", "timescale/timescaledb-ha:pg18")
-     * When provided, the service will be recreated with the new image while preserving data
+     * On the control plane, the container is recreated with the new image and keeps its data; the
+     * change is refused when it would not. On a worker node Temps does not replace a container that
+     * exists: an image other than the one it runs is refused with a 409 and nothing is changed.
      */
     docker_image?: string | null;
     parameters: {
@@ -54127,6 +54308,15 @@ export type AppSettingsWritable = {
      * through `PUT /nodes/0/resources`.
      */
     control_plane_resources?: ControlPlaneResourceSettings;
+    /**
+     * What the deployments of a project created from now on may do in the
+     * Temps API, until the project chooses for itself. `full`, the default,
+     * is what every project had before the choice existed; `none` gives them
+     * no `TEMPS_API_TOKEN`. A trigger on `projects` reads it from the stored
+     * settings row, by this name, and takes a missing one as `full` too.
+     * Projects that exist are not changed.
+     */
+    default_deployment_api_access?: DeploymentApiAccess;
     disk_space_alert?: DiskSpaceAlertSettings;
     dns_provider?: DnsProviderSettings;
     docker_registry?: DockerRegistrySettings;
@@ -72922,6 +73112,10 @@ export type DeleteServiceErrors = {
 
 export type DeleteServiceResponses = {
     /**
+     * Service deleted, but data volumes of its members were left in place because another service may use them; they are listed
+     */
+    200: RemovalWithKeptVolumes;
+    /**
      * Service deleted successfully
      */
     204: void;
@@ -72983,7 +73177,7 @@ export type UpdateServiceErrors = {
      */
     404: unknown;
     /**
-     * A major upgrade is in progress, duplicate service names prevent safe resource control, or the service runs on a worker node and the change needs a new container (then nothing was changed)
+     * The new name, or the container name that goes with it, belongs to another service or an active restore, a major upgrade is in progress, duplicate service names prevent safe resource control, or the service runs on a worker node and the change needs a new container (then nothing was changed)
      */
     409: unknown;
     /**
@@ -73797,6 +73991,10 @@ export type RemoveClusterMemberErrors = {
 };
 
 export type RemoveClusterMemberResponses = {
+    /**
+     * Cluster member removed, but its data volume was left in place because another service may use it; it is listed
+     */
+    200: RemovalWithKeptVolumes;
     /**
      * Cluster member removed
      */
@@ -75011,7 +75209,7 @@ export type RetryClusterData = {
 
 export type RetryClusterErrors = {
     /**
-     * Service is not a failed cluster
+     * Service is not a failed cluster; another Retry, the removal of a member or an in-place restore of it is running; there are too many members, or they cannot be placed as requested (an unknown node, for example); a member's data volume may be another service's; or something the failed attempt left could not be cleared. `detail` says what to do before the next Retry; in the last case other members' containers may already have been removed
      */
     400: unknown;
     /**
@@ -75022,6 +75220,10 @@ export type RetryClusterErrors = {
      * Service not found
      */
     404: unknown;
+    /**
+     * Another service has the container name of the monitor on its node, or too few member numbers are free
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -76303,9 +76505,9 @@ export type StartPgUpgradeErrors = {
      */
     403: ProblemDetails;
     /**
-     * An upgrade is already running for this service
+     * An upgrade is already running for this service, the service is a PostgreSQL cluster, whose major version cannot be upgraded, or this server has no Docker; nothing was changed
      */
-    409: unknown;
+    409: ProblemDetails;
     /**
      * No default S3 source configured
      */
@@ -76506,6 +76708,10 @@ export type RetryPgUpgradeErrors = {
      * Not found
      */
     404: unknown;
+    /**
+     * The service is a PostgreSQL cluster, whose major version cannot be upgraded, or this server has no Docker; nothing was changed
+     */
+    409: ProblemDetails;
     /**
      * Internal error
      */
@@ -86383,6 +86589,10 @@ export type ListAlertsErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type ListAlertsError = ListAlertsErrors[keyof ListAlertsErrors];
@@ -86428,6 +86638,10 @@ export type CreateAlertErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type CreateAlertError = CreateAlertErrors[keyof CreateAlertErrors];
@@ -86465,6 +86679,10 @@ export type PreviewAlertErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type PreviewAlertError = PreviewAlertErrors[keyof PreviewAlertErrors];
@@ -86512,6 +86730,10 @@ export type DeleteAlertErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type DeleteAlertError = DeleteAlertErrors[keyof DeleteAlertErrors];
@@ -86559,6 +86781,10 @@ export type GetAlertErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type GetAlertError = GetAlertErrors[keyof GetAlertErrors];
@@ -86610,6 +86836,10 @@ export type UpdateAlertErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type UpdateAlertError = UpdateAlertErrors[keyof UpdateAlertErrors];
@@ -87014,6 +87244,10 @@ export type ListDashboardsErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type ListDashboardsError = ListDashboardsErrors[keyof ListDashboardsErrors];
@@ -87051,6 +87285,10 @@ export type CreateDashboardErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type CreateDashboardError = CreateDashboardErrors[keyof CreateDashboardErrors];
@@ -87098,6 +87336,10 @@ export type DeleteDashboardErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type DeleteDashboardError = DeleteDashboardErrors[keyof DeleteDashboardErrors];
@@ -87145,6 +87387,10 @@ export type GetDashboardErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type GetDashboardError = GetDashboardErrors[keyof GetDashboardErrors];
@@ -87196,6 +87442,10 @@ export type UpdateDashboardErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type UpdateDashboardError = UpdateDashboardErrors[keyof UpdateDashboardErrors];
@@ -87424,6 +87674,10 @@ export type QueryGenaiTracesErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type QueryGenaiTracesError = QueryGenaiTracesErrors[keyof QueryGenaiTracesErrors];
@@ -87475,6 +87729,10 @@ export type GetGenaiTraceErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type GetGenaiTraceError = GetGenaiTraceErrors[keyof GetGenaiTraceErrors];
@@ -87527,6 +87785,10 @@ export type QueryGlobalTracesData = {
 
 export type QueryGlobalTracesErrors = {
     403: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type QueryGlobalTracesError = QueryGlobalTracesErrors[keyof QueryGlobalTracesErrors];
@@ -87576,6 +87838,10 @@ export type QueryGlobalTraceSummariesData = {
 
 export type QueryGlobalTraceSummariesErrors = {
     403: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type QueryGlobalTraceSummariesError = QueryGlobalTraceSummariesErrors[keyof QueryGlobalTraceSummariesErrors];
@@ -87624,6 +87890,10 @@ export type GetUnifiedTraceErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type GetUnifiedTraceError = GetUnifiedTraceErrors[keyof GetUnifiedTraceErrors];
@@ -87662,6 +87932,10 @@ export type HasTracesErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type HasTracesError = HasTracesErrors[keyof HasTracesErrors];
@@ -87705,6 +87979,10 @@ export type GetHealthErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type GetHealthError = GetHealthErrors[keyof GetHealthErrors];
@@ -87743,6 +88021,10 @@ export type GetIngestErrorsErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type GetIngestErrorsError = GetIngestErrorsErrors[keyof GetIngestErrorsErrors];
@@ -87794,6 +88076,10 @@ export type ListInsightsErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type ListInsightsError = ListInsightsErrors[keyof ListInsightsErrors];
@@ -87896,6 +88182,10 @@ export type QueryLogsErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type QueryLogsError = QueryLogsErrors[keyof QueryLogsErrors];
@@ -87946,6 +88236,10 @@ export type ListMetricLabelKeysErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type ListMetricLabelKeysError = ListMetricLabelKeysErrors[keyof ListMetricLabelKeysErrors];
@@ -88004,6 +88298,10 @@ export type ListMetricLabelValuesErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type ListMetricLabelValuesError = ListMetricLabelValuesErrors[keyof ListMetricLabelValuesErrors];
@@ -88042,6 +88340,10 @@ export type ListMetricNamesErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type ListMetricNamesError = ListMetricNamesErrors[keyof ListMetricNamesErrors];
@@ -88128,6 +88430,10 @@ export type QueryMetricsErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type QueryMetricsError = QueryMetricsErrors[keyof QueryMetricsErrors];
@@ -88190,6 +88496,10 @@ export type GetOperationBreakdownErrors = {
      * Internal server error
      */
     500: unknown;
+    /**
+     * Storage unavailable, try again
+     */
+    503: unknown;
 };
 
 export type GetOperationBreakdownResponses = {
@@ -88232,6 +88542,10 @@ export type GetDeploymentRegressionsErrors = {
      * Internal server error
      */
     500: unknown;
+    /**
+     * Storage unavailable, try again
+     */
+    503: unknown;
 };
 
 export type GetDeploymentRegressionsResponses = {
@@ -88282,6 +88596,10 @@ export type GetOperationTrendErrors = {
      * Internal server error
      */
     500: unknown;
+    /**
+     * Storage unavailable, try again
+     */
+    503: unknown;
 };
 
 export type GetOperationTrendResponses = {
@@ -88331,6 +88649,10 @@ export type GetPageBackendErrors = {
      * Internal server error
      */
     500: unknown;
+    /**
+     * Storage unavailable, try again
+     */
+    503: unknown;
 };
 
 export type GetPageBackendResponses = {
@@ -88446,6 +88768,10 @@ export type GetQuotaErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type GetQuotaError = GetQuotaErrors[keyof GetQuotaErrors];
@@ -88560,6 +88886,10 @@ export type QuerySpanStatsErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type QuerySpanStatsError = QuerySpanStatsErrors[keyof QuerySpanStatsErrors];
@@ -88658,6 +88988,10 @@ export type QueryTraceSummariesErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type QueryTraceSummariesError = QueryTraceSummariesErrors[keyof QueryTraceSummariesErrors];
@@ -88744,6 +89078,10 @@ export type QueryTracesErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type QueryTracesError = QueryTracesErrors[keyof QueryTracesErrors];
@@ -88791,6 +89129,10 @@ export type GetCrossProjectTraceSiblingsErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type GetCrossProjectTraceSiblingsError = GetCrossProjectTraceSiblingsErrors[keyof GetCrossProjectTraceSiblingsErrors];
@@ -88842,6 +89184,10 @@ export type GetTraceErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Storage unavailable, try again
+     */
+    503: ProblemDetails;
 };
 
 export type GetTraceError = GetTraceErrors[keyof GetTraceErrors];
@@ -88886,6 +89232,10 @@ export type IngestLogs2Errors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Ingest is saturated or the telemetry store is unavailable; send the batch again
+     */
+    503: ProblemDetails;
 };
 
 export type IngestLogs2Error = IngestLogs2Errors[keyof IngestLogs2Errors];
@@ -88928,6 +89278,10 @@ export type IngestMetricsErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Ingest is saturated or the telemetry store is unavailable; send the batch again
+     */
+    503: ProblemDetails;
 };
 
 export type IngestMetricsError = IngestMetricsErrors[keyof IngestMetricsErrors];
@@ -88970,6 +89324,10 @@ export type IngestTracesErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Ingest is saturated or the telemetry store is unavailable; send the batch again
+     */
+    503: ProblemDetails;
 };
 
 export type IngestTracesError = IngestTracesErrors[keyof IngestTracesErrors];
@@ -89029,6 +89387,10 @@ export type IngestLogsByPathErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Ingest is saturated or the telemetry store is unavailable; send the batch again
+     */
+    503: ProblemDetails;
 };
 
 export type IngestLogsByPathError = IngestLogsByPathErrors[keyof IngestLogsByPathErrors];
@@ -89088,6 +89450,10 @@ export type IngestMetricsByPathErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Ingest is saturated or the telemetry store is unavailable; send the batch again
+     */
+    503: ProblemDetails;
 };
 
 export type IngestMetricsByPathError = IngestMetricsByPathErrors[keyof IngestMetricsByPathErrors];
@@ -89147,6 +89513,10 @@ export type IngestTracesByPathErrors = {
      * Internal server error
      */
     500: ProblemDetails;
+    /**
+     * Ingest is saturated or the telemetry store is unavailable; send the batch again
+     */
+    503: ProblemDetails;
 };
 
 export type IngestTracesByPathError = IngestTracesByPathErrors[keyof IngestTracesByPathErrors];
@@ -90878,11 +91248,11 @@ export type CreateProjectErrors = {
      */
     400: unknown;
     /**
-     * Insufficient permissions: `projects:create`, plus `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; `git_repositories:read` and a git connection you connected or one shared with the team (`code: connection_not_shared` otherwise); or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045); or the project now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been created
+     * Insufficient permissions: `projects:create`, plus `deployment_tokens:write` and every permission given for `deployment_api_access`, `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; `git_repositories:read` and a git connection you connected or one shared with the team (`code: connection_not_shared` otherwise); or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045); or the project now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been created
      */
     403: unknown;
     /**
-     * Expected project slug, or a managed service name, is already in use, or approvals were turned on after the request was checked (`error_code` `APPROVAL_NOW_REQUIRED`: send it again to have it approved); no project was created
+     * Expected project slug, or the name of a managed service or of its container, is already in use, or approvals were turned on after the request was checked (`error_code` `APPROVAL_NOW_REQUIRED`: send it again to have it approved); no project was created
      */
     409: unknown;
     /**
@@ -90890,7 +91260,7 @@ export type CreateProjectErrors = {
      */
     422: ProblemDetails;
     /**
-     * The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)
+     * The reserved slug, or giving the project's apps access to the Temps API, requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)
      */
     428: unknown;
     /**
@@ -91020,7 +91390,7 @@ export type CreateProjectFromTemplateErrors = {
      */
     422: ProblemDetails;
     /**
-     * The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)
+     * The reserved slug, or giving the project's apps access to the Temps API, requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)
      */
     428: unknown;
     /**
@@ -98619,6 +98989,94 @@ export type UpdateProjectDeliverySettingsResponses = {
 
 export type UpdateProjectDeliverySettingsResponse = UpdateProjectDeliverySettingsResponses[keyof UpdateProjectDeliverySettingsResponses];
 
+export type GetDeploymentApiAccessData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/deployment-access';
+};
+
+export type GetDeploymentApiAccessErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetDeploymentApiAccessResponses = {
+    /**
+     * The project's choice, the default it was created with, or full access when neither is stored
+     */
+    200: DeploymentApiAccessResponse;
+};
+
+export type GetDeploymentApiAccessResponse = GetDeploymentApiAccessResponses[keyof GetDeploymentApiAccessResponses];
+
+export type SetDeploymentApiAccessData = {
+    body: SetDeploymentApiAccessRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/deployment-access';
+};
+
+export type SetDeploymentApiAccessErrors = {
+    /**
+     * No feature chosen, or features listed with another mode
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions, or the choice gives more than the caller holds
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * This installation asks for the second factor before deployments are given access; nothing was changed
+     */
+    428: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type SetDeploymentApiAccessResponses = {
+    /**
+     * The choice was stored and applied
+     */
+    200: DeploymentApiAccessResponse;
+};
+
+export type SetDeploymentApiAccessResponse = SetDeploymentApiAccessResponses[keyof SetDeploymentApiAccessResponses];
+
 export type UpdateProjectDeploymentConfigData = {
     body: UpdateDeploymentConfigRequest;
     path: {
@@ -98738,7 +99196,7 @@ export type CreateDeploymentTokenErrors = {
      */
     404: unknown;
     /**
-     * Token with this name already exists
+     * Token with this name already exists, or the encryption key this installation runs with does not fit its stored values; nothing was created
      */
     409: unknown;
     /**
@@ -98933,6 +99391,10 @@ export type RotateDeploymentTokenErrors = {
      * Deployment token not found
      */
     404: unknown;
+    /**
+     * The encryption key this installation runs with does not fit its stored values; the token was not changed
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -117340,6 +117802,10 @@ export type ListTelemetryReleasesErrors = {
      * Project and telemetry permissions required
      */
     403: unknown;
+    /**
+     * The store of spans, metrics and logs cannot be read right now
+     */
+    503: unknown;
 };
 
 export type ListTelemetryReleasesResponses = {
@@ -120627,11 +121093,15 @@ export type UpdateSettingsErrors = {
      */
     401: unknown;
     /**
+     * Insufficient permissions, or the new default for deployments' API access gives more than the caller holds; nothing was saved
+     */
+    403: unknown;
+    /**
      * `expected_revision` is stale (the settings changed since they were read), the settings kept changing while a save without one was applied, the public ingress hostname is in use, or the save changes the external URL and approvals were turned on after it was checked (`APPROVAL_NOW_REQUIRED`); nothing was saved
      */
     409: unknown;
     /**
-     * Loosening a sign-in rule needs the second factor on this installation; nothing was saved
+     * Loosening a sign-in rule, or giving the deployments of new projects more API access, needs the second factor on this installation; nothing was saved
      */
     428: unknown;
     /**
@@ -125959,7 +126429,7 @@ export type InstantiateTemplateErrors = {
      */
     404: unknown;
     /**
-     * The idempotency key was used for a different request
+     * The idempotency key was used for a different request, or the name of a database to create, or its container, belongs to another service; nothing was created
      */
     409: unknown;
     /**

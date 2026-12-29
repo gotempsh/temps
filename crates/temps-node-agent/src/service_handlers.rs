@@ -36,7 +36,7 @@ use crate::{
     ServiceExecRequest, ServiceExecResponse, ServiceRestoreRequest, ServiceStatus,
 };
 use temps_service_protocol::{
-    removal, NodeAttachment, NodeServiceError, ProvisionRuntimeEnvRequest,
+    removal, AdmittedWorkload, NodeAttachment, NodeServiceError, ProvisionRuntimeEnvRequest,
     RemoteHealthProbeRequest, RemoteHealthProbeResponse, RemoteRuntimeEnvRequest,
     RemoteRuntimeEnvResponse, WorkloadCreateBody,
 };
@@ -224,8 +224,13 @@ async fn ensure_service_network<'a>(
 }
 
 mod absent_removal;
-use absent_removal::{clear_volumes, container_already_absent, remove_absent_service_volumes};
+use absent_removal::{container_already_absent, remove_absent_service_volumes};
 mod attachments;
+mod container_name;
+mod create_claim;
+use container_name::name_of_container;
+use create_claim::{create_refused, CreateInProgress, WorkloadCreateInProgress};
+pub mod identified_removal;
 pub(crate) use attachments::managed_networks;
 pub mod operation;
 mod overlay_address;
@@ -288,7 +293,7 @@ fn mounted_volume_names(
         (status = 200, description = "Service created", body = AgentResponse<ServiceCreateResponse>),
         (status = 400, description = "A volume that is not a named volume, or a network Temps does not manage on this node"),
         (status = 401, description = "Unauthorized"),
-        (status = 409, description = "A create for this service name is still running on this node"),
+        (status = 409, description = "A create or a removal for this service name is still running on this node"),
         (status = 500, description = "Service creation failed")
     ),
     security(("bearer_auth" = []))
@@ -362,18 +367,10 @@ async fn run_service_create(
 
     // One create per name at a time: a retry that arrives while an abandoned
     // attempt is still undoing itself would otherwise race it for the name
-    // and the volumes.
+    // and the volumes. A removal under the name holds it too, until it has
+    // cleared the volumes this create would mount.
     let Some(_in_progress) = CreateInProgress::claim(&container_name) else {
-        tracing::warn!(service = %container_name, "Refusing a service create: another create for this name is still running");
-        return error_response(
-            StatusCode::CONFLICT,
-            format!(
-                "A create for service '{}' is still running on this node (an earlier attempt \
-                 may be undoing itself); retry in a moment",
-                container_name
-            ),
-        )
-        .into_response();
+        return create_refused(&container_name);
     };
     // Marks the container this attempt creates, so an ambiguous create error
     // removes it only when it is this attempt's.
@@ -768,38 +765,6 @@ impl CallerWatch {
     }
 }
 
-/// Names of the services with a create running on this agent. Entries live
-/// only while their create runs, so the set holds at most one per create in
-/// flight.
-static CREATES_IN_PROGRESS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashSet<String>>,
-> = std::sync::LazyLock::new(Default::default);
-
-/// This agent's claim on creating one service name; released on drop, on
-/// every path out of the create.
-struct CreateInProgress(String);
-
-impl CreateInProgress {
-    /// The claim on `name`, or `None` while another create holds it.
-    fn claim(name: &str) -> Option<Self> {
-        let mut names = CREATES_IN_PROGRESS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        names
-            .insert(name.to_string())
-            .then(|| Self(name.to_string()))
-    }
-}
-
-impl Drop for CreateInProgress {
-    fn drop(&mut self) {
-        CREATES_IN_PROGRESS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.0);
-    }
-}
-
 /// Whether the container named `name` was made by create attempt `attempt`.
 async fn made_by_attempt(docker: &bollard::Docker, name: &str, attempt: &str) -> bool {
     match docker
@@ -1002,8 +967,8 @@ pub async fn create_service_workload(
     };
     // Admission runs on both sides: a request is never trusted to have
     // been admitted by its sender.
-    let plan = match state.service_runtime.admit_workload(request.plan) {
-        Ok(plan) => plan,
+    let plan: Arc<dyn AdmittedWorkload> = match state.service_runtime.admit_workload(request.plan) {
+        Ok(plan) => plan.into(),
         Err(e @ NodeServiceError::MalformedPlan { .. }) => {
             tracing::warn!(service = %request.service_name, error = %e, "Refused a malformed database workload plan");
             return error_response(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response();
@@ -1024,6 +989,14 @@ pub async fn create_service_workload(
             Ok(network) => network,
             Err(refused) => return attachments::refused(&refused),
         };
+    // As in `create_service`: one create or removal per name at a time. A
+    // removal still clearing the old container's data volume would otherwise
+    // race this create for it, and the new database could start on the old
+    // one's data.
+    let Some(claim) = CreateInProgress::claim(&container_name) else {
+        return create_refused(&container_name);
+    };
+    let mut in_progress = WorkloadCreateInProgress::new(claim);
     tracing::info!(
         service = %request.service_name,
         container = %container_name,
@@ -1101,14 +1074,18 @@ pub async fn create_service_workload(
     });
 
     let created = if request.replace_existing {
-        plan.replace(
-            docker,
-            &request.service_name,
-            &request.secrets,
-            &node,
-            attach_overlay,
-        )
-        .await
+        in_progress.replacing = Some(Arc::clone(&plan));
+        let replaced = plan
+            .replace(
+                docker,
+                &request.service_name,
+                &request.secrets,
+                &node,
+                attach_overlay,
+            )
+            .await;
+        in_progress.replacing = None;
+        replaced
     } else {
         plan.create(docker, &request.secrets, &node, attach_overlay)
             .await
@@ -1265,14 +1242,6 @@ pub async fn stop_service(
     Query(order): Query<LifecycleOrder>,
 ) -> impl IntoResponse {
     tracing::info!(service = %name, issued_at_ms = ?order.issued_at_ms, "Stopping service container");
-    // Recorded before the stop, after any start of this container in
-    // progress here: a start issued before this stop and arriving later
-    // is refused (see `crate::lifecycle_fence`).
-    state
-        .lifecycle_fence
-        .record_stop(&name, order.issued_at_ms)
-        .await;
-
     let docker = match state.docker.as_ref() {
         Some(d) => d,
         None => {
@@ -1283,6 +1252,27 @@ pub async fn stop_service(
             .into_response();
         }
     };
+
+    // Recorded before the stop, after any start of this container in
+    // progress here: a start issued before this stop and arriving later
+    // is refused (see `crate::lifecycle_fence`). A stop that cannot be
+    // recorded under the name starts use is not carried out: answering
+    // success would leave such a start free to undo it.
+    let started_as = match name_of_container(docker, &name).await {
+        Ok(started_as) => started_as,
+        Err(error) => {
+            tracing::error!(service = %name, %error, "Service was not stopped: its container's name is not known");
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to stop service '{name}': {error}"),
+            )
+            .into_response();
+        }
+    };
+    state
+        .lifecycle_fence
+        .record_stop(&started_as, order.issued_at_ms)
+        .await;
 
     match docker
         .stop_container(&name, None::<StopContainerOptions>)
@@ -1374,7 +1364,9 @@ pub async fn start_service(
     }
 }
 
-/// Remove a service container and optionally its volumes.
+/// Remove whatever service container has a name, and its volumes. A caller that
+/// knows the container's ID asks for it by that instead
+/// ([`identified_removal::remove_service_container`]).
 #[utoipa::path(
     tag = "Services",
     delete,
@@ -1392,6 +1384,44 @@ pub async fn remove_service(
     State(state): State<Arc<AgentState>>,
     Path(name): Path<String>,
 ) -> impl IntoResponse {
+    // Held until the volumes are gone, or not at all: a removal that began beside
+    // a create never takes it later. That create does not keep the container from
+    // being removed, only its volumes. The container may be the one it just
+    // created, so such a removal ends with its caller.
+    let claim = CreateInProgress::claim(&name);
+    let owns_the_name = claim.is_some();
+    let removal = remove_whatever_has_the_name(state, name.clone(), claim);
+    if owns_the_name {
+        removal_to_its_end(name, removal).await
+    } else {
+        removal.await
+    }
+}
+
+/// Run `removal` of service `name` as its own task, and wait for it. The server
+/// drops a handler whose caller hangs up. A removal stopped after the container
+/// was gone would give up the name with the old data volume still there, for the
+/// next create under it to mount.
+async fn removal_to_its_end(
+    name: String,
+    removal: impl std::future::Future<Output = axum::response::Response> + Send + 'static,
+) -> axum::response::Response {
+    tokio::spawn(removal).await.unwrap_or_else(|error| {
+        tracing::error!(service = %name, %error, "Service removal task ended abnormally");
+        error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Removing service '{name}' ended before it finished: {error}"),
+        )
+        .into_response()
+    })
+}
+
+/// [`remove_service`], holding `claim` on the name unless a create does.
+async fn remove_whatever_has_the_name(
+    state: Arc<AgentState>,
+    name: String,
+    claim: Option<CreateInProgress>,
+) -> axum::response::Response {
     tracing::info!(service = %name, "Removing service container");
 
     let docker = match state.docker.as_ref() {
@@ -1408,14 +1438,23 @@ pub async fn remove_service(
     // Capture the actual named volumes before removing the container. Volume
     // names are not always derived from the final canonical container name
     // (notably MongoDB, managed S3, KV, and Blob).
-    let mounts = match docker
+    let (container, mounts) = match docker
         .inspect_container(&name, None::<InspectContainerOptions>)
         .await
     {
-        Ok(container) => container.mounts.unwrap_or_default(),
-        Err(bollard::errors::Error::DockerResponseServerError {
-            status_code: 404, ..
-        }) => Vec::new(),
+        // By its ID from here on: the name may be another container's by the
+        // time the next call reaches Docker.
+        Ok(container) => (
+            container.id.unwrap_or_else(|| name.clone()),
+            container.mounts.unwrap_or_default(),
+        ),
+        // Already gone: see the same answer below.
+        Err(error) if container_already_absent(&error) => {
+            let volume_names = mounted_volume_names(&name, Vec::new());
+            return remove_absent_service_volumes(docker, &name, volume_names, claim)
+                .await
+                .into_response();
+        }
         Err(error) => {
             tracing::error!(
                 service = %name,
@@ -1436,12 +1475,12 @@ pub async fn remove_service(
 
     // Stop first if running
     let _ = docker
-        .stop_container(&name, None::<StopContainerOptions>)
+        .stop_container(&container, None::<StopContainerOptions>)
         .await;
 
     match docker
         .remove_container(
-            &name,
+            &container,
             Some(RemoveContainerOptions {
                 force: true,
                 ..Default::default()
@@ -1458,7 +1497,7 @@ pub async fn remove_service(
         // The lifecycle fence is kept: this request removed nothing, and a
         // same-name replacement may own the fence's stop record by now.
         Err(e) if container_already_absent(&e) => {
-            return remove_absent_service_volumes(docker, &name, volume_names)
+            return remove_absent_service_volumes(docker, &name, volume_names, claim)
                 .await
                 .into_response();
         }
@@ -1478,11 +1517,23 @@ pub async fn remove_service(
     // the previous member's `pg_autoctl.cfg` and masquerades as the old
     // identity, which deadlocks the monitor's view of the cluster.
     //
+    // Only with the claim this removal began with. A create that held it then
+    // may be about to mount them, and until it has, Docker would let them go.
+    //
     // The container is gone, so this is a success either way, and the answer
     // names a volume that is still there. The control plane then keeps a
     // cluster member it was removing, and its retry takes the absent path
     // above. Nothing is left to retry the removal of a deleted service with.
-    let answer = match clear_volumes(docker, &name, volume_names).await {
+    let Some(_claim) = claim else {
+        let kept: Vec<String> = volume_names.iter().map(|v| format!("'{v}'")).collect();
+        let kept = format!(
+            "{} (a create for this name was running and may use them)",
+            kept.join(", ")
+        );
+        tracing::warn!(service = %name, volumes = %kept, "Service data volumes were kept");
+        return ok_response(removal::removed_keeping_volumes(&kept)).into_response();
+    };
+    let answer = match removal::clear_volumes(docker, &name, volume_names).await {
         Ok(()) => removal::REMOVED.to_string(),
         Err(left) => removal::removed_keeping_volumes(&left.to_string()),
     };
@@ -4500,6 +4551,7 @@ mod failed_create_cleanup_tests {
         let (state, server) = agent_on(&daemon).await;
         let runtime = std::sync::Arc::new(crate::test_engines::StubRuntime {
             admission: crate::test_engines::Admission::Admitted {
+                container: "postgres-orders-network",
                 volume: "orders_data",
             },
             ..Default::default()
@@ -4551,7 +4603,10 @@ mod failed_create_cleanup_tests {
         let create = |volume: &'static str, network: Option<&str>| {
             let state = crate::test_engines::agent_state_with_docker(
                 std::sync::Arc::new(crate::test_engines::StubRuntime {
-                    admission: crate::test_engines::Admission::Admitted { volume },
+                    admission: crate::test_engines::Admission::Admitted {
+                        container: "postgres-orders-attachments",
+                        volume,
+                    },
                     ..Default::default()
                 }),
                 crate::test_engines::plugin_builder(),
@@ -4583,6 +4638,136 @@ mod failed_create_cleanup_tests {
         let response = create("orders_data", Some(temps_core::NETWORK_NAME.as_str())).await;
         assert_ne!(response.status(), axum::http::StatusCode::BAD_REQUEST);
         assert!(!daemon.events().is_empty());
+        server.abort();
+    }
+
+    /// A database created or recreated from its workload spec takes the same
+    /// claim as any other create: refused before Docker is asked while a
+    /// removal under its name runs, and held against one until it ends.
+    #[tokio::test]
+    async fn a_database_create_and_a_removal_under_its_name_never_run_together() {
+        use axum::response::IntoResponse;
+        const NAME: &str = "postgres-orders-claimed";
+        let daemon =
+            std::sync::Arc::new(StubDaemon::new(Pull::Hang, ContainerCreate::Created, false));
+        let (state, server) = agent_on(&daemon).await;
+        let state = crate::test_engines::agent_state_with_docker(
+            std::sync::Arc::new(crate::test_engines::StubRuntime {
+                admission: crate::test_engines::Admission::Admitted {
+                    container: NAME,
+                    volume: "postgres-orders-claimed_data",
+                },
+                ..Default::default()
+            }),
+            crate::test_engines::plugin_builder(),
+            state.docker.clone().expect("the stub daemon's client"),
+        );
+        let create = |replace_existing: bool| {
+            let state = state.clone();
+            let body = temps_service_protocol::WorkloadCreateBody {
+                service_name: "orders-claimed".to_string(),
+                plan: serde_json::json!({}),
+                secrets: Default::default(),
+                network: None,
+                replace_existing,
+                overlay: None,
+            };
+            tokio::spawn(async move {
+                super::create_service_workload(axum::extract::State(state), axum::Json(body))
+                    .await
+                    .into_response()
+            })
+        };
+
+        let mut pulls = 0;
+        for replace_existing in [false, true] {
+            let before = daemon.events();
+            let removal = super::CreateInProgress::claim(NAME).expect("nothing holds the name");
+            // Refused at once; without the claim it would join the hung pull.
+            let refused =
+                tokio::time::timeout(std::time::Duration::from_secs(5), create(replace_existing))
+                    .await
+                    .expect("the create is refused, not run")
+                    .expect("the create answers");
+            assert_eq!(refused.status(), axum::http::StatusCode::CONFLICT);
+            assert_eq!(daemon.events(), before, "Docker was asked");
+            drop(removal);
+
+            let running = create(replace_existing);
+            pulls += 1;
+            daemon.wait_for("pull", pulls).await;
+            assert!(
+                super::CreateInProgress::claim(NAME).is_none(),
+                "a removal could start while the create runs"
+            );
+            running.abort();
+            let _ = running.await;
+            assert!(
+                super::CreateInProgress::claim(NAME).is_some(),
+                "the claim outlived the create"
+            );
+        }
+        server.abort();
+    }
+
+    /// A recreate whose caller hung up puts the original container back on a task
+    /// of its own. No other create or removal gets the name before that has
+    /// ended.
+    #[tokio::test]
+    async fn an_abandoned_recreate_keeps_the_name_until_it_is_undone() {
+        use axum::response::IntoResponse;
+        const NAME: &str = "postgres-orders-undone";
+        let daemon = std::sync::Arc::new(StubDaemon::new(
+            Pull::Succeed,
+            ContainerCreate::Created,
+            false,
+        ));
+        let (state, server) = agent_on(&daemon).await;
+        let replacement = std::sync::Arc::new(crate::test_engines::HungReplacement::default());
+        let state = crate::test_engines::agent_state_with_docker(
+            std::sync::Arc::new(crate::test_engines::StubRuntime {
+                admission: crate::test_engines::Admission::Admitted {
+                    container: NAME,
+                    volume: "postgres-orders-undone_data",
+                },
+                replacement: Some(replacement.clone()),
+                ..Default::default()
+            }),
+            crate::test_engines::plugin_builder(),
+            state.docker.clone().expect("the stub daemon's client"),
+        );
+        let body = temps_service_protocol::WorkloadCreateBody {
+            service_name: "orders-undone".to_string(),
+            plan: serde_json::json!({}),
+            secrets: Default::default(),
+            network: None,
+            replace_existing: true,
+            overlay: None,
+        };
+        let recreate = tokio::spawn(async move {
+            super::create_service_workload(axum::extract::State(state), axum::Json(body))
+                .await
+                .into_response()
+        });
+        let patience = std::time::Duration::from_secs(5);
+        tokio::time::timeout(patience, replacement.started.notified())
+            .await
+            .expect("the original is being replaced");
+        recreate.abort();
+        assert!(recreate.await.unwrap_err().is_cancelled());
+        assert!(
+            super::CreateInProgress::claim(NAME).is_none(),
+            "the name is free while the original is put back"
+        );
+
+        replacement.settled.notify_one();
+        tokio::time::timeout(patience, async {
+            while super::CreateInProgress::claim(NAME).is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the name is given up once that has ended");
         server.abort();
     }
 

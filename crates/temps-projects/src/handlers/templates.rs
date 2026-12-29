@@ -6,6 +6,7 @@
 //! HTTP handlers for template-related endpoints.
 
 use serde::{Deserialize, Serialize};
+use temps_entities::project_deployment_api_access::SetDeploymentApiAccessRequest;
 use temps_presets::templates::{
     EnvVarTemplate, ProjectTemplate, TemplateKind, TemplateResources, TemplateRoute,
     TemplateServiceSpec,
@@ -274,6 +275,12 @@ pub struct CreateProjectFromTemplateRequest {
     /// Override the Cloudflare default for this new project.
     pub cloudflare_enabled: Option<bool>,
     pub delivery_provider: Option<String>,
+    /// What the project's apps may do in the Temps API with the
+    /// `TEMPS_API_TOKEN` deploys give them. Leave it out for the instance's
+    /// default for new projects, which is full access unless changed. Giving any
+    /// needs `deployment_tokens:write` and every permission given.
+    #[serde(default)]
+    pub deployment_api_access: Option<SetDeploymentApiAccessRequest>,
     /// Template slug to use as the base
     pub template_slug: String,
     /// Name for the new project

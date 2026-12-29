@@ -20,6 +20,7 @@ use temps_auth::{AuthContext, RequireAuth};
 use temps_core::detached_write::run_to_completion;
 use temps_core::{AuditContext, AuditOperation, RequestMetadata, SensitiveAction};
 use temps_entities::deployment_tokens::DeploymentTokenPermission;
+use temps_entities::project_deployment_api_access::DeploymentApiAccess;
 use tracing::error;
 use utoipa::OpenApi;
 
@@ -28,11 +29,14 @@ use super::audit::{
     DeploymentTokenUpdatedAudit,
 };
 use crate::services::deployment_token_service::{
-    CreateDeploymentTokenRequest, CreateDeploymentTokenResponse, DeploymentTokenListResponse,
-    DeploymentTokenResponse, DeploymentTokenService, DeploymentTokenServiceError,
-    UpdateDeploymentTokenRequest,
+    CreateDeploymentTokenRequest, CreateDeploymentTokenResponse, DeploymentApiAccessResponse,
+    DeploymentApiFeatureInfo, DeploymentTokenListResponse, DeploymentTokenResponse,
+    DeploymentTokenService, DeploymentTokenServiceError, UpdateDeploymentTokenRequest,
 };
 use temps_core::problemdetails::Problem;
+use temps_entities::project_deployment_api_access::{
+    DeploymentApiFeature, SetDeploymentApiAccessRequest,
+};
 
 use serde::Deserialize;
 use utoipa::ToSchema;
@@ -65,7 +69,10 @@ pub struct DeploymentTokenAppState {
 ///
 /// Permission names that do not parse are left to the service's validation,
 /// which answers 400.
-fn enforce_permission_ceiling(auth: &AuthContext, permissions: &[String]) -> Result<(), Problem> {
+pub(super) fn enforce_permission_ceiling(
+    auth: &AuthContext,
+    permissions: &[String],
+) -> Result<(), Problem> {
     for name in permissions {
         let Some(requested) = DeploymentTokenPermission::from_str(name) else {
             continue;
@@ -125,6 +132,8 @@ pub struct ListDeploymentTokensQuery {
         update_deployment_token,
         delete_deployment_token,
         rotate_deployment_token,
+        super::deployment_api_access::get_deployment_api_access,
+        super::deployment_api_access::set_deployment_api_access,
     ),
     components(schemas(
         DeploymentTokenResponse,
@@ -133,6 +142,11 @@ pub struct ListDeploymentTokensQuery {
         CreateDeploymentTokenRequest,
         UpdateDeploymentTokenRequest,
         ListDeploymentTokensQuery,
+        DeploymentApiAccess,
+        DeploymentApiAccessResponse,
+        DeploymentApiFeature,
+        DeploymentApiFeatureInfo,
+        SetDeploymentApiAccessRequest,
     )),
     info(
         title = "Deployment Tokens API",
@@ -161,6 +175,11 @@ pub fn configure_routes() -> Router<Arc<DeploymentTokenAppState>> {
         .route(
             "/projects/{project_id}/deployment-tokens/{token_id}/rotate",
             axum::routing::post(rotate_deployment_token),
+        )
+        .route(
+            "/projects/{project_id}/deployment-access",
+            get(super::deployment_api_access::get_deployment_api_access)
+                .put(super::deployment_api_access::set_deployment_api_access),
         )
 }
 
@@ -221,7 +240,7 @@ async fn list_deployment_tokens(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "The project, or the requested environment or deployment in it, was not found"),
-        (status = 409, description = "Token with this name already exists"),
+        (status = 409, description = "Token with this name already exists, or the encryption key this installation runs with does not fit its stored values; nothing was created"),
         (status = 428, description = "This installation asks for the second factor before a token is created; nothing was created"),
         (status = 500, description = "Internal server error")
     ),
@@ -478,6 +497,7 @@ async fn delete_deployment_token(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Deployment token not found"),
+        (status = 409, description = "The encryption key this installation runs with does not fit its stored values; the token was not changed"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -592,6 +612,25 @@ mod tests {
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn storing_a_token_documents_the_conflict_with_the_encryption_key() {
+        let paths = DeploymentTokensApiDoc::openapi().paths.paths;
+        for path in [
+            "/projects/{project_id}/deployment-tokens",
+            "/projects/{project_id}/deployment-tokens/{token_id}/rotate",
+        ] {
+            let operation = paths[path].post.as_ref().unwrap();
+            let utoipa::openapi::RefOr::T(conflict) = &operation.responses.responses["409"] else {
+                panic!("{path} documents its 409 inline");
+            };
+            assert!(
+                conflict.description.contains("encryption key"),
+                "{path}: {}",
+                conflict.description
+            );
+        }
     }
 
     #[test]
@@ -884,6 +923,7 @@ mod tests {
             created_by: None,
             sandbox_id: None,
             auto_injected: false,
+            managed_purpose: None,
         };
         let off = temps_entities::deployment_tokens::Model {
             is_active: false,
@@ -1015,6 +1055,7 @@ mod tests {
             created_by: None,
             sandbox_id: None,
             auto_injected: false,
+            managed_purpose: None,
         };
         let on = temps_entities::deployment_tokens::Model {
             is_active: true,

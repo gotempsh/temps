@@ -10,6 +10,8 @@ use super::cluster_provisioning::{
     MemberAddressing,
 };
 use super::lost_members::MemberStanding;
+use super::member_container::RemovedContainer;
+use super::member_ownership::{planned_containers, refuse_taken_names, MemberName};
 use crate::externalsvc::postgres_switchover::state_accepts_writes;
 use crate::externalsvc::{
     postgres_cluster::PostgresClusterService, ClusterMemberSpec, ServiceConfig, ServiceType,
@@ -774,7 +776,8 @@ impl ExternalServiceManager {
     /// pending, whether that member's add succeeds or fails. The reservation
     /// and the member row's deletion commit together, so a concurrent add
     /// sees one or the other. A record an in-place restore released from the
-    /// service (`precreate_cluster_members`) reserves its name all the same.
+    /// service (`precreate_cluster_members`) reserves its name all the same,
+    /// and so does another service that has the name.
     pub(crate) async fn next_member_ordinal(
         &self,
         service_id: i32,
@@ -783,23 +786,119 @@ impl ExternalServiceManager {
     ) -> Result<i32, ExternalServiceError> {
         let used: std::collections::BTreeSet<i32> =
             existing_members.iter().map(|m| m.ordinal).collect();
-        let reserved: HashSet<String> = orphaned_service_containers::Entity::find()
-            .filter(
-                orphaned_service_containers::Column::ServiceId
-                    .eq(service_id)
-                    .or(orphaned_service_containers::Column::ServiceId.is_null()),
-            )
-            .all(self.db.as_ref())
-            .await?
-            .into_iter()
-            .map(|orphan| orphan.container_name)
-            .collect();
+        let mut reserved = reserved_member_names(self.db.as_ref(), service_id).await?;
+        reserved.extend(
+            self.names_of_other_services(self.db.as_ref(), service_id, service_name)
+                .await?
+                .into_iter()
+                .map(|holder| holder.container),
+        );
         Ok(lowest_free_ordinal(&used, &reserved, |ordinal| {
             temps_providers_core::externalsvc::naming::postgres_cluster_member_container_name(
                 service_name,
                 ordinal,
             )
         }))
+    }
+
+    /// The services, other than cluster `service_id` (named `service_name`), that
+    /// have a name one of its members can take.
+    async fn names_of_other_services<C: sea_orm::ConnectionTrait>(
+        &self,
+        conn: &C,
+        service_id: i32,
+        service_name: &str,
+    ) -> Result<Vec<ContainerNameHolder>, ExternalServiceError> {
+        let names = container_names_of("postgres", "cluster", service_name);
+        let own = Some(service_id);
+        Ok(container_name_holders(conn, &self.encryption_service, &names, own, None).await?)
+    }
+
+    /// The ordinals of `members`, in their order, for cluster `service_id`
+    /// (named `service_name`) built from scratch: 0, 1, 2 and so on, except that
+    /// a data member never takes a name a pending clean-up has reserved (see
+    /// [`Self::next_member_ordinal`]). The cluster is then built without waiting
+    /// for a lost node, and the clean-up still finds only the removed member's
+    /// container under the name. Nor does it take one another service has, which
+    /// both may have since before that was refused. The monitor has no other name
+    /// to take: it is refused on a node where its name is not free.
+    ///
+    /// A record is only acted on once it is
+    /// [`PENDING_REMOVAL_RETRY_AFTER_SECS`] old, so one written after this read
+    /// finds the new member's row holding the name, and leaves it alone.
+    ///
+    /// [`PENDING_REMOVAL_RETRY_AFTER_SECS`]: super::pending_removals::PENDING_REMOVAL_RETRY_AFTER_SECS
+    pub(super) async fn new_cluster_ordinals<C: sea_orm::ConnectionTrait>(
+        &self,
+        conn: &C,
+        service_id: i32,
+        service_name: &str,
+        members: &[ClusterMemberRequest],
+    ) -> Result<Vec<i32>, ExternalServiceError> {
+        let containers = reserved_member_containers(conn, service_id).await?;
+        // The monitor has one name whatever its number, so a container left
+        // under it is only avoided on another node.
+        let monitor = format!("postgres-{service_name}-monitor");
+        for member in members
+            .iter()
+            .filter(|member| is_role_monitor(&member.role))
+        {
+            let taken = containers.iter().find(|(node_id, container_name)| {
+                member.node_id == Some(*node_id) && *container_name == monitor
+            });
+            if let Some((node_id, _)) = taken {
+                return Err(ExternalServiceError::ParameterValidationFailed {
+                    service_id,
+                    reason: format!(
+                        "the monitor cannot go to node {node_id}: container '{monitor}' of an \
+                         earlier cluster, or its data, is still to be removed there. That happens \
+                         by itself within minutes of the node being back with an up-to-date agent; \
+                         until then place the monitor on another node"
+                    ),
+                });
+            }
+        }
+        let others = self
+            .names_of_other_services(conn, service_id, service_name)
+            .await?;
+        let monitors = planned_containers(service_name, members);
+        let monitors = monitors.iter().filter(|(name, _)| *name == monitor);
+        refuse_taken_names(service_id, service_name, monitors, &others)?;
+        let reserved: HashSet<String> = containers
+            .into_iter()
+            .map(|(_, name)| name)
+            .chain(others.into_iter().map(|holder| holder.container))
+            .collect();
+        let mut next = 0;
+        let mut ordinals = Vec::with_capacity(members.len());
+        for member in members {
+            while !is_role_monitor(&member.role)
+                && reserved.contains(
+                    &temps_providers_core::externalsvc::naming::postgres_cluster_member_container_name(
+                        service_name,
+                        next,
+                    ),
+                )
+            {
+                next += 1;
+            }
+            ordinals.push(next);
+            next += 1;
+        }
+        // Each ordinal has its own host port in the cluster's block.
+        if next > i32::from(CLUSTER_PORT_BLOCK_SIZE) {
+            return Err(ExternalServiceError::ClusterPortsUnavailable {
+                service_id,
+                reason: format!(
+                    "its {} members do not fit in the cluster's {CLUSTER_PORT_BLOCK_SIZE} member \
+                     numbers: some are still held by removed members whose container or data volume \
+                     may be left on its node. Bring lost nodes back and update the agents of \
+                     older ones so that is cleared, or remove the nodes from Temps, then try again",
+                    members.len(),
+                ),
+            });
+        }
+        Ok(ordinals)
     }
 
     /// Validate the add-member request and resolve everything needed by
@@ -1214,7 +1313,7 @@ impl ExternalServiceManager {
         let update_result = service_members::Entity::update_many()
             .col_expr(
                 service_members::Column::ContainerId,
-                Expr::value(container_id),
+                Expr::value(container_id.clone()),
             )
             .col_expr(service_members::Column::Port, Expr::value(host_port))
             .col_expr(service_members::Column::Status, Expr::value("running"))
@@ -1246,7 +1345,8 @@ impl ExternalServiceManager {
                     "Cluster member was deleted while its container was being created; \
                      removing the container and its volume"
                 );
-                self.discard_member_container(&plan).await;
+                self.discard_container_without_a_row(&plan, &container_id)
+                    .await;
                 return;
             }
             Ok(_) => {}
@@ -1266,6 +1366,7 @@ impl ExternalServiceManager {
             self.abandon_unreachable_member(
                 &plan,
                 member_id,
+                &container_id,
                 format!(
                     "cluster member '{}' did not get an address on the cross-node overlay, \
                      so the other members cannot reach it by its name {}",
@@ -1313,6 +1414,7 @@ impl ExternalServiceManager {
                     self.abandon_unreachable_member(
                         &plan,
                         member_id,
+                        &container_id,
                         format!(
                             "could not publish the DNS name {} of cluster member '{}': {}",
                             plan.member_fqdn, plan.container_name, e
@@ -1419,11 +1521,15 @@ impl ExternalServiceManager {
         &self,
         plan: &AddMemberPlan,
         member_id: i32,
+        container_id: &str,
         reason: String,
     ) {
         // Forced only once its container is gone: a container still
         // running could otherwise keep serving while the monitor forgets it.
-        let mode = if self.discard_member_container(plan).await {
+        let removed = self
+            .discard_member_container(plan, Some(container_id))
+            .await;
+        let mode = if removed.is_some_and(|removed| removed != RemovedContainer::NoLocalDaemon) {
             MonitorDrop::Force
         } else {
             MonitorDrop::Graceful
@@ -1444,78 +1550,80 @@ impl ExternalServiceManager {
         self.fail_member(member_id, reason).await;
     }
 
-    /// Remove the container (and its data volume) that provisioning created
-    /// for a member whose row is gone. Best effort, logged: there is no row
-    /// left to record a failure on. Whether the container is known gone
-    /// (removed, or already absent).
-    async fn discard_member_container(&self, plan: &AddMemberPlan) -> bool {
-        let service_id = plan.service_id;
-        if let Some(node_id) = plan.spec.node_id {
-            return match self.get_remote_client(node_id).await {
-                Ok(client) => match client.remove_service(&plan.container_name).await {
-                    Ok(_) => true,
-                    Err(e) => {
-                        error!(
-                            service_id,
-                            node_id,
-                            container = %plan.container_name,
-                            error = %e,
-                            "Failed to remove the container of a deleted cluster member on its worker"
-                        );
-                        false
-                    }
-                },
-                Err(e) => {
-                    error!(
-                        service_id,
-                        node_id,
-                        container = %plan.container_name,
-                        error = %e,
-                        "Could not reach the worker to remove the container of a deleted cluster member"
-                    );
-                    false
-                }
-            };
-        }
-        let Some(docker) = self.docker.get() else {
-            return false;
-        };
-        let removed = docker
-            .remove_container(
-                &plan.container_name,
-                Some(bollard::query_parameters::RemoveContainerOptions {
-                    force: true,
-                    ..Default::default()
-                }),
-            )
+    /// Remove container `container_id`, which provisioning created for a member
+    /// whose row was deleted meanwhile, recorded first: no row holds its name.
+    async fn discard_container_without_a_row(&self, plan: &AddMemberPlan, container_id: &str) {
+        let node_id = plan.spec.node_id;
+        let recorded = self
+            .record_container_without_a_row(node_id, &plan.container_name, container_id)
             .await;
-        let gone = local_container_gone(&removed);
-        if let Err(e) = removed {
-            if !gone {
+        let record = match recorded {
+            Ok(record) => record,
+            // While the container exists its name is taken, and no new member can
+            // mount its volume. Removing it unrecorded could leave the volume
+            // under a free name.
+            Err(error) => {
                 error!(
-                    service_id,
+                    service_id = plan.service_id,
+                    ?node_id,
                     container = %plan.container_name,
-                    error = %e,
-                    "Failed to remove the container of a deleted cluster member"
+                    %container_id,
+                    %error,
+                    "Could not record the container of a deleted cluster member, so it was not \
+                     removed: remove it and its data volume on that node by hand"
                 );
+                return;
             }
+        };
+        let removed = self
+            .discard_member_container(plan, Some(container_id))
+            .await;
+        if let (Some(record), Some(removed)) = (&record, &removed) {
+            self.settle_left_container(record, false, removed).await;
         }
-        let volume_name = format!("{}_data", plan.container_name);
-        if let Err(e) = docker
-            .remove_volume(
-                &volume_name,
-                None::<bollard::query_parameters::RemoveVolumeOptions>,
-            )
-            .await
-        {
-            warn!(
+    }
+
+    /// Remove the container `container_id` (and its data volume) that
+    /// provisioning created for a member whose row is gone. Best effort,
+    /// logged: there is no row left to record a failure on. What it left,
+    /// or `None` when it failed.
+    async fn discard_member_container(
+        &self,
+        plan: &AddMemberPlan,
+        container_id: Option<&str>,
+    ) -> Option<RemovedContainer> {
+        let service_id = plan.service_id;
+        let removed = self
+            .remove_container_of_member(plan.spec.node_id, &plan.container_name, container_id)
+            .await;
+        match &removed {
+            Ok(RemovedContainer::Gone { volumes_left }) => {
+                if let Some(volumes) = volumes_left {
+                    warn!(
+                        service_id,
+                        container = %plan.container_name,
+                        "Removed the container of a deleted cluster member, but its data volume \
+                         is left: {volumes}"
+                    );
+                }
+            }
+            Ok(RemovedContainer::VolumesNotReported) => warn!(
                 service_id,
-                volume = %volume_name,
+                node_id = ?plan.spec.node_id,
+                container = %plan.container_name,
+                "Removed the container of a deleted cluster member, but its node's agent is too \
+                 old to report whether a data volume was left; update the agent"
+            ),
+            Ok(RemovedContainer::NoLocalDaemon) => {}
+            Err(e) => error!(
+                service_id,
+                node_id = ?plan.spec.node_id,
+                container = %plan.container_name,
                 error = %e,
-                "Failed to remove the data volume of a deleted cluster member"
-            );
+                "Failed to remove the container of a deleted cluster member"
+            ),
         }
-        gone
+        removed.ok()
     }
 
     /// Mark the member as failed and stash the error message so the UI
@@ -2030,14 +2138,24 @@ impl ExternalServiceManager {
         //    node comes back (`remove_orphaned_containers_on_recovered_nodes`):
         //    the member is finished, so the dead node can be deleted.
         let incomplete = match &container {
-            MemberContainer::Gone | MemberContainer::NoLocalDaemon => {
+            MemberContainer::Gone
+            | MemberContainer::VolumeLeft(_)
+            | MemberContainer::NoLocalDaemon => {
                 service_members::Entity::delete_by_id(member_id)
                     .exec(self.db.as_ref())
                     .await?;
                 None
             }
             MemberContainer::Orphaned => {
-                self.delete_member_recording_its_container(member).await?;
+                let container_id = member.container_id.as_deref();
+                self.delete_member_recording_its_container(member, container_id)
+                    .await?;
+                None
+            }
+            MemberContainer::VolumesNotReported => {
+                let gone = Some(temps_service_protocol::removal::GONE_CONTAINER_ID);
+                self.delete_member_recording_its_container(member, gone)
+                    .await?;
                 None
             }
             MemberContainer::Kept(reason) => Some(reason.clone()),
@@ -2178,11 +2296,34 @@ impl ExternalServiceManager {
                 confirm_failed_drop(&steps, force, failure).await
             }
         };
+        let on_lost_node = lost_node.is_some();
+        let volume_left = |container: &MemberContainer| ClusterMemberRemoval {
+            kept_volume: match container {
+                MemberContainer::VolumeLeft(volume) => Some(volume.clone()),
+                _ => None,
+            },
+            ..Default::default()
+        };
         let (mut removal, container) = match (&dropped, lost_node) {
-            (_, Some(lost)) => self.leave_container_on_lost_node(member, lost),
+            (_, Some(lost)) => {
+                match self.others_name_on_same_node(member.into()).await {
+                    // It has none there to come back for.
+                    Ok(Some(_)) => {
+                        let container = MemberName::from(member)
+                            .volume_without_container()
+                            .map_or(MemberContainer::Gone, MemberContainer::VolumeLeft);
+                        (volume_left(&container), container)
+                    }
+                    Ok(None) => self.leave_container_on_lost_node(member, lost),
+                    Err(error) => (
+                        ClusterMemberRemoval::default(),
+                        MemberContainer::Kept(error.to_string()),
+                    ),
+                }
+            }
             (Ok(dropped), None) => {
                 let container = self.remove_member_container(member, dropped).await;
-                (ClusterMemberRemoval::default(), container)
+                (volume_left(&container), container)
             }
             (Err(_), None) if member.node_id.is_none() && self.docker.get().is_none() => (
                 ClusterMemberRemoval::default(),
@@ -2206,7 +2347,7 @@ impl ExternalServiceManager {
         // either marked it.
         if let Some(reason) = removal_not_confirmed(
             &dropped,
-            &container,
+            on_lost_node,
             monitor_readable,
             held.already_admitted,
         ) {
@@ -2262,7 +2403,10 @@ impl ExternalServiceManager {
     }
 
     /// The id of container `name` on this server.
-    async fn local_container_id(&self, name: &str) -> Result<String, ExternalServiceError> {
+    pub(super) async fn local_container_id(
+        &self,
+        name: &str,
+    ) -> Result<String, ExternalServiceError> {
         let failed = |reason: String| ExternalServiceError::InternalError { reason };
         self.require_docker()?
             .inspect_container(
@@ -2277,11 +2421,15 @@ impl ExternalServiceManager {
 
     /// [`Self::drop_node_from_monitor`], saying whether the monitor listed
     /// `node_name` at all. For the member of an `orphan`, refused once another
-    /// member holds its name: the monitor's container is looked up before that,
-    /// and the drop goes to that very container, so one a restore creates
-    /// meanwhile under the same name is never asked. A restored cluster runs on
-    /// this server, as the one it replaces did; a monitor on a worker is not
-    /// replaced under its name.
+    /// member holds its name.
+    ///
+    /// The drop goes to the monitor's container as it was found right before, by
+    /// its ID. On a worker it may arrive after the removal gave up on it, when a
+    /// Retry has rebuilt the monitor under the same container name with a new
+    /// member under the dropped one's: that one is never asked. Nor is the one a
+    /// restore creates on this server, whose rows are looked up in between. Only
+    /// a plain drop on this server goes by name: its command is started by this
+    /// very call, or not at all.
     pub(super) async fn drop_node_from_monitor_reporting(
         &self,
         service_id: i32,
@@ -2313,28 +2461,35 @@ impl ExternalServiceManager {
                 });
             }
         }
-        let container = match (orphan, monitor.node_id) {
-            (Some(_), None) => self.local_container_id(&monitor.container_name).await?,
-            _ => monitor.container_name.clone(),
-        };
-        self.orphans_name_is_free(orphan).await?;
         let operation = ServiceOperation::DropClusterNode {
             node_name: node_name.to_string(),
             force: mode == MonitorDrop::Force,
         };
-        let (exit_code, stdout, stderr) = self
-            .run_service_operation(monitor.node_id, &container, &operation)
-            .await
-            .map_err(|error| match monitor.node_id {
-                Some(node_id) if !error.answered_without_running() => {
-                    ExternalServiceError::InternalError {
-                        reason: format!(
-                            "Failed to drop node {node_name} via monitor on node {node_id}: {error}"
-                        ),
-                    }
+        let ran = match (orphan, monitor.node_id) {
+            (None, None) => {
+                self.run_service_operation(None, &monitor.container_name, &operation)
+                    .await
+            }
+            _ => {
+                self.run_operation_in_the_container_found(
+                    monitor.node_id,
+                    &monitor.container_name,
+                    &operation,
+                    self.orphans_name_is_free(orphan),
+                )
+                .await
+            }
+        };
+        let (exit_code, stdout, stderr) = ran.map_err(|error| match monitor.node_id {
+            Some(node_id) if !error.answered_without_running() => {
+                ExternalServiceError::InternalError {
+                    reason: format!(
+                        "Failed to drop node {node_name} via monitor on node {node_id}: {error}"
+                    ),
                 }
-                _ => error,
-            })?;
+            }
+            _ => error,
+        })?;
 
         if exit_code != 0 {
             // Common benign cases: node already dropped, name not found.
@@ -2417,6 +2572,39 @@ where
     })
 }
 
+/// The container names a new member of cluster `service_id` must not take: a
+/// removed member's container still has them on a lost node, or may have. A
+/// record without a service may be this one's too: an in-place restore
+/// released it, or it is from a deleted cluster of the same name.
+async fn reserved_member_names<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    service_id: i32,
+) -> Result<HashSet<String>, ExternalServiceError> {
+    Ok(reserved_member_containers(conn, service_id)
+        .await?
+        .into_iter()
+        .map(|(_, container_name)| container_name)
+        .collect())
+}
+
+/// [`reserved_member_names`], each with the node its container is on.
+async fn reserved_member_containers<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    service_id: i32,
+) -> Result<Vec<(i32, String)>, ExternalServiceError> {
+    Ok(orphaned_service_containers::Entity::find()
+        .filter(
+            orphaned_service_containers::Column::ServiceId
+                .eq(service_id)
+                .or(orphaned_service_containers::Column::ServiceId.is_null()),
+        )
+        .all(conn)
+        .await?
+        .into_iter()
+        .map(|orphan| (orphan.node_id, orphan.container_name))
+        .collect())
+}
+
 /// The lowest ordinal (≥ 1; 0 is the monitor's) that no member holds and
 /// whose container name, `name_of(ordinal)`, no pending orphaned-container
 /// cleanup has reserved.
@@ -2430,18 +2618,6 @@ fn lowest_free_ordinal(
         ordinal += 1;
     }
     ordinal
-}
-
-/// Whether removing a local container left it gone: removed, or Docker
-/// reports no such container.
-fn local_container_gone<T>(removal: &Result<T, bollard::errors::Error>) -> bool {
-    match removal {
-        Ok(_) => true,
-        Err(bollard::errors::Error::DockerResponseServerError { status_code, .. }) => {
-            *status_code == 404
-        }
-        Err(_) => false,
-    }
 }
 
 /// One data member's row as the monitor last recorded it.

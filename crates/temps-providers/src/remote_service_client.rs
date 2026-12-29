@@ -37,6 +37,7 @@ pub use temps_service_protocol::{
     WorkerRestoreResult, WorkerS3Destination,
 };
 
+use temps_service_protocol::removal::{self, ContainerRemoval};
 use temps_service_protocol::{ServiceOperation, ServiceOperationRequest, SERVICE_OPERATION_PATH};
 
 use crate::services::{service_operation_command, WriteGuardStep};
@@ -230,26 +231,16 @@ impl std::fmt::Debug for ServiceWorkloadCreateRequest {
 const WORKLOAD_CREATE_TIMEOUT: Duration = Duration::from_secs(600);
 const WORKLOAD_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// What a node says of the removal of a service container.
-#[derive(Debug)]
-enum Removed {
+/// What a node says of the removal of a service container by its name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub(crate) enum Removed {
     /// Nothing is left, or nothing was there.
     Completely,
     /// These data volumes are left, with the reasons.
     KeepingVolumes(String),
     /// The container is gone; the agent is too old to say more.
     VolumesUnchecked,
-}
-
-/// What is known of a removed service's data once its container is gone and no
-/// volume was reported left.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[must_use]
-pub(crate) enum RemovedData {
-    /// The node says that no data volume is left.
-    Gone,
-    /// The node's agent is too old to say whether one is.
-    NotReported,
 }
 
 impl RemoteServiceClient {
@@ -465,11 +456,13 @@ impl RemoteServiceClient {
         Ok(())
     }
 
-    /// Remove a service container (and its volumes) on the remote node. A
-    /// data volume the node could not remove is logged: a caller that can ask
-    /// again uses [`Self::remove_service_and_data`].
+    /// Remove a service container (and its volumes) on the remote node, by its
+    /// name. A data volume the node could not remove is logged: a caller that
+    /// can ask again uses [`Self::remove_container_by_name`].
     pub async fn remove_service(&self, container_name: &str) -> Result<(), ExternalServiceError> {
-        if let Removed::KeepingVolumes(volumes) = self.remove_container_of(container_name).await? {
+        if let Removed::KeepingVolumes(volumes) =
+            self.remove_container_by_name(container_name).await?
+        {
             warn!(
                 container = container_name,
                 node = %self.node_name,
@@ -479,31 +472,13 @@ impl RemoteServiceClient {
         Ok(())
     }
 
-    /// [`Self::remove_service`], failing while the node says that a data volume
-    /// is left. A removal of the same service asked for later finds no container
-    /// and clears the volume named after it.
+    /// Remove whatever container has the name `container_name` on the remote
+    /// node, and its data volumes. While one of those is left, the next try
+    /// finds no container and clears the volume named after it.
     ///
     /// Sends one request, whatever the answer: the container's name is free once
     /// it is gone, so a second one could remove another service's container.
-    pub(crate) async fn remove_service_and_data(
-        &self,
-        container_name: &str,
-    ) -> Result<RemovedData, ExternalServiceError> {
-        match self.remove_container_of(container_name).await? {
-            Removed::Completely => Ok(RemovedData::Gone),
-            Removed::VolumesUnchecked => Ok(RemovedData::NotReported),
-            Removed::KeepingVolumes(volumes) => Err(ExternalServiceError::InternalError {
-                reason: format!(
-                    "the container '{container_name}' on node {} is gone, but its data volume \
-                     could not be removed: {volumes}",
-                    self.node_name
-                ),
-            }),
-        }
-    }
-
-    /// Remove a service container, and what its node says of its data volumes.
-    async fn remove_container_of(
+    pub(crate) async fn remove_container_by_name(
         &self,
         container_name: &str,
     ) -> Result<Removed, ExternalServiceError> {
@@ -529,6 +504,26 @@ impl RemoteServiceClient {
         )
     }
 
+    /// Remove container `container_name` and its data volumes on the remote
+    /// node, only while it is still the one Docker gave `container_id`. An agent
+    /// from before this route answers [`AgentSupport::Unsupported`] and removes
+    /// nothing.
+    pub(crate) async fn remove_container_by_id(
+        &self,
+        container_name: &str,
+        container_id: &str,
+    ) -> Result<AgentSupport<ContainerRemoval>, ExternalServiceError> {
+        info!(
+            container = container_name,
+            container_id,
+            node = %self.node_name,
+            "Removing a service container on its remote node by its ID"
+        );
+        let path = removal::service_container_path(container_name, container_id);
+        let request = self.client.delete(format!("{}{}", self.agent_url, path));
+        self.agent_call_if_supported(request, &path).await
+    }
+
     /// Get the status of a service on the remote node.
     pub async fn service_status(
         &self,
@@ -536,6 +531,76 @@ impl RemoteServiceClient {
     ) -> Result<RemoteServiceStatus, ExternalServiceError> {
         self.agent_get(&format!("/agent/services/{}/status", container_name))
             .await
+    }
+
+    /// Docker's ID of the container named `container_name` on the node, for an
+    /// `operation` that is to reach that container and none that takes the name
+    /// later. A request the agent rejects, or one for a container it does not
+    /// have, is typed as `operation`'s own rejection: nothing ran.
+    pub(crate) async fn container_id_for(
+        &self,
+        container_name: &str,
+        operation: &ServiceOperation,
+    ) -> Result<String, ExternalServiceError> {
+        let path = format!("/agent/services/{container_name}/status");
+        let url = format!("{}{}", self.agent_url, path);
+        let request = self.client.get(&url).bearer_auth(&self.token);
+        let response =
+            request
+                .send()
+                .await
+                .map_err(|error| ExternalServiceError::InternalError {
+                    reason: format!(
+                        "Failed to reach agent on node {} at {path}: {}",
+                        self.node_name,
+                        error.without_url()
+                    ),
+                })?;
+        let status = response.status();
+        // The whole answer first: one that broke off says nothing. A bad token
+        // is turned away in plain text, outside the agent's envelope.
+        let body = self.read_agent_response(response, &path).await?;
+        let found = self
+            .parse_agent_response(&body, &path)
+            .and_then(|body| self.agent_data::<RemoteServiceStatus>(status, body, &path))
+            .map_err(|error| self.typed_rejection(status, operation, error))?;
+        found
+            .container_id
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| ExternalServiceError::ServiceOperationRejected {
+                node: self.node_name.clone(),
+                operation: operation.name(),
+                status: reqwest::StatusCode::NOT_FOUND.as_u16(),
+                detail: format!("there is no container '{container_name}' on the node"),
+            })
+    }
+
+    /// `error`, which an agent's answer with `status` to a request for
+    /// `operation` became, typed when asking again would get the same answer.
+    fn typed_rejection(
+        &self,
+        status: reqwest::StatusCode,
+        operation: &ServiceOperation,
+        error: ExternalServiceError,
+    ) -> ExternalServiceError {
+        match error {
+            ExternalServiceError::InternalError { reason }
+                if matches!(
+                    status,
+                    reqwest::StatusCode::BAD_REQUEST
+                        | reqwest::StatusCode::UNAUTHORIZED
+                        | reqwest::StatusCode::NOT_FOUND
+                ) =>
+            {
+                ExternalServiceError::ServiceOperationRejected {
+                    node: self.node_name.clone(),
+                    operation: operation.name(),
+                    status: status.as_u16(),
+                    detail: reason,
+                }
+            }
+            error => error,
+        }
     }
 
     /// Have the node's agent run `operation` in a service container. The
@@ -647,28 +712,10 @@ impl RemoteServiceClient {
         if status == reqwest::StatusCode::NOT_FOUND && body.is_empty() {
             return Ok(AgentSupport::Unsupported);
         }
-        let answer = self
-            .parse_agent_response(&body, SERVICE_OPERATION_PATH)
-            .and_then(|body| self.agent_data(status, body, SERVICE_OPERATION_PATH));
-        match answer {
-            // Typed, so nobody asks again for the same answer.
-            Err(ExternalServiceError::InternalError { reason })
-                if matches!(
-                    status,
-                    reqwest::StatusCode::BAD_REQUEST
-                        | reqwest::StatusCode::UNAUTHORIZED
-                        | reqwest::StatusCode::NOT_FOUND
-                ) =>
-            {
-                Err(ExternalServiceError::ServiceOperationRejected {
-                    node: self.node_name.clone(),
-                    operation: operation.name(),
-                    status: status.as_u16(),
-                    detail: reason,
-                })
-            }
-            answer => answer.map(AgentSupport::Supported),
-        }
+        self.parse_agent_response(&body, SERVICE_OPERATION_PATH)
+            .and_then(|body| self.agent_data(status, body, SERVICE_OPERATION_PATH))
+            .map(AgentSupport::Supported)
+            .map_err(|error| self.typed_rejection(status, operation, error))
     }
 
     /// Initialize the provider and provision its per-project resource on the

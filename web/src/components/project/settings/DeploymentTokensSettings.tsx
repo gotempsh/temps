@@ -62,11 +62,13 @@ import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import type { DeploymentTokenResponse } from '@/api/client/types.gen'
 import { dayCount, expiryRequired } from '@/lib/credential-limits'
+import { DeploymentApiAccessCard } from './DeploymentApiAccessCard'
 import {
   DEPLOYMENT_TOKEN_PERMISSIONS,
   deploymentTokenDeleteConsequences,
   deploymentTokenStatus as tokenStatus,
   deploymentTokenErrorMessage,
+  activeChangeNotice,
   activeToggleTitle,
   canToggleActive,
   injectedTokenNote,
@@ -89,7 +91,11 @@ function InjectedTokenNote({
   if (!note) return null
   return (
     <div
-      className="text-xs text-muted-foreground"
+      className={
+        token.unreadable
+          ? 'text-xs text-warning-strong'
+          : 'text-xs text-muted-foreground'
+      }
       title={injectedTokenTitle(token, tokens, tokensComplete)}
     >
       {note}
@@ -245,11 +251,9 @@ export function DeploymentTokensSettings({
   const activeMutation = useMutation({
     ...updateDeploymentTokenMutation(),
     onSuccess: (data) => {
-      toast.success(
-        data.is_active
-          ? 'Deployment token activated'
-          : 'Deployment token deactivated'
-      )
+      const shown = tokens.find((token) => token.id === data.id)
+      const notice = activeChangeNotice(data, shown?.auto_injected ?? false)
+      toast[notice.level](notice.message)
       queryClient.invalidateQueries({
         queryKey: listDeploymentTokensQueryKey({
           path: { project_id: project.id },
@@ -325,6 +329,8 @@ export function DeploymentTokensSettings({
           </Button>
         }
       />
+      <DeploymentApiAccessCard projectId={project.id} />
+
       <div>
         {revealedToken && (
           <div className="mb-4 rounded-md border border-amber-300 bg-amber-50 p-4 dark:border-amber-800 dark:bg-amber-950/40">

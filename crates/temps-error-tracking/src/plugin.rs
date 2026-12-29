@@ -688,6 +688,15 @@ impl TempsPlugin for ErrorTrackingPlugin {
         let alert_rules_routes =
             crate::handlers::alert_rules_handler::configure_alert_rules_routes()
                 .with_state(error_tracking_state);
+        let release_routes = crate::handlers::release_handler::routes().with_state(Arc::new(
+            crate::handlers::release_handler::ReleaseState {
+                releases: Arc::new(crate::services::release_service::ReleaseService::new(
+                    context.require_service::<sea_orm::DatabaseConnection>(),
+                    context.require_service::<temps_otel::OtelService>(),
+                )),
+                project_access_checker: project_access_checker.clone(),
+            },
+        ));
 
         // Admin: DSN management
         let forwarding = Arc::new(crate::sentry::forwarding::DsnForwardingService::new(
@@ -749,6 +758,7 @@ impl TempsPlugin for ErrorTrackingPlugin {
 
         let routes = error_tracking_routes
             .merge(ingest_status_routes)
+            .merge(release_routes)
             .merge(alert_rules_routes)
             .merge(dsn_routes)
             .merge(source_map_routes)

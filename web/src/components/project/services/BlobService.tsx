@@ -5,6 +5,7 @@ import { CodeBlock, HighlightedCode } from '@/components/ui/code-block'
 
 import { ProjectResponse } from '@/api/client'
 import { blobStatusOptions } from '@/api/client/@tanstack/react-query.gen'
+import { ApiAccessNotice } from '@/components/project/ApiAccessNotice'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { useEffect } from 'react'
 import { useQuery } from '@tanstack/react-query'
@@ -40,7 +41,7 @@ interface BlobServiceProps {
   project: ProjectResponse
 }
 
-export function BlobService({ project: _project }: BlobServiceProps) {
+export function BlobService({ project }: BlobServiceProps) {
   const { setBreadcrumbs } = useBreadcrumbs()
 
   const { data: status, isLoading } = useQuery({
@@ -123,6 +124,8 @@ export function BlobService({ project: _project }: BlobServiceProps) {
           )}
         </Badge>
       </div>
+
+      <ApiAccessNotice project={project} feature="blob" />
 
       <Tabs defaultValue="overview" className="space-y-6">
         <TabsList>
@@ -291,9 +294,9 @@ await blob.del(url)`}
               <div className="space-y-3">
                 <h3 className="font-medium">Configuration</h3>
                 <p className="text-sm text-muted-foreground">
-                  These environment variables are injected automatically into
-                  deployments running on this instance. Set them yourself only
-                  when running locally or outside of Temps.
+                  Deployments on this instance get these once the project allows
+                  Blob storage. Set them yourself only when running locally or
+                  outside of Temps.
                 </p>
                 <CodeBlock
                   code={`# Required

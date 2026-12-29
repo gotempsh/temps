@@ -91,6 +91,7 @@ test-support = []
 
 [dev-dependencies]
 temps-schema = { path = "../temps-schema" }
+temps-test-containers = { path = "../temps-test-containers" }
 temps-test-utils = { path = "../temps-test-utils" }
 tokio = { workspace = true, features = ["test-util", "macros"] }
 tower = { workspace = true }

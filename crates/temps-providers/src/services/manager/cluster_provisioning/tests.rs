@@ -234,6 +234,86 @@ fn cluster_member_result(ordinal: i32, role: &str) -> ClusterMemberResult {
     }
 }
 
+fn paired(
+    service_id: i32,
+    results: &[ClusterMemberResult],
+    specs: &[ClusterMemberSpec],
+) -> Vec<(ClusterMemberResult, ClusterMemberSpec)> {
+    pair_by_ordinal(service_id, results.to_vec(), specs).expect("a result for every spec")
+}
+
+/// The engine lists the primary before the replicas: each member still gets
+/// the node and address asked for at its place in the request.
+#[tokio::test]
+async fn an_engines_order_does_not_move_a_member_to_another_node() {
+    use crate::externalsvc::ExternalService;
+
+    let specs: Vec<ClusterMemberSpec> = [("monitor", 3), ("replica", 4), ("primary", 5)]
+        .into_iter()
+        .zip(0..)
+        .map(|((role, node), ordinal)| ClusterMemberSpec {
+            role: role.to_string(),
+            node_id: Some(node),
+            ordinal,
+            hostname: Some(format!("host-{node}")),
+        })
+        .collect();
+    let results = PostgresClusterService::new("orders".to_string())
+        .init_cluster(
+            ServiceConfig {
+                name: "orders".to_string(),
+                service_type: ServiceType::Postgres,
+                version: None,
+                parameters: serde_json::json!({}),
+            },
+            specs.clone(),
+        )
+        .await
+        .expect("a plan for the cluster");
+
+    let planned: Vec<(String, Option<i32>, String)> = pair_by_ordinal(7, results, &specs)
+        .expect("a result for every spec")
+        .into_iter()
+        .map(|(result, spec)| (result.container_name, spec.node_id, spec.role))
+        .collect();
+
+    assert_eq!(
+        planned,
+        [
+            ("postgres-orders-monitor", 3, "monitor"),
+            ("postgres-orders-1", 4, "replica"),
+            ("postgres-orders-2", 5, "primary"),
+        ]
+        .map(|(name, node, role)| (name.to_string(), Some(node), role.to_string()))
+    );
+}
+
+#[test]
+fn a_plan_for_other_members_is_refused() {
+    let spec = |ordinal| ClusterMemberSpec {
+        role: "replica".to_string(),
+        node_id: None,
+        ordinal,
+        hostname: None,
+    };
+    let result = |ordinal| cluster_member_result(ordinal, "replica");
+    for results in [
+        vec![result(0)],
+        vec![result(0), result(2)],
+        vec![result(0), result(0)],
+        vec![result(0), result(1), result(2)],
+    ] {
+        let error = pair_by_ordinal(7, results, &[spec(0), spec(1)]).expect_err("no plan for them");
+        assert!(
+            matches!(
+                &error,
+                ExternalServiceError::InitializationFailed { id: 7, .. }
+            ),
+            "{error:?}"
+        );
+    }
+}
+
 /// An in-place restore keeps the previous member rows until the rebuild
 /// writes the new ones, then swaps them in one transaction: the service is
 /// never left without a member layout to restore again from.
@@ -280,7 +360,7 @@ async fn test_a_restore_rebuild_replaces_the_previous_rows_in_the_same_transacti
         },
     ];
 
-    precreate_cluster_members(&db, 7, &results, &specs, true)
+    precreate_cluster_members(&db, 7, &paired(7, &results, &specs), true)
         .await
         .expect("the replacement should commit");
 
@@ -356,9 +436,10 @@ async fn test_precreated_cluster_topology_is_one_transaction() {
         },
     ];
 
-    let (created, base_port) = precreate_cluster_members(&db, 7, &results, &specs, false)
-        .await
-        .expect("the full topology should commit");
+    let (created, base_port) =
+        precreate_cluster_members(&db, 7, &paired(7, &results, &specs), false)
+            .await
+            .expect("the full topology should commit");
     assert_eq!(created.len(), 2);
     assert_eq!(base_port, 6070, "service 7 keeps its historical block");
 
@@ -455,9 +536,11 @@ async fn concurrent_cluster_creations_reserve_distinct_port_blocks() {
     let (results_a, specs_a) = topology("postgres-ha-pg-6001");
     let (results_b, specs_b) = topology("postgres-ha-pg-6002");
 
+    let members_a = paired(6001, &results_a, &specs_a);
+    let members_b = paired(6002, &results_b, &specs_b);
     let (a, b) = tokio::join!(
-        precreate_cluster_members(db.as_ref(), 6001, &results_a, &specs_a, false),
-        precreate_cluster_members(db.as_ref(), 6002, &results_b, &specs_b, false),
+        precreate_cluster_members(db.as_ref(), 6001, &members_a, false),
+        precreate_cluster_members(db.as_ref(), 6002, &members_b, false),
     );
     let (_, base_a) = a.expect("first creation reserves a block");
     let (_, base_b) = b.expect("second creation reserves a block");
@@ -515,7 +598,7 @@ async fn precreate_refuses_members_sharing_a_host_port() {
         },
     ];
 
-    let err = precreate_cluster_members(&db, 7, &results, &specs, false)
+    let err = precreate_cluster_members(&db, 7, &paired(7, &results, &specs), false)
         .await
         .expect_err("two members cannot share port 6070");
     assert!(

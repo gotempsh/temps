@@ -715,6 +715,12 @@ impl DeploymentService {
                 let mut resolved = resolver
                     .resolve(&project, &environment, &rollback_deployment)
                     .await?;
+                crate::services::env_resolver::log_notices(
+                    &self.log_service,
+                    &deploy_log_id,
+                    resolved.token_notice,
+                )
+                .await;
                 crate::services::env_resolver::apply_deployment_owned_variables(
                     &mut resolved.values,
                     project.preset,

@@ -6,6 +6,9 @@
 use super::*;
 use crate::services::types::{NewManagedService, NewManagedServices};
 use temps_config::deployment_config::DeploymentConfigExt;
+use temps_entities::project_deployment_api_access::{
+    self, DeploymentApiAccess, DeploymentApiFeature,
+};
 
 pub(super) fn initial_deployment_config(
     request: &CreateProjectRequest,
@@ -59,6 +62,33 @@ fn validate_storage_aliases(request: &CreateProjectRequest) -> Result<(), Projec
         )?;
     }
     Ok(())
+}
+
+/// What a new project's deployments may do in the Temps API, when its request
+/// says so.
+struct ChosenApiAccess {
+    mode: DeploymentApiAccess,
+    features: Vec<DeploymentApiFeature>,
+}
+
+fn chosen_api_access(
+    request: &CreateProjectRequest,
+) -> Result<Option<ChosenApiAccess>, ProjectError> {
+    request
+        .deployment_api_access
+        .as_ref()
+        .map(|access| {
+            access
+                .checked_features()
+                .map(|features| ChosenApiAccess {
+                    mode: access.mode,
+                    features,
+                })
+                .map_err(|invalid| {
+                    ProjectError::InvalidInput(format!("Project '{}': {invalid}", request.name))
+                })
+        })
+        .transpose()
 }
 
 /// What a creation adds to its request: everything the caller of
@@ -323,6 +353,7 @@ impl ProjectService {
         } = creation;
         // Input that is invalid on its face is refused before anything is read.
         validate_storage_aliases(&request)?;
+        let api_access = chosen_api_access(&request)?;
         self.check_new_git_project(
             &request.source_type,
             request.hosting,
@@ -728,6 +759,15 @@ impl ProjectService {
                 .await
                 .map(|()| env),
             Err(err) => Err(err),
+        };
+        // The insert gave the project the instance's default. Stored before
+        // the first deployment is queued, which reads it.
+        let finalized = match (finalized, api_access) {
+            (Ok(env), Some(access)) => self
+                .store_api_access(project_id, access)
+                .await
+                .map(|()| env),
+            (finalized, _) => finalized,
         };
         let initialized = match finalized {
             Ok(env) => match (
@@ -1383,6 +1423,27 @@ impl ProjectService {
         Ok(result.rows_affected > 0)
     }
 
+    async fn store_api_access(
+        &self,
+        project_id: i32,
+        access: ChosenApiAccess,
+    ) -> Result<(), ProjectError> {
+        project_deployment_api_access::store(
+            self.db.as_ref(),
+            project_id,
+            access.mode,
+            &access.features,
+            chrono::Utc::now(),
+        )
+        .await
+        .map_err(|error| ProjectError::DatabaseError {
+            reason: format!(
+                "Failed to store what the deployments of project {project_id} may do in the \
+                 Temps API: {error}"
+            ),
+        })
+    }
+
     /// Records `creator_user_id` as the creator of `project_id`; nothing when
     /// the creator is unknown.
     async fn record_project_creator(
@@ -1627,8 +1688,9 @@ impl ProjectService {
 /// The project error for a managed service that could not be created for
 /// project `project_id`. A name another request took after the check made
 /// before the project was created is the same 409 conflict that check
-/// reports, and an image that may not run is refused as it is anywhere else;
-/// anything else is a failed creation.
+/// reports, a container name another service has is one too, and an image that
+/// may not run is refused as it is anywhere else; anything else is a failed
+/// creation.
 pub(super) fn managed_service_creation_error(
     project_id: i32,
     project_name: &str,
@@ -1644,6 +1706,12 @@ pub(super) fn managed_service_creation_error(
             service_name: service_name.to_string(),
             existing_service_id,
         },
+        error @ temps_providers::ExternalServiceError::ServiceContainerNameConflict { .. } => {
+            ProjectError::ManagedServiceContainerNameTaken {
+                project_name: project_name.to_string(),
+                reason: error.to_string(),
+            }
+        }
         temps_providers::ExternalServiceError::SourceRefused(refusal) => {
             ProjectError::SourceRefused(refusal)
         }

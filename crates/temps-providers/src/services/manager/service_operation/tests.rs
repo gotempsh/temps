@@ -25,11 +25,6 @@ enum Handling {
     /// [`Handling::Whole`], and also written into a fixed SQL statement as
     /// one string literal.
     Literal,
-    /// Quoted in the settings file a shell sources; see
-    /// `walg_settings_survive_the_shell_that_reads_them`.
-    Quoted,
-    /// Read by nothing.
-    Unused,
 }
 
 /// Every operation with working parameters, and how each parameter is
@@ -85,41 +80,6 @@ fn operations() -> Vec<(Value, BTreeMap<&'static str, Handling>)> {
                 ("password", Whole),
                 // A psql variable here, never `-d`.
                 ("database", Whole),
-            ]),
-        ),
-        (
-            json!({
-                "name": "write_walg_settings",
-                "destination": {
-                    "bucket": "backups", "region": "eu-west-1",
-                    "endpoint": "https://s3.example.com", "force_path_style": true,
-                    "access_key_id": "benign-key", "secret_access_key": "benign-secret",
-                    "session_token": "benign-session"
-                },
-                "walg_prefix": "s3://backups/orders"
-            }),
-            table(&[
-                ("destination.bucket", Unused),
-                ("destination.region", Quoted),
-                ("destination.endpoint", Quoted),
-                ("destination.force_path_style", Typed),
-                ("destination.access_key_id", Quoted),
-                ("destination.secret_access_key", Quoted),
-                ("destination.session_token", Quoted),
-                // Quoted too, once it starts like an S3 location.
-                ("walg_prefix", Refused),
-            ]),
-        ),
-        (json!({"name": "push_cluster_base_backup"}), table(&[])),
-        (
-            json!({
-                "name": "enable_cluster_wal_archiving", "username": "benign-user",
-                "password": "benign-password", "database": "benign-database"
-            }),
-            table(&[
-                ("username", Whole),
-                ("password", Whole),
-                ("database", DatabaseName),
             ]),
         ),
         (json!({"name": "read_served_certificate"}), table(&[])),
@@ -417,15 +377,7 @@ fn no_parameter_can_change_the_command_it_is_part_of() {
                         );
                         continue;
                     }
-                    Handling::Unused => {
-                        assert_eq!(built.as_ref(), Ok(&benign), "{context}");
-                        continue;
-                    }
-                    Handling::Quoted if !payload.contains(['\n', '\0']) => {
-                        assert!(built.is_ok(), "{context}: {built:?}");
-                        continue;
-                    }
-                    Handling::Refused | Handling::Quoted => false,
+                    Handling::Refused => false,
                     Handling::Whole | Handling::Literal => !payload.contains('\0'),
                     Handling::DatabaseName => !payload.contains('\0') && !connection_string,
                 };
@@ -445,120 +397,6 @@ fn no_parameter_can_change_the_command_it_is_part_of() {
                     );
                 }
             }
-        }
-    }
-}
-
-/// The script that writes the settings file, without the container's path, which
-/// this host does not have.
-#[cfg(unix)]
-fn on_this_host(script: &str) -> String {
-    script.replace("/var/lib/postgresql/", "./")
-}
-
-/// A step that fails while the settings are written fails the operation, so
-/// no backup is pushed, and leaves the settings that were there: a full disk
-/// must not end in half a file that reads as written.
-#[cfg(unix)]
-#[test]
-fn walg_settings_that_were_not_written_whole_change_nothing() {
-    let (wire, _) = operations()
-        .into_iter()
-        .find(|(wire, _)| wire["name"] == "write_walg_settings")
-        .unwrap();
-    let built = build(wire).unwrap();
-    assert_eq!(
-        built.user,
-        Some("postgres"),
-        "root's lock file shuts it out"
-    );
-    let script = on_this_host(&built.command[2]);
-    assert!(
-        !script.contains("AWS_"),
-        "no credential on the command line"
-    );
-    let run = |broken: Option<&str>| {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("walg.env"), "the older settings").unwrap();
-        // Writes part of its output, then fails.
-        let shadow = broken.map_or_else(String::new, |step| {
-            format!("{step}() {{ command printf half; return 1; }}\n")
-        });
-        let output = std::process::Command::new("sh")
-            .current_dir(dir.path())
-            .args(["-c", &format!("{shadow}{script}")])
-            .envs(built.environment.clone())
-            .output()
-            .unwrap();
-        let left: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            // Everything that replaces the file locks this one.
-            .filter(|name| name != "walg.env.lock")
-            .collect();
-        assert_eq!(left, ["walg.env"], "no partial file stays behind");
-        (
-            output.status.success(),
-            std::fs::read_to_string(dir.path().join("walg.env")).unwrap(),
-        )
-    };
-    for step in ["printf", "chmod", "mv"] {
-        assert_eq!(
-            run(Some(step)),
-            (false, "the older settings".to_string()),
-            "{step}"
-        );
-    }
-    let (written, settings) = run(None);
-    assert!(written && settings.contains("WALG_S3_PREFIX"), "{settings}");
-}
-
-/// Runs the script that writes the settings file, and the shell that sources
-/// it, with every payload in every value.
-#[cfg(unix)]
-#[test]
-fn walg_settings_survive_the_shell_that_reads_them() {
-    let (wire, _) = operations()
-        .into_iter()
-        .find(|(wire, _)| wire["name"] == "write_walg_settings")
-        .unwrap();
-    let variables = [
-        ("destination.region", "AWS_REGION", ""),
-        ("destination.endpoint", "AWS_ENDPOINT", ""),
-        ("destination.access_key_id", "AWS_ACCESS_KEY_ID", ""),
-        ("destination.secret_access_key", "AWS_SECRET_ACCESS_KEY", ""),
-        ("destination.session_token", "AWS_SESSION_TOKEN", ""),
-        ("walg_prefix", "WALG_S3_PREFIX", "s3://"),
-    ];
-    for payload in PAYLOADS {
-        for (path, variable, before) in variables {
-            let value = format!("{before}{payload}");
-            let mut hostile = wire.clone();
-            *at(&mut hostile, path) = json!(value);
-            let built = build(hostile);
-            if payload.contains('\n') {
-                assert!(
-                    matches!(built, Err(ServiceOperationRefusal::InvalidParameter { .. })),
-                    "{path} {payload:?}: {built:?}"
-                );
-                continue;
-            }
-            let built = built.unwrap();
-            assert_eq!(built.command[..2], ["sh", "-c"]);
-            let dir = tempfile::tempdir().unwrap();
-            let script = on_this_host(&built.command[2]);
-            let output = std::process::Command::new("sh")
-                .current_dir(dir.path())
-                .args([
-                    "-c",
-                    &format!("({script})\n. ./walg.env\nprintf %s \"${variable}\""),
-                ])
-                .envs(built.environment.clone())
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{path} {payload:?}: {output:?}");
-            assert_eq!(String::from_utf8(output.stdout).unwrap(), value, "{path}");
-            assert!(!dir.path().join("pwned").exists(), "{path} {payload:?}");
         }
     }
 }
@@ -639,11 +477,6 @@ fn values_outside_a_parameters_rule_are_refused_by_name() {
             "server_identity",
             json!("1:2:3"),
         ),
-        (
-            "write_walg_settings",
-            "walg_prefix",
-            json!("file:///var/lib"),
-        ),
     ] {
         let mut wire = base(operation);
         wire[parameter] = value.clone();
@@ -692,17 +525,6 @@ fn operations_build_the_commands_services_depend_on() {
         plain(&["which", "wal-g"], None)
     );
     assert_eq!(
-        built(ServiceOperation::PushClusterBaseBackup {}),
-        plain(
-            &[
-                "sh",
-                "-c",
-                ". /var/lib/postgresql/walg.env && wal-g backup-push /var/lib/postgresql/pgdata"
-            ],
-            Some("postgres")
-        )
-    );
-    assert_eq!(
         built(ServiceOperation::DropClusterNode {
             node_name: "postgres-orders-2".into(),
             force: false
@@ -713,15 +535,6 @@ fn operations_build_the_commands_services_depend_on() {
             user: Some("postgres"),
         }
     );
-    let archiving = built(ServiceOperation::EnableClusterWalArchiving {
-        username: "app".into(),
-        password: "p".into(),
-        database: "shop".into(),
-    });
-    assert_eq!(archiving.command[..5], ["psql", "-U", "app", "-d", "shop"]);
-    assert_eq!(archiving.environment_lines(), ["PGPASSWORD=p"]);
-    assert_eq!(archiving.user, Some("postgres"));
-
     // An empty password is a server that trusts its socket: PGPASSWORD stays
     // unset instead of being offered empty.
     let inventory = built(ServiceOperation::ListPostgresDatabases {
@@ -868,6 +681,106 @@ fn project_login_rules_are_derived_from_the_login() {
     assert_eq!(value("TEMPS_KEEP_PROJECT_HBA"), Some("1"));
     assert_eq!(value("TEMPS_PROJECT_POSTGRES_IDENTITY"), Some("73"));
     assert_eq!(value("TEMPS_RESET_PROJECT_HBA"), None);
+}
+
+/// An operation for the container that has a name now goes to it by its ID, once
+/// that is confirmed. Without an answer that names one, or without the
+/// confirmation, nothing is run. An agent that rejects the look-up would reject
+/// the operation too, which is not asked for then.
+#[tokio::test]
+async fn an_operation_goes_to_the_container_that_was_found() {
+    use crate::services::test_support::mock_service_manager_with_db;
+    use crate::services::test_worker::{TestWorker, DONE, HANGS_UP, OPERATION};
+    use sea_orm::{DatabaseBackend, MockDatabase};
+    use std::sync::Arc;
+
+    const LOOK_UP: &str = "/agent/services/postgres-orders-0/status";
+    let drop_node = ServiceOperation::DropClusterNode {
+        node_name: "postgres-orders-2".into(),
+        force: false,
+    };
+    let run = |found: (&'static str, &'static str), confirmed: bool| {
+        let drop_node = &drop_node;
+        async move {
+            let worker =
+                TestWorker::answering(move |path| if path == LOOK_UP { found } else { DONE }).await;
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![worker.node.clone()]])
+                .append_query_results([vec![worker.settings.clone()]])
+                .into_connection();
+            let confirm = async {
+                confirmed
+                    .then_some(())
+                    .ok_or_else(|| ExternalServiceError::InternalError {
+                        reason: "the name was taken".into(),
+                    })
+            };
+            let ran = mock_service_manager_with_db(Arc::new(db))
+                .run_operation_in_the_container_found(
+                    Some(3),
+                    "postgres-orders-0",
+                    drop_node,
+                    confirm,
+                )
+                .await;
+            (ran, worker.asked(), worker.operations())
+        }
+    };
+    const FOUND: (&str, &str) = (
+        "200 OK",
+        r#"{"success":true,"data":{"container_name":"postgres-orders-0","container_id":"01d0","running":true,"health":null},"error":null}"#,
+    );
+
+    let (ran, asked, operations) = run(FOUND, true).await;
+    ran.expect("ran");
+    assert_eq!(asked, [LOOK_UP, OPERATION]);
+    assert_eq!(
+        operations,
+        [("drop_cluster_node".to_string(), "01d0".to_string())]
+    );
+
+    let (ran, asked, _) = run(FOUND, false).await;
+    assert!(ran.unwrap_err().to_string().contains("the name was taken"));
+    assert_eq!(asked, [LOOK_UP]);
+
+    for (answer, rejected) in [
+        (
+            (
+                "200 OK",
+                r#"{"success":true,"data":{"container_name":"postgres-orders-0","container_id":null,"running":false,"health":null},"error":null}"#,
+            ),
+            Some(404),
+        ),
+        (
+            (
+                "401 Unauthorized",
+                r#"{"success":false,"data":null,"error":"invalid token"}"#,
+            ),
+            Some(401),
+        ),
+        // As the agent's token check answers: no envelope.
+        (("401 Unauthorized", "Invalid token"), Some(401)),
+        (
+            (
+                "500 Internal Server Error",
+                r#"{"success":false,"data":null,"error":"the daemon is restarting"}"#,
+            ),
+            None,
+        ),
+        (HANGS_UP, None),
+    ] {
+        let (ran, asked, _) = run(answer, true).await;
+        let error = ran.unwrap_err();
+        assert_eq!(asked, [LOOK_UP], "{answer:?}");
+        assert_eq!(error.answered_without_running(), rejected.is_some());
+        if let Some(expected) = rejected {
+            assert!(
+                matches!(&error, ExternalServiceError::ServiceOperationRejected { status, .. }
+                    if *status == expected),
+                "{error:?}"
+            );
+        }
+    }
 }
 
 /// Parameters the worker would refuse are not sent: this manager has no

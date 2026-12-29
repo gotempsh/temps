@@ -16,6 +16,8 @@ mod cluster_provisioning;
 mod cluster_restore;
 mod cluster_superuser;
 mod crud;
+mod data_carry_over;
+mod deleted_members;
 mod env_overrides;
 mod env_vars;
 mod environment_postgres_login;
@@ -25,6 +27,8 @@ mod image_source;
 #[cfg(test)]
 pub(crate) use healthcheck::HEALTHCHECK_REGISTRY_TEST_LOCK;
 pub(crate) use healthcheck::{HEALTHCHECK_CHANNEL, HEALTHCHECK_WRITES};
+#[cfg(all(test, feature = "docker-tests"))]
+pub(crate) use member_ownership::member_labels;
 mod import;
 mod interrupted_creations;
 mod lifecycle;
@@ -33,6 +37,8 @@ mod lost_members;
 mod lost_node_members;
 mod managed_s3;
 mod member_addresses;
+mod member_container;
+mod member_ownership;
 mod member_watch;
 mod networking;
 mod node_loss;
@@ -46,6 +52,7 @@ mod readiness;
 mod remote;
 mod restore_network;
 mod restored_databases;
+mod retry_cleanup;
 mod runtime_limits;
 mod s3_reach;
 mod server_tls;
@@ -86,7 +93,7 @@ pub use member_watch::{
     MEMBER_RESTART_MAX_DELAY, MEMBER_RESTART_STABLE_AFTER,
 };
 pub use node_loss::{
-    ClusterMemberRemoval, LostNode, OrphanedServiceContainer, RestoredLostServices,
+    ClusterMemberRemoval, KeptVolume, LostNode, OrphanedServiceContainer, RestoredLostServices,
     ServiceDeletion, ServiceOnLostNode, LOST_NODE_ALARM_REASON, LOST_NODE_RECOVERY_HEARTBEAT_SECS,
     MEMBER_STATUS_UNREACHABLE, SERVICE_STATUS_UNAVAILABLE,
 };

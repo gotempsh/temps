@@ -62,6 +62,7 @@ import {
 import { selectStorageServices } from '../../lib/service-setup.js'
 import { fetchPresetSlugs, unknownPresetMessage } from '../../lib/preset-slugs.js'
 import { CREATE_PROJECT_EXTRA } from './field-flags.js'
+import { parseApiAccess } from './deployment-access.js'
 import type { CreateProjectRequest } from '../../api/types.gen.js'
 
 interface CreateOptions {
@@ -82,6 +83,7 @@ interface CreateOptions {
   // The app runs elsewhere; Temps only receives its telemetry.
   external?: boolean
   deliveryProvider?: string
+  apiAccess?: string
 }
 
 // Manual deployment methods (non-git). Mirrors the web ManualProjectConfigurator.
@@ -172,6 +174,15 @@ async function createExternalProject(options: CreateOptions, skipPrompts: boolea
 export async function create(options: CreateOptions): Promise<void> {
   options = { ...options, extra: await CREATE_PROJECT_EXTRA.read(options) }
   // Validate before auth so a typo fails fast instead of after the wizard.
+  if (options.apiAccess !== undefined) {
+    try {
+      options.extra = { ...options.extra, deployment_api_access: parseApiAccess(options.apiAccess) }
+    } catch (invalid) {
+      error(`Invalid --api-access "${options.apiAccess}": ${getErrorMessage(invalid)}`)
+      process.exitCode = 1
+      return
+    }
+  }
   let deliveryProvider: DeliveryProviderChoice | undefined
   if (options.deliveryProvider !== undefined) {
     deliveryProvider = parseDeliveryProviderChoice(options.deliveryProvider)

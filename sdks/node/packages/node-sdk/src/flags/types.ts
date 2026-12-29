@@ -122,8 +122,8 @@ export interface FlagsClientOptions {
    */
   apiUrl?: string;
   /**
-   * Deployment token. Defaults to `TEMPS_API_TOKEN`, injected alongside
-   * `TEMPS_API_URL`.
+   * Deployment token. Defaults to `TEMPS_API_TOKEN`, which Temps injects once
+   * the project allows feature flags.
    */
   apiToken?: string;
   /**

@@ -21,7 +21,31 @@ import {
   linkEnvAliases,
   registerServicesCommands,
   clusterDnsHint,
+  keptVolumeLines,
 } from './index.js'
+
+describe('services remove', () => {
+  test('names every volume that was left, and where', () => {
+    expect(
+      keptVolumeLines({
+        kept_volumes: [
+          { volume_name: 'postgres-orders-1_data', reason: 'Another service may use it.' },
+          { volume_name: 'postgres-orders-2_data', node_id: 3, reason: 'Another service may use it.' },
+        ],
+      })
+    ).toEqual([
+      'Volume postgres-orders-1_data was left on the control plane. Another service may use it.',
+      'Volume postgres-orders-2_data was left on node 3. Another service may use it.',
+    ])
+  })
+
+  test('says nothing when nothing was left', () => {
+    // A 204 has no body, which the client reads as an empty object.
+    for (const removal of [undefined, null, {} as never]) {
+      expect(keptVolumeLines(removal)).toEqual([])
+    }
+  })
+})
 
 describe('services link --env-alias', () => {
   test('each flag maps the name the app reads to the injected one', () => {
@@ -356,6 +380,20 @@ describe('schemaToPromptParams with environment overrides', () => {
   })
 })
 
+describe('services update --env', () => {
+  test('its help does not promise that recreating keeps the data everywhere', () => {
+    const program = new Command()
+    registerServicesCommands(program)
+    const env = program.commands
+      .find((c) => c.name() === 'services')
+      ?.commands.find((c) => c.name() === 'update')
+      ?.options.find((o) => o.long === '--env')
+    expect(env?.description).not.toContain('data is kept')
+    expect(env?.description).toContain('refuses when the new one would not see its data')
+    expect(env?.description).toContain('does not recreate one on a worker node')
+  })
+})
+
 describe('services metrics range', () => {
   // The server computes no histogram percentiles and refuses the parameter
   // (#2075), so the CLI must not offer a flag that can only fail.
@@ -398,7 +436,7 @@ describe('services show: cluster DNS', () => {
     expect(lines[0]).toBe(reason)
     expect(lines[1]).toContain('recreate the container')
     expect(lines[1]).toContain('keeps the old resolver')
-    expect(lines[1]).toContain('existing data volume')
+    expect(lines[1]).toContain('existing data volume at the same path, with the same PGDATA')
     // Also the fix for an imported container, which deleting the service
     // only forgets: what deleting does is the server's reason to say.
     expect(lines[1]).not.toContain('deleting the service')
@@ -421,6 +459,26 @@ describe('services show: cluster DNS', () => {
 
   test('a stale container with no action prints only the reason', () => {
     expect(clusterDnsHint({ ...base, state: 'created_before_cluster_dns', reason: 'why' })).toEqual(['why'])
+  })
+
+  // The CLI cannot see whether the server checked where the data is (an older
+  // one does not), so its own lines never promise that the data is kept. The
+  // server sends no action when a new container would not see the data, or
+  // when that was not checked: its reason is then the whole advice.
+  test('never promises that the data is kept, nor sends to a new container one whose data is elsewhere', () => {
+    const promise = /data is kept|keeps? (the|its) data/
+    const stale = { ...base, state: 'created_before_cluster_dns' as const }
+    const [, fix] = clusterDnsHint({ ...stale, reason: 'why', action: 'recreate_container' })
+    expect(fix).not.toMatch(promise)
+    expect(fix).toContain('Dump the database first')
+
+    const reason =
+      "Do not remove or recreate this container: its data is not on the service's volume but in the container's own filesystem"
+    for (const action of [null, undefined]) {
+      const lines = clusterDnsHint({ ...stale, reason, action })
+      expect(lines).toEqual([reason])
+      expect(lines.join(' ')).not.toMatch(promise)
+    }
   })
 
   test('nothing is printed when there is nothing to fix', () => {

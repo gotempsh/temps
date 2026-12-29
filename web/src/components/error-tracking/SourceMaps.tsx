@@ -266,8 +266,8 @@ export function SourceMaps({ project }: SourceMapsProps) {
               <code className="text-xs bg-muted px-1 py-0.5 rounded">
                 sentry-cli
               </code>{' '}
-              to inject Debug IDs and upload artifact bundles. Use a full-access
-              project deployment token from project settings:
+              to inject Debug IDs and upload artifact bundles. Use a project
+              deployment token with source_maps:write:
             </p>
             <a
               className="text-sm underline"

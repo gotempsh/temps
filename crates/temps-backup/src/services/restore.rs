@@ -1834,6 +1834,7 @@ impl RestoreService {
         };
         let run = insert_restore_run(
             self.db.as_ref(),
+            &self.encryption_service,
             run_active,
             resolved_backup_id,
             target_service_id,
@@ -4453,6 +4454,7 @@ async fn patch_service_credentials(
 /// gets [`RestoreError::RestoreAlreadyActive`] naming the active run.
 async fn insert_restore_run(
     db: &DatabaseConnection,
+    encryption: &temps_core::EncryptionService,
     run_active: temps_entities::restore_runs::ActiveModel,
     resolved_backup_id: Option<i32>,
     target_service_id: i32,
@@ -4461,6 +4463,7 @@ async fn insert_restore_run(
     let transaction = db.begin().await?;
     let inserted = lock_and_insert_restore_run(
         &transaction,
+        encryption,
         run_active,
         resolved_backup_id,
         target_service_id,
@@ -4507,16 +4510,25 @@ async fn reserve_restore_service_name(
     name: &str,
     owning_run: Option<i32>,
 ) -> Result<(), RestoreError> {
-    use temps_providers::services::ServiceIdentityReservationError as E;
     temps_providers::services::reserve_service_identity(txn, name, None, owning_run)
         .await
-        .map_err(|error| match error {
-            E::Database(error) => RestoreError::Database(error),
-            E::Registered { .. } | E::Restoring { .. } => RestoreError::ServiceNameConflict {
+        .map_err(|error| restore_name_error(name, error))
+}
+
+fn restore_name_error(
+    name: &str,
+    error: temps_providers::services::ServiceIdentityReservationError,
+) -> RestoreError {
+    use temps_providers::services::ServiceIdentityReservationError as E;
+    match error {
+        E::Database(error) => RestoreError::Database(error),
+        E::Registered { .. } | E::Restoring { .. } | E::ContainerNameTaken { .. } => {
+            RestoreError::ServiceNameConflict {
                 name: name.to_string(),
                 reason: error.to_string(),
-            },
-        })
+            }
+        }
+    }
 }
 
 /// Only a `completed` backup may be restored. `deleting` keeps its own error
@@ -4538,6 +4550,7 @@ fn ensure_backup_restorable(backup: &temps_entities::backups::Model) -> Result<(
 /// The checks and insert of [`insert_restore_run`], inside its transaction.
 async fn lock_and_insert_restore_run(
     transaction: &sea_orm::DatabaseTransaction,
+    encryption: &temps_core::EncryptionService,
     mut run_active: temps_entities::restore_runs::ActiveModel,
     resolved_backup_id: Option<i32>,
     target_service_id: i32,
@@ -4549,6 +4562,21 @@ async fn lock_and_insert_restore_run(
         &run_active.target_service_name
     {
         reserve_restore_service_name(transaction, name, None).await?;
+        let source = temps_entities::external_services::Entity::find_by_id(target_service_id)
+            .one(transaction)
+            .await?
+            .ok_or(RestoreError::ServiceNotFound {
+                service_id: target_service_id,
+            })?;
+        temps_providers::services::reserve_restored_service_containers(
+            transaction,
+            encryption,
+            &source.service_type,
+            name,
+            None,
+        )
+        .await
+        .map_err(|error| restore_name_error(name, error))?;
     }
     if let Some(backup_id) = resolved_backup_id {
         let backup = temps_entities::backups::Entity::find_by_id(backup_id)
@@ -6380,6 +6408,11 @@ mod tests {
         }
     }
 
+    /// None of these tests stores a service whose parameters it opens.
+    fn test_encryption() -> temps_core::EncryptionService {
+        temps_core::EncryptionService::new_from_password("restore-admission-test")
+    }
+
     #[test]
     fn origin_binding_classifies_by_service_id() {
         assert!(!RestoreOriginBinding::new(7, vec![7]).cross_service);
@@ -8177,6 +8210,7 @@ mod tests {
 
         let err = lock_and_insert_restore_run(
             &txn,
+            &test_encryption(),
             <temps_entities::restore_runs::ActiveModel as Default>::default(),
             Some(42),
             3,
@@ -9231,6 +9265,7 @@ mod tests {
         // A genuinely active in-place restore.
         let active = insert_restore_run(
             db.as_ref(),
+            &test_encryption(),
             new_run(service.id, backup.id, user.id, "in_place", None),
             Some(backup.id),
             service.id,
@@ -9246,6 +9281,7 @@ mod tests {
         for mode in ["in_place", "pitr"] {
             let err = insert_restore_run(
                 db.as_ref(),
+                &test_encryption(),
                 new_run(service.id, backup.id, user.id, mode, None),
                 Some(backup.id),
                 service.id,
@@ -9271,6 +9307,7 @@ mod tests {
         // A restore into a new service does not touch the target and is allowed.
         insert_restore_run(
             db.as_ref(),
+            &test_encryption(),
             new_run(
                 service.id,
                 backup.id,
@@ -9284,6 +9321,40 @@ mod tests {
         )
         .await
         .expect("new-service restore alongside an in-place one");
+        // Not under a name whose container a cluster's member would have.
+        temps_entities::external_services::ActiveModel {
+            name: Set("archive".to_string()),
+            service_type: Set("postgres".to_string()),
+            status: Set("running".to_string()),
+            topology: Set("cluster".to_string()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("insert a cluster");
+        let error = insert_restore_run(
+            db.as_ref(),
+            &test_encryption(),
+            new_run(
+                service.id,
+                backup.id,
+                user.id,
+                "new_service",
+                Some("archive-1"),
+            ),
+            Some(backup.id),
+            service.id,
+            false,
+        )
+        .await
+        .expect_err("the cluster has the container name");
+        assert!(
+            matches!(&error, RestoreError::ServiceNameConflict { name, .. } if name == "archive-1"),
+            "{error:?}"
+        );
+        let message = error.to_string();
+        assert!(message.contains("another service"), "{message}");
+        assert!(message.contains("Choose another name"), "{message}");
 
         // A destructive restore onto a service that is receiving imported
         // data is refused under the same lock imports take.
@@ -9313,6 +9384,7 @@ mod tests {
         .expect("insert running data import");
         let err = insert_restore_run(
             db.as_ref(),
+            &test_encryption(),
             new_run(importing.id, backup.id, user.id, "in_place", None),
             Some(backup.id),
             importing.id,
@@ -9347,6 +9419,7 @@ mod tests {
         assert_eq!(report.deferred, vec![active.id]);
         assert!(insert_restore_run(
             db.as_ref(),
+            &test_encryption(),
             new_run(service.id, backup.id, user.id, "in_place", None),
             Some(backup.id),
             service.id,
@@ -9416,6 +9489,7 @@ mod tests {
         // The service accepts a new in-place restore again.
         let next = insert_restore_run(
             db.as_ref(),
+            &test_encryption(),
             new_run(service.id, backup.id, user.id, "in_place", None),
             Some(backup.id),
             service.id,
@@ -9571,7 +9645,7 @@ mod tests {
             .append_query_results([vec![crashed_run_service()]])
             .append_query_results([vec![row]])
             .into_connection();
-        let run = insert_restore_run(&db, active, None, 3, false).await?;
+        let run = insert_restore_run(&db, &test_encryption(), active, None, 3, false).await?;
         assert_eq!(run.source_backup_id, None);
         let statements = db.into_transaction_log();
         assert!(statements[0].statements().iter().any(|statement| {
@@ -9598,7 +9672,7 @@ mod tests {
         let mut run: temps_entities::restore_runs::ActiveModel = crashed_run_row().into();
         run.target_service_name = Set(Some("cache".to_string()));
         let txn = db.begin().await.unwrap();
-        let error = lock_and_insert_restore_run(&txn, run, None, 3, false)
+        let error = lock_and_insert_restore_run(&txn, &test_encryption(), run, None, 3, false)
             .await
             .unwrap_err();
         assert!(matches!(error, RestoreError::ServiceNameConflict { .. }));

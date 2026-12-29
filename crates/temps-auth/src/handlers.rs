@@ -4243,9 +4243,9 @@ mod tests {
 
         fn current_totp_code(secret_base32: &str) -> String {
             use totp_rs::{Algorithm, Builder};
-            let decoded =
-                base32::decode(base32::Alphabet::Rfc4648 { padding: true }, secret_base32)
-                    .expect("valid base32 secret");
+            let decoded = base32::RFC4648
+                .decode(secret_base32)
+                .expect("valid base32 secret");
             Builder::new()
                 .with_algorithm(Algorithm::SHA1)
                 .with_digits(6)

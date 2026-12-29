@@ -2083,7 +2083,7 @@ impl DatabaseCronConfigService {
                          {reason}; sending the cron request without an Authorization header"
                     );
                 }
-                Ok(None) => {
+                Ok(Some(DeploymentTokenForDeploy::TurnedOff) | None) => {
                     info!(
                         cron_id = cron.id,
                         project_id = cron.project_id,
@@ -2695,6 +2695,10 @@ mod tests {
             ..Default::default()
         };
         let project = project.insert(db).await?;
+        // As a project from before the choice of API access: full access.
+        temps_entities::project_deployment_api_access::Entity::delete_by_id(project.id)
+            .exec(db)
+            .await?;
 
         // Create environment
         let environment = environments::ActiveModel {

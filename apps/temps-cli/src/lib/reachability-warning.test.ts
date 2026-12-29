@@ -3,7 +3,11 @@
 
 import { describe, expect, test } from 'bun:test'
 import {
+  environmentReachLabel,
+  extentLabel,
+  isOnServerComputer,
   primaryEnvironmentUrl,
+  primaryExtentNote,
   reachabilityWarningLines,
 } from './reachability-warning'
 
@@ -61,5 +65,49 @@ describe('primaryEnvironmentUrl', () => {
         no_address_reason: 'only resolves on this machine',
       }),
     ).toBeNull()
+  })
+})
+
+describe('how far an address reaches', () => {
+  test('an address on the network is reachable, and said not to be public', () => {
+    expect(primaryExtentNote({ primary_extent: 'network' }, 'https://temps.example.com')).toBe(
+      'Reachable on your network, not from the internet',
+    )
+    // Nothing to add to a public link, or to one an older server names.
+    expect(primaryExtentNote({ primary_extent: 'internet' }, 'http://localhost:3000')).toBeNull()
+    expect(primaryExtentNote({}, 'http://localhost:3000')).toBeNull()
+  })
+
+  test("the server's own computer is not said to be this one", () => {
+    const local = { primary_extent: 'this_computer' as const }
+    // Here, or at the other end of an SSH tunnel: true of both.
+    expect(primaryExtentNote(local, 'http://localhost:3000')).toBe(
+      'Reachable on the computer Temps runs on',
+    )
+    expect(primaryExtentNote(local, 'http://192.168.1.20:3000')).toBe(
+      'Reachable on the server only. This computer was not checked',
+    )
+    for (const url of ['http://127.0.0.1:3000', 'http://[::1]:3000', 'http://temps.localho.st'])
+      expect(isOnServerComputer(url)).toBe(true)
+    for (const url of ['https://notlocalho.st', 'https://localhost.example.com', 'nonsense'])
+      expect(isOnServerComputer(url)).toBe(false)
+  })
+
+  test('an environment says its best address, and an outage before what still works', () => {
+    const lan = { state: 'unknown', extent: 'network' as const }
+    const web = { state: 'reachable', extent: 'internet' as const }
+    expect(environmentReachLabel([lan, web], false)).toBe('Reachable')
+    expect(environmentReachLabel([lan], false)).toBe(extentLabel('network', false))
+    expect(
+      environmentReachLabel([{ ...lan, lost_internet_at: '2026-12-01T00:00:00Z' }], false),
+    ).toBe(
+      'Not reachable from the internet any more. Reachable on your network, not from the internet',
+    )
+    expect(
+      environmentReachLabel([web, { ...lan, lost_internet_at: '2026-12-01T00:00:00Z' }], false),
+    ).toBe('Reachable, but one of its addresses is no longer open from the internet')
+    expect(environmentReachLabel([{ state: 'not_reachable' }], false)).toBe('Not reachable')
+    expect(environmentReachLabel([{ state: 'unknown' }], false)).toBeNull()
+    expect(environmentReachLabel([], false)).toBeNull()
   })
 })

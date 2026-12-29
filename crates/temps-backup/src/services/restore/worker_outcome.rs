@@ -1348,6 +1348,7 @@ mod tests {
             use sea_orm::{ActiveValue::Set, NotSet};
             insert_restore_run(
                 self.db.as_ref(),
+                &temps_core::EncryptionService::new_from_password("test"),
                 temps_entities::restore_runs::ActiveModel {
                     id: NotSet,
                     source_backup_id: Set(Some(self.backup_id)),

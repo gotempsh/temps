@@ -426,7 +426,7 @@ jobs:
       - name: Verify published Python artifacts
         if: contains(fromJSON(needs.validate-release-ref.outputs.sdk_kinds), 'pypi')
         run: python3 scripts/sdk_release.py verify --tag "$RELEASE_TAG" --kind pypi
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable branch; version pinned below
         if: steps.registries.outputs.crate_pending == 'true'
         with:
           toolchain: 1.99.1

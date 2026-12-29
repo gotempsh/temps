@@ -82,6 +82,8 @@ pub struct MockOtelStorage {
     /// Total number of `store_logs` invocations, including failed ones.
     /// Mirrors `store_spans_calls`.
     pub store_logs_calls: Arc<Mutex<u32>>,
+    /// The delivery id of every `store_log_delivery` call, retries included.
+    pub log_deliveries: Arc<Mutex<Vec<uuid::Uuid>>>,
     /// If set, archive_logs will return this error.
     pub fail_archive_logs: Arc<Mutex<Option<String>>>,
     /// Counts calls to `get_storage_quota`, so tests can assert on
@@ -199,17 +201,22 @@ impl MockOtelStorage {
         *self.fail_store_metrics_times.lock().unwrap() = None;
     }
 
-    /// Refuse span and metric writes as a store whose migrations are still
+    /// Refuse span, metric and log writes as a store whose migrations are still
     /// running does.
     pub fn refuse_writes_while_migrating(&self) {
         *self.migrating.lock().unwrap() = true;
     }
 
-    /// Make `store_logs` fail with a **terminal** storage error on every
-    /// call. Mirrors `fail_store_spans_fatally`. Used to exercise
-    /// `ingest_logs`'s non-fatal-DB-failure contract: `ingest_logs` must
-    /// still return `Ok(count)` even when this fires, because the S3 archive
-    /// path is attempted regardless of the DB write's outcome.
+    /// Make `store_logs` fail with a **terminal** PostgreSQL error on every
+    /// call: with logs in PostgreSQL, `ingest_logs` still returns
+    /// `Ok(count)`, because the S3 archive path is attempted regardless.
+    pub fn fail_store_logs_in_postgres(&self, message: &str) {
+        *self.fail_store_logs.lock().unwrap() = Some(message.to_string());
+        *self.fail_store_logs_kind.lock().unwrap() = Some(StorageErrorKind::PostgresQuery);
+    }
+
+    /// Make `store_logs` fail with a **terminal** ClickHouse error on every
+    /// call. Mirrors `fail_store_spans_fatally`.
     pub fn fail_store_logs_fatally(&self, message: &str) {
         *self.fail_store_logs.lock().unwrap() = Some(message.to_string());
         *self.fail_store_logs_kind.lock().unwrap() = Some(StorageErrorKind::ClickHouseSchema);
@@ -456,12 +463,26 @@ impl OtelStorage for MockOtelStorage {
         Ok(count)
     }
 
+    async fn store_log_delivery(
+        &self,
+        delivery: uuid::Uuid,
+        records: Vec<LogRecord>,
+    ) -> StorageResult<u64> {
+        self.log_deliveries.lock().unwrap().push(delivery);
+        self.store_logs(records).await
+    }
+
     async fn store_logs(&self, records: Vec<LogRecord>) -> StorageResult<u64> {
         let call = {
             let mut calls = self.store_logs_calls.lock().unwrap();
             *calls += 1;
             *calls
         };
+        if *self.migrating.lock().unwrap() {
+            return Err(OtelError::StorageMigrating {
+                operation: "store_logs".into(),
+            });
+        }
 
         let should_fail = self
             .fail_store_logs_times

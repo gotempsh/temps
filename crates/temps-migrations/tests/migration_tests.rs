@@ -13648,6 +13648,69 @@ async fn test_address_reachability_status_migration_up_down_up() -> anyhow::Resu
     Ok(())
 }
 
+/// `reachability_transitions.extent` is added empty: what was recorded before
+/// says nothing about it, so no alarm can follow from the upgrade alone. It
+/// takes the known values only, and `down` removes it and keeps the history.
+#[tokio::test]
+async fn test_reachability_transition_extent_starts_empty_and_reverses() -> anyhow::Result<()> {
+    let container =
+        start_pg_container!("test_reachability_transition_extent_starts_empty_and_reverses");
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let target = "m20261228_000002_reachability_transition_extent";
+    let before = Migrator::migrations()
+        .iter()
+        .position(|m| m.name() == target)
+        .unwrap_or_else(|| panic!("migration {target} not registered"));
+    Migrator::up(&db, Some(before as u32)).await?;
+    db.execute_unprepared(
+        "INSERT INTO projects \
+         (name, repo_name, repo_owner, directory, main_branch, preset, created_at, updated_at, slug) \
+         VALUES ('Shop', '', '', '.', 'main', 'nodejs', now(), now(), 'extent-test'); \
+         INSERT INTO environments \
+         (name, slug, subdomain, host, upstreams, created_at, updated_at, project_id) \
+         SELECT 'production', 'production', 'extent-test-production', '', '[]', now(), now(), id \
+         FROM projects WHERE slug = 'extent-test'; \
+         INSERT INTO reachability_transitions (environment_id, address, way_in, state, reason) \
+         SELECT id, 'shop.example.com', 'tunnel:edge', 'reachable', 'Answers.' \
+         FROM environments WHERE subdomain = 'extent-test-production'",
+    )
+    .await?;
+
+    Migrator::up(&db, Some(1)).await?;
+    let count = |filter: &'static str| {
+        let db = &db;
+        async move {
+            db.query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                format!("SELECT COUNT(*) AS n FROM reachability_transitions WHERE {filter}"),
+            ))
+            .await?
+            .expect("count returns one row")
+            .try_get::<i64>("", "n")
+        }
+    };
+    assert_eq!(count("extent IS NULL").await?, 1);
+    db.execute_unprepared("UPDATE reachability_transitions SET extent = 'internet'")
+        .await?;
+    assert!(
+        db.execute_unprepared("UPDATE reachability_transitions SET extent = 'galaxy'")
+            .await
+            .is_err(),
+        "only a known extent is stored"
+    );
+
+    Migrator::down(&db, Some(1)).await?;
+    assert!(!column_exists(&db, "reachability_transitions", "extent").await?);
+    assert_eq!(count("true").await?, 1, "the history stays");
+    Migrator::up(&db, Some(1)).await?;
+    assert_eq!(count("extent IS NULL").await?, 1);
+    Ok(())
+}
+
 /// `error_groups.status_changed_at` is added empty, so no existing group
 /// looks changed by hand, and `down` removes it.
 #[tokio::test]
@@ -13894,6 +13957,60 @@ async fn test_orphaned_service_containers_migration_up_down_up() -> anyhow::Resu
     assert!(!table_exists_in_db(&db, "orphaned_service_containers").await?);
     Migrator::up(&db, Some(1)).await?;
     assert!(table_exists_in_db(&db, "orphaned_service_containers").await?);
+    Ok(())
+}
+
+/// A clean-up recorded before the container's ID was kept has none after the
+/// upgrade and stays pending; `down` drops the ID and keeps the clean-ups.
+#[tokio::test]
+async fn test_orphaned_container_identity_migration_up_down_up() -> anyhow::Result<()> {
+    let container = start_pg_container!("test_orphaned_container_identity_migration_up_down_up");
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+
+    let target = "m20261228_000003_orphaned_container_identity";
+    let table = "orphaned_service_containers";
+    let before = Migrator::migrations().len() as u32 - steps_back_to(target);
+    Migrator::up(&db, Some(before)).await?;
+    assert!(!column_exists(&db, table, "container_id").await?);
+    db.execute_unprepared(
+        "INSERT INTO nodes (name, token_hash, address, private_address, role, status, \
+         labels, capacity) \
+         VALUES ('gone', 'h-gone', '127.0.0.9', '10.0.0.9', 'worker', 'offline', '{}', '{}'); \
+         INSERT INTO orphaned_service_containers (node_id, container_name) \
+         SELECT id, 'postgres-orders-3' FROM nodes WHERE name = 'gone'",
+    )
+    .await?;
+
+    Migrator::up(&db, Some(1)).await?;
+    db.execute_unprepared(
+        "INSERT INTO orphaned_service_containers (node_id, container_name, container_id) \
+         SELECT id, 'postgres-orders-4', '01d0' FROM nodes WHERE name = 'gone'",
+    )
+    .await?;
+    let ids = || async {
+        let rows = db
+            .query_all(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT container_id FROM orphaned_service_containers ORDER BY container_name"
+                    .to_string(),
+            ))
+            .await?;
+        rows.iter()
+            .map(|row| row.try_get::<Option<String>>("", "container_id"))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    assert_eq!(ids().await?, [None, Some("01d0".to_string())]);
+
+    roll_back_through(&db, target).await?;
+    assert!(!column_exists(&db, table, "container_id").await?);
+    assert_eq!(orphaned_container_count(&db).await?, 2);
+
+    Migrator::up(&db, Some(1)).await?;
+    assert_eq!(ids().await?, [None, None]);
     Ok(())
 }
 
@@ -16775,5 +16892,118 @@ async fn test_account_email_flag_starts_unset_for_every_provider() -> anyhow::Re
         ))
         .await?;
     assert_eq!(survivors.len(), 4, "down must keep the providers");
+    Ok(())
+}
+
+/// A port is recorded once, and only a new one makes the proxies reload their
+/// routes. The rows go with their sandbox, and `down` removes the table.
+#[tokio::test]
+async fn test_sandbox_preview_hosts_announce_only_new_ports() -> anyhow::Result<()> {
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping sandbox preview host migration test: Docker unavailable");
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let url = format!("postgresql://postgres:postgres@localhost:{port}/postgres");
+    let db = connect_with_retries(&url).await?;
+    let name = "m20261229_000001_create_sandbox_preview_hosts";
+    let before = Migrator::migrations().len() as u32 - steps_back_to(name);
+    Migrator::up(&db, Some(before)).await?;
+    db.execute_unprepared(
+        "INSERT INTO sandboxes (id, public_id, name) VALUES (9101, 'sbx_00000000000000aa', 'a')",
+    )
+    .await?;
+    Migrator::up(&db, Some(1)).await?;
+
+    let mut listener = sqlx::postgres::PgListener::connect(&url).await?;
+    listener.listen("route_table_changes").await?;
+    let ask = "INSERT INTO sandbox_preview_hosts (sandbox_id, port) VALUES (9101, 3000) \
+               ON CONFLICT (sandbox_id, port) DO NOTHING";
+    for announced in [true, false] {
+        db.execute_unprepared(ask).await?;
+        let wait = std::time::Duration::from_millis(if announced { 5000 } else { 300 });
+        let heard = tokio::time::timeout(wait, listener.recv()).await.is_ok();
+        assert_eq!(heard, announced);
+    }
+    for bad in [0, 65536] {
+        assert!(
+            db.execute_unprepared(&format!(
+                "INSERT INTO sandbox_preview_hosts (sandbox_id, port) VALUES (9101, {bad})"
+            ))
+            .await
+            .is_err(),
+            "port {bad} must be refused"
+        );
+    }
+
+    // Destroying it announces a reload, for a sandbox with a recorded port only.
+    db.execute_unprepared(
+        "INSERT INTO sandboxes (id, public_id, name) VALUES (9102, 'sbx_00000000000000bb', 'b')",
+    )
+    .await?;
+    for (sandbox, announced) in [(9102, false), (9101, true)] {
+        db.execute_unprepared(&format!(
+            "UPDATE sandboxes SET status = 'destroyed' WHERE id = {sandbox}"
+        ))
+        .await?;
+        let wait = std::time::Duration::from_millis(if announced { 5000 } else { 300 });
+        let heard = tokio::time::timeout(wait, listener.recv()).await.is_ok();
+        assert_eq!(heard, announced, "sandbox {sandbox}");
+    }
+
+    db.execute_unprepared("DELETE FROM sandboxes WHERE id = 9101")
+        .await?;
+    let count = |sql: &'static str| {
+        let db = &db;
+        async move {
+            db.query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                sql.to_string(),
+            ))
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("no count row"))?
+            .try_get::<i64>("", "n")
+            .map_err(anyhow::Error::from)
+        }
+    };
+    assert_eq!(
+        count("SELECT count(*) AS n FROM sandbox_preview_hosts").await?,
+        0
+    );
+
+    Migrator::down(&db, Some(1)).await?;
+    assert_eq!(
+        count(
+            "SELECT count(*) AS n FROM information_schema.tables \
+             WHERE table_name = 'sandbox_preview_hosts'"
+        )
+        .await?,
+        0
+    );
     Ok(())
 }

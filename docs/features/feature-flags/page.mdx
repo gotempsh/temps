@@ -25,7 +25,7 @@ Temps includes feature flags scoped to a project and overridable per environment
     - Percentage rollouts and multi-variant splits, sticky per user
     - Browser reads from your own origin, and OpenFeature (OFREP) for any language
     - Synchronous, in-memory reads in your app — no network call per check
-    - Zero-config SDK: credentials are already injected into your deployment
+    - No credentials in your code: Temps injects them into the deployment
     - Full audit trail of who changed what, and what it was before
   </Col>
   <Col>
@@ -78,7 +78,7 @@ bunx @temps-sdk/cli flags create checkout.v2 \
 
 ## Reading flags in your app
 
-Install the SDK and initialise it once at startup. `TEMPS_API_URL` and `TEMPS_API_TOKEN` are injected into every Temps deployment, so there is nothing to configure.
+Install the SDK and initialise it once at startup. Temps injects `TEMPS_API_URL` and `TEMPS_API_TOKEN` into every deploy, and unless you limited it, the token can read flags. If you did, add **Feature flags** under **Project settings → Deployment tokens** and deploy again. The CLI does it too, but replaces the whole list: `temps projects deployment-access` shows what the apps may use now, and `--features` takes all of it plus `flags`. [More about what an app may do](/docs/production-hardening#deployment-api-access).
 
 ```bash
 bun add @temps-sdk/node-sdk

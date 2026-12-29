@@ -465,6 +465,8 @@ fn action_assurance(action: &SensitiveAction) -> ActionAssurance {
         | SensitiveAction::CreateDeploymentToken { .. }
         | SensitiveAction::WidenDeploymentToken { .. }
         | SensitiveAction::CreateNodeToken
+        | SensitiveAction::AllowDeploymentApiAccess { .. }
+        | SensitiveAction::WidenDefaultDeploymentApiAccess
         | SensitiveAction::ChangeConsoleAccess
         | SensitiveAction::RelaxSignInRules
         | SensitiveAction::RetentionRetroactiveApply { .. }
@@ -821,11 +823,9 @@ mod tests {
     }
 
     fn current_totp_code() -> String {
-        let secret = base32::decode(
-            base32::Alphabet::Rfc4648 { padding: true },
-            "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
-        )
-        .expect("test MFA secret is valid base32");
+        let secret = base32::RFC4648
+            .decode("JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP")
+            .expect("test MFA secret is valid base32");
         // In totp-rs 6.0.0: Secret::Raw is gone (Secret is now a struct, not an
         // enum). Raw bytes become Secret via From<Vec<u8>>. TOTP::new is gone;
         // use Builder. generate_current() returns Token (Display), not Result.

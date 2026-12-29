@@ -24,7 +24,9 @@
 //!      ([`temps_config::respelled_in_zone`]);
 //!   2. it has a route in the proxy's in-memory route table AND that route is
 //!      **cert-eligible** (stable env/console host, NOT an ephemeral
-//!      per-deployment hostname — see [`temps_routes::RouteInfo::cert_eligible`]);
+//!      per-deployment hostname — see [`temps_routes::RouteInfo::cert_eligible`]),
+//!      or it is the preview of a sandbox port someone with access asked for
+//!      ([`CachedPeerTable::is_preview_cert_host`]);
 //!   3. it is not already `pending`/`issuing`, nor just issued and waiting for
 //!      the certificate loader to serve it (`issued`): one job per host;
 //!   4. it is not inside an active failure backoff window, nor deferred until
@@ -651,7 +653,13 @@ impl OnDemandCertManager {
         // should get on-demand HTTPS, so it bypasses the route check. Everything
         // else still requires a cert-eligible route, which is what keeps a
         // random-SNI flood from creating issuance jobs.
-        if !self.is_console_host(name_in_zone) {
+        //
+        // A sandbox preview is not routed by the table either. It is exempt
+        // only for a port someone with access asked for: the `ws-<id>-<port>`
+        // shape alone would let anyone spend the order cap on 65535 names.
+        if !self.is_console_host(name_in_zone)
+            && !self.route_table.is_preview_cert_host(name_in_zone)
+        {
             match self.route_table.resolve_route_for_sni(name_in_zone) {
                 Some(route) if route.cert_eligible => {}
                 _ => {
@@ -1397,6 +1405,32 @@ mod tests {
 
         let outcome = mgr.try_enqueue("ghost.1.2.3.4.sslip.io", ip());
         assert_eq!(outcome, EnqueueOutcome::SkippedNoRoute);
+    }
+
+    /// A preview has no route. Only the port someone with access asked for is
+    /// admitted: the same sandbox's other ports are names a stranger can make
+    /// up, and none of them may spend an order.
+    #[tokio::test]
+    async fn test_gate_accepts_only_the_preview_port_that_was_asked_for() {
+        let (p, _) = fake(true);
+        let rt = empty_route_table();
+        rt.insert_preview_cert_host_for_test("ws-0123456789abcdef-3000.1.2.3.4.sslip.io");
+        let mgr = manager_with("1.2.3.4.sslip.io", rt, p);
+
+        for made_up in [
+            "ws-0123456789abcdef-3001.1.2.3.4.sslip.io",
+            "ws-fedcba9876543210-3000.1.2.3.4.sslip.io",
+        ] {
+            assert_eq!(
+                mgr.try_enqueue(made_up, ip()),
+                EnqueueOutcome::SkippedNoRoute
+            );
+            assert!(mgr.state_of(made_up).is_none(), "{made_up} left state");
+        }
+        assert_eq!(
+            mgr.try_enqueue("ws-0123456789abcdef-3000.1.2.3.4.sslip.io", ip()),
+            EnqueueOutcome::Enqueued
+        );
     }
 
     #[tokio::test]

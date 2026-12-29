@@ -19,6 +19,8 @@ use temps_core::escape::escape_like;
 use temps_database::{JsonRowsInsert, JsonRowsInsertError};
 use tracing::{debug, error, warn};
 
+pub(crate) mod legacy_logs;
+
 use super::histogram_window::{
     estimate_sum_within, histogram_bucket, lookback_start, merge_summary, snapshot_in_range,
     truncate_to_keys, CumulativeSnapshot, CumulativeWindows,
@@ -2440,10 +2442,7 @@ impl OtelStorage for TimescaleDbStorage {
                    workload_kind, workload_id
             FROM otel_log_events
             WHERE {where_sql}
-            ORDER BY timestamp DESC,
-                temps_log_numeric(attributes->>'temps.sentry.timestamp') DESC NULLS LAST,
-                temps_log_numeric(attributes->>'sentry.timestamp.sequence') DESC NULLS LAST,
-                id DESC
+            ORDER BY {LOG_ORDER_SQL}
             LIMIT ${param_idx} OFFSET ${next_param}
             "#,
             next_param = param_idx + 1
@@ -2499,29 +2498,10 @@ impl OtelStorage for TimescaleDbStorage {
         let rows = tx
             .query_all(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                // One record can stand for several connections in a row. An
-                // address written as IPv4 inside IPv6 is the IPv4 one, and an
-                // address asked for by itself is no host: spellings of one
-                // destination are one row, before the most used are picked.
-                "SELECT host, port, address, sum(connections)::bigint AS connections, \
-                        min(timestamp) AS first_seen, max(timestamp) AS last_seen \
-                 FROM (SELECT CASE WHEN attributes->>'server.address' \
-                                        !~ '^([0-9]+([.][0-9]+){3}|.*:.*)$' \
-                                   THEN attributes->>'server.address' END AS host, \
-                              attributes->>'server.port' AS port, \
-                              regexp_replace(attributes->>'network.peer.address', \
-                                  '^::ffff:([0-9]+([.][0-9]+){3})$', '\\1') AS address, \
-                              CASE WHEN attributes->>'temps.egress.count' ~ '^[1-9][0-9]{0,9}$' \
-                                   THEN (attributes->>'temps.egress.count')::bigint \
-                                   ELSE 1 END AS connections, \
-                              timestamp \
-                       FROM otel_log_events \
-                       WHERE workload_kind = $1 AND workload_id = $2 AND timestamp >= $3 \
-                         AND attributes->>'temps.egress.outcome' = 'allowed' \
-                         AND attributes->>'temps.egress.kind' IS DISTINCT FROM 'relay') c \
-                 GROUP BY host, port, address \
-                 ORDER BY 4 DESC, host, port, address \
-                 LIMIT $4",
+                format!(
+                    "{} ORDER BY 4 DESC, host, port, address LIMIT $4",
+                    destination_groups_sql()
+                ),
                 [
                     query.workload.kind.as_str().into(),
                     query.workload.id.into(),
@@ -2531,18 +2511,7 @@ impl OtelStorage for TimescaleDbStorage {
             ))
             .await?;
         tx.commit().await?;
-        rows.iter()
-            .map(|row| {
-                Ok(LogDestination {
-                    host: row.try_get("", "host")?,
-                    port: row.try_get("", "port")?,
-                    address: row.try_get("", "address")?,
-                    connections: u64::try_from(row.try_get::<i64>("", "connections")?).unwrap_or(0),
-                    first_seen: row.try_get("", "first_seen")?,
-                    last_seen: row.try_get("", "last_seen")?,
-                })
-            })
-            .collect()
+        rows.iter().map(log_destination).collect()
     }
 
     // ── Cross-project trace refs (ADR-027 Phase 0) ──────────────────────────
@@ -4562,8 +4531,52 @@ fn parse_span_row(row: &sea_orm::QueryResult) -> Result<SpanRecord, OtelError> {
     })
 }
 
+/// The order of a page of logs: newest first, then the Sentry SDK's own order
+/// for logs that share a timestamp, then the latest stored.
+const LOG_ORDER_SQL: &str = "timestamp DESC, \
+     temps_log_numeric(attributes->>'temps.sentry.timestamp') DESC NULLS LAST, \
+     temps_log_numeric(attributes->>'sentry.timestamp.sequence') DESC NULLS LAST, \
+     id DESC";
+
+/// One row per destination of the workload `$1`, `$2` since `$3`.
+///
+/// One record can stand for several connections in a row. An address written
+/// as IPv4 inside IPv6 is the IPv4 one, and an address asked for by itself is
+/// no host: spellings of one destination are one row, before the most used
+/// are picked.
+fn destination_groups_sql() -> &'static str {
+    "SELECT host, port, address, sum(connections)::bigint AS connections, \
+            min(timestamp) AS first_seen, max(timestamp) AS last_seen \
+     FROM (SELECT CASE WHEN attributes->>'server.address' \
+                            !~ '^([0-9]+([.][0-9]+){3}|.*:.*)$' \
+                       THEN attributes->>'server.address' END AS host, \
+                  attributes->>'server.port' AS port, \
+                  regexp_replace(attributes->>'network.peer.address', \
+                      '^::ffff:([0-9]+([.][0-9]+){3})$', '\\1') AS address, \
+                  CASE WHEN attributes->>'temps.egress.count' ~ '^[1-9][0-9]{0,9}$' \
+                       THEN (attributes->>'temps.egress.count')::bigint \
+                       ELSE 1 END AS connections, \
+                  timestamp \
+           FROM otel_log_events \
+           WHERE workload_kind = $1 AND workload_id = $2 AND timestamp >= $3 \
+             AND attributes->>'temps.egress.outcome' = 'allowed' \
+             AND attributes->>'temps.egress.kind' IS DISTINCT FROM 'relay') c \
+     GROUP BY host, port, address"
+}
+
+fn log_destination(row: &sea_orm::QueryResult) -> StorageResult<LogDestination> {
+    Ok(LogDestination {
+        host: row.try_get("", "host")?,
+        port: row.try_get("", "port")?,
+        address: row.try_get("", "address")?,
+        connections: u64::try_from(row.try_get::<i64>("", "connections")?).unwrap_or(0),
+        first_seen: row.try_get("", "first_seen")?,
+        last_seen: row.try_get("", "last_seen")?,
+    })
+}
+
 /// How long grouping one workload's destinations may take.
-const LOG_DESTINATIONS_TIMEOUT_SECS: u32 = 10;
+pub(crate) const LOG_DESTINATIONS_TIMEOUT_SECS: u32 = 10;
 
 /// The `WHERE` clause of a log query, its bound values, and the next free
 /// parameter index. Shared by the query and its count so both always apply
@@ -4690,15 +4703,7 @@ fn parse_log_row(row: &sea_orm::QueryResult) -> Result<LogRecord, OtelError> {
         serde_json::from_value(attrs_json).unwrap_or_default();
 
     let severity_str: String = row.try_get("", "severity").unwrap_or_default();
-    let severity = match severity_str.as_str() {
-        "TRACE" => LogSeverity::Trace,
-        "DEBUG" => LogSeverity::Debug,
-        "INFO" => LogSeverity::Info,
-        "WARN" => LogSeverity::Warn,
-        "ERROR" => LogSeverity::Error,
-        "FATAL" => LogSeverity::Fatal,
-        _ => LogSeverity::Info,
-    };
+    let severity = LogSeverity::from_stored(&severity_str);
 
     Ok(LogRecord {
         ingest_identity: None,

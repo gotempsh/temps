@@ -91,6 +91,7 @@ fn row() -> TokenRow {
         created_by: Some(42),
         sandbox_id: None,
         auto_injected: false,
+        managed_purpose: None,
     }
 }
 

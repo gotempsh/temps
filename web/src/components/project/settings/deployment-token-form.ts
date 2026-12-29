@@ -53,6 +53,11 @@ export const DEPLOYMENT_TOKEN_PERMISSIONS = [
     description: 'Read error tracking data.',
   },
   {
+    value: 'source_maps:write',
+    label: 'Upload source maps',
+    description: 'Upload source maps, as a build or sentry-cli does.',
+  },
+  {
     value: 'ai_gateway:execute',
     label: 'Use AI Gateway',
     description: 'Make requests through AI Gateway.',
@@ -121,10 +126,17 @@ export function deploymentTokenErrorMessage(error: unknown): string {
 
 /** The fields of a token that say whether deploys inject it. */
 export interface InjectedTokenState {
+  /**
+   * `telemetry` for the send-only token of an environment's exporter, and
+   * `telemetry_replaced` for one that another took the place of.
+   * `api_replaced` for such an earlier `TEMPS_API_TOKEN`.
+   */
+  managed_purpose?: string | null
   auto_injected: boolean
   is_active: boolean
   environment_id?: number | null
   expires_at?: string | null
+  unreadable?: boolean
 }
 
 /** Whether the token's expiry has passed (a revoked token's has). */
@@ -152,8 +164,9 @@ export function deploymentTokenStatus(
 }
 
 /**
- * What the token list says under the token deploys inject as
- * `TEMPS_API_TOKEN`, or `null` for any other token. Deploys respect its
+ * What the token list says under the tokens Temps manages, or `null` for any
+ * other token: the one deploys inject as `TEMPS_API_TOKEN`, and the one that
+ * only carries telemetry. Deploys respect its
  * state: while it is inactive or expired Temps injects no token (a
  * `TEMPS_API_TOKEN` the project set itself is left in place).
  */
@@ -161,12 +174,26 @@ export function injectedTokenNote(
   token: InjectedTokenState,
   now: number = Date.now()
 ): string | null {
+  if (token.managed_purpose === 'api_replaced') {
+    return 'Replaced: only deployments from before that still use it as TEMPS_API_TOKEN'
+  }
+  if (token.managed_purpose === 'telemetry_replaced') {
+    return 'Replaced: only deployments from before that still send telemetry with it'
+  }
+  if (token.managed_purpose === 'telemetry') {
+    return token.is_active && !deploymentTokenExpired(token, now)
+      ? 'Sends the environment’s telemetry, and nothing else'
+      : 'The environment’s telemetry is not accepted while this is inactive'
+  }
   if (!token.auto_injected) return null
   if (deploymentTokenExpired(token, now)) {
     return 'Expired: Temps injects no TEMPS_API_TOKEN into deploys'
   }
   if (!token.is_active) {
     return 'Temps injects no TEMPS_API_TOKEN into deploys while this is inactive'
+  }
+  if (token.unreadable) {
+    return 'Stored with another encryption key: deploys get no TEMPS_API_TOKEN until one of them replaces it'
   }
   return 'Injected into deploys as TEMPS_API_TOKEN'
 }
@@ -200,30 +227,52 @@ export function deploymentTokenDeleteConsequences(
 ): string {
   const revoked =
     'The token is permanently revoked. Any deployed application still using it will lose API access immediately.'
+  if (token?.managed_purpose && token.managed_purpose !== 'api_replaced') {
+    const silent =
+      'The token is permanently revoked. Running deployments that send telemetry with it are no longer heard until they are deployed again.'
+    return token.managed_purpose === 'telemetry'
+      ? `${silent} The next deploy of its environment makes a new one; deactivate the token instead to stop accepting the environment’s telemetry.`
+      : silent
+  }
   if (!token?.auto_injected) return revoked
   const fallback = hasProjectWideFallback(token, tokens, listComplete)
   const next =
     fallback === null
-      ? 'Later deploys of its environment use the project-wide injected token if the project has one, and otherwise mint a new full-access TEMPS_API_TOKEN'
+      ? 'Later deploys of its environment use the project-wide injected token if the project has one, and otherwise mint a new TEMPS_API_TOKEN with the access the project allows, or none if it allows no access'
       : fallback
         ? 'Later deploys of its environment use the project-wide injected token instead'
-        : 'The next deploy mints a new full-access TEMPS_API_TOKEN'
+        : 'The next deploy mints a new TEMPS_API_TOKEN with the access the project allows, or none if it allows no access'
   return `${revoked} ${next}; deactivate the token instead to stop injecting one.`
 }
 
-/** The tooltip of the injected token's note in the token list. */
+/** The tooltip of the note under a token Temps manages in the token list. */
 export function injectedTokenTitle(
   token: InjectedTokenState,
   tokens: readonly InjectedTokenState[] = [],
-  listComplete = true
+  listComplete = true,
+  now: number = Date.now()
 ): string {
+  if (token.managed_purpose === 'api_replaced') {
+    return 'Deploys inject a newer token. This one can do what the project allows its apps; delete it once everything was deployed again.'
+  }
+  if (token.managed_purpose) {
+    return 'It is in OTEL_EXPORTER_OTLP_HEADERS of the environment’s deployments and can only send telemetry, whatever the project allows its apps.'
+  }
+  // The token may have expired since the list was read.
+  if (
+    token.unreadable &&
+    token.is_active &&
+    !deploymentTokenExpired(token, now)
+  ) {
+    return 'The token still works for running deployments. Once the encryption key of this installation is settled, the next deploy that would inject it replaces it. Until then such deploys get no TEMPS_API_TOKEN from Temps.'
+  }
   const fallback = hasProjectWideFallback(token, tokens, listComplete)
   const afterDelete =
     fallback === null
-      ? 'once deleted, deploys of its environment use the project-wide injected token if the project has one, or else a new full-access one is minted'
+      ? 'once deleted, deploys of its environment use the project-wide injected token if the project has one, or else a new one is minted with the access the project allows, or none if it allows no access'
       : fallback
         ? 'once deleted, deploys of its environment use the project-wide injected token'
-        : 'delete it to have a new full-access one minted on the next deploy'
+        : 'delete it to have a new one, with the access the project allows, minted on the next deploy. If it allows no access, none is minted'
   return `Temps injects this token into the project's deployments as TEMPS_API_TOKEN. Narrowed permissions are kept. Deactivate it to stop injecting a token; ${afterDelete}.`
 }
 
@@ -236,6 +285,27 @@ export function canToggleActive(
   now: number = Date.now()
 ): boolean {
   return token.is_active || !deploymentTokenExpired(token, now)
+}
+
+/**
+ * What to say after a token was activated or deactivated. `shownAsInjected`
+ * says whether the page still showed it as the token deploys inject: a deploy
+ * may have replaced it since, and later deploys then inject the new one, which
+ * this change did not touch.
+ */
+export function activeChangeNotice(
+  token: Pick<InjectedTokenState, 'auto_injected' | 'is_active'>,
+  shownAsInjected: boolean
+): { level: 'success' | 'warning'; message: string } {
+  const message = token.is_active
+    ? 'Deployment token activated'
+    : 'Deployment token deactivated'
+  return shownAsInjected && !token.auto_injected
+    ? {
+        level: 'warning',
+        message: `${message}. A deploy had already replaced it: later deploys inject the new token, which this did not change.`,
+      }
+    : { level: 'success', message }
 }
 
 /** The tooltip of a token's Activate / Deactivate button. */

@@ -30,8 +30,6 @@ use temps_providers_postgres::postgres_cluster_tls::{
 use temps_service_protocol::operation::{BackupTools, ClusterAuthStep, SwitchoverToken};
 use temps_service_protocol::{ServiceOperation, ServiceOperationCommand, ServiceOperationRefusal};
 
-use super::archive_key::WALG_ENV_PATH;
-use super::cluster_backup::{build_walg_env, write_walg_env_script, WALG_ENV_VAR};
 use super::restored_databases::inventory_command;
 use crate::externalsvc::postgres_cluster::{
     AuthUpgradeStep, ClusterAuthSecrets, PostgresClusterService,
@@ -43,7 +41,7 @@ use crate::externalsvc::postgres_switchover::fence::{
 };
 use crate::externalsvc::postgres_walg_backup::ownership_repair_command;
 use crate::externalsvc::tcp_probe::{connect_probe_script, probe_env, CONNECT_PROBE_TIMEOUT_SECS};
-use crate::externalsvc::worker_data::s3_credentials;
+use crate::remote_service_client::RemoteServiceClient;
 use crate::services::{ExternalServiceError, ExternalServiceManager};
 
 /// Shell test that exits 0 only if every MariaDB physical PITR tool resolves.
@@ -464,74 +462,6 @@ pub fn service_operation_command(
                 None,
             )
         }
-        ServiceOperation::WriteWalgSettings {
-            destination,
-            walg_prefix,
-        } => {
-            check.rule(
-                walg_prefix.starts_with("s3://"),
-                "walg_prefix",
-                "must be an s3:// location",
-            )?;
-            for (parameter, value) in [
-                ("walg_prefix", walg_prefix.as_str()),
-                ("destination.region", &destination.region),
-                ("destination.access_key_id", &destination.access_key_id),
-                (
-                    "destination.secret_access_key",
-                    &destination.secret_access_key,
-                ),
-            ] {
-                check.text(parameter, value)?;
-            }
-            for (parameter, value) in [
-                ("destination.endpoint", &destination.endpoint),
-                ("destination.session_token", &destination.session_token),
-            ] {
-                check.text(parameter, value.as_deref().unwrap_or_default())?;
-            }
-            let credentials = s3_credentials(destination);
-            // `build_walg_env` quotes every value for the shell that sources
-            // the file and refuses a line break, so no value can end its own
-            // line or the quoting.
-            let lines = build_walg_env(&credentials, walg_prefix, credentials.endpoint.as_deref())
-                .map_err(|reason| ServiceOperationRefusal::InvalidParameter {
-                    operation: operation.name(),
-                    parameter: "destination",
-                    rule: format!("is not usable: {reason}"),
-                })?;
-            // As postgres, whose home directory it is: the archiver and the
-            // backups read the file as that user, and a lock file of root
-            // would shut them out. The contents go in the environment, which
-            // keeps the credentials off the command line.
-            command(
-                strings(["sh", "-c", &write_walg_env_script(WALG_ENV_PATH)]),
-                [(WALG_ENV_VAR.to_string(), lines.join("\n"))],
-                Some("postgres"),
-            )
-        }
-        ServiceOperation::PushClusterBaseBackup {} => shell(
-            // The same settings file `archive_command` sources, so backups
-            // and WAL go to one repository.
-            ". /var/lib/postgresql/walg.env && wal-g backup-push /var/lib/postgresql/pgdata"
-                .to_string(),
-            Some("postgres"),
-        ),
-        ServiceOperation::EnableClusterWalArchiving {
-            username,
-            password,
-            database,
-        } => {
-            check.text("username", username)?;
-            check.text("password", password)?;
-            check.psql_database("database", database)?;
-            command(
-                enable_archiving_command(username, database),
-                // Not on the command line, where `ps` would show it.
-                [("PGPASSWORD".to_string(), password.clone())],
-                Some("postgres"),
-            )
-        }
         ServiceOperation::ReadServedCertificate {} => {
             command(served_certificate_command(), [], None)
         }
@@ -676,26 +606,18 @@ pub fn service_operation_command(
     })
 }
 
-/// Point `archive_command` at WAL-G, with the settings file
-/// [`ServiceOperation::WriteWalgSettings`] writes. `archive_mode` takes effect
-/// only at the next server restart: pg_auto_failover tolerates one, and until
-/// then WAL stays on the member.
-fn enable_archiving_command(username: &str, database: &str) -> Vec<String> {
-    strings([
-        "psql",
-        "-U",
-        username,
-        "-d",
-        database,
-        "-c",
-        "ALTER SYSTEM SET archive_command = '. /var/lib/postgresql/walg.env && wal-g wal-push %p'",
-        "-c",
-        "ALTER SYSTEM SET archive_mode = 'on'",
-        "-c",
-        "ALTER SYSTEM SET wal_level = 'replica'",
-        "-c",
-        "SELECT pg_reload_conf()",
-    ])
+/// The command of `operation`, built for a worker's container too: parameters
+/// its agent would refuse are not sent.
+fn built_operation(
+    container: &str,
+    operation: &ServiceOperation,
+) -> Result<ServiceOperationCommand, ExternalServiceError> {
+    service_operation_command(operation).map_err(|source| {
+        ExternalServiceError::InvalidServiceOperation {
+            container: container.to_string(),
+            source,
+        }
+    })
 }
 
 /// What the exit code of [`ServiceOperation::CheckBackupTools`] says. `None`:
@@ -759,14 +681,50 @@ impl ExternalServiceManager {
         container: &str,
         operation: &ServiceOperation,
     ) -> Result<(i64, String, String), ExternalServiceError> {
-        // Built for a worker too: parameters it would refuse are not sent.
-        let built = service_operation_command(operation).map_err(|source| {
-            ExternalServiceError::InvalidServiceOperation {
-                container: container.to_string(),
-                source,
+        let built = built_operation(container, operation)?;
+        let worker = match node_id {
+            Some(node_id) => Some(self.get_remote_client(node_id).await?),
+            None => None,
+        };
+        self.run_built_operation(worker.as_ref(), container, operation, built)
+            .await
+    }
+
+    /// [`Self::run_service_operation`] in the very container that has the name
+    /// `container_name` now, by Docker's ID of it: a request that is held up on
+    /// its way never reaches one that takes the name meanwhile. `confirm` is
+    /// awaited between the look-up and the request, which its error stops.
+    pub(super) async fn run_operation_in_the_container_found(
+        &self,
+        node_id: Option<i32>,
+        container_name: &str,
+        operation: &ServiceOperation,
+        confirm: impl std::future::Future<Output = Result<(), ExternalServiceError>>,
+    ) -> Result<(i64, String, String), ExternalServiceError> {
+        let built = built_operation(container_name, operation)?;
+        let (worker, container_id) = match node_id {
+            Some(node_id) => {
+                let worker = self.get_remote_client(node_id).await?;
+                let id = worker.container_id_for(container_name, operation).await?;
+                (Some(worker), id)
             }
-        })?;
-        let Some(node_id) = node_id else {
+            None => (None, self.local_container_id(container_name).await?),
+        };
+        confirm.await?;
+        self.run_built_operation(worker.as_ref(), &container_id, operation, built)
+            .await
+    }
+
+    /// Run `operation`, whose command here is `built`, in `container` by the
+    /// agent of `worker`, or on this host.
+    async fn run_built_operation(
+        &self,
+        worker: Option<&RemoteServiceClient>,
+        container: &str,
+        operation: &ServiceOperation,
+        built: ServiceOperationCommand,
+    ) -> Result<(i64, String, String), ExternalServiceError> {
+        let Some(worker) = worker else {
             let environment = built.environment_lines();
             let environment = (!environment.is_empty())
                 .then(|| environment.iter().map(String::as_str).collect::<Vec<_>>());
@@ -779,11 +737,7 @@ impl ExternalServiceManager {
                 )
                 .await;
         };
-        let result = self
-            .get_remote_client(node_id)
-            .await?
-            .run_service_operation(container, operation)
-            .await?;
+        let result = worker.run_service_operation(container, operation).await?;
         Ok((result.exit_code, result.stdout, result.stderr))
     }
 

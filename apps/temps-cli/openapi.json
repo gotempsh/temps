@@ -2393,12 +2393,42 @@
               "null"
             ]
           },
+          "extent": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReachExtent",
+                "description": "Who can open it, as far as Temps checked: `internet` for a reachable\npublic or signed-in address, `network` for a reachable private one\nand for one Temps opened on this server's network, `this_computer`\nfor one that opens only on the computer Temps runs on. `None` when it\nis not known to open for anyone."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "findings": {
             "description": "What the check noticed on an address that is reachable anyway\n(ADR 070 D4). A `warning` is a problem and is also said in\n`reason`; an `info` note is not.",
             "items": {
               "$ref": "#/components/schemas/ReachFinding"
             },
             "type": "array"
+          },
+          "internal": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/InternalReach",
+                "description": "What opening it from this server found, for an address that is not\nknown to be open from the internet. `None` for every other address.\n`state` stays about the people the address is for: an address for\neveryone that opens only on this server's network is not\n`reachable` there, and is here."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lost_internet_at": {
+            "description": "When it stopped being open from the internet, for an address that\nwas and that DNS now points inside a network. It may open there\n(`internal`), and is still a break for its visitors.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "network": {
             "description": "For a private address: the network it is reachable from, `Tailscale`\nor the range (ADR 064 D7).",
@@ -7052,6 +7082,11 @@
             },
             "description": "The control plane's (node 0's) scheduling settings, the counterpart\nof `nodes.resource_policy` / `nodes.system_reserved` on worker rows\n(ADR-055 §5). Stored here because node 0 is not a `nodes` row; changed\nthrough `PUT /nodes/0/resources`."
           },
+          "default_deployment_api_access": {
+            "$ref": "#/components/schemas/DeploymentApiAccess",
+            "default": "full",
+            "description": "What the deployments of a project created from now on may do in the\nTemps API, until the project chooses for itself. `full`, the default,\nis what every project had before the choice existed; `none` gives them\nno `TEMPS_API_TOKEN`. A trigger on `projects` reads it from the stored\nsettings row, by this name, and takes a missing one as `full` too.\nProjects that exist are not changed."
+          },
           "disk_space_alert": {
             "$ref": "#/components/schemas/DiskSpaceAlertSettings",
             "default": {
@@ -7556,6 +7591,10 @@
           "container_logs": {
             "$ref": "#/components/schemas/ContainerLogSettings"
           },
+          "default_deployment_api_access": {
+            "$ref": "#/components/schemas/DeploymentApiAccess",
+            "description": "What the deployments of a new project may do in the Temps API until\nthe project chooses for itself."
+          },
           "disk_space_alert": {
             "$ref": "#/components/schemas/DiskSpaceAlertSettings"
           },
@@ -7810,6 +7849,7 @@
           "setup_complete",
           "require_mfa_for_admins",
           "require_mfa_for_all_users",
+          "default_deployment_api_access",
           "session_lifetime_hours",
           "require_mfa_for_sensitive_actions",
           "second_factor_awaits_administrator",
@@ -15743,6 +15783,10 @@
           "configured": {
             "type": "boolean"
           },
+          "default_deployment_api_access": {
+            "$ref": "#/components/schemas/DeploymentApiAccess",
+            "description": "What a new project's apps may do in the Temps API when the creation\ndoes not say."
+          },
           "default_enabled": {
             "type": "boolean"
           },
@@ -15763,7 +15807,8 @@
           "configured",
           "default_enabled",
           "bunny_configured",
-          "bunny_default_enabled"
+          "bunny_default_enabled",
+          "default_deployment_api_access"
         ],
         "type": "object"
       },
@@ -23484,6 +23529,17 @@
               "null"
             ]
           },
+          "deployment_api_access": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SetDeploymentApiAccessRequest",
+                "description": "What the project's apps may do in the Temps API with the\n`TEMPS_API_TOKEN` deploys give them. Leave it out for the instance's\ndefault for new projects, which is full access unless changed. Giving any\nneeds `deployment_tokens:write` and every permission given."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "environment_variables": {
             "description": "Environment variables to set (key-value pairs)",
             "items": {
@@ -23740,6 +23796,17 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "deployment_api_access": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SetDeploymentApiAccessRequest",
+                "description": "What the project's apps may do in the Temps API with the\n`TEMPS_API_TOKEN` deploys give them. Leave it out for the instance's\ndefault for new projects, which is full access unless changed. Giving any\nneeds `deployment_tokens:write` and every permission given."
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "directory": {
@@ -27928,6 +27995,108 @@
         },
         "type": "object"
       },
+      "DeploymentApiAccess": {
+        "enum": [
+          "none",
+          "features",
+          "full"
+        ],
+        "type": "string"
+      },
+      "DeploymentApiAccessResponse": {
+        "description": "What a project's deployments may do in the Temps API.",
+        "properties": {
+          "available_features": {
+            "description": "Every feature that can be chosen.",
+            "items": {
+              "$ref": "#/components/schemas/DeploymentApiFeatureInfo"
+            },
+            "type": "array"
+          },
+          "chosen": {
+            "description": "`false` for a project without a stored choice, which has full access:\none from before the choice existed.",
+            "type": "boolean"
+          },
+          "features": {
+            "description": "The features chosen. Empty unless `mode` is `features`.",
+            "items": {
+              "$ref": "#/components/schemas/DeploymentApiFeature"
+            },
+            "type": "array"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/DeploymentApiAccess"
+          },
+          "permissions": {
+            "description": "What `TEMPS_API_TOKEN` carries. Empty when deployments get none.",
+            "example": [
+              "flags:read",
+              "events:write"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "used_features": {
+            "description": "Features Temps has a record of the project using. Only feature flags,\nemail and the AI gateway leave one, so another feature missing here\nmay still be in use.",
+            "items": {
+              "$ref": "#/components/schemas/DeploymentApiFeature"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "project_id",
+          "mode",
+          "chosen",
+          "features",
+          "permissions",
+          "used_features",
+          "available_features"
+        ],
+        "type": "object"
+      },
+      "DeploymentApiFeature": {
+        "description": "A part of the Temps API a deployed application can use.",
+        "enum": [
+          "visitors",
+          "analytics",
+          "email",
+          "ai",
+          "flags",
+          "kv",
+          "blob",
+          "source_maps"
+        ],
+        "type": "string"
+      },
+      "DeploymentApiFeatureInfo": {
+        "description": "One feature and what choosing it lets a deployment do.",
+        "properties": {
+          "feature": {
+            "$ref": "#/components/schemas/DeploymentApiFeature"
+          },
+          "permissions": {
+            "example": [
+              "flags:read"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "feature",
+          "permissions"
+        ],
+        "type": "object"
+      },
       "DeploymentConfig": {
         "description": "Deployment configuration shared between projects and environments\n\nThis configuration can be set at the project level (as defaults) and\noverridden at the environment level for specific deployments.\n\nNote: Environment variables are managed separately and are not part of this config.",
         "properties": {
@@ -28452,8 +28621,19 @@
               "null"
             ]
           },
+          "primary_extent": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReachExtent",
+                "description": "Who can open `primary_url`: `internet`, `network` (this server's\nnetwork, or a private one) or `this_computer` (the computer Temps\nruns on, so a link to it works in no other). `null` without a\n`primary_url`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "primary_url": {
-            "description": "The environment's primary address as a URL. `null` while it is not\nknown, or when nobody can reach the environment.",
+            "description": "The environment's primary address as a URL. `null` while it is not\nknown, or when nobody can reach the environment. One that opens only\non this server's network, or on the computer Temps runs on, is given\ntoo: `primary_extent` says so.",
             "type": [
               "string",
               "null"
@@ -28533,6 +28713,7 @@
           "static_deploy_failed",
           "entrypoint_needs_capability",
           "compose_volumes_in_checkout",
+          "image_needs_root",
           "unknown"
         ],
         "type": "string"
@@ -29449,7 +29630,7 @@
       "DeploymentTokenResponse": {
         "properties": {
           "auto_injected": {
-            "description": "Whether this is the token Temps minted and injects into this\nproject's deployments as `TEMPS_API_TOKEN` (also the OTLP exporter's\ncredential). Its state is respected on every deploy:\nnarrowed permissions are kept, and while it is deactivated or expired\nTemps injects no token in its place (a `TEMPS_API_TOKEN` the project set\nitself is left as it is). An environment's own injected token is used\nbefore a project-wide one, so withholding or deleting the project-wide\none does not affect an environment that has its own. When a deploy finds\nneither (the environment's was deleted and there is no project-wide\none, or the project-wide one was deleted and the environment has none\nof its own), it mints a new full-access token for the environment. At\nmost one token per project and environment (or project-wide) carries\nit.",
+            "description": "Whether this is the token Temps minted and injects into this\nproject's deployments as `TEMPS_API_TOKEN`. Its state is respected on\nevery deploy:\nnarrowed permissions are kept, and while it is deactivated or expired\nTemps injects no token in its place (a `TEMPS_API_TOKEN` the project set\nitself is left as it is). An environment's own injected token is used\nbefore a project-wide one, so withholding or deleting the project-wide\none does not affect an environment that has its own. When a deploy finds\nneither (the environment's was deleted and there is no project-wide\none, or the project-wide one was deleted and the environment has none\nof its own), it mints a new token for the environment, with what the\nproject's deployments may do. At most one token per project and\nenvironment (or project-wide) carries it.",
             "type": "boolean"
           },
           "created_at": {
@@ -29501,6 +29682,13 @@
               "null"
             ]
           },
+          "managed_purpose": {
+            "description": "`telemetry` for the token Temps minted for the environment's OTLP\nexporter: it can only send telemetry. Deactivated or expired, the\nexporter gets no token; deleted, the next deploy mints a new one.\n`telemetry_replaced` for one Temps could not read any more: it still\nworks for the deployments that have it, and can only send telemetry too.\n`api_replaced` for an injected token that was replaced for that reason:\nit follows the project's access to the Temps API like the new one.\n`null` for every other token.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "name": {
             "type": "string"
           },
@@ -29519,6 +29707,10 @@
           },
           "token_prefix": {
             "type": "string"
+          },
+          "unreadable": {
+            "description": "Temps should inject this active, unexpired token into deployments, but\ncannot read its stored value: it was stored with another encryption key\nthan this server's. The token itself still works for whoever has it. A\ndeploy that would inject it replaces it with a new one once Temps knows\nthat no other key reads it. Until then such a deploy gets no\n`TEMPS_API_TOKEN` from Temps; one of an environment that has its own\ninjected token gets that one as before. Always false for a token that is\ninactive or has expired: no deploy injects or replaces it. Set in the\nlist of tokens only.",
+            "type": "boolean"
           },
           "unused": {
             "description": "Somebody made this token, it works, and it was not used for the\n`unused_warning_days` of `GET /api-keys/limits`. One never used\ncounts from when its secret was made: its last rotation, else its\ncreation. Set in the list of tokens only.",
@@ -54231,6 +54423,52 @@
         },
         "type": "object"
       },
+      "InternalReach": {
+        "description": "An address opened from this server, the way a visitor on its network\nwould: its DNS answer, the listener, the certificate and the app's own\nanswer. It does not say whether another network or a VPN client gets in.",
+        "properties": {
+          "action": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReachAction",
+                "description": "What fixes it, when it did not open."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "extent": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReachExtent",
+                "description": "Who an address like it is for: `network` or `this_computer`. `None`\nwhen it is not an address of this server."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/InternalState"
+          },
+          "url": {
+            "description": "The URL it opened at, when it did.",
+            "example": "http://myapp.example.internal:8080/",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "state",
+          "reason"
+        ],
+        "type": "object"
+      },
       "InternalRedirectState": {
         "description": "Whether a worker's port-80 redirect is in place.",
         "enum": [
@@ -54246,6 +54484,15 @@
           "redirect",
           "direct",
           "down"
+        ],
+        "type": "string"
+      },
+      "InternalState": {
+        "description": "What opening an address from this server found.",
+        "enum": [
+          "reachable",
+          "not_reachable",
+          "not_checked"
         ],
         "type": "string"
       },
@@ -55022,6 +55269,32 @@
           "container"
         ],
         "type": "string"
+      },
+      "KeptVolumeInfo": {
+        "description": "A data volume Temps did not remove and no longer keeps track of.",
+        "properties": {
+          "node_id": {
+            "description": "The worker node it is on; absent for the control plane.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reason": {
+            "description": "Why it was left, and how to remove it.",
+            "type": "string"
+          },
+          "volume_name": {
+            "example": "postgres-orders-1_data",
+            "type": "string"
+          }
+        },
+        "required": [
+          "volume_name",
+          "reason"
+        ],
+        "type": "object"
       },
       "KeyMaterialLocation": {
         "description": "Where the control plane read the installation key from.",
@@ -71123,8 +71396,27 @@
             "example": "myapp.example.com",
             "type": "string"
           },
+          "extent": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReachExtent",
+                "description": "Who can open it. An address that opens only on a network or on the\ncomputer Temps runs on is the primary one while none is public."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "kind": {
             "$ref": "#/components/schemas/AddressKind"
+          },
+          "url": {
+            "description": "The URL Temps opened it at, for an address checked from this server.",
+            "example": "http://myapp.example.internal:8080",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "way_in": {
             "description": "How traffic gets in, as ADR 064 D3 names it (`tunnel:<name>`,\n`direct:<node>`, `private:<node>`).",
@@ -77321,6 +77613,15 @@
         ],
         "type": "string"
       },
+      "ReachExtent": {
+        "description": "How far away someone can be and still open an address, as far as Temps\nhas checked. Ordered: a later value includes the earlier ones.",
+        "enum": [
+          "this_computer",
+          "network",
+          "internet"
+        ],
+        "type": "string"
+      },
       "ReachFinding": {
         "description": "Something about an address that visitors can still reach.",
         "properties": {
@@ -77371,6 +77672,28 @@
       "ReachSummary": {
         "description": "\"Can a visitor get to it?\", beside \"does the app answer?\" (the uptime\nmonitor). Counted over the addresses visitors could use: an address that\nonly opens on this computer is left out once the environment has another.",
         "properties": {
+          "extent": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReachExtent",
+                "description": "Who can open the environment at its best address, as far as Temps\nchecked: `internet` when a public address is reachable, `network` or\n`this_computer` when Temps opened one from its own server and none is\npublic. `None` when no address is known to open. `state` says nothing\nabout the last two: it is about the people each address is for."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "internal": {
+            "description": "How many of `total` are not counted in `reachable` but do open on\nthis server's network or on the computer Temps runs on.",
+            "example": 0,
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "lost_internet": {
+            "description": "One of the addresses was open from the internet and no longer is,\nbecause DNS now points it inside a network. It is a break for its\nvisitors, even while `extent` says it opens on that network.",
+            "type": "boolean"
+          },
           "reachable": {
             "description": "How many of `total` are reachable.",
             "example": 1,
@@ -79292,6 +79615,21 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "RemovalWithKeptVolumes": {
+        "description": "What removing a cluster member, or a whole cluster, left in place.",
+        "properties": {
+          "kept_volumes": {
+            "items": {
+              "$ref": "#/components/schemas/KeptVolumeInfo"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "kept_volumes"
+        ],
         "type": "object"
       },
       "RemoveNodeResponse": {
@@ -90532,6 +90870,25 @@
           "mode": {
             "$ref": "#/components/schemas/EnvironmentCredentialDelivery",
             "description": "`env`: every variable is part of the container's configured\nenvironment. `file`: variables that hold a credential are delivered\nonly as files under `/run/secrets`."
+          }
+        },
+        "required": [
+          "mode"
+        ],
+        "type": "object"
+      },
+      "SetDeploymentApiAccessRequest": {
+        "description": "The access a project's deployments are given.",
+        "properties": {
+          "features": {
+            "description": "The features the project's applications use. Required with\n`features`, refused with the other modes.",
+            "items": {
+              "$ref": "#/components/schemas/DeploymentApiFeature"
+            },
+            "type": "array"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/DeploymentApiAccess"
           }
         },
         "required": [
@@ -103411,7 +103768,7 @@
       "UpdateExternalServiceRequest": {
         "properties": {
           "docker_image": {
-            "description": "Docker image to use for the service (e.g., \"gotempsh/postgres-walg:18-bookworm\", \"timescale/timescaledb-ha:pg18\")\nWhen provided, the service will be recreated with the new image while preserving data",
+            "description": "Docker image to use for the service (e.g., \"gotempsh/postgres-walg:18-bookworm\", \"timescale/timescaledb-ha:pg18\")\nOn the control plane, the container is recreated with the new image and keeps its data; the\nchange is refused when it would not. On a worker node Temps does not replace a container that\nexists: an image other than the one it runs is refused with a 409 and nothing is changed.",
             "type": [
               "string",
               "null"
@@ -144070,6 +144427,16 @@
           }
         ],
         "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RemovalWithKeptVolumes"
+                }
+              }
+            },
+            "description": "Service deleted, but data volumes of its members were left in place because another service may use them; they are listed"
+          },
           "204": {
             "description": "Service deleted successfully"
           },
@@ -144176,7 +144543,7 @@
             "description": "Service not found"
           },
           "409": {
-            "description": "A major upgrade is in progress, duplicate service names prevent safe resource control, or the service runs on a worker node and the change needs a new container (then nothing was changed)"
+            "description": "The new name, or the container name that goes with it, belongs to another service or an active restore, a major upgrade is in progress, duplicate service names prevent safe resource control, or the service runs on a worker node and the change needs a new container (then nothing was changed)"
           },
           "422": {
             "content": {
@@ -145506,6 +145873,16 @@
           }
         ],
         "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RemovalWithKeptVolumes"
+                }
+              }
+            },
+            "description": "Cluster member removed, but its data volume was left in place because another service may use it; it is listed"
+          },
           "204": {
             "description": "Cluster member removed"
           },
@@ -147360,13 +147737,16 @@
             "description": "Cluster retry initiated"
           },
           "400": {
-            "description": "Service is not a failed cluster"
+            "description": "Service is not a failed cluster; another Retry, the removal of a member or an in-place restore of it is running; there are too many members, or they cannot be placed as requested (an unknown node, for example); a member's data volume may be another service's; or something the failed attempt left could not be cleared. `detail` says what to do before the next Retry; in the last case other members' containers may already have been removed"
           },
           "403": {
             "description": "Insufficient permissions or deployment-token caller"
           },
           "404": {
             "description": "Service not found"
+          },
+          "409": {
+            "description": "Another service has the container name of the monitor on its node, or too few member numbers are free"
           },
           "500": {
             "description": "Internal server error"
@@ -149449,7 +149829,14 @@
             "description": "Insufficient permissions"
           },
           "409": {
-            "description": "An upgrade is already running for this service"
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "An upgrade is already running for this service, the service is a PostgreSQL cluster, whose major version cannot be upgraded, or this server has no Docker; nothing was changed"
           },
           "412": {
             "description": "No default S3 source configured"
@@ -149765,6 +150152,16 @@
           },
           "404": {
             "description": "Not found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The service is a PostgreSQL cluster, whose major version cannot be upgraded, or this server has no Docker; nothing was changed"
           },
           "500": {
             "description": "Internal error"
@@ -165293,6 +165690,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Storage unavailable, try again"
           }
         },
         "security": [
@@ -165388,6 +165795,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Storage unavailable, try again"
           }
         },
         "security": [
@@ -165466,6 +165883,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Storage unavailable, try again"
           }
         },
         "security": [
@@ -165548,6 +165975,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Storage unavailable, try again"
           }
         },
         "security": [
@@ -165635,6 +166072,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Storage unavailable, try again"
           }
         },
         "security": [
@@ -165742,6 +166189,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Storage unavailable, try again"
           }
         },
         "security": [
@@ -166529,6 +166986,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Storage unavailable, try again"
           }
         },
         "security": [
@@ -166604,6 +167071,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Storage unavailable, try again"
           }
         },
         "security": [
@@ -166686,6 +167163,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Storage unavailable, try again"
           }
         },
         "security": [
@@ -166773,6 +167260,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Storage unavailable, try again"
           }
         },
         "security": [
@@ -166880,6 +167377,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Storage unavailable, try again"
           }
         },
         "security": [
@@ -167322,6 +167829,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Storage unavailable, try again"
           }
         },
         "security": [
@@ -167419,6 +167936,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Storage unavailable, try again"
           }
         },
         "security": [
@@ -167633,6 +168160,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Storage unavailable, try again"
           }
         },
         "security": [
@@ -167846,6 +168383,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Storage unavailable, try again"
           }
         },
         "security": [
@@ -167942,6 +168489,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Storage unavailable, try again"
           }
         },
         "security": [
@@ -168012,6 +168569,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Storage unavailable, try again"
           }
         },
         "security": [
@@ -168091,6 +168658,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Storage unavailable, try again"
           }
         },
         "security": [
@@ -168162,6 +168739,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Storage unavailable, try again"
           }
         },
         "security": [
@@ -168262,6 +168849,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Storage unavailable, try again"
           }
         },
         "security": [
@@ -168482,6 +169079,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Storage unavailable, try again"
           }
         },
         "security": [
@@ -168578,6 +169185,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Storage unavailable, try again"
           }
         },
         "security": [
@@ -168693,6 +169310,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Storage unavailable, try again"
           }
         },
         "security": [
@@ -168762,6 +169389,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Storage unavailable, try again"
           }
         },
         "security": [
@@ -168942,6 +169579,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Storage unavailable, try again"
           }
         },
         "security": [
@@ -169059,6 +169706,9 @@
           },
           "500": {
             "description": "Internal server error"
+          },
+          "503": {
+            "description": "Storage unavailable, try again"
           }
         },
         "security": [
@@ -169121,6 +169771,9 @@
           },
           "500": {
             "description": "Internal server error"
+          },
+          "503": {
+            "description": "Storage unavailable, try again"
           }
         },
         "security": [
@@ -169214,6 +169867,9 @@
           },
           "500": {
             "description": "Internal server error"
+          },
+          "503": {
+            "description": "Storage unavailable, try again"
           }
         },
         "security": [
@@ -169299,6 +169955,9 @@
           },
           "500": {
             "description": "Internal server error"
+          },
+          "503": {
+            "description": "Storage unavailable, try again"
           }
         },
         "security": [
@@ -169512,6 +170171,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Storage unavailable, try again"
           }
         },
         "security": [
@@ -169764,6 +170433,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Storage unavailable, try again"
           }
         },
         "security": [
@@ -169975,6 +170654,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Storage unavailable, try again"
           }
         },
         "security": [
@@ -170160,6 +170849,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Storage unavailable, try again"
           }
         },
         "security": [
@@ -170249,6 +170948,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Storage unavailable, try again"
           }
         },
         "security": [
@@ -170346,6 +171055,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Storage unavailable, try again"
           }
         },
         "security": [
@@ -170428,6 +171147,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Ingest is saturated or the telemetry store is unavailable; send the batch again"
           }
         },
         "security": [
@@ -170510,6 +171239,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Ingest is saturated or the telemetry store is unavailable; send the batch again"
           }
         },
         "security": [
@@ -170592,6 +171331,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Ingest is saturated or the telemetry store is unavailable; send the batch again"
           }
         },
         "security": [
@@ -170715,6 +171464,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Ingest is saturated or the telemetry store is unavailable; send the batch again"
           }
         },
         "security": [
@@ -170838,6 +171597,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Ingest is saturated or the telemetry store is unavailable; send the batch again"
           }
         },
         "security": [
@@ -170961,6 +171730,16 @@
               }
             },
             "description": "Internal server error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Ingest is saturated or the telemetry store is unavailable; send the batch again"
           }
         },
         "security": [
@@ -173644,10 +174423,10 @@
             "description": "Invalid input, including an invalid managed service or variable; nothing was created"
           },
           "403": {
-            "description": "Insufficient permissions: `projects:create`, plus `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; `git_repositories:read` and a git connection you connected or one shared with the team (`code: connection_not_shared` otherwise); or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045); or the project now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been created"
+            "description": "Insufficient permissions: `projects:create`, plus `deployment_tokens:write` and every permission given for `deployment_api_access`, `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; `git_repositories:read` and a git connection you connected or one shared with the team (`code: connection_not_shared` otherwise); or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045); or the project now waits for a second person's approval (`error_code` `APPROVAL_REQUIRED`, with `approval_request_id`) and has not been created"
           },
           "409": {
-            "description": "Expected project slug, or a managed service name, is already in use, or approvals were turned on after the request was checked (`error_code` `APPROVAL_NOW_REQUIRED`: send it again to have it approved); no project was created"
+            "description": "Expected project slug, or the name of a managed service or of its container, is already in use, or approvals were turned on after the request was checked (`error_code` `APPROVAL_NOW_REQUIRED`: send it again to have it approved); no project was created"
           },
           "422": {
             "content": {
@@ -173660,7 +174439,7 @@
             "description": "A plugin does not allow projects from this source, or the image of a service it asks for; nothing was created"
           },
           "428": {
-            "description": "The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"
+            "description": "The reserved slug, or giving the project's apps access to the Temps API, requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"
           },
           "500": {
             "description": "Internal server error. A failure after the project was inserted removes it and every service the request created; the detail says if anything could not be removed"
@@ -173840,7 +174619,7 @@
             "description": "A plugin does not allow projects from this source, or the image of a service it asks for; nothing was created"
           },
           "428": {
-            "description": "The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"
+            "description": "The reserved slug, or giving the project's apps access to the Temps API, requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"
           },
           "500": {
             "description": "Internal server error"
@@ -186180,6 +186959,121 @@
         ]
       }
     },
+    "/projects/{project_id}/deployment-access": {
+      "get": {
+        "operationId": "get_deployment_api_access",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeploymentApiAccessResponse"
+                }
+              }
+            },
+            "description": "The project's choice, the default it was created with, or full access when neither is stored"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "Project not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "What the project's deployments may do in the Temps API",
+        "tags": [
+          "Deployment Tokens"
+        ]
+      },
+      "put": {
+        "description": "Applies at once to the token running deployments hold, and to the next\ndeploys. With `none`, deploys stop injecting `TEMPS_API_TOKEN`, and the\ntoken already handed out can only send telemetry. A token that was\ndeactivated or has expired stays that way. The caller must hold every\npermission the choice gives.",
+        "operationId": "set_deployment_api_access",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetDeploymentApiAccessRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeploymentApiAccessResponse"
+                }
+              }
+            },
+            "description": "The choice was stored and applied"
+          },
+          "400": {
+            "description": "No feature chosen, or features listed with another mode"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions, or the choice gives more than the caller holds"
+          },
+          "404": {
+            "description": "Project not found"
+          },
+          "428": {
+            "description": "This installation asks for the second factor before deployments are given access; nothing was changed"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Choose what the project's deployments may do in the Temps API",
+        "tags": [
+          "Deployment Tokens"
+        ]
+      }
+    },
     "/projects/{project_id}/deployment-config": {
       "patch": {
         "operationId": "update_project_deployment_config",
@@ -186359,7 +187253,7 @@
             "description": "The project, or the requested environment or deployment in it, was not found"
           },
           "409": {
-            "description": "Token with this name already exists"
+            "description": "Token with this name already exists, or the encryption key this installation runs with does not fit its stored values; nothing was created"
           },
           "428": {
             "description": "This installation asks for the second factor before a token is created; nothing was created"
@@ -186611,6 +187505,9 @@
           },
           "404": {
             "description": "Deployment token not found"
+          },
+          "409": {
+            "description": "The encryption key this installation runs with does not fit its stored values; the token was not changed"
           },
           "500": {
             "description": "Internal server error"
@@ -215989,6 +216886,9 @@
           },
           "403": {
             "description": "Project and telemetry permissions required"
+          },
+          "503": {
+            "description": "The store of spans, metrics and logs cannot be read right now"
           }
         },
         "tags": [
@@ -221818,11 +222718,14 @@
           "401": {
             "description": "Unauthorized"
           },
+          "403": {
+            "description": "Insufficient permissions, or the new default for deployments' API access gives more than the caller holds; nothing was saved"
+          },
           "409": {
             "description": "`expected_revision` is stale (the settings changed since they were read), the settings kept changing while a save without one was applied, the public ingress hostname is in use, or the save changes the external URL and approvals were turned on after it was checked (`APPROVAL_NOW_REQUIRED`); nothing was saved"
           },
           "428": {
-            "description": "Loosening a sign-in rule needs the second factor on this installation; nothing was saved"
+            "description": "Loosening a sign-in rule, or giving the deployments of new projects more API access, needs the second factor on this installation; nothing was saved"
           },
           "500": {
             "description": "Internal server error"
@@ -229286,7 +230189,7 @@
             "description": "Template or project not found"
           },
           "409": {
-            "description": "The idempotency key was used for a different request"
+            "description": "The idempotency key was used for a different request, or the name of a database to create, or its container, belongs to another service; nothing was created"
           },
           "422": {
             "content": {

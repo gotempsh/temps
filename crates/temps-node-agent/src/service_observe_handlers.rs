@@ -73,8 +73,10 @@ fn is_not_found(error: &bollard::errors::Error) -> bool {
 }
 
 /// Lifecycle state of a service container: status, restarts, OOM kill, exit
-/// code and the limits applied. Never its environment or command, which hold
-/// the service's credentials. A missing container is `found: false`.
+/// code, the limits applied, and where PostgreSQL keeps its data (its data
+/// directory and the mounts). Never the rest of its environment or command,
+/// which hold the service's credentials. A missing container is
+/// `found: false`.
 #[utoipa::path(
     tag = "Services",
     get,

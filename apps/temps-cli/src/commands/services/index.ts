@@ -42,6 +42,7 @@ import {
 import type {
   CreatableServiceTypeRoute,
   ExternalServiceInfo,
+  RemovalWithKeptVolumes,
   ServiceClusterDnsStatus,
   ServiceTypeRoute,
   ServiceAlertRuleResponse,
@@ -473,7 +474,7 @@ export function registerServicesCommands(program: Command): void {
     .option('-s, --set <key=value>', 'Set a parameter (repeatable)', collectSet, [])
     .option(
       '-e, --env <KEY=VALUE>',
-      'Set a container environment override (repeatable, e.g. TZ=Europe/Madrid). Recreates the container; data is kept',
+      'Set a container environment override (repeatable, e.g. TZ=Europe/Madrid). Temps recreates a container on the control plane to apply it, and refuses when the new one would not see its data. It does not recreate one on a worker node',
       collectSet,
       [],
     )
@@ -1066,17 +1067,30 @@ async function removeService(options: RemoveOptions): Promise<void> {
     }
   }
 
-  await withSpinner('Removing service...', async () => {
-    const { error } = await deleteService({
+  const removal = await withSpinner('Removing service...', async () => {
+    const { data, error } = await deleteService({
       client,
       path: { id },
     })
     if (error) {
       throw new Error(getErrorMessage(error))
     }
+    return data
   })
 
   success('Service removed')
+  for (const line of keptVolumeLines(removal)) warning(line)
+}
+
+/**
+ * One line for each data volume of a cluster that its removal left on its host.
+ * Nothing in Temps lists them afterwards. An ordinary removal has no body.
+ */
+export function keptVolumeLines(removal: RemovalWithKeptVolumes | void | null): string[] {
+  return (removal?.kept_volumes ?? []).map((volume) => {
+    const place = volume.node_id == null ? 'the control plane' : `node ${volume.node_id}`
+    return sanitizeTerminalText(`Volume ${volume.volume_name} was left on ${place}. ${volume.reason}`)
+  })
 }
 
 async function startServiceAction(options: StartStopOptions): Promise<void> {
@@ -1137,7 +1151,11 @@ export function clusterDnsHint(status: ServiceClusterDnsStatus | undefined): str
   }
 }
 
-/** The fix line for a container without the cluster resolver, per server `action`. */
+/**
+ * The fix line for a container without the cluster resolver, per server
+ * `action`. With no action the server's reason says what to do: it sends none
+ * when a new container would not see the data, or when that was not checked.
+ */
 function clusterDnsFix(status: ServiceClusterDnsStatus): string[] {
   switch (status.action) {
     case 'stop_and_start_service':
@@ -1146,7 +1164,7 @@ function clusterDnsFix(status: ServiceClusterDnsStatus): string[] {
       ]
     case 'recreate_container':
       return [
-        'Fix: recreate the container. Restarting it (temps services stop, then start) keeps the old resolver. Mount the existing data volume in the new container to keep the data.',
+        'Fix: recreate the container, mounting its existing data volume at the same path, with the same PGDATA. Restarting it (temps services stop, then start) keeps the old resolver. Dump the database first.',
       ]
     case null:
     case undefined:

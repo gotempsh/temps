@@ -218,6 +218,10 @@ pub(super) async fn create_project(
                         },
                     ),
                 ];
+                details.push(ApprovalDetail::new(
+                    "Its apps' access to the Temps API",
+                    super::api_access::described(project.deployment_api_access.as_ref()),
+                ));
                 let variables = project
                     .environment_variables
                     .as_ref()
@@ -284,6 +288,10 @@ pub(super) async fn create_project_from_template(
                     ApprovalDetail::new("Name", request.project_name.as_str()),
                     ApprovalDetail::new("Template", request.template_slug.as_str()),
                 ];
+                details.push(ApprovalDetail::new(
+                    "Its apps' access to the Temps API",
+                    super::api_access::described(request.deployment_api_access.as_ref()),
+                ));
                 if let Some(image) = request.image.as_deref() {
                     details.push(ApprovalDetail::new("Image", image));
                 }

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::deployment_access_default::DefaultAccessChange;
 use crate::second_factor_rules::{
     audit_second_factor_rules, no_administrator_with_mfa, refuse_mfa_rule_by_someone_without_mfa,
     SecondFactorRules,
@@ -51,6 +52,7 @@ use temps_core::{
     problemdetails::Problem, AuditContext, AuditLogger, AuditOperation, ClickHouseCompression,
     ObservabilityRetentionSettings, PublicHostnameStrategy, RequestMetadata,
 };
+use temps_entities::project_deployment_api_access::DeploymentApiAccess;
 use tracing::{error, info, warn};
 use utoipa::{OpenApi, ToSchema};
 
@@ -893,6 +895,9 @@ pub struct AppSettingsResponse {
     /// one approved in the browser needs one too.
     pub require_mfa_for_all_users: bool,
 
+    /// What the deployments of a new project may do in the Temps API until
+    /// the project chooses for itself.
+    pub default_deployment_api_access: DeploymentApiAccess,
     /// How long a console session lasts after sign-in, in hours (1 to 2160,
     /// default 168). Applies to sessions issued after a change.
     pub session_lifetime_hours: u32,
@@ -1627,6 +1632,7 @@ impl From<AppSettings> for AppSettingsResponse {
             setup_complete: settings.setup_complete,
             require_mfa_for_admins: settings.require_mfa_for_admins,
             require_mfa_for_all_users: settings.require_mfa_for_all_users,
+            default_deployment_api_access: settings.default_deployment_api_access,
             session_lifetime_hours: settings.session_lifetime_hours,
             session_idle_minutes: settings.session_idle_minutes,
             require_mfa_for_sensitive_actions: settings.require_mfa_for_sensitive_actions,
@@ -4226,7 +4232,8 @@ fn take_expected_revision(body: &mut serde_json::Value) -> Result<Option<String>
         (status = 401, description = "Unauthorized"),
         (status = 400, description = "Bad request - invalid settings"),
         (status = 409, description = "`expected_revision` is stale (the settings changed since they were read), the settings kept changing while a save without one was applied, the public ingress hostname is in use, or the save changes the external URL and approvals were turned on after it was checked (`APPROVAL_NOW_REQUIRED`); nothing was saved"),
-        (status = 428, description = "Loosening a sign-in rule needs the second factor on this installation; nothing was saved"),
+        (status = 403, description = "Insufficient permissions, or the new default for deployments' API access gives more than the caller holds; nothing was saved"),
+        (status = 428, description = "Loosening a sign-in rule, or giving the deployments of new projects more API access, needs the second factor on this installation; nothing was saved"),
         (status = 500, description = "Internal server error")
     ),
     security(
@@ -4447,6 +4454,13 @@ async fn save_settings(
             temps_core::SensitiveAction::RelaxSignInRules,
         )
         .await?;
+    }
+
+    let default_access_change = DefaultAccessChange::between(&stored_settings, &settings);
+    if let Some(change) = default_access_change {
+        change
+            .authorize(app_state.sensitive_action_authorizer.as_ref(), auth)
+            .await?;
     }
 
     refuse_mfa_rule_by_someone_without_mfa(auth, &stored_settings, &settings)?;
@@ -4746,6 +4760,19 @@ async fn save_settings(
                 SecondFactorRules::from(saved.security),
             )
             .await;
+
+            if let Some(change) = default_access_change {
+                change
+                    .audit(
+                        app_state.audit_service.as_ref(),
+                        AuditContext {
+                            user_id: auth.user_id(),
+                            ip_address: Some(metadata.ip_address.clone()),
+                            user_agent: metadata.user_agent.clone(),
+                        },
+                    )
+                    .await;
+            }
 
             // ADR-042 §6.3: a change to either bulk-activation guard gets its
             // own record with both sides, because `SETTINGS_UPDATED` carries no
@@ -5448,7 +5475,7 @@ async fn get_public_ingress_status(
 mod self_update_host_policy_tests;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     mod enrollment_audit;
 
     use super::*;
@@ -6549,7 +6576,7 @@ mod tests {
         assert!(forged.extra.get("credential_verified").is_none());
     }
 
-    fn rotation_test_user(mfa_enabled: bool) -> temps_entities::users::Model {
+    pub(crate) fn rotation_test_user(mfa_enabled: bool) -> temps_entities::users::Model {
         let now = chrono::Utc::now();
         temps_entities::users::Model {
             id: 71,
@@ -6575,7 +6602,7 @@ mod tests {
 
     // ── ADR-042 §6.3 review, Finding 2: the bulk-activation money guard ──
 
-    pub(super) fn guard_principal(role: temps_auth::Role) -> temps_auth::AuthContext {
+    pub(crate) fn guard_principal(role: temps_auth::Role) -> temps_auth::AuthContext {
         temps_auth::AuthContext::new_session(rotation_test_user(false), role)
     }
 
@@ -8709,7 +8736,7 @@ mod tests {
         ))
     }
 
-    pub(super) fn settings_test_state(
+    pub(crate) fn settings_test_state(
         db: Arc<sea_orm::DatabaseConnection>,
         audit: Arc<dyn AuditLogger>,
     ) -> Arc<SettingsState> {
@@ -8744,7 +8771,7 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct IdentityAudit(std::sync::Mutex<Vec<(String, String)>>);
+    pub(crate) struct IdentityAudit(pub(crate) std::sync::Mutex<Vec<(String, String)>>);
 
     #[temps_core::async_trait::async_trait]
     impl AuditLogger for IdentityAudit {

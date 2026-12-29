@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 use temps_core::docker_socket_grant::DockerSocketCapability;
 use temps_core::UtcDateTime;
 use temps_entities::deployment_config::DeploymentConfig;
+use temps_entities::project_deployment_api_access::{
+    DeploymentApiAccess, SetDeploymentApiAccessRequest,
+};
 use temps_entities::source_type::SourceType;
 use temps_presets::templates::{EnvVarTemplate, ServiceTemplateInstance, TemplateService};
 use utoipa::ToSchema;
@@ -247,6 +250,9 @@ pub struct CloudflareProjectCapability {
     pub bunny_configured: bool,
     pub bunny_default_enabled: bool,
     pub bunny_reason: Option<String>,
+    /// What a new project's apps may do in the Temps API when the creation
+    /// does not say.
+    pub default_deployment_api_access: DeploymentApiAccess,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -255,6 +261,12 @@ pub struct CreateProjectRequest {
     pub cloudflare_enabled: Option<bool>,
     /// Choose a delivery provider for this project. `none` disables the global default.
     pub delivery_provider: Option<String>,
+    /// What the project's apps may do in the Temps API with the
+    /// `TEMPS_API_TOKEN` deploys give them. Leave it out for the instance's
+    /// default for new projects, which is full access unless changed. Giving any
+    /// needs `deployment_tokens:write` and every permission given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_api_access: Option<SetDeploymentApiAccessRequest>,
     pub name: String,
     /// Optimistically reserved slug used by template creation to ensure the
     /// persisted project receives the URL shown during configuration.
@@ -1571,7 +1583,8 @@ impl From<ProjectError> for Problem {
                     .with_detail(err.to_string())
             }
 
-            err @ ProjectError::ManagedServiceNameTaken { .. } => {
+            err @ (ProjectError::ManagedServiceNameTaken { .. }
+            | ProjectError::ManagedServiceContainerNameTaken { .. }) => {
                 problemdetails::new(StatusCode::CONFLICT)
                     .with_title("Managed Service Name Taken")
                     .with_detail(err.to_string())

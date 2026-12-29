@@ -146,6 +146,7 @@ impl ProjectService {
             setup_path,
             bunny_configured: bunny_profile.is_some(),
             bunny_default_enabled: defaults.bunny_new_projects,
+            default_deployment_api_access: defaults.default_deployment_api_access,
             bunny_reason: bunny_profile
                 .is_none()
                 .then(|| "Create a Bunny delivery profile with an active Pull Zone".into()),

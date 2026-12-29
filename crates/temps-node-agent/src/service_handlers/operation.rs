@@ -331,6 +331,16 @@ mod tests {
         denied: bool,
         operation: Value,
     ) -> (StatusCode, Value, Vec<(String, Value)>) {
+        ask_in(NAME, labels, denied, operation).await
+    }
+
+    /// [`ask`], naming `container`.
+    async fn ask_in(
+        container: &str,
+        labels: HashMap<String, String>,
+        denied: bool,
+        operation: Value,
+    ) -> (StatusCode, Value, Vec<(String, Value)>) {
         let daemon = Arc::new(StubDaemon {
             labels,
             execs: Mutex::default(),
@@ -347,10 +357,29 @@ mod tests {
             bollard::API_DEFAULT_VERSION,
         )
         .unwrap();
-        let (status, body) = call(app(docker, denied), NAME, operation).await;
+        let (status, body) = call(app(docker, denied), container, operation).await;
         server.abort();
         let execs = daemon.execs.lock().unwrap().clone();
         (status, body, execs)
+    }
+
+    /// The control plane names a cluster's monitor by Docker's ID of it. A drop
+    /// that arrives after the monitor was rebuilt under its name runs nowhere;
+    /// one that names the container that is there runs in it.
+    #[tokio::test]
+    async fn an_operation_for_a_container_that_is_gone_never_runs_in_its_successor() {
+        for denied in [false, true] {
+            let labels = || service_labels(NAME);
+            let gone = "b2".repeat(32);
+            let (status, body, execs) = ask_in(&gone, labels(), denied, drop_node()).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+            assert!(!body["error"].as_str().unwrap_or_default().is_empty());
+            assert!(execs.is_empty(), "{execs:?}");
+
+            let (_, _, execs) = ask_in(&canonical_id(), labels(), denied, drop_node()).await;
+            assert_eq!(execs.len(), 1, "{execs:?}");
+            assert_eq!(execs[0].0, canonical_id());
+        }
     }
 
     fn drop_node() -> Value {

@@ -166,7 +166,7 @@ pub fn managed_environment_variables(preset: Preset) -> Vec<ManagedEnvironmentVa
             ErrorTracking,
             true,
             true,
-            "Deployment token used by Sentry-compatible build plugins.",
+            "Deployment token used by Sentry-compatible build plugins, if the project lets it upload source maps.",
         ),
         variable(
             "SENTRY_ORG",
@@ -194,7 +194,7 @@ pub fn managed_environment_variables(preset: Preset) -> Vec<ManagedEnvironmentVa
             Temps,
             true,
             false,
-            "Deployment-scoped token for authenticated Temps APIs.",
+            "Deployment-scoped token for the Temps APIs the project allows its apps to use.",
         ),
         variable(
             "CRON_SECRET",

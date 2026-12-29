@@ -28,7 +28,7 @@ use temps_core::RequestMetadata;
 
 use crate::services::github::GithubAppServiceError;
 use octocrab::models::webhook_events::payload::InstallationRepositoriesWebhookEventAction;
-use octocrab::models::webhook_events::{EventInstallation, WebhookEvent, WebhookEventPayload};
+use octocrab::models::webhook_events::{WebhookEvent, WebhookEventPayload};
 
 /// Browser-driven GitHub App callbacks. GitHub redirects the operator's own
 /// browser to these, so they stay on the session-bearing console surface.
@@ -480,19 +480,17 @@ async fn github_webhook_events(
         }
     };
 
-    let installation_id = match &webhook_event.installation {
-        Some(EventInstallation::Full(installation)) => Some(installation.id.into_inner()),
-        Some(EventInstallation::Minimal(installation)) => Some(installation.id.into_inner()),
-        None => None,
-    }
-    .map(i32::try_from)
-    .transpose()
-    .map_err(|_| {
-        problem_new(StatusCode::BAD_REQUEST)
-            .with_title("Invalid Webhook Installation")
-            .with_detail("GitHub installation ID is out of range")
-    })?
-    .unwrap_or(0);
+    let installation_id = webhook_event
+        .installation
+        .as_ref()
+        .map(|installation| i32::try_from(installation.id().into_inner()))
+        .transpose()
+        .map_err(|_| {
+            problem_new(StatusCode::BAD_REQUEST)
+                .with_title("Invalid Webhook Installation")
+                .with_detail("GitHub installation ID is out of range")
+        })?
+        .unwrap_or(0);
 
     let mut sender = None;
     if installation_id != 0 {

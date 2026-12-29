@@ -13,6 +13,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub(crate) const OPERATION: &str = "/agent/services/operation";
 pub(crate) const EXEC: &str = "/agent/services/exec";
+/// The look-up of a cluster monitor's container, before a drop goes to it by the
+/// ID in the answer. Answered, and left out of what the worker was asked, unless
+/// a test looks up containers itself.
+pub(crate) const MONITOR_LOOK_UP: &str = "/agent/services/cluster-member-0/status";
+pub(crate) const MONITOR_ID: &str = "m0n1t0r";
 /// An agent that has no operation route.
 pub(crate) const NO_ROUTE: (&str, &str) = ("405 Method Not Allowed", "");
 /// An agent whose host policy denies the operation.
@@ -113,7 +118,7 @@ impl TestWorker {
                 if path == OPERATION {
                     let request =
                         temps_core::sealed_request::open_request(&private_key, &path, &body)
-                            .unwrap();
+                            .expect("an operation is sealed for this worker");
                     let request: serde_json::Value = serde_json::from_slice(&request).unwrap();
                     let text = |value: &serde_json::Value| value.as_str().unwrap().to_string();
                     named.lock().unwrap().push((
@@ -126,10 +131,17 @@ impl TestWorker {
                         "200 OK",
                         r#"{"success":true,"data":{"exit_code":0,"stdout":"temps-fence:2:0/3000060","stderr":""},"error":null}"#,
                     )
+                } else if path == MONITOR_LOOK_UP {
+                    (
+                        "200 OK",
+                        r#"{"success":true,"data":{"container_name":"cluster-member-0","container_id":"m0n1t0r","running":true,"health":null},"error":null}"#,
+                    )
                 } else {
                     answer(&path)
                 };
-                paths.lock().unwrap().push(path);
+                if path != MONITOR_LOOK_UP {
+                    paths.lock().unwrap().push(path);
+                }
                 if (status, body) == HANGS_UP {
                     continue;
                 }

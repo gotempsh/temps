@@ -53,6 +53,10 @@ use crate::repository::{
 use crate::routes::{CreateGroupRouteRequest, GroupRouteService};
 use crate::service::{CreateProjectGroupRequest, ProjectGroupService};
 
+mod database_names;
+
+use database_names::new_database_name;
+
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
@@ -126,6 +130,13 @@ pub enum InstantiationError {
         "A managed database named '{name}' already exists; choose another name or link it instead"
     )]
     DatabaseNameTaken { name: String },
+
+    /// Not a database yet, so there is nothing to link.
+    #[error(
+        "A restore is creating a managed database named '{name}'; wait for it to finish or \
+         choose another name"
+    )]
+    DatabaseBeingRestored { name: String },
 
     #[error(
         "Service '{service}' of instantiation {instantiation_id} was created as project \
@@ -1503,6 +1514,16 @@ pub struct RequestOrigin {
     pub instantiation_id: Option<i32>,
 }
 
+fn managed_service_type(
+    database_type: &str,
+) -> Result<temps_providers::externalsvc::ServiceType, InstantiationError> {
+    temps_providers::externalsvc::ServiceType::from_str(database_type).map_err(|error| {
+        InstantiationError::Validation {
+            message: error.to_string(),
+        }
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 impl InstantiationEngine {
     pub fn new(
@@ -2054,6 +2075,9 @@ impl InstantiationEngine {
         if let PlannedTarget::NewProject { slug: planned, .. } = &mut plan.target {
             planned.clone_from(&slug);
         }
+        // The databases are named after the slug, which may be another one than
+        // when the request was checked.
+        self.check_database_names(plan).await?;
         let group = self
             .groups
             .create_group(CreateProjectGroupRequest {
@@ -2324,7 +2348,7 @@ impl InstantiationEngine {
                         "{}/{}@{}",
                         target.repo_owner, target.repo_name, target.branch
                     );
-                    let group_slug = self.group_slug(plan).await.unwrap_or_default();
+                    let group_slug = self.audited_group_slug(plan).await;
                     self.audit(
                         "PROJECT_GROUP_REPOSITORY_SET",
                         auth.user_id(),
@@ -2349,7 +2373,7 @@ impl InstantiationEngine {
         model: &template_instantiations::Model,
         auth: &AuthContext,
     ) -> Result<(), InstantiationError> {
-        let group_slug = self.group_slug(plan).await;
+        let group_slug = self.group_slug(plan).await?;
         let Some(database) = plan
             .databases
             .iter_mut()
@@ -2365,16 +2389,12 @@ impl InstantiationEngine {
         let DatabaseChoice::Create { name } = &database.choice else {
             return Ok(());
         };
-        let service_type = temps_providers::externalsvc::ServiceType::from_str(database_type)
-            .map_err(|error| InstantiationError::Validation {
-                message: error.to_string(),
-            })?;
-        let name = name.clone().unwrap_or_else(|| {
-            format!(
-                "{}-{database_type}",
-                group_slug.unwrap_or_else(|| plan.template.slug.clone())
-            )
-        });
+        let service_type = managed_service_type(database_type)?;
+        let name = new_database_name(
+            name.as_deref(),
+            database_type,
+            group_slug.as_deref().unwrap_or(&plan.template.slug),
+        );
         // Resume after a crash between creating the database and recording
         // it: one with this name, of this type, made since this began by the
         // same user is ours.
@@ -2413,18 +2433,37 @@ impl InstantiationEngine {
         Ok(())
     }
 
-    async fn group_slug(&self, plan: &InstantiationPlan) -> Option<String> {
-        match &plan.target {
-            PlannedTarget::NewProject { slug, .. } => Some(slug.clone()),
-            _ => match plan.group_id {
-                Some(group_id) => self
-                    .groups
-                    .get_group(group_id)
-                    .await
-                    .ok()
-                    .map(|group| group.group.slug),
-                None => None,
-            },
+    /// The slug of the project `plan` goes into, `None` if it goes into none.
+    /// A database without a chosen name is named after it, so a project that
+    /// cannot be read is an error: another name would be checked and created.
+    async fn group_slug(
+        &self,
+        plan: &InstantiationPlan,
+    ) -> Result<Option<String>, InstantiationError> {
+        match (&plan.target, plan.group_id) {
+            (PlannedTarget::NewProject { slug, .. }, _) => Ok(Some(slug.clone())),
+            (_, Some(group_id)) => {
+                let group = self.groups.get_group(group_id).await?;
+                Ok(Some(group.group.slug))
+            }
+            (_, None) => Ok(None),
+        }
+    }
+
+    /// [`Self::group_slug`] for the audit record of a step that is done, which
+    /// a failed lookup must not fail.
+    async fn audited_group_slug(&self, plan: &InstantiationPlan) -> String {
+        match self.group_slug(plan).await {
+            Ok(slug) => slug.unwrap_or_default(),
+            Err(error) => {
+                warn!(
+                    group_id = ?plan.group_id,
+                    template = %plan.template.slug,
+                    %error,
+                    "Recording a project's change without its slug"
+                );
+                String::new()
+            }
         }
     }
 
@@ -2660,6 +2699,7 @@ impl InstantiationEngine {
                     deploy_mode,
                     cloudflare_enabled: None,
                     delivery_provider: None,
+                    deployment_api_access: None,
                 },
                 &caller,
             )
@@ -2708,7 +2748,7 @@ impl InstantiationEngine {
                 )
                 .await?;
         }
-        let group_slug = self.group_slug(plan).await.unwrap_or_default();
+        let group_slug = self.audited_group_slug(plan).await;
         self.audit(
             "PROJECT_GROUP_PROJECT_ADDED",
             auth.user_id(),
@@ -2739,7 +2779,7 @@ impl InstantiationEngine {
             .filter(|variable| variable.environment_slug.is_none())
             .map(|variable| variable.key)
             .collect();
-        let group_slug = self.group_slug(plan).await.unwrap_or_default();
+        let group_slug = self.audited_group_slug(plan).await;
         for variable in &secrets.shared {
             // A project's own value wins over the template's.
             if existing.contains(&variable.name) {
@@ -2796,7 +2836,7 @@ impl InstantiationEngine {
                     service: template_service.to_string(),
                 })
         };
-        let group_slug = self.group_slug(plan).await.unwrap_or_default();
+        let group_slug = self.audited_group_slug(plan).await;
         for route in &plan.template.routes {
             let source = project_of(&route.source)?;
             let target = project_of(&route.target)?;
@@ -3131,7 +3171,7 @@ routes:
         yaml_serde::from_str(APP).expect("template")
     }
 
-    fn planned(template: &ProjectTemplate) -> Vec<PlannedService> {
+    pub(super) fn planned(template: &ProjectTemplate) -> Vec<PlannedService> {
         template
             .services
             .iter()
@@ -4217,7 +4257,7 @@ routes:
     /// Two source-built services and one pinned image. The git host is not
     /// GitHub, so creating the services never asks a public API for the
     /// repository's directories.
-    const STACK_APP: &str = r#"
+    pub(super) const STACK_APP: &str = r#"
 slug: stack-app
 name: Stack app
 version: 1.0.0
@@ -4257,7 +4297,7 @@ services:
 
     /// An engine over `conn` whose collaborators are real services on the
     /// test schema. `None` when no Docker client can be created.
-    fn test_engine(
+    pub(super) fn test_engine(
         conn: &Arc<DatabaseConnection>,
         project_service: Arc<temps_projects::ProjectService>,
         git: Arc<temps_git::GitProviderManager>,
@@ -4379,6 +4419,9 @@ services:
             let last = before.trim_end().lines().rev().nth(1).unwrap_or_default();
             assert_eq!(last.trim(), "state.engine.check_sources(&plan).await?;");
         }
+        // Only a template creates databases.
+        let template = handlers.split(stored).next().unwrap_or_default();
+        assert!(template.contains("check_database_names_or_replay(&state.engine,"));
     }
 
     async fn project_ids_and_types(
