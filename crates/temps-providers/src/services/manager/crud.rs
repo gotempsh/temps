@@ -3,6 +3,7 @@
 
 //! Create, read, list, update and delete of managed services.
 
+use super::deleted_members::LeftContainers;
 use super::persistence::PublishedHostPorts;
 use super::remote::expected_remote_container_name;
 use crate::externalsvc::postgres_cluster::DEFAULT_CLUSTER_IMAGE;
@@ -1512,8 +1513,10 @@ impl ExternalServiceManager {
         };
 
         // Delete from database first
-        self.db
-            .transaction::<_, (), ExternalServiceError>(|txn| {
+        let (deleted_members, unreachable) = (members.clone(), lost_nodes.clone());
+        let left_containers = self
+            .db
+            .transaction::<_, LeftContainers, ExternalServiceError>(|txn| {
                 Box::pin(async move {
                     // Restore admission holds this source row while it
                     // records its active run. Never cascade that reservation
@@ -1602,7 +1605,9 @@ impl ExternalServiceManager {
                         .exec(txn)
                         .await?;
 
-                    Ok(())
+                    // From here on only these records know the members'
+                    // containers.
+                    Self::record_deleted_members(txn, &deleted_members, &unreachable).await
                 })
             })
             .await
@@ -1663,6 +1668,7 @@ impl ExternalServiceManager {
                     service_id,
                     &members,
                     &lost_nodes,
+                    &left_containers,
                     &mut deletion,
                 )
                 .await;

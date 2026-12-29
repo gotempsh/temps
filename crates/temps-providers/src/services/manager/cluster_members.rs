@@ -1312,18 +1312,8 @@ impl ExternalServiceManager {
                     "Cluster member was deleted while its container was being created; \
                      removing the container and its volume"
                 );
-                let removed = self
-                    .discard_member_container(&plan, Some(&container_id))
+                self.discard_container_without_a_row(&plan, &container_id)
                     .await;
-                if let Some(removed) = removed {
-                    self.reserve_name_of_left_volume(
-                        plan.spec.node_id,
-                        &plan.container_name,
-                        false,
-                        &removed,
-                    )
-                    .await;
-                }
                 return;
             }
             Ok(_) => {}
@@ -1525,6 +1515,39 @@ impl ExternalServiceManager {
             );
         }
         self.fail_member(member_id, reason).await;
+    }
+
+    /// Remove container `container_id`, which provisioning created for a member
+    /// whose row was deleted meanwhile, recorded first: no row holds its name.
+    async fn discard_container_without_a_row(&self, plan: &AddMemberPlan, container_id: &str) {
+        let node_id = plan.spec.node_id;
+        let recorded = self
+            .record_container_without_a_row(node_id, &plan.container_name, container_id)
+            .await;
+        let record = match recorded {
+            Ok(record) => record,
+            // While the container exists its name is taken, and no new member can
+            // mount its volume. Removing it unrecorded could leave the volume
+            // under a free name.
+            Err(error) => {
+                error!(
+                    service_id = plan.service_id,
+                    ?node_id,
+                    container = %plan.container_name,
+                    %container_id,
+                    %error,
+                    "Could not record the container of a deleted cluster member, so it was not \
+                     removed: remove it and its data volume on that node by hand"
+                );
+                return;
+            }
+        };
+        let removed = self
+            .discard_member_container(plan, Some(container_id))
+            .await;
+        if let (Some(record), Some(removed)) = (&record, &removed) {
+            self.settle_left_container(record, false, removed).await;
+        }
     }
 
     /// Remove the container `container_id` (and its data volume) that

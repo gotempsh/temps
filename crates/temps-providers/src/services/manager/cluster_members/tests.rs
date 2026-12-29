@@ -226,10 +226,10 @@ async fn provisioning_a_deleted_member_creates_nothing() {
     );
 }
 
-/// The same on a worker that cannot remove the data volume: no row holds the
-/// name, so the volume is recorded before the name goes to another member.
-#[tokio::test]
-async fn a_volume_left_of_a_member_deleted_while_it_was_created_is_recorded() {
+/// Create member 3 on a worker that cannot remove its data volume, its row deleted
+/// meanwhile. The database can record the container if `recordable`. What the
+/// worker was asked for, and what the database was sent.
+async fn create_a_member_deleted_meanwhile(recordable: bool) -> (Vec<String>, Vec<String>) {
     use crate::services::test_worker::TestWorker;
     use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
 
@@ -256,24 +256,29 @@ async fn a_volume_left_of_a_member_deleted_while_it_was_created_is_recorded() {
         id: 5,
         node_id: 3,
         container_name: "postgres-orders-3".to_string(),
-        container_id: None,
+        container_id: Some("01d0".to_string()),
         service_id: None,
         attempts: 0,
         last_error: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };
+    let mock = MockDatabase::new(DatabaseBackend::Postgres)
+        // The step is claimed; the row is gone once the container runs; the
+        // record is updated.
+        .append_exec_results([wrote(1), wrote(0), wrote(1)])
+        .append_query_results([vec![worker.node.clone()]])
+        .append_query_results([vec![worker.settings.clone()]])
+        // The addresses in use on the node.
+        .append_query_results([none()]);
+    let mock = if recordable {
+        mock.append_query_results([vec![recorded]])
+    } else {
+        mock.append_query_errors((0..3).map(|_| sea_orm::DbErr::Custom("gone away".to_string())))
+    };
     let db = Arc::new(
-        MockDatabase::new(DatabaseBackend::Postgres)
-            // The step is claimed; the row is gone once the container runs.
-            .append_exec_results([wrote(1), wrote(0)])
-            .append_query_results([vec![worker.node.clone()]])
+        mock.append_query_results([vec![worker.node.clone()]])
             .append_query_results([vec![worker.settings.clone()]])
-            // The addresses in use on the node.
-            .append_query_results([none()])
-            .append_query_results([vec![worker.node.clone()]])
-            .append_query_results([vec![worker.settings.clone()]])
-            .append_query_results([vec![recorded]])
             .into_connection(),
     );
     let mut plan = local_member_plan("postgres-orders-3");
@@ -281,8 +286,22 @@ async fn a_volume_left_of_a_member_deleted_while_it_was_created_is_recorded() {
     let manager = Arc::new(mock_service_manager_with_db(db.clone()));
     manager.clone().complete_add_cluster_member(8, plan).await;
     drop(manager);
+    let sent = Arc::try_unwrap(db)
+        .expect("manager released the database")
+        .into_transaction_log()
+        .iter()
+        .flat_map(|transaction| transaction.statements())
+        .map(ToString::to_string)
+        .collect();
+    (worker.asked(), sent)
+}
 
-    let asked = worker.asked();
+/// The same on a worker: no row holds the container's name, so it is recorded
+/// before it is removed. The volume that is left keeps the record, and the name,
+/// until it is cleared.
+#[tokio::test]
+async fn a_volume_left_of_a_member_deleted_while_it_was_created_is_recorded() {
+    let (asked, sent) = create_a_member_deleted_meanwhile(true).await;
     assert_eq!(
         asked,
         [
@@ -290,16 +309,33 @@ async fn a_volume_left_of_a_member_deleted_while_it_was_created_is_recorded() {
             "/agent/services/postgres-orders-3/containers/01d0"
         ]
     );
-    let log = Arc::try_unwrap(db)
-        .expect("manager released the database")
-        .into_transaction_log();
-    let last = log.last().expect("statements").statements()[0].to_string();
+    let recorded = sent
+        .iter()
+        .position(|sql| sql.starts_with(r#"INSERT INTO "orphaned_service_containers""#))
+        .expect("a record");
+    assert!(sent[recorded].contains("'postgres-orders-3'"), "{sent:?}");
+    assert!(sent[recorded].contains("'01d0'"), "{sent:?}");
+    let last = sent.last().expect("statements");
     assert!(
-        last.starts_with(r#"INSERT INTO "orphaned_service_containers""#),
-        "{log:?}"
+        last.starts_with(r#"UPDATE "orphaned_service_containers""#),
+        "{sent:?}"
     );
-    let gone = temps_service_protocol::removal::GONE_CONTAINER_ID;
-    assert!(last.contains("'postgres-orders-3'") && last.contains(gone));
+    assert!(
+        last.contains(temps_service_protocol::removal::GONE_CONTAINER_ID),
+        "{sent:?}"
+    );
+}
+
+/// While its container cannot be recorded it is left: it keeps the name from
+/// another member, which would mount its volume.
+#[tokio::test]
+async fn a_container_without_a_row_stays_until_it_is_recorded() {
+    let (asked, sent) = create_a_member_deleted_meanwhile(false).await;
+    assert_eq!(asked, ["/agent/services"]);
+    let tries = sent
+        .iter()
+        .filter(|sql| sql.starts_with(r#"INSERT INTO "orphaned_service_containers""#));
+    assert_eq!(tries.count(), 3, "{sent:?}");
 }
 
 /// #1385: a container that provisioning created after its member was

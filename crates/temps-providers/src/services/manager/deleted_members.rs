@@ -4,29 +4,71 @@
 //! Removing the containers of cluster members whose rows are deleted already.
 //!
 //! No row holds such a member's name any more. A data volume that is left would
-//! be mounted by the next member that gets the name, so the volume is recorded,
-//! which reserves the name until `pending_removals` has cleared it.
+//! be mounted by the next member that gets the name. So the container is
+//! recorded first, when its cluster is deleted in the transaction that deletes
+//! the rows. The record reserves the name, and goes only once the container and
+//! its volume are gone. Whatever stops the removal before that, a failed
+//! database write or a restart of this server included, leaves the rest of the
+//! work on record for `pending_removals`.
 
 use std::collections::HashMap;
 
-use temps_entities::service_members;
+use temps_core::retry::RetryConfig;
+use temps_entities::{orphaned_service_containers, service_members};
 use temps_service_protocol::removal::GONE_CONTAINER_ID;
 use tracing::{debug, error, warn};
 
-use super::member_container::RemovedContainer;
+use super::member_container::{known, RemovedContainer};
 use super::node_loss::{LostNode, OrphanedServiceContainer};
 use crate::services::cluster_state::is_role_monitor;
-use crate::services::{ExternalServiceManager, ServiceDeletion};
+use crate::services::{ExternalServiceError, ExternalServiceManager, ServiceDeletion};
+
+/// The record of each deleted member's container, by member ID.
+pub(super) type LeftContainers = HashMap<i32, orphaned_service_containers::Model>;
 
 impl ExternalServiceManager {
+    /// Record the containers of `members`, whose rows `conn` deletes in the same
+    /// transaction. One on a node in `lost_nodes` is only reported, as left
+    /// there, and one on this host has no record.
+    ///
+    /// The record never leads to a removal by name: a member whose container ID
+    /// is not known gets [`GONE_CONTAINER_ID`], which stands for its volume alone.
+    pub(super) async fn record_deleted_members<C: sea_orm::ConnectionTrait>(
+        conn: &C,
+        members: &[service_members::Model],
+        lost_nodes: &HashMap<i32, LostNode>,
+    ) -> Result<LeftContainers, ExternalServiceError> {
+        let mut records = LeftContainers::new();
+        for member in members {
+            if member
+                .node_id
+                .is_some_and(|id| lost_nodes.contains_key(&id))
+            {
+                continue;
+            }
+            let record = Self::record_left_container(
+                conn,
+                member.node_id,
+                &member.container_name,
+                Some(known(member.container_id.as_deref()).unwrap_or(GONE_CONTAINER_ID)),
+                None,
+            )
+            .await?;
+            records.extend(record.map(|record| (member.id, record)));
+        }
+        Ok(records)
+    }
+
     /// Remove the containers of `members`, all that were in deleted cluster
-    /// `service_id`. One on a node in `lost_nodes` is added to `deletion` as left
-    /// there. Best effort: what could not be removed, each with the reason.
+    /// `service_id`, each recorded in `records`. One on a node in `lost_nodes` is
+    /// added to `deletion` as left there. Best effort: what could not be removed,
+    /// each with the reason.
     pub(super) async fn remove_containers_of_deleted_members(
         &self,
         service_id: i32,
         members: &[service_members::Model],
         lost_nodes: &HashMap<i32, LostNode>,
+        records: &LeftContainers,
         deletion: &mut ServiceDeletion,
     ) -> Vec<String> {
         let mut errors = Vec::new();
@@ -61,15 +103,9 @@ impl ExternalServiceManager {
                     member.container_id.as_deref(),
                 )
                 .await;
-            if let Ok(removed) = &removed {
+            if let (Ok(removed), Some(record)) = (&removed, records.get(&member.id)) {
                 let monitor = is_role_monitor(&member.role);
-                self.reserve_name_of_left_volume(
-                    member.node_id,
-                    &member.container_name,
-                    monitor,
-                    removed,
-                )
-                .await;
+                self.settle_left_container(record, monitor, removed).await;
             }
             match removed {
                 Ok(RemovedContainer::Gone { volumes_left: None }) => {}
@@ -112,42 +148,58 @@ impl ExternalServiceManager {
         errors
     }
 
-    /// Record the data volume that removing container `container_name` of a
-    /// deleted member on worker `node_id` left, or may have left.
-    ///
-    /// An agent too old to say is taken at its word for a `monitor`, whose name
-    /// is fixed: reserving it would refuse a new cluster of the same name on that
-    /// worker until the agent is updated. Nothing is recorded for this host.
-    pub(super) async fn reserve_name_of_left_volume(
+    /// Record container `container_id` of a member whose row turned out to be
+    /// deleted, before it is removed. Tried again for a moment: nothing else
+    /// knows of the container.
+    pub(super) async fn record_container_without_a_row(
         &self,
         node_id: Option<i32>,
         container_name: &str,
+        container_id: &str,
+    ) -> Result<Option<orphaned_service_containers::Model>, ExternalServiceError> {
+        RetryConfig::default()
+            .retry(|| {
+                Self::record_left_container(
+                    self.db.as_ref(),
+                    node_id,
+                    container_name,
+                    Some(container_id),
+                    None,
+                )
+            })
+            .await
+    }
+
+    /// Settle `record` of a deleted member's container by what its removal left:
+    /// it goes with the data volume, and otherwise stands for the volume alone. A
+    /// write that fails leaves the record as it is, which `pending_removals` then
+    /// settles.
+    ///
+    /// An agent too old to say is taken at its word for a `monitor`, whose name
+    /// is fixed: reserving it would refuse a new cluster of the same name on that
+    /// worker until the agent is updated.
+    pub(super) async fn settle_left_container(
+        &self,
+        record: &orphaned_service_containers::Model,
         monitor: bool,
         removed: &RemovedContainer,
     ) {
-        let may_be_left = match removed {
-            RemovedContainer::Gone { volumes_left } => volumes_left.is_some(),
-            RemovedContainer::VolumesNotReported => !monitor,
-            RemovedContainer::NoLocalDaemon => false,
+        let settled = match removed {
+            RemovedContainer::Gone { volumes_left: None } => self.close_record(record).await,
+            RemovedContainer::VolumesNotReported if monitor => self.close_record(record).await,
+            RemovedContainer::Gone {
+                volumes_left: Some(_),
+            }
+            | RemovedContainer::VolumesNotReported => self.record_container_gone(record).await,
+            RemovedContainer::NoLocalDaemon => Ok(()),
         };
-        if !may_be_left {
-            return;
-        }
-        let recorded = Self::record_left_container(
-            self.db.as_ref(),
-            node_id,
-            container_name,
-            Some(GONE_CONTAINER_ID),
-            None,
-        )
-        .await;
-        if let Err(error) = recorded {
-            error!(
-                ?node_id,
-                container = container_name,
+        if let Err(error) = settled {
+            warn!(
+                node_id = record.node_id,
+                container = %record.container_name,
                 %error,
-                "Failed to record the data volume that a deleted cluster member may have left: a \
-                 new member of that name on this node would mount it"
+                "Could not update the record of a deleted cluster member's container; its clean-up \
+                 is tried again later"
             );
         }
     }
@@ -159,9 +211,8 @@ mod tests {
     use crate::services::test_support::*;
     use crate::services::test_worker::{TestWorker, NO_ROUTE};
     use chrono::Utc;
-    use sea_orm::{DatabaseBackend, MockDatabase};
+    use sea_orm::{DatabaseBackend, EntityTrait, MockDatabase, MockExecResult};
     use std::sync::Arc;
-    use temps_entities::orphaned_service_containers;
 
     type Answer = (&'static str, &'static str);
 
@@ -195,44 +246,66 @@ mod tests {
         NO_ROUTE,
     ];
 
-    /// Remove the monitor and data member 1 of deleted cluster 7 from worker 3, which
-    /// gives `answers`: what could not be removed, and what was written.
-    async fn remove(answers: [Answer; 2]) -> (Vec<String>, Vec<String>) {
-        let worker =
-            TestWorker::answering(move |path| answers[usize::from(!path.contains("/containers/"))])
-                .await;
-        let member = |ordinal: i32, role: &str, name: &str| {
-            let mut member = service_member_model(100 + ordinal, ordinal, role);
-            member.service_id = 7;
-            member.node_id = Some(3);
-            member.container_name = name.to_string();
-            member.container_id = Some(format!("0{ordinal}d0"));
-            member
+    /// Member `ordinal` of cluster 7, `orders`, on worker 3.
+    fn member(ordinal: i32, role: &str) -> service_members::Model {
+        let mut member = service_member_model(100 + ordinal, ordinal, role);
+        member.node_id = Some(3);
+        member.container_name = match role {
+            "monitor" => "postgres-orders-monitor".to_string(),
+            _ => format!("postgres-orders-{ordinal}"),
         };
-        let members = [
-            member(0, "monitor", "postgres-orders-monitor"),
-            member(1, "replica", "postgres-orders-1"),
-        ];
-        let recorded = orphaned_service_containers::Model {
-            id: 5,
+        member.container_id = Some(format!("0{ordinal}d0"));
+        member
+    }
+
+    /// The record of `member`'s container.
+    fn record_of(member: &service_members::Model) -> orphaned_service_containers::Model {
+        orphaned_service_containers::Model {
+            id: member.id + 400,
             node_id: 3,
-            container_name: "postgres-orders-1".to_string(),
-            container_id: None,
+            container_name: member.container_name.clone(),
+            container_id: member.container_id.clone(),
             service_id: None,
             attempts: 0,
             last_error: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
-        };
+        }
+    }
+
+    /// What `db` was sent to write, once its manager is gone.
+    fn written(db: Arc<sea_orm::DatabaseConnection>) -> Vec<String> {
+        Arc::try_unwrap(db)
+            .expect("database released")
+            .into_transaction_log()
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .map(ToString::to_string)
+            .filter(|sql| !sql.starts_with("SELECT"))
+            .collect()
+    }
+
+    /// Remove the monitor (record 500) and data member 1 (record 501) of deleted
+    /// cluster 7 from worker 3, which gives `answers`: what could not be removed,
+    /// and what was written.
+    async fn remove(answers: [Answer; 2]) -> (Vec<String>, Vec<String>) {
+        let worker =
+            TestWorker::answering(move |path| answers[usize::from(!path.contains("/containers/"))])
+                .await;
+        let members = [member(0, "monitor"), member(1, "replica")];
+        let records = members
+            .iter()
+            .map(|member| (member.id, record_of(member)))
+            .collect();
         let mut mock = MockDatabase::new(DatabaseBackend::Postgres);
-        for data_member in [false, true] {
+        for _ in &members {
             mock = mock
                 .append_query_results([vec![worker.node.clone()]])
-                .append_query_results([vec![worker.settings.clone()]]);
-            // The answer to a record, where one is expected.
-            if answers == VOLUME_LEFT || (answers == OLDER_AGENT && data_member) {
-                mock = mock.append_query_results([vec![recorded.clone()]]);
-            }
+                .append_query_results([vec![worker.settings.clone()]])
+                .append_exec_results([MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }]);
         }
         let db = Arc::new(mock.into_connection());
         let manager = mock_service_manager_with_db(db.clone());
@@ -241,53 +314,43 @@ mod tests {
                 7,
                 &members,
                 &HashMap::new(),
+                &records,
                 &mut ServiceDeletion::default(),
             )
             .await;
         drop(manager);
-        let written = Arc::try_unwrap(db)
-            .expect("database released")
-            .into_transaction_log()
-            .iter()
-            .flat_map(|transaction| transaction.statements())
-            .map(ToString::to_string)
-            .filter(|sql| !sql.starts_with("SELECT"))
-            .collect();
-        (errors, written)
+        (errors, written(db))
     }
 
-    /// No row holds a deleted member's name. A volume that is left on its worker is
-    /// recorded, for no service, as one whose container is gone: the name is not
-    /// given to a new member before the volume is cleared. An older agent, which
-    /// cannot say, reserves a data member's name and not the monitor's fixed one.
+    /// The record of a container that is gone with its volume goes too. While a
+    /// volume is left it stays, for the volume alone, and keeps the name from a new
+    /// member. An older agent, which cannot say, reserves a data member's name and
+    /// not the monitor's fixed one.
     #[tokio::test]
     async fn a_deleted_clusters_left_volume_reserves_its_name() {
-        for (answers, names) in [
-            (REMOVED, &[][..]),
-            (
-                VOLUME_LEFT,
-                &["'postgres-orders-monitor'", "'postgres-orders-1'"][..],
-            ),
-            (OLDER_AGENT, &["'postgres-orders-1'"][..]),
+        const CLOSED: &str = "DELETE FROM";
+        const VOLUME_ONLY: &str = "UPDATE";
+        for (answers, expected) in [
+            (REMOVED, [CLOSED, CLOSED]),
+            (VOLUME_LEFT, [VOLUME_ONLY, VOLUME_ONLY]),
+            (OLDER_AGENT, [CLOSED, VOLUME_ONLY]),
         ] {
             let (errors, written) = remove(answers).await;
             assert!(errors.is_empty(), "{errors:?}");
-            assert_eq!(written.len(), names.len(), "{written:?}");
-            for (sql, name) in written.iter().zip(names) {
+            assert_eq!(written.len(), 2, "{written:?}");
+            for ((sql, expected), record) in written.iter().zip(expected).zip([500, 501]) {
                 assert!(
-                    sql.starts_with(r#"INSERT INTO "orphaned_service_containers""#),
+                    sql.starts_with(&format!(r#"{expected} "orphaned_service_containers""#)),
                     "{sql}"
                 );
-                let values = sql.split_once("VALUES").expect("values").1;
-                assert!(values.contains(name), "{sql}");
-                assert!(values.contains(GONE_CONTAINER_ID), "{sql}");
-                assert!(values.contains("NULL"), "for no service: {sql}");
+                assert!(sql.contains(&format!(r#""id" = {record}"#)), "{sql}");
+                assert_eq!(sql.contains(GONE_CONTAINER_ID), expected == VOLUME_ONLY);
             }
         }
     }
 
     /// A container that could not be removed is reported, as before, for every
-    /// member.
+    /// member, and its record stays for the next try.
     #[tokio::test]
     async fn a_deleted_clusters_container_that_stays_is_reported() {
         let (errors, written) = remove(BROKEN).await;
@@ -295,5 +358,203 @@ mod tests {
         assert!(errors[1].contains("postgres-orders-1"), "{errors:?}");
         assert!(errors[1].contains("the daemon is restarting"), "{errors:?}");
         assert!(written.is_empty(), "{written:?}");
+    }
+
+    /// A member whose container ID is not known is recorded for its volume alone,
+    /// so nothing is removed by name later. One on this host, and one on a lost
+    /// node, have no record.
+    #[tokio::test]
+    async fn a_deleted_clusters_record_never_asks_by_name() {
+        let known = member(1, "primary");
+        let mut unknown = member(2, "replica");
+        unknown.container_id = None;
+        let mut here = member(3, "replica");
+        here.node_id = None;
+        let mut lost = member(4, "replica");
+        lost.node_id = Some(4);
+        let lost_nodes = HashMap::from([(
+            4,
+            LostNode {
+                node_id: 4,
+                node_name: "worker-4".to_string(),
+            },
+        )]);
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![record_of(&known)], vec![record_of(&unknown)]])
+                .into_connection(),
+        );
+        let records = ExternalServiceManager::record_deleted_members(
+            db.as_ref(),
+            &[known, unknown, here, lost],
+            &lost_nodes,
+        )
+        .await
+        .expect("recorded");
+        let mut recorded: Vec<_> = records.into_keys().collect();
+        recorded.sort_unstable();
+        assert_eq!(recorded, [101, 102]);
+        let written = written(db);
+        assert_eq!(written.len(), 2, "{written:?}");
+        assert!(written[0].contains("'01d0'"), "{written:?}");
+        assert!(
+            written[1].contains("'postgres-orders-2'") && written[1].contains(GONE_CONTAINER_ID),
+            "{written:?}"
+        );
+    }
+
+    /// The whole deletion on a real database. The rows go only together with the
+    /// records, and before the worker is asked for anything. What it leaves keeps
+    /// its name until a later pass has cleared it.
+    #[tokio::test]
+    async fn a_deleted_clusters_rows_go_only_with_their_records() {
+        use crate::services::ClusterMemberRequest;
+        use sea_orm::{ActiveModelTrait, ConnectionTrait, IntoActiveModel, Set};
+        use temps_entities::{external_services, nodes, settings};
+
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping: Docker unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("test database setup failed: {error}"),
+        };
+        let db = test_db.db.clone();
+        let manager = mock_service_manager_with_db(db.clone());
+        // Removes the monitor, leaves the volume of member 1 and all of member 2.
+        let worker = TestWorker::answering(|path| {
+            if path.contains("postgres-orders-1/") {
+                VOLUME_LEFT[0]
+            } else if path.contains("postgres-orders-2/") {
+                BROKEN[0]
+            } else {
+                REMOVED[0]
+            }
+        })
+        .await;
+        db.execute_unprepared("DELETE FROM settings").await.unwrap();
+        settings::Entity::insert(worker.settings.clone().into_active_model().reset_all())
+            .exec(db.as_ref())
+            .await
+            .expect("settings");
+        nodes::Entity::insert(worker.node.clone().into_active_model().reset_all())
+            .exec(db.as_ref())
+            .await
+            .expect("the node");
+        let config = manager
+            .encryption_service
+            .encrypt_string(r#"{"database":"app","username":"app"}"#)
+            .expect("encrypted");
+        let service = external_services::ActiveModel {
+            name: Set("orders".to_string()),
+            service_type: Set("postgres".to_string()),
+            status: Set("running".to_string()),
+            topology: Set("cluster".to_string()),
+            config: Set(Some(config)),
+            ..Default::default()
+        };
+        let service = service.insert(db.as_ref()).await.expect("a service");
+        for mut member in [
+            member(0, "monitor"),
+            member(1, "primary"),
+            member(2, "replica"),
+        ] {
+            member.service_id = service.id;
+            let mut row = member.into_active_model().reset_all();
+            row.id = sea_orm::ActiveValue::NotSet;
+            row.insert(db.as_ref()).await.expect("a member");
+        }
+        let records = || async {
+            let mut records = orphaned_service_containers::Entity::find()
+                .all(db.as_ref())
+                .await
+                .expect("records");
+            records.sort_by(|a, b| a.container_name.cmp(&b.container_name));
+            records
+        };
+
+        // The records cannot be written: nothing is deleted, and nothing removed.
+        db.execute_unprepared(
+            "ALTER TABLE orphaned_service_containers ADD CONSTRAINT no_records CHECK (false)",
+        )
+        .await
+        .unwrap();
+        manager
+            .delete_service(service.id)
+            .await
+            .expect_err("no records");
+        assert!(worker.asked().is_empty(), "{:?}", worker.asked());
+        let members = service_members::Entity::find()
+            .all(db.as_ref())
+            .await
+            .expect("members");
+        assert_eq!(members.len(), 3);
+        db.execute_unprepared("ALTER TABLE orphaned_service_containers DROP CONSTRAINT no_records")
+            .await
+            .unwrap();
+
+        let error = manager
+            .delete_service(service.id)
+            .await
+            .expect_err("member 2 stays");
+        assert!(error.to_string().contains("postgres-orders-2"), "{error}");
+        let deleted = external_services::Entity::find_by_id(service.id)
+            .one(db.as_ref())
+            .await
+            .unwrap();
+        assert!(deleted.is_none(), "{deleted:?}");
+        let left = records().await;
+        let names: Vec<_> = left
+            .iter()
+            .map(|record| {
+                (
+                    record.container_name.as_str(),
+                    record.container_id.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("postgres-orders-1", Some(GONE_CONTAINER_ID)),
+                ("postgres-orders-2", Some("02d0")),
+            ]
+        );
+        let ordinals = || async {
+            let on_worker = |role: &str| ClusterMemberRequest {
+                role: role.to_string(),
+                node_id: Some(3),
+            };
+            ExternalServiceManager::new_cluster_ordinals(
+                db.as_ref(),
+                service.id + 1,
+                "orders",
+                &[on_worker("monitor"), on_worker("primary")],
+            )
+            .await
+            .expect("names")
+        };
+        assert_eq!(ordinals().await, [0, 3]);
+
+        // Later, with the worker's daemon up again.
+        let back = TestWorker::answering(|_| REMOVED[0]).await;
+        db.execute_unprepared("DELETE FROM settings").await.unwrap();
+        settings::Entity::insert(back.settings.clone().into_active_model().reset_all())
+            .exec(db.as_ref())
+            .await
+            .expect("settings");
+        let node = back.node.clone().into_active_model().reset_all();
+        node.update(db.as_ref()).await.expect("the node");
+        for record in &left {
+            manager
+                .remove_orphaned_container(record)
+                .await
+                .expect("removed");
+        }
+        assert!(records().await.is_empty());
+        assert_eq!(ordinals().await, [0, 1]);
     }
 }

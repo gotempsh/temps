@@ -180,46 +180,47 @@ impl ExternalServiceManager {
     /// Record that a member's container `container_name`, known as
     /// `container_id`, is left on worker `node_id`: see
     /// [`Self::delete_member_recording_its_container`]. `service_id` is the
-    /// cluster whose monitor may still list it, if any. A member on this host
-    /// gets no record.
+    /// cluster whose monitor may still list it, if any. The record as stored, or
+    /// `None` for a member on this host, which gets none.
     pub(super) async fn record_left_container<C: sea_orm::ConnectionTrait>(
         conn: &C,
         node_id: Option<i32>,
         container_name: &str,
         container_id: Option<&str>,
         service_id: Option<i32>,
-    ) -> Result<(), ExternalServiceError> {
+    ) -> Result<Option<orphaned_service_containers::Model>, ExternalServiceError> {
         let Some(node_id) = node_id else {
-            return Ok(());
+            return Ok(None);
         };
-        orphaned_service_containers::Entity::insert(orphaned_service_containers::ActiveModel {
-            node_id: Set(node_id),
-            container_name: Set(container_name.to_string()),
-            container_id: Set(container_id.map(str::to_string)),
-            service_id: Set(service_id),
-            attempts: Set(0),
-            last_error: Set(None),
-            created_at: Set(Utc::now()),
-            updated_at: Set(Utc::now()),
-            ..Default::default()
-        })
-        .on_conflict(
-            OnConflict::columns([
-                orphaned_service_containers::Column::NodeId,
-                orphaned_service_containers::Column::ContainerName,
-            ])
-            .update_columns([
-                orphaned_service_containers::Column::ContainerId,
-                orphaned_service_containers::Column::ServiceId,
-                orphaned_service_containers::Column::Attempts,
-                orphaned_service_containers::Column::LastError,
-                orphaned_service_containers::Column::UpdatedAt,
-            ])
-            .to_owned(),
-        )
-        .exec(conn)
-        .await?;
-        Ok(())
+        let record =
+            orphaned_service_containers::Entity::insert(orphaned_service_containers::ActiveModel {
+                node_id: Set(node_id),
+                container_name: Set(container_name.to_string()),
+                container_id: Set(container_id.map(str::to_string)),
+                service_id: Set(service_id),
+                attempts: Set(0),
+                last_error: Set(None),
+                created_at: Set(Utc::now()),
+                updated_at: Set(Utc::now()),
+                ..Default::default()
+            })
+            .on_conflict(
+                OnConflict::columns([
+                    orphaned_service_containers::Column::NodeId,
+                    orphaned_service_containers::Column::ContainerName,
+                ])
+                .update_columns([
+                    orphaned_service_containers::Column::ContainerId,
+                    orphaned_service_containers::Column::ServiceId,
+                    orphaned_service_containers::Column::Attempts,
+                    orphaned_service_containers::Column::LastError,
+                    orphaned_service_containers::Column::UpdatedAt,
+                ])
+                .to_owned(),
+            )
+            .exec_with_returning(conn)
+            .await?;
+        Ok(Some(record))
     }
 
     /// The data members kept as being removed whose node is back, untouched
@@ -358,7 +359,7 @@ impl ExternalServiceManager {
 
     /// Have the record of `orphan`, as it was read, stand for the data volume
     /// alone: its container was removed, so nothing is asked for by name again.
-    async fn record_container_gone(
+    pub(super) async fn record_container_gone(
         &self,
         orphan: &orphaned_service_containers::Model,
     ) -> Result<(), ExternalServiceError> {
@@ -376,7 +377,7 @@ impl ExternalServiceManager {
 
     /// Delete the record of `orphan`, only as it was read: one written afresh
     /// meanwhile stands for another container.
-    async fn close_record(
+    pub(super) async fn close_record(
         &self,
         orphan: &orphaned_service_containers::Model,
     ) -> Result<(), ExternalServiceError> {
