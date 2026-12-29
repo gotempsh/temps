@@ -117,6 +117,7 @@ async fn a_removal_is_audited_after_the_console_disconnects() {
             id: 5,
             node_id: 4,
             container_name: cluster.member.container_name.clone(),
+            container_id: None,
             service_id: Some(7),
             attempts: 0,
             last_error: None,

@@ -683,6 +683,106 @@ fn project_login_rules_are_derived_from_the_login() {
     assert_eq!(value("TEMPS_RESET_PROJECT_HBA"), None);
 }
 
+/// An operation for the container that has a name now goes to it by its ID, once
+/// that is confirmed. Without an answer that names one, or without the
+/// confirmation, nothing is run. An agent that rejects the look-up would reject
+/// the operation too, which is not asked for then.
+#[tokio::test]
+async fn an_operation_goes_to_the_container_that_was_found() {
+    use crate::services::test_support::mock_service_manager_with_db;
+    use crate::services::test_worker::{TestWorker, DONE, HANGS_UP, OPERATION};
+    use sea_orm::{DatabaseBackend, MockDatabase};
+    use std::sync::Arc;
+
+    const LOOK_UP: &str = "/agent/services/postgres-orders-0/status";
+    let drop_node = ServiceOperation::DropClusterNode {
+        node_name: "postgres-orders-2".into(),
+        force: false,
+    };
+    let run = |found: (&'static str, &'static str), confirmed: bool| {
+        let drop_node = &drop_node;
+        async move {
+            let worker =
+                TestWorker::answering(move |path| if path == LOOK_UP { found } else { DONE }).await;
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![worker.node.clone()]])
+                .append_query_results([vec![worker.settings.clone()]])
+                .into_connection();
+            let confirm = async {
+                confirmed
+                    .then_some(())
+                    .ok_or_else(|| ExternalServiceError::InternalError {
+                        reason: "the name was taken".into(),
+                    })
+            };
+            let ran = mock_service_manager_with_db(Arc::new(db))
+                .run_operation_in_the_container_found(
+                    Some(3),
+                    "postgres-orders-0",
+                    drop_node,
+                    confirm,
+                )
+                .await;
+            (ran, worker.asked(), worker.operations())
+        }
+    };
+    const FOUND: (&str, &str) = (
+        "200 OK",
+        r#"{"success":true,"data":{"container_name":"postgres-orders-0","container_id":"01d0","running":true,"health":null},"error":null}"#,
+    );
+
+    let (ran, asked, operations) = run(FOUND, true).await;
+    ran.expect("ran");
+    assert_eq!(asked, [LOOK_UP, OPERATION]);
+    assert_eq!(
+        operations,
+        [("drop_cluster_node".to_string(), "01d0".to_string())]
+    );
+
+    let (ran, asked, _) = run(FOUND, false).await;
+    assert!(ran.unwrap_err().to_string().contains("the name was taken"));
+    assert_eq!(asked, [LOOK_UP]);
+
+    for (answer, rejected) in [
+        (
+            (
+                "200 OK",
+                r#"{"success":true,"data":{"container_name":"postgres-orders-0","container_id":null,"running":false,"health":null},"error":null}"#,
+            ),
+            Some(404),
+        ),
+        (
+            (
+                "401 Unauthorized",
+                r#"{"success":false,"data":null,"error":"invalid token"}"#,
+            ),
+            Some(401),
+        ),
+        // As the agent's token check answers: no envelope.
+        (("401 Unauthorized", "Invalid token"), Some(401)),
+        (
+            (
+                "500 Internal Server Error",
+                r#"{"success":false,"data":null,"error":"the daemon is restarting"}"#,
+            ),
+            None,
+        ),
+        (HANGS_UP, None),
+    ] {
+        let (ran, asked, _) = run(answer, true).await;
+        let error = ran.unwrap_err();
+        assert_eq!(asked, [LOOK_UP], "{answer:?}");
+        assert_eq!(error.answered_without_running(), rejected.is_some());
+        if let Some(expected) = rejected {
+            assert!(
+                matches!(&error, ExternalServiceError::ServiceOperationRejected { status, .. }
+                    if *status == expected),
+                "{error:?}"
+            );
+        }
+    }
+}
+
 /// Parameters the worker would refuse are not sent: this manager has no
 /// database to find the node in, and is not asked for one.
 #[tokio::test]

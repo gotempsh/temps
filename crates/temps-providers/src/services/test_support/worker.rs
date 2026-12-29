@@ -13,6 +13,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub(crate) const OPERATION: &str = "/agent/services/operation";
 pub(crate) const EXEC: &str = "/agent/services/exec";
+/// The look-up of a cluster monitor's container, before a drop goes to it by the
+/// ID in the answer. Answered, and left out of what the worker was asked, unless
+/// a test looks up containers itself.
+pub(crate) const MONITOR_LOOK_UP: &str = "/agent/services/cluster-member-0/status";
+pub(crate) const MONITOR_ID: &str = "m0n1t0r";
 /// An agent that has no operation route.
 pub(crate) const NO_ROUTE: (&str, &str) = ("405 Method Not Allowed", "");
 /// An agent whose host policy denies the operation.
@@ -59,6 +64,7 @@ pub(crate) struct TestWorker {
     /// The settings row holding the CA the worker's certificate is from.
     pub settings: settings::Model,
     asked: Arc<Mutex<Vec<String>>>,
+    operations: Arc<Mutex<Vec<(String, String)>>>,
     agent: tokio::task::JoinHandle<()>,
 }
 
@@ -102,24 +108,40 @@ impl TestWorker {
         let address = listener.local_addr().unwrap();
         let asked = Arc::new(Mutex::new(Vec::new()));
         let paths = asked.clone();
+        let operations = Arc::new(Mutex::new(Vec::new()));
+        let named = operations.clone();
         let (private_key, public_key) = temps_core::worker_ingress::generate_ingress_key().unwrap();
         let agent = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let mut stream = acceptor.accept(stream).await.unwrap();
                 let (path, body) = read_request(&mut stream).await;
                 if path == OPERATION {
-                    temps_core::sealed_request::open_request(&private_key, &path, &body)
-                        .expect("an operation is sealed for this worker");
+                    let request =
+                        temps_core::sealed_request::open_request(&private_key, &path, &body)
+                            .expect("an operation is sealed for this worker");
+                    let request: serde_json::Value = serde_json::from_slice(&request).unwrap();
+                    let text = |value: &serde_json::Value| value.as_str().unwrap().to_string();
+                    named.lock().unwrap().push((
+                        text(&request["operation"]["name"]),
+                        text(&request["container_name"]),
+                    ));
                 }
                 let (status, body) = if path == EXEC {
                     (
                         "200 OK",
                         r#"{"success":true,"data":{"exit_code":0,"stdout":"temps-fence:2:0/3000060","stderr":""},"error":null}"#,
                     )
+                } else if path == MONITOR_LOOK_UP {
+                    (
+                        "200 OK",
+                        r#"{"success":true,"data":{"container_name":"cluster-member-0","container_id":"m0n1t0r","running":true,"health":null},"error":null}"#,
+                    )
                 } else {
                     answer(&path)
                 };
-                paths.lock().unwrap().push(path);
+                if path != MONITOR_LOOK_UP {
+                    paths.lock().unwrap().push(path);
+                }
                 if (status, body) == HANGS_UP {
                     continue;
                 }
@@ -151,6 +173,7 @@ impl TestWorker {
             node,
             settings,
             asked,
+            operations,
             agent,
         }
     }
@@ -158,6 +181,11 @@ impl TestWorker {
     /// The paths the agent was asked for, in order.
     pub fn asked(&self) -> Vec<String> {
         self.asked.lock().unwrap().clone()
+    }
+
+    /// The operations it was asked to run, each with its container, in order.
+    pub fn operations(&self) -> Vec<(String, String)> {
+        self.operations.lock().unwrap().clone()
     }
 }
 

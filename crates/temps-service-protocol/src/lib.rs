@@ -1438,6 +1438,11 @@ pub trait AdmittedWorkload: Send + Sync {
         node: &NodeAttachment,
         after_create: AfterCreate<'_>,
     ) -> Result<(), NodeServiceError>;
+
+    /// Wait until no replacement of this container is running. Dropping
+    /// [`Self::replace`] halfway puts the original back on a task of its own:
+    /// that counts as running until it has ended.
+    async fn replacement_settled(&self);
 }
 
 /// The engine operations a worker runs on the services it hosts.
