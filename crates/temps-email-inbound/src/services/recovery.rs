@@ -37,9 +37,8 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use sea_orm::sea_query::{ArrayType, Expr, OnConflict};
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseBackend,
-    DatabaseConnection, DatabaseTransaction, EntityTrait, IntoActiveModel, PaginatorTrait,
-    QueryFilter, QueryOrder, Statement, Value,
+    ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait, DatabaseBackend, DatabaseConnection,
+    DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Statement, Value,
 };
 use temps_email::ProviderService;
 use temps_entities::{
@@ -140,6 +139,7 @@ impl RecoveryService {
             .await?;
         let mut found = 0;
         for domain in domains {
+            let started_at = Utc::now();
             match self.sweep(&domain).await {
                 Ok(count) => found += count,
                 Err(error) => {
@@ -156,7 +156,7 @@ impl RecoveryService {
                             "Could not look for received mail without a notification"
                         );
                     }
-                    self.record_error(domain.id, &error).await;
+                    self.record_error(domain.id, &error, started_at).await;
                 }
             }
         }
@@ -442,19 +442,22 @@ impl RecoveryService {
         Ok(())
     }
 
-    async fn record_error(&self, domain_id: i32, error: &InboundError) {
-        let result = async {
-            if let Some(row) = email_inbound_recovery::Entity::find_by_id(domain_id)
-                .one(self.db.as_ref())
-                .await?
-            {
-                let mut active = row.into_active_model();
-                active.last_error = Set(Some(error.to_string()));
-                active.update(self.db.as_ref()).await?;
-            }
-            Ok::<_, sea_orm::DbErr>(())
-        }
-        .await;
+    /// Show why the run that began at `started_at` failed, unless a later one
+    /// succeeded meanwhile.
+    async fn record_error(&self, domain_id: i32, error: &InboundError, started_at: DateTime<Utc>) {
+        let result = email_inbound_recovery::Entity::update_many()
+            .col_expr(
+                email_inbound_recovery::Column::LastError,
+                Expr::value(error.to_string()),
+            )
+            .filter(email_inbound_recovery::Column::InboundDomainId.eq(domain_id))
+            .filter(
+                Condition::any()
+                    .add(email_inbound_recovery::Column::LastSweptAt.is_null())
+                    .add(email_inbound_recovery::Column::LastSweptAt.lt(started_at)),
+            )
+            .exec(self.db.as_ref())
+            .await;
         if let Err(db_error) = result {
             error!(inbound_domain_id = domain_id, %db_error, "Could not record a sweep failure");
         }

@@ -5,7 +5,7 @@
 //! (Docker) database.
 
 use chrono::Duration as Span;
-use sea_orm::QuerySelect;
+use sea_orm::{ActiveModelTrait, IntoActiveModel, QuerySelect};
 use temps_entities::{email_inbound_messages, email_inbound_receipts, email_inbound_unrouted};
 
 use super::*;
@@ -1011,6 +1011,24 @@ async fn a_slower_run_does_not_undo_a_finished_scan() {
 
 /// While the worker cannot keep up, no sweep is claimed to have happened, so
 /// the health check notices.
+/// Two processes overlap during a restart: the one that failed reports last.
+#[tokio::test]
+async fn an_older_failure_does_not_hide_a_newer_sweep() {
+    let Some((h, recovery)) = receiving().await else {
+        return;
+    };
+    let before = Utc::now() - Span::minutes(1);
+    recovery.run_once().await.unwrap();
+    let error = InboundError::BucketList {
+        bucket: h.bucket(),
+        reason: "AccessDenied".to_string(),
+    };
+    recovery.record_error(h.domain.id, &error, before).await;
+    assert_eq!(found(&h).await.last_error, None);
+    recovery.record_error(h.domain.id, &error, Utc::now()).await;
+    assert!(found(&h).await.last_error.unwrap().contains("AccessDenied"));
+}
+
 #[tokio::test]
 async fn a_run_that_could_not_look_is_not_recorded_as_a_sweep() {
     let Some((h, recovery)) = receiving().await else {
