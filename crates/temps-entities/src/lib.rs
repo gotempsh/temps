@@ -352,6 +352,7 @@ pub mod sandbox_access_delivery;
 pub mod sandbox_access_runtimes;
 pub mod sandbox_events;
 pub mod sandbox_image_preparations;
+pub mod sandbox_preview_hosts;
 pub mod sandbox_retention_clock;
 pub mod sandbox_service_assignments;
 pub mod sandbox_services;

@@ -39,6 +39,15 @@ fn certificate_policy_due(
     )
 }
 
+/// The sandbox and port a preview hostname (`ws-<16 hex>-<port>.…`) names.
+fn preview_of_hostname(hostname: &str) -> Option<(String, u16)> {
+    let (label, _) = hostname.split_once('.')?;
+    let (id, port) = label.strip_prefix("ws-")?.rsplit_once('-')?;
+    let is_id = id.len() == 16 && id.chars().all(|c| c.is_ascii_hexdigit());
+    let port = port.parse().ok().filter(|port| *port != 0)?;
+    is_id.then(|| (format!("sbx_{}", id.to_ascii_lowercase()), port))
+}
+
 /// Even a large configured window must not immediately renew a fresh certificate.
 /// Cap it at one third of the actual lifetime (renew after two thirds elapsed).
 fn certificate_renewal_window(cert: &Certificate, configured_days: i32) -> chrono::Duration {
@@ -446,6 +455,83 @@ impl TlsService {
         Ok(report)
     }
 
+    /// The certificates in `batch` that were issued for the preview of a
+    /// sandbox destroyed since. Nothing answers at those names again (an id is
+    /// never reused), so renewing one spends the certificate authority's
+    /// limit, and an alert about one asks for something nobody can use.
+    ///
+    /// A certificate belongs here only when Temps itself allowed that port
+    /// (`sandbox_preview_hosts`) and its name is the preview's own, on the
+    /// domain previews use now. Another domain may have a name that looks the
+    /// same. A failed read skips none of them.
+    async fn destroyed_preview_certificates(
+        &self,
+        batch: &[Certificate],
+    ) -> std::collections::HashSet<i32> {
+        use sea_orm::{
+            ColumnTrait, EntityTrait, JoinType, QueryFilter, QuerySelect, RelationTrait,
+        };
+        use temps_entities::{sandbox_preview_hosts as hosts, sandboxes};
+
+        let mut previews: Vec<(&Certificate, String, u16)> = batch
+            .iter()
+            .filter_map(|cert| {
+                let (public_id, port) = preview_of_hostname(&cert.domain)?;
+                Some((cert, public_id, port))
+            })
+            .collect();
+        let (false, Some(db), Some(config)) = (previews.is_empty(), &self.db, &self.config_service)
+        else {
+            return Default::default();
+        };
+        let base = match config.get_settings().await {
+            Ok(settings) => temps_core::public_hostname::base_domain(&settings.preview_domain),
+            Err(error) => {
+                warn!(
+                    %error,
+                    previews = previews.len(),
+                    "Could not read the preview domain; renewing the certificates of destroyed \
+                     sandboxes as usual"
+                );
+                return Default::default();
+            }
+        };
+        previews.retain(|(cert, id, port)| {
+            temps_core::public_hostname::sandbox_preview_hostname(id, *port, &base)
+                .eq_ignore_ascii_case(&cert.domain)
+        });
+        let destroyed: Result<Vec<(String, i32)>, _> = hosts::Entity::find()
+            .select_only()
+            .column(sandboxes::Column::PublicId)
+            .column(hosts::Column::Port)
+            .join(JoinType::InnerJoin, hosts::Relation::Sandbox.def())
+            .filter(sandboxes::Column::Status.eq("destroyed"))
+            .filter(sandboxes::Column::PublicId.is_in(previews.iter().map(|(_, id, _)| id)))
+            .into_tuple()
+            .all(db.as_ref())
+            .await;
+        match destroyed {
+            Ok(destroyed) => previews
+                .into_iter()
+                .filter(|(_, id, port)| {
+                    destroyed
+                        .iter()
+                        .any(|(i, p)| i == id && *p == i32::from(*port))
+                })
+                .map(|(cert, _, _)| cert.id)
+                .collect(),
+            Err(error) => {
+                warn!(
+                    %error,
+                    previews = previews.len(),
+                    "Could not check which preview certificates belong to destroyed sandboxes; \
+                     renewing them as usual"
+                );
+                Default::default()
+            }
+        }
+    }
+
     /// The check, or with `only_lost_keys` the part of it for certificates that
     /// cannot be served. Also returns whether replacing one of those failed.
     async fn check(
@@ -517,8 +603,10 @@ impl TlsService {
             } else {
                 std::collections::HashMap::new()
             };
+            let unused = self.destroyed_preview_certificates(&batch).await;
             let due = batch
                 .iter()
+                .filter(|cert| !unused.contains(&cert.id))
                 .filter(|cert| !only_lost_keys || cert.has_lost_its_key());
             for stored_cert in due {
                 let mut cert = stored_cert.clone();
@@ -4321,6 +4409,106 @@ mod tests {
         assert!(
             report.manual_action_needed.is_empty(),
             "\"acme\" alias must NOT dispatch to the manual-renewal path"
+        );
+    }
+
+    #[test]
+    fn a_preview_hostname_names_its_sandbox_and_port() {
+        assert_eq!(
+            preview_of_hostname("ws-0123456789abcdef-3000.example.com"),
+            Some(("sbx_0123456789abcdef".to_string(), 3000))
+        );
+        for other in [
+            "shop.example.com",
+            "ws-0123456789abcdef.example.com",
+            "ws-0123456789abcdef-0.example.com",
+            "ws-0123456789abcdef-70000.example.com",
+            "ws-0123456789abcde-3000.example.com",
+            "ws-0123456789abcdef-3000",
+        ] {
+            assert_eq!(preview_of_hostname(other), None, "{other}");
+        }
+    }
+
+    /// The preview certificate of a destroyed sandbox is left to expire. The
+    /// neighbours are renewed: a live sandbox's, and those whose name only
+    /// looks like the destroyed sandbox's preview (a port Temps never allowed,
+    /// or the same label on a domain previews are not served at).
+    #[tokio::test]
+    async fn the_preview_certificate_of_a_destroyed_sandbox_is_not_renewed() {
+        use sea_orm::{ActiveModelTrait, ConnectionTrait};
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Docker unavailable; skipping preview renewal test: {error}");
+                return;
+            }
+            Err(error) => panic!("failed to create test database: {error}"),
+        };
+        test_db
+            .db
+            .execute_unprepared(
+                "INSERT INTO sandboxes (id, public_id, name, status) VALUES \
+                 (9101, 'sbx_00000000000000aa', 'gone', 'destroyed'), \
+                 (9102, 'sbx_00000000000000bb', 'live', 'running'); \
+                 INSERT INTO sandbox_preview_hosts (sandbox_id, port) VALUES \
+                 (9101, 3000), (9102, 3000);",
+            )
+            .await
+            .expect("seed sandboxes");
+        let app_settings = temps_config::AppSettings {
+            preview_domain: "*.example.com".to_string(),
+            ..Default::default()
+        };
+        temps_entities::settings::ActiveModel {
+            id: sea_orm::ActiveValue::Set(1),
+            data: sea_orm::ActiveValue::Set(app_settings.to_json()),
+            ..Default::default()
+        }
+        .insert(test_db.db.as_ref())
+        .await
+        .expect("seed settings");
+        let config_dir =
+            std::env::temp_dir().join(format!("temps-preview-renewal-{}", uuid::Uuid::new_v4()));
+        let config = Arc::new(temps_config::ConfigService::new(
+            Arc::new(dns_renewal_test_server_config(config_dir.clone())),
+            test_db.db.clone(),
+        ));
+        let repo = Arc::new(MockCertificateRepository::new());
+        for (id, host) in [
+            (1, "ws-00000000000000aa-3000.example.com"),
+            (2, "ws-00000000000000bb-3000.example.com"),
+            (3, "ws-00000000000000aa-4000.example.com"),
+            (4, "ws-00000000000000aa-3000.example.net"),
+        ] {
+            let mut cert = expiring_cert(host, "http-01");
+            cert.id = id;
+            repo.save_certificate(cert).await.unwrap();
+        }
+        let service = TlsService::new(repo, Arc::new(MockCertificateProvider::new()))
+            .unwrap()
+            .with_db(test_db.db.clone())
+            .with_config_service(config);
+        let report = service.check_and_renew_certificates(30).await.unwrap();
+
+        let _ = std::fs::remove_dir_all(config_dir);
+
+        // No ACME email is configured, so each one that was tried failed.
+        let mut tried: Vec<_> = report
+            .renewal_failed
+            .iter()
+            .map(|failure| failure.domain.as_str())
+            .collect();
+        tried.sort_unstable();
+        assert_eq!(
+            tried,
+            [
+                "ws-00000000000000aa-3000.example.net",
+                "ws-00000000000000aa-4000.example.com",
+                "ws-00000000000000bb-3000.example.com"
+            ]
         );
     }
 
