@@ -491,6 +491,29 @@ pub async fn running_container_pid_on_network(
     temps_network::resolver_access::running_container_pid_on_network(&docker, network).await
 }
 
+/// The IPv4 gateway of Docker's default bridge: what dockerd puts behind
+/// `host-gateway`, and so behind `host.docker.internal` in the containers
+/// Temps starts, unless its configuration overrides it. `None` when that
+/// network has no IPv4 gateway.
+pub(crate) async fn default_bridge_gateway(
+    docker: &bollard::Docker,
+) -> Result<Option<std::net::IpAddr>, bollard::errors::Error> {
+    let network = docker
+        .inspect_network(
+            "bridge",
+            None::<bollard::query_parameters::InspectNetworkOptions>,
+        )
+        .await?;
+    Ok(network
+        .ipam
+        .and_then(|ipam| ipam.config)
+        .into_iter()
+        .flatten()
+        .filter_map(|config| config.gateway)
+        .filter_map(|gateway| gateway.parse::<std::net::IpAddr>().ok())
+        .find(std::net::IpAddr::is_ipv4))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

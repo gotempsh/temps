@@ -12,14 +12,21 @@ import {
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { MemoryRouter } from 'react-router'
-import type { ProjectResponse } from '@/api/client'
+import type { ProjectResponse, UserResponse } from '@/api/client'
 import { listCustomDomainsForProjectQueryKey } from '@/api/client/@tanstack/react-query.gen'
+import { AuthContext } from '@/contexts/AuthContext-shared'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
 import { DomainsSettings } from './DomainsSettings'
 
 installBrowserWindow()
-afterEach(cleanup)
+const happyDom = (globalThis as { happyDOM?: { setURL(url: string): void } })
+  .happyDOM
+const browserAt = (url: string) => happyDom?.setURL(url)
+afterEach(() => {
+  cleanup()
+  browserAt('http://localhost/')
+})
 
 test('only domains displaced by a platform address show the conflict message', () => {
   const project = {
@@ -108,16 +115,26 @@ function mockProject(routes: Record<string, () => Response>) {
   })
 }
 
-function renderServed() {
+function renderServed(role: 'admin' | 'user' = 'user') {
   return render(
     <QueryClientProvider
       client={
         new QueryClient({ defaultOptions: { queries: { retry: false } } })
       }
     >
-      <MemoryRouter>
-        <DomainsSettings project={servedProject} />
-      </MemoryRouter>
+      <AuthContext.Provider
+        value={{
+          user: { id: 1, role } as unknown as UserResponse,
+          isLoading: false,
+          error: null,
+          logout: async () => {},
+          refetch: () => {},
+        }}
+      >
+        <MemoryRouter>
+          <DomainsSettings project={servedProject} />
+        </MemoryRouter>
+      </AuthContext.Provider>
     </QueryClientProvider>
   )
 }
@@ -230,4 +247,36 @@ test('a project with no domains shows the compact empty state', () => {
   expect(html).toContain('No domains configured yet')
   expect(html).toContain('min-h-60')
   expect(html).not.toContain('min-h-[400px]')
+})
+
+const LOCAL_ONLY_NAMES = {
+  'GET /projects/7/custom-domains': () =>
+    jsonResponse({ domains: [appDomain], total: 1 }),
+  'GET /settings': () =>
+    jsonResponse({
+      preview_domain: 'localho.st',
+      external_url: null,
+      revision: 'a',
+      letsencrypt: { email: null, environment: 'production' },
+    }),
+}
+
+test('an administrator at another computer is offered an address that opens there', async () => {
+  browserAt('http://192.168.1.20:8080/projects/shop/domains')
+  mockProject(LOCAL_ONLY_NAMES)
+  const view = renderServed('admin')
+
+  await view.findByRole('button', { name: 'Use network address' })
+  expect(view.getByText('192-168-1-20.sslip.io')).toBeTruthy()
+})
+
+test('with no address to offer in one click the addresses stand alone', async () => {
+  browserAt('http://192.168.1.20:8080/projects/shop/domains')
+  const api = mockProject(LOCAL_ONLY_NAMES)
+  const view = renderServed('user')
+
+  await view.findByRole('link', { name: 'app.example.test' })
+  expect(view.queryByRole('button', { name: 'Use network address' })).toBeNull()
+  expect(view.container.textContent).not.toContain('open only on the computer')
+  expect(api.called('GET', '/settings')).toBe(false)
 })

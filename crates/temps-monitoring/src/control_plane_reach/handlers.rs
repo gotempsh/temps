@@ -113,6 +113,9 @@ mod tests {
         async fn running_container(&self) -> Option<String> {
             None
         }
+        async fn docker_host(&self) -> Option<std::net::IpAddr> {
+            None
+        }
         async fn connect(&self, _: &[SocketAddr], _: Duration) -> ContainerConnect {
             ContainerConnect::NoContainer
         }

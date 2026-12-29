@@ -12,6 +12,7 @@
  */
 
 import { z } from 'zod'
+import { networkScope, wildcardDnsIp } from '@/lib/app-network-address'
 
 export const ON_DEMAND_TLS_SETTINGS_PATH = '/settings/on-demand-tls'
 
@@ -120,7 +121,8 @@ export function isLoopbackHost(host: string): boolean {
 
 /**
  * A preview domain that can be a zone: a dotted DNS name that is not a
- * loopback name (Let's Encrypt cannot reach those). Mirrors
+ * loopback name, nor one for a private address (Let's Encrypt cannot reach
+ * those). Mirrors
  * `public_preview_domain` in the proxy startup wiring.
  */
 export function publicPreviewDomain(
@@ -139,6 +141,9 @@ export function publicPreviewDomain(
     domain.endsWith('.localho.st') ||
     isLoopbackHost(domain) ||
     domain.startsWith('127.')
+  // `192-168-1-20.sslip.io` resolves everywhere and answers only inside.
+  const insideIp = wildcardDnsIp(`http://${domain}`)
+  if (insideIp && networkScope(insideIp) !== 'internet') return null
   return loopback ? null : domain
 }
 
