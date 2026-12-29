@@ -1165,13 +1165,14 @@ WHERE environment.id = $1
         Ok(())
     }
 
-    /// Refuse to ask for the deployment of `image` when it may not run in this
-    /// environment, to say why on the source. The deployment itself is asked
-    /// about again when it starts.
+    /// Refuse to ask for the deployment of `image`, which `tag` names now, when
+    /// it may not run in this environment, to say why on the source. The
+    /// deployment itself is asked about again when it starts.
     pub(crate) async fn refuse_disallowed(
         &self,
         source: &sources::Model,
         image: &str,
+        tag: &str,
     ) -> Result<(), ImageAutomationError> {
         let scope = temps_core::WorkloadSourceScope {
             project_id: Some(source.project_id),
@@ -1181,8 +1182,18 @@ WHERE environment.id = $1
             reference: image.to_string(),
             role: temps_core::ImageRole::Application,
         };
-        self.workload_sources
-            .check(scope, &[requested])
+        let repository = ImageRepository::from_parts(&source.registry_host, &source.repository);
+        let followed = temps_core::FollowedImage {
+            reference: image.to_string(),
+            follows: format!("{}:{tag}", repository.name()),
+        };
+        let answer = async {
+            self.workload_sources.check(scope, &[requested]).await?;
+            self.workload_sources
+                .check_followed_image(scope, &followed)
+                .await
+        };
+        answer
             .await
             .map_err(|refusal| ImageAutomationError::SourceRefused {
                 project_id: source.project_id,

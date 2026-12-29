@@ -263,7 +263,7 @@ pub struct CreateProjectRequest {
     pub delivery_provider: Option<String>,
     /// What the project's apps may do in the Temps API with the
     /// `TEMPS_API_TOKEN` deploys give them. Leave it out for the instance's
-    /// default for new projects, which is no token unless changed. Giving any
+    /// default for new projects, which is full access unless changed. Giving any
     /// needs `deployment_tokens:write` and every permission given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deployment_api_access: Option<SetDeploymentApiAccessRequest>,

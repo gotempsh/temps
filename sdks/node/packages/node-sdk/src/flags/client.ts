@@ -124,7 +124,7 @@ export class FlagsClient {
     if (!this.apiUrl || !this.apiToken) {
       this.fail(
         new Error(
-          'TEMPS_API_URL and TEMPS_API_TOKEN are required. On Temps, a project\'s apps get the token once feature flags are allowed in its Settings, under Deployment tokens; then deploy again. Flags will serve fallbacks.',
+          'TEMPS_API_URL and TEMPS_API_TOKEN are required. On Temps, a project\'s apps get the token when feature flags are allowed in its Settings, under Deployment tokens, and the token there is active; then deploy again. Flags will serve fallbacks.',
         ),
       );
     } else {

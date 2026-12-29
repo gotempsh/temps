@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, test } from 'bun:test'
-import { cutOff, parseAccess, parseApiAccess } from './deployment-access.js'
+import { cutOff, noLongerAllowed, parseAccess, parseApiAccess } from './deployment-access.js'
 import { registerProjectsCommands } from './index.js'
 import { runWithApi } from '../../lib/mock-api.js'
 
@@ -115,6 +115,14 @@ describe('projects deployment-access', () => {
     const shown = run.stdout + run.stderr
     expect(shown).toContain('The project uses flags')
     expect(shown).toContain('--features email,flags')
+  })
+
+  test('names what a new list takes away, used or not', () => {
+    const next = { mode: 'features' as const, features: ['flags' as const] }
+    expect(noLongerAllowed(next, { mode: 'features', features: ['kv', 'flags'] })).toEqual(['kv'])
+    expect(noLongerAllowed({ mode: 'full', features: [] }, { mode: 'features', features: ['kv'] })).toEqual([])
+    // Full access names no feature, and none allowed nothing.
+    expect(noLongerAllowed(next, { mode: 'full', features: [] })).toEqual([])
   })
 
   test('stores a choice', async () => {

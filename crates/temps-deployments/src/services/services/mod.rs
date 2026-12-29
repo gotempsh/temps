@@ -367,4 +367,4 @@ mod recorded_image_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 #[cfg(test)]
-mod workload_source_tests;
+pub(crate) mod workload_source_tests;

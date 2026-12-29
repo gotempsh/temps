@@ -21,7 +21,8 @@ export function DeploymentApiAccessFields({
   onFeaturesChange,
   disabled = false,
 }: {
-  mode: ApiAccessForm['mode']
+  /** `undefined` while it is not known what applies: none is selected. */
+  mode: ApiAccessForm['mode'] | undefined
   features: readonly DeploymentApiFeature[]
   available: readonly DeploymentApiFeature[]
   /** The features Temps has seen the project use. */
@@ -34,7 +35,7 @@ export function DeploymentApiAccessFields({
     <>
       <RadioGroup
         aria-label="Access to the Temps API"
-        value={mode}
+        value={mode ?? ''}
         onValueChange={(value) => onModeChange(value as ApiAccessForm['mode'])}
         disabled={disabled}
         className="gap-3"

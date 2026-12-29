@@ -48,6 +48,7 @@ import { ServiceLogo } from '@/components/ui/service-logo'
 import { Skeleton } from '@/components/ui/skeleton'
 import { cn } from '@/lib/utils'
 import { problemDetail } from '@/lib/api-problem'
+import { serviceNameFromImage } from '@/lib/image-name'
 import { startFirstImageDeploy } from '@/lib/first-image-deploy'
 import {
   deploymentsAfterStartPath,
@@ -95,6 +96,7 @@ import {
   toggleDatabaseSelection,
 } from '@/lib/template-service-requirements'
 import { useAllServices } from '@/hooks/useAllServices'
+import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
 
 // Source type options
 const SOURCE_TYPE_OPTIONS: {
@@ -167,6 +169,8 @@ export function ManualProjectConfigurator({
   // Synchronous re-entry guard against fast double-clicks (root cause of
   // users ending up with N duplicate projects from a single intent).
   const isSubmittingRef = useRef(false)
+  // The form's own `isDirty` forgets an edit that ends at the default again.
+  const nameTypedRef = useRef(false)
   const [isCreateServiceDialogOpen, setIsCreateServiceDialogOpen] =
     useState(false)
   const [selectedServiceType, setSelectedServiceType] =
@@ -187,7 +191,7 @@ export function ManualProjectConfigurator({
       name: defaultValues?.name ?? '',
       sourceType: defaultValues?.sourceType ?? 'manual',
       imageUrl: defaultValues?.imageUrl ?? '',
-      port: defaultValues?.port ?? 3000,
+      port: defaultValues?.port,
       environmentVariables: defaultValues?.environmentVariables ?? [],
       storageServices: defaultValues?.storageServices ?? [],
     },
@@ -279,6 +283,11 @@ export function ManualProjectConfigurator({
     }
   }
 
+  // Giving the service's apps access to the Temps API may ask for the second
+  // factor first.
+  const { handleSensitiveActionError, verificationDialog } =
+    useSensitiveActionVerification()
+
   // Service creation mutation
   const projectMutation = useMutation({
     ...createProjectMutation(),
@@ -305,7 +314,13 @@ export function ManualProjectConfigurator({
       if (!(await joinBeforeDeploy(data, deploy))) return
       await deploy()
     },
+    onError: (error, variables) => {
+      handleSensitiveActionError(error, () => projectMutation.mutate(variables))
+    },
   })
+
+  // A retry after verification does not go through the form.
+  const isCreating = isSubmitting || projectMutation.isPending
 
   // Environment variable management
   const addEnvironmentVariable = () => {
@@ -533,7 +548,14 @@ export function ManualProjectConfigurator({
           <FormItem>
             <FormLabel>Service name</FormLabel>
             <FormControl>
-              <Input {...field} placeholder="my-awesome-project" />
+              <Input
+                {...field}
+                placeholder="my-awesome-project"
+                onChange={(event) => {
+                  nameTypedRef.current = true
+                  field.onChange(event)
+                }}
+              />
             </FormControl>
             <FormMessage />
           </FormItem>
@@ -552,6 +574,16 @@ export function ManualProjectConfigurator({
                   <Input
                     {...field}
                     placeholder="nginx:latest or ghcr.io/org/image:tag"
+                    onChange={(event) => {
+                      field.onChange(event)
+                      // The name follows the image until it is typed.
+                      if (!nameTypedRef.current)
+                        form.resetField('name', {
+                          defaultValue: serviceNameFromImage(
+                            event.target.value
+                          ),
+                        })
+                    }}
                   />
                 </FormControl>
                 <p className="text-xs text-muted-foreground">
@@ -606,11 +638,13 @@ export function ManualProjectConfigurator({
                 type="number"
                 min="1"
                 max="65535"
-                placeholder="3000"
+                placeholder={
+                  sourceType === 'static_files' ? '3000' : 'Detected'
+                }
                 name={field.name}
                 ref={field.ref}
                 onBlur={field.onBlur}
-                value={field.value ?? 3000}
+                value={field.value ?? ''}
                 onChange={(e) => {
                   const v = e.target.valueAsNumber
                   field.onChange(Number.isNaN(v) ? undefined : v)
@@ -619,10 +653,10 @@ export function ManualProjectConfigurator({
             </FormControl>
             <p className="text-xs text-muted-foreground">
               {sourceType === 'docker_image'
-                ? 'Port your container exposes (will be auto-detected from EXPOSE if not set)'
+                ? 'Only needed when the image does not declare the port it listens on'
                 : sourceType === 'static_files'
                   ? 'Port for serving static files (default: 3000)'
-                  : 'Port your application listens on (default: 3000)'}
+                  : 'Only needed when your image or Dockerfile does not declare it'}
             </p>
             <FormMessage />
           </FormItem>
@@ -1092,7 +1126,7 @@ export function ManualProjectConfigurator({
           <ProjectApiAccessOption
             value={apiAccess}
             onChange={setApiAccess}
-            disabled={isSubmitting}
+            disabled={isCreating}
           />
           <div className="flex justify-end gap-3">
             {onCancel && (
@@ -1100,13 +1134,13 @@ export function ManualProjectConfigurator({
                 type="button"
                 variant="outline"
                 onClick={onCancel}
-                disabled={isSubmitting}
+                disabled={isCreating}
               >
                 Cancel
               </Button>
             )}
-            <Button type="submit" disabled={isSubmitting}>
-              {isSubmitting ? (
+            <Button type="submit" disabled={isCreating}>
+              {isCreating ? (
                 <>
                   <Loader2 className="mr-2 h-4 w-4 animate-spin" />
                   Creating service...
@@ -1123,6 +1157,7 @@ export function ManualProjectConfigurator({
       </Form>
 
       {joinGroupDialog}
+      {verificationDialog}
 
       {/* Create Service Dialog */}
       <CreateServiceDialog

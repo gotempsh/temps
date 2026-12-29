@@ -154,7 +154,8 @@ reason, where it was `unknown` for lack of a check.
   link only to a browser that is itself on that computer.
 - **The words** are the same everywhere: "Reachable on your network",
   "Reachable on this computer" (or "Reachable on the server only", read from
-  another one), "Not reachable from the internet" for an address that lost it.
+  another one; the CLI says "the computer Temps runs on", because an API at
+  `localhost` can be the end of an SSH tunnel), "Not reachable from the internet" for an address that lost it.
   Making such an address public is an offer, not a warning.
 - **Alarms and status pages** are about the internet. An address that was open
   from there (`reachability_transitions.extent`) and that DNS moved inside is

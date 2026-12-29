@@ -53,7 +53,7 @@ export function registerProjectsEndpoints(program: Command): void {
       delivery_provider: 'string',
       deployment_api_access: {
         kind: 'json',
-        help: 'What its apps may do in the Temps API, e.g. {"mode":"features","features":["flags"]} (default: instance setting, none unless changed)',
+        help: 'What its apps may do in the Temps API, e.g. {"mode":"features","features":["flags"]} (default: instance setting, full unless changed)',
       },
       environment_variables: { kind: 'json', help: "Environment variables to set (key-value pairs)" },
       exposed_port: { kind: 'int', help: "Public container port override" },

@@ -7,14 +7,16 @@
 //! `project_deployment_api_access` holds a project's choice. A project without
 //! a row has full access, as before, so nothing changes for the projects that
 //! exist when this runs. The insert trigger records the instance's default for
-//! every project created later, whichever code path creates it: no access until
-//! an administrator chooses another default, and also for a default it does not
+//! every project created later, whichever code path creates it: full access until
+//! an administrator chooses another default, and none for a default it does not
 //! know.
 //!
 //! `deployment_tokens.managed_purpose` marks a token Temps mints for one
 //! purpose: `telemetry` is the one the OTLP exporter of a deployment
 //! authenticates with. One per project and environment. It is not
 //! `auto_injected`, so it is never handed out as `TEMPS_API_TOKEN`.
+//! `telemetry_replaced` is one that another took the place of: running
+//! deployments still send with it, and it may do nothing else either.
 //!
 //! `down` deletes the telemetry tokens along with the column. Kept, they would
 //! look like the deploy pipeline's own API token to the backfill of
@@ -46,14 +48,15 @@ impl MigrationTrait for Migration {
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_deployment_tokens_one_managed_per_scope
                     ON deployment_tokens
                         (project_id, COALESCE(environment_id, 0), managed_purpose)
-                    WHERE managed_purpose IS NOT NULL;
+                    WHERE managed_purpose = 'telemetry';
 
                 CREATE OR REPLACE FUNCTION set_new_project_deployment_api_access()
                 RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog AS $$
                 BEGIN
                     EXECUTE format(
                         'INSERT INTO %1$I.project_deployment_api_access (project_id, mode)
-                         SELECT $1, CASE WHEN chosen.mode IN (''features'', ''full'')
+                         SELECT $1, CASE WHEN chosen.mode IS NULL THEN ''full''
+                                         WHEN chosen.mode IN (''features'', ''full'')
                                          THEN chosen.mode ELSE ''none'' END
                          FROM (SELECT (SELECT data::jsonb ->> ''default_deployment_api_access''
                                        FROM %1$I.settings WHERE id = 1) AS mode) AS chosen
@@ -126,8 +129,8 @@ mod tests {
 
     /// Projects that exist get no row, which is full access, and keep their
     /// tokens as they are. Every new one follows the instance's default, which
-    /// is none with no settings stored, with settings from before the default
-    /// existed and with one this release does not know. Applying it twice
+    /// is full access with no settings stored and with settings from before the
+    /// default existed, and none with one this release does not know. Applying it twice
     /// changes nothing, and `down` takes the telemetry tokens with it and
     /// leaves the others.
     #[tokio::test]
@@ -153,7 +156,7 @@ mod tests {
         db.execute_unprepared("INSERT INTO projects (id) VALUES (20)")
             .await
             .unwrap();
-        assert_eq!(modes(db.as_ref()).await, [(20, "none".to_string())]);
+        assert_eq!(modes(db.as_ref()).await, [(20, "full".to_string())]);
 
         db.execute_unprepared(
             r#"INSERT INTO settings VALUES (1, '{"preview_domain":"localho.st"}');
@@ -170,8 +173,8 @@ mod tests {
         .await
         .unwrap();
         let expected: Vec<(i32, String)> = [
-            (20, "none"),
-            (25, "none"),
+            (20, "full"),
+            (25, "full"),
             (30, "features"),
             (40, "none"),
             (50, "full"),
@@ -196,6 +199,12 @@ mod tests {
             .is_err(),
             "one telemetry token per environment"
         );
+        db.execute_unprepared(
+            "INSERT INTO deployment_tokens (id, project_id, environment_id, managed_purpose)
+             VALUES (4, 10, 5, 'telemetry_replaced'), (5, 10, 5, 'telemetry_replaced')",
+        )
+        .await
+        .expect("any number that were replaced");
 
         Migration.up(&manager).await.unwrap();
         assert_eq!(modes(db.as_ref()).await, expected);
@@ -217,8 +226,8 @@ mod tests {
     }
 
     /// An upgrade of an installation in use: its projects and the tokens their
-    /// apps hold are byte for byte what they were, and only a project created
-    /// afterwards starts without access.
+    /// apps hold are byte for byte what they were, and a project created
+    /// afterwards has the same access unless the default is changed.
     #[tokio::test]
     async fn an_upgrade_leaves_every_existing_project_its_access() {
         if !temps_test_utils::external_database_configured()
@@ -287,7 +296,7 @@ mod tests {
         assert_eq!(modes(db.as_ref()).await, [], "no row is full access");
 
         db.execute_unprepared(&add_project(12)).await.unwrap();
-        assert_eq!(modes(db.as_ref()).await, [(12, "none".to_string())]);
+        assert_eq!(modes(db.as_ref()).await, [(12, "full".to_string())]);
         assert_eq!(tokens().await, held);
     }
 }

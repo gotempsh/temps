@@ -77,7 +77,7 @@ describe('analytics.identify (ADR 109 D4)', () => {
     const unconfigured = await analytics.identify(fetchRequest('_temps_visitor_id=enc_x'), { userId: 'u' });
     expect(unconfigured.outcome).toBe('not_configured');
     expect(unconfigured.message).toContain(
-      'once visitors are allowed in its Settings, under Deployment tokens',
+      'when visitors are allowed in its Settings, under Deployment tokens',
     );
     expect(fetchMock).not.toHaveBeenCalled();
   });

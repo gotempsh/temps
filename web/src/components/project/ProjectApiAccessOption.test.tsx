@@ -13,16 +13,19 @@ import { ProjectApiAccessOption } from './ProjectApiAccessOption'
 installBrowserWindow()
 afterEach(cleanup)
 
-function renderOption(instanceDefault: string) {
+/** `null` for a default that could not be read. */
+function renderOption(instanceDefault: string | null) {
   mockApi({
     'GET /projects/cloudflare-capability': () =>
-      jsonResponse({
-        configured: false,
-        default_enabled: false,
-        bunny_configured: false,
-        bunny_default_enabled: false,
-        default_deployment_api_access: instanceDefault,
-      }),
+      instanceDefault === null
+        ? jsonResponse({ detail: 'unavailable' }, 500)
+        : jsonResponse({
+            configured: false,
+            default_enabled: false,
+            bunny_configured: false,
+            bunny_default_enabled: false,
+            default_deployment_api_access: instanceDefault,
+          }),
   })
   const chosen: ApiAccessForm[] = []
   function Form() {
@@ -48,10 +51,13 @@ function renderOption(instanceDefault: string) {
   return { view, chosen }
 }
 
-test('a new project starts without access, and features are granted one by one', async () => {
+test('features are granted one by one to a new project that starts without access', async () => {
   const { view, chosen } = renderOption('none')
-  const none = await view.findByLabelText('No access')
-  expect(none.getAttribute('data-state')).toBe('checked')
+  await waitFor(() =>
+    expect(view.getByLabelText('No access').getAttribute('data-state')).toBe(
+      'checked'
+    )
+  )
   // Nothing is sent until somebody chooses: the server applies its default.
   expect(chosen).toEqual([])
 
@@ -74,4 +80,18 @@ test("shows the instance's own default", async () => {
     )
   )
   expect(chosen).toEqual([])
+})
+
+test('claims no default while it is not known, and lets any access be chosen', async () => {
+  const { view, chosen } = renderOption(null)
+  await view.findByText(/Could not load the default for new projects/)
+  for (const label of ['No access', 'Chosen features', 'Full access']) {
+    expect(view.getByLabelText(label).getAttribute('data-state')).toBe(
+      'unchecked'
+    )
+  }
+  expect(chosen).toEqual([])
+  fireEvent.click(view.getByLabelText('No access'))
+  expect(chosen).toEqual([{ mode: 'none', features: [] }])
+  expect(view.queryByText(/default for new projects/)).toBeNull()
 })

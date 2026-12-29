@@ -58,32 +58,32 @@ async fn create_every_way(service: &ProjectService, round: &str) -> Vec<(&'stati
 }
 
 #[tokio::test]
-async fn a_new_project_has_no_api_access_however_it_is_created() {
+async fn a_new_project_follows_the_default_however_it_is_created() {
     let Some(test_db) = migrated_test_database().await else {
         return;
     };
     let db = test_db.db.clone();
     let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
     for (way, project_id) in create_every_way(&service, "default").await {
-        assert_eq!(stored(&db, project_id).await.0, "none", "{way}");
+        assert_eq!(stored(&db, project_id).await.0, "full", "{way}");
     }
 
-    // An administrator who loosens the default reaches every way too.
+    // An administrator who tightens the default reaches every way too.
     temps_entities::settings::Entity::delete_by_id(1)
         .exec(db.as_ref())
         .await
         .unwrap();
     temps_entities::settings::ActiveModel {
         id: Set(1),
-        data: Set(serde_json::json!({ "default_deployment_api_access": "full" })),
+        data: Set(serde_json::json!({ "default_deployment_api_access": "none" })),
         created_at: Set(chrono::Utc::now()),
         updated_at: Set(chrono::Utc::now()),
     }
     .insert(db.as_ref())
     .await
     .unwrap();
-    for (way, project_id) in create_every_way(&service, "loosened").await {
-        assert_eq!(stored(&db, project_id).await.0, "full", "{way}");
+    for (way, project_id) in create_every_way(&service, "tightened").await {
+        assert_eq!(stored(&db, project_id).await.0, "none", "{way}");
     }
 }
 

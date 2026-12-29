@@ -3,6 +3,7 @@
 
 import { expect, test } from 'bun:test'
 import {
+  activeChangeNotice,
   activeToggleTitle,
   canToggleActive,
   DEPLOYMENT_TOKEN_PERMISSIONS,
@@ -104,6 +105,68 @@ test('says what the telemetry token is for, and what deactivating it stops', () 
   expect(injectedTokenNote({ ...telemetry, is_active: false })).toContain(
     'not accepted'
   )
+  const replaced = { ...telemetry, managed_purpose: 'telemetry_replaced' }
+  expect(injectedTokenNote({ ...replaced, is_active: true })).toContain(
+    'Replaced'
+  )
+  // Neither is the API token, and no text about them says so.
+  for (const token of [telemetry, replaced]) {
+    const active = { ...token, is_active: true }
+    expect(injectedTokenTitle(active)).toContain('only send telemetry')
+    expect(injectedTokenTitle(active)).not.toContain('TEMPS_API_TOKEN')
+    expect(deploymentTokenDeleteConsequences(active)).not.toContain(
+      'API access'
+    )
+  }
+})
+
+test('a deleted token is followed by a new one only where the project allows access', () => {
+  const token = { auto_injected: true, is_active: true }
+  expect(deploymentTokenDeleteConsequences(token)).toContain(
+    'or none if it allows no access'
+  )
+  expect(injectedTokenTitle(token)).toContain(
+    'If it allows no access, none is minted'
+  )
+})
+
+test('says that deploys get no token while Temps cannot read the stored one', () => {
+  const token = { auto_injected: true, is_active: true, unreadable: true }
+  expect(injectedTokenNote(token)).toBe(
+    'Stored with another encryption key: deploys get no TEMPS_API_TOKEN until one of them replaces it'
+  )
+  expect(injectedTokenTitle(token)).toContain(
+    'the next deploy that would inject it replaces it'
+  )
+  // It expired after the list was read: it does not work any more.
+  const now = Date.parse('2026-12-10T12:00:00Z')
+  const expired = { ...token, expires_at: '2026-12-10T11:59:00Z' }
+  expect(injectedTokenTitle(expired, [], true, now)).not.toContain(
+    'still works'
+  )
+  expect(injectedTokenNote(expired, now)).toContain('Expired')
+  // Its owner stopped it: that is why deploys get none.
+  expect(injectedTokenNote({ ...token, is_active: false })).toContain(
+    'while this is inactive'
+  )
+})
+
+test('says so when the token somebody stopped is not the injected one any more', () => {
+  const stopped = { is_active: false, auto_injected: true }
+  expect(activeChangeNotice(stopped, true)).toEqual({
+    level: 'success',
+    message: 'Deployment token deactivated',
+  })
+  const replaced = activeChangeNotice(
+    { ...stopped, auto_injected: false },
+    true
+  )
+  expect(replaced.level).toBe('warning')
+  expect(replaced.message).toContain('later deploys inject the new token')
+  // An ordinary token never was the injected one.
+  expect(
+    activeChangeNotice({ is_active: true, auto_injected: false }, false)
+  ).toEqual({ level: 'success', message: 'Deployment token activated' })
 })
 
 test('says what deleting the injected token leads to on the next deploy', () => {

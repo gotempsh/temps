@@ -385,21 +385,16 @@ impl ComposeCheckService {
         environment: &environments::Model,
     ) -> Result<HashMap<String, String>, ComposeCheckServiceError> {
         let mut variables = HashMap::from([("HOST".to_string(), "0.0.0.0".to_string())]);
-        let rows = env_vars::Entity::find()
+        // One query, so a variable is never seen without its links.
+        let (rows, links): (Vec<_>, Vec<_>) = env_vars::Entity::find()
             .filter(env_vars::Column::ProjectId.eq(project_id))
+            .find_with_related(env_var_environments::Entity)
             .all(self.db.as_ref())
             .await
-            .map_err(Self::database(project_id))?;
-        let ids: Vec<i32> = rows.iter().map(|row| row.id).collect();
-        let links = if ids.is_empty() {
-            Vec::new()
-        } else {
-            env_var_environments::Entity::find()
-                .filter(env_var_environments::Column::EnvVarId.is_in(ids))
-                .all(self.db.as_ref())
-                .await
-                .map_err(Self::database(project_id))?
-        };
+            .map_err(Self::database(project_id))?
+            .into_iter()
+            .unzip();
+        let links = links.into_iter().flatten().collect::<Vec<_>>();
         let effective = super::env_resolver::select_effective_environment_variables(
             rows,
             &links,
@@ -1450,6 +1445,45 @@ mod tests {
             ComposeContextError::from(error),
             ComposeContextError::ProjectNotFound { project_id: 41 }
         );
+    }
+
+    /// As for a deployment: a staging-only secret deleted between two queries
+    /// would look project-wide in production's check.
+    #[tokio::test]
+    async fn variables_and_their_links_are_read_in_one_query() {
+        let now = Utc::now();
+        let staging_secret = env_vars::Model {
+            id: 1,
+            project_id: 7,
+            environment_id: None,
+            key: "STAGING_SECRET".to_string(),
+            value: "secret".to_string(),
+            created_at: now,
+            updated_at: now,
+            include_in_preview: false,
+            is_encrypted: false,
+            is_secret: true,
+            secret_suggestion_dismissed_at: None,
+        };
+        let staging_link = env_var_environments::Model {
+            id: 1,
+            env_var_id: 1,
+            environment_id: 21,
+            created_at: now,
+        };
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![(staging_secret, staging_link)]])
+            .into_connection();
+        let log = log_handle(&db);
+        let production = crate::test_utils::environment_row(20, 7, "production");
+
+        let variables = service(db)
+            .environment_variables(7, &production)
+            .await
+            .expect("one query is enough");
+
+        assert!(!variables.contains_key("STAGING_SECRET"));
+        assert_eq!(statements(log).len(), 1);
     }
 
     /// A second handle on a mock connection, for reading its log afterwards.

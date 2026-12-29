@@ -6,15 +6,17 @@
 //!
 //! A project chooses between no API token, one limited to the features it
 //! uses, and full access. A new project starts with the choice made
-//! as it was created, or else the instance's default, which is no access unless
-//! changed. One without a stored choice is from before there was one and has
-//! full access. The choice applies to the token its running deployments already
-//! hold as well as to the ones minted later. It changes what a token may do and never whether
-//! it is active, so a token its owner revoked stays revoked.
+//! as it was created, or else the instance's default, which is full access
+//! unless changed. One without a stored choice is from before there was one and
+//! has full access. The choice applies to the token its running deployments
+//! already hold as well as to the ones minted later. It changes what a token may
+//! do and never whether it is active, so a token its owner revoked stays revoked.
 
-use sea_orm::sea_query::{Expr, LockType};
+use sea_orm::sea_query::{CaseStatement, Expr, LockType, SimpleExpr};
 use sea_orm::ConnectionTrait;
-use temps_entities::deployment_tokens::{Column as TokenColumn, MANAGED_TELEMETRY};
+use temps_entities::deployment_tokens::{
+    Column as TokenColumn, MANAGED_TELEMETRY, MANAGED_TELEMETRY_REPLACED,
+};
 use temps_entities::project_deployment_api_access::{
     self as api_access, permissions_for, DeploymentApiAccess, DeploymentApiFeature,
     InvalidDeploymentApiAccess, SetDeploymentApiAccessRequest,
@@ -154,6 +156,27 @@ pub(super) fn require_managed_permissions(
     Ok(())
 }
 
+/// What an injected token may do once the project chose `choice`.
+///
+/// With no access that is to send telemetry, for a token that can: one its
+/// owner narrowed below that is left with nothing. This choice takes access
+/// away, so nobody is asked for a second factor, and it may not add any.
+fn injected_permissions(choice: &ApiAccessChoice) -> SimpleExpr {
+    let chosen = Expr::value(serde_json::Value::from(choice.permissions()));
+    match choice.mode {
+        DeploymentApiAccess::NoToken => CaseStatement::new()
+            .case(
+                Expr::cust(
+                    r#"permissions::jsonb @> '["events:write"]' OR permissions::jsonb @> '["*"]'"#,
+                ),
+                chosen,
+            )
+            .finally(Expr::value(serde_json::json!([])))
+            .into(),
+        DeploymentApiAccess::Features | DeploymentApiAccess::Full => chosen,
+    }
+}
+
 impl DeploymentTokenService {
     /// What the project's deployments may do in the Temps API.
     pub async fn deployment_api_access(
@@ -279,10 +302,7 @@ impl DeploymentTokenService {
         let now = Utc::now();
         api_access::store(&txn, project_id, choice.mode, &choice.features, now).await?;
         let updated = DeploymentTokenEntity::update_many()
-            .col_expr(
-                TokenColumn::Permissions,
-                Expr::value(serde_json::Value::from(choice.permissions())),
-            )
+            .col_expr(TokenColumn::Permissions, injected_permissions(&choice))
             .col_expr(TokenColumn::UpdatedAt, Expr::value(now))
             .filter(TokenColumn::ProjectId.eq(project_id))
             .filter(TokenColumn::AutoInjected.eq(true))
@@ -353,7 +373,7 @@ impl DeploymentTokenService {
 
     /// Make room for a new telemetry token when no encryption key opens the
     /// stored one any more. It is released, not deleted: running deployments
-    /// still send with it.
+    /// still send with it, and it can still do nothing else.
     async fn release_lost_telemetry_token(
         &self,
         project_id: i32,
@@ -378,17 +398,30 @@ impl DeploymentTokenService {
         if !replaceable.allows(&stored) {
             return Ok(());
         }
-        DeploymentTokenEntity::update_many()
+        let now = Utc::now();
+        let released = DeploymentTokenEntity::update_many()
             .col_expr(
                 TokenColumn::ManagedPurpose,
-                Expr::value(Option::<String>::None),
+                Expr::value(MANAGED_TELEMETRY_REPLACED),
             )
-            .col_expr(TokenColumn::UpdatedAt, Expr::value(Utc::now()))
+            .col_expr(TokenColumn::UpdatedAt, Expr::value(now))
             .filter(TokenColumn::Id.eq(token_id))
             .filter(TokenColumn::ProjectId.eq(project_id))
             .filter(TokenColumn::EncryptedToken.eq(stored))
+            .filter(TokenColumn::ManagedPurpose.eq(MANAGED_TELEMETRY))
+            // Stopped since it was read: that is its owner's decision, and no
+            // new token takes its place.
+            .filter(TokenColumn::IsActive.eq(true))
+            .filter(
+                TokenColumn::ExpiresAt
+                    .is_null()
+                    .or(TokenColumn::ExpiresAt.gt(now)),
+            )
             .exec(self.db.as_ref())
             .await?;
+        if released.rows_affected == 0 {
+            return Ok(());
+        }
         tracing::warn!(
             project_id,
             environment_id,
@@ -461,15 +494,9 @@ impl DeploymentTokenService {
         environment_id: i32,
     ) -> Result<DeploymentTokenForDeploy, DeploymentTokenServiceError> {
         let token = self.generate_token();
-        let encrypted_token = self
-            .encryption_service
-            .encrypt_string(&token)
-            .map_err(|e| {
-                DeploymentTokenServiceError::InternalServerError(format!(
-                    "Failed to encrypt the telemetry token of project {project_id}, environment \
-                     {environment_id}: {e}"
-                ))
-            })?;
+        // Later deploys read it again, so it is stored under the same rule as
+        // the API token.
+        let encrypted_token = self.seal(project_id, &token)?;
         let name = self
             .free_token_name(
                 project_id,

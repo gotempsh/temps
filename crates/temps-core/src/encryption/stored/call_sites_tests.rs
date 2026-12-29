@@ -97,10 +97,6 @@ const WRITERS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "temps-ci-tokens/src/services/deployment_token_service/api_access.rs",
-        &["deployment_tokens.encrypted_token"],
-    ),
-    (
         "temps-ci-tokens/src/services/deployment_token_service/mod.rs",
         &["deployment_tokens.encrypted_token"],
     ),
@@ -681,9 +677,14 @@ const ASK_FOR_THE_KEY: &[(&str, &str)] = &[
         "replaceable_values(",
     ),
     (
+        "temps-ci-tokens/src/services/deployment_token_service/mod.rs",
+        "replaceable_values(",
+    ),
+    (
         "temps-cli/src/commands/cloud_telemetry_backfill.rs",
         "installation_key_is_recorded(",
     ),
+    ("temps-cli/src/commands/domain.rs", "settle_for_command("),
     ("temps-cloud-client/src/link.rs", "unless_plain("),
     ("temps-cloud/src/plugin.rs", "installation_key_is_recorded("),
     (
@@ -741,12 +742,8 @@ const CALLS: &[(&str, usize)] = &[
     ("temps-backup/src/services/restore.rs", 3),
     ("temps-ci-tokens/src/services/ci_dispatch.rs", 3),
     (
-        "temps-ci-tokens/src/services/deployment_token_service/api_access.rs",
-        1,
-    ),
-    (
         "temps-ci-tokens/src/services/deployment_token_service/mod.rs",
-        5,
+        3,
     ),
     ("temps-cli/src/commands/domain.rs", 1),
     ("temps-cli/src/commands/serve/stateless.rs", 1),
@@ -847,7 +844,7 @@ const MADE_BY_TEMPS: &[(&str, usize)] = &[
     ("temps-ci-tokens/src/services/ci_dispatch.rs", 2),
     (
         "temps-ci-tokens/src/services/deployment_token_service/mod.rs",
-        5,
+        2,
     ),
     ("temps-deployments/src/services/sensitive_envelope.rs", 1),
     ("temps-domains/src/domain_service.rs", 2),

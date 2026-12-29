@@ -264,7 +264,7 @@ A backup you have never restored is a hope, not a backup. Before you rely on it:
 
 ### Choose what an app may do {{ anchor: true, id: 'deployment-api-access' }}
 
-A new project's apps have no access to the Temps API: their deployments get no `TEMPS_API_TOKEN`. If they use one of these features, allow it:
+A new project's apps get a `TEMPS_API_TOKEN` with full access to what a deployment token can do. Whoever takes that token from an app has the same access, so give each project only the features its apps use:
 
 | Feature | Name | What the token may then do |
 |---|---|---|
@@ -286,7 +286,7 @@ temps projects create --name my-app --api-access flags,email
 # What the apps may do now, and the features Temps has seen them use
 temps projects deployment-access --project my-app
 
-# Only feature flags and email
+# Only feature flags and email. The list replaces the one before
 temps projects deployment-access --project my-app --features flags,email
 
 # No TEMPS_API_TOKEN at all
@@ -302,11 +302,11 @@ Everything else works without it:
 
 An app that calls the API without access gets a `401` or `403` that names this setting. The Temps SDKs say the same when the token is missing. A build that uploads source maps without access leaves them out: with the Sentry bundler plugins the build goes on, and a `sentry-cli` step of your own fails. Allow `source_maps`, or set `SENTRY_AUTH_TOKEN` in the project to a token with `source_maps:write`.
 
-The choice applies to running apps at once, so a feature you left out stops working right away and works again as soon as you add it. An app that had no token gets one on its next deploy. After `none`, the variable itself disappears on the next deploy. A token you revoked stays revoked. Changing one token by hand still works, and lasts until you save the project's choice again.
+The choice applies to running apps at once, so a feature you left out stops working right away and works again as soon as you add it. An app that had no token gets one on its next deploy. After `none`, the variable itself disappears on the next deploy. A token you revoked stays revoked. Neither does a choice bring back a token that is inactive or has expired: activate it, or delete it to have a new one made on the next deploy. Changing one token by hand still works, and lasts until you save the project's choice again.
 
-**Projects from before this version** keep the full access they had. The console says so in their settings. Temps can tell from its own records that such a project uses feature flags, email or the AI gateway. Check the code for the others before you limit them.
+**Projects with full access** are marked in their settings. Temps can tell from its own records that a project uses feature flags, email or the AI gateway. Check the code for the others before you limit them.
 
-To start new projects with access, change **Settings → Security → App access to the Temps API**, or run `temps settings apply default_deployment_api_access=full`. Projects that exist are not changed. Granting access needs the permissions it gives, and the second factor where sensitive actions ask for it.
+To start new projects with less, change **Settings → Security → App access to the Temps API**, or run `temps settings apply default_deployment_api_access=none`. With `none`, a new project's deployments get no `TEMPS_API_TOKEN` until somebody chooses what it may do. Projects that exist are not changed. Granting access needs the permissions it gives, and the second factor where sensitive actions ask for it.
 
 These credentials are separate and keep their own permissions: a `TEMPS_API_TOKEN` you set yourself, a workspace sandbox's token, an agent run's token, and the tokens and API keys people create.
 

@@ -495,9 +495,20 @@ impl DeploymentService {
     ) -> Result<(), DeploymentError> {
         if provenance.source == crate::jobs::DeployImageSource::Registry {
             let reference = deployment.resolved_image.as_deref().unwrap_or(image_name);
-            return self
-                .check_requested_image(deployment.project_id, environment_id, reference)
-                .await;
+            self.check_requested_image(deployment.project_id, environment_id, reference)
+                .await?;
+            let scope = temps_core::WorkloadSourceScope {
+                project_id: Some(deployment.project_id),
+                environment_id: Some(environment_id),
+            };
+            return Ok(crate::services::deployment_sources::check_who_chose(
+                &self.workload_sources,
+                self.db.as_ref(),
+                scope,
+                deployment,
+                reference,
+            )
+            .await?);
         }
         let source = if provenance.uploaded {
             temps_core::WorkloadSource::ImageUpload

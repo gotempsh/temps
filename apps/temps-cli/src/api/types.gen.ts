@@ -14278,7 +14278,7 @@ export type DeploymentEnvironmentResponse = {
  * Allowlisted failure codes. Wire values are `snake_case` and stable; add new
  * variants rather than renaming existing ones.
  */
-export type DeploymentFailureCode = 'out_of_memory' | 'disk_exhausted' | 'timeout' | 'health_check_failed' | 'repository_authentication' | 'repository_not_found' | 'repository_clone' | 'dns_resolution' | 'network_connection' | 'dependency_lockfile_out_of_sync' | 'dependency_resolution' | 'dependency_download' | 'runtime_version_unsupported' | 'missing_build_script' | 'compile_error' | 'dockerfile_invalid' | 'base_image_pull' | 'image_missing' | 'static_output_missing' | 'port_unavailable' | 'permission_denied' | 'invalid_configuration' | 'container_start' | 'build_error' | 'platform_internal' | 'cancelled' | 'build_timeout' | 'source_timeout' | 'image_pull_timeout' | 'health_check_timeout' | 'app_not_listening' | 'container_exited' | 'image_not_found' | 'registry_authentication' | 'registry_rate_limited' | 'image_platform_mismatch' | 'compose_file_invalid' | 'compose_variable_missing' | 'compose_policy_rejected' | 'compose_build_failed' | 'compose_up_failed' | 'compose_unavailable' | 'volume_mount' | 'route_activation' | 'registry_unavailable' | 'image_pull_failed' | 'dockerfile_copy_not_found' | 'static_output_rejected' | 'build_node_unreachable' | 'static_deploy_failed' | 'entrypoint_needs_capability' | 'compose_volumes_in_checkout' | 'unknown';
+export type DeploymentFailureCode = 'out_of_memory' | 'disk_exhausted' | 'timeout' | 'health_check_failed' | 'repository_authentication' | 'repository_not_found' | 'repository_clone' | 'dns_resolution' | 'network_connection' | 'dependency_lockfile_out_of_sync' | 'dependency_resolution' | 'dependency_download' | 'runtime_version_unsupported' | 'missing_build_script' | 'compile_error' | 'dockerfile_invalid' | 'base_image_pull' | 'image_missing' | 'static_output_missing' | 'port_unavailable' | 'permission_denied' | 'invalid_configuration' | 'container_start' | 'build_error' | 'platform_internal' | 'cancelled' | 'build_timeout' | 'source_timeout' | 'image_pull_timeout' | 'health_check_timeout' | 'app_not_listening' | 'container_exited' | 'image_not_found' | 'registry_authentication' | 'registry_rate_limited' | 'image_platform_mismatch' | 'compose_file_invalid' | 'compose_variable_missing' | 'compose_policy_rejected' | 'compose_build_failed' | 'compose_up_failed' | 'compose_unavailable' | 'volume_mount' | 'route_activation' | 'registry_unavailable' | 'image_pull_failed' | 'dockerfile_copy_not_found' | 'static_output_rejected' | 'build_node_unreachable' | 'static_deploy_failed' | 'entrypoint_needs_capability' | 'compose_volumes_in_checkout' | 'image_needs_root' | 'unknown';
 
 /**
  * API view of a failed deployment's classification.
@@ -14679,6 +14679,18 @@ export type DeploymentTokenResponse = {
     permissions?: Array<string> | null;
     project_id: number;
     token_prefix: string;
+    /**
+     * Temps should inject this active, unexpired token into deployments, but
+     * cannot read its stored value: it was stored with another encryption key
+     * than this server's. The token itself still works for whoever has it. A
+     * deploy that would inject it replaces it with a new one once Temps knows
+     * that no other key reads it. Until then such a deploy gets no
+     * `TEMPS_API_TOKEN` from Temps; one of an environment that has its own
+     * injected token gets that one as before. Always false for a token that is
+     * inactive or has expired: no deploy injects or replaces it. Set in the
+     * list of tokens only.
+     */
+    unreadable?: boolean;
     /**
      * Somebody made this token, it works, and it was not used for the
      * `unused_warning_days` of `GET /api-keys/limits`. One never used
@@ -98186,7 +98198,7 @@ export type CreateDeploymentTokenErrors = {
      */
     404: unknown;
     /**
-     * Token with this name already exists
+     * Token with this name already exists, or the encryption key this installation runs with does not fit its stored values; nothing was created
      */
     409: unknown;
     /**
@@ -98381,6 +98393,10 @@ export type RotateDeploymentTokenErrors = {
      * Deployment token not found
      */
     404: unknown;
+    /**
+     * The encryption key this installation runs with does not fit its stored values; the token was not changed
+     */
+    409: unknown;
     /**
      * Internal server error
      */

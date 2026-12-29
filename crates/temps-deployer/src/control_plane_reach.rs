@@ -10,7 +10,7 @@
 //! counterpart of [`crate::resolver_reachability`], which asks the same
 //! question about the DNS resolver.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use temps_network::resolver_access::{tcp_connect_in_process_netns, NetnsConnectError};
@@ -37,6 +37,21 @@ pub async fn running_container(docker: &temps_core::DockerHandle, network: &str)
     running_container_pid_on_network(docker, network)
         .await
         .map(|(container, _)| container)
+}
+
+/// What `host.docker.internal` stands for inside the containers Temps starts
+/// on this machine. Docker writes the name into each container; this machine
+/// does not know it, so it is asked of Docker, not of the system resolver.
+/// `None` when Docker does not say.
+pub async fn docker_host_gateway(docker: &temps_core::DockerHandle) -> Option<IpAddr> {
+    let docker = docker.cloned()?;
+    match crate::docker::network::default_bridge_gateway(&docker).await {
+        Ok(gateway) => gateway,
+        Err(error) => {
+            tracing::debug!(%error, "Could not inspect Docker's default bridge network");
+            None
+        }
+    }
 }
 
 /// Try each of `targets` in turn from one running container of `network`,

@@ -7,10 +7,13 @@
 use super::*;
 use crate::services::manager::pending_removals::drop_orphan;
 use crate::services::test_support::*;
-use crate::services::test_worker::{TestWorker, DENIED, DONE, HANGS_UP, NO_ROUTE, OPERATION};
+use crate::services::test_worker::{
+    TestWorker, DENIED, DONE, HANGS_UP, MONITOR_ID, NO_ROUTE, OPERATION,
+};
 use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
+use temps_service_protocol::removal::GONE_CONTAINER_ID;
 
 mod route;
 
@@ -457,6 +460,8 @@ struct Ran {
     asked: Vec<String>,
     row_deleted: bool,
     status_given_back: bool,
+    /// The record of the member's container that was written.
+    recorded: Option<String>,
 }
 
 impl Cluster {
@@ -548,6 +553,8 @@ impl Cluster {
         }
         // Whether the member's own node is lost.
         mock = self.client_reads(mock.append_query_results([node()]));
+        // What a record written of its container reads as.
+        mock = mock.append_query_results([vec![self.leftover()]]);
         for write in writes {
             mock = match write {
                 Some(rows_affected) => mock.append_exec_results([MockExecResult {
@@ -575,7 +582,7 @@ impl Cluster {
             .into_transaction_log()
             .iter()
             .flat_map(|transaction| transaction.statements())
-            .map(|statement| statement.sql.clone())
+            .map(ToString::to_string)
             .collect();
         let did = |verb: &str| {
             statements
@@ -587,6 +594,10 @@ impl Cluster {
             asked: self.worker.asked(),
             row_deleted: did("DELETE FROM"),
             status_given_back: did("UPDATE"),
+            recorded: statements
+                .iter()
+                .find(|sql| sql.starts_with("INSERT INTO \"orphaned_service_containers\""))
+                .cloned(),
         }
     }
 
@@ -649,19 +660,24 @@ impl Cluster {
         self.client_reads(mock)
     }
 
-    /// Remove the container a removed member of this cluster left on the worker,
-    /// its cluster restored since. Also whether its record was deleted.
-    async fn clean_up_a_leftover(&self) -> (Result<(), MemberStepError>, bool) {
-        let orphan = orphaned_service_containers::Model {
+    /// The container a removed member of this cluster left on the worker, its
+    /// cluster restored since.
+    fn leftover(&self) -> orphaned_service_containers::Model {
+        orphaned_service_containers::Model {
             id: 5,
             node_id: 3,
             container_name: self.member.container_name.clone(),
+            container_id: None,
             service_id: None,
             attempts: 1,
             last_error: None,
             created_at: Utc::now() - chrono::Duration::hours(1),
             updated_at: Utc::now(),
-        };
+        }
+    }
+
+    /// Remove [`Self::leftover`]. Also whether its record was deleted.
+    async fn clean_up_a_leftover(&self) -> (Result<(), MemberStepError>, bool) {
         let mock = MockDatabase::new(DatabaseBackend::Postgres)
             // No member under the name on that node, looked up twice.
             .append_query_results([Vec::<service_members::Model>::new(), vec![]]);
@@ -674,7 +690,7 @@ impl Cluster {
                 .into_connection(),
         );
         let manager = mock_service_manager_with_db(db.clone());
-        let cleaned = manager.remove_orphaned_container(&orphan).await;
+        let cleaned = manager.remove_orphaned_container(&self.leftover()).await;
         drop(manager);
         let record_deleted = Arc::try_unwrap(db)
             .expect("database released")
@@ -698,6 +714,20 @@ async fn a_dropped_member_is_deleted() {
     assert!(ran.result.is_ok(), "{ran:?}");
     assert_eq!(ran.asked, [OPERATION, MEMBER]);
     assert!(ran.row_deleted);
+    assert_eq!(ran.recorded, None, "its name is free");
+}
+
+/// A drop is sent to the monitor's container as it was found, by Docker's ID of
+/// it. One that arrives only after a Retry has rebuilt the monitor under the same
+/// name finds no such container, instead of dropping the new cluster's member.
+#[tokio::test]
+async fn a_drop_is_sent_to_the_monitors_container_by_its_id() {
+    let cluster = Cluster::on_a_worker_answering(|_| DONE).await;
+    cluster.remove(1, false, true).await;
+    assert_eq!(
+        cluster.worker.operations(),
+        [("drop_cluster_node".to_string(), MONITOR_ID.to_string())]
+    );
 }
 
 /// The connection is lost, the command fails, or the worker restarts and
@@ -1369,6 +1399,7 @@ async fn a_name_taken_during_the_clean_up_ends_it() {
         id: 5,
         node_id: 3,
         container_name: cluster.member.container_name.clone(),
+        container_id: None,
         service_id: Some(7),
         attempts: 0,
         last_error: None,
@@ -1382,13 +1413,18 @@ async fn a_name_taken_during_the_clean_up_ends_it() {
     let monitor = || vec![cluster.monitor.clone()];
     let node = || vec![cluster.worker.node.clone()];
 
+    // The monitor's container is looked up on its worker, then the name.
+    let looked_up = |mock: MockDatabase| {
+        cluster.client_reads(
+            mock.append_query_results([monitor()])
+                .append_query_results([node()]),
+        )
+    };
+
     // Free: the drop is sent.
-    let mock = MockDatabase::new(DatabaseBackend::Postgres)
-        .append_query_results([monitor()])
-        .append_query_results([node()])
-        .append_query_results([free()]);
-    let manager =
-        mock_service_manager_with_db(Arc::new(cluster.client_reads(mock).into_connection()));
+    let mock = looked_up(MockDatabase::new(DatabaseBackend::Postgres));
+    let mock = mock.append_query_results([free()]);
+    let manager = mock_service_manager_with_db(Arc::new(mock.into_connection()));
     let steps = MemberDrop::of_orphan(&manager, &cluster.service, &orphan);
     assert!(steps.drop_member(MonitorDrop::Graceful).await.is_ok());
     assert_eq!(cluster.worker.asked(), [OPERATION]);
@@ -1397,10 +1433,7 @@ async fn a_name_taken_during_the_clean_up_ends_it() {
     let taken = || vec![restored.clone()];
     let mut mock = MockDatabase::new(DatabaseBackend::Postgres);
     for _ in 0..4 {
-        mock = mock
-            .append_query_results([monitor()])
-            .append_query_results([node()])
-            .append_query_results([taken()]);
+        mock = looked_up(mock).append_query_results([taken()]);
     }
     let mock = mock.append_query_results([taken()]);
     let manager = mock_service_manager_with_db(Arc::new(mock.into_connection()));
@@ -1416,6 +1449,96 @@ async fn a_name_taken_during_the_clean_up_ends_it() {
         [OPERATION],
         "nothing more was asked"
     );
+}
+
+/// No row holds the name of a recorded container, so the one that is stopped to
+/// force its drop is named by its ID where that is known.
+#[tokio::test]
+async fn a_clean_up_stops_the_container_that_was_recorded() {
+    for (container_id, stopped) in [
+        (Some("01d0"), "/agent/services/01d0/stop"),
+        (Some(""), "/agent/services/cluster-member-3/stop"),
+        (None, "/agent/services/cluster-member-3/stop"),
+    ] {
+        let cluster = Cluster::on_a_worker_answering(|_| DONE).await;
+        let orphan = orphaned_service_containers::Model {
+            id: 5,
+            node_id: 3,
+            container_name: cluster.member.container_name.clone(),
+            container_id: container_id.map(str::to_string),
+            service_id: Some(7),
+            attempts: 0,
+            last_error: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let mock = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([Vec::<service_members::Model>::new()]);
+        let manager =
+            mock_service_manager_with_db(Arc::new(cluster.client_reads(mock).into_connection()));
+        let steps = MemberDrop::of_orphan(&manager, &cluster.service, &orphan);
+        steps.stop_container().await.expect("stopped");
+        let asked = cluster.worker.asked();
+        let paths: Vec<&str> = asked
+            .iter()
+            .filter_map(|asked| asked.split('?').next())
+            .collect();
+        assert_eq!(paths, [stopped]);
+    }
+}
+
+/// A worker that failed to stop a container named by its ID may have put no stop
+/// on record, so an older start could still run one that is merely not running:
+/// its drop is not forced then. One that is gone cannot run again, and a stop by
+/// name is on record before Docker is asked.
+#[tokio::test]
+async fn a_failed_stop_by_id_is_settled_only_by_a_container_that_is_gone() {
+    const FAILED: (&str, &str) = (
+        "500 Internal Server Error",
+        r#"{"success":false,"data":null,"error":"could not look up the name"}"#,
+    );
+    const EXITED: (&str, &str) = (
+        "200 OK",
+        r#"{"success":true,"data":{"container_name":"cluster-member-3","container_id":"01d0","running":false,"health":null,"state":"exited"},"error":null}"#,
+    );
+    const MISSING: (&str, &str) = (
+        "200 OK",
+        r#"{"success":true,"data":{"container_name":"cluster-member-3","container_id":null,"running":false,"health":null},"error":null}"#,
+    );
+    for (container_id, observed, settled) in [
+        (Some("01d0"), EXITED, false),
+        (Some("01d0"), MISSING, true),
+        (None, EXITED, true),
+    ] {
+        let cluster = Cluster::on_a_worker_answering(move |path| {
+            if path.contains("/stop") {
+                FAILED
+            } else {
+                observed
+            }
+        })
+        .await;
+        let orphan = orphaned_service_containers::Model {
+            id: 5,
+            node_id: 3,
+            container_name: cluster.member.container_name.clone(),
+            container_id: container_id.map(str::to_string),
+            service_id: Some(7),
+            attempts: 0,
+            last_error: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let mock = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([Vec::<service_members::Model>::new()]);
+        let mock = cluster.client_reads(cluster.client_reads(mock));
+        let manager = mock_service_manager_with_db(Arc::new(mock.into_connection()));
+        let stopped = MemberDrop::of_orphan(&manager, &cluster.service, &orphan)
+            .stop_container()
+            .await;
+        assert_eq!(stopped.is_ok(), settled, "{container_id:?}: {stopped:?}");
+        assert_eq!(cluster.worker.asked().len(), 2, "stopped, then observed");
+    }
 }
 
 /// An in-place restore releases the containers its cluster's removed members left
@@ -1468,6 +1591,7 @@ async fn a_clean_up_drops_from_the_monitor_it_looked_up() {
         id: 5,
         node_id: 3,
         container_name: "cluster-member-3".to_string(),
+        container_id: None,
         service_id: Some(7),
         attempts: 0,
         last_error: None,
@@ -1529,9 +1653,11 @@ fn older_agent() -> impl Fn(&str) -> (&'static str, &'static str) + Send + 'stat
     }
 }
 
-/// The name is free once the container is gone, and another service may have
-/// taken it: an older agent's "removed" is a removal, and nothing more is asked
-/// for under the name.
+/// The container's name is free on the node once it is gone, and another service
+/// may have taken it: an older agent's "removed" is a removal, and nothing more
+/// is asked for under the name. Whether the data volume went too is not known, so
+/// the member's row goes only with a record that keeps the name from the next
+/// member, for an updated agent to clear the volume.
 #[tokio::test]
 async fn an_older_agent_is_asked_for_a_removal_once() {
     let cluster = Cluster::on_a_worker_answering(older_agent()).await;
@@ -1539,16 +1665,25 @@ async fn an_older_agent_is_asked_for_a_removal_once() {
     assert_eq!(ran.asked, [OPERATION, MEMBER]);
     assert!(ran.result.is_ok(), "{ran:?}");
     assert!(ran.row_deleted, "{ran:?}");
+    let record = ran.recorded.expect("the name stays reserved");
+    assert!(record.contains(&cluster.member.container_name), "{record}");
+    assert!(record.contains(GONE_CONTAINER_ID), "{record}");
 }
 
-/// The same for the container a removed member left on a node that was lost.
+/// The same for the container a removed member left on a node that was lost: its
+/// record stays.
 #[tokio::test]
 async fn an_older_agent_is_asked_for_a_leftover_once() {
     let cluster = Cluster::on_a_worker_answering(older_agent()).await;
     let (cleaned, record_deleted) = cluster.clean_up_a_leftover().await;
     assert_eq!(cluster.worker.asked(), [MEMBER]);
-    cleaned.expect("removed");
-    assert!(record_deleted);
+    let error = cleaned.expect_err("the volume may be left");
+    assert!(
+        matches!(&error, MemberStepError::VolumesNotReported { container_name, node_id: 3 }
+            if container_name == &cluster.member.container_name),
+        "{error:?}"
+    );
+    assert!(!record_deleted);
 }
 
 /// The member of a refused removal gets its status back also when that takes

@@ -15,7 +15,7 @@ const FEATURES = Object.keys(API_FEATURES) as DeploymentApiFeature[]
 /**
  * What a new project's apps may do in the Temps API. `undefined` until somebody
  * chooses: the server then applies its default for new projects, which is what
- * is shown.
+ * is shown. Nothing is, until that default is known.
  */
 export function ProjectApiAccessOption({
   value,
@@ -27,10 +27,8 @@ export function ProjectApiAccessOption({
   disabled?: boolean
 }) {
   const capability = useDeliveryProjectCapability()
-  const shown = value ?? {
-    mode: capability.data?.default_deployment_api_access ?? 'none',
-    features: [],
-  }
+  const mode = value?.mode ?? capability.data?.default_deployment_api_access
+  const features = value?.features ?? []
   return (
     <section aria-labelledby="new-project-api-access" className="@container">
       <h3 id="new-project-api-access" className="font-medium">
@@ -42,13 +40,22 @@ export function ProjectApiAccessOption({
       </p>
       <div className="space-y-4">
         <DeploymentApiAccessFields
-          mode={shown.mode}
-          features={shown.features}
+          mode={mode}
+          features={features}
           available={FEATURES}
-          onModeChange={(mode) => onChange({ ...shown, mode })}
-          onFeaturesChange={(features) => onChange({ ...shown, features })}
+          onModeChange={(chosen) => onChange({ mode: chosen, features })}
+          onFeaturesChange={(chosen) =>
+            onChange({ mode: 'features', features: chosen })
+          }
           disabled={disabled}
         />
+        {mode === undefined && (
+          <p role="status" className="text-sm text-muted-foreground">
+            {capability.isError
+              ? 'Could not load the default for new projects. It applies unless you choose.'
+              : 'Loading the default for new projects. It applies unless you choose.'}
+          </p>
+        )}
         {noFeatureChosen(value) && (
           <p role="status" className="text-sm text-destructive">
             Choose at least one feature.

@@ -975,7 +975,7 @@ describe('BlobError', () => {
   it('should create missing config error for token', () => {
     const error = BlobError.missingConfig('token');
     expect(error.message).toContain('TEMPS_API_TOKEN');
-    expect(error.message).toContain('once Blob is allowed in its Settings, under Deployment tokens');
+    expect(error.message).toContain('when Blob is allowed in its Settings, under Deployment tokens, and the token there is active');
     expect(error.message).toContain('TEMPS_TOKEN');
     expect(error.code).toBe('MISSING_CONFIG');
   });

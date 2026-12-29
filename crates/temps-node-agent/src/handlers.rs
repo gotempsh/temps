@@ -456,6 +456,7 @@ fn container_error_status(error: &temps_deployer::DeployerError) -> StatusCode {
         crate::service_handlers::stop_service,
         crate::service_handlers::start_service,
         crate::service_handlers::remove_service,
+        crate::service_handlers::identified_removal::remove_service_container,
         crate::service_handlers::service_status,
         crate::service_handlers::service_exec,
         crate::service_handlers::operation::service_operation,

@@ -21,15 +21,27 @@ use temps_entities::project_deployment_api_access::{
 /// for sensitive actions is met. Choosing none asks for nothing, and neither
 /// does leaving the choice to the instance's default. The assistant may not
 /// give access, as it may not change it.
+///
+/// A choice that means nothing is refused here, before the creation makes
+/// anything: a template's repository is created before its project.
 pub(super) async fn authorize(
     authorizer: &dyn SensitiveActionAuthorizer,
     auth: &AuthContext,
     access: Option<&SetDeploymentApiAccessRequest>,
     assistant_call: bool,
 ) -> Result<(), Problem> {
-    let Some(access) = access.filter(|access| access.mode != DeploymentApiAccess::NoToken) else {
+    let Some(access) = access else {
         return Ok(());
     };
+    access.checked_features().map_err(|invalid| {
+        temps_core::error_builder::bad_request()
+            .title("Invalid Access To The Temps API")
+            .detail(format!("{invalid}. Nothing was created."))
+            .build()
+    })?;
+    if access.mode == DeploymentApiAccess::NoToken {
+        return Ok(());
+    }
     if assistant_call {
         return Err(temps_core::error_builder::bad_request()
             .title("Access Is Given In The Console")
@@ -196,6 +208,17 @@ mod tests {
             .await
             .expect_err("not the assistant");
         assert_eq!(problem.status_code, StatusCode::BAD_REQUEST);
+        // A choice that means nothing is refused before anything is made.
+        for unclear in [
+            access(DeploymentApiAccess::NoToken, &[DeploymentApiFeature::Kv]),
+            access(DeploymentApiAccess::Full, &[DeploymentApiFeature::Kv]),
+            access(DeploymentApiAccess::Features, &[]),
+        ] {
+            let problem = authorize(&Ask, &admin, Some(&unclear), false)
+                .await
+                .expect_err("unclear");
+            assert_eq!(problem.status_code, StatusCode::BAD_REQUEST, "{unclear:?}");
+        }
         // What it may give reaches the second factor.
         let problem = authorize(&Ask, &flags_only, Some(&flags), false)
             .await

@@ -655,7 +655,7 @@ describe('KVError', () => {
   it('should create missing config error for token', () => {
     const error = KVError.missingConfig('token');
     expect(error.message).toContain('TEMPS_API_TOKEN');
-    expect(error.message).toContain('once KV is allowed in its Settings, under Deployment tokens');
+    expect(error.message).toContain('when KV is allowed in its Settings, under Deployment tokens, and the token there is active');
     expect(error.message).toContain('TEMPS_TOKEN');
     expect(error.code).toBe('MISSING_CONFIG');
   });

@@ -463,8 +463,9 @@ impl AuthContext {
         self.effective_role.has_permission(permission)
     }
 
-    /// What a refusal for want of `permission` says. The token of a deployed
-    /// app is refused by its project's choice, so that names the setting.
+    /// What a refusal for want of `permission` says. The token deploys give an
+    /// app is held to its project's choice, so that names the setting. One a
+    /// person made has permissions of its own, which the setting does not change.
     pub fn missing_permission_detail(&self, permission: &Permission) -> String {
         let refusal = format!("This operation requires the {permission} permission");
         let feature = deployment_permission_for(permission)
@@ -476,8 +477,9 @@ impl AuthContext {
             });
         match feature {
             Some(feature) => format!(
-                "{refusal}. The project of this token does not allow it: turn on '{}' under \
-                 {DEPLOYMENT_API_ACCESS_SETTING}",
+                "{refusal}, which this token does not have. If a deploy gave the app the token, \
+                 turn on '{}' under {DEPLOYMENT_API_ACCESS_SETTING}. If somebody made the token, \
+                 change its permissions there",
                 feature.as_str()
             ),
             None => refusal,
@@ -819,9 +821,10 @@ mod tests {
         let app = deployment_token_ctx(7, vec![DeploymentTokenPermission::EventsWrite]);
         assert_eq!(
             app.missing_permission_detail(&Permission::KvWrite),
-            "This operation requires the kv:write permission. The project of this token does \
-             not allow it: turn on 'kv' under 'Access to the Temps API' in the project's \
-             Settings, Deployment tokens"
+            "This operation requires the kv:write permission, which this token does not have. If \
+             a deploy gave the app the token, turn on 'kv' under 'Access to the Temps API' in the \
+             project's Settings, Deployment tokens. If somebody made the token, change its \
+             permissions there"
         );
         for (caller, permission) in [
             (&app, Permission::UsersWrite),

@@ -4,7 +4,7 @@
 use super::tests::{environment_with_deployment, setup_test_env};
 use super::*;
 use sea_orm::sea_query::OnConflict;
-use temps_entities::deployment_tokens::MANAGED_TELEMETRY;
+use temps_entities::deployment_tokens::{MANAGED_TELEMETRY, MANAGED_TELEMETRY_REPLACED};
 use temps_entities::project_deployment_api_access::{
     permissions_for, DeploymentApiFeature, SetDeploymentApiAccessRequest,
 };
@@ -77,8 +77,9 @@ fn a_feature_is_stored_under_the_name_it_is_sent_with() {
     }
 }
 
-/// A new project has no access until the instance's default says otherwise: its
-/// deployments get no token until somebody chooses, and can still send telemetry.
+/// A new project has full access unless the instance's default says otherwise.
+/// With none, its deployments get no token until somebody chooses, and can still
+/// send telemetry.
 #[tokio::test]
 async fn a_new_project_follows_the_instances_default() {
     use temps_entities::{projects, settings};
@@ -91,7 +92,25 @@ async fn a_new_project_follows_the_instances_default() {
         project.slug = Set(slug.to_string());
         project.insert(db.db.as_ref())
     };
-    let project = new_project("closed-by-default").await.unwrap();
+    let opened = new_project("open-by-default").await.unwrap();
+    let access = service.deployment_api_access(opened.id).await.unwrap();
+    assert_eq!(access.mode, DeploymentApiAccess::Full);
+
+    settings::Entity::insert(settings::ActiveModel {
+        id: Set(1),
+        data: Set(serde_json::json!({ "default_deployment_api_access": "none" })),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+    })
+    .on_conflict(
+        OnConflict::column(settings::Column::Id)
+            .update_column(settings::Column::Data)
+            .to_owned(),
+    )
+    .exec_without_returning(db.db.as_ref())
+    .await
+    .unwrap();
+    let project = new_project("closed").await.unwrap();
     let environment = environment_with_deployment(&db, project.id, "production")
         .await
         .0
@@ -129,24 +148,6 @@ async fn a_new_project_follows_the_instances_default() {
         permissions(&service, project.id, token.token_id).await,
         ["flags:read", "events:write"]
     );
-
-    settings::Entity::insert(settings::ActiveModel {
-        id: Set(1),
-        data: Set(serde_json::json!({ "default_deployment_api_access": "full" })),
-        created_at: Set(Utc::now()),
-        updated_at: Set(Utc::now()),
-    })
-    .on_conflict(
-        OnConflict::column(settings::Column::Id)
-            .update_column(settings::Column::Data)
-            .to_owned(),
-    )
-    .exec_without_returning(db.db.as_ref())
-    .await
-    .unwrap();
-    let opened = new_project("open").await.unwrap();
-    let access = service.deployment_api_access(opened.id).await.unwrap();
-    assert_eq!(access.mode, DeploymentApiAccess::Full);
 }
 
 /// A project from before the choice behaves as before: full access.
@@ -564,4 +565,98 @@ async fn a_telemetry_token_nothing_reads_any_more_is_replaced() {
     }
     let same = issued(telemetry(&service, neighbour).await.unwrap());
     assert_eq!(same.token_id, own.token_id);
+
+    // The one that was replaced is still in running deployments, so it cannot
+    // be given more either.
+    let replaced = service.get_token(project.id, lost.token_id).await.unwrap();
+    assert_eq!(
+        replaced.managed_purpose.as_deref(),
+        Some(MANAGED_TELEMETRY_REPLACED)
+    );
+    let widened = service
+        .update_token(
+            project.id,
+            lost.token_id,
+            UpdateDeploymentTokenRequest {
+                permissions: Some(vec!["*".to_string()]),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(matches!(
+        widened,
+        Err(DeploymentTokenServiceError::ManagedTokenPermissions { .. })
+    ));
+}
+
+/// A telemetry token is read again by later deploys. With a key that opens
+/// nothing people entered it is not made, like the API token: the right key could
+/// not read it.
+#[tokio::test]
+async fn no_telemetry_token_is_made_with_a_key_that_does_not_fit() {
+    let Some((db, _, project)) = setup_test_env().await else {
+        return;
+    };
+    let environment = environment_with_deployment(&db, project.id, "one")
+        .await
+        .0
+        .id;
+    let encryption = Arc::new(EncryptionService::new(&"c".repeat(64)).unwrap());
+    encryption.set_saves(temps_core::saves::Saves::OnlyMadeByTemps);
+    let service = DeploymentTokenService::new(db.connection_arc(), encryption);
+    let refused = service
+        .get_or_create_telemetry_token(project.id, environment)
+        .await
+        .unwrap_err();
+    assert!(refused.is_refused_by_key(), "{refused}");
+    assert!(service
+        .find_telemetry_token(project.id, environment)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+/// Choosing no access asks nobody for a second factor, so it adds nothing to a
+/// token its owner narrowed. Another project's token is left alone.
+#[tokio::test]
+async fn no_access_gives_a_narrowed_token_nothing_it_did_not_have() {
+    let Some((db, service, project)) = setup_test_env().await else {
+        return;
+    };
+    let environment = environment_with_deployment(&db, project.id, "production")
+        .await
+        .0
+        .id;
+    let token = issued(
+        service
+            .get_or_create_deployment_token(project.id, Some(environment), None)
+            .await
+            .unwrap(),
+    );
+    for (held, expected) in [
+        (vec!["flags:read"], vec![]),
+        (vec!["flags:read", "events:write"], vec!["events:write"]),
+        (vec!["*"], vec!["events:write"]),
+    ] {
+        service
+            .update_token(
+                project.id,
+                token.token_id,
+                UpdateDeploymentTokenRequest {
+                    permissions: Some(held.iter().map(|name| name.to_string()).collect()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        service
+            .set_deployment_api_access(project.id, choose(DeploymentApiAccess::NoToken, &[]))
+            .await
+            .unwrap();
+        assert_eq!(
+            permissions(&service, project.id, token.token_id).await,
+            expected,
+            "{held:?}"
+        );
+    }
 }

@@ -92,6 +92,14 @@ export function cutOff(
   return used.filter((feature) => !next.features.includes(feature))
 }
 
+/** Features the apps may use now that `next` leaves out: the list is replaced. */
+export function noLongerAllowed(
+  next: { mode: DeploymentApiAccess; features: DeploymentApiFeature[] },
+  current: { mode: DeploymentApiAccess; features: DeploymentApiFeature[] }
+): DeploymentApiFeature[] {
+  return current.mode === 'features' ? cutOff(next, current.features) : []
+}
+
 function describe(access: DeploymentApiAccessResponse, slug: string): void {
   newline()
   keyValue('Project', slug)
@@ -154,12 +162,16 @@ export async function projectDeploymentAccessAction(options: DeploymentAccessOpt
   }
 
   const lost = cutOff(next, current.used_features)
+  const dropped = noLongerAllowed(next, current).filter((feature) => !lost.includes(feature))
   if (!options.yes && !options.json) {
     if (lost.length > 0) warning(`The project uses ${lost.join(', ')}, which would stop working.`)
+    if (dropped.length > 0) {
+      warning(`Its apps may use ${dropped.join(', ')} now, and no longer could: the new choice replaces the old one.`)
+    }
     if (next.mode !== 'full') {
       const confirmed = await promptConfirm({
         message: 'This applies to running apps at once. Continue?',
-        default: lost.length === 0,
+        default: lost.length === 0 && dropped.length === 0,
       })
       if (!confirmed) {
         cancelled()
@@ -182,4 +194,9 @@ export async function projectDeploymentAccessAction(options: DeploymentAccessOpt
     }`
   )
   info('Running apps are already held to it. A change from or to "none" adds or removes TEMPS_API_TOKEN on the next deploy.')
+  if (updated.mode !== 'none') {
+    info(
+      'A token of theirs that is inactive or has expired stays so: activate it, or delete it to have a new one made, in the project settings under Deployment tokens.'
+    )
+  }
 }

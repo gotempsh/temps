@@ -83,6 +83,7 @@ pub use missing_key::{
     would_create_key, MissingKeyError,
 };
 pub use retention::{settings_retention_resolver, RETENTION_REFRESH_INTERVAL};
+pub use saves::settle_for_command;
 pub use service::{
     anonymous_telemetry_preference, data_dir_from_environment, installation_mode,
     stateless_instance_id, stateless_telemetry_anonymous_id, stored_clickhouse_compression,

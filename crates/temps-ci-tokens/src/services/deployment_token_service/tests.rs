@@ -960,6 +960,7 @@ fn test_token_response_structure() {
         created_at: Utc::now(),
         created_by: Some(1),
         auto_injected: false,
+        unreadable: false,
         unused: false,
         managed_purpose: None,
     };
@@ -3344,3 +3345,5 @@ async fn concurrent_regeneration_of_a_legacy_token_hands_out_one_value() {
         first
     );
 }
+
+mod encryption_key;
