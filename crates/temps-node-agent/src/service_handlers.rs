@@ -228,6 +228,7 @@ use absent_removal::{container_already_absent, remove_absent_service_volumes};
 mod attachments;
 mod container_name;
 mod create_claim;
+mod data_volume;
 use container_name::name_of_container;
 use create_claim::{create_refused, CreateInProgress, WorkloadCreateInProgress};
 pub mod identified_removal;
@@ -1620,6 +1621,7 @@ pub async fn service_status(
                 state: lifecycle,
                 compute_ip,
                 observed,
+                data_volume: None,
             })
             .into_response()
         }
@@ -1627,13 +1629,9 @@ pub async fn service_status(
             // Container not found = not running
             if e.to_string().contains("404") || e.to_string().contains("No such container") {
                 ok_response(ServiceStatus {
+                    data_volume: data_volume::exists(docker, &name).await,
                     container_name: name,
-                    container_id: None,
-                    running: false,
-                    health: None,
-                    state: None,
-                    compute_ip: None,
-                    observed: None,
+                    ..Default::default()
                 })
                 .into_response()
             } else {
@@ -2431,6 +2429,7 @@ pub async fn list_services(State(state): State<Arc<AgentState>>) -> impl IntoRes
                         state: c.state.as_ref().map(|s| s.to_string()),
                         compute_ip: None,
                         observed: None,
+                        data_volume: None,
                     }
                 })
                 .collect();
@@ -4126,8 +4125,17 @@ mod failed_create_cleanup_tests {
                     .into_response()
             }
             (Method::GET, p) if p.starts_with("volumes/") => {
-                daemon.record(format!("inspect volume {}", &p["volumes/".len()..]));
-                (StatusCode::NOT_FOUND, message("no such volume")).into_response()
+                let name = &p["volumes/".len()..];
+                daemon.record(format!("inspect volume {name}"));
+                if daemon.existing_volumes.contains(name) {
+                    axum::Json(serde_json::json!({
+                        "Name": name, "Driver": "local", "Mountpoint": "/stub",
+                        "Labels": {}, "Scope": "local", "Options": {}
+                    }))
+                    .into_response()
+                } else {
+                    (StatusCode::NOT_FOUND, message("no such volume")).into_response()
+                }
             }
             (Method::DELETE, p) if p.starts_with("volumes/") => {
                 daemon.record(format!("remove volume {}", &p["volumes/".len()..]));
@@ -4304,6 +4312,48 @@ mod failed_create_cleanup_tests {
                 .await
                 .into_response()
         })
+    }
+
+    /// The control plane gives a new cluster member a name only if no data volume
+    /// is left under it: the status says so when no container has the name, and
+    /// asks Docker nothing more when one has.
+    #[tokio::test]
+    async fn a_status_without_a_container_says_whether_its_volume_is_there() {
+        use axum::response::IntoResponse;
+        for (volume, container, data_volume) in [
+            ("orders_data", false, serde_json::json!(true)),
+            ("other_data", false, serde_json::json!(false)),
+            ("orders_data", true, serde_json::Value::Null),
+        ] {
+            let daemon = std::sync::Arc::new(
+                StubDaemon::new(Pull::Hang, ContainerCreate::Created, false)
+                    .with_existing_volume(volume),
+            );
+            if container {
+                *daemon.container_labels.lock().expect("labels") = Some(serde_json::json!({}));
+            }
+            let (state, server) = agent_on(&daemon).await;
+
+            let response = super::service_status(
+                axum::extract::State(state),
+                axum::extract::Path("orders".to_string()),
+            )
+            .await
+            .into_response();
+            let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .expect("the answer");
+            let answer: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+
+            assert_eq!(answer["data"]["data_volume"], data_volume, "{answer}");
+            assert_eq!(
+                daemon.count("inspect volume"),
+                usize::from(!container),
+                "{:?}",
+                daemon.events()
+            );
+            server.abort();
+        }
     }
 
     /// Regression: the control plane gives up on a create after its request

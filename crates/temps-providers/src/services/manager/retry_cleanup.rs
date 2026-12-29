@@ -20,19 +20,18 @@
 //! container does not stop a Retry. The name of a data member is recorded, and so
 //! reserved, until an updated agent has cleared the volume.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 
 use chrono::Utc;
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, TransactionTrait};
 use temps_entities::{external_services, service_members};
-use temps_providers_core::externalsvc::naming::postgres_cluster_monitor_container_name;
 use temps_service_protocol::removal::GONE_CONTAINER_ID;
 use tracing::{debug, error, info, warn};
 
 use super::cluster_members::MemberStepError;
 use super::member_container::RemovedContainer;
-use super::member_ownership::{planned_containers, volume_to_keep, MemberRemains};
+use super::member_ownership::{planned_monitors, volume_to_keep, MemberRemains, PlannedContainer};
 use crate::services::{
     is_role_monitor, rollback_before_error, ClusterMemberRequest, ExternalServiceError,
     ExternalServiceManager,
@@ -61,13 +60,15 @@ impl ExternalServiceManager {
     /// Remove the containers and data volumes of `leftover`, the members of the
     /// failed attempt at cluster `service_id`, and then their rows, so that it
     /// can be built again as `rebuilt`. See the module docs for a container that
-    /// stays. On `Err` the rows are kept and the service is `failed` again, with
+    /// stays, and [`Self::free_cluster_ordinals`] for the names `taken` by something
+    /// else. On `Err` the rows are kept and the service is `failed` again, with
     /// the reason.
     pub(super) async fn clear_failed_attempt(
         &self,
         service_id: i32,
         leftover: &[service_members::Model],
         rebuilt: &[ClusterMemberRequest],
+        taken: &HashSet<String>,
     ) -> Result<(), ExternalServiceError> {
         // Whose container is known to be gone.
         let mut gone = Vec::new();
@@ -153,7 +154,7 @@ impl ExternalServiceManager {
             }
         }
         let cleared = if in_the_way.is_empty() {
-            self.replace_leftover_members(service_id, &to_record, rebuilt)
+            self.replace_leftover_members(service_id, &to_record, rebuilt, taken)
                 .await
         } else {
             Err(ExternalServiceError::ParameterValidationFailed {
@@ -182,35 +183,33 @@ impl ExternalServiceManager {
         leftover: Vec<service_members::Model>,
         rebuilt: &[ClusterMemberRequest],
     ) -> Result<(), ExternalServiceError> {
-        let remains = match self
-            .remains_before_retry(service_id, &leftover, rebuilt)
-            .await
-        {
-            Ok(remains) => remains,
+        match self.plan_clean_up(service_id, leftover, rebuilt).await {
+            Ok((own, taken)) => {
+                self.clear_failed_attempt(service_id, &own, rebuilt, &taken)
+                    .await
+            }
             Err(error) => {
                 self.mark_retry_failed(service_id, &error).await;
-                return Err(error);
+                Err(error)
             }
-        };
-        let own: Vec<service_members::Model> = leftover
-            .into_iter()
-            .filter(|member| remains.get(&member.id) == Some(&MemberRemains::ContainerAndVolume))
-            .collect();
-        self.clear_failed_attempt(service_id, &own, rebuilt).await
+        }
     }
 
-    /// What a claimed Retry of cluster `service_id` may remove of each of its
-    /// `leftover` members. `Err` if it must not remove any: the cluster could
-    /// not be rebuilt as `rebuilt`, or something would be lost track of, since
-    /// the members' rows go with them.
-    async fn remains_before_retry(
+    /// Those of its `leftover` members that a claimed Retry of cluster
+    /// `service_id` removes, and the names that something else has where the
+    /// cluster is `rebuilt`. `Err` if it must not remove any: the cluster could
+    /// not be rebuilt, or something would be lost track of, since the members'
+    /// rows go with them.
+    async fn plan_clean_up(
         &self,
         service_id: i32,
-        leftover: &[service_members::Model],
+        mut leftover: Vec<service_members::Model>,
         rebuilt: &[ClusterMemberRequest],
-    ) -> Result<HashMap<i32, MemberRemains>, ExternalServiceError> {
+    ) -> Result<(Vec<service_members::Model>, HashSet<String>), ExternalServiceError> {
         let not_rebuilt = |error: ExternalServiceError| match error {
-            taken @ ExternalServiceError::ServiceContainerNameConflict { .. } => taken,
+            refused @ (ExternalServiceError::ServiceContainerNameConflict { .. }
+            | ExternalServiceError::ParameterValidationFailed { .. }
+            | ExternalServiceError::ClusterPortsUnavailable { .. }) => refused,
             error => ExternalServiceError::InternalError {
                 reason: format!(
                     "{error}. The cluster was not rebuilt; retry it again, or delete it"
@@ -219,25 +218,34 @@ impl ExternalServiceManager {
         };
         let service = self.get_service(service_id).await?;
         // A data member takes another number instead.
-        let mut monitor = planned_containers(&service.name, rebuilt);
-        monitor.retain(|(name, _)| *name == postgres_cluster_monitor_container_name(&service.name));
+        let monitor = planned_monitors(&service.name, rebuilt);
         self.refuse_names_on_shared_machines(&service, &monitor)
             .await
             .map_err(not_rebuilt)?;
         let remains = self
-            .remains_by_member(service_id, leftover)
+            .remains_by_member(service_id, &leftover)
             .await
             .map_err(not_rebuilt)?;
-        match volume_to_keep(leftover, &remains) {
-            None => Ok(remains),
-            Some(reason) => Err(ExternalServiceError::ParameterValidationFailed {
+        if let Some(reason) = volume_to_keep(&leftover, &remains) {
+            return Err(ExternalServiceError::ParameterValidationFailed {
                 service_id,
                 reason: format!(
                     "{reason}, so the cluster was not rebuilt and nothing was removed. Delete \
                      this cluster, which keeps that volume, and create it again with another name"
                 ),
-            }),
+            });
         }
+        leftover
+            .retain(|member| remains.get(&member.id) == Some(&MemberRemains::ContainerAndVolume));
+        let own: Vec<PlannedContainer> = leftover
+            .iter()
+            .map(|member| (member.container_name.clone(), member.node_id))
+            .collect();
+        let (_, taken) = self
+            .free_cluster_ordinals(service_id, &service.name, rebuilt, &own)
+            .await
+            .map_err(not_rebuilt)?;
+        Ok((leftover, taken))
     }
 
     /// Delete the member rows of cluster `service_id` and record the containers
@@ -252,6 +260,7 @@ impl ExternalServiceManager {
         service_id: i32,
         to_record: &[StillThere<'_>],
         rebuilt: &[ClusterMemberRequest],
+        taken: &HashSet<String>,
     ) -> Result<(), ExternalServiceError> {
         let service = self.get_service(service_id).await?;
         let txn = self.db.begin().await?;
@@ -270,7 +279,7 @@ impl ExternalServiceManager {
                 .filter(service_members::Column::ServiceId.eq(service_id))
                 .exec(&txn)
                 .await?;
-            self.new_cluster_ordinals(&txn, service_id, &service.name, rebuilt)
+            self.new_cluster_ordinals(&txn, service_id, &service.name, rebuilt, taken)
                 .await
         }
         .await;
@@ -426,7 +435,7 @@ mod tests {
             on("replica", rebuilt_on),
         ];
         let result = manager
-            .clear_failed_attempt(7, &[left(1), left(2)], &rebuilt)
+            .clear_failed_attempt(7, &[left(1), left(2)], &rebuilt, &HashSet::new())
             .await;
         drop(manager);
         let paths = worker.asked();
@@ -578,6 +587,7 @@ mod tests {
                     7,
                     &leftover,
                     &[on("monitor", Some(3)), on("primary", Some(3))],
+                    &HashSet::new(),
                 )
                 .await
                 .expect("an older agent does not stop it");
@@ -690,7 +700,7 @@ mod tests {
         // The same layout again: refused, with nothing forgotten.
         let same = [on("monitor", Some(3)), on("primary", Some(3))];
         manager
-            .clear_failed_attempt(service.id, &leftover, &same)
+            .clear_failed_attempt(service.id, &leftover, &same, &HashSet::new())
             .await
             .expect_err("the worker does not answer");
         assert_eq!(members().await, leftover);
@@ -706,7 +716,7 @@ mod tests {
         // Away from that worker.
         let elsewhere = [on("monitor", None), on("primary", None)];
         manager
-            .clear_failed_attempt(service.id, &leftover, &elsewhere)
+            .clear_failed_attempt(service.id, &leftover, &elsewhere, &HashSet::new())
             .await
             .expect("cleared");
         assert!(members().await.is_empty());
@@ -721,7 +731,13 @@ mod tests {
             let (db, manager) = (db.clone(), manager.clone());
             async move {
                 manager
-                    .new_cluster_ordinals(db.as_ref(), service.id, "orders", &members)
+                    .new_cluster_ordinals(
+                        db.as_ref(),
+                        service.id,
+                        "orders",
+                        &members,
+                        &HashSet::new(),
+                    )
                     .await
             }
         };
@@ -784,6 +800,8 @@ mod tests {
             .append_query_results([vec![service.clone()]])
             // The clean-up.
             .append_query_results([vec![service.clone()]])
+            .append_query_results([NOBODY])
+            .append_query_results([no_records()])
             .append_query_results([NOBODY])
             .append_query_results([vec![worker.node.clone()]])
             .append_query_results([vec![worker.settings.clone()]])

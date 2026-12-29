@@ -21,6 +21,7 @@ mod deleted_members;
 mod env_overrides;
 mod env_vars;
 mod environment_postgres_login;
+mod free_names;
 mod health;
 mod healthcheck;
 mod image_source;

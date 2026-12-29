@@ -1982,7 +1982,13 @@ async fn new_ordinals(
     let db = db.append_query_results([Vec::<external_services::Model>::new()]);
     let manager = mock_service_manager_with_db(Arc::new(db.into_connection()));
     manager
-        .new_cluster_ordinals(manager.db.as_ref(), 7, "orders", members)
+        .new_cluster_ordinals(
+            manager.db.as_ref(),
+            7,
+            "orders",
+            members,
+            &std::collections::HashSet::new(),
+        )
         .await
 }
 

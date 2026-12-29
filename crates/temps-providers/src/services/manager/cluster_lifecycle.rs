@@ -585,7 +585,9 @@ impl ExternalServiceManager {
                     }
                     other => other,
                 })?;
-        self.new_cluster_ordinals(lock, service_id, &service.name, &effective_members)
+        // What else has a name is looked up before the clean-up, with no lock held.
+        let taken = std::collections::HashSet::new();
+        self.new_cluster_ordinals(lock, service_id, &service.name, &effective_members, &taken)
             .await?;
 
         // Update status to "creating" and clear previous error

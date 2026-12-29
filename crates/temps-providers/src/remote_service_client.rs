@@ -161,6 +161,11 @@ pub struct RemoteServiceStatus {
     /// `None` from agents that predate it.
     #[serde(default)]
     pub observed: Option<temps_service_protocol::ObservationStamp>,
+    /// Whether the data volume `{container_name}_data` is there although no
+    /// container has the name. `None` when one has, when Docker did not say, and
+    /// from agents that predate it.
+    #[serde(default)]
+    pub data_volume: Option<bool>,
 }
 
 /// The free-form exec route of agents older than the operations.

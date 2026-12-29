@@ -190,6 +190,11 @@ impl ExternalServiceManager {
         self.check_initial_tls_mode(&request.name, default_tls_mode)
             .await?;
 
+        if topology == "cluster" {
+            self.refuse_monitor_in_the_way(&request.name, &request.members)
+                .await?;
+        }
+
         let encryption = self.encryption_service.clone();
         // Start transaction
         let service = self

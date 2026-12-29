@@ -163,6 +163,35 @@ pub async fn remove_service_container(
     expected_id: Option<&str>,
     container_removed: impl FnOnce(),
 ) -> Result<ContainerRemoval, RemovalError> {
+    let data = DataVolumes::Remove;
+    remove(docker, container_name, expected_id, data, container_removed).await
+}
+
+/// [`remove_service_container`] of container `expected_id`, leaving every
+/// volume: they may be another service's.
+pub async fn remove_service_container_only(
+    docker: &Docker,
+    container_name: &str,
+    expected_id: &str,
+) -> Result<ContainerRemoval, RemovalError> {
+    let data = DataVolumes::Keep;
+    remove(docker, container_name, Some(expected_id), data, || {}).await
+}
+
+/// What a removal does with the container's data volumes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DataVolumes {
+    Remove,
+    Keep,
+}
+
+async fn remove(
+    docker: &Docker,
+    container_name: &str,
+    expected_id: Option<&str>,
+    data: DataVolumes,
+    container_removed: impl FnOnce(),
+) -> Result<ContainerRemoval, RemovalError> {
     let data_volume = format!("{container_name}_data");
     let found = look_up(docker, container_name).await?;
     let matches = |found: &Found| expected_id.is_none_or(|expected| expected == found.id);
@@ -198,7 +227,9 @@ pub async fn remove_service_container(
             if !already_gone {
                 container_removed();
             }
-            if expected_id.is_none() {
+            if data == DataVolumes::Keep {
+                found.volumes.clear();
+            } else if expected_id.is_none() {
                 found.volumes.insert(data_volume);
             }
             let volumes_left = volumes_left(docker, container_name, found.volumes).await;
@@ -226,6 +257,9 @@ pub async fn remove_service_container(
                 Some(other) => Ok(ContainerRemoval::Replaced {
                     container_id: other.id,
                 }),
+                None if data == DataVolumes::Keep => {
+                    Ok(ContainerRemoval::Absent { volumes_left: None })
+                }
                 None => Ok(ContainerRemoval::Absent {
                     volumes_left: volumes_left(docker, container_name, [data_volume]).await,
                 }),

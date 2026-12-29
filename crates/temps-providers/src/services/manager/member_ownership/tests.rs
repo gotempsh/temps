@@ -24,7 +24,7 @@ use temps_entities::{
 use super::super::cluster_members::{
     DropSteps, DroppedFromMonitor, HeldRemoval, MemberContainer, MemberDrop,
 };
-use super::super::cluster_restore::{RestoreSeed, OUTCOME_UNTOUCHED};
+use super::super::cluster_restore::{rebuilt_ordinals, RestoreSeed, OUTCOME_UNTOUCHED};
 use super::*;
 use crate::externalsvc::postgres_cluster_walg_restore::StagedClusterBackup;
 use crate::externalsvc::ServiceType;
@@ -132,13 +132,26 @@ impl Installation {
         .expect("insert a member")
     }
 
+    /// Volume `{name}_data` is there until it is removed.
+    fn volume(&self, name: &str) {
+        let path = format!("/volumes/{name}_data");
+        self.docker.respond_until_deleted(
+            &path,
+            json!({
+                "Name": format!("{name}_data"), "Driver": "local", "Mountpoint": "/fake",
+                "Labels": {}, "Scope": "local", "Options": {}
+            }),
+            &[&path],
+        );
+    }
+
     /// Container `name` exists with `id`, labelled as Temps labels the service
-    /// type `service_type`. Removing it, or its volume, succeeds.
+    /// type `service_type`, and so does its volume. Removing them succeeds.
     fn container(&self, name: &str, id: &str, service_type: &str) {
-        self.docker.respond(
-            Method::GET,
+        self.volume(name);
+        let deletes = [format!("/containers/{name}"), format!("/containers/{id}")];
+        self.docker.respond_until_deleted(
             &format!("/containers/{name}/json"),
-            200,
             json!({
                 "Id": id,
                 "Name": format!("/{name}"),
@@ -148,6 +161,7 @@ impl Installation {
                     "sh.temps.service.name": name,
                 } },
             }),
+            &deletes.each_ref().map(String::as_str),
         );
         for path in [
             format!("/containers/{name}"),
@@ -262,6 +276,7 @@ impl Installation {
             .collect();
         let seed = RestoreSeed {
             ordinal: 1,
+            ordinals: rebuilt_ordinals(&members),
             container_name: SHARED.to_string(),
             staged: StagedClusterBackup {
                 volume: "staged".to_string(),
@@ -562,7 +577,7 @@ async fn a_retry_with_a_replica_before_the_primary_keeps_each_members_node() {
     let Some(host) = Installation::new("a replica before the primary").await else {
         return;
     };
-    let worker = host.worker(agent).await;
+    let worker = host.worker(|_| NOT_FOUND).await;
     let mut reachable = worker.settings.clone().into_active_model();
     let mut data = worker.settings.data.clone();
     data["multi_node"]["private_address"] = json!("10.52.0.10");
@@ -665,7 +680,10 @@ async fn a_volume_a_deletion_leaves_is_reported() {
     assert!(host.find(cluster.id).await.is_none());
     assert_eq!(
         host.changes_to("member-id"),
-        ["DELETE /containers/member-id"]
+        [
+            "POST /containers/member-id/stop",
+            "DELETE /containers/member-id"
+        ]
     );
     assert_eq!(host.changes_to(SHARED), Vec::<String>::new());
     assert_eq!(
@@ -713,7 +731,10 @@ async fn a_volume_a_members_removal_leaves_is_reported() {
     assert_eq!(removed, left);
     assert_eq!(
         host.changes_to("member-id"),
-        ["DELETE /containers/member-id"]
+        [
+            "POST /containers/member-id/stop",
+            "DELETE /containers/member-id"
+        ]
     );
     assert_eq!(host.changes_to(SHARED), Vec::<String>::new());
 }
@@ -1050,6 +1071,11 @@ const REMOTE_CONTAINER: (&str, &str) = (
     "200 OK",
     r#"{"success":true,"data":{"container_name":"x","container_id":"standalone-id","running":true,"health":null},"error":null}"#,
 );
+/// No container has the name, and the agent does not say whether a volume does.
+const NOT_FOUND: (&str, &str) = (
+    "200 OK",
+    r#"{"success":true,"data":{"container_name":"x","container_id":null,"running":false,"health":null},"error":null}"#,
+);
 const REMOTE_REMOVED: (&str, &str) = (
     "200 OK",
     r#"{"success":true,"data":"removed with its data volumes","error":null}"#,
@@ -1092,6 +1118,8 @@ async fn a_worker_is_not_asked_to_remove_another_services_container() {
     assert_eq!(
         asked,
         [
+            // Older versions ran it under its bare name.
+            "/agent/services/orders-1/status",
             "/agent/services/postgres-orders-1/status",
             "/agent/services/postgres-orders-monitor/containers/standalone-id",
             "/agent/services/postgres-orders-monitor/status",
@@ -1593,7 +1621,12 @@ async fn a_replica_takes_the_next_name_no_service_has() {
     let cluster = host.failed_cluster(1).await;
     let ordinal = host
         .manager
-        .next_member_ordinal(cluster.id, "orders", &host.members_of(cluster.id).await)
+        .next_member_ordinal(
+            cluster.id,
+            "orders",
+            None,
+            &host.members_of(cluster.id).await,
+        )
         .await
         .expect("an ordinal");
     assert_eq!(ordinal, 3);
@@ -1790,3 +1823,6 @@ async fn a_member_leaves_a_lost_node_where_another_service_has_its_name() {
             .expect("make room for the next one");
     }
 }
+
+mod identity;
+mod rebuild;

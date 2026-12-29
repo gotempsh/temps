@@ -84,6 +84,20 @@ struct Rule {
     query_contains: Option<String>,
     status: StatusCode,
     body: Value,
+    /// The deletes that end the rule, and how many calls came before it.
+    until_deleted: Option<(Vec<String>, usize)>,
+}
+
+impl Rule {
+    fn holds(&self, calls: &[Call]) -> bool {
+        let Some((deletes, before)) = &self.until_deleted else {
+            return true;
+        };
+        !calls
+            .iter()
+            .skip(*before)
+            .any(|call| call.method == "DELETE" && deletes.contains(&call.path))
+    }
 }
 
 #[derive(Default)]
@@ -190,6 +204,18 @@ impl FakeDocker {
         self.push_rule(method, path_prefix, None, status, body);
     }
 
+    /// Answer `GET path_prefix` with `body` until one of the paths `deletes` is
+    /// asked to be deleted, as for a container or volume that is there.
+    pub fn respond_until_deleted(&self, path_prefix: &str, body: Value, deletes: &[&str]) {
+        self.respond(Method::GET, path_prefix, 200, body);
+        let mut state = lock(&self.state);
+        let before = state.calls.len();
+        if let Some(rule) = state.rules.last_mut() {
+            let deletes = deletes.iter().map(ToString::to_string).collect();
+            rule.until_deleted = Some((deletes, before));
+        }
+    }
+
     /// Like [`Self::respond`], for requests whose raw query string also
     /// contains `query_contains` (e.g. `name=temps-sandbox-egress-proxy`).
     pub fn respond_when(
@@ -245,6 +271,7 @@ impl FakeDocker {
             query_contains,
             status,
             body,
+            until_deleted: None,
         });
     }
 
@@ -432,6 +459,7 @@ async fn handle(state: Arc<Mutex<State>>, request: Request<Body>) -> Response {
             .find(|r| {
                 r.method == method
                     && path.starts_with(&r.path_prefix)
+                    && r.holds(&state.calls)
                     && r.query_contains
                         .as_deref()
                         .is_none_or(|part| query.contains(part))
@@ -611,6 +639,22 @@ mod tests {
             calls[1].starts_with("POST /containers/create?"),
             "{calls:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_object_is_there_until_it_is_deleted() {
+        let fake = FakeDocker::start().await.expect("fake");
+        let docker = fake.docker();
+        let volume = json!({
+            "Name": "v", "Driver": "local", "Mountpoint": "/fake",
+            "Labels": {}, "Scope": "local", "Options": {}
+        });
+        fake.respond_until_deleted("/volumes/v", volume, &["/volumes/v"]);
+        docker.inspect_volume("v").await.expect("there");
+        let _ = docker
+            .remove_volume("v", None::<bollard::query_parameters::RemoveVolumeOptions>)
+            .await;
+        docker.inspect_volume("v").await.expect_err("deleted");
     }
 
     #[tokio::test]

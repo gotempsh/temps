@@ -192,6 +192,7 @@ fn an_agent_reported_transitional_state_changes_nothing() {
         state: Some(state.to_string()),
         compute_ip: None,
         observed: None,
+        data_volume: None,
     };
     for busy in ["restarting", "paused", "removing"] {
         let observed = MemberContainerState::from_agent_status(&status(busy));
@@ -233,6 +234,7 @@ fn agent_states_are_classified() {
         state: None,
         compute_ip: None,
         observed: None,
+        data_volume: None,
     };
     assert_eq!(
         MemberContainerState::from_agent_status(&status(true, true)),
