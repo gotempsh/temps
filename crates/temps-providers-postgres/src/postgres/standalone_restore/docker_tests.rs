@@ -42,15 +42,19 @@ gosu postgres psql -X -v ON_ERROR_STOP=1 -p "$NODE_PORT" -d "$POSTGRES_DB" \
   -c "ALTER TABLE restored_rows OWNER TO \"$POSTGRES_USER\""
 SLOT=pgautofailover_standby_9
 COPY=/var/lib/postgresql/slot-copy
+COPIED=
 for ATTEMPT in $(seq 1 20); do
   rm -rf "$COPY"
   gosu postgres psql -X -v ON_ERROR_STOP=1 -p "$NODE_PORT" \
     -c "SELECT pg_create_physical_replication_slot('$SLOT', true)
         WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = '$SLOT')"
-  if cp -a "$P/pg_replslot/$SLOT" "$COPY" && [ -s "$COPY/state" ]; then break; fi
+  if cp -a "$P/pg_replslot/$SLOT" "$COPY" && [ -s "$COPY/state" ]; then
+    COPIED=1
+    break
+  fi
 done
-if [ ! -s "$COPY/state" ]; then
-  echo "slot $SLOT was dropped before it could be copied, $ATTEMPT times in a row" >&2
+if [ -z "$COPIED" ]; then
+  echo "slot $SLOT could not be copied whole, $ATTEMPT times in a row (the keeper drops it)" >&2
   exit 1
 fi
 rm -rf /var/lib/postgresql/basebackup
