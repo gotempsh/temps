@@ -30,17 +30,32 @@ const BASE_BACKUP: &str = "/var/lib/postgresql/basebackup";
 /// (`pgautofailover_standby_9`), and a base backup with a standby's
 /// leftovers (`-R`: `standby.signal` and `primary_conninfo`) and the slot,
 /// copied in as a backup tool that keeps `pg_replslot` would.
+///
+/// The keeper drops the slot of a standby its monitor does not know, about
+/// once a second. So the slot is copied as soon as it exists, before the base
+/// backup, and created again if it was dropped before the copy was whole.
 const BACKUP_THE_MEMBER: &str = r#"set -e
 P=/var/lib/postgresql/pgdata
 gosu postgres psql -X -v ON_ERROR_STOP=1 -p "$NODE_PORT" -d "$POSTGRES_DB" \
   -c "CREATE TABLE restored_rows (v text)" \
   -c "INSERT INTO restored_rows VALUES ('from the cluster')" \
   -c "ALTER TABLE restored_rows OWNER TO \"$POSTGRES_USER\""
-gosu postgres psql -X -v ON_ERROR_STOP=1 -p "$NODE_PORT" \
-  -c "SELECT pg_create_physical_replication_slot('pgautofailover_standby_9', true)"
+SLOT=pgautofailover_standby_9
+COPY=/var/lib/postgresql/slot-copy
+for ATTEMPT in $(seq 1 20); do
+  rm -rf "$COPY"
+  gosu postgres psql -X -v ON_ERROR_STOP=1 -p "$NODE_PORT" \
+    -c "SELECT pg_create_physical_replication_slot('$SLOT', true)
+        WHERE NOT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name = '$SLOT')"
+  if cp -a "$P/pg_replslot/$SLOT" "$COPY" && [ -s "$COPY/state" ]; then break; fi
+done
+if [ ! -s "$COPY/state" ]; then
+  echo "slot $SLOT was dropped before it could be copied, $ATTEMPT times in a row" >&2
+  exit 1
+fi
 rm -rf /var/lib/postgresql/basebackup
 gosu postgres pg_basebackup -p "$NODE_PORT" -D /var/lib/postgresql/basebackup -X stream -R -c fast
-cp -a "$P/pg_replslot/pgautofailover_standby_9" /var/lib/postgresql/basebackup/pg_replslot/
+mv "$COPY" "/var/lib/postgresql/basebackup/pg_replslot/$SLOT"
 chmod -R a+rX /var/lib/postgresql/basebackup
 "#;
 
