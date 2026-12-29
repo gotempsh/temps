@@ -13,7 +13,9 @@
 //!   stopped, and what it found.
 //! - `email_inbound_handled`: messages Temps finished with. Deleting a
 //!   received message leaves its object in the bucket until it expires, so
-//!   without this record the sweep would bring deleted mail back.
+//!   without this record the sweep would bring deleted mail back. A trigger
+//!   writes it on every deletion too: when only the binary is rolled back,
+//!   the older release stores and deletes mail without recording it.
 //! - `email_inbound_missed`: messages it found, waiting for the worker. Not
 //!   receipts, which an older binary would read as notifications and give up.
 //!
@@ -65,6 +67,24 @@ CREATE TABLE IF NOT EXISTS email_inbound_handled (
 );
 CREATE INDEX IF NOT EXISTS email_inbound_handled_arrived_idx
     ON email_inbound_handled (inbound_domain_id, arrived_at);
+
+CREATE OR REPLACE FUNCTION email_inbound_remember_deleted() RETURNS trigger AS $$
+BEGIN
+    -- Not when the domain itself goes, which deletes its messages.
+    INSERT INTO email_inbound_handled AS h
+        (inbound_domain_id, ses_message_id, arrived_at, recipients)
+    SELECT d.id, OLD.ses_message_id, OLD.received_at, jsonb_build_array(OLD.recipient)
+    FROM email_inbound_domains d WHERE d.id = OLD.inbound_domain_id
+    ON CONFLICT (inbound_domain_id, ses_message_id) DO UPDATE
+        SET recipients = h.recipients || excluded.recipients
+        WHERE NOT h.recipients @> excluded.recipients;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS email_inbound_remember_deleted ON email_inbound_messages;
+CREATE TRIGGER email_inbound_remember_deleted
+    AFTER DELETE ON email_inbound_messages
+    FOR EACH ROW EXECUTE FUNCTION email_inbound_remember_deleted();
 
 CREATE TABLE IF NOT EXISTS email_inbound_missed (
     id BIGSERIAL PRIMARY KEY,
@@ -118,6 +138,8 @@ CREATE TABLE IF NOT EXISTS email_inbound_missed (
         }
         tx.execute_unprepared(
             r#"
+DROP TRIGGER IF EXISTS email_inbound_remember_deleted ON email_inbound_messages;
+DROP FUNCTION IF EXISTS email_inbound_remember_deleted();
 DROP TABLE IF EXISTS email_inbound_missed;
 DROP TABLE IF EXISTS email_inbound_handled;
 DROP TABLE IF EXISTS email_inbound_recovery;

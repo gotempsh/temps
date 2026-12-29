@@ -256,6 +256,61 @@ async fn a_message_deleted_while_it_is_queued_is_not_brought_back() {
     assert_eq!(outbox(&h).await.len(), 1, "announced once");
 }
 
+/// Only the binary was rolled back for a while. The older release stores and
+/// deletes mail without a record of it, and leaves the queue as it was.
+#[tokio::test]
+async fn mail_deleted_under_an_older_release_is_not_brought_back() {
+    let Some((h, recovery)) = receiving().await else {
+        return;
+    };
+    for id in ["queued", "never-seen"] {
+        store(&h, id, &[SUPPORT], Span::hours(1));
+        let key = format!("mail/{id}");
+        let body = receipt_json(id, &[SUPPORT], &h.bucket(), &key, &h.topic());
+        h.ingest.ingest(&h.topic(), &body).await.unwrap();
+    }
+    execute(&h, "DELETE FROM email_inbound_handled").await;
+    execute(
+        &h,
+        "INSERT INTO email_inbound_missed (inbound_domain_id, ses_message_id, s3_key, stored_at) \
+         SELECT inbound_domain_id, ses_message_id, s3_key, received_at \
+         FROM email_inbound_messages WHERE ses_message_id = 'queued'",
+    )
+    .await;
+    for message in email_inbound_messages::Entity::find()
+        .all(h.db.as_ref())
+        .await
+        .unwrap()
+    {
+        h.mailbox.delete_message(message.id).await.unwrap();
+    }
+
+    rewind(&h).await;
+    assert_eq!(recovery.run_once().await.unwrap(), 0);
+    assert!(work(&h).await.is_empty());
+    assert_eq!(stored_for(&h, SUPPORT).await, 0);
+    assert_eq!(outbox(&h).await.len(), 2, "announced once each");
+}
+
+/// Deleting a domain deletes its messages, which must not leave a record for
+/// a domain that is gone.
+#[tokio::test]
+async fn a_domain_with_stored_mail_can_be_deleted() {
+    let Some((h, _)) = receiving().await else {
+        return;
+    };
+    let body = h.deliver("last", &[SUPPORT]);
+    h.ingest.ingest(&h.topic(), &body).await.unwrap();
+    assert_eq!(stored_for(&h, SUPPORT).await, 1);
+    execute(&h, "DELETE FROM email_inbound_domains").await;
+    assert_eq!(stored_for(&h, SUPPORT).await, 0);
+    let handled = email_inbound_handled::Entity::find()
+        .count(h.db.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(handled, 0);
+}
+
 /// The outage was short: the sweep found the message, someone deleted it, and
 /// SNS' next try only comes now. A recipient SES' header left out still gets
 /// it.
