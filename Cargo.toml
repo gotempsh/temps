@@ -228,9 +228,9 @@ tracing = "0.1.40"
 tracing-subscriber = { version = "0.3.18", features = ["env-filter", "std", "fmt", "registry"] }
 
 # OpenTelemetry export of the server's own spans (`temps serve --otel-export`).
-# opentelemetry_sdk must stay >= 0.32.1 (GHSA-w9wp-h8wv-79jx, see item 2b
-# below); the four crates move in lockstep, tracing-opentelemetry 0.34 pairs
-# with opentelemetry 0.33.
+# opentelemetry_sdk must stay >= 0.32.1, where GHSA-w9wp-h8wv-79jx is fixed; the
+# four crates move in lockstep, tracing-opentelemetry 0.34 pairs with
+# opentelemetry 0.33.
 opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace"] }
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "grpc-tonic", "http-proto", "reqwest-blocking-client", "tls-ring", "tls-webpki-roots"] }
@@ -569,8 +569,6 @@ prost-build = "0.14"
 pulldown-cmark = "0.13"
 qrcode = "0.15.0"
 quick-xml = { version = "0.43", features = ["serialize"] }
-relay-event-schema = { git = "https://github.com/getsentry/relay", rev = "ca7e20d" }
-relay-protocol = { git = "https://github.com/getsentry/relay", rev = "ca7e20d" }
 reqwest-otlp = { package = "reqwest", version = "0.13", default-features = false, features = ["blocking", "rustls"] }
 rsa = "0.10"
 rtnetlink = "0.24"
@@ -781,38 +779,6 @@ debug = false
 #      PRs that each failed CI because Dependabot proposed bumping one pingora
 #      crate at a time, leaving the rest pinned to 0.8.1 and breaking compilation).
 #
-# 2b. GHSA-w9wp-h8wv-79jx / CVE-2026-48504: opentelemetry_sdk 0.30.0 (MEDIUM)
-#    - RESOLVED 2026-10-05 by removing the dependency, not by upgrading it.
-#    - Path was: relay-event-schema (git pin getsentry/relay) → opentelemetry-proto
-#      0.30 → opentelemetry_sdk 0.30.0 (a non-optional dependency of
-#      opentelemetry-proto 0.30, so no feature selection could drop it).
-#    - An upgrade is not available: the fix is opentelemetry_sdk 0.32.1, and relay
-#      master (@417cfe9, 2026-10-05) still declares opentelemetry-proto 0.31,
-#      whose SDK is also vulnerable. 0.30 -> 0.32 is semver-incompatible, so a
-#      version [patch] cannot reach it either.
-#    - relay-event-schema at the pinned rev declares
-#      `opentelemetry-proto = { features = ["gen-tonic", "trace"] }` but never
-#      references `opentelemetry_proto` in its source. The [patch.crates-io] at
-#      the end of this file swaps it for an empty local crate
-#      (crates/patches/opentelemetry-proto-unused), which takes opentelemetry_sdk,
-#      opentelemetry 0.30 and tonic 0.13 out of Cargo.lock and the binary.
-#    - Reachability before the fix: none. No crate in this workspace or in relay
-#      instantiated BaggagePropagator or called a TextMapPropagator on inbound
-#      headers; the module was compiled but dead.
-#    - When bumping the relay rev, two things can happen:
-#        * relay starts importing opentelemetry_proto: relay-event-schema stops
-#          compiling against the empty crate.
-#        * relay's requirement moves past 0.30 (e.g. to 0.31): the patch no longer
-#          matches, Cargo skips it with only an "unused patch" warning, and the
-#          real crate and a vulnerable SDK come back with no compile error.
-#      The second case is caught by the dependency_guard_tests in
-#      crates/temps-error-tracking/src/lib.rs, which read Cargo.lock and fail if
-#      opentelemetry_sdk < 0.32.1 is locked or relay's opentelemetry-proto is no
-#      longer the local stub. After a bump, also check
-#      `cargo tree -i opentelemetry_sdk --target all` matches nothing (or only
-#      >= 0.32.1). Remove the patch once relay's opentelemetry-proto pulls
-#      opentelemetry_sdk >= 0.32.1.
-#
 # 3. GHSA-xxx: libcrux-intrinsics 0.0.3 (HIGH severity, dev-dependency only)
 #    - Path: testcontainers → russh → libcrux-ml-kem → libcrux-intrinsics 0.0.3
 #    - Fix: Requires russh to upgrade libcrux dependencies
@@ -902,10 +868,5 @@ debug = false
 # Patched dependencies
 # ============================================================================
 [patch.crates-io]
-# relay-event-schema declares opentelemetry-proto but never uses it; the real
-# crate drags in opentelemetry_sdk 0.30 (GHSA-w9wp-h8wv-79jx). See item 2b above
-# and crates/patches/opentelemetry-proto-unused/Cargo.toml.
-opentelemetry-proto = { path = "crates/patches/opentelemetry-proto-unused" }
-
 # SQLx compatibility layer; the native library is libsqlite3-sys 0.39.1.
 libsqlite3-sys = { path = "crates/patches/libsqlite3-sys-compat" }

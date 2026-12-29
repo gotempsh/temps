@@ -22,9 +22,9 @@ pub(super) fn validate(settings: Option<&IngestSettings>) -> Result<(), Envelope
                     .is_some_and(|v| v != "auto" && v != "never")
             })
     }) {
-        return Err(EnvelopeError::InvalidPayload(
-            "invalid inference setting".into(),
-        ));
+        return Err(EnvelopeError::InvalidPayload {
+            reason: "invalid inference setting".into(),
+        });
     }
     Ok(())
 }
@@ -54,8 +54,10 @@ impl RequestInference {
         records: impl Iterator<Item = &'a mut BTreeMap<String, String>>,
     ) -> Result<(), EnvelopeError> {
         // Borrowed bounded parse: no second copy of bodies or attribute values.
-        let batch: Batch<'_> = serde_json::from_slice(payload)
-            .map_err(|_| EnvelopeError::InvalidPayload("invalid inference batch".into()))?;
+        let batch: Batch<'_> =
+            serde_json::from_slice(payload).map_err(|_| EnvelopeError::InvalidPayload {
+                reason: "invalid inference batch".into(),
+            })?;
         if batch.version != Some(2) {
             return Ok(());
         }

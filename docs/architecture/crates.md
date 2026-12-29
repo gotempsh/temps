@@ -54,7 +54,7 @@ Self-contained libraries, leaf types and wire protocols with few or no internal 
 | [`temps-memory`](../../crates/temps-memory) | Workflow memory contract for AI runs: the WorkflowMemoryProvider trait, fact types and the in-sandbox memory shell script | **1**: ai-agents |  |
 | [`temps-netpol-ebpf-common`](../../crates/temps-netpol-ebpf-common) | Map key and value layouts shared by the network policy eBPF programs and their loader | **1**: workload-netpol |  |
 | [`temps-plugin-protocol`](../../crates/temps-plugin-protocol) | External plugin wire protocol: manifest, handshake, channel messages and proxy headers shared by the platform and the plugin SDK | **3**: deployments, external-plugins, plugin-sdk |  |
-| [`temps-sentry-protocol`](../../crates/temps-sentry-protocol) | Reader for the parts of Sentry's wire format Temps ingests: envelopes, events, sessions and CSP reports | none |  |
+| [`temps-sentry-protocol`](../../crates/temps-sentry-protocol) | Reader for the parts of Sentry's wire format Temps ingests: envelopes, events, sessions and CSP reports | **1**: error-tracking |  |
 | [`temps-service-protocol`](../../crates/temps-service-protocol) | Managed-service types the control plane and node agents exchange, and the engine interface a worker calls without building the engines | **5**: dns, node-agent, nodes, providers, providers-core |  |
 | [`temps-signatures`](../../crates/temps-signatures) | Known exploit request signatures, shared by Shield and netwatch (ADR 066, D8) | **1**: shield |  |
 | [`temps-workflows-sdk`](../../crates/temps-workflows-sdk) | Rust durable workflow client and authenticated executor for Temps | none |  |

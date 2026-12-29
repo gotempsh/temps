@@ -34,7 +34,9 @@ struct Metric<'a> {
 }
 
 fn invalid() -> EnvelopeError {
-    EnvelopeError::InvalidPayload("invalid or unsupported trace_metric batch".into())
+    EnvelopeError::InvalidPayload {
+        reason: "invalid or unsupported trace_metric batch".into(),
+    }
 }
 
 pub fn decode(

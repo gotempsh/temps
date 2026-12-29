@@ -137,7 +137,11 @@ fn framed(kind: &str, payload: &Value) -> Vec<u8> {
 /// An event through the envelope and through the older single-event endpoint;
 /// the second is recorded only when it differs.
 async fn both_event_routes(payload: &Value) -> Value {
-    let bytes = [b"{}\n{\"type\":\"event\"}\n", payload.to_string().as_bytes()].concat();
+    let bytes = [
+        b"{}\n{\"type\":\"event\"}\n",
+        payload.to_string().as_bytes(),
+    ]
+    .concat();
     let enveloped = parse(&bytes);
     let single = match provider().parse_json_event(payload.clone(), &auth()).await {
         Ok(parsed) => json!({ "events": [event(&parsed)] }),
@@ -210,7 +214,10 @@ fn check(name: &str, actual: BTreeMap<String, Value>) {
             ));
         }
     }
-    let missing: Vec<_> = expected.keys().filter(|c| !actual.contains_key(*c)).collect();
+    let missing: Vec<_> = expected
+        .keys()
+        .filter(|c| !actual.contains_key(*c))
+        .collect();
     assert!(missing.is_empty(), "{name}: cases not run: {missing:?}");
     assert!(
         differences.is_empty(),

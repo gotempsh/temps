@@ -183,7 +183,7 @@ Ordered by impact over effort:
   - `temps-logs` → `temps-deployment-logs`.
   - `temps-dns-resolver` → `temps-node-dns`.
 
-**Leave as they are.** These clusters are well-shaped: cloud (protocol → client → cloud), analytics plugins (after fixing their edges), import adapters, networking (network, wireguard, edge, routes), and the separate-binary crates (`captcha-wasm`, `git-credential`, `preview-gateway`, `pty-agent`, `vm-agent`, `agents-mcp-proxy`). Do not delete `crates/patches/opentelemetry-proto-unused`: it is a deliberate lockfile security patch.
+**Leave as they are.** These clusters are well-shaped: cloud (protocol → client → cloud), analytics plugins (after fixing their edges), import adapters, networking (network, wireguard, edge, routes), and the separate-binary crates (`captcha-wasm`, `git-credential`, `preview-gateway`, `pty-agent`, `vm-agent`, `agents-mcp-proxy`).
 
 ### P4: delete dead and legacy code
 

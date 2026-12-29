@@ -2,16 +2,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Browser CSP reports become native issues; NEL becomes native structured
-//! logs, matching the current Relay ca7e20d protocol destination. These adapters
+//! logs, as Sentry treats them. These adapters
 //! use the same scoped ingestion services, admission and retention as SDK data.
 use super::envelope::{ItemHeader, ItemType};
 use crate::providers::{AuthContext, ParsedErrorEvent};
-use relay_event_schema::protocol::{Csp, Event, SecurityReportType};
-use relay_protocol::{Annotated, FromValue};
 use serde::Deserialize;
 use serde_json::{value::RawValue, Value};
 use std::collections::BTreeMap;
 use temps_otel::types::{LogAttributeType, LogRecord, LogSeverity, ResourceInfo};
+use temps_sentry_protocol::security::{csp_event, SecurityReportError, MAX_REPORT_BYTES};
 
 /// Adapt the two official browser report HTTP endpoints to the shared envelope
 /// dispatch, preserving auth/admission/native-service behavior for mixed data.
@@ -87,24 +86,19 @@ pub fn csp(
     envelope_id: Option<String>,
     index: usize,
 ) -> Result<Option<ParsedErrorEvent>, &'static str> {
-    if payload.len() > 64 * 1024 {
+    if payload.len() > MAX_REPORT_BYTES {
         return Err("CSP report exceeds 64 KiB");
     }
     let source: Value = serde_json::from_slice(payload).map_err(|_| "invalid security JSON")?;
     let mut raw = if header.ty == ItemType::RawSecurity {
-        match SecurityReportType::from_json(payload)
-            .map_err(|_| "invalid security report schema")?
-        {
-            Some(SecurityReportType::Csp) => {}
-            _ => return Ok(None),
-        }
-        let mut event = Event::default();
-        Csp::apply_to_event(payload, &mut event).map_err(|_| "invalid CSP report schema")?;
-        let normalized = Annotated::new(event)
-            .to_json()
-            .map_err(|_| "CSP report normalization failed")?;
-        let mut value: Value =
-            serde_json::from_str(&normalized).map_err(|_| "CSP report normalization failed")?;
+        let event = csp_event(payload).map_err(|error| match error {
+            SecurityReportError::TooLarge { .. } => "CSP report exceeds 64 KiB",
+            SecurityReportError::Unreadable(_) => "invalid security report schema",
+            SecurityReportError::InvalidCsp(_) => "invalid CSP report schema",
+        })?;
+        let Some(mut value) = event else {
+            return Ok(None);
+        };
         value["type"] = Value::String("csp".into());
         value["temps.security_report"] = source.clone();
         value
@@ -131,9 +125,7 @@ pub fn csp(
         }
     }
     super::mapper::validate_event_metadata(&raw).map_err(|_| "invalid security event metadata")?;
-    let event = Event::from_value(raw.clone().into());
     let mut data = super::mapper::convert_sentry_event_to_error_data(
-        &event,
         raw.clone(),
         auth.project_id,
         auth.environment_id,
@@ -454,8 +446,8 @@ mod tests {
             &params,
         )
         .unwrap();
-        let parsed = super::super::envelope::Envelope::parse_for_ingestion(&framed).unwrap();
-        assert_eq!(parsed.items_with_payloads().count(), 1);
+        let parsed = super::super::envelope::Envelope::from_slice(&framed).unwrap();
+        assert_eq!(parsed.items().len(), 1);
         assert!(frame_browser_reports(b"{}", true, &params).is_err());
         assert!(frame_browser_reports(
             &serde_json::to_vec(&vec![json!({}); 101]).unwrap(),

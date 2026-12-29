@@ -4,9 +4,12 @@
 //! Sentry Error Provider Implementation
 
 use async_trait::async_trait;
-use relay_protocol::FromValue;
 use serde_json::Value;
 use std::sync::Arc;
+use temps_sentry_protocol::{
+    event::{Event, EventId},
+    session::{SessionAggregates, SessionUpdate},
+};
 
 use super::{AuthContext, ErrorProvider, ParsedErrorEvent, ProviderError};
 use crate::sentry::{dsn_service::DSNService, envelope::Envelope, envelope::EnvelopeItem, mapper};
@@ -39,9 +42,9 @@ pub struct ParsedSentryEnvelope {
     pub client_outcomes: Vec<crate::sentry::client_reports::ClientReport>,
     pub check_ins: Vec<temps_monitoring::cron_monitors::MonitorCheckIn>,
     /// Session updates, counted into release health (ADR 111, D3).
-    pub sessions: Vec<relay_event_schema::protocol::SessionUpdate>,
+    pub sessions: Vec<SessionUpdate>,
     /// Pre-aggregated sessions of server-mode SDKs.
-    pub session_aggregates: Vec<relay_event_schema::protocol::SessionAggregates>,
+    pub session_aggregates: Vec<SessionAggregates>,
     /// Files sent with the envelope's event or feedback (ADR 111, D4).
     pub attachments: Option<crate::sentry::attachments::ParsedAttachments>,
     pub unsupported: std::collections::BTreeMap<&'static str, usize>,
@@ -77,8 +80,8 @@ impl SentryProvider {
         request: Option<&crate::sentry::inference::RequestInference>,
     ) -> Result<ParsedSentryEnvelope, ProviderError> {
         // Parse Sentry envelope
-        let envelope = Envelope::parse_for_ingestion(payload)
-            .map_err(|e| ProviderError::Parsing(e.to_string()))?;
+        let envelope =
+            Envelope::from_slice(payload).map_err(|e| ProviderError::Parsing(e.to_string()))?;
 
         let mut parsed_events = Vec::new();
         let mut logs = Vec::new();
@@ -98,52 +101,16 @@ impl SentryProvider {
         let mut session_aggregate_items = 0usize;
         let mut attachments = crate::sentry::attachments::AttachmentCollector::default();
 
-        let envelope_id = envelope.event_id();
+        let envelope_event_id = envelope.event_id();
+        let envelope_id = envelope_event_id.map(|id| id.to_string());
         // Process each item in the envelope
-        for (index, (header, item, payload)) in envelope.items_with_payloads().enumerate() {
+        for (index, (header, item)) in envelope.into_items().enumerate() {
+            let header = &header;
             match item {
                 EnvelopeItem::Event(event) => {
-                    // Extract event ID first
-                    let event_id = event
-                        .value()
-                        .and_then(|e| e.id.value().map(|id| id.to_string()))
-                        .ok_or_else(|| ProviderError::Validation("Event missing ID".to_string()))?;
-                    if event_id.bytes().all(|byte| byte == b'0') {
-                        return Err(ProviderError::Validation(
-                            "Event ID must be nonzero hexadecimal".into(),
-                        ));
-                    }
-
-                    // Keep the submitted JSON, including nulls and unknown contexts.
-                    // Relay's normalized representation is used for validation, not
-                    // as a lossy replacement for the native source payload.
-                    let mut raw_event: Value = serde_json::from_slice(payload).map_err(|_| {
-                        ProviderError::Validation("Invalid Sentry event JSON".into())
-                    })?;
-                    let fields = raw_event.as_object_mut().ok_or_else(|| {
-                        ProviderError::Validation("Sentry event must be an object".into())
-                    })?;
-                    fields.insert("event_id".into(), Value::String(event_id.clone()));
-                    mapper::validate_event_metadata(&raw_event)
-                        .map_err(|e| ProviderError::Validation(e.to_string()))?;
-
-                    // Convert to internal format
-                    let error_data = mapper::convert_sentry_event_to_error_data(
-                        event,
-                        raw_event.clone(),
-                        auth.project_id,
-                        auth.environment_id,
-                        auth.deployment_id,
-                    )
-                    .map_err(|e| ProviderError::Parsing(e.to_string()))?;
-
-                    parsed_events.push(ParsedErrorEvent {
-                        event_id,
-                        raw_event,
-                        error_data,
-                    });
+                    parsed_events.push(parse_event(event, envelope_event_id, auth)?);
                 }
-                EnvelopeItem::Unsupported(payload)
+                EnvelopeItem::Other(payload)
                     if matches!(
                         header.ty,
                         crate::sentry::envelope::ItemType::Security
@@ -186,7 +153,7 @@ impl SentryProvider {
                             header,
                             payload,
                             auth,
-                            envelope.event_id(),
+                            envelope_id.clone(),
                             index,
                         )
                         .map_err(|reason| ProviderError::Validation(reason.into()))?
@@ -205,7 +172,7 @@ impl SentryProvider {
                         }
                     }
                 }
-                EnvelopeItem::Unsupported(payload)
+                EnvelopeItem::Other(payload)
                     if header.ty == crate::sentry::envelope::ItemType::ClientReport =>
                 {
                     if header
@@ -220,7 +187,7 @@ impl SentryProvider {
                     }
                     let report = crate::sentry::client_reports::decode_report(
                         payload,
-                        envelope.event_id().as_deref(),
+                        envelope_id.as_deref(),
                         index,
                     )
                     .map_err(|reason| ProviderError::Validation(reason.into()))?;
@@ -234,11 +201,11 @@ impl SentryProvider {
                         client_outcomes.push(report);
                     }
                 }
-                EnvelopeItem::Unsupported(payload)
+                EnvelopeItem::Other(payload)
                     if matches!(
                         header.ty,
                         crate::sentry::envelope::ItemType::UserReport
-                            | crate::sentry::envelope::ItemType::UserReportV2
+                            | crate::sentry::envelope::ItemType::Feedback
                     ) =>
                 {
                     feedback_bytes += payload.len();
@@ -258,12 +225,14 @@ impl SentryProvider {
                         crate::sentry::feedback::decode(
                             payload,
                             header.ty == crate::sentry::envelope::ItemType::UserReport,
-                            envelope.event_id(),
+                            envelope_id.clone(),
                         )
                         .map_err(|_| ProviderError::Validation("Invalid feedback".into()))?,
                     );
                 }
-                EnvelopeItem::Log(payload) => {
+                EnvelopeItem::Other(payload)
+                    if header.ty == crate::sentry::envelope::ItemType::Log =>
+                {
                     let mut records = crate::sentry::logs::decode_logs(header, payload, auth)
                         .map_err(ProviderError::LogBatch)?;
                     if let Some(request) = request {
@@ -301,7 +270,7 @@ impl SentryProvider {
                     }
                     logs.extend(records);
                 }
-                EnvelopeItem::Unsupported(payload)
+                EnvelopeItem::Other(payload)
                     if matches!(
                         header.ty,
                         crate::sentry::envelope::ItemType::Transaction
@@ -351,7 +320,7 @@ impl SentryProvider {
                     }
                     spans.extend(records);
                 }
-                EnvelopeItem::Unsupported(payload)
+                EnvelopeItem::Other(payload)
                     if header.ty == crate::sentry::envelope::ItemType::Statsd =>
                 {
                     let mut batch = crate::sentry::statsd::decode(payload, auth).map_err(|_| {
@@ -382,7 +351,7 @@ impl SentryProvider {
                     }
                     metrics.extend(batch.points);
                 }
-                EnvelopeItem::Unsupported(payload)
+                EnvelopeItem::Other(payload)
                     if header.ty == crate::sentry::envelope::ItemType::TraceMetric =>
                 {
                     let mut records = crate::sentry::metrics::decode(header, payload, auth)
@@ -408,25 +377,25 @@ impl SentryProvider {
                     }
                     metrics.extend(records);
                 }
-                EnvelopeItem::Unsupported(payload)
+                EnvelopeItem::Other(payload)
                     if header.ty == crate::sentry::envelope::ItemType::ReplayEvent =>
                 {
-                    if replay_event.replace(*payload).is_some() {
+                    if replay_event.replace(payload).is_some() {
                         return Err(ProviderError::Validation(
                             "Only one replay segment per envelope".into(),
                         ));
                     }
                 }
-                EnvelopeItem::Unsupported(payload)
+                EnvelopeItem::Other(payload)
                     if header.ty == crate::sentry::envelope::ItemType::ReplayRecording =>
                 {
-                    if replay_recording.replace(*payload).is_some() {
+                    if replay_recording.replace(payload).is_some() {
                         return Err(ProviderError::Validation(
                             "Only one replay recording per envelope".into(),
                         ));
                     }
                 }
-                EnvelopeItem::Unsupported(payload)
+                EnvelopeItem::Other(payload)
                     if matches!(header.ty, crate::sentry::envelope::ItemType::CheckIn) =>
                 {
                     if header
@@ -453,19 +422,19 @@ impl SentryProvider {
                 // malformed one, or one past the per-envelope bounds, is left
                 // uncounted and reported as unsupported, never rejected: it
                 // rides along with events that must still be stored.
-                EnvelopeItem::Unsupported(payload)
+                EnvelopeItem::Other(payload)
                     if matches!(header.ty, crate::sentry::envelope::ItemType::Session)
                         && sessions.len() < MAX_SESSIONS_PER_ENVELOPE =>
                 {
-                    match relay_event_schema::protocol::SessionUpdate::parse(payload) {
+                    match SessionUpdate::parse(payload) {
                         Ok(session) => sessions.push(session),
                         Err(_) => *unsupported.entry(header.ty.name()).or_insert(0) += 1,
                     }
                 }
-                EnvelopeItem::Unsupported(payload)
+                EnvelopeItem::Other(payload)
                     if matches!(header.ty, crate::sentry::envelope::ItemType::Sessions) =>
                 {
-                    match relay_event_schema::protocol::SessionAggregates::parse(payload) {
+                    match SessionAggregates::parse(payload) {
                         Ok(aggregates)
                             if session_aggregate_items + aggregates.aggregates.len()
                                 <= MAX_SESSION_AGGREGATES_PER_ENVELOPE =>
@@ -478,7 +447,7 @@ impl SentryProvider {
                 }
                 // Attachments (ADR 111, D4): kept when they are plain files
                 // within the limits, otherwise unsupported; never rejected.
-                EnvelopeItem::Unsupported(payload)
+                EnvelopeItem::Other(payload)
                     if header.ty == crate::sentry::envelope::ItemType::Attachment =>
                 {
                     if !attachments.push(header, payload) {
@@ -537,6 +506,42 @@ impl SentryProvider {
     }
 }
 
+/// Keep the submitted JSON as it is, nulls and unknown contexts included, and
+/// read from it what Temps stores in columns and groups by. An id in the
+/// envelope header wins over the event's own.
+fn parse_event(
+    mut raw_event: Value,
+    envelope_id: Option<EventId>,
+    auth: &AuthContext,
+) -> Result<ParsedErrorEvent, ProviderError> {
+    let event_id = Event::new(&raw_event)
+        .and_then(|event| envelope_id.or_else(|| event.id()))
+        .ok_or_else(|| ProviderError::Validation("Event missing ID".to_string()))?;
+    if event_id.is_nil() {
+        return Err(ProviderError::Validation(
+            "Event ID must be nonzero hexadecimal".into(),
+        ));
+    }
+    let event_id = event_id.to_string();
+    if let Some(fields) = raw_event.as_object_mut() {
+        fields.insert("event_id".into(), Value::String(event_id.clone()));
+    }
+    mapper::validate_event_metadata(&raw_event)
+        .map_err(|e| ProviderError::Validation(e.to_string()))?;
+    let error_data = mapper::convert_sentry_event_to_error_data(
+        raw_event.clone(),
+        auth.project_id,
+        auth.environment_id,
+        auth.deployment_id,
+    )
+    .map_err(|e| ProviderError::Parsing(e.to_string()))?;
+    Ok(ParsedErrorEvent {
+        event_id,
+        raw_event,
+        error_data,
+    })
+}
+
 #[async_trait]
 impl ErrorProvider for SentryProvider {
     fn name(&self) -> &'static str {
@@ -572,43 +577,10 @@ impl ErrorProvider for SentryProvider {
 
     async fn parse_json_event(
         &self,
-        mut event_json: Value,
+        event_json: Value,
         auth: &AuthContext,
     ) -> Result<ParsedErrorEvent, ProviderError> {
-        mapper::validate_event_metadata(&event_json)
-            .map_err(|e| ProviderError::Validation(e.to_string()))?;
-        // Parse with Relay types
-        let event = relay_event_schema::protocol::Event::from_value(event_json.clone().into());
-
-        // Extract event ID
-        let event_id = event
-            .value()
-            .and_then(|e| e.id.value().map(|id| id.to_string()))
-            .ok_or_else(|| ProviderError::Validation("Event missing ID".to_string()))?;
-        if event_id.bytes().all(|byte| byte == b'0') {
-            return Err(ProviderError::Validation(
-                "Event ID must be nonzero hexadecimal".into(),
-            ));
-        }
-
-        if let Some(fields) = event_json.as_object_mut() {
-            fields.insert("event_id".into(), Value::String(event_id.clone()));
-        }
-        // Convert to internal format
-        let error_data = mapper::convert_sentry_event_to_error_data(
-            &event,
-            event_json.clone(),
-            auth.project_id,
-            auth.environment_id,
-            auth.deployment_id,
-        )
-        .map_err(|e| ProviderError::Parsing(e.to_string()))?;
-
-        Ok(ParsedErrorEvent {
-            event_id,
-            raw_event: event_json,
-            error_data,
-        })
+        parse_event(event_json, None, auth)
     }
 }
 

@@ -12,7 +12,14 @@
 use std::sync::Arc;
 use thiserror::Error;
 
-use super::{dsn_service::DSNService, envelope::Envelope, mapper};
+use temps_sentry_protocol::event::{Event, EventId};
+
+use super::{
+    dsn_service::DSNService,
+    envelope::{Envelope, EnvelopeItem, ItemType},
+    mapper,
+    types::ProjectDSN,
+};
 use crate::services::error_tracking_service::ErrorTrackingService;
 
 #[derive(Error, Debug)]
@@ -88,75 +95,29 @@ impl SentryIngestionService {
             .validate_dsn(project_id, public_key)
             .await?;
 
-        let environment_id = dsn_record.environment_id;
-        let deployment_id = dsn_record.deployment_id;
-
-        // 2. Parse envelope
         let envelope = Envelope::from_slice(envelope_data)?;
-
-        // 3. Process each item in the envelope
-        let mut event_ids = Vec::new();
-
-        for item in envelope.items() {
+        let envelope_id = envelope.event_id();
+        // Decode everything first, so a broken item stores nothing.
+        let mut events = Vec::new();
+        for (header, item) in envelope.into_items() {
             match item {
-                super::envelope::EnvelopeItem::Event(event)
-                | super::envelope::EnvelopeItem::Transaction(event) => {
-                    // Create raw event representation
-                    let raw_event = serde_json::json!({
-                        "event_id": event.value().and_then(|e| e.id.value().map(|id| id.to_string())),
-                        "platform": event.value().and_then(|e| e.platform.as_str().map(|s| s.to_string())),
-                    });
-
-                    // Convert Sentry event to our format
-                    let error_data = mapper::convert_sentry_event_to_error_data(
-                        event,
-                        raw_event,
-                        project_id,
-                        environment_id,
-                        deployment_id,
-                    )?;
-
-                    // Inbound filters (ADR 111, D1.4) drop it before storage.
-                    if self
-                        .error_tracking_service
-                        .inbound_filter_drop(&error_data)
-                        .is_some()
-                    {
-                        if let Some(id) = event.value().and_then(|ev| ev.id.value()) {
-                            event_ids.push(id.to_string());
-                        }
-                        continue;
-                    }
-
-                    // Store in database
-                    let _group_id = self
-                        .error_tracking_service
-                        .process_error_event(error_data)
-                        .await
-                        .map_err(|e| SentryIngestionError::ErrorTracking(e.to_string()))?;
-
-                    // Extract event ID for response
-                    if let Some(ev) = event.value() {
-                        if let Some(id) = ev.id.value() {
-                            event_ids.push(id.to_string());
-                        }
-                    }
+                EnvelopeItem::Event(event) => events.push(event),
+                EnvelopeItem::Other(payload) if header.ty == ItemType::Transaction => {
+                    events.push(serde_json::from_slice(payload).map_err(|e| {
+                        SentryIngestionError::InvalidEnvelope(format!(
+                            "Failed to parse transaction: {e}"
+                        ))
+                    })?);
                 }
-                super::envelope::EnvelopeItem::Log(_)
-                | super::envelope::EnvelopeItem::Unsupported(_) => {}
-                super::envelope::EnvelopeItem::Session(_) => {
-                    tracing::debug!("Received session item (not yet implemented)");
-                }
-                super::envelope::EnvelopeItem::SessionAggregates(_) => {
-                    tracing::debug!("Received session aggregates item (not yet implemented)");
-                }
-                super::envelope::EnvelopeItem::ClientReport(_) => {
-                    tracing::debug!("Received client report item (not yet implemented)");
-                }
-                super::envelope::EnvelopeItem::Span(_) => {
-                    tracing::debug!("Received span item (not yet implemented)");
+                EnvelopeItem::Other(_) => {
+                    tracing::debug!(item = header.ty.name(), "Envelope item not stored here");
                 }
             }
+        }
+
+        let mut event_ids = Vec::new();
+        for event in events {
+            event_ids.push(self.store(&dsn_record, event, envelope_id).await?);
         }
 
         Ok(event_ids)
@@ -175,44 +136,40 @@ impl SentryIngestionService {
             .validate_dsn(project_id, public_key)
             .await?;
 
-        let environment_id = dsn_record.environment_id;
-        let deployment_id = dsn_record.deployment_id;
+        self.store(&dsn_record, event_json, None).await
+    }
 
-        // 2. Parse event with Relay types
-        use relay_protocol::FromValue;
-        let event = relay_event_schema::protocol::Event::from_value(event_json.clone().into());
-
-        // 3. Extract event ID
-        let event_id = event
-            .value()
-            .and_then(|e| e.id.value().map(|id| id.to_string()))
-            .ok_or_else(|| SentryIngestionError::Validation("Event missing ID".to_string()))?;
-
-        // 4. Convert to our format
+    /// Store one event and return its id. An id in the envelope header wins
+    /// over the event's own.
+    async fn store(
+        &self,
+        dsn: &ProjectDSN,
+        event: serde_json::Value,
+        envelope_id: Option<EventId>,
+    ) -> Result<String, SentryIngestionError> {
+        let event_id = Event::new(&event)
+            .and_then(|event| envelope_id.or_else(|| event.id()))
+            .ok_or_else(|| SentryIngestionError::Validation("Event missing ID".to_string()))?
+            .to_string();
         let error_data = mapper::convert_sentry_event_to_error_data(
-            &event,
-            event_json,
-            project_id,
-            environment_id,
-            deployment_id,
+            event,
+            dsn.project_id,
+            dsn.environment_id,
+            dsn.deployment_id,
         )?;
 
-        // 5. Inbound filters (ADR 111, D1.4) drop it before storage; the
-        //    event is acknowledged as Sentry acknowledges a filtered one.
+        // Inbound filters (ADR 111, D1.4) drop it before storage; the event
+        // is acknowledged as Sentry acknowledges a filtered one.
         if self
             .error_tracking_service
             .inbound_filter_drop(&error_data)
-            .is_some()
+            .is_none()
         {
-            return Ok(event_id);
+            self.error_tracking_service
+                .process_error_event(error_data)
+                .await
+                .map_err(|e| SentryIngestionError::ErrorTracking(e.to_string()))?;
         }
-
-        // 6. Store in database
-        self.error_tracking_service
-            .process_error_event(error_data)
-            .await
-            .map_err(|e| SentryIngestionError::ErrorTracking(e.to_string()))?;
-
         Ok(event_id)
     }
 }

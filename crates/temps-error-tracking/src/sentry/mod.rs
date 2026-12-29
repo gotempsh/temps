@@ -7,7 +7,7 @@
 //! Other item types are reported unsupported rather than counted as stored.
 //!
 //! Shared infrastructure includes:
-//! - Envelope parsing via relay-event-schema
+//! - Envelope, event and session parsing (`temps-sentry-protocol`)
 //! - Event mapping to internal format
 //! - HTTP ingestion endpoints
 //! - DSN management
@@ -19,7 +19,7 @@
 //!     ↓
 //! HTTP Handler (handlers.rs)
 //!     ↓
-//! Envelope Parser (envelope.rs)
+//! Envelope Parser (temps-sentry-protocol)
 //!     ↓
 //! Provider dispatch (providers/sentry.rs)
 //!     ↓
@@ -42,7 +42,6 @@
 pub mod attachments;
 pub mod dsn_handlers;
 pub mod dsn_service;
-pub mod envelope;
 pub mod forwarding;
 pub mod handlers;
 pub mod logs;
@@ -55,6 +54,9 @@ pub mod types;
 
 // Re-exports for convenience
 pub use dsn_service::{build_dsn, DSNService};
+/// Envelope framing, from the protocol crate.
+pub use temps_sentry_protocol::envelope;
+
 pub use envelope::{Envelope, EnvelopeError, EnvelopeItem};
 pub use handlers::SENTRY_TUNNEL_ROUTE_PATH;
 pub use service::SentryIngestionService;
