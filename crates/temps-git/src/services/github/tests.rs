@@ -139,3 +139,25 @@ fn concurrent_shared_secret_deliveries_emit_only_one_warning() {
         .count();
     assert_eq!(warnings, 1);
 }
+
+/// The dates of a repository as GitHub sends them are stored as the same time.
+#[test]
+fn a_repositorys_dates_are_kept() {
+    let repo: octocrab::models::Repository = serde_json::from_value(json!({
+        "id": 1,
+        "name": "example",
+        "url": "https://api.github.com/repos/acme/example",
+        "created_at": "2024-02-29T23:59:59Z",
+        "pushed_at": "1969-12-31T23:59:59.5Z"
+    }))
+    .expect("a repository");
+    for (sent, expected) in [
+        (repo.created_at, Some("2024-02-29T23:59:59+00:00")),
+        (repo.pushed_at, Some("1969-12-31T23:59:59.500+00:00")),
+        (repo.updated_at, None),
+    ] {
+        let stored = from_github(sent.map(|at| at.as_microsecond()));
+        assert_eq!(stored.map(|at| at.to_rfc3339()).as_deref(), expected);
+    }
+    assert_eq!(from_github(Some(i64::MAX)), None);
+}

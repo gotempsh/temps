@@ -62,6 +62,12 @@ pub(crate) fn create_github_app_jwt(
     jsonwebtoken::encode(&header, &claims, key)
 }
 
+/// A time of GitHub's in microseconds since 1970, which is as exact as the
+/// database stores it. `None` for one that is not there or out of range.
+fn from_github(micros: Option<i64>) -> Option<UtcDateTime> {
+    micros.and_then(UtcDateTime::from_timestamp_micros)
+}
+
 #[derive(Error, Debug)]
 pub enum GithubAppServiceError {
     #[error("Database error: {0}")]
@@ -846,6 +852,9 @@ impl GithubAppService {
             .as_ref()
             .map(|t| serde_json::to_string(t).unwrap_or_default());
 
+        let created_at = from_github(repo.created_at.map(|at| at.as_microsecond()));
+        let updated_at = from_github(repo.updated_at.map(|at| at.as_microsecond()));
+        let pushed_at = from_github(repo.pushed_at.map(|at| at.as_microsecond()));
         let repo_model = repositories::ActiveModel {
             id: if let Some(existing) = existing_repo {
                 Set(existing.id)
@@ -861,9 +870,9 @@ impl GithubAppService {
             description: Set(repo.description.clone()),
             private: Set(repo.private.unwrap_or(false)),
             fork: Set(repo.fork.unwrap_or(false)),
-            created_at: Set(repo.created_at.unwrap_or(Utc::now())),
-            updated_at: Set(repo.updated_at.unwrap_or(Utc::now())),
-            pushed_at: Set(repo.pushed_at.unwrap_or(Utc::now())),
+            created_at: Set(created_at.unwrap_or_else(Utc::now)),
+            updated_at: Set(updated_at.unwrap_or_else(Utc::now)),
+            pushed_at: Set(pushed_at.unwrap_or_else(Utc::now)),
             size: Set(repo.size.unwrap_or(0) as i32),
             stargazers_count: Set(repo.stargazers_count.unwrap_or(0) as i32),
             watchers_count: Set(repo.watchers_count.unwrap_or(0) as i32),
@@ -1235,7 +1244,7 @@ impl GithubAppService {
                     description: repo.description,
                     framework: Some(Framework::Unknown.to_string()),
                     installation_id: installation_id_p,
-                    pushed_at: repo.pushed_at,
+                    pushed_at: from_github(repo.pushed_at.map(|at| at.as_microsecond())),
                     stargazers_count: repo.stargazers_count.map_or(0, |count| count as i32),
                     watchers_count: repo.watchers_count.map_or(0, |count| count as i32),
                     language: repo

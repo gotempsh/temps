@@ -16,6 +16,24 @@ pub struct RepoReference {
     pub branch: String,
 }
 
+/// Who wrote the commit in `commit_json`, by login, and when it was committed.
+/// A commit that GitHub's shape does not fit has neither.
+fn commit_author_and_date(
+    commit_json: Option<&serde_json::Value>,
+) -> (Option<String>, Option<temps_core::UtcDateTime>) {
+    let commit = commit_json.and_then(|commit| {
+        serde_json::from_value::<octocrab::models::repos::RepoCommit>(commit.clone()).ok()
+    });
+    let Some(commit) = commit else {
+        return (None, None);
+    };
+    let date = commit.commit.committer.and_then(|committer| committer.date);
+    (
+        commit.author.map(|author| author.login),
+        date.and_then(|at| temps_core::UtcDateTime::from_timestamp_micros(at.as_microsecond())),
+    )
+}
+
 /// What a client's `upload_request_id` already produced for one project and
 /// environment, as a source upload sees it.
 #[derive(Debug)]
@@ -577,18 +595,8 @@ impl DeploymentService {
         let branch_ref = db_deployment.branch_ref.clone();
         let tag_ref = db_deployment.tag_ref.clone();
 
-        let repo_commit: Option<octocrab::models::repos::RepoCommit> =
-            match &db_deployment.commit_json {
-                Some(commit) => serde_json::from_value(commit.clone()).ok(),
-                None => None,
-            };
-        let commit_author = repo_commit
-            .clone()
-            .and_then(|rc| rc.author.map(|a| a.login))
-            .map(|login| login.to_string());
-        let commit_date = repo_commit
-            .clone()
-            .and_then(|rc| rc.commit.committer.and_then(|c| c.date));
+        let (commit_author, commit_date) =
+            commit_author_and_date(db_deployment.commit_json.as_ref());
 
         // Compute the actual URL from the stored slug
         let deployment_url = self
@@ -1088,6 +1096,47 @@ mod source_upload_request_tests {
             matches!(&error, DeploymentError::NotFound(message) if message.contains(&deployment.id.to_string())),
             "{error:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod commit_tests {
+    use super::commit_author_and_date;
+    use serde_json::json;
+
+    /// A stored commit is read as it was: its committer's date to the second.
+    #[test]
+    fn a_stored_commit_keeps_its_author_and_date() {
+        let api = "https://api.github.com";
+        let user = json!({
+            "login": "octo-example", "id": 1, "node_id": "U_1", "gravatar_id": "",
+            "avatar_url": api, "url": api, "html_url": api, "followers_url": api,
+            "following_url": api, "gists_url": api, "starred_url": api,
+            "subscriptions_url": api, "organizations_url": api, "repos_url": api,
+            "events_url": api, "received_events_url": api, "type": "User", "site_admin": false
+        });
+        let mut commit = json!({
+            "url": api, "sha": "0a1b2c", "node_id": "C_1", "html_url": api, "comments_url": api,
+            "author": user, "committer": null, "parents": [],
+            "commit": {
+                "url": api, "message": "Example", "comment_count": 0,
+                "tree": { "url": api, "sha": "3d4e5f" },
+                "author": { "name": "Example", "email": "a@example.com", "date": "2026-01-01T00:00:00Z" },
+                "committer": { "name": "Example", "email": "a@example.com", "date": "2026-01-02T03:04:05Z" }
+            }
+        });
+        let (author, date) = commit_author_and_date(Some(&commit));
+        assert_eq!(author.as_deref(), Some("octo-example"));
+        assert_eq!(
+            date.map(|at| at.to_rfc3339()).as_deref(),
+            Some("2026-01-02T03:04:05+00:00")
+        );
+
+        commit["commit"]["committer"] = json!(null);
+        assert_eq!(commit_author_and_date(Some(&commit)).1, None);
+        for nothing in [None, Some(&json!({ "sha": "0a1b2c" }))] {
+            assert_eq!(commit_author_and_date(nothing), (None, None));
+        }
     }
 }
 
