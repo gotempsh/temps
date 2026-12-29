@@ -536,19 +536,11 @@ async fn concurrent_cluster_creations_reserve_distinct_port_blocks() {
     let (results_a, specs_a) = topology("postgres-ha-pg-6001");
     let (results_b, specs_b) = topology("postgres-ha-pg-6002");
 
+    let members_a = paired(6001, &results_a, &specs_a);
+    let members_b = paired(6002, &results_b, &specs_b);
     let (a, b) = tokio::join!(
-        precreate_cluster_members(
-            db.as_ref(),
-            6001,
-            &paired(6001, &results_a, &specs_a),
-            false
-        ),
-        precreate_cluster_members(
-            db.as_ref(),
-            6002,
-            &paired(6002, &results_b, &specs_b),
-            false
-        ),
+        precreate_cluster_members(db.as_ref(), 6001, &members_a, false),
+        precreate_cluster_members(db.as_ref(), 6002, &members_b, false),
     );
     let (_, base_a) = a.expect("first creation reserves a block");
     let (_, base_b) = b.expect("second creation reserves a block");

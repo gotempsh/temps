@@ -904,6 +904,7 @@ impl WorkflowPlanner {
         // or names the machine itself and would point the container at itself.
         let otel_token;
         let mut token_uploads_source_maps = false;
+        let mut token_notice = None;
         match self.config_service.workload_api_base_url().await {
             Ok(base_url) => {
                 // Set the API URL - this is always available
@@ -954,6 +955,7 @@ impl WorkflowPlanner {
                 };
                 otel_token = injected.otel_token;
                 token_uploads_source_maps = injected.uploads_source_maps;
+                token_notice = injected.notice;
             }
             Err(e) => {
                 // Warn about external URL failure but don't fail the deployment
@@ -1029,6 +1031,7 @@ impl WorkflowPlanner {
             public: public_values,
             secrets,
             token_uploads_source_maps,
+            token_notice,
         })
     }
 
@@ -1442,8 +1445,9 @@ impl WorkflowPlanner {
         }
 
         // Determine jobs based on project configuration and deployment
+        let mut notices = Vec::new();
         let job_definitions = self
-            .plan_jobs_for_project(&project, &environment, &deployment)
+            .plan_jobs_for_project(&project, &environment, &deployment, &mut notices)
             .await?;
 
         // Every way of deploying ends here, so a source that is not accepted
@@ -1453,8 +1457,13 @@ impl WorkflowPlanner {
                 .iter()
                 .map(|job| (job.job_type.as_str(), job.job_config.as_ref())),
         );
-        super::deployment_sources::check_deployment(&self.workload_sources, &deployment, &sources)
-            .await?;
+        super::deployment_sources::check_deployment(
+            &self.workload_sources,
+            self.db.as_ref(),
+            &deployment,
+            &sources,
+        )
+        .await?;
 
         debug!(
             "🔧 Creating {} jobs for deployment {}",
@@ -1518,6 +1527,10 @@ impl WorkflowPlanner {
             let created_job = job_record.insert(self.db.as_ref()).await?;
             debug!("Created job: {} ({})", created_job.name, created_job.job_id);
             created_jobs.push(created_job);
+        }
+
+        if let Some(first) = created_jobs.first() {
+            super::env_resolver::log_notices(&self.log_service, &first.log_id, notices).await;
         }
 
         info!(
@@ -1701,11 +1714,14 @@ impl WorkflowPlanner {
     /// - DockerImage: PullExternalImageJob -> DeployImageJob
     /// - StaticFiles: DeployStaticBundleJob
     /// - Manual: Determined at runtime based on deployment metadata
+    ///
+    /// `notices` gets what the deployment's log has to say about the plan.
     async fn plan_jobs_for_project(
         &self,
         project: &projects::Model,
         environment: &environments::Model,
         deployment: &deployments::Model,
+        notices: &mut Vec<&'static str>,
     ) -> anyhow::Result<Vec<JobDefinition>> {
         use temps_entities::source_type::SourceType;
 
@@ -1731,6 +1747,7 @@ impl WorkflowPlanner {
             public: mut public_values,
             secrets: secret_variables,
             token_uploads_source_maps,
+            token_notice,
         } = self
             .gather_environment_variables(
                 project,
@@ -1739,6 +1756,7 @@ impl WorkflowPlanner {
                 DeploymentTokenAccess::MintIfMissing,
             )
             .await?;
+        notices.extend(token_notice);
 
         // This is a platform-owned build argument, not a tenant runtime
         // variable. Drop any user-controlled value before planning so it
@@ -3754,6 +3772,174 @@ mod tests {
                 .contains(&format!("deployment-{}", deployment.id)));
         }
 
+        Ok(())
+    }
+
+    /// Without a token the app cannot reach the API: its deployment's log says so,
+    /// and none is stored that the right key could not read.
+    #[tokio::test]
+    async fn a_deployment_says_that_it_gets_no_token_while_the_key_does_not_fit(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Docker unavailable; skipping deployment token log test: {error}");
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let db = test_db.connection_arc();
+        let logs = tempfile::tempdir()?;
+        let log_service = Arc::new(LogService::new(logs.path().to_path_buf()));
+        let encryption = create_test_encryption_service();
+        let planner = WorkflowPlanner::new(
+            db.clone(),
+            log_service.clone(),
+            create_test_external_service_manager(db.clone()),
+            create_test_config_service(db.clone()),
+            create_test_dsn_service(db.clone()),
+            encryption.clone(),
+        );
+        let (_project, _environment, deployment) =
+            create_test_project(db.as_ref(), Preset::NextJs).await?;
+        let caller = temps_core::docker_socket_grant::DeployCaller::Platform;
+        encryption.set_saves(temps_core::saves::Saves::OnlyMadeByTemps);
+
+        let jobs = planner
+            .create_deployment_jobs(deployment.id, caller)
+            .await?;
+
+        let said = log_service.get_structured_logs(&jobs[0].log_id).await?;
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(
+            said[0].message,
+            super::super::env_resolver::REFUSED_TOKEN_NOTICE
+        );
+        let tokens = temps_entities::deployment_tokens::Entity::find();
+        assert!(tokens.one(db.as_ref()).await?.is_none());
+
+        // Once the key fits, the next deployment has its token and says nothing.
+        encryption.set_saves(temps_core::saves::Saves::OnRecord);
+        deployment_jobs::Entity::delete_many()
+            .exec(db.as_ref())
+            .await?;
+        std::fs::remove_file(logs.path().join(&jobs[0].log_id))?;
+        let jobs = planner
+            .create_deployment_jobs(deployment.id, caller)
+            .await?;
+        let said = log_service.get_structured_logs(&jobs[0].log_id).await?;
+        assert!(said.is_empty(), "{said:?}");
+        let tokens = temps_entities::deployment_tokens::Entity::find();
+        assert!(tokens.one(db.as_ref()).await?.is_some());
+        Ok(())
+    }
+
+    /// Project-wide variables reach a deployment whatever becomes of its token:
+    /// refused, replaced, or set by the project itself for every environment.
+    #[tokio::test]
+    async fn project_wide_variables_reach_a_deployment_whatever_its_token_is(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use temps_core::saves::Saves;
+        use temps_entities::{deployment_tokens, env_vars};
+
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Docker unavailable; skipping variables and token test: {error}");
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let db = test_db.connection_arc();
+        let encryption = create_test_encryption_service();
+        let planner = WorkflowPlanner::new(
+            db.clone(),
+            Arc::new(LogService::new(std::env::temp_dir())),
+            create_test_external_service_manager(db.clone()),
+            create_test_config_service(db.clone()),
+            create_test_dsn_service(db.clone()),
+            encryption.clone(),
+        );
+        let (project, environment, deployment) =
+            create_test_project(db.as_ref(), Preset::NextJs).await?;
+        let add_project_wide = |key: &str, value: &str| {
+            let sealed = encryption.encrypt_string(value).unwrap();
+            env_vars::ActiveModel {
+                project_id: Set(project.id),
+                key: Set(key.to_string()),
+                value: Set(sealed),
+                is_encrypted: Set(true),
+                is_secret: Set(true),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+        };
+        let gather = || {
+            planner.gather_environment_variables(
+                &project,
+                &environment,
+                &deployment,
+                DeploymentTokenAccess::MintIfMissing,
+            )
+        };
+        let wide = |gathered: &GatheredVariables| gathered.values.get("WIDE").cloned();
+        let token = |gathered: &GatheredVariables| gathered.values.get("TEMPS_API_TOKEN").cloned();
+        add_project_wide("WIDE", "wide").await?;
+
+        // No token can be made: the variable is there, and the reason is said.
+        encryption.set_saves(Saves::OnlyMadeByTemps);
+        let refused = gather().await?;
+        assert_eq!(wide(&refused).as_deref(), Some("wide"));
+        assert_eq!(token(&refused), None);
+        assert_eq!(
+            refused.token_notice,
+            Some(super::super::env_resolver::REFUSED_TOKEN_NOTICE)
+        );
+
+        // A token this key does not read is kept while another may, and replaced
+        // once this one is on record. The variable is there both times.
+        encryption.set_saves(Saves::Open);
+        let first = token(&gather().await?).expect("the project gets a token");
+        let stored = deployment_tokens::Entity::find()
+            .one(db.as_ref())
+            .await?
+            .expect("the token is stored");
+        let another_key = EncryptionService::new(&"ab".repeat(32))?;
+        let mut unreadable: deployment_tokens::ActiveModel = stored.into();
+        unreadable.encrypted_token = Set(Some(another_key.encrypt_string(&first)?));
+        unreadable.update(db.as_ref()).await?;
+        let kept = gather().await?;
+        assert_eq!(wide(&kept).as_deref(), Some("wide"));
+        assert_eq!(token(&kept), None);
+        assert_eq!(
+            kept.token_notice,
+            Some(super::super::env_resolver::UNREADABLE_TOKEN_NOTICE)
+        );
+        let provider = Arc::new(encryption.local_key_provider());
+        temps_config::data_keys::DataKeys::new(db.clone(), encryption.clone(), provider)
+            .ensure_derivation_key()
+            .await?;
+        let replaced = gather().await?;
+        let second = token(&replaced).expect("the token is replaced");
+        assert_ne!(second, first);
+        assert_eq!(wide(&replaced).as_deref(), Some("wide"));
+        assert_eq!(replaced.token_notice, None);
+
+        // A project-wide token of the project's own fills the gap, so there is
+        // nothing to say.
+        deployment_tokens::Entity::delete_many()
+            .exec(db.as_ref())
+            .await?;
+        add_project_wide("TEMPS_API_TOKEN", "the project's own").await?;
+        encryption.set_saves(Saves::OnlyMadeByTemps);
+        let own = gather().await?;
+        assert_eq!(token(&own).as_deref(), Some("the project's own"));
+        assert_eq!(wide(&own).as_deref(), Some("wide"));
+        assert_eq!(own.token_notice, None);
         Ok(())
     }
 
@@ -5809,6 +5995,86 @@ mod tests {
                 .all(db.as_ref())
                 .await?;
             assert!(jobs.is_empty(), "case {index}");
+        }
+        Ok(())
+    }
+
+    /// An image a scan chose is refused by a rule about scans, whichever way it
+    /// is deployed; one a person named is not.
+    #[tokio::test]
+    async fn an_image_a_scan_chose_gets_no_job_where_scans_may_not_choose(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::services::services::workload_source_tests::{
+            database, NothingFollowed, PINNED, TAG,
+        };
+        use sea_orm::PaginatorTrait;
+        use temps_entities::source_type::SourceType;
+
+        let Some(test_db) = database().await? else {
+            return Ok(());
+        };
+        let db = test_db.connection_arc();
+        let planner = WorkflowPlanner::new(
+            db.clone(),
+            Arc::new(LogService::new(std::env::temp_dir())),
+            create_test_external_service_manager(db.clone()),
+            create_test_config_service(db.clone()),
+            create_test_dsn_service(db.clone()),
+            create_test_encryption_service(),
+        )
+        .with_workload_sources(temps_core::WorkloadSources::gated_by(Arc::new(
+            NothingFollowed,
+        )));
+        let (_, _, first) = create_test_project(db.as_ref(), Preset::Dockerfile).await?;
+        for (slug, context, refused) in [
+            (
+                "scanned",
+                serde_json::json!({"trigger": "image_automation", "image_tag": "main"}),
+                true,
+            ),
+            (
+                "by-hand",
+                serde_json::json!({"trigger": "remote_deploy"}),
+                false,
+            ),
+        ] {
+            let deployment = deployments::ActiveModel {
+                project_id: Set(first.project_id),
+                environment_id: Set(first.environment_id),
+                slug: Set(slug.to_string()),
+                state: Set("pending".to_string()),
+                metadata: Set(Some(deployments::DeploymentMetadata {
+                    external_image_ref: Some(PINNED.to_string()),
+                    deployment_source_type: Some(SourceType::DockerImage),
+                    ..Default::default()
+                })),
+                context_vars: Set(Some(context)),
+                created_at: Set(Utc::now()),
+                updated_at: Set(Utc::now()),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await?;
+            let outcome = planner
+                .create_deployment_jobs(
+                    deployment.id,
+                    temps_core::docker_socket_grant::DeployCaller::Platform,
+                )
+                .await;
+            if !refused {
+                outcome.map_err(|error| format!("{slug}: {error}"))?;
+                continue;
+            }
+            let error = outcome.expect_err("must be refused").to_string();
+            assert!(
+                error.contains(&format!("{PINNED} follows {TAG}")),
+                "{error}"
+            );
+            let jobs = deployment_jobs::Entity::find()
+                .filter(deployment_jobs::Column::DeploymentId.eq(deployment.id))
+                .count(db.as_ref())
+                .await?;
+            assert_eq!(jobs, 0);
         }
         Ok(())
     }

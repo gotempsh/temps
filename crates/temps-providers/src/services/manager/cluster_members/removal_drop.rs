@@ -21,7 +21,7 @@
 //! stopped container and its data are still there.
 
 use super::*;
-use crate::remote_service_client::RemovedData;
+use crate::services::manager::member_container::known as known_id;
 use crate::services::manager::member_ownership::{MemberName, MemberRemains};
 use crate::services::manager::member_watch::MemberContainerState;
 use crate::services::manager::node_loss::LostNode;
@@ -298,6 +298,10 @@ pub(crate) enum MemberContainer {
     /// The container is gone, and its volume, which may be another service's,
     /// was left.
     VolumeLeft(KeptVolume),
+    /// Removed by an agent too old to say whether its data volume is gone too.
+    /// The member is finished, and its name stays reserved until an updated
+    /// agent has cleared the volume.
+    VolumesNotReported,
     /// On a lost node, which cannot be reached: they are removed when the
     /// node comes back.
     Orphaned,
@@ -346,6 +350,9 @@ pub(crate) struct MemberDrop<'a> {
     node_id: Option<i32>,
     container_name: &'a str,
     container_id: Option<&'a str>,
+    /// What Docker is asked to stop: the name, or for an `orphan`, whose name
+    /// no row holds, the container's ID where it is known. Docker takes either.
+    container: &'a str,
     legacy_name: String,
     /// The record of a member whose row is gone. Nothing then keeps its name
     /// from a cluster restored meanwhile, so it is looked up again before
@@ -365,6 +372,7 @@ impl<'a> MemberDrop<'a> {
             node_id: member.node_id,
             container_name: &member.container_name,
             container_id: MemberName::from(member).container_id,
+            container: &member.container_name,
             legacy_name: format!("node-{}", member.ordinal),
             orphan: None,
         }
@@ -388,6 +396,7 @@ impl<'a> MemberDrop<'a> {
             node_id: Some(orphan.node_id),
             container_name: &orphan.container_name,
             container_id: None,
+            container: known_id(orphan.container_id.as_deref()).unwrap_or(&orphan.container_name),
             legacy_name,
             orphan: Some(orphan),
         }
@@ -423,7 +432,7 @@ impl DropSteps for MemberDrop<'_> {
                 self.manager
                     .get_remote_client(node_id)
                     .await?
-                    .stop_service(self.container_name)
+                    .stop_service(self.container)
                     .await?;
                 return Ok(());
             }
@@ -434,7 +443,7 @@ impl DropSteps for MemberDrop<'_> {
             };
             docker
                 .stop_container(
-                    self.container_name,
+                    self.container,
                     None::<bollard::query_parameters::StopContainerOptions>,
                 )
                 .await
@@ -451,13 +460,18 @@ impl DropSteps for MemberDrop<'_> {
         .await;
         let Err(reason) = stopped else { return Ok(()) };
         // Docker and the agent answer an error for a container that is
-        // already stopped or gone, which is all that is asked for here.
+        // already stopped or gone, which is all that is asked for here. A stop
+        // by ID is only settled by one that is gone: an agent that could not
+        // look up its name put no stop on record, so an older start of a
+        // container that is merely not running could still run it.
+        let by_id = self.container != self.container_name;
         match self
             .manager
-            .observe_container(self.node_id, self.container_name)
+            .observe_container(self.node_id, self.container)
             .await
         {
-            MemberContainerState::NotRunning { .. } | MemberContainerState::Missing => Ok(()),
+            MemberContainerState::Missing => Ok(()),
+            MemberContainerState::NotRunning { .. } if !by_id => Ok(()),
             _ => Err(reason),
         }
     }
@@ -722,133 +736,86 @@ impl ExternalServiceManager {
     /// monitor dropped it. The call to a worker is bounded by
     /// [`MEMBER_CONTAINER_REMOVAL_TIMEOUT`], so a worker that stopped
     /// answering without being marked lost yet cannot hold the request.
-    /// Asking again after a part of it failed removes what is left.
+    /// Asking again after a part of it failed removes what is left. A volume
+    /// that is still there keeps the member: it has the old member's identity
+    /// (`pg_autoctl.cfg`), which one re-added under this name would mount.
     pub(crate) async fn remove_member_container(
         &self,
         member: &service_members::Model,
         _dropped: &DroppedFromMonitor,
     ) -> MemberContainer {
-        let service_id = member.service_id;
         let remains = match self.member_remains(member.into()).await {
             Ok(remains) => remains,
             Err(error) => return MemberContainer::Kept(error.to_string()),
         };
         let kept_volume = remains.kept_volume(member.into());
         if let Some(volume) = &kept_volume {
-            warn!(service_id, member_id = member.id, %volume, "Keeping a volume");
+            warn!(
+                service_id = member.service_id,
+                member_id = member.id,
+                %volume,
+                "Keeping a volume"
+            );
         }
         let without_volume = kept_volume.map_or(MemberContainer::Gone, MemberContainer::VolumeLeft);
         if matches!(remains, MemberRemains::NotTheMembers(_)) {
             return without_volume;
         }
-        if let Some(node_id) = member.node_id {
-            // Remote: dispatch to the worker's agent, within a bound.
-            let removed = within(
-                MEMBER_CONTAINER_REMOVAL_TIMEOUT,
-                "removing the member's container on its worker",
-                async {
-                    Ok(self
-                        .get_remote_client(node_id)
-                        .await?
-                        .remove_service_and_data(&member.container_name)
-                        .await?)
-                },
-            )
-            .await;
-            return match removed {
-                Ok(RemovedData::Gone) => MemberContainer::Gone,
-                Ok(RemovedData::NotReported) => {
-                    warn!(
-                        service_id,
-                        member_id = member.id,
-                        node_id,
-                        container = %member.container_name,
-                        "Removed the cluster member's container, but this node's agent is too old \
-                         to report whether a data volume was left; update the agent to have it \
-                         reported"
-                    );
-                    MemberContainer::Gone
-                }
-                Err(reason) => {
-                    warn!(
-                        service_id,
-                        member_id = member.id,
-                        node_id,
-                        container = %member.container_name,
-                        error = %reason,
-                        "Failed to remove remote cluster member container; keeping the member \
-                         as being removed"
-                    );
-                    MemberContainer::Kept(format!(
-                        "its container '{}' on node {} could not be removed: {}",
-                        member.container_name, node_id, reason
-                    ))
-                }
-            };
-        }
-        let Some(docker) = self.docker.get() else {
-            // No local Docker daemon in this process (control-plane
-            // profile) — there is nothing local to remove.
-            debug!(
-                service_id,
-                member_id = member.id,
-                container = %member.container_name,
-                "No local Docker daemon in this process; skipping local container/volume cleanup"
-            );
-            return MemberContainer::NoLocalDaemon;
+        let name = &member.container_name;
+        let remove = self.remove_remains(member, &remains);
+        let (removed, place) = match member.node_id {
+            Some(node_id) => (
+                within(
+                    MEMBER_CONTAINER_REMOVAL_TIMEOUT,
+                    "removing the member's container on its worker",
+                    remove,
+                )
+                .await,
+                format!(" on node {node_id}"),
+            ),
+            None => (remove.await, String::new()),
         };
-        let removed = docker
-            .remove_container(
-                &member.container_name,
-                Some(bollard::query_parameters::RemoveContainerOptions {
-                    force: true,
-                    ..Default::default()
-                }),
-            )
-            .await;
-        if !local_container_gone(&removed) {
-            let reason = removed.err().map(|e| e.to_string()).unwrap_or_default();
-            warn!(
-                service_id,
-                member_id = member.id,
-                container = %member.container_name,
-                error = %reason,
-                "Failed to remove local cluster member container; keeping the member as \
-                 being removed"
-            );
-            return MemberContainer::Kept(format!(
-                "its container '{}' could not be removed: {}",
-                member.container_name, reason
-            ));
-        }
-        if without_volume != MemberContainer::Gone {
-            return without_volume;
-        }
-        let volume_name = format!("{}_data", member.container_name);
-        let removed = docker
-            .remove_volume(
-                &volume_name,
-                None::<bollard::query_parameters::RemoveVolumeOptions>,
-            )
-            .await;
-        // Already gone is the usual case on a retry. Anything else leaves the
-        // old member's identity (`pg_autoctl.cfg`) on a volume a member
-        // re-added under this name would mount, so the removal is not done.
-        if local_container_gone(&removed) {
-            return MemberContainer::Gone;
-        }
-        let reason = removed.err().map(|e| e.to_string()).unwrap_or_default();
+        let reason = match removed {
+            Ok(RemovedContainer::Gone { volumes_left: None }) => return without_volume,
+            Ok(RemovedContainer::Gone {
+                volumes_left: Some(volumes),
+            }) => format!(
+                "its container is gone, but its data volume{place} could not be removed: {volumes}"
+            ),
+            Ok(RemovedContainer::VolumesNotReported) => {
+                warn!(
+                    service_id = member.service_id,
+                    member_id = member.id,
+                    node_id = ?member.node_id,
+                    container = %name,
+                    "Removed the cluster member's container, but this node's agent is too old to \
+                     report whether a data volume was left; its name is not given to a new member \
+                     until the agent is updated and has cleared the volume"
+                );
+                return MemberContainer::VolumesNotReported;
+            }
+            Ok(RemovedContainer::NoLocalDaemon) => {
+                debug!(
+                    service_id = member.service_id,
+                    member_id = member.id,
+                    container = %name,
+                    "No local Docker daemon in this process; skipping local container/volume \
+                     cleanup"
+                );
+                return MemberContainer::NoLocalDaemon;
+            }
+            Err(error) => format!("its container '{name}'{place} could not be removed: {error}"),
+        };
         warn!(
-            service_id,
+            service_id = member.service_id,
             member_id = member.id,
-            volume = %volume_name,
-            error = %reason,
-            "Failed to remove the member's data volume; keeping the member as being removed"
+            node_id = ?member.node_id,
+            container = %name,
+            reason = %reason,
+            "Failed to remove a cluster member's container and data; keeping the member as being \
+             removed"
         );
-        MemberContainer::Kept(format!(
-            "its container is gone, but its data volume '{volume_name}' could not be removed: \
-             {reason}"
-        ))
+        MemberContainer::Kept(reason)
     }
 }
 

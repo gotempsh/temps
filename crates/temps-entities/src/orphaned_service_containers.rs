@@ -20,6 +20,9 @@ pub struct Model {
     pub node_id: i32,
     /// The container's name on that node.
     pub container_name: String,
+    /// Docker's ID of the container, which no other container ever has. `None`
+    /// when Temps never learned it: the container is then known by name only.
+    pub container_id: Option<String>,
     /// The service it belonged to; `None` once that service is deleted, or an
     /// in-place restore replaced the cluster the container was a member of.
     pub service_id: Option<i32>,

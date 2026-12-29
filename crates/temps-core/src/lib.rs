@@ -286,8 +286,8 @@ pub use workflow_control::{
     WorkflowRunPhase, WorkflowRunState, WorkflowStart,
 };
 pub use workload_source::{
-    ImageRole, WorkloadSource, WorkloadSourceError, WorkloadSourceGate, WorkloadSourceScope,
-    WorkloadSources,
+    FollowedImage, ImageRole, WorkloadSource, WorkloadSourceError, WorkloadSourceGate,
+    WorkloadSourceScope, WorkloadSources,
 };
 
 // Re-export external dependencies

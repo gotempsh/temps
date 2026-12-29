@@ -29562,6 +29562,10 @@
           "token_prefix": {
             "type": "string"
           },
+          "unreadable": {
+            "description": "Temps should inject this active, unexpired token into deployments, but\ncannot read its stored value: it was stored with another encryption key\nthan this server's. The token itself still works for whoever has it. A\ndeploy that would inject it replaces it with a new one once Temps knows\nthat no other key reads it. Until then such a deploy gets no\n`TEMPS_API_TOKEN` from Temps; one of an environment that has its own\ninjected token gets that one as before. Always false for a token that is\ninactive or has expired: no deploy injects or replaces it. Set in the\nlist of tokens only.",
+            "type": "boolean"
+          },
           "unused": {
             "description": "Somebody made this token, it works, and it was not used for the\n`unused_warning_days` of `GET /api-keys/limits`. One never used\ncounts from when its secret was made: its last rotation, else its\ncreation. Set in the list of tokens only.",
             "type": "boolean"
@@ -186523,7 +186527,7 @@
             "description": "The project, or the requested environment or deployment in it, was not found"
           },
           "409": {
-            "description": "Token with this name already exists"
+            "description": "Token with this name already exists, or the encryption key this installation runs with does not fit its stored values; nothing was created"
           },
           "428": {
             "description": "This installation asks for the second factor before a token is created; nothing was created"
@@ -186775,6 +186779,9 @@
           },
           "404": {
             "description": "Deployment token not found"
+          },
+          "409": {
+            "description": "The encryption key this installation runs with does not fit its stored values; the token was not changed"
           },
           "500": {
             "description": "Internal server error"

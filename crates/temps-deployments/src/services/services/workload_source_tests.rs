@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use sea_orm::{ActiveModelTrait, EntityTrait, PaginatorTrait, Set};
 use temps_core::{
-    GateDecision, WorkloadSource, WorkloadSourceError, WorkloadSourceScope, WorkloadSources,
+    FollowedImage, GateDecision, WorkloadSource, WorkloadSourceError, WorkloadSourceGate,
+    WorkloadSourceScope, WorkloadSources,
 };
 use temps_database::DbConnection;
 use temps_entities::{deployments, environments, projects, upstream_config::UpstreamList};
@@ -20,8 +21,8 @@ use super::{DeploymentError, DeploymentService};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-const TAG: &str = "registry.example.com/team/app:main";
-const PINNED: &str = "registry.example.com/team/app@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+pub(crate) const TAG: &str = "registry.example.com/team/app:main";
+pub(crate) const PINNED: &str = "registry.example.com/team/app@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 fn refuse_when(
     service: &mut DeploymentService,
@@ -48,6 +49,30 @@ fn require_digest_in(service: &mut DeploymentService, environment: i32) {
     });
 }
 
+/// Accepts every image a person named and none that a scan chose.
+pub(crate) struct NothingFollowed;
+
+#[async_trait::async_trait]
+impl WorkloadSourceGate for NothingFollowed {
+    async fn check(
+        &self,
+        _: WorkloadSourceScope,
+        _: &[WorkloadSource],
+    ) -> Result<GateDecision, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(GateDecision::Allow)
+    }
+
+    async fn check_followed_image(
+        &self,
+        _: WorkloadSourceScope,
+        image: &FollowedImage,
+    ) -> Result<GateDecision, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(GateDecision::Block {
+            reason: format!("{} follows {}", image.reference, image.follows),
+        })
+    }
+}
+
 fn assert_refused(error: &DeploymentError, source: &str) {
     assert!(
         matches!(
@@ -60,7 +85,7 @@ fn assert_refused(error: &DeploymentError, source: &str) {
 }
 
 /// `None`, said out loud, where no database can be started.
-async fn database() -> Result<Option<TestDatabase>, Box<dyn std::error::Error>> {
+pub(crate) async fn database() -> Result<Option<TestDatabase>, Box<dyn std::error::Error>> {
     match TestDatabase::with_migrations().await {
         Ok(database) => Ok(Some(database)),
         Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
@@ -368,6 +393,122 @@ async fn running_a_deployment_again_can_be_asked_about_beforehand() -> TestResul
     assert_refused(&error, "Git");
     service
         .check_reuse(&git_project, &unnamed, target.id, false)
+        .await?;
+    Ok(())
+}
+
+/// Store why `deployment` exists and what it was asked to run.
+async fn asked_for_by(
+    db: &DbConnection,
+    deployment: deployments::Model,
+    image: &str,
+    context: serde_json::Value,
+) -> Result<deployments::Model, sea_orm::DbErr> {
+    let mut deployment: deployments::ActiveModel = deployment.into();
+    deployment.image_name = Set(Some(image.to_string()));
+    deployment.metadata = Set(Some(deployments::DeploymentMetadata {
+        external_image_ref: Some(image.to_string()),
+        deployment_source_type: Some(temps_entities::source_type::SourceType::DockerImage),
+        ..Default::default()
+    }));
+    deployment.context_vars = Set(Some(context));
+    deployment.update(db).await
+}
+
+/// Who chose an image stays with it: a rollback, a promotion and a move to
+/// another node run what was chosen for an earlier deployment.
+#[tokio::test]
+async fn an_image_a_scan_chose_stays_one_when_it_is_run_again() -> TestResult {
+    let Some(test_db) = database().await? else {
+        return Ok(());
+    };
+    let db = test_db.connection_arc();
+    let (project, environment, deployment) = image_deployment(&db, Some(PINNED)).await?;
+    let target = second_environment(&db, project.id).await?;
+    let mut service = create_deployment_service_for_test(db.clone());
+    configure_test_service_for_http_readiness(&service).await?;
+    let scan = serde_json::json!({"trigger": "image_automation", "image_tag": "main"});
+    let chosen = asked_for_by(db.as_ref(), deployment, PINNED, scan).await?;
+
+    // Without a rule about scans it is rolled back and promoted as before.
+    refuse_when(&mut service, |_, _| false);
+    let rollback = service
+        .rollback_to_deployment(project.id, chosen.id)
+        .await?
+        .id;
+    let promotion = service
+        .promote_deployment(project.id, chosen.id, target.id)
+        .await?
+        .id;
+    // The node it ran on was drained.
+    let moved = {
+        let mut row: deployments::ActiveModel = chosen.clone().into();
+        row.id = sea_orm::NotSet;
+        row.slug = Set("moved".to_string());
+        row.context_vars = Set(Some(serde_json::json!({
+            "trigger": "template_image", "continues_deployment_id": chosen.id
+        })));
+        row.insert(db.as_ref()).await?.id
+    };
+    let before = deployments::Entity::find().count(db.as_ref()).await?;
+
+    service.workload_sources = WorkloadSources::gated_by(Arc::new(NothingFollowed));
+    let why = format!("{PINNED} follows {TAG}");
+    for id in [chosen.id, rollback, moved] {
+        let error = service
+            .rollback_to_deployment(project.id, id)
+            .await
+            .map(|deployment| deployment.id)
+            .expect_err("the rollback must be refused");
+        assert_refused(&error, &why);
+        let error = service
+            .promote_deployment(project.id, id, target.id)
+            .await
+            .map(|deployment| deployment.id)
+            .expect_err("the promotion must be refused");
+        assert_refused(&error, &why);
+    }
+    let error = service
+        .rollback_to_deployment(project.id, promotion)
+        .await
+        .map(|deployment| deployment.id)
+        .expect_err("the rollback of the promotion must be refused");
+    assert_refused(&error, &why);
+    let error = service
+        .check_reuse(&project, &chosen, environment.id, true)
+        .await
+        .expect_err("a second person is not asked about it");
+    assert_refused(&error, &why);
+    assert_eq!(
+        deployments::Entity::find().count(db.as_ref()).await?,
+        before,
+        "a refusal must not leave a deployment behind"
+    );
+    Ok(())
+}
+
+/// The same image is not one a scan chose when a person named it.
+#[tokio::test]
+async fn an_image_a_person_named_is_run_again_where_scans_may_not_choose() -> TestResult {
+    let Some(test_db) = database().await? else {
+        return Ok(());
+    };
+    let db = test_db.connection_arc();
+    let (project, _, deployment) = image_deployment(&db, Some(PINNED)).await?;
+    let target = second_environment(&db, project.id).await?;
+    let mut service = create_deployment_service_for_test(db.clone());
+    configure_test_service_for_http_readiness(&service).await?;
+    let person = serde_json::json!({"trigger": "remote_deploy", "source": "docker_image"});
+    let named = asked_for_by(db.as_ref(), deployment, PINNED, person).await?;
+    service.workload_sources = WorkloadSources::gated_by(Arc::new(NothingFollowed));
+
+    let rollback = service
+        .rollback_to_deployment(project.id, named.id)
+        .await?
+        .id;
+    service.rollback_to_deployment(project.id, rollback).await?;
+    service
+        .promote_deployment(project.id, named.id, target.id)
         .await?;
     Ok(())
 }

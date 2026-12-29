@@ -237,6 +237,9 @@ pub(crate) async fn container_name_holders<C: ConnectionTrait>(
     own_service_id: Option<i32>,
     own_restore_run_id: Option<i32>,
 ) -> Result<Vec<ContainerNameHolder>, DbErr> {
+    if containers.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut wanted = Vec::new();
     for container in containers {
         wanted.push(serde_json::json!({

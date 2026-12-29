@@ -2831,7 +2831,7 @@ async fn start_service(
         (status = 400, description = "Service is not a failed cluster, the members cannot be placed as requested (an unknown node, for example), or a member's data volume may be another service's; nothing was removed"),
         (status = 403, description = "Insufficient permissions or deployment-token caller"),
         (status = 404, description = "Service not found"),
-        (status = 409, description = "Another service has the container name of one of the members, or another action on the cluster is in progress; nothing was removed"),
+        (status = 409, description = "Another service has the container name of the monitor on its node, or another action on the cluster is in progress; nothing was removed"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))

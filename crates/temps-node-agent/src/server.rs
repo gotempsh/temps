@@ -115,6 +115,20 @@ fn image_cleanup_routes() -> Router<Arc<AgentState>> {
         )
 }
 
+/// Removing a service container: whatever one has the name, or only the one with
+/// the ID the control plane knows it by.
+fn service_removal_routes() -> Router<Arc<AgentState>> {
+    Router::new()
+        .route(
+            "/agent/services/{name}",
+            delete(service_handlers::remove_service),
+        )
+        .route(
+            temps_service_protocol::removal::SERVICE_CONTAINER_ROUTE,
+            delete(service_handlers::identified_removal::remove_service_container),
+        )
+}
+
 /// Build the agent Axum router with authentication middleware.
 #[allow(
     clippy::too_many_arguments,
@@ -286,10 +300,7 @@ pub fn build_router(
             "/agent/services/{name}/start",
             post(service_handlers::start_service),
         )
-        .route(
-            "/agent/services/{name}",
-            delete(service_handlers::remove_service),
-        )
+        .merge(service_removal_routes())
         .route(
             "/agent/services/{name}/status",
             get(service_handlers::service_status),
@@ -2748,6 +2759,32 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        }
+    }
+
+    /// Removing a container by its ID takes the node token too, and the router
+    /// has the route the control plane asks at.
+    #[tokio::test]
+    async fn removal_by_id_requires_the_node_token() {
+        use axum::http::StatusCode;
+        use tower::ServiceExt;
+        let token = test_agent_config(false).token;
+        let path = temps_service_protocol::removal::service_container_path("orders", "01d0");
+        // With the token the handler answers: this router has no Docker.
+        for (authorization, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (
+                Some(format!("Bearer {token}")),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+        ] {
+            let mut request = axum::http::Request::delete(&path);
+            if let Some(authorization) = &authorization {
+                request = request.header(axum::http::header::AUTHORIZATION, authorization);
+            }
+            let request = request.body(axum::body::Body::empty()).unwrap();
+            let response = sealed_test_app(None).oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected);
         }
     }
 

@@ -226,6 +226,118 @@ async fn provisioning_a_deleted_member_creates_nothing() {
     );
 }
 
+/// Create member 3 on a worker that cannot remove its data volume, its row deleted
+/// meanwhile. The database can record the container if `recordable`. What the
+/// worker was asked for, and what the database was sent.
+async fn create_a_member_deleted_meanwhile(recordable: bool) -> (Vec<String>, Vec<String>) {
+    use crate::services::test_worker::TestWorker;
+    use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
+
+    let worker = TestWorker::answering(|path| {
+        if path == "/agent/services" {
+            (
+                "200 OK",
+                r#"{"success":true,"data":{"container_id":"01d0","container_name":"postgres-orders-3","host_port":6073},"error":null}"#,
+            )
+        } else {
+            (
+                "200 OK",
+                r#"{"success":true,"data":{"outcome":"removed","volumes_left":"in use"},"error":null}"#,
+            )
+        }
+    })
+    .await;
+    let wrote = |rows_affected| MockExecResult {
+        last_insert_id: 0,
+        rows_affected,
+    };
+    let none = || Vec::<std::collections::BTreeMap<String, sea_orm::Value>>::new();
+    let recorded = temps_entities::orphaned_service_containers::Model {
+        id: 5,
+        node_id: 3,
+        container_name: "postgres-orders-3".to_string(),
+        container_id: Some("01d0".to_string()),
+        service_id: None,
+        attempts: 0,
+        last_error: None,
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+    };
+    let mock = MockDatabase::new(DatabaseBackend::Postgres)
+        // The step is claimed; the row is gone once the container runs; the
+        // record is updated.
+        .append_exec_results([wrote(1), wrote(0), wrote(1)])
+        .append_query_results([vec![worker.node.clone()]])
+        .append_query_results([vec![worker.settings.clone()]])
+        // The addresses in use on the node.
+        .append_query_results([none()]);
+    let mock = if recordable {
+        mock.append_query_results([vec![recorded]])
+    } else {
+        mock.append_query_errors((0..3).map(|_| sea_orm::DbErr::Custom("gone away".to_string())))
+    };
+    let db = Arc::new(
+        mock.append_query_results([vec![worker.node.clone()]])
+            .append_query_results([vec![worker.settings.clone()]])
+            .into_connection(),
+    );
+    let mut plan = local_member_plan("postgres-orders-3");
+    plan.spec.node_id = Some(3);
+    let manager = Arc::new(mock_service_manager_with_db(db.clone()));
+    manager.clone().complete_add_cluster_member(8, plan).await;
+    drop(manager);
+    let sent = Arc::try_unwrap(db)
+        .expect("manager released the database")
+        .into_transaction_log()
+        .iter()
+        .flat_map(|transaction| transaction.statements())
+        .map(ToString::to_string)
+        .collect();
+    (worker.asked(), sent)
+}
+
+/// The same on a worker: no row holds the container's name, so it is recorded
+/// before it is removed. The volume that is left keeps the record, and the name,
+/// until it is cleared.
+#[tokio::test]
+async fn a_volume_left_of_a_member_deleted_while_it_was_created_is_recorded() {
+    let (asked, sent) = create_a_member_deleted_meanwhile(true).await;
+    assert_eq!(
+        asked,
+        [
+            "/agent/services",
+            "/agent/services/postgres-orders-3/containers/01d0"
+        ]
+    );
+    let recorded = sent
+        .iter()
+        .position(|sql| sql.starts_with(r#"INSERT INTO "orphaned_service_containers""#))
+        .expect("a record");
+    assert!(sent[recorded].contains("'postgres-orders-3'"), "{sent:?}");
+    assert!(sent[recorded].contains("'01d0'"), "{sent:?}");
+    let last = sent.last().expect("statements");
+    assert!(
+        last.starts_with(r#"UPDATE "orphaned_service_containers""#),
+        "{sent:?}"
+    );
+    assert!(
+        last.contains(temps_service_protocol::removal::GONE_CONTAINER_ID),
+        "{sent:?}"
+    );
+}
+
+/// While its container cannot be recorded it is left: it keeps the name from
+/// another member, which would mount its volume.
+#[tokio::test]
+async fn a_container_without_a_row_stays_until_it_is_recorded() {
+    let (asked, sent) = create_a_member_deleted_meanwhile(false).await;
+    assert_eq!(asked, ["/agent/services"]);
+    let tries = sent
+        .iter()
+        .filter(|sql| sql.starts_with(r#"INSERT INTO "orphaned_service_containers""#));
+    assert_eq!(tries.count(), 3, "{sent:?}");
+}
+
 /// #1385: a container that provisioning created after its member was
 /// deleted is removed together with its data volume, instead of being
 /// left running (`unless-stopped`) and crash-looping. Skips without
@@ -279,7 +391,7 @@ async fn a_container_created_for_a_deleted_member_is_removed_with_its_volume() {
         .expect("create test container");
 
     manager
-        .discard_member_container(&local_member_plan(&name))
+        .discard_member_container(&local_member_plan(&name), None)
         .await;
 
     let container_left = docker
@@ -1844,6 +1956,163 @@ fn the_lowest_free_ordinal_skips_names_awaiting_cleanup() {
     assert_eq!(super::lowest_free_ordinal(&used, &reserved, name), 4);
 }
 
+/// Records of containers left on a lost node, under these names.
+fn reserved_names(names: &[String]) -> Vec<orphaned_service_containers::Model> {
+    let record = |name: &String| orphaned_service_containers::Model {
+        id: 5,
+        node_id: 4,
+        container_name: name.clone(),
+        container_id: None,
+        service_id: Some(7),
+        attempts: 0,
+        last_error: None,
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+    };
+    names.iter().map(record).collect()
+}
+
+/// The numbers a new cluster `orders` of `members` gets, where `db` has the
+/// records of pending clean-ups.
+async fn new_ordinals(
+    db: sea_orm::MockDatabase,
+    members: &[ClusterMemberRequest],
+) -> Result<Vec<i32>, ExternalServiceError> {
+    // No other service has one of its names.
+    let db = db.append_query_results([Vec::<external_services::Model>::new()]);
+    let manager = mock_service_manager_with_db(Arc::new(db.into_connection()));
+    manager
+        .new_cluster_ordinals(manager.db.as_ref(), 7, "orders", members)
+        .await
+}
+
+/// A cluster built from scratch, by a Retry or under a deleted cluster's name,
+/// leaves out the names whose old containers are still to be removed: the
+/// clean-up would otherwise find a new member under one.
+#[tokio::test]
+async fn a_new_cluster_leaves_out_the_names_a_clean_up_has_reserved() {
+    use sea_orm::{DatabaseBackend, DbErr, MockDatabase};
+
+    let members = [
+        member("monitor", None),
+        member("primary", None),
+        member("replica", Some(3)),
+    ];
+    let ordinals = |reserved: Vec<String>| {
+        let members = members.clone();
+        async move {
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([reserved_names(&reserved)]);
+            new_ordinals(db, &members).await
+        }
+    };
+    let name = |ordinal: i32| format!("postgres-orders-{ordinal}");
+    assert_eq!(ordinals(vec![]).await.unwrap(), [0, 1, 2]);
+    assert_eq!(ordinals(vec![name(1)]).await.unwrap(), [0, 2, 3]);
+    assert_eq!(ordinals(vec![name(2), name(3)]).await.unwrap(), [0, 1, 4]);
+    // Another cluster's names are not this one's.
+    let other = "postgres-billing-1".to_string();
+    assert_eq!(ordinals(vec![other]).await.unwrap(), [0, 1, 2]);
+
+    // Ten numbers to a cluster: two are still free with seven taken.
+    assert_eq!(
+        ordinals((1..8).map(name).collect()).await.unwrap(),
+        [0, 8, 9]
+    );
+    let error = ordinals((1..9).map(name).collect()).await.unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            ExternalServiceError::ClusterPortsUnavailable { service_id: 7, reason }
+                if reason.contains("lost nodes")
+        ),
+        "{error:?}"
+    );
+
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_errors([DbErr::Custom("reset".to_string())]);
+    let unread = new_ordinals(db, &members).await;
+    assert!(
+        matches!(unread, Err(ExternalServiceError::DatabaseError { .. })),
+        "{unread:?}"
+    );
+}
+
+/// The monitor's name does not follow its number, so it cannot step aside: it
+/// is refused on the node that still has an earlier one, and on no other.
+#[tokio::test]
+async fn a_monitor_is_not_placed_where_an_earlier_one_may_be_left() {
+    use sea_orm::{DatabaseBackend, MockDatabase};
+    let place = |node_id: Option<i32>| async move {
+        // On node 4.
+        let reserved = reserved_names(&["postgres-orders-monitor".to_string()]);
+        let db = MockDatabase::new(DatabaseBackend::Postgres).append_query_results([reserved]);
+        let members = [member("monitor", node_id), member("primary", Some(4))];
+        new_ordinals(db, &members).await
+    };
+    let error = place(Some(4)).await.expect_err("still to be removed");
+    assert!(
+        matches!(&error, ExternalServiceError::ParameterValidationFailed { service_id: 7, reason }
+            if reason.contains("node 4") && reason.contains("postgres-orders-monitor")),
+        "{error:?}"
+    );
+    for elsewhere in [None, Some(3)] {
+        assert_eq!(place(elsewhere).await.unwrap(), [0, 1]);
+    }
+}
+
+/// A Retry that no name is left for says so before it removes anything: its
+/// claim is taken back, and the members of the failed attempt stay.
+#[tokio::test]
+async fn a_retry_without_free_names_tears_nothing_down() {
+    use sea_orm::{DatabaseBackend, MockDatabase, TransactionTrait};
+
+    let mut failed = encrypted_service_model(7, serde_json::json!({}));
+    failed.topology = "cluster".to_string();
+    failed.status = "failed".to_string();
+    let name = |ordinal: i32| {
+        temps_providers_core::externalsvc::naming::postgres_cluster_member_container_name(
+            &failed.name,
+            ordinal,
+        )
+    };
+    let taken: Vec<String> = (1..10).map(name).collect();
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![failed.clone()]])
+            .append_query_results([Vec::<temps_entities::restore_runs::Model>::new()])
+            .append_query_results([vec![
+                service_member_model(1, 0, "monitor"),
+                service_member_model(2, 1, "primary"),
+            ]])
+            .append_query_results([reserved_names(&taken)])
+            .append_query_results([Vec::<external_services::Model>::new()])
+            .into_connection(),
+    );
+    let manager = mock_service_manager_with_db(db.clone());
+    let lock = db.begin().await.expect("begin");
+    let error = manager
+        .claim_cluster_retry(&lock, 7, &[])
+        .await
+        .expect_err("no name is free");
+    drop(lock);
+    drop(manager);
+    assert!(
+        matches!(error, ExternalServiceError::ClusterPortsUnavailable { .. }),
+        "{error:?}"
+    );
+    let log = Arc::try_unwrap(db)
+        .expect("database released")
+        .into_transaction_log();
+    let writes: Vec<String> = log
+        .iter()
+        .flat_map(|transaction| transaction.statements())
+        .map(ToString::to_string)
+        .filter(|sql| sql.starts_with("UPDATE") || sql.starts_with("DELETE"))
+        .collect();
+    assert!(writes.is_empty(), "{writes:?}");
+}
+
 /// F-ha-15: a step of a removal that does not answer gives up at its bound
 /// with an error naming it, instead of holding the request.
 #[tokio::test(start_paused = true)]
@@ -2046,23 +2315,6 @@ async fn a_member_is_dropped_under_whichever_name_the_monitor_lists() {
             .is_err_and(|e| e.contains("monitor refused")),
         "{result:?}"
     );
-}
-
-/// A local container is gone when Docker removed it or has no such
-/// container; any other failure leaves it possibly running.
-#[test]
-fn a_local_container_is_gone_only_when_removed_or_missing() {
-    use super::local_container_gone;
-    let server_error = |status_code| -> Result<(), bollard::errors::Error> {
-        Err(bollard::errors::Error::DockerResponseServerError {
-            status_code,
-            message: "boom".to_string(),
-        })
-    };
-    assert!(local_container_gone(&Ok::<(), bollard::errors::Error>(())));
-    assert!(local_container_gone(&server_error(404)));
-    assert!(!local_container_gone(&server_error(409)));
-    assert!(!local_container_gone(&server_error(500)));
 }
 
 /// CodeRabbit on #2287: a cluster registered before members were named

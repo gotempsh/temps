@@ -3497,7 +3497,7 @@ fn a_delete_asks_whose_the_containers_are_before_it_changes_anything() {
         .find(".revoke_managed_s3_credentials(")
         .expect("the delete revokes linked projects' credentials");
     for question in [
-        ".remains_to_delete(",
+        ".members_to_delete(",
         ".containers_of_clusters(",
         ".local_instance_is_anothers(",
     ] {
@@ -3623,6 +3623,10 @@ fn a_cleanup_failure_still_names_what_offline_nodes_kept() {
             legacy_container_name: None,
         }],
         unrevoked_credential_project_ids: Vec::new(),
+        kept_volumes: vec![crate::services::manager::node_loss::KeptVolume {
+            volume_name: "orders-ha-3_data".to_string(),
+            node_id: None,
+        }],
     };
     let reason = super::cleanup_failure_reason(
         &["Failed to remove remote container 'orders-ha-2' on node 5: timeout".to_string()],
@@ -3631,6 +3635,10 @@ fn a_cleanup_failure_still_names_what_offline_nodes_kept() {
     assert!(reason.contains("orders-ha-2"), "{reason}");
     assert!(
         reason.contains("'orders-ha-1' on node 'worker-4' (id 4)"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("'orders-ha-3_data' on the control plane"),
         "{reason}"
     );
     assert!(

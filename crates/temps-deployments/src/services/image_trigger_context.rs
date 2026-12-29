@@ -6,6 +6,9 @@
 use super::deployment_sources::CONTINUES_DEPLOYMENT_KEY;
 use super::job_processor::MANUAL_TRIGGER_CONTEXT_KEY;
 
+/// `trigger` of a deployment that an image-source scan asked for.
+pub(super) const IMAGE_SCAN_TRIGGER: &str = "image_automation";
+
 /// Why a queued image deployment exists, as stored in the deployment's
 /// `context_vars`. A failover names the deployment it recovers, an
 /// image-source scan (ADR-140) names the source and what it resolved, and
@@ -24,7 +27,7 @@ pub(super) fn image_deployment_trigger_context(
     }
     match &job.image_automation {
         Some(automation) => serde_json::json!({
-            "trigger": "image_automation",
+            "trigger": IMAGE_SCAN_TRIGGER,
             "source": "docker_image",
             "image_source_id": automation.source_id,
             "image_tag": automation.tag,

@@ -547,9 +547,12 @@ impl ExternalServiceManager {
                 OUTCOME_UNTOUCHED,
             ));
         }
-        self.refuse_member_names_on_shared_machines(service, member_specs)
-            .await
-            .map_err(|error| restore_failed(service, step::TEARDOWN, error, OUTCOME_UNTOUCHED))?;
+        self.refuse_names_on_shared_machines(
+            service,
+            &planned_containers(&service.name, member_specs),
+        )
+        .await
+        .map_err(|error| restore_failed(service, step::TEARDOWN, error, OUTCOME_UNTOUCHED))?;
 
         // ---- teardown: the only destructive step ----
         // Staging may have taken hours with the service `running`: claim it
@@ -693,7 +696,7 @@ impl ExternalServiceManager {
                 MEMBER_REMOVAL_SETTLED_AFTER.num_minutes()
             ));
         }
-        self.refuse_taken_member_names(&txn, &locked, rebuilt)
+        self.refuse_taken_member_names(&txn, &locked, &planned_containers(&locked.name, rebuilt))
             .await
             .map_err(|error| error.to_string())?;
         let mut update: external_services::ActiveModel = locked.into();

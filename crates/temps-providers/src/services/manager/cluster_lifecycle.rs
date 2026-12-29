@@ -3,10 +3,9 @@
 
 //! Cluster start/stop claims, role reconcilers and cluster retry.
 
-use super::member_ownership::{volume_to_keep, MemberRemains};
+use super::member_ownership::MemberRemains;
 use crate::services::*;
 use chrono::Utc;
-use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
     TransactionTrait,
@@ -587,7 +586,7 @@ impl ExternalServiceManager {
                     }
                     other => other,
                 })?;
-        self.refuse_taken_member_names(lock, &service, &effective_members)
+        self.new_cluster_ordinals(lock, service_id, &service.name, &effective_members)
             .await?;
 
         // Update status to "creating" and clear previous error
@@ -599,71 +598,11 @@ impl ExternalServiceManager {
         Ok((leftover_members, effective_members))
     }
 
-    /// Mark cluster `service_id`, claimed by a Retry that removed nothing,
-    /// failed again because of `error`. It keeps its members.
-    async fn give_up_retry(&self, service_id: i32, error: &ExternalServiceError) {
-        let marked = external_services::Entity::update_many()
-            .col_expr(external_services::Column::Status, Expr::value("failed"))
-            .col_expr(
-                external_services::Column::ErrorMessage,
-                Expr::value(error.to_string()),
-            )
-            .col_expr(
-                external_services::Column::UpdatedAt,
-                Expr::value(Utc::now()),
-            )
-            .filter(external_services::Column::Id.eq(service_id))
-            .filter(external_services::Column::Status.eq("creating"))
-            .exec(self.db.as_ref())
-            .await;
-        if let Err(unmarked) = marked {
-            // `creating` can be retried and deleted as well.
-            warn!(service_id, error = %unmarked, "Could not mark a refused Retry as failed");
-        }
-    }
-
-    /// What a claimed Retry of cluster `service_id` may remove of each of its
-    /// `leftover` members. `Err` if it must not remove any: the cluster could
-    /// not be rebuilt as `rebuilt`, or something would be lost track of, since
-    /// the members' rows go with them.
-    async fn remains_before_retry(
-        &self,
-        service_id: i32,
-        leftover: &[service_members::Model],
-        rebuilt: &[ClusterMemberRequest],
-    ) -> Result<HashMap<i32, MemberRemains>, ExternalServiceError> {
-        let not_rebuilt = |error: ExternalServiceError| match error {
-            taken @ ExternalServiceError::ServiceContainerNameConflict { .. } => taken,
-            error => ExternalServiceError::InternalError {
-                reason: format!(
-                    "{error}. The cluster was not rebuilt; retry it again, or delete it"
-                ),
-            },
-        };
-        let service = self.get_service(service_id).await?;
-        self.refuse_member_names_on_shared_machines(&service, rebuilt)
-            .await
-            .map_err(not_rebuilt)?;
-        let remains = self
-            .remains_by_member(service_id, leftover)
-            .await
-            .map_err(not_rebuilt)?;
-        match volume_to_keep(leftover, &remains) {
-            None => Ok(remains),
-            Some(reason) => Err(ExternalServiceError::ParameterValidationFailed {
-                service_id,
-                reason: format!(
-                    "{reason}, so the cluster was not rebuilt and nothing was removed. Delete \
-                     this cluster, which keeps that volume, and create it again with another name"
-                ),
-            }),
-        }
-    }
-
     /// Retry a failed cluster service initialization.
     ///
     /// Cleans up any leftover containers and service_members from the previous
-    /// attempt, then re-runs `initialize_cluster`.
+    /// attempt ([`Self::clear_own_failed_attempt`]), then re-runs
+    /// `initialize_cluster`.
     ///
     /// If `member_requests` is empty, the original member configuration is
     /// reconstructed from the preserved `service_members` records (which are
@@ -699,125 +638,53 @@ impl ExternalServiceManager {
         };
         lock.commit().await?;
 
-        let remains = match self
-            .remains_before_retry(service_id, &leftover_members, &effective_members)
-            .await
-        {
-            Ok(remains) => remains,
-            Err(error) => {
-                self.give_up_retry(service_id, &error).await;
-                return Err(error);
-            }
-        };
-        for member in &leftover_members {
-            if !matches!(
-                remains.get(&member.id),
-                Some(MemberRemains::ContainerAndVolume)
-            ) {
-                continue;
-            }
-            // Try to remove the container (ignore errors — it may not exist)
-            if let Some(node_id) = member.node_id {
-                if let Ok(client) = self.get_remote_client(node_id).await {
-                    if let Err(e) = client.remove_service(&member.container_name).await {
-                        warn!(
-                            "Retry cleanup: failed to remove remote container '{}' on node {}: {}",
-                            member.container_name, node_id, e
-                        );
-                    }
-                }
-            } else if let Some(docker) = self.docker.get() {
-                let _ = docker
-                    .remove_container(
-                        &member.container_name,
-                        Some(bollard::query_parameters::RemoveContainerOptions {
-                            force: true,
-                            ..Default::default()
-                        }),
-                    )
-                    .await;
-
-                // Also remove the volume
-                let volume_name = format!("{}_data", member.container_name);
-                let _ = docker
-                    .remove_volume(
-                        &volume_name,
-                        None::<bollard::query_parameters::RemoveVolumeOptions>,
-                    )
-                    .await;
-            } else {
-                debug!(
-                    container_name = %member.container_name,
-                    "Retry cleanup: no local Docker daemon in this process; nothing to remove locally"
-                );
-            }
-        }
-
-        // Delete leftover member records
-        if !leftover_members.is_empty() {
-            service_members::Entity::delete_many()
-                .filter(service_members::Column::ServiceId.eq(service_id))
-                .exec(self.db.as_ref())
-                .await?;
-            info!(
-                "Retry cleanup: removed {} leftover member records for service {}",
-                leftover_members.len(),
-                service_id
-            );
-        }
-
-        // Spawn background task to re-initialize (same pattern as create).
+        // The clean-up and the rebuild are one background task (same pattern as
+        // create), so a caller that hangs up stops neither halfway. It is told
+        // how the clean-up ended.
+        //
         // `self.clone()`, not `ExternalServiceManager::new(...)` -- see the
         // struct's doc comment: a fresh instance would allocate its own empty
         // `reconciler_shutdowns` map, orphaning any reconciler this retry
         // spawns from `stop_role_reconciler` on the real, shared manager.
         let manager = self.clone();
-        let db = self.db.clone();
-        let members = effective_members;
-
+        let (cleared, clean_up) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let _retry_claim = retry_claim;
-            let result = manager.initialize_cluster(service_id, &members).await;
-
-            match result {
-                Ok(()) => {
-                    info!(
-                        "Cluster service {} retry succeeded (background)",
-                        service_id
-                    );
-                }
+            let clean_up = manager
+                .clear_own_failed_attempt(service_id, leftover_members, &effective_members)
+                .await;
+            let rebuild = clean_up.is_ok();
+            if let Err(Err(refused)) = cleared.send(clean_up) {
+                warn!(service_id, error = %refused, "A Retry was refused after its caller hung up");
+            }
+            if !rebuild {
+                return;
+            }
+            match manager
+                .initialize_cluster(service_id, &effective_members)
+                .await
+            {
+                Ok(()) => info!(
+                    "Cluster service {} retry succeeded (background)",
+                    service_id
+                ),
                 Err(e) => {
                     error!(
                         "Cluster service {} retry failed (background): {}",
                         service_id, e
                     );
-
-                    let update_result: Result<_, sea_orm::DbErr> = async {
-                        let mut svc: external_services::ActiveModel =
-                            external_services::Entity::find_by_id(service_id)
-                                .one(db.as_ref())
-                                .await?
-                                .ok_or(sea_orm::DbErr::RecordNotFound(
-                                    "Service not found during retry rollback".to_string(),
-                                ))?
-                                .into();
-                        svc.status = Set("failed".to_string());
-                        svc.error_message = Set(Some(e.to_string()));
-                        svc.updated_at = Set(Utc::now());
-                        svc.update(db.as_ref()).await?;
-                        Ok(())
-                    }
-                    .await;
-
-                    if let Err(db_err) = update_result {
-                        error!(
-                            "Failed to update service {} status to 'failed' after retry: {}",
-                            service_id, db_err
-                        );
-                    }
+                    manager.mark_retry_failed(service_id, &e).await;
                 }
             }
         });
+        clean_up
+            .await
+            .map_err(|_| ExternalServiceError::InternalError {
+                reason: format!(
+                    "the clean-up before the Retry of cluster service {service_id} ended before it \
+                     finished; run Retry again"
+                ),
+            })??;
 
         self.get_service_info(service_id).await
     }

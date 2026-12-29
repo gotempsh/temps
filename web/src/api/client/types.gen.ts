@@ -14726,6 +14726,18 @@ export type DeploymentTokenResponse = {
     project_id: number;
     token_prefix: string;
     /**
+     * Temps should inject this active, unexpired token into deployments, but
+     * cannot read its stored value: it was stored with another encryption key
+     * than this server's. The token itself still works for whoever has it. A
+     * deploy that would inject it replaces it with a new one once Temps knows
+     * that no other key reads it. Until then such a deploy gets no
+     * `TEMPS_API_TOKEN` from Temps; one of an environment that has its own
+     * injected token gets that one as before. Always false for a token that is
+     * inactive or has expired: no deploy injects or replaces it. Set in the
+     * list of tokens only.
+     */
+    unreadable?: boolean;
+    /**
      * Somebody made this token, it works, and it was not used for the
      * `unused_warning_days` of `GET /api-keys/limits`. One never used
      * counts from when its secret was made: its last rotation, else its
@@ -98797,7 +98809,7 @@ export type CreateDeploymentTokenErrors = {
      */
     404: unknown;
     /**
-     * Token with this name already exists
+     * Token with this name already exists, or the encryption key this installation runs with does not fit its stored values; nothing was created
      */
     409: unknown;
     /**
@@ -98992,6 +99004,10 @@ export type RotateDeploymentTokenErrors = {
      * Deployment token not found
      */
     404: unknown;
+    /**
+     * The encryption key this installation runs with does not fit its stored values; the token was not changed
+     */
+    409: unknown;
     /**
      * Internal server error
      */
