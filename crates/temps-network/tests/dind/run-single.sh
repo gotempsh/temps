@@ -99,14 +99,20 @@ docker exec "$NODE" sh -c '
 
   # Root loads the table, and creates the lock.
   rm -f $lock
-  table=yes; out=$(iptables-legacy -w 5 -S INPUT 2>&1) || table=no
+  table=yes
+  if ! by_root=$(iptables-legacy -w 5 -S INPUT 2>&1); then
+    case $by_root in
+      *"Table does not exist"*) table=no ;;
+      *) echo "root cannot list the rules: $by_root"; exit 1 ;;
+    esac
+  fi
   [ "$(stat -c "%a %u %g" $lock)" = "600 0 0" ] || { ls -l $lock; exit 1; }
   refused "can'"'"'t open lock file $lock: Permission denied" +net_admin,+net_raw -S INPUT
 
   # As the tmpfiles.d line that the operator gets.
   chown root:1500 $lock; chmod 0640 $lock
   if [ $table = no ]; then
-    echo "SKIP capabilities: this kernel has no iptables-legacy table: $out"
+    echo "SKIP capabilities: this kernel has no iptables-legacy table: $by_root"
     exit 0
   fi
   refused "Permission denied (you must be root)" +net_admin -S INPUT
