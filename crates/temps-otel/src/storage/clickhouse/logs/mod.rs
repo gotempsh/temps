@@ -298,7 +298,14 @@ impl From<DestinationRow> for LogDestination {
     }
 }
 
-/// The rows of a ClickHouse query one at a time.
+/// The rows of a ClickHouse query one at a time, for a merge with the ones in
+/// PostgreSQL.
+///
+/// ClickHouse keeps its answer, on disk when it is large, until the query has
+/// finished (`wait_end_of_query`). So the first row means that the rest needs no
+/// more work, and the merge can take a PostgreSQL connection: see [`answered`].
+///
+/// [`answered`]: crate::storage::log_merge::answered
 fn stream_rows<R, T>(
     operation: &'static str,
     query: ::clickhouse::query::Query,
@@ -309,6 +316,7 @@ where
     T: Send + 'static,
 {
     let cursor = query
+        .with_setting("wait_end_of_query", "1")
         .fetch::<R>()
         .map_err(|error| ch_query_err(operation, error))?;
     Ok(
@@ -665,4 +673,35 @@ fn with_final_settings(query: ::clickhouse::query::Query) -> ::clickhouse::query
         .fold(query, |query, (name, value)| {
             query.with_setting(name, value)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// A merge takes a PostgreSQL connection once the first row is there, which
+    /// is only soon enough if ClickHouse has finished by then.
+    #[tokio::test]
+    async fn rows_to_merge_are_sent_once_the_query_has_finished() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            seen.lock().unwrap().push(uri.to_string());
+            std::future::ready(())
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let query = ::clickhouse::Client::default()
+            .with_url(url)
+            .query("SELECT 1");
+        let rows = stream_rows::<LogKeyRow, _>("test", query, |row| row.timestamp).unwrap();
+        // The answer is empty; only what was asked matters.
+        let _ = rows.collect::<Vec<_>>().await;
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].contains("wait_end_of_query=1"), "{}", asked[0]);
+    }
 }

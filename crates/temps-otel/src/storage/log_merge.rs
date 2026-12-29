@@ -18,6 +18,17 @@ use crate::types::{LogDestination, LogRecord};
 
 pub(crate) type RowStream<'a, T> = Pin<Box<dyn Stream<Item = StorageResult<T>> + Send + 'a>>;
 
+/// Wait until `rows` has its first row, or its error, and return all of them.
+///
+/// The PostgreSQL side of a merge holds a pooled connection for as long as its
+/// rows are read, so it is started only once ClickHouse has answered.
+pub(crate) async fn answered<'a, T: Send + 'a>(
+    mut rows: RowStream<'a, T>,
+) -> StorageResult<RowStream<'a, T>> {
+    let first = rows.next().await.transpose()?;
+    Ok(futures::stream::iter(first.map(Ok)).chain(rows).boxed())
+}
+
 /// What a page of logs is ordered by, greatest first: the timestamp in
 /// microseconds, then the Sentry SDK's own order as
 /// [`crate::storage::clickhouse::logs::numeric::sort_key`]s, absent last.

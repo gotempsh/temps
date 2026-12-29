@@ -21,7 +21,7 @@ use super::{
 use crate::storage::clickhouse::logs::numeric;
 use crate::storage::clickhouse::read_limits::READ_MAX_EXECUTION_TIME;
 use crate::storage::log_merge::{
-    merge_destinations, split_page, LogOrderKey, PageSplit, RowStream,
+    answered, merge_destinations, split_page, LogOrderKey, PageSplit, RowStream,
 };
 use crate::storage::StorageResult;
 use crate::types::{IngestIdentity, LogDestination, LogDestinationQuery, LogQuery};
@@ -121,6 +121,7 @@ impl TimescaleDbStorage {
              FROM otel_log_events WHERE {where_sql} \
              ORDER BY {LOG_ORDER_SQL} LIMIT ${next_param}"
         );
+        let clickhouse = answered(clickhouse).await?;
         let tx = self.bounded_read(READ_MAX_EXECUTION_TIME.as_secs()).await?;
         let split = {
             let postgres = stream_rows(&tx, sql, values, |row| {
@@ -159,6 +160,7 @@ impl TimescaleDbStorage {
             query.workload.id.into(),
             query.start_time.into(),
         ];
+        let clickhouse = answered(clickhouse).await?;
         let tx = self
             .bounded_read(u64::from(LOG_DESTINATIONS_TIMEOUT_SECS))
             .await?;
@@ -195,4 +197,76 @@ async fn stream_rows<T: Send + 'static>(
     Ok(rows
         .map(move |row| row.map_err(Into::into).and_then(|row| read(&row)))
         .boxed())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use temps_workload::{WorkloadKind, WorkloadRef};
+
+    /// Both merges wait for ClickHouse, which can take a minute, before they
+    /// take a pooled connection. Here the pool has one, and ClickHouse answers
+    /// only if it can be had meanwhile.
+    #[tokio::test]
+    async fn no_connection_is_held_while_clickhouse_works() {
+        let test_db = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let mut options = sea_orm::ConnectOptions::new(test_db.database_url.clone());
+        options
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(5));
+        let db = Arc::new(sea_orm::Database::connect(options).await.unwrap());
+        let storage = TimescaleDbStorage::new(db.clone(), None);
+        let answer = |db: Arc<sea_orm::DatabaseConnection>| async move {
+            db.execute_unprepared("SELECT 1").await?;
+            Ok(())
+        };
+
+        let now = Utc::now();
+        let connection = answer(db.clone());
+        let keys = futures::stream::once(async move {
+            connection.await.map(|()| {
+                let key = LogOrderKey {
+                    timestamp_micros: now.timestamp_micros(),
+                    sentry_time: None,
+                    sentry_sequence: None,
+                };
+                (key, "newest")
+            })
+        });
+        let query = LogQuery {
+            project_id: 1,
+            ..Default::default()
+        };
+        let split = storage
+            .split_log_page(&query, keys.boxed(), 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(split.new_rows, ["newest"]);
+
+        let connection = answer(db);
+        let groups = futures::stream::once(async move {
+            connection.await.map(|()| LogDestination {
+                host: Some("api.example.com".into()),
+                port: Some("443".into()),
+                address: None,
+                connections: 1,
+                first_seen: now,
+                last_seen: now,
+            })
+        });
+        let query = LogDestinationQuery {
+            workload: WorkloadRef::new(WorkloadKind::Sandbox, 9),
+            start_time: now,
+            limit: 10,
+        };
+        let merged = storage
+            .merged_log_destinations(&query, groups.boxed())
+            .await
+            .unwrap();
+        assert_eq!(merged.len(), 1);
+    }
 }
