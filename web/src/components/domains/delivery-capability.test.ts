@@ -16,6 +16,7 @@ function capability(
     default_enabled: false,
     bunny_configured: false,
     bunny_default_enabled: false,
+    default_deployment_api_access: 'none',
     ...overrides,
   }
 }

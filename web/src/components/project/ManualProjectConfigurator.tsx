@@ -2,6 +2,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { DeliveryProjectOption } from '@/components/domains/DeliveryProjectOption'
+import { ProjectApiAccessOption } from '@/components/project/ProjectApiAccessOption'
+import {
+  apiAccessRequest,
+  noFeatureChosen,
+  type ApiAccessForm,
+} from '@/lib/deployment-api-access'
 import { createProjectMutation } from '@/api/client/@tanstack/react-query.gen'
 import { invalidateProjectLists } from '@/lib/project-list-cache'
 import { deployFromImage, getEnvironments } from '@/api/client'
@@ -90,6 +96,7 @@ import {
   toggleDatabaseSelection,
 } from '@/lib/template-service-requirements'
 import { useAllServices } from '@/hooks/useAllServices'
+import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
 
 // Source type options
 const SOURCE_TYPE_OPTIONS: {
@@ -153,6 +160,9 @@ export function ManualProjectConfigurator({
   const [deliveryProvider, setDeliveryProvider] = useState<
     'none' | 'cloudflare' | 'bunny' | undefined
   >(undefined)
+  const [apiAccess, setApiAccess] = useState<ApiAccessForm | undefined>(
+    undefined
+  )
 
   // State management
   const [isSubmitting, setIsSubmitting] = useState(false)
@@ -273,6 +283,11 @@ export function ManualProjectConfigurator({
     }
   }
 
+  // Giving the service's apps access to the Temps API may ask for the second
+  // factor first.
+  const { handleSensitiveActionError, verificationDialog } =
+    useSensitiveActionVerification()
+
   // Service creation mutation
   const projectMutation = useMutation({
     ...createProjectMutation(),
@@ -299,7 +314,13 @@ export function ManualProjectConfigurator({
       if (!(await joinBeforeDeploy(data, deploy))) return
       await deploy()
     },
+    onError: (error, variables) => {
+      handleSensitiveActionError(error, () => projectMutation.mutate(variables))
+    },
   })
+
+  // A retry after verification does not go through the form.
+  const isCreating = isSubmitting || projectMutation.isPending
 
   // Environment variable management
   const addEnvironmentVariable = () => {
@@ -376,6 +397,12 @@ export function ManualProjectConfigurator({
     if (isSubmittingRef.current) return
     isSubmittingRef.current = true
     try {
+      if (noFeatureChosen(apiAccess)) {
+        toast.error(
+          'Choose at least one feature under Access to the Temps API.'
+        )
+        return
+      }
       if (providedEnvironmentVariables === null) {
         toast.error('Wait for the provided environment variables to load.')
         return
@@ -412,6 +439,7 @@ export function ManualProjectConfigurator({
         await projectMutation.mutateAsync({
           body: {
             delivery_provider: deliveryProvider,
+            deployment_api_access: apiAccess && apiAccessRequest(apiAccess),
             name: finalData.name,
             preset: 'dockerfile', // Use dockerfile preset for manual projects
             directory: './',
@@ -1095,19 +1123,24 @@ export function ManualProjectConfigurator({
             value={deliveryProvider}
             onChange={setDeliveryProvider}
           />
+          <ProjectApiAccessOption
+            value={apiAccess}
+            onChange={setApiAccess}
+            disabled={isCreating}
+          />
           <div className="flex justify-end gap-3">
             {onCancel && (
               <Button
                 type="button"
                 variant="outline"
                 onClick={onCancel}
-                disabled={isSubmitting}
+                disabled={isCreating}
               >
                 Cancel
               </Button>
             )}
-            <Button type="submit" disabled={isSubmitting}>
-              {isSubmitting ? (
+            <Button type="submit" disabled={isCreating}>
+              {isCreating ? (
                 <>
                   <Loader2 className="mr-2 h-4 w-4 animate-spin" />
                   Creating service...
@@ -1124,6 +1157,7 @@ export function ManualProjectConfigurator({
       </Form>
 
       {joinGroupDialog}
+      {verificationDialog}
 
       {/* Create Service Dialog */}
       <CreateServiceDialog

@@ -206,8 +206,10 @@ pub(super) struct InjectedDeploymentToken {
     /// The credential the OTLP exporter may authenticate with.
     pub otel_token: Option<String>,
     /// Whether `TEMPS_API_TOKEN` may default `SENTRY_AUTH_TOKEN`: source-map
-    /// uploads require full access.
+    /// uploads require `source_maps:write`.
     pub uploads_source_maps: bool,
+    /// The project has an injected token and its owner stopped it.
+    pub withheld: bool,
     /// Why Temps gives the deployment no token although its project did not ask
     /// for that. For the deployment's log.
     pub notice: Option<&'static str>,
@@ -226,6 +228,13 @@ pub(super) const REFUSED_TOKEN_NOTICE: &str =
      secrets that are stored, so a token made now could not be read later. An instance \
      administrator settles that in the notice at the top of the console. Deploy again after that";
 
+/// For the log of a deployment whose telemetry has no credential, while its
+/// project gives it no API token or that one may not send telemetry.
+pub(super) const REFUSED_TELEMETRY_NOTICE: &str =
+    "This deployment's telemetry is not accepted: this server's encryption key does not fit the \
+     secrets that are stored, so a telemetry token made now could not be read later. An instance \
+     administrator settles that in the notice at the top of the console. Deploy again after that";
+
 /// What the rest of the plan may use when Temps injects no deployment token
 /// (it was withheld, could not be provided, or the API address could not be
 /// read): a `TEMPS_API_TOKEN` the project set itself still serves the OTLP
@@ -236,6 +245,7 @@ pub(super) fn without_deployment_token(
     InjectedDeploymentToken {
         otel_token: env_vars.get("TEMPS_API_TOKEN").cloned(),
         uploads_source_maps: false,
+        withheld: false,
         notice: None,
     }
 }
@@ -269,7 +279,7 @@ fn with_notice(injected: InjectedDeploymentToken, notice: &'static str) -> Injec
 /// a `TEMPS_API_TOKEN` the project set itself then still serves the OTLP
 /// exporter, as it did before. A token narrowed below `events:write` is
 /// injected but kept from the exporter, whose exports ingest would refuse,
-/// and one without full access is kept from the source-map upload.
+/// and one without `source_maps:write` is kept from the source-map upload.
 pub(super) fn insert_deployment_token(
     env_vars: &mut HashMap<String, String>,
     outcome: Result<DeploymentTokenForDeploy, DeploymentTokenServiceError>,
@@ -291,8 +301,8 @@ pub(super) fn insert_deployment_token(
                     project_id,
                     environment_id,
                     token_id = issued.token_id,
-                    "The project's deployment token lacks events:write, so the OTLP exporter \
-                     is configured without it and telemetry is not accepted"
+                    "The project's deployment token lacks events:write, so it is never used \
+                     to send telemetry"
                 );
             }
             if !issued.can_upload_source_maps {
@@ -300,14 +310,15 @@ pub(super) fn insert_deployment_token(
                     project_id,
                     environment_id,
                     token_id = issued.token_id,
-                    "The project's deployment token lacks full access, so it does not default \
-                     SENTRY_AUTH_TOKEN; set SENTRY_AUTH_TOKEN to a full-access token to upload \
-                     source maps"
+                    "The project's deployment token lacks source_maps:write, so it does not \
+                     default SENTRY_AUTH_TOKEN: allow source maps in the project's deployment \
+                     tokens, or set SENTRY_AUTH_TOKEN, to upload them"
                 );
             }
             InjectedDeploymentToken {
                 uploads_source_maps: issued.can_upload_source_maps,
                 otel_token: issued.can_write_telemetry.then_some(issued.token),
+                withheld: false,
                 notice: None,
             }
         }
@@ -334,6 +345,18 @@ pub(super) fn insert_deployment_token(
                  TEMPS_API_TOKEN is left as the project set it. Reactivate the token, or \
                  delete it to have a new one minted on the next deploy"
             );
+            InjectedDeploymentToken {
+                withheld: true,
+                ..project_token()
+            }
+        }
+        Ok(DeploymentTokenForDeploy::TurnedOff) => {
+            debug!(
+                project_id,
+                environment_id,
+                "The project gives its deployments no API token; TEMPS_API_TOKEN is left as the \
+                 project set it"
+            );
             project_token()
         }
         Err(error) => {
@@ -351,6 +374,82 @@ pub(super) fn insert_deployment_token(
             }
         }
     }
+}
+
+/// The environment's telemetry token for a deploy, minted when it has none.
+/// A project whose API token was stopped before there were telemetry tokens
+/// gets none either: its exporter keeps the headers the project set, which
+/// platform credentials would replace.
+pub(super) async fn telemetry_token_for_deploy(
+    tokens: &DeploymentTokenService,
+    injected: &InjectedDeploymentToken,
+    project_id: i32,
+    environment_id: i32,
+) -> Result<Option<DeploymentTokenForDeploy>, DeploymentTokenServiceError> {
+    if injected.withheld {
+        tokens
+            .find_telemetry_token(project_id, environment_id)
+            .await
+    } else {
+        tokens
+            .get_or_create_telemetry_token(project_id, environment_id)
+            .await
+            .map(Some)
+    }
+}
+
+/// What [`telemetry_credential`] left for the OTLP exporter.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct TelemetryCredential {
+    pub token: Option<String>,
+    /// Why there is none, when nobody asked for that. For the deployment's log.
+    pub notice: Option<&'static str>,
+}
+
+/// The credential for the OTLP exporter: the environment's send-only telemetry
+/// token. `fallback`, what the API token's plan would have used, serves only
+/// when there is no telemetry token to speak of: none exists for a plan that
+/// may not mint one, or it could not be provided. One its owner deactivated is
+/// a decision, and no other credential takes its place.
+pub(super) fn telemetry_credential(
+    outcome: Result<Option<DeploymentTokenForDeploy>, DeploymentTokenServiceError>,
+    fallback: Option<String>,
+    project_id: i32,
+    environment_id: i32,
+) -> TelemetryCredential {
+    let mut notice = None;
+    let token = match outcome {
+        Ok(Some(DeploymentTokenForDeploy::Issued(issued))) => {
+            issued.can_write_telemetry.then_some(issued.token)
+        }
+        Ok(Some(DeploymentTokenForDeploy::Withheld { token_id, reason })) => {
+            info!(
+                project_id,
+                environment_id,
+                token_id,
+                %reason,
+                "The environment's telemetry token is not used because {reason}, so the \
+                 deployment's telemetry is not accepted. Reactivate the token, or delete it to \
+                 have a new one minted on the next deploy"
+            );
+            None
+        }
+        Ok(Some(DeploymentTokenForDeploy::TurnedOff) | None) => fallback,
+        Err(error) => {
+            tracing::warn!(
+                project_id,
+                environment_id,
+                %error,
+                "Failed to get the environment's telemetry token; the OTLP exporter uses the \
+                 deployment's API token if that may send telemetry"
+            );
+            if fallback.is_none() && error.is_refused_by_key() {
+                notice = Some(REFUSED_TELEMETRY_NOTICE);
+            }
+            fallback
+        }
+    };
+    TelemetryCredential { token, notice }
 }
 
 /// Header values in `OTEL_EXPORTER_OTLP_HEADERS` use URL encoding, so the
@@ -1006,7 +1105,23 @@ impl DeploymentEnvResolver {
                         Some(deployment.id),
                     )
                     .await;
-                insert_deployment_token(&mut env_vars_map, outcome, project.id, environment.id)
+                let mut injected =
+                    insert_deployment_token(&mut env_vars_map, outcome, project.id, environment.id);
+                let telemetry = telemetry_credential(
+                    telemetry_token_for_deploy(
+                        &self.deployment_token_service,
+                        &injected,
+                        project.id,
+                        environment.id,
+                    )
+                    .await,
+                    injected.otel_token.take(),
+                    project.id,
+                    environment.id,
+                );
+                injected.otel_token = telemetry.token;
+                injected.notice = injected.notice.or(telemetry.notice);
+                injected
             }
             Err(e) => {
                 // Warn about external URL failure but don't fail the deployment
@@ -1021,7 +1136,8 @@ impl DeploymentEnvResolver {
 
         // 5. OpenTelemetry environment variables for automatic instrumentation
         // Standard OTel SDK env vars so deployed apps can send traces/metrics/logs
-        // without any manual configuration. Uses the same deployment token for auth.
+        // without any manual configuration. Authenticates with the environment's
+        // telemetry token, which can do nothing else.
         // See: https://opentelemetry.io/docs/specs/otel/configuration/sdk-environment-variables/
         if let Some(api_url) = env_vars_map.get("TEMPS_API_URL").cloned() {
             env_vars_map.insert(
@@ -1034,8 +1150,8 @@ impl DeploymentEnvResolver {
             );
 
             // Always include the project slug so authentication failures retain
-            // project context. Authorization is added when the deployment
-            // token was provided and may write telemetry.
+            // project context. Authorization is added when there is a
+            // credential that may write telemetry.
             apply_otel_exporter_headers(
                 &mut env_vars_map,
                 &mut secrets,
@@ -1096,8 +1212,9 @@ mod tests {
         insert_deployment_token, load_effective_environment_variables,
         merge_environment_variable_layers, merge_managed_service_environment,
         otel_exporter_headers, otlp_endpoint, select_effective_environment_variables,
-        without_deployment_token, DeploymentEnvResolutionError, InjectedDeploymentToken,
-        CRON_SECRET_ENV, REFUSED_TOKEN_NOTICE, UNREADABLE_TOKEN_NOTICE,
+        telemetry_credential, without_deployment_token, DeploymentEnvResolutionError,
+        InjectedDeploymentToken, TelemetryCredential, CRON_SECRET_ENV, REFUSED_TELEMETRY_NOTICE,
+        REFUSED_TOKEN_NOTICE, UNREADABLE_TOKEN_NOTICE,
     };
     use crate::services::deployment_token_service::{
         DeploymentTokenForDeploy, DeploymentTokenServiceError, IssuedDeploymentToken,
@@ -1116,7 +1233,7 @@ mod tests {
 
     /// The issued token becomes TEMPS_API_TOKEN, never CRON_SECRET, the OTLP
     /// exporter's credential only when it may write telemetry, and the
-    /// source-map upload's only with full access.
+    /// source-map upload's only with the permission for it.
     #[test]
     fn an_issued_deployment_token_is_injected_and_shared_only_as_its_grants_allow() {
         let mut env = HashMap::new();
@@ -1165,10 +1282,84 @@ mod tests {
                     expires_at: chrono::Utc::now(),
                 },
             }),
+            Ok(DeploymentTokenForDeploy::TurnedOff),
             Err(DeploymentTokenServiceError::InternalServerError(
                 "decrypt failed".to_string(),
             )),
         ]
+    }
+
+    /// The exporter sends with the telemetry token, not the API token. A
+    /// telemetry token its owner deactivated is not replaced by the API token;
+    /// one that is missing or could not be read is.
+    #[test]
+    fn the_exporter_uses_the_telemetry_token_and_respects_its_state() {
+        let api = || Some("dt_api".to_string());
+        assert_eq!(
+            telemetry_credential(Ok(Some(issued(true, false))), api(), 1, 2)
+                .token
+                .as_deref(),
+            Some("dt_issued")
+        );
+        assert_eq!(
+            telemetry_credential(Ok(Some(issued(false, false))), api(), 1, 2).token,
+            None
+        );
+        assert_eq!(
+            telemetry_credential(
+                Ok(Some(DeploymentTokenForDeploy::Withheld {
+                    token_id: 3,
+                    reason: WithheldDeploymentTokenReason::Deactivated,
+                })),
+                api(),
+                1,
+                2,
+            ),
+            TelemetryCredential {
+                token: None,
+                notice: None
+            }
+        );
+        assert_eq!(telemetry_credential(Ok(None), api(), 1, 2).token, api());
+        assert_eq!(
+            telemetry_credential(
+                Err(DeploymentTokenServiceError::InternalServerError(
+                    "decrypt failed".to_string(),
+                )),
+                api(),
+                1,
+                2,
+            )
+            .token,
+            api()
+        );
+    }
+
+    /// An encryption key that does not fit leaves a deployment without telemetry
+    /// when its project gives it no API token, and its log says so.
+    #[test]
+    fn telemetry_missing_for_the_encryption_key_is_said_in_the_deployments_log() {
+        let refused = |fallback| {
+            telemetry_credential(
+                Err(DeploymentTokenServiceError::NotStored {
+                    project_id: 1,
+                    source: EncryptionError::KeyDoesNotFit,
+                }),
+                fallback,
+                1,
+                2,
+            )
+        };
+        assert_eq!(
+            refused(None),
+            TelemetryCredential {
+                token: None,
+                notice: Some(REFUSED_TELEMETRY_NOTICE)
+            }
+        );
+        let own = refused(Some("dt_own".to_string()));
+        assert_eq!(own.token.as_deref(), Some("dt_own"));
+        assert_eq!(own.notice, None);
     }
 
     /// #2410: a withheld token, or a failure, injects nothing.
@@ -1176,9 +1367,13 @@ mod tests {
     fn a_withheld_or_failed_deployment_token_injects_nothing() {
         for outcome in not_issued() {
             let mut env = HashMap::new();
+            let withheld = matches!(outcome, Ok(DeploymentTokenForDeploy::Withheld { .. }));
             assert_eq!(
                 insert_deployment_token(&mut env, outcome, 1, 2),
-                InjectedDeploymentToken::default()
+                InjectedDeploymentToken {
+                    withheld,
+                    ..InjectedDeploymentToken::default()
+                }
             );
             assert!(env.is_empty(), "{env:?}");
         }

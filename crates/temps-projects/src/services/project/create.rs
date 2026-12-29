@@ -6,6 +6,9 @@
 use super::*;
 use crate::services::types::{NewManagedService, NewManagedServices};
 use temps_config::deployment_config::DeploymentConfigExt;
+use temps_entities::project_deployment_api_access::{
+    self, DeploymentApiAccess, DeploymentApiFeature,
+};
 
 pub(super) fn initial_deployment_config(
     request: &CreateProjectRequest,
@@ -59,6 +62,33 @@ fn validate_storage_aliases(request: &CreateProjectRequest) -> Result<(), Projec
         )?;
     }
     Ok(())
+}
+
+/// What a new project's deployments may do in the Temps API, when its request
+/// says so.
+struct ChosenApiAccess {
+    mode: DeploymentApiAccess,
+    features: Vec<DeploymentApiFeature>,
+}
+
+fn chosen_api_access(
+    request: &CreateProjectRequest,
+) -> Result<Option<ChosenApiAccess>, ProjectError> {
+    request
+        .deployment_api_access
+        .as_ref()
+        .map(|access| {
+            access
+                .checked_features()
+                .map(|features| ChosenApiAccess {
+                    mode: access.mode,
+                    features,
+                })
+                .map_err(|invalid| {
+                    ProjectError::InvalidInput(format!("Project '{}': {invalid}", request.name))
+                })
+        })
+        .transpose()
 }
 
 /// What a creation adds to its request: everything the caller of
@@ -323,6 +353,7 @@ impl ProjectService {
         } = creation;
         // Input that is invalid on its face is refused before anything is read.
         validate_storage_aliases(&request)?;
+        let api_access = chosen_api_access(&request)?;
         self.check_new_git_project(
             &request.source_type,
             request.hosting,
@@ -728,6 +759,15 @@ impl ProjectService {
                 .await
                 .map(|()| env),
             Err(err) => Err(err),
+        };
+        // The insert gave the project the instance's default. Stored before
+        // the first deployment is queued, which reads it.
+        let finalized = match (finalized, api_access) {
+            (Ok(env), Some(access)) => self
+                .store_api_access(project_id, access)
+                .await
+                .map(|()| env),
+            (finalized, _) => finalized,
         };
         let initialized = match finalized {
             Ok(env) => match (
@@ -1381,6 +1421,27 @@ impl ProjectService {
                 ),
             })?;
         Ok(result.rows_affected > 0)
+    }
+
+    async fn store_api_access(
+        &self,
+        project_id: i32,
+        access: ChosenApiAccess,
+    ) -> Result<(), ProjectError> {
+        project_deployment_api_access::store(
+            self.db.as_ref(),
+            project_id,
+            access.mode,
+            &access.features,
+            chrono::Utc::now(),
+        )
+        .await
+        .map_err(|error| ProjectError::DatabaseError {
+            reason: format!(
+                "Failed to store what the deployments of project {project_id} may do in the \
+                 Temps API: {error}"
+            ),
+        })
     }
 
     /// Records `creator_user_id` as the creator of `project_id`; nothing when

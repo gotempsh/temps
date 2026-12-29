@@ -61,6 +61,8 @@ use super::{EnvVarService, EnvVarWithEnvironments};
 use crate::handlers::{UpdateDeploymentConfigRequest, UpdateServiceTemplateRuntimeRequest};
 use temps_core::docker_socket_grant::DeployCaller;
 
+#[cfg(test)]
+mod api_access_tests;
 mod build_change;
 mod create;
 mod creation_clearance;

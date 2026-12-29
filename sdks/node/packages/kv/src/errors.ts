@@ -87,8 +87,13 @@ export class KVError extends Error {
    * Create a KVError for missing configuration
    */
   static missingConfig(field: string): KVError {
+    const isUrl = field === 'apiUrl';
+    // The usual reason on Temps: the project has not allowed KV.
+    const hint = isUrl
+      ? ''
+      : ' On Temps, a project\'s apps get this token when KV is allowed in its Settings, under Deployment tokens, and the token there is active; then deploy again.';
     return new KVError(
-      `Missing required configuration: ${field}. Set ${field === 'apiUrl' ? 'TEMPS_API_URL' : 'TEMPS_API_TOKEN (or TEMPS_TOKEN)'} environment variable or pass it in config.`,
+      `Missing required configuration: ${field}. Set ${isUrl ? 'TEMPS_API_URL' : 'TEMPS_API_TOKEN (or TEMPS_TOKEN)'} environment variable or pass it in config.${hint}`,
       { code: 'MISSING_CONFIG' }
     );
   }

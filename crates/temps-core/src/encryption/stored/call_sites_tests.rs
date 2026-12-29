@@ -673,6 +673,10 @@ const ASK_FOR_THE_KEY: &[(&str, &str)] = &[
         "installation_key_is_recorded(",
     ),
     (
+        "temps-ci-tokens/src/services/deployment_token_service/api_access.rs",
+        "replaceable_values(",
+    ),
+    (
         "temps-ci-tokens/src/services/deployment_token_service/mod.rs",
         "replaceable_values(",
     ),

@@ -13,6 +13,7 @@ const unconfigured: CloudflareProjectCapability = {
   default_enabled: false,
   bunny_configured: false,
   bunny_default_enabled: false,
+  default_deployment_api_access: 'none',
   reason: 'Create a Cloudflare delivery profile',
   bunny_reason: 'Create a Bunny delivery profile with an active Pull Zone',
 }

@@ -6,7 +6,9 @@ use super::SourceMapService;
 use chrono::Utc;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter};
 use sha2::{Digest, Sha256};
-use temps_entities::{deployment_tokens, projects};
+use temps_entities::deployment_tokens::{self, DeploymentTokenPermission};
+use temps_entities::project_deployment_api_access::DEPLOYMENT_API_ACCESS_SETTING;
+use temps_entities::projects;
 
 #[derive(Debug, thiserror::Error)]
 pub enum BuildCredentialError {
@@ -14,7 +16,11 @@ pub enum BuildCredentialError {
     Unauthorized,
     #[error("Project {project_id} is inactive for this build credential")]
     InactiveProject { project_id: i32 },
-    #[error("Source artifact writes require full access to project {project_id}")]
+    #[error(
+        "This token may not upload source maps to project {project_id}: turn on 'source_maps' \
+         under {DEPLOYMENT_API_ACCESS_SETTING}, or use a deployment token of \
+         that project with 'source_maps:write'"
+    )]
     Forbidden { project_id: i32 },
     #[error("Project '{slug}' was not found")]
     ProjectNotFound { slug: String },
@@ -74,16 +80,9 @@ impl SourceMapService {
             .ok_or(BuildCredentialError::InactiveProject {
                 project_id: credential.project_id,
             })?;
-        let full_access = credential
-            .permissions
-            .as_ref()
-            .and_then(|value| value.as_array())
-            .is_some_and(|permissions| {
-                permissions
-                    .iter()
-                    .any(|value| matches!(value.as_str(), Some("*") | Some("full_access")))
-            });
-        if !full_access {
+        if !DeploymentTokenPermission::SourceMapsWrite
+            .is_granted_by(credential.permissions.as_ref())
+        {
             return Err(BuildCredentialError::Forbidden {
                 project_id: project.id,
             });
@@ -186,10 +185,28 @@ mod tests {
         ))
         .await
         .unwrap();
-        assert!(matches!(
-            service.authenticate_build_token(token).await,
-            Err(BuildCredentialError::Forbidden { .. })
-        ));
+        let Err(refused) = service.authenticate_build_token(token).await else {
+            panic!("a token without the permission is refused");
+        };
+        assert!(matches!(refused, BuildCredentialError::Forbidden { .. }));
+        assert!(
+            refused.to_string().contains(DEPLOYMENT_API_ACCESS_SETTING),
+            "{refused}"
+        );
+        db.execute(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE deployment_tokens SET permissions=$1 WHERE id=$2",
+            [
+                serde_json::json!(["events:write", "source_maps:write"]).into(),
+                credential.id.into(),
+            ],
+        ))
+        .await
+        .unwrap();
+        service
+            .authenticate_build_token(token)
+            .await
+            .expect("the permission for source maps is enough");
         db.execute(Statement::from_sql_and_values(DbBackend::Postgres,
             "UPDATE deployment_tokens SET permissions=$1,expires_at=NOW()-INTERVAL '1 second' WHERE id=$2", [serde_json::json!(["*"]).into(), credential.id.into()])).await.unwrap();
         assert!(matches!(

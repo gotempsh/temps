@@ -160,6 +160,35 @@ async fn a_deploy_replaces_a_token_that_nothing_reads_any_more() {
 
     let again = issued(deploy(&service, project.id).await.unwrap());
     assert_eq!(again.token_id, new.token_id);
+
+    // What the project allows its apps holds for both, and for no other.
+    let given = |id| {
+        let db = &db;
+        async move { stored(db, id).await.permissions.unwrap() }
+    };
+    let own_before = given(own.id).await;
+    for (mode, expected) in [
+        (DeploymentApiAccess::Full, serde_json::json!(["*"])),
+        (
+            DeploymentApiAccess::NoToken,
+            serde_json::json!(["events:write"]),
+        ),
+    ] {
+        let change = service
+            .set_deployment_api_access(
+                project.id,
+                temps_entities::project_deployment_api_access::SetDeploymentApiAccessRequest {
+                    mode,
+                    features: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(change.updated_tokens, 2);
+        assert_eq!(given(lost.token_id).await, expected);
+        assert_eq!(given(new.token_id).await, expected);
+        assert_eq!(given(own.id).await, own_before);
+    }
 }
 
 /// Another key may open the token, so it stays as it is for that one.

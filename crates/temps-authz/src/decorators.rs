@@ -17,10 +17,7 @@ pub fn check_permission_or_error(
         return Err(ErrorBuilder::new(StatusCode::FORBIDDEN)
             .type_("https://temps.sh/probs/insufficient-permissions")
             .title("Insufficient Permissions")
-            .detail(format!(
-                "This operation requires the {} permission",
-                permission
-            ))
+            .detail(auth.missing_permission_detail(&permission))
             .value("required_permission", permission.to_string())
             .value("user_role", auth.effective_role.to_string())
             .build()

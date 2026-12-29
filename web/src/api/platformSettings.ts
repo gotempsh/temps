@@ -498,6 +498,7 @@ export function buildPlatformSettingsUpdateBody(
       second_factor_awaits_administrator:
         changed.second_factor_awaits_administrator,
       session_idle_minutes: changed.session_idle_minutes,
+      default_deployment_api_access: changed.default_deployment_api_access,
     }
   return body
 }

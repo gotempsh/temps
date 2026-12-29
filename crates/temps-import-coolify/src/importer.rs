@@ -1334,6 +1334,7 @@ async fn execute_plan(
     let request = temps_projects::services::types::CreateProjectRequest {
         cloudflare_enabled: None,
         delivery_provider: None,
+        deployment_api_access: None,
         name: context.project_name.clone(),
         expected_slug: None,
         repo_name,
