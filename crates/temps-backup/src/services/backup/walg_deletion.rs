@@ -448,6 +448,18 @@ enum WalgRunner<'a> {
     },
 }
 
+/// How the helper reaches the storage.
+enum HelperNetwork {
+    /// From this host, as the control plane does. `hint` as in
+    /// [`WalgRunner::Helper`].
+    Local { hint: Option<String> },
+    /// Over the cluster network, where a managed store on another node is.
+    Overlay {
+        dns: Vec<String>,
+        overlay: Arc<dyn temps_providers::externalsvc::RestoreContainerNetwork>,
+    },
+}
+
 impl WalgRunner<'_> {
     fn container(&self) -> &str {
         match self {
@@ -478,9 +490,8 @@ impl WalgRunner<'_> {
         service_name: &str,
         backup_id: &str,
         source: &S3Source,
-        output: &crate::engines::postgres_walg::ExecResult,
+        mut reason: String,
     ) -> BackupError {
-        let mut reason = walg_failure(output);
         let reader = match self {
             Self::Service(_) => format!("the container of service '{service_name}'"),
             Self::Helper { hint, .. } => {
@@ -500,6 +511,28 @@ impl WalgRunner<'_> {
             reason,
         }
     }
+}
+
+/// The repository as `wal-g backup-list` prints it, or why it could not be read
+/// whole. The outer error means that WAL-G could not be started in `container`.
+async fn list_walg_repository(
+    docker: &bollard::Docker,
+    container: &str,
+    env: &[String],
+    cancellation: &tokio_util::sync::CancellationToken,
+) -> Result<Result<serde_json::Value, String>, crate::execution::engine_v2::BackupError> {
+    const LIST: &str = "timeout -k 5s 35s wal-g backup-list --json --detail";
+    let (output, cut) =
+        crate::engines::postgres_walg::run_walg_listing(docker, container, LIST, env, cancellation)
+            .await?;
+    Ok(if output.exit_code != 0 {
+        Err(walg_failure(&output))
+    } else if cut {
+        Err("its list of backups is too long to be read whole".to_string())
+    } else {
+        serde_json::from_str(&output.stdout)
+            .map_err(|error| format!("WAL-G printed a list that cannot be read: {error}"))
+    })
 }
 
 /// What a failed WAL-G command answered: its error lines, without the warnings
@@ -643,22 +676,68 @@ impl BackupService {
                     error,
                 )
             })?;
-        let dns = temps_providers::cluster_dns::local_container_dns();
-        let hint = match &reach {
+        let network = match &reach {
+            temps_providers::ContainerS3Endpoint::Overlay { endpoint } => {
+                let Some(dns) = temps_providers::cluster_dns::local_container_dns() else {
+                    return Err(helper_unavailable(
+                        backup_id,
+                        "its storage has a cluster name, and cluster DNS is not running on the \
+                         control plane",
+                        endpoint,
+                    ));
+                };
+                let overlay = temps_providers::services::OverlayRestoreNetwork::new(
+                    self.external_service_manager.clone(),
+                    endpoint,
+                )
+                .ok_or_else(|| {
+                    helper_unavailable(
+                        backup_id,
+                        "the address of its storage could not be worked out",
+                        endpoint,
+                    )
+                })?;
+                HelperNetwork::Overlay {
+                    dns,
+                    overlay: Arc::new(overlay),
+                }
+            }
             temps_providers::ContainerS3Endpoint::OverlayUnavailable { reason } => {
-                Some(reason.clone())
+                HelperNetwork::Local {
+                    hint: Some(reason.clone()),
+                }
             }
-            temps_providers::ContainerS3Endpoint::Overlay { endpoint } if dns.is_none() => {
-                Some(format!(
-                    "{endpoint} is a cluster name, and cluster DNS is not running on the control \
-                     plane"
-                ))
-            }
-            temps_providers::ContainerS3Endpoint::Overlay { .. }
-            | temps_providers::ContainerS3Endpoint::Configured => None,
+            temps_providers::ContainerS3Endpoint::Configured => HelperNetwork::Local { hint: None },
         };
         let mut reached = source.clone();
         reached.endpoint = reach.endpoint(source.endpoint.as_deref());
+        self.delete_walg_target_with_helper(
+            docker,
+            backup,
+            &reached,
+            service_name,
+            target,
+            engine,
+            network,
+        )
+        .await
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "what is deleted, from where, and over which network"
+    )]
+    async fn delete_walg_target_with_helper(
+        &self,
+        docker: bollard::Docker,
+        backup: &Backup,
+        source: &S3Source,
+        service_name: &str,
+        target: &WalgTargetUserData,
+        engine: WalgDeletionEngine,
+        network: HelperNetwork,
+    ) -> Result<(), BackupError> {
+        let backup_id = backup.backup_id.as_str();
         let image_id = helper_image_id(&docker, engine.helper_image(), backup_id).await?;
         let mut tmpfs = std::collections::HashMap::from([(
             "/tmp".to_string(),
@@ -681,8 +760,8 @@ impl BackupService {
             tmpfs: Some(tmpfs),
             ..Default::default()
         };
-        if reach.is_overlay() {
-            temps_providers::cluster_dns::apply_to_host_config(&mut host_config, dns);
+        if let HelperNetwork::Overlay { dns, .. } = &network {
+            temps_providers::cluster_dns::apply_to_host_config(&mut host_config, Some(dns.clone()));
         }
         let helper = format!("temps-backup-cleanup-{}", Uuid::new_v4());
         let (created_id, mut helper_owner) = create_owned_walg_helper(
@@ -714,11 +793,27 @@ impl BackupService {
                 )
                 .await
                 .map_err(|error| helper_unavailable(backup_id, "it could not be started", error))?;
+            let hint = match &network {
+                HelperNetwork::Local { hint } => hint.as_deref(),
+                HelperNetwork::Overlay { overlay, .. } => {
+                    let unreachable = |error| {
+                        helper_unavailable(
+                            backup_id,
+                            "its storage is on another node, and the control plane could not \
+                             reach it over the cluster network",
+                            error,
+                        )
+                    };
+                    overlay.attach(&helper).await.map_err(unreachable)?;
+                    overlay.await_routes(&helper).await.map_err(unreachable)?;
+                    None
+                }
+            };
             let runner = WalgRunner::Helper {
                 container: &helper,
-                hint: hint.as_deref(),
+                hint,
             };
-            self.delete_walg_target(backup, &reached, service_name, runner, target, engine)
+            self.delete_walg_target(backup, source, service_name, runner, target, engine)
                 .await
         }
         .await;
@@ -843,26 +938,21 @@ impl BackupService {
             env.push("MONGODB_URI=mongodb://127.0.0.1:27017".to_string());
         }
         let cancellation = tokio_util::sync::CancellationToken::new();
-        const LIST: &str = "timeout -k 5s 35s wal-g backup-list --json --detail";
         // Nothing is deleted from a repository that cannot be read first.
-        let inventory = crate::engines::postgres_walg::run_walg_exec(
-            &docker,
-            container,
-            LIST,
-            &env,
-            &cancellation,
-        )
-        .await
-        .map_err(unavailable)?;
-        if inventory.exit_code != 0 {
-            return Err(runner.storage_unreadable(
-                service_name,
-                &backup.backup_id,
-                source,
-                &inventory,
-            ));
-        }
-        let mut repository: serde_json::Value = serde_json::from_str(&inventory.stdout)?;
+        let mut repository = match list_walg_repository(&docker, container, &env, &cancellation)
+            .await
+            .map_err(unavailable)?
+        {
+            Ok(repository) => repository,
+            Err(reason) => {
+                return Err(runner.storage_unreadable(
+                    service_name,
+                    &backup.backup_id,
+                    source,
+                    reason,
+                ))
+            }
+        };
         if engine.deletes_by_user_data() {
             refuse_walg_delta_parent(&repository, &backup.backup_id)?;
         }
@@ -879,22 +969,17 @@ impl BackupService {
                     // committed remote delete safe: no matching snapshot remains.
                     return Ok(());
                 };
-                let recheck = crate::engines::postgres_walg::run_walg_exec(
-                    &docker,
-                    container,
-                    LIST,
-                    &env,
-                    &cancellation,
-                )
-                .await
-                .map_err(unavailable)?;
-                if recheck.exit_code != 0
-                    || stream_walg_target_name(
-                        &serde_json::from_str::<serde_json::Value>(&recheck.stdout)?,
-                        target_user_data,
-                        engine,
-                    )? != Some(name.clone())
-                {
+                let recheck = list_walg_repository(&docker, container, &env, &cancellation)
+                    .await
+                    .map_err(unavailable)?;
+                let unchanged = match &recheck {
+                    Ok(repository) => {
+                        stream_walg_target_name(repository, target_user_data, engine)?
+                            .is_some_and(|listed| listed == name)
+                    }
+                    Err(_) => false,
+                };
+                if !unchanged {
                     return Err(BackupError::Validation(format!("Backup {} WAL-G stream inventory changed before deletion; retry with a fresh inventory", backup.backup_id)));
                 }
                 attempt_env.push(format!("WALG_DELETE_BACKUP_NAME={name}"));
@@ -928,41 +1013,16 @@ impl BackupService {
             // matching full backup remains, even when delete reports success,
             // and repeat within the shared deadline if the repository held a
             // duplicate snapshot for the same Temps backup identity.
-            let list = crate::engines::postgres_walg::run_walg_exec(
-                &docker,
-                container,
-                LIST,
-                &env,
-                &cancellation,
-            )
-            .await
-            .map_err(unavailable)?;
-            if list.exit_code != 0 {
-                return Err(BackupError::PartialDeletion {
+            repository = list_walg_repository(&docker, container, &env, &cancellation)
+                .await
+                .map_err(unavailable)?
+                .map_err(|reason| BackupError::PartialDeletion {
                     backup_id: backup.backup_id.clone(),
                     deleted_objects: 0,
                     reason: format!(
-                        "wal-g repository verification failed after {}: {}",
-                        last_delete_detail,
-                        if list.stderr.trim().is_empty() {
-                            list.stdout.trim()
-                        } else {
-                            list.stderr.trim()
-                        }
+                        "wal-g repository verification failed after {last_delete_detail}: {reason}"
                     ),
-                });
-            }
-            repository = serde_json::from_str(&list.stdout).map_err(|error| {
-                BackupError::PartialDeletion {
-                    backup_id: backup.backup_id.clone(),
-                    deleted_objects: 0,
-                    reason: format!(
-                        "wal-g target deletion failed and repository state could not be parsed: {}; output: {}",
-                        error,
-                        list.stdout.trim()
-                    ),
-                }
-            })?;
+                })?;
             identity_remains = if engine.deletes_by_user_data() {
                 json_contains_backup_identity(&repository, &backup.backup_id)
             } else {

@@ -43,6 +43,10 @@ use super::{EngineError, S3Credentials, ServiceConfig, ServiceType};
 /// explains itself.
 pub const WALG_EXEC_CAPTURE_BYTES: usize = 64 * 1024;
 
+/// How much of a `wal-g backup-list` is kept: from its start, since the list is
+/// only of use whole. An entry takes less than 1 KiB.
+pub const WALG_LISTING_BYTES: usize = 16 * 1024 * 1024;
+
 /// `<bucket_path>/external_services/postgres/<service>`: where a PostgreSQL
 /// service's backups live inside its S3 source.
 fn service_root(bucket_path: &str, service_name: &str) -> String {
@@ -301,6 +305,37 @@ pub async fn run_walg_exec_as(
     env: &[String],
     cancel: &CancellationToken,
 ) -> Result<WalgExecOutput, WalgBaseBackupError> {
+    let keep = OutputLimit::Tail(WALG_EXEC_CAPTURE_BYTES);
+    run_walg_exec_keeping(docker, container_name, user, cmd, env, keep, cancel)
+        .await
+        .map(|(output, _)| output)
+}
+
+/// [`run_walg_exec`] for a command that lists the repository: stdout is kept up
+/// to [`WALG_LISTING_BYTES`]. Also returns whether it was longer, and so is not
+/// whole.
+pub async fn run_walg_listing(
+    docker: &Docker,
+    container_name: &str,
+    cmd: &str,
+    env: &[String],
+    cancel: &CancellationToken,
+) -> Result<(WalgExecOutput, bool), WalgBaseBackupError> {
+    let keep = OutputLimit::Head(WALG_LISTING_BYTES);
+    run_walg_exec_keeping(docker, container_name, None, cmd, env, keep, cancel).await
+}
+
+/// Runs the exec, keeping `stdout` of its output, and says whether that limit
+/// dropped any of it.
+async fn run_walg_exec_keeping(
+    docker: &Docker,
+    container_name: &str,
+    user: Option<&str>,
+    cmd: &str,
+    env: &[String],
+    stdout: OutputLimit,
+    cancel: &CancellationToken,
+) -> Result<(WalgExecOutput, bool), WalgBaseBackupError> {
     let env_refs: Vec<&str> = env.iter().map(|s| s.as_str()).collect();
     let output = exec_capture(
         docker,
@@ -313,13 +348,10 @@ pub async fn run_walg_exec_as(
             user,
             ..Default::default()
         },
-        ExecCaptureOptions::separate(
-            OutputLimit::Tail(WALG_EXEC_CAPTURE_BYTES),
-            OutputLimit::Tail(WALG_EXEC_CAPTURE_BYTES),
-        )
-        .stream_errors(StreamErrorPolicy::Stop)
-        .exit_code(ExitCodePolicy::BestEffort)
-        .cancel(cancel),
+        ExecCaptureOptions::separate(stdout, OutputLimit::Tail(WALG_EXEC_CAPTURE_BYTES))
+            .stream_errors(StreamErrorPolicy::Stop)
+            .exit_code(ExitCodePolicy::BestEffort)
+            .cancel(cancel),
     )
     .await
     .map_err(|error| match error {
@@ -347,11 +379,14 @@ pub async fn run_walg_exec_as(
             reason: error.to_string(),
         });
     }
-    Ok(WalgExecOutput {
-        exit_code: output.exit_code.unwrap_or(-1),
-        stdout: output.stdout,
-        stderr: output.stderr,
-    })
+    Ok((
+        WalgExecOutput {
+            exit_code: output.exit_code.unwrap_or(-1),
+            stdout: output.stdout,
+            stderr: output.stderr,
+        },
+        output.stdout_truncated,
+    ))
 }
 
 /// Login of the backup's `psql` and `wal-g` calls, from the service's

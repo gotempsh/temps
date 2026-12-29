@@ -509,3 +509,225 @@ async fn a_backup_with_a_delta_is_kept() {
     assert!(error.to_string().contains(delta), "{error}");
     assert_eq!(fixture.stored_keys().await, before);
 }
+
+/// The list of a repository is read whole, however many backups it holds: more
+/// than the end of the output that is kept for a failure.
+#[tokio::test]
+async fn a_repository_with_a_long_list_can_be_cleaned_up() {
+    let Some(fixture) = Fixture::new(WalgDeletionEngine::Postgres).await else {
+        return;
+    };
+    let hostname = format!("\"{}\"", "h".repeat(900));
+    for number in 0x10..0x6a {
+        for (key, body) in objects(WalgDeletionEngine::Postgres, &Uuid::new_v4().to_string(), 6) {
+            let name = format!("base_0000000100000000000000{number:02X}");
+            let key = key.replace("base_000000010000000000000006", &name);
+            let body = body.replace("\"db\"", &hostname);
+            put(&fixture.s3, &format!("{}/{key}", fixture.root), &body).await;
+        }
+    }
+    let before = fixture.stored_keys().await.len();
+    fixture
+        .service
+        .delete_backup(&fixture.kept.uuid)
+        .await
+        .expect("a long list is no obstacle");
+    fixture.assert_stored(&fixture.kept, false).await;
+    fixture.assert_stored(&fixture.expired, true).await;
+    let after = fixture.stored_keys().await.len();
+    assert_eq!(after, before - fixture.kept.keys.len());
+}
+
+/// A second network, with the store on it under a name that means nothing on the
+/// first: what the overlay is to a store on another node.
+struct OtherNetwork {
+    docker: bollard::Docker,
+    name: String,
+    joined: std::sync::Mutex<Vec<&'static str>>,
+}
+
+const OTHER_NODE_STORE: &str = "store-on-another-node";
+
+impl OtherNetwork {
+    async fn with_store(store: &str) -> Arc<Self> {
+        let docker = bollard::Docker::connect_with_local_defaults().expect("docker client");
+        let name = format!("temps-test-overlay-{}", Uuid::new_v4().simple());
+        docker
+            .create_network(bollard::models::NetworkCreateRequest {
+                name: name.clone(),
+                ..Default::default()
+            })
+            .await
+            .expect("create the other network");
+        let network = Arc::new(Self {
+            docker,
+            name,
+            joined: Default::default(),
+        });
+        network
+            .join(store, vec![OTHER_NODE_STORE.to_string()])
+            .await;
+        network
+    }
+
+    async fn join(&self, container: &str, aliases: Vec<String>) {
+        let request = bollard::models::NetworkConnectRequest {
+            container: container.to_string(),
+            endpoint_config: Some(bollard::models::EndpointSettings {
+                aliases: Some(aliases),
+                ..Default::default()
+            }),
+        };
+        self.docker
+            .connect_network(&self.name, request)
+            .await
+            .expect("join the other network");
+    }
+
+    async fn remove(&self, store: &str) {
+        let request = bollard::models::NetworkDisconnectRequest {
+            container: store.to_string(),
+            force: Some(true),
+        };
+        let left = self.docker.disconnect_network(&self.name, request).await;
+        let removed = self.docker.remove_network(&self.name).await;
+        assert!(left.is_ok() && removed.is_ok(), "{left:?} {removed:?}");
+    }
+}
+
+#[async_trait::async_trait]
+impl temps_providers::externalsvc::RestoreContainerNetwork for OtherNetwork {
+    async fn attach(
+        &self,
+        container: &str,
+    ) -> Result<(), temps_providers::externalsvc::RestoreNetworkError> {
+        self.join(container, Vec::new()).await;
+        self.joined.lock().expect("joined").push("attached");
+        Ok(())
+    }
+
+    async fn await_routes(
+        &self,
+        _: &str,
+    ) -> Result<(), temps_providers::externalsvc::RestoreNetworkError> {
+        self.joined.lock().expect("joined").push("routed");
+        Ok(())
+    }
+}
+
+/// The helper joins the cluster network before it reads a store that is only
+/// reached over it.
+#[tokio::test]
+async fn a_store_on_another_node_is_read_over_the_cluster_network() {
+    let Some(fixture) = Fixture::new(WalgDeletionEngine::Postgres).await else {
+        return;
+    };
+    let store = fixture._store.id().to_string();
+    let network = OtherNetwork::with_store(&store).await;
+    let mut source = fixture.source.clone();
+    source.endpoint = Some(format!("http://{OTHER_NODE_STORE}:{RUSTFS_S3_PORT}"));
+    let backup = fixture.row(&fixture.kept.uuid).await.expect("the backup");
+    let deleted = fixture
+        .service
+        .delete_walg_target_with_helper(
+            network.docker.clone(),
+            &backup,
+            &source,
+            "orders",
+            &WalgTargetUserData {
+                temps_backup_id: fixture.kept.uuid.clone(),
+            },
+            WalgDeletionEngine::Postgres,
+            HelperNetwork::Overlay {
+                dns: vec!["192.0.2.53".to_string()],
+                overlay: network.clone(),
+            },
+        )
+        .await;
+    network.remove(&store).await;
+    deleted.expect("deleted over the other network");
+    assert_eq!(
+        *network.joined.lock().expect("joined"),
+        ["attached", "routed"]
+    );
+    let keys = fixture.stored_keys().await;
+    assert!(fixture.kept.keys.iter().all(|key| !keys.contains(key)));
+    assert!(fixture.expired.keys.iter().all(|key| keys.contains(key)));
+}
+
+/// Storage in a managed store on a worker, and a control plane that is not on the
+/// cluster network: the backup is kept, and the message says so.
+#[tokio::test]
+async fn a_store_on_another_node_out_of_reach_keeps_the_backup() {
+    let Some(fixture) = Fixture::new(WalgDeletionEngine::Postgres).await else {
+        return;
+    };
+    let db = fixture.db.db.as_ref();
+    let node = temps_entities::nodes::Entity::find()
+        .one(db)
+        .await
+        .expect("read the node")
+        .expect("the worker");
+    let encryption = EncryptionService::new(MANAGER_KEY).expect("test key");
+    let config = json!({ "container_name": "rustfs-archive", "port": "9400" });
+    let store = temps_entities::external_services::ActiveModel {
+        name: Set("archive".to_string()),
+        service_type: Set("rustfs".to_string()),
+        status: Set("running".to_string()),
+        topology: Set("standalone".to_string()),
+        node_id: Set(Some(node.id)),
+        config: Set(Some(
+            encryption
+                .encrypt_string(&config.to_string())
+                .expect("encrypt"),
+        )),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("insert the store");
+    temps_entities::service_endpoints::ActiveModel {
+        fqdn: Set("archive.temps.local".to_string()),
+        record_type: Set("A".to_string()),
+        target_ip: Set(Some("10.210.9.9".to_string())),
+        owner_kind: Set("service_role".to_string()),
+        owner_id: Set(i64::from(store.id)),
+        generation: Set(1),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("publish its name");
+    temps_entities::settings::ActiveModel {
+        id: Set(1),
+        data: Set(json!({ "cluster_dns": { "enabled": true } })),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("enable cluster DNS");
+    let mut source = fixture.source.clone().into_active_model();
+    source.endpoint = Set(Some("http://192.0.2.10:9400".to_string()));
+    source.backing_service_id = Set(Some(store.id));
+    source.update(db).await.expect("point the source at it");
+
+    // Without the resolver of the cluster its name means nothing here.
+    let error = fixture.service.delete_backup(&fixture.kept.uuid).await;
+    let message = error.expect_err("no resolver").to_string();
+    assert!(message.contains("cluster DNS is not running"), "{message}");
+
+    // Process-wide; no other test of this crate reaches a store by its name.
+    let resolver = Some(std::net::IpAddr::from([192, 0, 2, 53]));
+    temps_providers::cluster_dns::register(Arc::new(std::sync::RwLock::new(resolver)));
+    let error = fixture.service.delete_backup(&fixture.kept.uuid).await;
+    temps_providers::cluster_dns::register(Arc::new(std::sync::RwLock::new(None)));
+    let error = error.expect_err("this host is not on the cluster network");
+    let message = error.to_string();
+    assert!(
+        matches!(error, BackupError::BackupCleanupUnavailable { .. }),
+        "{message}"
+    );
+    assert!(message.contains("on another node"), "{message}");
+    assert!(message.contains("The backup is kept"), "{message}");
+    fixture.assert_stored(&fixture.kept, true).await;
+}

@@ -619,20 +619,48 @@ pub(crate) async fn run_walg_exec(
     env: &[String],
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<ExecResult, BackupError> {
-    match node_half::run_walg_exec(docker, container_name, cmd, env, cancel).await {
-        Ok(output) => Ok(ExecResult {
+    node_half::run_walg_exec(docker, container_name, cmd, env, cancel)
+        .await
+        .map(ExecResult::from)
+        .map_err(exec_error)
+}
+
+/// [`run_walg_exec`] for a command that lists the repository, whose output is
+/// only of use whole. Also returns whether it was too long to keep whole
+/// ([`node_half::WALG_LISTING_BYTES`]).
+pub(crate) async fn run_walg_listing(
+    docker: &bollard::Docker,
+    container_name: &str,
+    cmd: &str,
+    env: &[String],
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<(ExecResult, bool), BackupError> {
+    node_half::run_walg_listing(docker, container_name, cmd, env, cancel)
+        .await
+        .map(|(output, cut)| (output.into(), cut))
+        .map_err(exec_error)
+}
+
+impl From<node_half::WalgExecOutput> for ExecResult {
+    fn from(output: node_half::WalgExecOutput) -> Self {
+        Self {
             exit_code: output.exit_code,
             stdout: output.stdout,
             stderr: output.stderr,
-        }),
-        Err(WalgBaseBackupError::Exec {
+        }
+    }
+}
+
+fn exec_error(error: WalgBaseBackupError) -> BackupError {
+    match error {
+        WalgBaseBackupError::Exec {
             container,
             operation,
             reason,
-        }) => Err(BackupError::Failed {
+        } => BackupError::Failed {
             reason: format!("{operation} on {container}: {reason}"),
-        }),
-        Err(error) => Err(backup_error(error)),
+        },
+        error => backup_error(error),
     }
 }
 
