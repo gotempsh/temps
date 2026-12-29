@@ -87,9 +87,10 @@ commit_parsers = [
   { message = "^style", group = "Styling" },
   { message = "^test", group = "Testing" },
   { message = "^chore\\(release\\): prepare for", skip = true },
-  # Release version-bump commits ("chore: bump version to vX") — release mechanics, not changes.
+  # Release version-bump commits ("chore: bump version to vX", "chore(release): vX") — release mechanics, not changes.
   # Parsers match the full commit message, so anchor on the whole "…bump version to v…" text.
   { message = "(?i)bump version to v", skip = true },
+  { message = "^chore\\(release\\): v[0-9]", skip = true },
   { message = "^chore\\(deps\\)", skip = true },
   { message = "^chore\\(pr\\)", skip = true },
   { message = "^chore\\(pull\\)", skip = true },
@@ -113,8 +114,10 @@ filter_commits = false
 tag_pattern = "^v[0-9].*"
 # regex for skipping tags (bogus/test tags that should not appear as releases)
 skip_tags = "v0.1.0-beta.1|0.1.0-test"
-# regex for ignoring tags
-ignore_tags = ""
+# regex for ignoring tags: their commits are listed with the next release.
+# v0.1.0-beta.69 was tagged but never published. release.yml leaves it out of
+# the range of a release's notes too.
+ignore_tags = "^v0\\.1\\.0-beta\\.69$"
 # sort the tags topologically
 topo_order = false
 # sort the commits inside sections by oldest/newest order

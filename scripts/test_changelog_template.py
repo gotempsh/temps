@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -57,8 +58,10 @@ class ChangelogTemplateTests(unittest.TestCase):
         self.git(*args)
 
     def render(self, *args: str) -> list[str]:
+        # git-cliff accepts --strip once, and release.yml passes its own.
+        strip = [] if "--strip" in args else ["--strip", "all"]
         result = subprocess.run(
-            [*GIT_CLIFF, "--config", "cliff.toml", "--strip", "all", *args],
+            [*GIT_CLIFF, "--config", "cliff.toml", *strip, *args],
             cwd=self.repo,
             env=GIT_ENV,
             capture_output=True,
@@ -174,6 +177,48 @@ class ChangelogTemplateTests(unittest.TestCase):
         unreleased = lines[: lines.index(headings[1])]
         self.assertIn("- **cli:** Ship the login fix", unreleased)
         self.assertIn("- **api:** Retry the upload", unreleased)
+
+    def test_a_tag_that_was_never_published_is_part_of_the_next_release(self) -> None:
+        self.commit("feat(api): an earlier release")
+        self.git("tag", "v0.1.0-beta.68")
+        self.commit("fix(web): before the unpublished tag")
+        self.git("tag", "v0.1.0-nightly.20261225.914097336")
+        self.commit("fix(cli): at the unpublished tag")
+        self.commit("chore(release): v0.1.0-beta.69")
+        self.git("tag", "v0.1.0-beta.69")
+        self.commit("fix(api): after the unpublished tag")
+        self.git("tag", "v0.1.0-beta.70")
+        self.commit("fix(api): in the release after that")
+        self.git("tag", "v0.1.0-beta.71")
+
+        # The arguments release.yml gives git-cliff for the notes of a release.
+        lines = self.render(*self.release_arguments("v0.1.0-beta.70"))
+        self.assertEqual([line[:19] for line in lines if line.startswith("## ")], ["## [0.1.0-beta.70] "])
+        self.assertEqual(
+            [line for line in lines if line.startswith("- ")],
+            [
+                "- **web:** Before the unpublished tag",
+                "- **cli:** At the unpublished tag",
+                "- **api:** After the unpublished tag",
+            ],
+        )
+        lines = self.render(*self.release_arguments("v0.1.0-beta.71"))
+        self.assertEqual([line for line in lines if line.startswith("- ")], ["- **api:** In the release after that"])
+
+        # The whole CHANGELOG.md, generated without arguments.
+        self.assertFalse(any("0.1.0-beta.69" in line for line in self.render()))
+
+    def release_arguments(self, tag: str) -> list[str]:
+        """What the "Select changelog range" step of release.yml prints as `args`."""
+        workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        step = workflow.split("- name: Select changelog range\n", 1)[1].split("\n      - name:", 1)[0]
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        output = self.repo / "github-output"
+        output.write_text("")
+        env = {**GIT_ENV, "DRY_RUN": "", "RELEASE_TAG": tag, "GITHUB_OUTPUT": str(output)}
+        subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=self.repo, env=env, check=True)
+        # The action pastes them into a shell command.
+        return shlex.split(output.read_text().strip().removeprefix("args="))
 
 
 if __name__ == "__main__":
