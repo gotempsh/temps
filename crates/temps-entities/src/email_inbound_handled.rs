@@ -4,7 +4,7 @@
 //! A received message Temps finished with, whatever became of it. Its object
 //! can outlive the stored message (deleting one leaves the object until it
 //! expires), so the recovery sweep asks here before taking an object in. Rows
-//! are deleted once the sweep is past their arrival time.
+//! are deleted once the object has expired.
 
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};

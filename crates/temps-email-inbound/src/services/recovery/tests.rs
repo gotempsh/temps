@@ -6,12 +6,13 @@
 
 use chrono::Duration as Span;
 use sea_orm::QuerySelect;
-use temps_entities::{email_inbound_messages, email_inbound_unrouted};
+use temps_entities::{email_inbound_messages, email_inbound_receipts, email_inbound_unrouted};
 
 use super::*;
 use crate::mime::fixtures::multipart_message;
 use crate::notification::fixtures::receipt_json;
 use crate::services::ingest::tests::{outbox, stored_for, Harness};
+use crate::services::ingest::{MAX_RECEIPT_ATTEMPTS, MAX_RECEIPT_PASSES};
 use crate::services::test_support::FakeFactory;
 use crate::stored::fixtures::{as_stored_by_ses, without_recipient};
 
@@ -155,7 +156,7 @@ async fn a_notification_that_arrives_at_the_same_moment_stores_nothing_twice() {
     let Some((h, recovery)) = receiving().await else {
         return;
     };
-    // Announced and waiting for the worker: not the sweep's business.
+    // Announced and waiting for the worker, which takes that first.
     store(&h, "announced", &[SUPPORT], Span::hours(1));
     let body = |id: &str| {
         receipt_json(
@@ -170,7 +171,7 @@ async fn a_notification_that_arrives_at_the_same_moment_stores_nothing_twice() {
         .accept(&h.topic(), "sns-1", &body("announced"))
         .await
         .unwrap();
-    assert_eq!(recovery.run_once().await.unwrap(), 0);
+    assert_eq!(recovery.run_once().await.unwrap(), 1);
 
     // The notification comes right after the sweep queued the message.
     rewind(&h).await;
@@ -334,27 +335,23 @@ async fn a_message_whose_passes_never_finish_is_given_up_after_the_last() {
     assert_eq!(found(&h).await.unrecoverable, 0);
 }
 
-/// A message is queued again right after its notification was processed. Its
-/// record must outlive the wait.
+/// The bucket still has the object, so a late notification or a queued copy
+/// could still bring the message back.
 #[tokio::test]
-async fn the_record_of_a_queued_message_is_kept() {
+async fn a_finished_message_is_remembered_until_its_object_expires() {
     let Some((h, recovery)) = receiving().await else {
         return;
     };
     execute(
         &h,
         "INSERT INTO email_inbound_handled (inbound_domain_id, ses_message_id, arrived_at) \
-         SELECT d.id, m, now() - interval '9 days' \
-         FROM email_inbound_domains d, unnest(ARRAY['queued', 'done']) AS m",
+         SELECT id, 'kept', now() - make_interval(days => retention_days - 1) \
+             FROM email_inbound_domains \
+         UNION ALL SELECT id, 'expired', now() - make_interval(days => retention_days + 4) \
+             FROM email_inbound_domains",
     )
     .await;
-    execute(
-        &h,
-        "INSERT INTO email_inbound_missed (inbound_domain_id, ses_message_id, s3_key, stored_at) \
-         SELECT id, 'queued', 'mail/queued', now() - interval '9 days' FROM email_inbound_domains",
-    )
-    .await;
-    // The first run finishes its scan; the next cleans up what is past it.
+    // The first run finishes its scan, so the next one looks at newer mail.
     recovery.run_once().await.unwrap();
     recovery.run_once().await.unwrap();
     let kept: Vec<String> = email_inbound_handled::Entity::find()
@@ -364,13 +361,13 @@ async fn the_record_of_a_queued_message_is_kept() {
         .all(h.db.as_ref())
         .await
         .unwrap();
-    assert_eq!(kept, ["queued"]);
+    assert_eq!(kept, ["kept"]);
 }
 
-/// The notification came, but storing the message failed for good (S3 refused
-/// the read for hours, say). The sweep tries the message once more.
+/// The notification still waited when the sweep passed the message, and was
+/// given up later (S3 refused the read for hours, say).
 #[tokio::test]
-async fn a_message_whose_notification_was_given_up_is_found() {
+async fn a_message_whose_notification_is_given_up_is_not_lost() {
     let Some((h, recovery)) = receiving().await else {
         return;
     };
@@ -383,46 +380,14 @@ async fn a_message_whose_notification_was_given_up_is_found() {
         &h.topic(),
     );
     h.ingest.accept(&h.topic(), "sns-1", &body).await.unwrap();
+    assert_eq!(recovery.run_once().await.unwrap(), 1);
     execute(
         &h,
         &format!("UPDATE email_inbound_receipts SET failures = {MAX_RECEIPT_ATTEMPTS}"),
     )
     .await;
-    assert_eq!(recovery.run_once().await.unwrap(), 1);
     assert!(work(&h).await.is_empty());
     assert_eq!(stored_for(&h, SUPPORT).await, 1);
-}
-
-/// A sender can write anything in the subject, also the ID of a message
-/// Temps has not seen.
-#[tokio::test]
-async fn an_id_somewhere_in_a_notification_does_not_hide_a_message() {
-    let Some((h, recovery)) = receiving().await else {
-        return;
-    };
-    store(&h, "missed-1", &[SUPPORT], Span::hours(1));
-    store(&h, "announced", &[SUPPORT], Span::hours(1));
-    let mut body: serde_json::Value = serde_json::from_str(&receipt_json(
-        "announced",
-        &[SUPPORT],
-        &h.bucket(),
-        "mail/announced",
-        &h.topic(),
-    ))
-    .unwrap();
-    body["mail"]["commonHeaders"]["subject"] = "about missed-1".into();
-    body["mail"]["commonHeaders"]["messageId"] = "missed-1".into();
-    h.ingest
-        .accept(&h.topic(), "sns-1", &body.to_string())
-        .await
-        .unwrap();
-    assert_eq!(recovery.run_once().await.unwrap(), 1);
-    let queued = email_inbound_missed::Entity::find()
-        .one(h.db.as_ref())
-        .await
-        .unwrap()
-        .expect("queued");
-    assert_eq!(queued.ses_message_id, "missed-1");
 }
 
 /// This host's clock is behind S3's, so an address that another project

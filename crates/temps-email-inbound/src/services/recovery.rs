@@ -6,10 +6,13 @@
 //! SES stores each message in the bucket and announces it through SNS, which
 //! gives up after about an hour. Mail that came while Temps could not be
 //! reached for longer stays in the bucket until it expires. This sweep, at
-//! start and every hour, lists each domain's bucket and queues every object
-//! nothing in the database names for the ingest worker, which treats it like
-//! any other mail (retries, routing, events), so a notification that still
-//! arrives cannot store the message twice.
+//! start and every hour, lists each domain's bucket and queues every message
+//! Temps has not finished with for the ingest worker, which treats it like
+//! any other mail (retries, routing, events).
+//!
+//! That includes a message whose notification did arrive but still waits or
+//! keeps failing: the worker takes notifications first, and whichever of the
+//! two stores the message settles both.
 //!
 //! What it leaves alone:
 //! - objects stored before Temps received mail for the domain, or already
@@ -36,28 +39,24 @@ use sea_orm::sea_query::{ArrayType, Expr, OnConflict};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseBackend,
     DatabaseConnection, DatabaseTransaction, EntityTrait, IntoActiveModel, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, QueryTrait, Statement, Value,
+    QueryFilter, QueryOrder, Statement, Value,
 };
 use temps_email::ProviderService;
 use temps_entities::{
-    email_inbound_domains, email_inbound_handled, email_inbound_missed, email_inbound_receipts,
-    email_inbound_recovery,
+    email_inbound_domains, email_inbound_handled, email_inbound_missed, email_inbound_recovery,
 };
 use tracing::{debug, error, info, warn};
 
-use super::ingest::{given_up, DEAD_RECEIPT_DAYS, MAX_RECEIPT_ATTEMPTS, MAX_RECEIPT_PASSES};
+use super::ingest::{given_up, DEAD_RECEIPT_DAYS};
 use super::{AwsFactory, OBJECT_PREFIX};
 use crate::aws::{InboundAws, ObjectSummary};
 use crate::error::InboundError;
-use crate::notification::{notified_message_id, SETUP_NOTIFICATION_KEY};
+use crate::notification::SETUP_NOTIFICATION_KEY;
 
 /// Objects younger than this are left to their notification. AWS refuses
 /// requests from a clock more than 15 minutes off, so comparing this host's
 /// clock with S3's times within this margin cannot skip an object.
 pub const SETTLE_MINUTES: i64 = 15;
-
-/// Notification bodies read at once: SNS allows 256 KB each.
-const BODIES_AT_ONCE: usize = 20;
 
 /// Without a listing for this long (runs are hourly) something is wrong.
 pub(super) const OVERDUE_HOURS: i64 = 3;
@@ -157,14 +156,13 @@ impl RecoveryService {
     }
 
     async fn sweep(&self, domain: &email_inbound_domains::Model) -> Result<u64, InboundError> {
-        let (Some(bucket), Some(topic_arn)) = (&domain.bucket, &domain.topic_arn) else {
+        let Some(bucket) = &domain.bucket else {
             return Ok(0);
         };
         let now = Utc::now();
         let mut state = self.state(domain).await?;
         let keep_from = now - chrono::Duration::days(domain.retention_days.into());
-        self.forget_handled(domain.id, state.swept_through, keep_from)
-            .await?;
+        self.forget_handled(domain.id, keep_from).await?;
 
         let settled = |at: DateTime<Utc>| at - chrono::Duration::minutes(SETTLE_MINUTES);
         let oldest = state.swept_through.max(keep_from);
@@ -208,7 +206,7 @@ impl RecoveryService {
             listed = true;
             let last = page.objects.last().map(|object| object.key.clone());
             let mut missing = self
-                .without_a_trace(domain.id, topic_arn, page.objects, oldest, newest)
+                .without_a_trace(domain.id, page.objects, oldest, newest)
                 .await?;
             // More than the worker may have waiting: take what fits and go
             // on after the last one taken in the next run.
@@ -312,29 +310,18 @@ impl RecoveryService {
             .ok_or(InboundError::DomainNotFound { id: domain.id })
     }
 
-    /// Records of finished messages are only needed for objects a scan may
-    /// still look at.
+    /// Records of finished messages are needed as long as something could
+    /// bring them back: until their object expires (S3 may take a while to
+    /// delete it after that).
     async fn forget_handled(
         &self,
         domain_id: i32,
-        swept_through: DateTime<Utc>,
         keep_from: DateTime<Utc>,
     ) -> Result<(), InboundError> {
-        // A day of margin: the arrival time in a notification is SES', the
-        // one of an object S3's.
-        let needed_from = (swept_through - chrono::Duration::days(1)).max(keep_from);
         email_inbound_handled::Entity::delete_many()
             .filter(email_inbound_handled::Column::InboundDomainId.eq(domain_id))
-            .filter(email_inbound_handled::Column::ArrivedAt.lt(needed_from))
-            // A message queued just as its notification was processed still
-            // needs its record, however long it waits.
             .filter(
-                email_inbound_handled::Column::SesMessageId.not_in_subquery(
-                    missed(domain_id)
-                        .select_only()
-                        .column(email_inbound_missed::Column::SesMessageId)
-                        .into_query(),
-                ),
+                email_inbound_handled::Column::ArrivedAt.lt(keep_from - chrono::Duration::days(3)),
             )
             .exec(self.db.as_ref())
             .await?;
@@ -342,11 +329,10 @@ impl RecoveryService {
     }
 
     /// The messages among `objects` that arrived after `oldest`, up to
-    /// `newest`, and that nothing in the database names.
+    /// `newest`, and that Temps neither finished with nor queued.
     async fn without_a_trace(
         &self,
         domain_id: i32,
-        topic_arn: &str,
         objects: Vec<ObjectSummary>,
         oldest: DateTime<Utc>,
         newest: DateTime<Utc>,
@@ -367,7 +353,7 @@ impl RecoveryService {
             .iter()
             .map(|(object, _)| ses_message_id(&object.key).into())
             .collect();
-        let mut unnamed: HashSet<String> = self
+        let unnamed: HashSet<String> = self
             .db
             .query_all(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
@@ -389,58 +375,10 @@ impl RecoveryService {
             .iter()
             .map(|row| row.try_get::<String>("", "id"))
             .collect::<Result<_, _>>()?;
-        self.leave_out_notified(topic_arn, &mut unnamed).await?;
         Ok(candidates
             .into_iter()
             .filter(|(object, _)| unnamed.contains(ses_message_id(&object.key)))
             .collect())
-    }
-
-    /// Remove the messages a notification still waiting for the worker is
-    /// about (not one that was given up: the message is tried once more). The database finds the notifications that contain an ID
-    /// anywhere; only the message they announce counts, because the rest of
-    /// them (subject, headers) is written by senders.
-    async fn leave_out_notified(
-        &self,
-        topic_arn: &str,
-        ids: &mut HashSet<String>,
-    ) -> Result<(), InboundError> {
-        if ids.is_empty() {
-            return Ok(());
-        }
-        let wanted = ids.iter().map(|id| id.clone().into()).collect();
-        let receipts = self
-            .db
-            .query_all(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                "SELECT r.id AS id FROM email_inbound_receipts r WHERE r.topic_arn = $2 \
-                 AND r.failures < $3 AND r.attempts < $4 \
-                 AND EXISTS (SELECT 1 FROM unnest($1::text[]) AS k(id) \
-                     WHERE strpos(r.body, k.id) > 0)",
-                [
-                    Value::Array(ArrayType::String, Some(Box::new(wanted))),
-                    topic_arn.into(),
-                    MAX_RECEIPT_ATTEMPTS.into(),
-                    MAX_RECEIPT_PASSES.into(),
-                ],
-            ))
-            .await?
-            .iter()
-            .map(|row| row.try_get::<i64>("", "id"))
-            .collect::<Result<Vec<_>, _>>()?;
-        for receipts in receipts.chunks(BODIES_AT_ONCE) {
-            let bodies = email_inbound_receipts::Entity::find()
-                .select_only()
-                .column(email_inbound_receipts::Column::Body)
-                .filter(email_inbound_receipts::Column::Id.is_in(receipts.iter().copied()))
-                .into_tuple::<String>()
-                .all(self.db.as_ref())
-                .await?;
-            for id in bodies.iter().filter_map(|body| notified_message_id(body)) {
-                ids.remove(&id);
-            }
-        }
-        Ok(())
     }
 
     async fn queue(

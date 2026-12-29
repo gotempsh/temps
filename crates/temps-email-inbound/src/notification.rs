@@ -123,13 +123,6 @@ fn timestamp(value: Option<&str>) -> Option<chrono::DateTime<chrono::Utc>> {
         .map(|t| t.with_timezone(&chrono::Utc))
 }
 
-/// The message a notification is about, or `None` when it is not one Temps
-/// can read.
-pub fn notified_message_id(body: &str) -> Option<String> {
-    let notification: ReceiptNotification = serde_json::from_str(body).ok()?;
-    Some(notification.mail.message_id)
-}
-
 /// Parse the `Message` field of an SNS notification.
 pub fn parse_notification(body: &str) -> Result<ParsedNotification, InboundError> {
     let notification: ReceiptNotification =
