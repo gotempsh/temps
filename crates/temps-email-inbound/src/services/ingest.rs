@@ -262,6 +262,7 @@ impl IngestService {
         let mut set_aside: Option<SetAside> = None;
         let mut probes = 0;
         let mut already_stored = 0;
+        let mut already_unrouted = 0;
         for (recipient, base, tag) in parsed_recipients {
             if let Some(nonce) = base.strip_prefix(PROBE_PREFIX) {
                 if let Ok(id) = Uuid::parse_str(nonce) {
@@ -274,6 +275,7 @@ impl IngestService {
                 continue;
             }
             if earlier_unrouted.contains(&recipient) {
+                already_unrouted += 1;
                 continue;
             }
             if earlier_handled.contains(&recipient) {
@@ -320,7 +322,7 @@ impl IngestService {
         }
 
         // Nobody has an outcome yet, so the domain did not receive this mail.
-        let settled = routed.len() + unrouted.len() + already_stored + probes;
+        let settled = routed.len() + unrouted.len() + already_stored + already_unrouted + probes;
         let set_aside = match set_aside {
             Some(SetAside { reason, .. }) if settled == 0 => return Err(reason),
             set_aside => set_aside,

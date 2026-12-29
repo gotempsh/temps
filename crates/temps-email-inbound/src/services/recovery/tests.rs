@@ -390,6 +390,84 @@ async fn a_message_whose_notification_is_given_up_is_not_lost() {
     assert_eq!(stored_for(&h, SUPPORT).await, 1);
 }
 
+/// The notification logged its unknown recipient, and then S3 refused the read
+/// until it was given up. The registered recipient still has to get the mail.
+#[tokio::test]
+async fn an_unknown_recipient_does_not_hide_a_message_the_others_never_got() {
+    let Some((h, recovery)) = receiving().await else {
+        return;
+    };
+    let recipients = [SUPPORT, "nobody@in.example.com"];
+    store(&h, "half", &recipients, Span::hours(1));
+    h.aws.state.lock().unwrap().deny = Some("s3:GetObject");
+    let body = receipt_json("half", &recipients, &h.bucket(), "mail/half", &h.topic());
+    let error = h.ingest.ingest(&h.topic(), &body).await.unwrap_err();
+    assert!(matches!(error, InboundError::MessageFetch { .. }));
+    assert_eq!(unrouted_count(&h).await, 1);
+    assert_eq!(stored_for(&h, SUPPORT).await, 0);
+
+    h.aws.state.lock().unwrap().deny = None;
+    assert_eq!(recovery.run_once().await.unwrap(), 1);
+    assert!(work(&h).await.is_empty());
+    assert_eq!(stored_for(&h, SUPPORT).await, 1);
+    assert_eq!(outbox(&h).await.len(), 1);
+    assert_eq!(unrouted_count(&h).await, 1, "logged once");
+}
+
+async fn unrouted_count(h: &Harness) -> u64 {
+    email_inbound_unrouted::Entity::find()
+        .count(h.db.as_ref())
+        .await
+        .unwrap()
+}
+
+/// A pass that ended after it logged the unknown recipient leaves the same
+/// result as one that was not interrupted.
+#[tokio::test]
+async fn a_pass_cut_short_after_the_unrouted_log_still_finishes_the_message() {
+    let Some((h, recovery)) = receiving().await else {
+        return;
+    };
+    execute(
+        &h,
+        "UPDATE email_inbound_addresses SET created_at = now() - interval '65 minutes'",
+    )
+    .await;
+    let recipients = [SUPPORT, "nobody@in.example.com"];
+    store(&h, "cut", &recipients, Span::hours(1));
+    for pass in ["whole", "after one cut short"] {
+        assert_eq!(recovery.run_once().await.unwrap(), 1, "{pass}");
+        let errors = work(&h).await;
+        assert!(
+            matches!(errors[..], [InboundError::AddressTooNew { .. }]),
+            "{pass}: {errors:?}"
+        );
+        assert_eq!(unrouted_count(&h).await, 1, "{pass}");
+        assert_eq!(found(&h).await.unrecoverable, 1, "{pass}");
+        let domain = email_inbound_domains::Entity::find_by_id(h.domain.id)
+            .one(h.db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(domain.last_received_at.is_some(), "{pass}");
+        let handled = email_inbound_handled::Entity::find()
+            .count(h.db.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(handled, 1, "{pass}");
+
+        // Only what the log kept, as if the rest was never written.
+        execute(&h, "DELETE FROM email_inbound_handled").await;
+        execute(&h, "DELETE FROM email_inbound_missed").await;
+        execute(
+            &h,
+            "UPDATE email_inbound_domains SET last_received_at = NULL",
+        )
+        .await;
+        rewind(&h).await;
+    }
+}
+
 /// The two clocks differ, so an address that another project created after the
 /// message arrived can look a little older than it.
 #[tokio::test]

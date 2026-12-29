@@ -329,7 +329,9 @@ impl RecoveryService {
     }
 
     /// The messages among `objects` that arrived after `oldest`, up to
-    /// `newest`, and that Temps neither finished with nor queued.
+    /// `newest`, and that Temps neither finished with nor queued. A recipient
+    /// in the unrouted log does not count as finished: it is logged before the
+    /// message is stored for the others.
     async fn without_a_trace(
         &self,
         domain_id: i32,
@@ -360,8 +362,6 @@ impl RecoveryService {
                 "SELECT k.id AS id FROM unnest($1::text[]) AS k(id) \
                  WHERE NOT EXISTS (SELECT 1 FROM email_inbound_messages m \
                      WHERE m.ses_message_id = k.id AND m.inbound_domain_id = $2) \
-                 AND NOT EXISTS (SELECT 1 FROM email_inbound_unrouted u \
-                     WHERE u.ses_message_id = k.id AND u.inbound_domain_id = $2) \
                  AND NOT EXISTS (SELECT 1 FROM email_inbound_handled h \
                      WHERE h.ses_message_id = k.id AND h.inbound_domain_id = $2) \
                  AND NOT EXISTS (SELECT 1 FROM email_inbound_missed q \

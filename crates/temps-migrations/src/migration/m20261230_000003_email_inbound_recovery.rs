@@ -95,7 +95,8 @@ CREATE TABLE IF NOT EXISTS email_inbound_missed (
             tx.execute_unprepared("LOCK TABLE email_inbound_missed IN ACCESS EXCLUSIVE MODE")
                 .await?;
             // The worker gives up after 5 failed passes; those messages are
-            // not taken in whatever happens here.
+            // not taken in whatever happens here. Kept in sync with
+            // `temps_email_inbound::services::MAX_RECEIPT_ATTEMPTS`.
             let waiting = tx
                 .query_one(sea_orm::Statement::from_string(
                     sea_orm::DatabaseBackend::Postgres,
