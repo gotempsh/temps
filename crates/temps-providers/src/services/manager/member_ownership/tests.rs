@@ -21,7 +21,9 @@ use temps_entities::{
     users,
 };
 
-use super::super::cluster_members::{DroppedFromMonitor, HeldRemoval, MemberContainer};
+use super::super::cluster_members::{
+    DropSteps, DroppedFromMonitor, HeldRemoval, MemberContainer, MemberDrop,
+};
 use super::super::cluster_restore::{RestoreSeed, OUTCOME_UNTOUCHED};
 use super::*;
 use crate::externalsvc::postgres_cluster_walg_restore::StagedClusterBackup;
@@ -763,6 +765,85 @@ async fn stopping_a_failed_member_leaves_the_service_with_its_name_running() {
     assert_eq!(host.changes_to(SHARED), Vec::<String>::new());
 }
 
+/// A member's row can name a container that is not its any more: its own is
+/// known to be gone, or another service's has replaced it. Stopping the cluster
+/// leaves that one running, here and on a worker. The member's own container is
+/// stopped, whoever else has the name.
+#[tokio::test]
+async fn only_a_members_own_container_is_stopped() {
+    let Some(host) = Installation::new("stopping a replaced container").await else {
+        return;
+    };
+    let worker = host.worker(agent).await;
+    host.container(SHARED, "standalone-id", "postgres");
+    host.docker.respond(
+        Method::POST,
+        &format!("/containers/{SHARED}/stop"),
+        204,
+        serde_json::Value::Null,
+    );
+    let cluster = host.failed_cluster(1).await;
+    let mut member = host.members_of(cluster.id).await.pop().expect("a member");
+
+    for (node_id, recorded, taken, stopped) in [
+        (None, GONE_CONTAINER_ID, false, false),
+        (Some(3), GONE_CONTAINER_ID, false, false),
+        (None, "member-id", true, false),
+        (Some(3), "member-id", true, false),
+        (None, "standalone-id", true, true),
+        (Some(3), "standalone-id", true, true),
+    ] {
+        let case = format!("{node_id:?} {recorded} {taken}");
+        external_services::Entity::delete_many()
+            .filter(external_services::Column::Name.eq("orders-1"))
+            .exec(host.db())
+            .await
+            .expect("free the name");
+        if taken {
+            let other = host.service("orders-1", "standalone", "running").await;
+            if let Some(node_id) = node_id {
+                host.place(&other, node_id).await;
+            }
+        }
+        member.node_id = node_id;
+        member.container_id = Some(recorded.to_string());
+        let before = (host.changes_to(SHARED).len(), worker.asked().len());
+
+        host.manager
+            .set_cluster_member_running(&member, ClusterLifecycleAction::Stop)
+            .await
+            .unwrap_or_else(|reason| panic!("{case}: {reason}"));
+
+        let here = host.changes_to(SHARED).len() - before.0;
+        let there = worker.asked()[before.1..]
+            .iter()
+            .filter(|path| path.contains("/stop"))
+            .count();
+        assert_eq!(here + there, usize::from(stopped), "{case}");
+    }
+}
+
+/// Removing a member stops its container first. One that is known to be gone is
+/// not looked for by its name, which a worker cannot say whose it is now.
+#[tokio::test]
+async fn removing_a_member_without_its_container_stops_nothing() {
+    let Some(host) = Installation::new("removing a member whose container is gone").await else {
+        return;
+    };
+    let worker = host.worker(agent).await;
+    let cluster = host.failed_cluster(1).await;
+    host.place(&cluster, 3).await;
+    host.know_container(SHARED, GONE_CONTAINER_ID).await;
+    let member = host.members_of(cluster.id).await.pop().expect("a member");
+
+    MemberDrop::of_member(&host.manager, &cluster, &member)
+        .stop_container()
+        .await
+        .expect("there is nothing to stop");
+
+    assert_eq!(worker.asked(), Vec::<String>::new());
+}
+
 /// The create request of a member got through and its answer was lost: no row
 /// knows the container's id. Its label does, and it is cleaned up. A container
 /// without the label is somebody else's.
@@ -1158,50 +1239,64 @@ async fn a_recorded_clean_up_leaves_the_service_with_the_name_alone() {
 }
 
 /// Deleting a built-in service also removes the container it had under an
-/// older name, unless that is another service's.
+/// older name, unless that is another service's: one here, or on a worker that
+/// is this very host.
 #[tokio::test]
 async fn the_older_name_of_a_built_in_service_may_be_another_services() {
-    let Some(host) = Installation::new("deleting a built-in service").await else {
-        return;
-    };
-    for (name, service_type) in [("temps-kv", "kv"), ("kv-temps-kv", "redis")] {
-        let mut service = host
-            .service(name, "standalone", "running")
-            .await
-            .into_active_model();
-        service.service_type = Set(service_type.to_string());
-        service.update(host.db()).await.expect("set the type");
-        host.container(&format!("redis-{name}"), name, service_type);
+    // The worker finds the container `standalone-id` under every name.
+    for (node_id, here, removed) in [
+        (None, "kv-id", false),
+        (Some(3), "standalone-id", false),
+        (Some(3), "kv-id", true),
+    ] {
+        let Some(host) = Installation::new("deleting a built-in service").await else {
+            return;
+        };
+        let _worker = host.worker(agent).await;
+        for (name, service_type, id, node_id) in [
+            ("temps-kv", "kv", "temps-kv", None),
+            ("kv-temps-kv", "redis", here, node_id),
+        ] {
+            let mut service = host
+                .service(name, "standalone", "running")
+                .await
+                .into_active_model();
+            service.service_type = Set(service_type.to_string());
+            service.node_id = Set(node_id);
+            service.update(host.db()).await.expect("set the type");
+            host.container(&format!("redis-{name}"), id, service_type);
+            host.docker.respond(
+                Method::POST,
+                &format!("/containers/redis-{name}/stop"),
+                204,
+                serde_json::Value::Null,
+            );
+        }
         host.docker.respond(
-            Method::POST,
-            &format!("/containers/redis-{name}/stop"),
-            204,
-            serde_json::Value::Null,
+            Method::GET,
+            "/containers/json",
+            200,
+            json!([
+                { "Id": "temps-kv", "Names": ["/redis-temps-kv"] },
+                { "Id": here, "Names": ["/redis-kv-temps-kv"] },
+            ]),
         );
+        let built_in = external_services::Entity::find()
+            .filter(external_services::Column::Name.eq("temps-kv"))
+            .one(host.db())
+            .await
+            .expect("read the service")
+            .expect("the built-in service");
+
+        host.manager
+            .delete_service(built_in.id)
+            .await
+            .expect("the service is deleted");
+
+        assert!(!host.changes_to("/redis-temps-kv").is_empty());
+        let older = host.changes_to("redis-kv-temps-kv");
+        assert_eq!(!older.is_empty(), removed, "{node_id:?} {here}: {older:?}");
     }
-    host.docker.respond(
-        Method::GET,
-        "/containers/json",
-        200,
-        json!([
-            { "Id": "temps-kv", "Names": ["/redis-temps-kv"] },
-            { "Id": "kv-temps-kv", "Names": ["/redis-kv-temps-kv"] },
-        ]),
-    );
-    let built_in = external_services::Entity::find()
-        .filter(external_services::Column::Name.eq("temps-kv"))
-        .one(host.db())
-        .await
-        .expect("read the service")
-        .expect("the built-in service");
-
-    host.manager
-        .delete_service(built_in.id)
-        .await
-        .expect("the service is deleted");
-
-    assert!(!host.changes_to("/redis-temps-kv").is_empty());
-    assert_eq!(host.changes_to("redis-kv-temps-kv"), Vec::<String>::new());
 }
 
 fn creation(name: &str, topology: &str) -> CreateExternalServiceRequest {

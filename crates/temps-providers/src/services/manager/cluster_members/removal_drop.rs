@@ -419,6 +419,9 @@ impl DropSteps for MemberDrop<'_> {
         if let Some(orphan) = self.orphan {
             self.manager.orphans_container_is_its_own(orphan).await?;
         } else if let Some(name) = self.member {
+            if name.container_is_gone() {
+                return Ok(());
+            }
             if let MemberRemains::NotTheMembers(_) = self.manager.member_remains(name).await? {
                 return Ok(());
             }

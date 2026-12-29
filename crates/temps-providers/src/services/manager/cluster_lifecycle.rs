@@ -3,7 +3,6 @@
 
 //! Cluster start/stop claims, role reconcilers and cluster retry.
 
-use super::member_ownership::MemberRemains;
 use crate::services::*;
 use chrono::Utc;
 use sea_orm::{
@@ -1322,19 +1321,17 @@ impl ExternalServiceManager {
         member: &service_members::Model,
         action: ClusterLifecycleAction,
     ) -> Result<(), String> {
-        // A member that never got a container has a name that may be another
-        // service's: there is nothing of it to stop, nor to start.
-        if member.container_id.is_none() {
-            match self.member_remains(member.into()).await {
-                Ok(MemberRemains::NotTheMembers(reason)) => {
-                    return match action {
-                        ClusterLifecycleAction::Stop => Ok(()),
-                        ClusterLifecycleAction::Start => Err(reason),
-                    };
-                }
-                Ok(MemberRemains::ContainerAndVolume | MemberRemains::ContainerOnly(_)) => {}
-                Err(error) => return Err(error.to_string()),
+        // Where the container under its name is not the member's, there is
+        // nothing of it to stop, nor to start.
+        match self.not_the_members_container(member.into()).await {
+            Ok(None) => {}
+            Ok(Some(reason)) => {
+                return match action {
+                    ClusterLifecycleAction::Stop => Ok(()),
+                    ClusterLifecycleAction::Start => Err(reason),
+                };
             }
+            Err(error) => return Err(error.to_string()),
         }
         if let Some(node_id) = member.node_id {
             let client = self

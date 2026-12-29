@@ -2837,10 +2837,10 @@ async fn start_service(
     request_body = RetryClusterRequest,
     responses(
         (status = 200, description = "Cluster retry initiated", body = ExternalServiceInfo),
-        (status = 400, description = "Service is not a failed cluster, the members cannot be placed as requested (an unknown node, for example), a member's data volume may be another service's, or something the failed attempt left could not be cleared. `detail` says what to do before the next Retry; in the last case other members' containers may already have been removed"),
+        (status = 400, description = "Service is not a failed cluster; another Retry, the removal of a member or an in-place restore of it is running; there are too many members, or they cannot be placed as requested (an unknown node, for example); a member's data volume may be another service's; or something the failed attempt left could not be cleared. `detail` says what to do before the next Retry; in the last case other members' containers may already have been removed"),
         (status = 403, description = "Insufficient permissions or deployment-token caller"),
         (status = 404, description = "Service not found"),
-        (status = 409, description = "Another service has the container name of the monitor on its node, too few member numbers are free, or another action on the cluster is in progress"),
+        (status = 409, description = "Another service has the container name of the monitor on its node, or too few member numbers are free"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -4816,6 +4816,32 @@ mod tests {
         assert!(answers["400"]["description"]
             .as_str()
             .is_some_and(|text| text.contains("may already have been removed")));
+    }
+
+    /// Other work on the cluster refuses a Retry as `ParameterValidationFailed`
+    /// (`ClusterWorkConflict::refusing_retry`), which is a 400.
+    #[test]
+    fn a_retry_beside_other_work_is_documented_with_its_status() {
+        let refused = crate::services::ExternalServiceError::ParameterValidationFailed {
+            service_id: 7,
+            reason: "a Retry is rebuilding cluster service 7".to_string(),
+        };
+        let status = super::cluster_operation_problem(&refused, "retry cluster").status_code;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let spec = serde_json::to_value(<ExternalServiceApiDoc as OpenApi>::openapi())
+            .expect("the API document serializes");
+        let answers = &spec["paths"]["/external-services/{id}/retry"]["post"]["responses"];
+        let mentions = |status: &str, what: &str| {
+            answers[status]["description"]
+                .as_str()
+                .is_some_and(|text| text.contains(what))
+        };
+        for what in ["another Retry", "removal of a member", "in-place restore"] {
+            assert!(mentions(status.as_str(), what), "{what}");
+            assert!(!mentions("409", what), "{what}");
+        }
+        assert!(!mentions("409", "in progress"));
     }
 
     /// A volume nothing in Temps knows of any more is named in the answer to

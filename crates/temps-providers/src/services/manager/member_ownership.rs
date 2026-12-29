@@ -173,6 +173,12 @@ impl MemberName<'_> {
         }
     }
 
+    /// Whether it had a container that is known to be gone. What has its name
+    /// now is not the member's.
+    pub(super) fn container_is_gone(&self) -> bool {
+        self.had_container && self.container_id.is_none()
+    }
+
     /// The volume that may be left of a member whose name is another service's
     /// and whose container, if it had one, is gone.
     pub(super) fn volume_without_container(&self) -> Option<KeptVolume> {
@@ -392,6 +398,36 @@ impl ExternalServiceManager {
         self.remains_beside(member, others).await
     }
 
+    /// Why the container under the name of `member` is not the member's, if it
+    /// is not: nothing may be stopped or started by that name then.
+    pub(super) async fn not_the_members_container(
+        &self,
+        member: MemberName<'_>,
+    ) -> Result<Option<String>, ExternalServiceError> {
+        let MemberName {
+            node_id,
+            container_name: name,
+            ..
+        } = member;
+        if member.container_is_gone() {
+            return Ok(Some(format!("its container '{name}' no longer exists")));
+        }
+        let others = self.others_with_container(name, member.service_id).await?;
+        // Nobody else has the name. Only labels could tell more, which a worker
+        // does not report, and a recorded container needs none.
+        if others.is_empty() && (node_id.is_some() || member.container_id.is_some()) {
+            return Ok(None);
+        }
+        let found = self.container_under(node_id, name).await?;
+        let holders = self
+            .on_the_same_machine(others, node_id, name, found.as_ref())
+            .await;
+        Ok(match remains(member, found.as_ref(), &holders) {
+            MemberRemains::NotTheMembers(reason) => Some(reason),
+            MemberRemains::ContainerAndVolume | MemberRemains::ContainerOnly(_) => None,
+        })
+    }
+
     /// [`Self::member_remains`] of all `members` of cluster `service_id`, by the
     /// member's id, with one query for all of them. `Err` while it cannot be
     /// told of one of them.
@@ -597,8 +633,9 @@ impl ExternalServiceManager {
             .map(|member| member.owner))
     }
 
-    /// Whether another service on this server may have a container of an
-    /// instance of `service_type` named `instance`.
+    /// Whether another service may have a container of an instance of
+    /// `service_type` named `instance` on this server: one that runs here, or
+    /// on a worker whose agent shares this server's Docker.
     pub(super) async fn local_instance_is_anothers(
         &self,
         service_type: ServiceType,
@@ -606,16 +643,32 @@ impl ExternalServiceManager {
         own_service_id: i32,
     ) -> Result<bool, ExternalServiceError> {
         let names = container_names_of(&service_type.to_string(), "standalone", instance);
-        Ok(container_name_holders(
+        let mut others = container_name_holders(
             self.db.as_ref(),
             &self.encryption_service,
             &names,
             Some(own_service_id),
             None,
         )
-        .await?
-        .iter()
-        .any(|holder| holder.node_id.is_none() && holder.may_have_a_container()))
+        .await?;
+        others.retain(ContainerNameHolder::may_have_a_container);
+        if others.iter().any(|holder| holder.node_id.is_none()) {
+            return Ok(true);
+        }
+        for name in &names {
+            let on_workers = holders_of(&others, name);
+            if on_workers.is_empty() {
+                continue;
+            }
+            let found = self.container_under(None, name).await?;
+            let here = self
+                .on_the_same_machine(on_workers, None, name, found.as_ref())
+                .await;
+            if !here.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Remove what `remains` of `member`: its container, and its volume unless

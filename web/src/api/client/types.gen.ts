@@ -75110,7 +75110,7 @@ export type RetryClusterData = {
 
 export type RetryClusterErrors = {
     /**
-     * Service is not a failed cluster, the members cannot be placed as requested (an unknown node, for example), a member's data volume may be another service's, or something the failed attempt left could not be cleared. `detail` says what to do before the next Retry; in the last case other members' containers may already have been removed
+     * Service is not a failed cluster; another Retry, the removal of a member or an in-place restore of it is running; there are too many members, or they cannot be placed as requested (an unknown node, for example); a member's data volume may be another service's; or something the failed attempt left could not be cleared. `detail` says what to do before the next Retry; in the last case other members' containers may already have been removed
      */
     400: unknown;
     /**
@@ -75122,7 +75122,7 @@ export type RetryClusterErrors = {
      */
     404: unknown;
     /**
-     * Another service has the container name of the monitor on its node, too few member numbers are free, or another action on the cluster is in progress
+     * Another service has the container name of the monitor on its node, or too few member numbers are free
      */
     409: unknown;
     /**
