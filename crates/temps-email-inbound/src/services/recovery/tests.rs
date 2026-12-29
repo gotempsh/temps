@@ -409,7 +409,6 @@ async fn an_address_made_at_about_the_time_the_mail_came_does_not_get_it() {
         )
         .await;
         execute(&h, "DELETE FROM email_inbound_missed").await;
-        execute(&h, "DELETE FROM email_inbound_handled").await;
         rewind(&h).await;
         assert_eq!(recovery.run_once().await.unwrap(), 1);
         let errors = work(&h).await;
@@ -420,6 +419,12 @@ async fn an_address_made_at_about_the_time_the_mail_came_does_not_get_it() {
         assert_eq!(stored_for(&h, SUPPORT).await, 0);
         assert!(outbox(&h).await.is_empty());
         assert_eq!(found(&h).await.unrecoverable, 1, "and it shows");
+        let domain = email_inbound_domains::Entity::find_by_id(h.domain.id)
+            .one(h.db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(domain.last_received_at, None, "nothing was received");
     }
 
     // The notification was only slow. This host accepted it after it made the

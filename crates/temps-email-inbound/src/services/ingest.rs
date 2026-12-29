@@ -319,6 +319,13 @@ impl IngestService {
             }
         }
 
+        // Nobody has an outcome yet, so the domain did not receive this mail.
+        let settled = routed.len() + unrouted.len() + already_stored + probes;
+        let set_aside = match set_aside {
+            Some(SetAside { reason, .. }) if settled == 0 => return Err(reason),
+            set_aside => set_aside,
+        };
+
         let unrouted_count = self.log_unrouted(&domain, &mail, &unrouted).await?;
 
         let (stored, duplicates) = if routed.is_empty() {
