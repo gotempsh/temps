@@ -53,6 +53,10 @@ use crate::repository::{
 use crate::routes::{CreateGroupRouteRequest, GroupRouteService};
 use crate::service::{CreateProjectGroupRequest, ProjectGroupService};
 
+mod database_names;
+
+use database_names::new_database_name;
+
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
@@ -1513,12 +1517,6 @@ fn managed_service_type(
     })
 }
 
-/// The name of a database that is created for `owner`, the slug of a project
-/// or template, unless the caller chose one.
-fn new_database_name(chosen: Option<&str>, database_type: &str, owner: &str) -> String {
-    chosen.map_or_else(|| format!("{owner}-{database_type}"), str::to_string)
-}
-
 #[allow(clippy::too_many_arguments)]
 impl InstantiationEngine {
     pub fn new(
@@ -1563,37 +1561,6 @@ impl InstantiationEngine {
                     .await
                     .map_err(Problem::from)?;
             }
-        }
-        Ok(())
-    }
-
-    /// Is the name of every database `plan` creates free, and the container
-    /// name with it? Asked at the same time as [`Self::check_sources`]: a run
-    /// that finds out later leaves the project it created behind.
-    pub async fn check_database_names(
-        &self,
-        plan: &InstantiationPlan,
-    ) -> Result<(), InstantiationError> {
-        let group_slug = self.group_slug(plan).await?;
-        let owner = group_slug.as_deref().unwrap_or(&plan.template.slug);
-        for database in &plan.databases {
-            let DatabaseChoice::Create { name } = &database.choice else {
-                continue;
-            };
-            let service_type = managed_service_type(&database.database_type)?;
-            let name = new_database_name(name.as_deref(), &database.database_type, owner);
-            // The step that creates it does not say more about a taken name.
-            self.external_services
-                .check_new_service_name(service_type, &name)
-                .await
-                .map_err(|error| match error {
-                    temps_providers::ExternalServiceError::ServiceNameConflict { name, .. }
-                    | temps_providers::ExternalServiceError::ServiceNameRestoreConflict {
-                        name,
-                        ..
-                    } => InstantiationError::DatabaseNameTaken { name },
-                    error => error.into(),
-                })?;
         }
         Ok(())
     }
@@ -4529,6 +4496,52 @@ services:
             assert!(detail.contains(taken), "{detail}");
             assert!(!detail.contains("used by service"), "{detail}");
         }
+
+        // Two databases of the plan cannot have one name either, chosen for
+        // both or chosen for one and the default of the other. Two types of
+        // one kind are one database.
+        for (first, second, refused) in [
+            (
+                ("postgres", Some("app-db")),
+                ("redis", Some("app-db")),
+                true,
+            ),
+            (("postgres", Some("stack-app-redis")), ("redis", None), true),
+            (
+                ("postgres", Some("app-db")),
+                ("redis", Some("app-cache")),
+                false,
+            ),
+            (
+                ("s3", Some("app-files")),
+                ("rustfs", Some("app-files")),
+                false,
+            ),
+        ] {
+            plan.databases = [first, second]
+                .into_iter()
+                .map(|(database_type, name)| PlannedDatabase {
+                    database_type: database_type.to_string(),
+                    choice: DatabaseChoice::Create {
+                        name: name.map(str::to_string),
+                    },
+                    service_id: None,
+                })
+                .collect();
+            let checked = engine.check_database_names(&plan).await;
+            if !refused {
+                checked.expect("every database has its own name");
+                continue;
+            }
+            let problem = Problem::from(checked.expect_err("both have one name"));
+            assert_eq!(problem.status_code, 400, "{first:?} {second:?}");
+            let detail = problem.body["detail"].as_str().unwrap_or_default();
+            assert!(
+                detail.contains("The postgres and the redis database"),
+                "{detail}"
+            );
+        }
+        plan.databases = database(None);
 
         // The same plan, stored meanwhile by a request with the same key, has
         // created the database: the caller gets that instantiation.
