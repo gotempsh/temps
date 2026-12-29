@@ -156,7 +156,7 @@ mod tests {
         async fn new() -> Option<Self> {
             let database = fixture_database_or_skip().await?;
             let sessions = format!("promotion-{}", uuid::Uuid::new_v4().simple());
-            let db = pool(&database, &sessions, "1s").await;
+            let db = pool(&database, &sessions, "").await;
             let (project, environment) = seed_project_env(&db).await;
             let serving =
                 insert_deployment(&db, project.id, environment.id, "serving", "completed").await;
@@ -195,8 +195,28 @@ mod tests {
             })
         }
 
-        async fn pool(&self, deadlock_timeout: &str) -> Arc<DbConnection> {
-            pool(&self.database, &self.sessions, deadlock_timeout).await
+        /// A pool whose sessions look for a deadlock after `deadlock_timeout` of
+        /// waiting. PostgreSQL looks once per wait and aborts the session that
+        /// finds one, so this decides which side of a cycle loses. `None` when
+        /// the test role may not set it, which takes a superuser or a grant.
+        async fn pool(&self, deadlock_timeout: &str) -> Option<Arc<DbConnection>> {
+            let allowed: bool = self
+                .db
+                .query_one(sql(
+                    "SELECT has_parameter_privilege('deadlock_timeout','SET') AS allowed",
+                    [],
+                ))
+                .await
+                .unwrap()
+                .unwrap()
+                .try_get("", "allowed")
+                .unwrap();
+            if !allowed {
+                println!("The test role may not set deadlock_timeout, skipping");
+                return None;
+            }
+            let setting = format!(" -c deadlock_timeout={deadlock_timeout}");
+            Some(pool(&self.database, &self.sessions, &setting).await)
         }
 
         fn job(&self, db: Arc<DbConnection>) -> MarkDeploymentCompleteJob {
@@ -291,16 +311,11 @@ mod tests {
         }
     }
 
-    /// A pool whose sessions are called `sessions` and look for a deadlock after
-    /// `deadlock_timeout` of waiting. PostgreSQL looks once per wait and aborts
-    /// the session that finds one, so this decides which side of a cycle loses.
-    async fn pool(
-        database: &TestDatabase,
-        sessions: &str,
-        deadlock_timeout: &str,
-    ) -> Arc<DbConnection> {
+    /// A pool whose sessions are called `sessions`, with `settings` added to the
+    /// server options of the database's URL.
+    async fn pool(database: &TestDatabase, sessions: &str, settings: &str) -> Arc<DbConnection> {
         let mut options = ConnectOptions::new(format!(
-            "{} -c deadlock_timeout={deadlock_timeout}&application_name={sessions}",
+            "{}{settings}&application_name={sessions}",
             database.database_url
         ));
         options.max_connections(4).sqlx_logging(false);
@@ -383,8 +398,12 @@ mod tests {
         };
         // The promotion looks for a deadlock two seconds into its wait, which
         // leaves the test that long to close the cycle. The other side never looks.
-        let promoting = f.pool("2s").await;
-        let cancelling = f.pool("1h").await;
+        let Some(promoting) = f.pool("2s").await else {
+            return;
+        };
+        let Some(cancelling) = f.pool("1h").await else {
+            return;
+        };
         let cancel = cancelling.begin().await.unwrap();
         cancel
             .execute(sql(
@@ -428,8 +447,12 @@ mod tests {
         let Some(f) = Fixture::new().await else {
             return;
         };
-        let promoting = f.pool("2s").await;
-        let writing = f.pool("1h").await;
+        let Some(promoting) = f.pool("2s").await else {
+            return;
+        };
+        let Some(writing) = f.pool("1h").await else {
+            return;
+        };
         let writer = writing.begin().await.unwrap();
         writer
             .execute_unprepared("UPDATE runtime_health_assignments SET renewal=renewal+1")
