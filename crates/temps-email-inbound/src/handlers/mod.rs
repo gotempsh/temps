@@ -89,6 +89,12 @@ impl From<InboundError> for Problem {
             InboundError::MessageFetch { .. } => problemdetails::new(StatusCode::BAD_GATEWAY)
                 .with_title("Could Not Read The Message From S3")
                 .with_detail(error.to_string()),
+            InboundError::BucketList { .. } => problemdetails::new(StatusCode::BAD_GATEWAY)
+                .with_title("Could Not List The Bucket")
+                .with_detail(error.to_string()),
+            InboundError::StoredMessage { .. } => problemdetails::new(StatusCode::BAD_GATEWAY)
+                .with_title("Stored Message Not Usable")
+                .with_detail(error.to_string()),
             InboundError::InvalidNotification { .. } => {
                 problemdetails::new(StatusCode::BAD_REQUEST)
                     .with_title("Invalid SES Notification")

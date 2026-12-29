@@ -79,6 +79,19 @@ pub enum InboundError {
         reason: String,
     },
 
+    /// The sweep for messages without a notification could not list the
+    /// bucket.
+    #[error("Could not list the stored messages in s3://{bucket}: {reason}")]
+    BucketList { bucket: String, reason: String },
+
+    /// An object found in the bucket is not a message Temps can take in.
+    #[error("Stored message s3://{bucket}/{key} cannot be taken in: {reason}")]
+    StoredMessage {
+        bucket: String,
+        key: String,
+        reason: String,
+    },
+
     #[error("Invalid SES receipt notification: {reason}")]
     InvalidNotification { reason: String },
 

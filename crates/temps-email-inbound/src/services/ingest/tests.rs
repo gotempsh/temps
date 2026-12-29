@@ -17,19 +17,19 @@ use crate::services::{AddressInput, MailboxService, SetupService};
 
 const WEBHOOK: &str = "https://temps.example.com/api/t/webhook/ses-inbound";
 
-struct Harness {
+pub(in crate::services) struct Harness {
     _db: temps_test_utils::TestDatabase,
-    db: Arc<DatabaseConnection>,
-    fx: Fixture,
-    aws: FakeAws,
-    jobs: RecordingQueue,
-    ingest: IngestService,
-    mailbox: MailboxService,
-    domain: email_inbound_domains::Model,
+    pub db: Arc<DatabaseConnection>,
+    pub fx: Fixture,
+    pub aws: FakeAws,
+    pub jobs: RecordingQueue,
+    pub ingest: IngestService,
+    pub mailbox: MailboxService,
+    pub domain: email_inbound_domains::Model,
 }
 
 impl Harness {
-    async fn new() -> Option<Self> {
+    pub async fn new() -> Option<Self> {
         let test_db = database().await?;
         let db = test_db.db.clone();
         let fx = fixture(&db, None).await;
@@ -66,15 +66,15 @@ impl Harness {
         })
     }
 
-    fn topic(&self) -> String {
+    pub fn topic(&self) -> String {
         self.domain.topic_arn.clone().unwrap()
     }
 
-    fn bucket(&self) -> String {
+    pub fn bucket(&self) -> String {
         self.domain.bucket.clone().unwrap()
     }
 
-    async fn address(
+    pub async fn address(
         &self,
         local: &str,
         deliver_suspicious: bool,
@@ -92,7 +92,7 @@ impl Harness {
     }
 
     /// Put a message in the bucket and return its notification body.
-    fn deliver(&self, message_id: &str, recipients: &[&str]) -> String {
+    pub fn deliver(&self, message_id: &str, recipients: &[&str]) -> String {
         let key = format!("mail/{message_id}");
         self.aws
             .put_object(&self.bucket(), &key, &multipart_message(recipients[0]));
@@ -281,7 +281,7 @@ async fn suspicious_mail_is_stored_but_announced_only_when_allowed() {
     assert_eq!(outbox(&h).await.len(), 1, "a virus is never announced");
 }
 
-async fn outbox(h: &Harness) -> Vec<temps_entities::webhook_outbox::Model> {
+pub(in crate::services) async fn outbox(h: &Harness) -> Vec<temps_entities::webhook_outbox::Model> {
     temps_entities::webhook_outbox::Entity::find()
         .filter(temps_entities::webhook_outbox::Column::ProjectId.eq(h.fx.project_id))
         .all(h.db.as_ref())
@@ -448,7 +448,7 @@ async fn a_missing_object_is_a_fetch_error_naming_the_object() {
     assert!(row.last_error.unwrap().contains("mail/gone-1"));
 }
 
-async fn stored_for(h: &Harness, recipient: &str) -> u64 {
+pub(in crate::services) async fn stored_for(h: &Harness, recipient: &str) -> u64 {
     email_inbound_messages::Entity::find()
         .filter(email_inbound_messages::Column::Recipient.eq(recipient))
         .count(h.db.as_ref())
@@ -780,6 +780,7 @@ async fn accepting_a_receipt_stamps_it_with_this_hosts_clock() {
                 topic_arn: "arn:aws:sns:us-east-1:123456789012:t".into(),
                 sns_message_id: "sns-1".into(),
                 body: "{}".into(),
+                s3_key: None,
                 attempts: 0,
                 failures: 0,
                 last_error: None,

@@ -44,6 +44,11 @@ impl AwsCallError {
         ) || self.message.contains("not authorized to perform")
     }
 
+    /// The object does not exist (any more).
+    pub fn is_missing_object(&self) -> bool {
+        self.has_code(&["NoSuchKey"])
+    }
+
     fn has_code(&self, codes: &[&str]) -> bool {
         self.code
             .as_deref()
@@ -143,6 +148,14 @@ pub struct ObjectSummary {
     pub last_modified_unix: Option<i64>,
 }
 
+/// One page of a bucket listing, in key order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectPage {
+    pub objects: Vec<ObjectSummary>,
+    /// More objects follow the last one here.
+    pub more: bool,
+}
+
 /// SES account facts for the sending checks.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SesAccountState {
@@ -192,7 +205,20 @@ pub trait InboundAws: Send + Sync {
         bucket: &str,
         prefix: &str,
         limit: i32,
-    ) -> Result<Vec<ObjectSummary>, AwsCallError>;
+    ) -> Result<Vec<ObjectSummary>, AwsCallError> {
+        Ok(self
+            .list_objects_after(bucket, prefix, None, limit)
+            .await?
+            .objects)
+    }
+    /// Up to `limit` objects under `prefix` whose key sorts after `after`.
+    async fn list_objects_after(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        after: Option<&str>,
+        limit: i32,
+    ) -> Result<ObjectPage, AwsCallError>;
 
     /// Create the topic (idempotent) and return its ARN.
     async fn create_topic(&self, name: &str) -> Result<String, AwsCallError>;
@@ -672,31 +698,36 @@ impl InboundAws for SdkInboundAws {
         Ok(())
     }
 
-    async fn list_objects(
+    async fn list_objects_after(
         &self,
         bucket: &str,
         prefix: &str,
+        after: Option<&str>,
         limit: i32,
-    ) -> Result<Vec<ObjectSummary>, AwsCallError> {
+    ) -> Result<ObjectPage, AwsCallError> {
         let out = self
             .s3
             .list_objects_v2()
             .bucket(bucket)
             .prefix(prefix)
+            .set_start_after(after.map(str::to_string))
             .max_keys(limit)
             .send()
             .await
             .map_err(|e| sdk_error("s3:ListBucket", e))?;
-        Ok(out
-            .contents()
-            .iter()
-            .filter_map(|object| {
-                object.key().map(|key| ObjectSummary {
-                    key: key.to_string(),
-                    last_modified_unix: object.last_modified().map(|t| t.secs()),
+        Ok(ObjectPage {
+            more: out.is_truncated().unwrap_or(false),
+            objects: out
+                .contents()
+                .iter()
+                .filter_map(|object| {
+                    object.key().map(|key| ObjectSummary {
+                        key: key.to_string(),
+                        last_modified_unix: object.last_modified().map(|t| t.secs()),
+                    })
                 })
-            })
-            .collect())
+                .collect(),
+        })
     }
 
     async fn create_topic(&self, name: &str) -> Result<String, AwsCallError> {

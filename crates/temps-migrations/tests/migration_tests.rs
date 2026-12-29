@@ -14750,7 +14750,7 @@ async fn test_proxy_route_state_migration_up_and_down() -> anyhow::Result<()> {
     Ok(())
 }
 
-const EMAIL_INBOUND_TABLES: [&str; 8] = [
+const EMAIL_INBOUND_TABLES: [&str; 10] = [
     "email_inbound_domains",
     "email_inbound_addresses",
     "email_inbound_messages",
@@ -14759,6 +14759,8 @@ const EMAIL_INBOUND_TABLES: [&str; 8] = [
     "email_inbound_probes",
     "email_inbound_rule_sets",
     "email_inbound_receipts",
+    "email_inbound_handled",
+    "email_inbound_recovery",
 ];
 
 /// The webhook outbox `email.received` is stored in (a later migration,
@@ -14896,6 +14898,38 @@ async fn test_email_inbound_migration_up_down_and_up_again() -> anyhow::Result<(
     Migrator::up(&db, None).await?;
     assert_eq!(existing_email_inbound_tables(&db).await?, expected);
     assert_eq!(existing_webhook_outbox_tables(&db).await?, outbox);
+
+    // Domains that receive already when recovery arrives are swept from the
+    // last mail they took in: older objects may belong to deleted messages.
+    roll_back_through(&db, "m20261230_000003_email_inbound_recovery").await?;
+    db.execute_unprepared(
+        "INSERT INTO email_providers (id, name, provider_type, region, credentials) \
+             VALUES (901, 'ses', 'ses', 'us-east-1', 'x'); \
+         INSERT INTO email_domains (id, provider_id, domain, status) VALUES \
+             (901, 901, 'busy.example.com', 'verified'), \
+             (902, 901, 'quiet.example.com', 'verified'); \
+         INSERT INTO email_inbound_domains \
+             (id, provider_id, domain_id, domain, region, rule_name, last_received_at, created_at) \
+             VALUES \
+             (901, 901, 901, 'busy.example.com', 'us-east-1', 'r1', \
+              '2025-07-07T10:00:00Z', '2025-07-01T10:00:00Z'), \
+             (902, 901, 902, 'quiet.example.com', 'us-east-1', 'r2', \
+              NULL, '2025-07-01T10:00:00Z');",
+    )
+    .await?;
+    Migrator::up(&db, None).await?;
+    let started = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT to_char(swept_through AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day \
+             FROM email_inbound_recovery ORDER BY inbound_domain_id"
+                .to_string(),
+        ))
+        .await?
+        .iter()
+        .map(|row| row.try_get::<String>("", "day"))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(started, ["2025-07-07", "2025-07-01"]);
     Ok(())
 }
 

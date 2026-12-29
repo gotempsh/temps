@@ -19,6 +19,10 @@
 //! recipient keeps the outcome it got first (stored or unrouted), so a
 //! redelivery never stores, re-routes or announces a message twice.
 //!
+//! A message whose notification never came is a receipt too: the recovery
+//! sweep (`recovery.rs`) creates it from the stored object, and this worker
+//! reads from the object what the notification would have said.
+//!
 //! Load: received mail is control-plane volume. The hand-off holds at most
 //! [`QUEUE_CAPACITY`] receipt IDs; the worker holds one message (at most
 //! 40 MB, SES' own limit) at a time; the sweep reads at most
@@ -29,9 +33,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, DatabaseConnection, EntityTrait,
     IntoActiveModel, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
     TryInsertResult,
 };
@@ -39,17 +44,18 @@ use temps_core::{EmailReceivedAttachment, EmailReceivedJob, Job, JobQueue};
 use temps_email::ProviderService;
 use temps_entities::{
     email_inbound_addresses, email_inbound_attachments, email_inbound_domains,
-    email_inbound_messages, email_inbound_probes, email_inbound_receipts, email_inbound_unrouted,
-    webhook_outbox,
+    email_inbound_handled, email_inbound_messages, email_inbound_probes, email_inbound_receipts,
+    email_inbound_unrouted, webhook_outbox,
 };
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
-use super::{AwsFactory, PROBE_PREFIX};
+use super::{AwsFactory, OBJECT_PREFIX, PROBE_PREFIX};
 use crate::error::InboundError;
 use crate::mime::{self, ParsedEmail, MAX_MESSAGE_BYTES};
 use crate::notification::{parse_notification, ParsedNotification, ReceivedMail};
+use crate::stored::{self, StoredObject};
 
 /// Receipt IDs waiting for the worker. A full hand-off drops the ID, not
 /// the receipt: the sweep picks it up.
@@ -66,7 +72,7 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 /// A receipt untouched this long is not in flight and is picked up again.
 const STALE_AFTER_SECS: i64 = 120;
 /// Receipts that ran out of attempts are kept this long, then deleted.
-const DEAD_RECEIPT_DAYS: i64 = 7;
+pub(super) const DEAD_RECEIPT_DAYS: i64 = 7;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IngestOutcome {
@@ -137,6 +143,81 @@ impl IngestService {
             }
             ParsedNotification::Mail(mail) => *mail,
         };
+        self.ingest_mail(envelope_topic, mail, accepted_at, None)
+            .await
+    }
+
+    /// Take in the stored object `key` whose notification never arrived.
+    /// Everything the notification would say is read from the object. `None`
+    /// when the object is gone: it expired, or the notification came after
+    /// all and its mail was discarded.
+    async fn ingest_stored(
+        &self,
+        topic_arn: &str,
+        key: &str,
+        stored_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<IngestOutcome>, InboundError> {
+        let domain = email_inbound_domains::Entity::find()
+            .filter(email_inbound_domains::Column::TopicArn.eq(topic_arn))
+            .one(self.db.as_ref())
+            .await?;
+        let Some((domain, bucket)) =
+            domain.and_then(|domain| domain.bucket.clone().map(|bucket| (domain, bucket)))
+        else {
+            return Err(InboundError::InvalidNotification {
+                reason: format!("topic {topic_arn} is not bound to a receiving domain"),
+            });
+        };
+        let provider =
+            crate::services::load_provider(&self.provider_service, domain.provider_id).await?;
+        let aws = self.aws.for_provider(&provider, &domain.region).await?;
+        let raw = match aws.get_object(&bucket, key, MAX_MESSAGE_BYTES).await {
+            Ok(raw) => raw,
+            Err(error) if error.is_missing_object() => {
+                debug!(
+                    inbound_domain_id = domain.id,
+                    key, "Stored message is gone; nothing to take in"
+                );
+                return Ok(None);
+            }
+            Err(error) => {
+                return Err(InboundError::MessageFetch {
+                    bucket,
+                    key: key.to_string(),
+                    reason: error.to_string(),
+                })
+            }
+        };
+        let mail = stored::received_mail(
+            &raw,
+            &StoredObject {
+                ses_message_id: ses_message_id(key),
+                topic_arn,
+                bucket: &bucket,
+                key,
+                stored_at,
+            },
+        )
+        .map_err(|reason| InboundError::StoredMessage {
+            bucket: bucket.clone(),
+            key: key.to_string(),
+            reason,
+        })?;
+        self.ingest_mail(topic_arn, mail, Some(stored_at), Some(raw))
+            .await
+            .map(Some)
+    }
+
+    /// `stored` is the raw message when it was read already, because no
+    /// notification announced it.
+    async fn ingest_mail(
+        &self,
+        envelope_topic: &str,
+        mail: ReceivedMail,
+        accepted_at: Option<chrono::DateTime<chrono::Utc>>,
+        stored: Option<Bytes>,
+    ) -> Result<IngestOutcome, InboundError> {
+        let recovered = stored.is_some();
         if mail.topic_arn != envelope_topic {
             return Err(InboundError::InvalidNotification {
                 reason: format!(
@@ -249,18 +330,45 @@ impl IngestService {
             // Nobody keeps this mail: discard the body (decision: unrouted
             // mail is logged, not kept), unless a stored message still
             // reads it (a redelivery after its address was removed).
-            // Best-effort; the bucket's expiration rule removes it otherwise.
-            if !self.object_referenced(&mail).await? {
+            // Best-effort; the bucket's expiration rule removes it otherwise,
+            // and always for a recovered message: its recipients come from
+            // its headers, and its notification may still name another.
+            if !recovered && !self.object_referenced(&mail).await? {
                 self.delete_object(&domain, &mail).await;
             }
             (0, already_stored)
         } else {
-            let (stored, duplicates) = self.store(&domain, &mail, routed).await?;
+            let (stored, duplicates) = self.store(&domain, &mail, routed, stored).await?;
             (stored, duplicates + already_stored)
         };
 
+        // From here on the message is finished: deleting it later leaves its
+        // object in the bucket, and the recovery sweep must not bring it back.
+        email_inbound_handled::Entity::insert(email_inbound_handled::ActiveModel {
+            inbound_domain_id: Set(domain.id),
+            ses_message_id: Set(mail.ses_message_id.clone()),
+            arrived_at: Set(mail.received_at),
+        })
+        .on_conflict(
+            OnConflict::columns([
+                email_inbound_handled::Column::InboundDomainId,
+                email_inbound_handled::Column::SesMessageId,
+            ])
+            .do_nothing()
+            .to_owned(),
+        )
+        .do_nothing()
+        .exec(self.db.as_ref())
+        .await?;
+
+        let last_received_at = if recovered {
+            // It arrived long before now.
+            domain.last_received_at.max(Some(mail.received_at))
+        } else {
+            Some(chrono::Utc::now())
+        };
         let mut active = domain.clone().into_active_model();
-        active.last_received_at = Set(Some(chrono::Utc::now()));
+        active.last_received_at = Set(last_received_at);
         active.update(self.db.as_ref()).await?;
 
         info!(
@@ -270,6 +378,7 @@ impl IngestService {
             duplicates,
             unrouted = unrouted_count,
             probes,
+            recovered,
             "Received email processed"
         );
         Ok(IngestOutcome::Processed {
@@ -378,18 +487,24 @@ impl IngestService {
         domain: &email_inbound_domains::Model,
         mail: &ReceivedMail,
         routed: Vec<Routed>,
+        stored: Option<Bytes>,
     ) -> Result<(usize, usize), InboundError> {
-        let provider =
-            crate::services::load_provider(&self.provider_service, domain.provider_id).await?;
-        let aws = self.aws.for_provider(&provider, &domain.region).await?;
-        let raw = aws
-            .get_object(&mail.bucket, &mail.key, MAX_MESSAGE_BYTES)
-            .await
-            .map_err(|e| InboundError::MessageFetch {
-                bucket: mail.bucket.clone(),
-                key: mail.key.clone(),
-                reason: e.to_string(),
-            })?;
+        let raw = match stored {
+            Some(raw) => raw,
+            None => {
+                let provider =
+                    crate::services::load_provider(&self.provider_service, domain.provider_id)
+                        .await?;
+                let aws = self.aws.for_provider(&provider, &domain.region).await?;
+                aws.get_object(&mail.bucket, &mail.key, MAX_MESSAGE_BYTES)
+                    .await
+                    .map_err(|e| InboundError::MessageFetch {
+                        bucket: mail.bucket.clone(),
+                        key: mail.key.clone(),
+                        reason: e.to_string(),
+                    })?
+            }
+        };
         let parsed = mime::parse_message(&raw).unwrap_or_else(|| {
             warn!(key = %mail.key, "Received message did not parse as MIME; keeping headers only");
             ParsedEmail::default()
@@ -617,6 +732,24 @@ impl IngestService {
         active.attempts = Set(receipt.attempts + 1);
         active.update(self.db.as_ref()).await?;
 
+        if let Some(key) = &receipt.s3_key {
+            // One try a pass: a bucket full of unreadable objects must not
+            // hold up the mail that is arriving now.
+            let result = self
+                .ingest_stored(&receipt.topic_arn, key, receipt.created_at)
+                .await;
+            return match result {
+                Ok(outcome) => {
+                    let stored = matches!(
+                        outcome,
+                        Some(IngestOutcome::Processed { stored, .. }) if stored > 0
+                    );
+                    super::recovery::finish_receipt(self.db.as_ref(), &receipt, stored).await
+                }
+                Err(error) => self.record_receipt_failure(&receipt, error).await,
+            };
+        }
+
         let retry = temps_core::retry::RetryConfig::new(3)
             .with_base_delay(Duration::from_secs(2))
             .with_max_delay(Duration::from_secs(20));
@@ -639,45 +772,49 @@ impl IngestService {
                     .await?;
                 Ok(())
             }
-            Err(error) => {
-                // A notification that cannot be processed now never will
-                // be (malformed, for an unknown topic): stop retrying it.
-                let failures = if is_transient(&error) {
-                    receipt.failures + 1
-                } else {
-                    MAX_RECEIPT_ATTEMPTS
-                };
-                let mut active = receipt.clone().into_active_model();
-                active.attempts = Set(receipt.attempts + 1);
-                active.failures = Set(failures);
-                active.last_error = Set(Some(error.to_string()));
-                if let Err(db_error) = active.update(self.db.as_ref()).await {
-                    error!(receipt_id, %db_error, "Could not record a receipt failure");
-                }
-                if failures >= MAX_RECEIPT_ATTEMPTS {
-                    error!(
-                        receipt_id,
-                        failures,
-                        %error,
-                        "Received message could not be stored; giving up on this receipt"
-                    );
-                }
-                Err(error)
-            }
+            Err(error) => self.record_receipt_failure(&receipt, error).await,
         }
     }
 
+    /// Note on `receipt` that the pass that just ran ended with `error`, and
+    /// return it.
+    async fn record_receipt_failure(
+        &self,
+        receipt: &email_inbound_receipts::Model,
+        error: InboundError,
+    ) -> Result<(), InboundError> {
+        let receipt_id = receipt.id;
+        // A notification that cannot be processed now never will be
+        // (malformed, for an unknown topic): stop retrying it.
+        let failures = if is_transient(&error) {
+            receipt.failures + 1
+        } else {
+            MAX_RECEIPT_ATTEMPTS
+        };
+        let mut active = receipt.clone().into_active_model();
+        active.attempts = Set(receipt.attempts + 1);
+        active.failures = Set(failures);
+        active.last_error = Set(Some(error.to_string()));
+        if let Err(db_error) = active.update(self.db.as_ref()).await {
+            error!(receipt_id, %db_error, "Could not record a receipt failure");
+        }
+        if failures >= MAX_RECEIPT_ATTEMPTS {
+            error!(
+                receipt_id,
+                failures,
+                %error,
+                "Received message could not be stored; giving up on this receipt"
+            );
+        }
+        Err(error)
+    }
+
     /// Receipts that are not in flight and have attempts left, oldest
-    /// first. Also deletes receipts that ran out of attempts long ago.
+    /// first, and those the recovery sweep created after all others. Also deletes receipts that ran out of attempts long ago.
     pub async fn unfinished_receipts(&self) -> Result<Vec<i64>, InboundError> {
-        use sea_orm::Condition;
         let now = chrono::Utc::now();
         email_inbound_receipts::Entity::delete_many()
-            .filter(
-                Condition::any()
-                    .add(email_inbound_receipts::Column::Failures.gte(MAX_RECEIPT_ATTEMPTS))
-                    .add(email_inbound_receipts::Column::Attempts.gte(MAX_RECEIPT_PASSES)),
-            )
+            .filter(given_up())
             .filter(
                 email_inbound_receipts::Column::UpdatedAt
                     .lt(now - chrono::Duration::days(DEAD_RECEIPT_DAYS)),
@@ -693,12 +830,25 @@ impl IngestService {
                 email_inbound_receipts::Column::UpdatedAt
                     .lt(now - chrono::Duration::seconds(STALE_AFTER_SECS)),
             )
+            .order_by_asc(email_inbound_receipts::Column::S3Key.is_not_null())
             .order_by_asc(email_inbound_receipts::Column::Id)
             .limit(SWEEP_BATCH)
             .into_tuple::<i64>()
             .all(self.db.as_ref())
             .await?)
     }
+}
+
+/// Receipts that ran out of attempts.
+pub(super) fn given_up() -> Condition {
+    Condition::any()
+        .add(email_inbound_receipts::Column::Failures.gte(MAX_RECEIPT_ATTEMPTS))
+        .add(email_inbound_receipts::Column::Attempts.gte(MAX_RECEIPT_PASSES))
+}
+
+/// The SES message ID in an object's key: SES names each object after it.
+pub(super) fn ses_message_id(key: &str) -> &str {
+    key.strip_prefix(OBJECT_PREFIX).unwrap_or(key)
 }
 
 /// Failures a later attempt can fix: S3, the database or the provider.
@@ -758,6 +908,11 @@ impl IngestQueue {
                             .one(service.db.as_ref())
                             .await
                     {
+                        // The health check lists recovered messages that
+                        // failed on their own.
+                        if receipt.s3_key.is_some() {
+                            continue;
+                        }
                         service.record_failure(&receipt.topic_arn, &error).await;
                     }
                 }
@@ -823,4 +978,4 @@ impl IngestQueue {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

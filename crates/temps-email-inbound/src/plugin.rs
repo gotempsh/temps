@@ -22,7 +22,8 @@ use utoipa::OpenApi as OpenApiTrait;
 use crate::handlers::{configure_public_routes, configure_routes, InboundApiDoc, InboundAppState};
 use crate::services::{
     AwsFactory, DnsMxResolver, HealthService, InboundStatsService, IngestQueue, IngestService,
-    MailboxService, MxResolver, ProbeService, RetentionService, SdkAwsFactory, SetupService,
+    MailboxService, MxResolver, ProbeService, RecoveryService, RetentionService, SdkAwsFactory,
+    SetupService,
 };
 
 const PLUGIN_NAME: &str = "email-inbound";
@@ -33,6 +34,9 @@ const RETENTION_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 /// How often buckets marked by a failed retention change are written again
 /// (one indexed query when none is marked).
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// How often buckets are compared with the mail Temps took in.
+const RECOVERY_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// Receiving email through AWS SES. Must be registered after the email
 /// plugin, whose `ProviderService` it uses.
@@ -89,6 +93,11 @@ impl TempsPlugin for EmailInboundPlugin {
                 provider_service.clone(),
                 aws.clone(),
             )));
+            context.register_service(Arc::new(RecoveryService::new(
+                db.clone(),
+                provider_service.clone(),
+                aws.clone(),
+            )));
             let ingest = Arc::new(IngestService::new(db.clone(), provider_service, aws, jobs));
             context.register_service(IngestQueue::start(ingest));
             context.register_service(Arc::new(RetentionService::new(db)));
@@ -131,6 +140,23 @@ impl TempsPlugin for EmailInboundPlugin {
                     tick.tick().await;
                     if let Err(error) = retention.run_once().await {
                         warn!(%error, "Inbound email retention run failed; retrying next interval");
+                    }
+                }
+            });
+            let recovery = context.require_service::<RecoveryService>();
+            tokio::spawn(async move {
+                // The first tick is immediate: mail that came while this
+                // instance was down is looked for right away.
+                let mut tick = tokio::time::interval(RECOVERY_INTERVAL);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tick.tick().await;
+                    if let Err(error) = recovery.run_once().await {
+                        warn!(
+                            %error,
+                            "Looking for received mail without a notification failed; retrying \
+                             next interval"
+                        );
                     }
                 }
             });
