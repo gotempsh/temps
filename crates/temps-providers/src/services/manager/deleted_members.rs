@@ -71,7 +71,8 @@ impl ExternalServiceManager {
     /// has deleted them, which its caller does next. One may have changed since
     /// `identified` was read: a create stored its container's ID, which counts, or
     /// a member was added or removed. One without an ID has the one that was
-    /// looked up.
+    /// looked up. If it was added since, nobody looked: it refuses the deletion,
+    /// which finds it when it is sent again.
     ///
     /// A create that is still to store its ID waits for the lock, then finds no row
     /// and removes its own container.
@@ -90,9 +91,23 @@ impl ExternalServiceManager {
             .all(conn)
             .await?;
         for member in &mut members {
-            if known(member.container_id.as_deref()).is_none() {
-                member.container_id = looked_up.remove(&member.id).flatten();
+            if known(member.container_id.as_deref()).is_some() {
+                continue;
             }
+            member.container_id = match looked_up.remove(&member.id) {
+                Some(found) => found,
+                None if member.node_id.is_none() => None,
+                None => {
+                    return Err(ExternalServiceError::DeletionFailed {
+                        id: service_id,
+                        reason: format!(
+                            "Nothing was deleted: member '{}' was added meanwhile, and whether it \
+                             has a container is not known. Delete the service again",
+                            member.container_name
+                        ),
+                    })
+                }
+            };
         }
         Ok(members)
     }
@@ -556,6 +571,51 @@ mod tests {
                 None => {
                     let error = result.expect_err("no answer").to_string();
                     assert!(error.contains("'postgres-orders-2'"), "{error}");
+                    assert!(error.contains("Nothing was deleted"), "{error}");
+                }
+            }
+        }
+    }
+
+    /// The rows as they are when they are deleted: an ID stored since counts, the
+    /// one looked up otherwise. A member on a worker that was added since, and has
+    /// no ID, refuses the deletion.
+    #[tokio::test]
+    async fn a_deleted_clusters_members_are_the_ones_it_has_by_then() {
+        let without_id = |ordinal: i32| {
+            let mut member = member(ordinal, "replica");
+            member.container_id = None;
+            member
+        };
+        let mut here = without_id(6);
+        here.node_id = None;
+        let identified = vec![member(1, "primary"), member(2, "replica"), without_id(3)];
+        let stored_since = member(3, "replica");
+        let now = [without_id(2), stored_since, member(5, "replica"), here];
+        for (added, expected) in [
+            (None, Some(["02d0", "03d0", "05d0", ""])),
+            (Some(without_id(4)), None),
+        ] {
+            let rows: Vec<_> = now.iter().cloned().chain(added).collect();
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([rows])
+                .into_connection();
+            let result =
+                ExternalServiceManager::lock_deleted_members(&db, 7, identified.clone()).await;
+            let sql = db.into_transaction_log()[0].statements()[0].to_string();
+            assert!(sql.ends_with("FOR UPDATE"), "{sql}");
+            match expected {
+                Some(ids) => {
+                    let members = result.expect("every member is known");
+                    let found: Vec<_> = members
+                        .iter()
+                        .map(|member| member.container_id.as_deref().unwrap_or_default())
+                        .collect();
+                    assert_eq!(found, ids);
+                }
+                None => {
+                    let error = result.expect_err("added since").to_string();
+                    assert!(error.contains("'postgres-orders-4'"), "{error}");
                     assert!(error.contains("Nothing was deleted"), "{error}");
                 }
             }
