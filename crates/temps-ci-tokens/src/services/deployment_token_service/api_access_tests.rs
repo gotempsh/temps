@@ -638,6 +638,11 @@ async fn no_access_gives_a_narrowed_token_nothing_it_did_not_have() {
         (vec!["flags:read", "events:write"], vec!["events:write"]),
         (vec!["*"], vec!["events:write"]),
     ] {
+        // Its owner narrows it while the project allows everything.
+        service
+            .set_deployment_api_access(project.id, choose(DeploymentApiAccess::Full, &[]))
+            .await
+            .unwrap();
         service
             .update_token(
                 project.id,
@@ -659,4 +664,153 @@ async fn no_access_gives_a_narrowed_token_nothing_it_did_not_have() {
             "{held:?}"
         );
     }
+}
+
+/// A release from before the choice mints a token with full access, also for a
+/// project that chose less. The next deploy of this one holds it to the choice.
+#[tokio::test]
+async fn a_token_an_older_release_made_is_held_to_the_choice() {
+    let Some((db, service, project)) = setup_test_env().await else {
+        return;
+    };
+    let environment = environment_with_deployment(&db, project.id, "production")
+        .await
+        .0
+        .id;
+    let deploy = async || {
+        service
+            .get_or_create_deployment_token(project.id, Some(environment), None)
+            .await
+            .unwrap()
+    };
+    let token = issued(deploy().await);
+    let give = async |permissions: serde_json::Value| {
+        DeploymentTokenActiveModel {
+            id: Set(token.token_id),
+            permissions: Set(Some(permissions)),
+            ..Default::default()
+        }
+        .update(db.connection_arc().as_ref())
+        .await
+        .unwrap();
+    };
+    let flags = [DeploymentApiFeature::Flags];
+    for (mode, features, made_with, expected) in [
+        (
+            DeploymentApiAccess::Features,
+            &flags[..],
+            serde_json::json!(["*"]),
+            vec!["flags:read", "events:write"],
+        ),
+        // What its owner took away stays away.
+        (
+            DeploymentApiAccess::Features,
+            &flags[..],
+            serde_json::json!(["flags:read", "kv:read"]),
+            vec!["flags:read"],
+        ),
+        (
+            DeploymentApiAccess::Full,
+            &flags[..0],
+            serde_json::json!(["kv:read"]),
+            vec!["kv:read"],
+        ),
+    ] {
+        service
+            .set_deployment_api_access(project.id, choose(mode, features))
+            .await
+            .unwrap();
+        give(made_with).await;
+        let next = issued(deploy().await);
+        assert_eq!(next.token, token.token);
+        assert_eq!(next.can_write_telemetry, expected.contains(&"events:write"));
+        assert!(!next.can_upload_source_maps);
+        assert_eq!(
+            permissions(&service, project.id, token.token_id).await,
+            expected
+        );
+    }
+
+    // Without access none is injected, and running apps keep only telemetry.
+    service
+        .set_deployment_api_access(project.id, choose(DeploymentApiAccess::NoToken, &[]))
+        .await
+        .unwrap();
+    give(serde_json::json!(["*"])).await;
+    assert!(matches!(
+        deploy().await,
+        DeploymentTokenForDeploy::TurnedOff
+    ));
+    assert_eq!(
+        permissions(&service, project.id, token.token_id).await,
+        ["events:write"]
+    );
+}
+
+/// The project's choice is what its apps can do, so their token cannot be given
+/// more by editing it. Taking away, and a token somebody made, are not held to it.
+#[tokio::test]
+async fn editing_the_injected_token_cannot_go_beyond_the_choice() {
+    let Some((_db, service, project)) = setup_test_env().await else {
+        return;
+    };
+    let token = issued(
+        service
+            .get_or_create_deployment_token(project.id, None, None)
+            .await
+            .unwrap(),
+    );
+    let personal = service
+        .create_token(
+            project.id,
+            Some(1),
+            CreateDeploymentTokenRequest {
+                name: "mine".to_string(),
+                environment_id: None,
+                deployment_id: None,
+                permissions: Some(vec!["flags:read".to_string()]),
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+    service
+        .set_deployment_api_access(
+            project.id,
+            choose(
+                DeploymentApiAccess::Features,
+                &[DeploymentApiFeature::Flags],
+            ),
+        )
+        .await
+        .unwrap();
+    let edit = async |id: i32, names: &[&str]| {
+        service
+            .update_token(
+                project.id,
+                id,
+                UpdateDeploymentTokenRequest {
+                    permissions: Some(names.iter().map(|name| name.to_string()).collect()),
+                    ..Default::default()
+                },
+            )
+            .await
+    };
+    for beyond in [&["*"][..], &["flags:read", "kv:read"]] {
+        let refused = edit(token.token_id, beyond).await.unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                DeploymentTokenServiceError::BeyondApiAccess { token_id, .. }
+                    if token_id == token.token_id
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(refused.to_problem().status_code, StatusCode::BAD_REQUEST);
+    }
+    edit(token.token_id, &["events:write"]).await.unwrap();
+    edit(token.token_id, &["flags:read", "events:write"])
+        .await
+        .unwrap();
+    edit(personal.id, &["*"]).await.unwrap();
 }

@@ -14674,6 +14674,8 @@ export type DeploymentTokenResponse = {
      * exporter gets no token; deleted, the next deploy mints a new one.
      * `telemetry_replaced` for one Temps could not read any more: it still
      * works for the deployments that have it, and can only send telemetry too.
+     * `api_replaced` for an injected token that was replaced for that reason:
+     * it follows the project's access to the Temps API like the new one.
      * `null` for every other token.
      */
     managed_purpose?: string | null;

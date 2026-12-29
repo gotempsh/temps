@@ -79,6 +79,8 @@ pub struct DeploymentTokenResponse {
     /// exporter gets no token; deleted, the next deploy mints a new one.
     /// `telemetry_replaced` for one Temps could not read any more: it still
     /// works for the deployments that have it, and can only send telemetry too.
+    /// `api_replaced` for an injected token that was replaced for that reason:
+    /// it follows the project's access to the Temps API like the new one.
     /// `null` for every other token.
     pub managed_purpose: Option<String>,
     /// Temps should inject this active, unexpired token into deployments, but
@@ -418,6 +420,18 @@ pub enum DeploymentTokenServiceError {
          create another token for other permissions"
     )]
     ManagedTokenPermissions { project_id: i32, token_id: i32 },
+
+    #[error(
+        "Token {token_id} is the TEMPS_API_TOKEN of project {project_id}'s deployments, and the \
+         project does not allow its apps '{permission}'; allow it under {setting}, or create \
+         another token"
+    )]
+    BeyondApiAccess {
+        project_id: i32,
+        token_id: i32,
+        permission: &'static str,
+        setting: &'static str,
+    },
 }
 
 /// Whether nothing was encrypted because the encryption key does not fit.
@@ -565,7 +579,8 @@ impl DeploymentTokenServiceError {
             | DeploymentTokenServiceError::EmptyPermissions { .. }
             | DeploymentTokenServiceError::NoApiFeatureChosen { .. }
             | DeploymentTokenServiceError::ApiFeaturesWithoutFeatureAccess { .. }
-            | DeploymentTokenServiceError::ManagedTokenPermissions { .. } => {
+            | DeploymentTokenServiceError::ManagedTokenPermissions { .. }
+            | DeploymentTokenServiceError::BeyondApiAccess { .. } => {
                 ErrorBuilder::new(StatusCode::BAD_REQUEST)
                     .type_("https://temps.sh/probs/validation-error")
                     .title("Validation Error")
@@ -1188,6 +1203,7 @@ impl DeploymentTokenService {
         if let Some(ref perms) = request.permissions {
             require_permissions(project_id, perms)?;
             api_access::require_managed_permissions(&token, perms)?;
+            api_access::require_within_choice(&txn, &token, perms).await?;
         }
 
         // Check if new name conflicts
@@ -1618,6 +1634,10 @@ impl DeploymentTokenService {
         if let Some(withheld) = existing_token.as_ref().and_then(withheld) {
             return Ok(withheld);
         }
+        let existing_token = match existing_token {
+            Some(token) => Some(self.hold_to_choice(token, &choice).await?),
+            None => None,
+        };
         if choice.mode == DeploymentApiAccess::NoToken {
             return Ok(DeploymentTokenForDeploy::TurnedOff);
         }
@@ -1762,7 +1782,8 @@ impl DeploymentTokenService {
     /// `old`.
     ///
     /// Running deployments still have `old`, so it keeps working under another
-    /// name. It is an ordinary token from then on, which its project can delete.
+    /// name, and goes on following the project's choice of API access. Its
+    /// project can delete it.
     ///
     /// Of deployments that do this at once, one replaces it, and the others read
     /// the new one.
@@ -1834,6 +1855,9 @@ impl DeploymentTokenService {
         let mut earlier: DeploymentTokenActiveModel = old.into();
         earlier.name = Set(earlier_name);
         earlier.auto_injected = Set(false);
+        earlier.managed_purpose = Set(Some(
+            temps_entities::deployment_tokens::MANAGED_API_REPLACED.to_string(),
+        ));
         earlier.updated_at = Set(now);
         earlier.update(&txn).await?;
         let new = new.insert(&txn).await?;

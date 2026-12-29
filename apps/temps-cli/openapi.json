@@ -29683,7 +29683,7 @@
             ]
           },
           "managed_purpose": {
-            "description": "`telemetry` for the token Temps minted for the environment's OTLP\nexporter: it can only send telemetry. Deactivated or expired, the\nexporter gets no token; deleted, the next deploy mints a new one.\n`telemetry_replaced` for one Temps could not read any more: it still\nworks for the deployments that have it, and can only send telemetry too.\n`null` for every other token.",
+            "description": "`telemetry` for the token Temps minted for the environment's OTLP\nexporter: it can only send telemetry. Deactivated or expired, the\nexporter gets no token; deleted, the next deploy mints a new one.\n`telemetry_replaced` for one Temps could not read any more: it still\nworks for the deployments that have it, and can only send telemetry too.\n`api_replaced` for an injected token that was replaced for that reason:\nit follows the project's access to the Temps API like the new one.\n`null` for every other token.",
             "type": [
               "string",
               "null"

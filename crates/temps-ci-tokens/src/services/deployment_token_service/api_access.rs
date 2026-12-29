@@ -15,11 +15,11 @@
 use sea_orm::sea_query::{CaseStatement, Expr, LockType, SimpleExpr};
 use sea_orm::ConnectionTrait;
 use temps_entities::deployment_tokens::{
-    Column as TokenColumn, MANAGED_TELEMETRY, MANAGED_TELEMETRY_REPLACED,
+    Column as TokenColumn, MANAGED_API_REPLACED, MANAGED_TELEMETRY, MANAGED_TELEMETRY_REPLACED,
 };
 use temps_entities::project_deployment_api_access::{
     self as api_access, permissions_for, DeploymentApiAccess, DeploymentApiFeature,
-    InvalidDeploymentApiAccess, SetDeploymentApiAccessRequest,
+    InvalidDeploymentApiAccess, SetDeploymentApiAccessRequest, DEPLOYMENT_API_ACCESS_SETTING,
 };
 
 use super::*;
@@ -80,6 +80,30 @@ impl ApiAccessChoice {
     pub fn permissions(&self) -> Vec<String> {
         permissions_for(self.mode, &self.features)
     }
+
+    /// What is left of `stored` once it is held to this choice, or `None` when
+    /// it gives nothing beyond it.
+    fn held_to(&self, stored: Option<&serde_json::Value>) -> Option<serde_json::Value> {
+        let allowed = serde_json::Value::from(self.permissions());
+        let given: Vec<DeploymentTokenPermission> = stored?
+            .as_array()?
+            .iter()
+            .filter_map(|name| name.as_str().and_then(DeploymentTokenPermission::from_str))
+            .collect();
+        if given.iter().all(|one| one.is_granted_by(Some(&allowed))) {
+            return None;
+        }
+        if given.contains(&DeploymentTokenPermission::FullAccess) {
+            return Some(allowed);
+        }
+        Some(
+            given
+                .iter()
+                .filter(|one| one.is_granted_by(Some(&allowed)))
+                .map(|one| one.as_str())
+                .collect(),
+        )
+    }
 }
 
 /// The feature names in a stored list. One this release does not know, written
@@ -139,6 +163,42 @@ pub(super) async fn lock_project<C: ConnectionTrait>(
         .is_some())
 }
 
+/// Whether `token` is, or was until another took its place, the one deploys
+/// inject as `TEMPS_API_TOKEN`.
+fn is_injected(token: &DeploymentTokenModel) -> bool {
+    token.auto_injected || token.managed_purpose.as_deref() == Some(MANAGED_API_REPLACED)
+}
+
+/// Refuses a change that would let the project's `TEMPS_API_TOKEN` do more
+/// than the project chose for its apps: the next deploy would take it away
+/// again. What the token can do already may be sent back.
+pub(super) async fn require_within_choice<C: ConnectionTrait>(
+    db: &C,
+    token: &DeploymentTokenModel,
+    requested: &[String],
+) -> Result<(), DeploymentTokenServiceError> {
+    if !is_injected(token) {
+        return Ok(());
+    }
+    let allowed =
+        serde_json::Value::from(api_access_choice(db, token.project_id).await?.permissions());
+    let beyond = requested
+        .iter()
+        .filter_map(|name| DeploymentTokenPermission::from_str(name))
+        .find(|one| {
+            !one.is_granted_by(Some(&allowed)) && !one.is_granted_by(token.permissions.as_ref())
+        });
+    match beyond {
+        None => Ok(()),
+        Some(permission) => Err(DeploymentTokenServiceError::BeyondApiAccess {
+            project_id: token.project_id,
+            token_id: token.id,
+            permission: permission.as_str(),
+            setting: DEPLOYMENT_API_ACCESS_SETTING,
+        }),
+    }
+}
+
 /// Refuses a change that would let a telemetry token do more than send
 /// telemetry: it is in the environment of every deployment, whatever its
 /// project chose.
@@ -147,7 +207,11 @@ pub(super) fn require_managed_permissions(
     requested: &[String],
 ) -> Result<(), DeploymentTokenServiceError> {
     let only = DeploymentTokenPermission::EventsWrite.as_str();
-    if token.managed_purpose.is_some() && requested.iter().any(|permission| permission != only) {
+    let telemetry = matches!(
+        token.managed_purpose.as_deref(),
+        Some(MANAGED_TELEMETRY | MANAGED_TELEMETRY_REPLACED)
+    );
+    if telemetry && requested.iter().any(|permission| permission != only) {
         return Err(DeploymentTokenServiceError::ManagedTokenPermissions {
             project_id: token.project_id,
             token_id: token.id,
@@ -263,8 +327,9 @@ impl DeploymentTokenService {
     /// Store what the project's deployments may do, and give the tokens they
     /// already hold those permissions, together or not at all.
     ///
-    /// Only the tokens deploys inject change: one a person made, a
-    /// workspace's and the telemetry tokens stay as they are. A token that
+    /// Only the tokens deploys inject change, and the ones they injected until
+    /// another took their place: one a person made, a workspace's and the
+    /// telemetry tokens stay as they are. A token that
     /// was deactivated or has expired stays so.
     pub async fn set_deployment_api_access(
         &self,
@@ -305,7 +370,11 @@ impl DeploymentTokenService {
             .col_expr(TokenColumn::Permissions, injected_permissions(&choice))
             .col_expr(TokenColumn::UpdatedAt, Expr::value(now))
             .filter(TokenColumn::ProjectId.eq(project_id))
-            .filter(TokenColumn::AutoInjected.eq(true))
+            .filter(
+                TokenColumn::AutoInjected
+                    .eq(true)
+                    .or(TokenColumn::ManagedPurpose.eq(MANAGED_API_REPLACED)),
+            )
             .exec(&txn)
             .await?;
         txn.commit().await?;
@@ -315,6 +384,51 @@ impl DeploymentTokenService {
             updated_tokens: updated.rows_affected,
             access,
         })
+    }
+
+    /// Take from an injected token what the project's choice does not give.
+    /// A choice reaches the tokens there are when it is made, so there is only
+    /// something to take from one an older release, which knows of no choice,
+    /// minted after a downgrade.
+    pub(super) async fn hold_to_choice(
+        &self,
+        token: DeploymentTokenModel,
+        choice: &ApiAccessChoice,
+    ) -> Result<DeploymentTokenModel, DeploymentTokenServiceError> {
+        if choice.held_to(token.permissions.as_ref()).is_none() {
+            return Ok(token);
+        }
+        // Decided again under the lock a change of the choice takes, on the
+        // locked row: neither may have changed in between.
+        let txn = self.db.begin().await?;
+        lock_project(&txn, token.project_id, LockType::Share).await?;
+        let choice = api_access_choice(&txn, token.project_id).await?;
+        let Some(current) = DeploymentTokenEntity::find_by_id(token.id)
+            .filter(TokenColumn::ProjectId.eq(token.project_id))
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+        else {
+            return Err(DeploymentTokenServiceError::NotFound(format!(
+                "Deployment token {} of project {} was deleted while a deployment was given it",
+                token.id, token.project_id
+            )));
+        };
+        let Some(held) = choice.held_to(current.permissions.as_ref()) else {
+            return Ok(current);
+        };
+        let mut narrowed: DeploymentTokenActiveModel = current.into();
+        narrowed.permissions = Set(Some(held));
+        narrowed.updated_at = Set(Utc::now());
+        let narrowed = narrowed.update(&txn).await?;
+        txn.commit().await?;
+        tracing::warn!(
+            project_id = narrowed.project_id,
+            token_id = narrowed.id,
+            "The injected deployment token could do more than the project allows its apps, as one \
+             an older release made can. It is held to the project's choice now"
+        );
+        Ok(narrowed)
     }
 
     /// The injected token of a scope for a plan made outside a deploy: like

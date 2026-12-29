@@ -120,6 +120,19 @@ test('says what the telemetry token is for, and what deactivating it stops', () 
   }
 })
 
+test('says that a replaced API token is still in use, and what deleting it stops', () => {
+  const replaced = {
+    auto_injected: false,
+    managed_purpose: 'api_replaced',
+    is_active: true,
+  }
+  expect(injectedTokenNote(replaced)).toContain('TEMPS_API_TOKEN')
+  expect(injectedTokenTitle(replaced)).not.toContain('telemetry')
+  const deleted = deploymentTokenDeleteConsequences(replaced)
+  expect(deleted).toContain('lose API access')
+  expect(deleted).not.toContain('telemetry')
+})
+
 test('a deleted token is followed by a new one only where the project allows access', () => {
   const token = { auto_injected: true, is_active: true }
   expect(deploymentTokenDeleteConsequences(token)).toContain(

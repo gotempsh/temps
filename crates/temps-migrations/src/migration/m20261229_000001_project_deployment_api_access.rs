@@ -17,6 +17,8 @@
 //! `auto_injected`, so it is never handed out as `TEMPS_API_TOKEN`.
 //! `telemetry_replaced` is one that another took the place of: running
 //! deployments still send with it, and it may do nothing else either.
+//! `api_replaced` is an injected token another took the place of: it still is
+//! the `TEMPS_API_TOKEN` of running deployments and follows the project's choice.
 //!
 //! `down` deletes the telemetry tokens along with the column. Kept, they would
 //! look like the deploy pipeline's own API token to the backfill of
@@ -93,7 +95,8 @@ impl MigrationTrait for Migration {
                           AND table_name = 'deployment_tokens'
                           AND column_name = 'managed_purpose'
                     ) THEN
-                        DELETE FROM deployment_tokens WHERE managed_purpose IS NOT NULL;
+                        DELETE FROM deployment_tokens
+                        WHERE managed_purpose IN ('telemetry', 'telemetry_replaced');
                     END IF;
                 END $$;
                 DROP INDEX IF EXISTS idx_deployment_tokens_one_managed_per_scope;
@@ -201,7 +204,8 @@ mod tests {
         );
         db.execute_unprepared(
             "INSERT INTO deployment_tokens (id, project_id, environment_id, managed_purpose)
-             VALUES (4, 10, 5, 'telemetry_replaced'), (5, 10, 5, 'telemetry_replaced')",
+             VALUES (4, 10, 5, 'telemetry_replaced'), (5, 10, 5, 'telemetry_replaced'),
+                    (6, 10, 5, 'api_replaced')",
         )
         .await
         .expect("any number that were replaced");
@@ -213,14 +217,14 @@ mod tests {
         let left: Vec<i32> = db
             .query_all(Statement::from_string(
                 DatabaseBackend::Postgres,
-                "SELECT id FROM deployment_tokens",
+                "SELECT id FROM deployment_tokens ORDER BY id",
             ))
             .await
             .unwrap()
             .iter()
             .map(|row| row.try_get("", "id").unwrap())
             .collect();
-        assert_eq!(left, vec![1]);
+        assert_eq!(left, vec![1, 6], "running deployments still use token 6");
         Migration.down(&manager).await.unwrap();
         Migration.up(&manager).await.unwrap();
     }

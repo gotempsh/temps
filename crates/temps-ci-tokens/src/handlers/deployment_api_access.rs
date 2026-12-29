@@ -87,11 +87,12 @@ pub(super) async fn set_deployment_api_access(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, DeploymentTokensWrite);
     project_access_guard!(auth, project_id, app_state.project_access_checker);
-    // Held to the whole choice, not to what it adds: a token may have been
-    // narrowed by hand since, and storing the same choice again widens it.
-    enforce_permission_ceiling(&auth, &permissions_for(request.mode, &request.features))?;
-    // For the same reason this asks whenever the choice gives anything.
+    // Choosing none only takes away, so it asks for nothing more.
     if request.mode != DeploymentApiAccess::NoToken {
+        // Held to the whole choice, not to what it adds: a token may have been
+        // narrowed by hand since, and storing the same choice again widens it.
+        enforce_permission_ceiling(&auth, &permissions_for(request.mode, &request.features))?;
+        // For the same reason this asks whenever the choice gives anything.
         require_sensitive_action(
             app_state.sensitive_action_authorizer.as_ref(),
             &auth,
@@ -350,6 +351,30 @@ mod tests {
             status(Some(session(Role::Admin)), "PUT", FULL).await,
             StatusCode::INTERNAL_SERVER_ERROR
         );
+    }
+
+    /// Choosing none gives nothing, not even telemetry a token did not send
+    /// before, so whoever may write tokens may choose it.
+    #[tokio::test]
+    async fn taking_access_away_needs_nothing_the_choice_would_give() {
+        let key = || {
+            AuthContext::new_api_key(
+                session(Role::User).user.unwrap(),
+                None,
+                Some(vec![temps_auth::Permission::DeploymentTokensWrite]),
+                "tokens only".to_string(),
+                3,
+            )
+        };
+        for (body, expected) in [
+            (r#"{"mode":"none"}"#, StatusCode::INTERNAL_SERVER_ERROR),
+            (
+                r#"{"mode":"features","features":["analytics"]}"#,
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            assert_eq!(status(Some(key()), "PUT", body).await, expected, "{body}");
+        }
     }
 
     /// Giving access waits for the second factor. Taking it away does not, and

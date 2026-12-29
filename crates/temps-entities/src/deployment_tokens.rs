@@ -61,7 +61,8 @@ pub struct Model {
     pub auto_injected: bool,
     /// Set on a token Temps mints for one purpose and manages itself:
     /// [`MANAGED_TELEMETRY`], the credential of a deployment's OTLP exporter,
-    /// or [`MANAGED_TELEMETRY_REPLACED`]. `NULL` for every other token.
+    /// [`MANAGED_TELEMETRY_REPLACED`] or [`MANAGED_API_REPLACED`]. `NULL` for
+    /// every other token.
     pub managed_purpose: Option<String>,
 }
 
@@ -74,6 +75,11 @@ pub const MANAGED_TELEMETRY: &str = "telemetry";
 /// more, so that another took its place. Running deployments still send with
 /// it. It can only do that, like the one it was.
 pub const MANAGED_TELEMETRY_REPLACED: &str = "telemetry_replaced";
+
+/// `managed_purpose` of an injected token whose stored value no key reads any
+/// more, so that another took its place. It is still the `TEMPS_API_TOKEN` of
+/// running deployments, so it follows the project's choice of API access.
+pub const MANAGED_API_REPLACED: &str = "api_replaced";
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {

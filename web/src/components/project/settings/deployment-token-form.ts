@@ -129,6 +129,7 @@ export interface InjectedTokenState {
   /**
    * `telemetry` for the send-only token of an environment's exporter, and
    * `telemetry_replaced` for one that another took the place of.
+   * `api_replaced` for such an earlier `TEMPS_API_TOKEN`.
    */
   managed_purpose?: string | null
   auto_injected: boolean
@@ -173,6 +174,9 @@ export function injectedTokenNote(
   token: InjectedTokenState,
   now: number = Date.now()
 ): string | null {
+  if (token.managed_purpose === 'api_replaced') {
+    return 'Replaced: only deployments from before that still use it as TEMPS_API_TOKEN'
+  }
   if (token.managed_purpose === 'telemetry_replaced') {
     return 'Replaced: only deployments from before that still send telemetry with it'
   }
@@ -223,7 +227,7 @@ export function deploymentTokenDeleteConsequences(
 ): string {
   const revoked =
     'The token is permanently revoked. Any deployed application still using it will lose API access immediately.'
-  if (token?.managed_purpose) {
+  if (token?.managed_purpose && token.managed_purpose !== 'api_replaced') {
     const silent =
       'The token is permanently revoked. Running deployments that send telemetry with it are no longer heard until they are deployed again.'
     return token.managed_purpose === 'telemetry'
@@ -248,6 +252,9 @@ export function injectedTokenTitle(
   listComplete = true,
   now: number = Date.now()
 ): string {
+  if (token.managed_purpose === 'api_replaced') {
+    return 'Deploys inject a newer token. This one can do what the project allows its apps; delete it once everything was deployed again.'
+  }
   if (token.managed_purpose) {
     return 'It is in OTEL_EXPORTER_OTLP_HEADERS of the environment’s deployments and can only send telemetry, whatever the project allows its apps.'
   }
