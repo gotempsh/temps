@@ -92,6 +92,10 @@ on:
   push:
     branches: [main]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -114,7 +118,7 @@ jobs:
           curl -X POST "$TEMPS_API_URL/projects/$PROJECT_ID/trigger-pipeline" \
             -H "Authorization: Bearer $TEMPS_API_TOKEN" \
             -H "Content-Type: application/json" \
-            -d "{\"environment_id\": $ENVIRONMENT_ID, \"branch\": \"main\"}"
+            -d "{\"environment_id\": $ENVIRONMENT_ID, \"branch\": \"main\", \"commit\": \"${{ github.sha }}\"}"
         env:
           TEMPS_API_URL: ${{ secrets.TEMPS_API_URL }}
           TEMPS_API_TOKEN: ${{ secrets.TEMPS_API_TOKEN }}
@@ -130,6 +134,7 @@ stages:
 test:
   stage: test
   image: node:22
+  interruptible: true
   script:
     - npm ci
     - npm run lint
@@ -146,10 +151,14 @@ deploy:
       curl -X POST "$TEMPS_API_URL/projects/$TEMPS_PROJECT_ID/trigger-pipeline"
       -H "Authorization: Bearer $TEMPS_API_TOKEN"
       -H "Content-Type: application/json"
-      -d "{\"environment_id\": $TEMPS_ENVIRONMENT_ID, \"branch\": \"main\"}"
+      -d "{\"environment_id\": $TEMPS_ENVIRONMENT_ID, \"branch\": \"main\", \"commit\": \"$CI_COMMIT_SHA\"}"
 ```
 
 </CodeGroup>
+
+Send the `commit` that CI tested, as both examples do. Without it, Temps deploys the newest commit on the branch, which may be one that CI has not tested yet.
+
+A newer push must also cancel the CI run of an older commit. Otherwise a slow run can finish last and put the older commit back. `concurrency` does this in GitHub Actions. In GitLab, `interruptible: true` does it while **Auto-cancel redundant pipelines** is on in **Settings** > **CI/CD** > **General pipelines**.
 
 ### Step 3: Store secrets in CI
 
@@ -324,6 +333,10 @@ on:
   push:
     branches: [main]
   pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
