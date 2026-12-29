@@ -237,6 +237,27 @@ pub enum BackupError {
 }
 
 impl BackupError {
+    /// What a client may read about this error. The container runtime's messages
+    /// name containers and hosts, so they are left out here and belong in the
+    /// log; every other error reads the same as its `Display`.
+    pub fn client_message(&self) -> String {
+        match self {
+            BackupError::ServiceContainerUnavailable { service_name, .. } => format!(
+                "Managed service '{service_name}' could not run the backup command in \
+                 its container; it may be restarting, stopping or being deleted. \
+                 Retry the request"
+            ),
+            BackupError::BackupCleanupUnavailable {
+                backup_id, problem, ..
+            } => format!(
+                "Backup {backup_id} was not deleted: {problem}. The control plane \
+                 deletes this backup with a temporary container, which needs Docker \
+                 there. The backup is kept, and the server log has the details"
+            ),
+            other => other.to_string(),
+        }
+    }
+
     /// A database failure that clears without operator action: the pool
     /// could not hand out a connection, or the connection dropped. Repeating
     /// the request is the right response to it.

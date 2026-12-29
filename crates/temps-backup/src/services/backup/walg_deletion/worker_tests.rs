@@ -152,10 +152,13 @@ impl Fixture {
         ensure_app_network(&docker).await;
         let test_db = match TestDatabase::with_migrations().await {
             Ok(db) => db,
-            Err(error) => {
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
                 println!("TestDatabase unavailable, skipping: {error}");
                 return None;
             }
+            Err(error) => panic!("set up the test database: {error}"),
         };
         let db = test_db.db.clone();
         let store = rustfs_container_request()

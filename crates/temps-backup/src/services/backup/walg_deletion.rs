@@ -484,6 +484,41 @@ impl WalgRunner<'_> {
         }
     }
 
+    /// WAL-G could not be run once the deletion had begun, so the backup may be
+    /// gone in part. `step` says what was being done, and `deleted_objects` is 1
+    /// when the backup itself is known to be gone. The container runtime's
+    /// message is logged here and never sent to clients.
+    fn unavailable_after_delete(
+        &self,
+        service_name: &str,
+        backup_id: &str,
+        deleted_objects: u64,
+        step: &str,
+        error: impl std::fmt::Display,
+    ) -> BackupError {
+        match self {
+            // Says nothing about the backup, and the caller goes on with the
+            // helper when the service is gone.
+            Self::Service(_) => self.unavailable(service_name, backup_id, error),
+            Self::Helper { .. } => {
+                error!(
+                    backup_id = %backup_id,
+                    step = %step,
+                    reason = %error,
+                    "the backup cleanup container failed after the deletion had begun"
+                );
+                BackupError::PartialDeletion {
+                    backup_id: backup_id.to_string(),
+                    deleted_objects,
+                    reason: format!(
+                        "the temporary container on the control plane failed while {step}. \
+                         Delete the backup again to finish; the server log has the details"
+                    ),
+                }
+            }
+        }
+    }
+
     /// WAL-G ran, but could not list the repository.
     fn storage_unreadable(
         &self,
@@ -855,6 +890,15 @@ impl BackupService {
     ) -> Result<(), BackupError> {
         let container = runner.container();
         let unavailable = |error| runner.unavailable(service_name, &backup.backup_id, error);
+        let unavailable_after_delete = |deleted_objects, step, error| {
+            runner.unavailable_after_delete(
+                service_name,
+                &backup.backup_id,
+                deleted_objects,
+                step,
+                error,
+            )
+        };
         engine.validate_repository(
             &backup.s3_location,
             &source.bucket_name,
@@ -971,7 +1015,13 @@ impl BackupService {
                 };
                 let recheck = list_walg_repository(&docker, container, &env, &cancellation)
                     .await
-                    .map_err(unavailable)?;
+                    .map_err(|error| {
+                        if attempt == 1 {
+                            unavailable(error)
+                        } else {
+                            unavailable_after_delete(0, "checking what is left of it", error)
+                        }
+                    })?;
                 let unchanged = match &recheck {
                     Ok(repository) => {
                         stream_walg_target_name(repository, target_user_data, engine)?
@@ -997,7 +1047,8 @@ impl BackupService {
                 &cancellation,
             )
             .await
-            .map_err(unavailable)?;
+            // The connection can also break after WAL-G started to delete.
+            .map_err(|error| unavailable_after_delete(0, "deleting it", error))?;
             last_delete_detail = format!(
                 "attempt {} exited {}: {}",
                 attempt,
@@ -1015,7 +1066,7 @@ impl BackupService {
             // duplicate snapshot for the same Temps backup identity.
             repository = list_walg_repository(&docker, container, &env, &cancellation)
                 .await
-                .map_err(unavailable)?
+                .map_err(|error| unavailable_after_delete(0, "checking what is left of it", error))?
                 .map_err(|reason| BackupError::PartialDeletion {
                     backup_id: backup.backup_id.clone(),
                     deleted_objects: 0,
@@ -1060,7 +1111,13 @@ impl BackupService {
             &cancellation,
         )
         .await
-        .map_err(unavailable)?;
+        .map_err(|error| {
+            unavailable_after_delete(
+                1,
+                "removing the WAL that no backup needs any more; the backup itself is gone",
+                error,
+            )
+        })?;
         if garbage.exit_code != 0 {
             return Err(BackupError::PartialDeletion {
                 backup_id: backup.backup_id.clone(),
@@ -1213,6 +1270,53 @@ mod tests {
             .expect(
                 "a committed labelled helper must be removed after an ambiguous create failure",
             );
+    }
+
+    /// Once WAL-G was told to delete, the backup may be gone, so a helper that
+    /// stops answering must not be reported as "the backup is kept". Before that
+    /// nothing was deleted, and a service's own container stays retryable.
+    #[test]
+    fn a_helper_that_fails_after_the_deletion_began_is_a_partial_deletion() {
+        let helper = WalgRunner::Helper {
+            container: "temps-walg-cleanup-7",
+            hint: None,
+        };
+        let runtime = "No such container: temps-walg-cleanup-7";
+
+        let before = helper.unavailable("orders-db", "backup-7", runtime);
+        assert!(
+            matches!(before, BackupError::BackupCleanupUnavailable { .. }),
+            "{before:?}"
+        );
+
+        let after = helper.unavailable_after_delete(
+            "orders-db",
+            "backup-7",
+            1,
+            "removing the WAL that no backup needs any more",
+            runtime,
+        );
+        let message = after.to_string();
+        assert!(
+            matches!(
+                after,
+                BackupError::PartialDeletion {
+                    deleted_objects: 1,
+                    ..
+                }
+            ),
+            "{message}"
+        );
+        assert!(message.contains("Delete the backup again"), "{message}");
+        assert!(!message.contains("is kept"), "{message}");
+        assert!(!message.contains("temps-walg-cleanup-7"), "{message}");
+
+        let service = WalgRunner::Service("temps-postgres-orders-db");
+        let busy = service.unavailable_after_delete("orders-db", "backup-7", 0, "deleting it", "x");
+        assert!(
+            matches!(busy, BackupError::ServiceContainerUnavailable { .. }),
+            "{busy:?}"
+        );
     }
 
     #[test]

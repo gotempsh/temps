@@ -244,11 +244,7 @@ impl From<BackupError> for Problem {
                     "managed service container could not run a backup command"
                 );
                 temporarily_unavailable_problem(
-                    format!(
-                        "Managed service '{service_name}' could not run the backup command in \
-                         its container; it may be restarting, stopping or being deleted. \
-                         Retry the request"
-                    ),
+                    error.client_message(),
                     SERVICE_CONTAINER_RETRY_AFTER_SECS,
                 )
             }
@@ -275,11 +271,7 @@ impl From<BackupError> for Problem {
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                     .with_title("Backup Cleanup Container Could Not Run")
                     .with_value("failure", "cleanup_container")
-                    .with_detail(format!(
-                        "Backup {backup_id} was not deleted: {problem}. The control plane \
-                         deletes this backup with a temporary container, which needs Docker \
-                         there. The backup is kept, and the server log has the details"
-                    ))
+                    .with_detail(error.client_message())
             }
 
             // A pool that could not hand out a connection, or a connection
