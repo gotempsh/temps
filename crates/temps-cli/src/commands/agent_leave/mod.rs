@@ -423,6 +423,14 @@ pub fn run_plan(
                     MESH = temps_wireguard::mesh::MESH_INTERFACE
                 ))
             }
+            // What stays on the mesh keeps the traffic they let in.
+            LeaveStep::MeshInputRules | LeaveStep::FirewalldZone(_) if mesh_left => {
+                StepOutcome::Kept(format!(
+                    "{MESH} is still there and overlay traffic comes in over it; once {MESH} is \
+                     gone, run `{retry}` again",
+                    MESH = temps_wireguard::mesh::MESH_INTERFACE
+                ))
+            }
             LeaveStep::OverlayInterface { network, .. }
                 if networks_left.contains(&network.as_str()) =>
             {
@@ -1414,17 +1422,21 @@ impl LeaveHost for SystemHost {
                 QUICK_TIMEOUT,
             )),
             LeaveStep::MeshInputRules => {
-                let removed = tokio::runtime::Builder::new_current_thread()
+                let runtime = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                    .map_err(|error| format!("could not start a runtime: {error}"))
-                    .and_then(|runtime| {
-                        runtime.block_on(temps_network::mesh_host_access::remove_input_rules())
-                    });
-                match removed {
-                    Ok(true) => StepOutcome::Removed,
-                    Ok(false) => StepOutcome::Absent,
-                    Err(reason) => StepOutcome::Failed(reason),
+                {
+                    Ok(runtime) => runtime,
+                    Err(error) => {
+                        return StepOutcome::Failed(format!("could not start a runtime: {error}"))
+                    }
+                };
+                let report =
+                    runtime.block_on(temps_network::mesh_host_access::remove_input_rules());
+                match report.failure() {
+                    Some(reason) => StepOutcome::Failed(reason),
+                    None if report.changed.is_empty() => StepOutcome::Absent,
+                    None => StepOutcome::Removed,
                 }
             }
             LeaveStep::FirewalldZone(zone) => {

@@ -179,6 +179,18 @@ pub(crate) fn tell_refusals<R: Display>(failed: Vec<(&'static str, R)>) -> Vec<(
     others
 }
 
+/// Remember `failure`, what a firewall step has to log after a pass, in
+/// `last`, and return whether that is news. `failed` says whether the pass
+/// failed at all: one with nothing to log can still have been refused (told
+/// once, above), which is no recovery from the failure before it.
+pub fn note_failure<F: PartialEq>(last: &mut Option<F>, failure: Option<F>, failed: bool) -> bool {
+    if failure == *last || (failure.is_none() && failed) {
+        return false;
+    }
+    *last = failure;
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,6 +272,19 @@ mod tests {
         let failed = vec![("iptables-nft", NOT_ROOT), ("iptables-legacy", LOCK)];
         let (_, fix) = told.split(&user, failed);
         assert!(fix.expect("told").contains(LOCK_FIX));
+    }
+
+    #[test]
+    fn a_step_that_is_still_refused_has_not_recovered() {
+        let mut last = None;
+        assert!(note_failure(&mut last, Some("busy"), true));
+        assert!(!note_failure(&mut last, Some("busy"), true), "said once");
+        // Only the refusal is left, which the step does not log.
+        assert!(!note_failure(&mut last, None, true));
+        assert_eq!(last, Some("busy"));
+        // Now it works, which is news once.
+        assert!(note_failure(&mut last, None, false));
+        assert!(!note_failure(&mut last, None, false));
     }
 
     #[test]

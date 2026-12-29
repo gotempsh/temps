@@ -594,20 +594,15 @@ pub async fn remove(mesh_key_dir: &Path) {
 
 /// Remove the mesh's iptables rules now, for a node that leaves the cluster
 /// and forgets its mesh key (`temps agent leave`): no later start would. Its
-/// firewalld zone is that command's own step. `Ok(false)` when there were
-/// none.
-pub async fn remove_input_rules() -> Result<bool, String> {
+/// firewalld zone is that command's own step.
+pub async fn remove_input_rules() -> MeshAccessReport {
     #[cfg(target_os = "linux")]
     {
-        let report = reconcile_iptables(&system::SystemFirewall, None).await;
-        match report.failure() {
-            Some(reason) => Err(reason),
-            None => Ok(!report.changed.is_empty()),
-        }
+        reconcile_iptables(&system::SystemFirewall, None).await
     }
     #[cfg(not(target_os = "linux"))]
     {
-        Ok(false)
+        MeshAccessReport::default()
     }
 }
 
@@ -616,6 +611,7 @@ fn log_report(
     mut report: MeshAccessReport,
     last_failure: &mut Option<String>,
 ) {
+    let failed = report.failure().is_some();
     report.failed = crate::iptables_user::tell_refusals(report.failed);
     if report.changed_anything() {
         match desired {
@@ -634,11 +630,10 @@ fn log_report(
             ),
         }
     }
-    let failure = report.failure();
-    if failure == *last_failure {
+    if !crate::iptables_user::note_failure(last_failure, report.failure(), failed) {
         return;
     }
-    match (&failure, desired) {
+    match (&*last_failure, desired) {
         (Some(reason), Some(access)) => warn!(
             interface = MESH_INTERFACE,
             reason = %reason,
@@ -664,7 +659,6 @@ fn log_report(
             "The WireGuard mesh's host firewall rules are in place again"
         ),
     }
-    *last_failure = failure;
 }
 
 #[cfg(test)]

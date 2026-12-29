@@ -656,7 +656,7 @@ fn a_link_at_a_data_path_is_removed_without_following_it() {
 /// A mesh interface that could not be removed keeps the lockdown table
 /// that keeps mesh peers off this host's other ports.
 #[test]
-fn a_mesh_interface_that_stays_keeps_its_lockdown() {
+fn a_mesh_interface_that_stays_keeps_its_lockdown_and_firewall_rules() {
     let dir = tempfile::tempdir().expect("tempdir");
     let steps = leave_plan(dir.path(), Ok(Some(NFT_LISTING)), false);
     let mut host = FakeHost {
@@ -673,6 +673,16 @@ fn a_mesh_interface_that_stays_keeps_its_lockdown() {
         printed.contains("Left nftables table inet temps_mesh: it keeps mesh peers"),
         "{printed}"
     );
+    for step in [
+        "the WireGuard mesh's iptables rules",
+        "firewalld zone 'temps-mesh'",
+    ] {
+        assert!(!host.done.iter().any(|d| d.contains(step)), "{step}");
+        assert!(
+            printed.contains(&format!("Left {step}: temps-wg0 is still there")),
+            "{printed}"
+        );
+    }
 }
 
 /// Unit files that could not be removed keep `agent.json`: a retry
@@ -889,6 +899,9 @@ fn an_overlay_network_that_stays_keeps_its_interfaces() {
         // The mesh lockdown stays with the mesh: without it, mesh peers
         // reach this host's other ports (SSH).
         assert!(!host.done.iter().any(|d| d.contains("temps_mesh")));
+        // And so do the rules that let the overlay's VXLAN traffic in.
+        assert!(!host.done.iter().any(|d| d.contains("iptables rules")));
+        assert!(!host.done.iter().any(|d| d.contains("temps-mesh")));
         assert!(host.done.iter().any(|d| d.contains("temps_internal_proxy")));
         assert!(host.done.iter().any(|d| d.contains("temps-dns-standby")));
         let printed = String::from_utf8(out).expect("utf-8");

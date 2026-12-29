@@ -9,7 +9,7 @@
 //! CLI call the same idempotent entry point.
 
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -102,6 +102,9 @@ pub struct ControlPlaneOverlay {
     /// The control plane's end of the managed WireGuard mesh, when that is
     /// the underlay; the reconciler keeps its peers in step with the cluster.
     mesh: Option<MeshEnd>,
+    /// Where the mesh key is, while the mesh is off: the reconciler takes back
+    /// what was opened for the mesh until that worked.
+    mesh_off_key_dir: Option<PathBuf>,
 }
 
 /// What the control plane needs to (re)create its mesh interface.
@@ -173,6 +176,7 @@ impl ControlPlaneOverlay {
         let config = self.config.clone();
         let alloc = self.alloc.clone();
         let mesh = self.mesh.clone();
+        let mesh_off_key_dir = self.mesh_off_key_dir.clone();
         tokio::spawn(async move {
             let allocator = PostgresAllocator::new(db.clone());
             let mut tick: u32 = 0;
@@ -224,6 +228,8 @@ impl ControlPlaneOverlay {
                 // its tunnel exists.
                 if let Some(end) = &mesh {
                     rebootstrap |= tend_mesh(end, &db).await;
+                } else if let Some(key_dir) = &mesh_off_key_dir {
+                    crate::mesh_host_access::remove(key_dir).await;
                 }
                 match allocator.control_plane_peer_list().await {
                     Ok(peers) => {
@@ -896,6 +902,9 @@ pub async fn setup(
         config,
         manager,
         docker: docker.clone(),
+        mesh_off_key_dir: mesh_key_dir
+            .filter(|_| mesh_end.is_none())
+            .map(Path::to_path_buf),
         mesh: mesh_end,
     })
 }

@@ -532,11 +532,18 @@ impl ResolverAccessReport {
         self.changed.is_empty() && self.current.is_empty() && self.failed.is_empty()
     }
 
-    /// The failures the caller has to log: every one but iptables refusing
-    /// the user Temps runs as, which is the same for every step and which
-    /// this tells the operator about once.
-    pub fn failures_to_log(&self) -> Vec<(&'static str, String)> {
-        crate::iptables_user::tell_refusals(self.failed.clone())
+    /// The failure the caller has to log, if any: everything but iptables
+    /// refusing the user Temps runs as, which is the same for every step and
+    /// which this tells the operator about once.
+    pub fn failure_to_log(&self) -> Option<String> {
+        let failed = crate::iptables_user::tell_refusals(self.failed.clone());
+        (!failed.is_empty()).then(|| {
+            failed
+                .iter()
+                .map(|(backend, reason)| format!("{backend}: {reason}"))
+                .collect::<Vec<_>>()
+                .join("; ")
+        })
     }
 }
 

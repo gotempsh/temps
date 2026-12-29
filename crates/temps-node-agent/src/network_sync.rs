@@ -26,6 +26,7 @@ use chrono::{DateTime, Utc};
 use ipnet::Ipv4Net;
 use serde::{Deserialize, Serialize};
 use temps_deployer::{ContainerDeployer, ContainerInfo};
+use temps_network::iptables_user::note_failure;
 use temps_network::{overlay_name, NetworkConfig, NetworkManager, NodeAlloc, OverlayNames, Peer};
 use temps_node_dns::{
     DnsPolicySlot, ResolverConfig as DnsResolverConfig, ResolverHandle as DnsResolverHandle,
@@ -2911,9 +2912,13 @@ async fn ensure_worker_resolver_access(bridge: &str, subnet: Ipv4Net, gateway: s
     if !report.changed.is_empty() {
         info!(bridge, subnet = %subnet, gateway = %gateway, backends = ?report.changed, "Allowed container DNS and internal-name calls to this node through the host firewall");
     }
-    let failure = resolver_access_failure(&access, &report.failures_to_log());
-    if failure != *last_failure {
-        match failure.as_ref().map(|(_, reason)| reason) {
+    // Keyed by the access it was for: the same error on a replacement overlay
+    // bridge is reported again, with that bridge's rule.
+    let failure = report
+        .failure_to_log()
+        .map(|reason| (access.clone(), reason));
+    if note_failure(last_failure, failure, !report.failed.is_empty()) {
+        match last_failure.as_ref().map(|(_, reason)| reason) {
             Some(reason) => warn!(
                 bridge,
                 gateway = %gateway,
@@ -2927,26 +2932,7 @@ async fn ensure_worker_resolver_access(bridge: &str, subnet: Ipv4Net, gateway: s
                 info!(bridge, gateway = %gateway, "Host firewall rules for container DNS and the internal proxy are in place again")
             }
         }
-        *last_failure = failure;
     }
-}
-
-/// The failure to remember after a resolver-access reconcile, keyed by the
-/// access it was for. A repeat is logged only when both are unchanged, so the
-/// same error on a replacement overlay bridge is reported again with that
-/// bridge's rule.
-fn resolver_access_failure(
-    access: &temps_network::resolver_access::ResolverAccess,
-    failed: &[(&'static str, String)],
-) -> Option<(temps_network::resolver_access::ResolverAccess, String)> {
-    (!failed.is_empty()).then(|| {
-        let reason = failed
-            .iter()
-            .map(|(backend, reason)| format!("{backend}: {reason}"))
-            .collect::<Vec<_>>()
-            .join("; ");
-        (access.clone(), reason)
-    })
 }
 
 /// Build a [`DnsResolverHeartbeat`] snapshot and publish it to `dns_health`.
@@ -3156,18 +3142,16 @@ mod tests {
             )
             .unwrap()
         };
-        let denied = [("iptables", "Permission denied".to_string())];
-        let first = resolver_access_failure(&on("br-temps0"), &denied);
-        assert_eq!(
-            first.as_ref().map(|(_, reason)| reason.as_str()),
-            Some("iptables: Permission denied")
-        );
+        let denied = |bridge: &str| Some((on(bridge), "iptables: exit status 4".to_string()));
+        let mut last = None;
+        assert!(note_failure(&mut last, denied("br-temps0"), true));
         // Same bridge, same error: unchanged, so it stays quiet.
-        assert_eq!(resolver_access_failure(&on("br-temps0"), &denied), first);
+        assert!(!note_failure(&mut last, denied("br-temps0"), true));
         // Same error on a replacement bridge: a new failure to log.
-        assert_ne!(resolver_access_failure(&on("br-temps1"), &denied), first);
+        assert!(note_failure(&mut last, denied("br-temps1"), true));
         // Success clears it.
-        assert_eq!(resolver_access_failure(&on("br-temps0"), &[]), None);
+        assert!(note_failure(&mut last, None, false));
+        assert_eq!(last, None);
     }
 
     #[test]

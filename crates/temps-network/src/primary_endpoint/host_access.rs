@@ -42,6 +42,7 @@ use ipnet::Ipv4Net;
 use tracing::{debug, info, warn};
 
 use super::{NodeEndpointSlot, PrimaryEndpointError};
+use crate::iptables_user::note_failure;
 use crate::resolver_access::{
     NetnsConnectError, ResolverAccess, ResolverAccessGuard, ResolverAccessOwner,
     ResolverAccessReport,
@@ -300,16 +301,13 @@ impl ReachState {
                  through the host firewall"
             );
         }
-        let failed = report.failures_to_log();
-        let failure = (!failed.is_empty()).then(|| {
-            failed
-                .iter()
-                .map(|(backend, reason)| format!("{backend}: {reason}"))
-                .collect::<Vec<_>>()
-                .join("; ")
-        });
-        if failure != self.firewall_failure {
-            if let Some(reason) = &failure {
+        let failure = report.failure_to_log();
+        if note_failure(
+            &mut self.firewall_failure,
+            failure,
+            !report.failed.is_empty(),
+        ) {
+            if let Some(reason) = &self.firewall_failure {
                 warn!(
                     bridge = access.bridge(),
                     reason = %reason,
@@ -318,7 +316,6 @@ impl ReachState {
                      endpoints"
                 );
             }
-            self.firewall_failure = failure;
         }
     }
 

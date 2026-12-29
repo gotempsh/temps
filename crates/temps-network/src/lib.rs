@@ -34,7 +34,7 @@ pub mod config;
 pub mod diff;
 pub mod docker;
 pub mod error;
-mod iptables_user;
+pub mod iptables_user;
 pub mod manager;
 pub mod mesh;
 pub mod mesh_doctor;
