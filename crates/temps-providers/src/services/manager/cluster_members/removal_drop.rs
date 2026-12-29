@@ -322,14 +322,15 @@ pub(crate) enum MemberContainer {
 /// What is left is a first removal with the monitor unreadable from the
 /// start, of a member on a lost node (any other is not admitted then, see
 /// [`ExternalServiceManager::read_removal_quorum`]). It ends with the
-/// container recorded and nothing deleted, so a dead node can be deleted.
+/// container, if it has one there, recorded and nothing deleted, so a dead node
+/// can be deleted. That its node is lost (`on_lost_node`) has to come from the
+/// node: a container that is `Gone` can have been on any.
 pub(crate) fn removal_not_confirmed(
     dropped: &Result<DroppedFromMonitor, DropFailure>,
-    container: &MemberContainer,
+    on_lost_node: bool,
     monitor_readable: bool,
     retried: bool,
 ) -> Option<String> {
-    let on_lost_node = matches!(container, MemberContainer::Orphaned);
     match dropped {
         Err(failure) if !on_lost_node || monitor_readable || retried => Some(failure.to_string()),
         _ => None,
@@ -349,7 +350,8 @@ pub(crate) struct MemberDrop<'a> {
     service: &'a external_services::Model,
     node_id: Option<i32>,
     container_name: &'a str,
-    container_id: Option<&'a str>,
+    /// The member whose name this goes by, unless it is an `orphan`.
+    member: Option<MemberName<'a>>,
     /// What Docker is asked to stop: the name, or for an `orphan`, whose name
     /// no row holds, the container's ID where it is known. Docker takes either.
     container: &'a str,
@@ -371,7 +373,7 @@ impl<'a> MemberDrop<'a> {
             service,
             node_id: member.node_id,
             container_name: &member.container_name,
-            container_id: MemberName::from(member).container_id,
+            member: Some(member.into()),
             container: &member.container_name,
             legacy_name: format!("node-{}", member.ordinal),
             orphan: None,
@@ -395,7 +397,7 @@ impl<'a> MemberDrop<'a> {
             service,
             node_id: Some(orphan.node_id),
             container_name: &orphan.container_name,
-            container_id: None,
+            member: None,
             container: known_id(orphan.container_id.as_deref()).unwrap_or(&orphan.container_name),
             legacy_name,
             orphan: Some(orphan),
@@ -416,13 +418,7 @@ impl DropSteps for MemberDrop<'_> {
         self.manager.orphans_name_is_free(self.orphan).await?;
         if let Some(orphan) = self.orphan {
             self.manager.orphans_container_is_its_own(orphan).await?;
-        } else {
-            let name = MemberName {
-                service_id: Some(self.service.id),
-                node_id: self.node_id,
-                container_name: self.container_name,
-                container_id: self.container_id,
-            };
+        } else if let Some(name) = self.member {
             if let MemberRemains::NotTheMembers(_) = self.manager.member_remains(name).await? {
                 return Ok(());
             }

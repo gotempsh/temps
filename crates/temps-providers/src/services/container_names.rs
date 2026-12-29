@@ -83,8 +83,8 @@ pub(crate) enum HeldAs {
     ItsContainer,
     /// The name is derived from its own.
     ItsName,
-    /// Derived from its name too, but it was imported: its container has
-    /// another.
+    /// Derived from its name too, but its container has another: it was
+    /// imported, or runs under an older name on a worker.
     ItsNameOnly,
     /// One of its members has the name.
     Member,
@@ -108,7 +108,7 @@ pub(crate) struct ContainerNameHolder {
 
 impl ContainerNameHolder {
     /// Whether a container under the name can be this one's: neither a name
-    /// that is only kept free, nor one an imported service does not use.
+    /// that is only kept free, nor one whose service has another container.
     pub(crate) fn may_have_a_container(&self) -> bool {
         !matches!(self.held_as, HeldAs::ClusterRange | HeldAs::ItsNameOnly)
     }
@@ -122,7 +122,8 @@ struct HolderRow {
     name: String,
     node_id: Option<i32>,
     container_id: Option<String>,
-    /// The encrypted parameters of a `bare_name`, `NULL` for the others.
+    /// The encrypted parameters of a `bare_name` or a `name`, which may name
+    /// the service's container. `NULL` for the others.
     config: Option<String>,
 }
 
@@ -136,17 +137,21 @@ fn recorded_container(encryption: &EncryptionService, config: Option<&str>) -> O
 }
 
 impl HolderRow {
-    /// Whether this is a service on a worker that is only called like the
-    /// container: its own is recorded under another name.
+    /// Whether the service's container is recorded under another name.
     fn has_another_container(&self, encryption: &EncryptionService) -> bool {
-        self.held_as == "bare_name"
-            && recorded_container(encryption, self.config.as_deref())
-                .is_some_and(|name| name != self.container)
+        recorded_container(encryption, self.config.as_deref())
+            .is_some_and(|name| name != self.container)
     }
 
-    fn into_holder(self) -> Result<ContainerNameHolder, DbErr> {
+    /// `None` for a service that is only called like the container.
+    fn into_holder(
+        self,
+        encryption: &EncryptionService,
+    ) -> Result<Option<ContainerNameHolder>, DbErr> {
         let held_as = match self.held_as.as_str() {
+            "bare_name" if self.has_another_container(encryption) => return Ok(None),
             "container" | "bare_name" => HeldAs::ItsContainer,
+            "name" if self.has_another_container(encryption) => HeldAs::ItsNameOnly,
             "name" => HeldAs::ItsName,
             "name_only" => HeldAs::ItsNameOnly,
             "member" => HeldAs::Member,
@@ -169,13 +174,13 @@ impl HolderRow {
                 name: self.name,
             },
         };
-        Ok(ContainerNameHolder {
+        Ok(Some(ContainerNameHolder {
             container: self.container,
             held_as,
             owner,
             node_id: self.node_id,
             container_id: self.container_id.filter(|id| !id.is_empty()),
-        })
+        }))
     }
 }
 
@@ -201,7 +206,8 @@ SELECT w.container, 'bare_name', s.id, s.name, s.node_id, NULL, s.config
    AND s.node_id IS NOT NULL AND s.topology <> 'cluster' AND s.container_name IS NULL
 UNION ALL
 SELECT w.container, CASE WHEN s.container_name IS NULL THEN 'name' ELSE 'name_only' END,
-       s.id, s.name, s.node_id, NULL, NULL
+       s.id, s.name, s.node_id, NULL,
+       CASE WHEN s.container_name IS NULL THEN s.config END
   FROM wanted w JOIN external_services s
     ON s.name = w.service AND s.service_type = w.service_type AND s.topology <> 'cluster'
  WHERE s.id IS DISTINCT FROM $2
@@ -228,8 +234,8 @@ SELECT w.container, 'restore', r.id, r.target_service_name, NULL, NULL, NULL
 ///
 /// A service imported before its container's name had a column of its own keeps
 /// it in its encrypted parameters only, and is not found by it. `encryption`
-/// opens the parameters of a service on a worker that is called like one of
-/// `containers`, and of no other: only they tell whether it runs under that name.
+/// opens the parameters of a service whose name gives it one of `containers`,
+/// and of no other: only they tell whether its container has that name.
 pub(crate) async fn container_name_holders<C: ConnectionTrait>(
     db: &C,
     encryption: &EncryptionService,
@@ -268,8 +274,7 @@ pub(crate) async fn container_name_holders<C: ConnectionTrait>(
     .all(db)
     .await?
     .into_iter()
-    .filter(|row| !row.has_another_container(encryption))
-    .map(HolderRow::into_holder)
+    .filter_map(|row| row.into_holder(encryption).transpose())
     .collect()
 }
 

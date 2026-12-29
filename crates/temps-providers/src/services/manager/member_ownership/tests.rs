@@ -21,7 +21,7 @@ use temps_entities::{
     users,
 };
 
-use super::super::cluster_members::{DroppedFromMonitor, MemberContainer};
+use super::super::cluster_members::{DroppedFromMonitor, HeldRemoval, MemberContainer};
 use super::super::cluster_restore::{RestoreSeed, OUTCOME_UNTOUCHED};
 use super::*;
 use crate::externalsvc::postgres_cluster_walg_restore::StagedClusterBackup;
@@ -200,6 +200,33 @@ impl Installation {
             .exec(self.db())
             .await
             .expect("record the container");
+    }
+
+    /// The encrypted parameters of `service` say its container is `name`.
+    async fn record_container(&self, service: &external_services::Model, name: &str) {
+        let config = self
+            .manager
+            .encrypt_parameters(&HashMap::from([(
+                "container_name".to_string(),
+                json!(name),
+            )]))
+            .expect("encrypt the parameters");
+        external_services::Entity::update_many()
+            .col_expr(external_services::Column::Config, Expr::value(config))
+            .filter(external_services::Column::Id.eq(service.id))
+            .exec(self.db())
+            .await
+            .expect("record the container");
+    }
+
+    /// Node 3, which is offline.
+    async fn lost_node(&self) {
+        let mut node = nodes::ActiveModel::from(test_support::nodes_test_model(3)).reset_all();
+        node.status = Set("offline".to_string());
+        nodes::Entity::insert(node)
+            .exec(self.db())
+            .await
+            .expect("insert the lost node");
     }
 
     /// What Docker was asked to do to `name` and its volume, other than read.
@@ -620,12 +647,7 @@ async fn a_volume_a_deletion_leaves_is_reported() {
         return;
     };
     let standalone = host.service("orders-1", "standalone", "unavailable").await;
-    let mut worker = nodes::ActiveModel::from(test_support::nodes_test_model(3)).reset_all();
-    worker.status = Set("offline".to_string());
-    nodes::Entity::insert(worker)
-        .exec(host.db())
-        .await
-        .expect("insert the lost node");
+    host.lost_node().await;
     host.place(&standalone, 3).await;
     host.container(SHARED, "member-id", "postgres-cluster");
     host.container("postgres-orders-monitor", "monitor-id", "postgres-cluster");
@@ -1030,12 +1052,7 @@ async fn another_services_container_on_a_lost_node_is_not_reported_as_left() {
     let Some(host) = Installation::new("deleting a cluster on a lost node").await else {
         return;
     };
-    let mut worker = nodes::ActiveModel::from(test_support::nodes_test_model(3)).reset_all();
-    worker.status = Set("offline".to_string());
-    nodes::Entity::insert(worker)
-        .exec(host.db())
-        .await
-        .expect("insert the lost node");
+    host.lost_node().await;
     let standalone = host.service("orders-1", "standalone", "running").await;
     let cluster = host.failed_cluster(1).await;
     host.place(&standalone, 3).await;
@@ -1301,19 +1318,7 @@ async fn a_worker_service_has_its_bare_name_only_if_no_other_is_recorded() {
         (format!("postgres-{SHARED}"), &bare[..0]),
         (SHARED.to_string(), &bare[..]),
     ] {
-        let config = host
-            .manager
-            .encrypt_parameters(&HashMap::from([(
-                "container_name".to_string(),
-                json!(recorded),
-            )]))
-            .expect("encrypt the parameters");
-        external_services::Entity::update_many()
-            .col_expr(external_services::Column::Config, Expr::value(config))
-            .filter(external_services::Column::Id.eq(service.id))
-            .exec(host.db())
-            .await
-            .expect("record the container");
+        host.record_container(&service, &recorded).await;
         assert_eq!(holders().await, expected, "{recorded}");
     }
 }
@@ -1549,5 +1554,144 @@ async fn two_requests_at_once_do_not_both_take_a_container_name() {
         [Ok(()), Err(refused)] => assert_taken(refused, "orders", "orders-1"),
         [Err(refused), Ok(())] => assert_taken(refused, "orders-1", "orders"),
         _ => panic!("exactly one of them gets the name: {outcomes:?}"),
+    }
+}
+
+/// A service whose container is recorded under another name keeps the one that
+/// goes with its own from new services, but has no container there: a cluster
+/// member that has the name can be removed.
+#[tokio::test]
+async fn a_service_recorded_under_another_name_has_no_container_under_its_derived_one() {
+    let Some(host) = Installation::new("a derived name that is not used").await else {
+        return;
+    };
+    let worker = host.worker(agent).await;
+    let standalone = host.service("orders-1", "standalone", "running").await;
+    let cluster = host.failed_cluster(1).await;
+    let holder = || async {
+        let encryption = &host.manager.encryption_service;
+        let wanted = [SHARED.to_string()];
+        let mut holders =
+            container_name_holders(host.db(), encryption, &wanted, Some(cluster.id), None)
+                .await
+                .expect("who has the name");
+        assert_eq!(holders.len(), 1, "{holders:?}");
+        holders.remove(0).held_as
+    };
+    assert_eq!(holder().await, HeldAs::ItsName);
+    host.record_container(&standalone, SHARED).await;
+    assert_eq!(holder().await, HeldAs::ItsName);
+    // Imported here, before that had a column of its own.
+    host.record_container(&standalone, "legacy-db").await;
+    assert_eq!(holder().await, HeldAs::ItsNameOnly);
+    // On a worker, from before containers there had the engine's name.
+    host.record_container(&standalone, "orders-1").await;
+    host.place(&standalone, 3).await;
+    assert_eq!(holder().await, HeldAs::ItsNameOnly);
+
+    host.place(&cluster, 3).await;
+    host.know_container(SHARED, "member-id").await;
+    host.manager
+        .delete_service(cluster.id)
+        .await
+        .expect("the member's container is only its own");
+    let by_id = format!("/agent/services/{SHARED}/containers/member-id");
+    assert!(worker.asked().contains(&by_id), "{:?}", worker.asked());
+}
+
+/// A Retry that was refused may have removed a member's container and not its
+/// volume. If another service has the name by the time the cluster is deleted,
+/// the volume is left, and named.
+#[tokio::test]
+async fn a_volume_without_its_container_is_reported_too() {
+    let Some(host) = Installation::new("a volume whose container is gone").await else {
+        return;
+    };
+    host.service("orders-1", "standalone", "running").await;
+    host.container(SHARED, "standalone-id", "postgres");
+    let cluster = host.failed_cluster(1).await;
+    host.know_container(SHARED, GONE_CONTAINER_ID).await;
+
+    let deletion = host
+        .manager
+        .delete_service(cluster.id)
+        .await
+        .expect("the cluster can be deleted");
+
+    assert_eq!(host.changes_to(SHARED), Vec::<String>::new());
+    assert_eq!(
+        deletion.kept_volumes,
+        [KeptVolume {
+            volume_name: format!("{SHARED}_data"),
+            node_id: None,
+        }]
+    );
+}
+
+/// A member on a lost node can be removed while the monitor does not answer
+/// either. That another service has its name there changes nothing: there is only
+/// nothing to record. On a node that is not lost the member stays.
+#[tokio::test]
+async fn a_member_leaves_a_lost_node_where_another_service_has_its_name() {
+    let Some(host) = Installation::new("removing a member of a lost node").await else {
+        return;
+    };
+    host.lost_node().await;
+    let standalone = host.service("orders-1", "standalone", "running").await;
+    host.place(&standalone, 3).await;
+    let volume = KeptVolume {
+        volume_name: format!("{SHARED}_data"),
+        node_id: Some(3),
+    };
+    for (node_id, container_id, left) in [
+        (Some(3), None, Some(None)),
+        (Some(3), Some(GONE_CONTAINER_ID), Some(Some(volume))),
+        (None, None, None),
+    ] {
+        let cluster = host.failed_cluster(1).await;
+        let mut member = host.members_of(cluster.id).await[1]
+            .clone()
+            .into_active_model();
+        member.node_id = Set(node_id);
+        member.container_id = Set(container_id.map(str::to_string));
+        let member = member.update(host.db()).await.expect("place the member");
+        let held = HeldRemoval {
+            standing: None,
+            monitor_readable: Some(false),
+            already_admitted: false,
+            status_before: member.status.clone(),
+            marked_at: chrono::Utc::now(),
+        };
+
+        let removed = host
+            .manager
+            .carry_out_removal(&cluster, &member, &held, node_id.is_some(), false)
+            .await;
+
+        let rows = host.members_of(cluster.id).await.len();
+        match left {
+            Some(kept_volume) => {
+                let removal = removed.expect("the member is removed");
+                assert_eq!(removal.kept_volume, kept_volume);
+                assert_eq!(removal.orphaned_container, None);
+                assert_eq!(rows, 1);
+            }
+            None => {
+                let kept = removed.expect_err("it may still run");
+                assert!(
+                    matches!(
+                        kept,
+                        ExternalServiceError::ClusterMemberRemovalIncomplete { .. }
+                    ),
+                    "{kept:?}"
+                );
+                assert_eq!(rows, 2);
+            }
+        }
+        assert_eq!(host.changes_to(SHARED), Vec::<String>::new());
+        external_services::Entity::delete_by_id(cluster.id)
+            .exec(host.db())
+            .await
+            .expect("make room for the next one");
     }
 }

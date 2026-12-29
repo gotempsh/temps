@@ -424,30 +424,26 @@ fn only_a_missing_node_reads_as_absent() {
 #[test]
 fn a_removal_keeps_the_member_until_its_drop_is_confirmed() {
     let not_dropped = || Err(unanswered());
-    let kept = MemberContainer::Kept("still there".to_string());
-    let (orphaned, no_daemon) = (MemberContainer::Orphaned, MemberContainer::NoLocalDaemon);
-    for (container, readable, retried) in [
-        (&kept, true, false),
-        (&kept, false, false),
-        (&kept, false, true),
-        (&orphaned, true, false),
-        (&orphaned, false, true),
-        (&no_daemon, true, false),
-        (&no_daemon, false, false),
-        (&no_daemon, false, true),
+    let (lost, reachable) = (true, false);
+    for (node, readable, retried) in [
+        (reachable, true, false),
+        (reachable, false, false),
+        (reachable, false, true),
+        (lost, true, false),
+        (lost, false, true),
     ] {
         assert!(
-            removal_not_confirmed(&not_dropped(), container, readable, retried)
+            removal_not_confirmed(&not_dropped(), node, readable, retried)
                 .is_some_and(|reason| reason.contains("timed out")),
-            "{container:?} {readable} {retried}"
+            "{node} {readable} {retried}"
         );
     }
     assert_eq!(
-        removal_not_confirmed(&not_dropped(), &orphaned, false, false),
+        removal_not_confirmed(&not_dropped(), lost, false, false),
         None
     );
     let dropped = Ok(DroppedFromMonitor(()));
-    assert_eq!(removal_not_confirmed(&dropped, &kept, true, true), None);
+    assert_eq!(removal_not_confirmed(&dropped, reachable, true, true), None);
 }
 
 /// The worker that runs both the monitor and member 8 of cluster 7.

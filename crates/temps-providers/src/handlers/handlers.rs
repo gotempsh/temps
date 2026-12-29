@@ -2135,6 +2135,7 @@ async fn delete_and_reconcile(
         app_state.application_network_reconciler.as_ref(),
         id,
         &unlinked_projects,
+        &deletion.kept_volumes,
     )
     .await?;
 
@@ -2144,11 +2145,13 @@ async fn delete_and_reconcile(
 /// Reconcile the application network of every project service `service_id`
 /// was unlinked from, attempting each one. Each project fails closed on its
 /// own (its workspaces are stopped when revocation cannot be confirmed); the
-/// error names every project whose reconciliation failed.
+/// error names every project whose reconciliation failed, and the volumes the
+/// deletion `kept`: the answer that would list them is not sent then.
 async fn reconcile_unlinked_projects(
     reconciler: Option<&Arc<dyn temps_core::ApplicationDataNetworkReconciler>>,
     service_id: i32,
     unlinked_projects: &[i32],
+    kept: &[crate::services::KeptVolume],
 ) -> Result<(), Problem> {
     let mut failures = Vec::new();
     for project_id in unlinked_projects {
@@ -2159,13 +2162,19 @@ async fn reconcile_unlinked_projects(
     if failures.is_empty() {
         return Ok(());
     }
-    Err(internal_server_error()
-        .detail(format!(
-            "Service {service_id} was deleted and unlinked from projects {unlinked_projects:?}, but network revocation could not be confirmed for {}, so their application workspaces were stopped: {}",
-            if failures.len() == 1 { "one project" } else { "several projects" },
-            failures.join("; ")
-        ))
-        .build())
+    let mut detail = format!(
+        "Service {service_id} was deleted and unlinked from projects {unlinked_projects:?}, but network revocation could not be confirmed for {}, so their application workspaces were stopped: {}",
+        if failures.len() == 1 { "one project" } else { "several projects" },
+        failures.join("; ")
+    );
+    if !kept.is_empty() {
+        let kept: Vec<String> = kept.iter().map(ToString::to_string).collect();
+        detail.push_str(&format!(
+            ". Data volumes were left in place because another service may use them: {}",
+            kept.join("; ")
+        ));
+    }
+    Err(internal_server_error().detail(detail).build())
 }
 
 /// Check service health
@@ -2828,10 +2837,10 @@ async fn start_service(
     request_body = RetryClusterRequest,
     responses(
         (status = 200, description = "Cluster retry initiated", body = ExternalServiceInfo),
-        (status = 400, description = "Service is not a failed cluster, the members cannot be placed as requested (an unknown node, for example), or a member's data volume may be another service's; nothing was removed"),
+        (status = 400, description = "Service is not a failed cluster, the members cannot be placed as requested (an unknown node, for example), a member's data volume may be another service's, or something the failed attempt left could not be cleared. `detail` says what to do before the next Retry; in the last case other members' containers may already have been removed"),
         (status = 403, description = "Insufficient permissions or deployment-token caller"),
         (status = 404, description = "Service not found"),
-        (status = 409, description = "Another service has the container name of the monitor on its node, or another action on the cluster is in progress; nothing was removed"),
+        (status = 409, description = "Another service has the container name of the monitor on its node, too few member numbers are free, or another action on the cluster is in progress"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -4792,6 +4801,23 @@ mod tests {
         }
     }
 
+    /// The clean-up before the rebuild can end halfway, and a refusal then looks
+    /// like one from before it.
+    #[test]
+    fn a_refused_retry_does_not_promise_that_nothing_was_removed() {
+        let spec = serde_json::to_value(<ExternalServiceApiDoc as OpenApi>::openapi())
+            .expect("the API document serializes");
+        let answers = &spec["paths"]["/external-services/{id}/retry"]["post"]["responses"];
+        for status in ["400", "409"] {
+            let text = answers[status]["description"].as_str().unwrap_or_default();
+            assert!(!text.is_empty(), "{status}");
+            assert!(!text.contains("nothing was"), "{status}: {text}");
+        }
+        assert!(answers["400"]["description"]
+            .as_str()
+            .is_some_and(|text| text.contains("may already have been removed")));
+    }
+
     /// A volume nothing in Temps knows of any more is named in the answer to
     /// the request that left it.
     #[tokio::test]
@@ -4953,7 +4979,11 @@ mod tests {
         });
         let reconciler: Arc<dyn temps_core::ApplicationDataNetworkReconciler> = recorder.clone();
 
-        let problem = super::reconcile_unlinked_projects(Some(&reconciler), 7, &[99, 100])
+        let kept = [crate::services::KeptVolume {
+            volume_name: "postgres-orders-1_data".to_string(),
+            node_id: Some(3),
+        }];
+        let problem = super::reconcile_unlinked_projects(Some(&reconciler), 7, &[99, 100], &kept)
             .await
             .expect_err("a failed reconciliation is reported");
 
@@ -4966,6 +4996,11 @@ mod tests {
         let detail = problem.body["detail"].as_str().unwrap_or_default();
         assert!(
             detail.contains("project 99") && detail.contains("project 100"),
+            "{detail}"
+        );
+        // The service is gone: nothing else will name what it left.
+        assert!(
+            detail.contains("'postgres-orders-1_data' on node 3"),
             "{detail}"
         );
     }

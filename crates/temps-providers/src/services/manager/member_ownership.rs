@@ -58,18 +58,13 @@ pub(super) enum MemberRemains {
 }
 
 impl MemberRemains {
-    /// The volume of `member` that a removal of these remains leaves. A member
-    /// that had a container had a volume too, also if the container is gone.
+    /// The volume of `member` that a removal of these remains leaves.
     pub(super) fn kept_volume(&self, member: MemberName<'_>) -> Option<KeptVolume> {
-        let kept = match self {
-            Self::ContainerAndVolume => false,
-            Self::ContainerOnly(_) => true,
-            Self::NotTheMembers(_) => member.container_id.is_some(),
-        };
-        kept.then(|| KeptVolume {
-            volume_name: format!("{}_data", member.container_name),
-            node_id: member.node_id,
-        })
+        match self {
+            Self::ContainerAndVolume => None,
+            Self::ContainerOnly(_) => Some(member.volume()),
+            Self::NotTheMembers(_) => member.volume_without_container(),
+        }
     }
 }
 
@@ -151,18 +146,37 @@ pub(super) struct MemberName<'a> {
     pub service_id: Option<i32>,
     pub node_id: Option<i32>,
     pub container_name: &'a str,
+    /// Docker's ID of its container, unless that is known to be gone.
     pub container_id: Option<&'a str>,
+    /// Whether it ever had a container, and with it a volume.
+    had_container: bool,
 }
 
 impl<'a> From<&'a service_members::Model> for MemberName<'a> {
     fn from(member: &'a service_members::Model) -> Self {
+        let recorded = known(member.container_id.as_deref());
         Self {
             service_id: Some(member.service_id),
             node_id: member.node_id,
             container_name: &member.container_name,
-            container_id: known(member.container_id.as_deref())
-                .filter(|id| *id != GONE_CONTAINER_ID),
+            container_id: recorded.filter(|id| *id != GONE_CONTAINER_ID),
+            had_container: recorded.is_some(),
         }
+    }
+}
+
+impl MemberName<'_> {
+    fn volume(&self) -> KeptVolume {
+        KeptVolume {
+            volume_name: format!("{}_data", self.container_name),
+            node_id: self.node_id,
+        }
+    }
+
+    /// The volume that may be left of a member whose name is another service's
+    /// and whose container, if it had one, is gone.
+    pub(super) fn volume_without_container(&self) -> Option<KeptVolume> {
+        self.had_container.then(|| self.volume())
     }
 }
 

@@ -11,7 +11,7 @@ use super::cluster_provisioning::{
 };
 use super::lost_members::MemberStanding;
 use super::member_container::RemovedContainer;
-use super::member_ownership::{planned_containers, refuse_taken_names};
+use super::member_ownership::{planned_containers, refuse_taken_names, MemberName};
 use crate::externalsvc::postgres_switchover::state_accepts_writes;
 use crate::externalsvc::{
     postgres_cluster::PostgresClusterService, ClusterMemberSpec, ServiceConfig, ServiceType,
@@ -2296,11 +2296,24 @@ impl ExternalServiceManager {
                 confirm_failed_drop(&steps, force, failure).await
             }
         };
+        let on_lost_node = lost_node.is_some();
+        let volume_left = |container: &MemberContainer| ClusterMemberRemoval {
+            kept_volume: match container {
+                MemberContainer::VolumeLeft(volume) => Some(volume.clone()),
+                _ => None,
+            },
+            ..Default::default()
+        };
         let (mut removal, container) = match (&dropped, lost_node) {
             (_, Some(lost)) => {
                 match self.others_name_on_same_node(member.into()).await {
                     // It has none there to come back for.
-                    Ok(Some(_)) => (ClusterMemberRemoval::default(), MemberContainer::Gone),
+                    Ok(Some(_)) => {
+                        let container = MemberName::from(member)
+                            .volume_without_container()
+                            .map_or(MemberContainer::Gone, MemberContainer::VolumeLeft);
+                        (volume_left(&container), container)
+                    }
                     Ok(None) => self.leave_container_on_lost_node(member, lost),
                     Err(error) => (
                         ClusterMemberRemoval::default(),
@@ -2310,15 +2323,7 @@ impl ExternalServiceManager {
             }
             (Ok(dropped), None) => {
                 let container = self.remove_member_container(member, dropped).await;
-                let kept_volume = match &container {
-                    MemberContainer::VolumeLeft(volume) => Some(volume.clone()),
-                    _ => None,
-                };
-                let removal = ClusterMemberRemoval {
-                    kept_volume,
-                    ..Default::default()
-                };
-                (removal, container)
+                (volume_left(&container), container)
             }
             (Err(_), None) if member.node_id.is_none() && self.docker.get().is_none() => (
                 ClusterMemberRemoval::default(),
@@ -2342,7 +2347,7 @@ impl ExternalServiceManager {
         // either marked it.
         if let Some(reason) = removal_not_confirmed(
             &dropped,
-            &container,
+            on_lost_node,
             monitor_readable,
             held.already_admitted,
         ) {
