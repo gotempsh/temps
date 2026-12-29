@@ -125,6 +125,7 @@ export interface InjectedTokenState {
   is_active: boolean
   environment_id?: number | null
   expires_at?: string | null
+  unreadable?: boolean
 }
 
 /** Whether the token's expiry has passed (a revoked token's has). */
@@ -167,6 +168,9 @@ export function injectedTokenNote(
   }
   if (!token.is_active) {
     return 'Temps injects no TEMPS_API_TOKEN into deploys while this is inactive'
+  }
+  if (token.unreadable) {
+    return 'Stored with another encryption key: deploys get no TEMPS_API_TOKEN until one of them replaces it'
   }
   return 'Injected into deploys as TEMPS_API_TOKEN'
 }
@@ -215,8 +219,17 @@ export function deploymentTokenDeleteConsequences(
 export function injectedTokenTitle(
   token: InjectedTokenState,
   tokens: readonly InjectedTokenState[] = [],
-  listComplete = true
+  listComplete = true,
+  now: number = Date.now()
 ): string {
+  // The token may have expired since the list was read.
+  if (
+    token.unreadable &&
+    token.is_active &&
+    !deploymentTokenExpired(token, now)
+  ) {
+    return 'The token still works for running deployments. Once the encryption key of this installation is settled, the next deploy that would inject it replaces it. Until then such deploys get no TEMPS_API_TOKEN from Temps.'
+  }
   const fallback = hasProjectWideFallback(token, tokens, listComplete)
   const afterDelete =
     fallback === null
@@ -236,6 +249,27 @@ export function canToggleActive(
   now: number = Date.now()
 ): boolean {
   return token.is_active || !deploymentTokenExpired(token, now)
+}
+
+/**
+ * What to say after a token was activated or deactivated. `shownAsInjected`
+ * says whether the page still showed it as the token deploys inject: a deploy
+ * may have replaced it since, and later deploys then inject the new one, which
+ * this change did not touch.
+ */
+export function activeChangeNotice(
+  token: Pick<InjectedTokenState, 'auto_injected' | 'is_active'>,
+  shownAsInjected: boolean
+): { level: 'success' | 'warning'; message: string } {
+  const message = token.is_active
+    ? 'Deployment token activated'
+    : 'Deployment token deactivated'
+  return shownAsInjected && !token.auto_injected
+    ? {
+        level: 'warning',
+        message: `${message}. A deploy had already replaced it: later deploys inject the new token, which this did not change.`,
+      }
+    : { level: 'success', message }
 }
 
 /** The tooltip of a token's Activate / Deactivate button. */

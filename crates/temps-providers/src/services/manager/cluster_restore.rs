@@ -11,7 +11,7 @@
 //! | `validate` | single-host cluster, members on record, local Docker | the cluster, untouched |
 //! | `stage` | fetch the backup into a scratch volume, recover and promote it there (`postgres_cluster_walg_restore`) | the cluster, untouched; the scratch volume is removed |
 //! | `begin writes` | the restore run's last chance to cancel | the cluster, untouched |
-//! | `teardown` | under the service's row lock, refuse if the members changed since `validate`, mark the service `creating`; then remove every member's container, data volume and DNS records | before any removal: the cluster, untouched; after: the service, marked `failed` |
+//! | `teardown` | under the service's row lock, refuse if the members changed since `validate` or one is being removed, mark the service `creating`; then remove every member's container, data volume and DNS records | before any removal: the cluster, untouched; after: the service, marked `failed` |
 //! | `seed` | copy the staged data into the volume of the first data member | the service, marked `failed` |
 //! | `rebuild` / `elect restored primary` | monitor first, then the seeded member, which must be reported primary with the staged system identifier before any other data member is created | the service, marked `failed` |
 //! | `verify` | every other data member cloned the seeded primary and is reported a healthy `secondary`, and the primary is still the seeded member, with the staged system identifier | the service, marked `failed` |
@@ -28,6 +28,7 @@
 use std::time::Duration;
 
 use super::cluster_backup::{cluster_fetch_target, walg_env_entries};
+use super::cluster_members::{removal_may_still_run, MEMBER_REMOVAL_SETTLED_AFTER};
 use super::cluster_superuser::SuperuserGate;
 use crate::externalsvc::postgres_cluster_walg_restore::{
     self as node, ClusterRestoreStage, StageFetch, StagedClusterBackup,
@@ -640,7 +641,7 @@ impl ExternalServiceManager {
         // record until its rebuild ends: a restore admitted while it runs
         // must not replace the members it is recreating. Dropping `txn`
         // rolls it back.
-        if self.cluster_retries.is_retrying(service.id) {
+        if self.cluster_work.is_retrying(service.id) {
             return Err(format!(
                 "a Retry is rebuilding cluster '{}'; nothing was removed. Run the restore again \
                  once the Retry has finished",
@@ -656,6 +657,20 @@ impl ExternalServiceManager {
         if let Some(reason) = members_changed_since_staging(staged, &current) {
             // Dropping `txn` rolls it back.
             return Err(reason);
+        }
+        // A removal marks its member under this same lock and then deletes by
+        // container name, which the rebuilt cluster takes again. It runs in the
+        // server, this restore perhaps in the CLI, so the mark's age says
+        // whether it can still act. One admitted later finds `creating`.
+        let now = Utc::now();
+        if let Some(removing) = current.iter().find(|m| removal_may_still_run(m, now)) {
+            return Err(format!(
+                "member '{}' is being removed; nothing was removed by this restore. Run it again \
+                 once the removal has ended, or, if the removal failed, {} minutes after it was \
+                 last tried",
+                removing.container_name,
+                MEMBER_REMOVAL_SETTLED_AFTER.num_minutes()
+            ));
         }
         let mut update: external_services::ActiveModel = locked.into();
         update.status = Set("creating".to_string());
@@ -1432,7 +1447,7 @@ mod tests {
         );
         let manager = mock_service_manager_with_db(db.clone());
         let retry = super::super::cluster_lifecycle::ClusterRetryClaim::try_new(
-            &manager.cluster_retries,
+            &manager.cluster_work,
             cluster_service().id,
         )
         .expect("no Retry is recorded yet");
@@ -1444,7 +1459,7 @@ mod tests {
         assert!(reason.contains("nothing was removed"), "{reason}");
 
         drop(retry);
-        assert!(!manager.cluster_retries.is_retrying(cluster_service().id));
+        assert!(!manager.cluster_work.is_retrying(cluster_service().id));
         manager
             .claim_cluster_for_teardown(&cluster_service(), &staged_members())
             .await
@@ -1461,6 +1476,50 @@ mod tests {
             !refused_sql.iter().any(|s| s.starts_with("UPDATE")),
             "nothing is written: {refused_sql:?}"
         );
+    }
+
+    /// A removal deletes its member by container name, which the rebuilt
+    /// cluster takes again. While one may still run, in the server or not, the
+    /// teardown is refused under the row lock with nothing written. A mark
+    /// older than any removal lasts is one that stopped part way: that member
+    /// is replaced with the others.
+    #[tokio::test]
+    async fn the_teardown_claim_waits_for_a_member_removal_to_end() {
+        let claim_with_mark_of_age = |age: chrono::Duration| async move {
+            let mut members = staged_members();
+            members[2].status = crate::services::MEMBER_REMOVING_STATUS.to_string();
+            members[2].updated_at = Utc::now() - age;
+            let mut creating = cluster_service();
+            creating.status = "creating".to_string();
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([vec![cluster_service()]])
+                    .append_query_results([members])
+                    .append_query_results([vec![creating]])
+                    .into_connection(),
+            );
+            let manager = mock_service_manager_with_db(db.clone());
+            let claimed = manager
+                .claim_cluster_for_teardown(&cluster_service(), &staged_members())
+                .await;
+            drop(manager);
+            (claimed, statements(&transaction_log(db)))
+        };
+
+        let (refused, sql) = claim_with_mark_of_age(chrono::Duration::seconds(90)).await;
+        let reason = refused.expect_err("a removal may still run");
+        assert!(
+            reason.contains("'postgres-ha-2' is being removed"),
+            "{reason}"
+        );
+        assert!(sql.iter().any(|s| s.contains("FOR UPDATE")), "{sql:?}");
+        assert!(
+            !sql.iter().any(|s| s.starts_with("UPDATE")),
+            "nothing is written: {sql:?}"
+        );
+
+        let (claimed, _) = claim_with_mark_of_age(MEMBER_REMOVAL_SETTLED_AFTER).await;
+        claimed.expect("a removal that stopped part way does not block the restore");
     }
 
     /// An unchanged member list: the service is marked `creating` in the

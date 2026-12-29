@@ -43,6 +43,14 @@ impl From<crate::services::services::DeploymentError> for Problem {
                     .with_detail(reason)
             }
             DeploymentError::SourceRefused(refusal) => refusal.into(),
+            // As for a source that is refused before anything is created: the
+            // same request gets the same answer until the image or the rule
+            // changes.
+            DeploymentError::ImageRefused { .. } => {
+                problemdetails::new(StatusCode::UNPROCESSABLE_ENTITY)
+                    .with_title("Image Not Accepted")
+                    .with_detail(err.to_string())
+            }
             DeploymentError::InvalidInput(msg) => problemdetails::new(StatusCode::BAD_REQUEST)
                 .with_title("Invalid Input")
                 .with_detail(msg),

@@ -125,6 +125,18 @@ class ChangelogTemplateTests(unittest.TestCase):
 
         self.assertEqual(self.entries(), ["- **api:** Drop the legacy route [**BREAKING**]"])
 
+    def test_the_vault_entry_says_the_local_key_is_still_required(self) -> None:
+        self.commit("feat(core): keep the key that protects secrets in HashiCorp Vault (#2717)")
+
+        self.assertEqual(
+            self.entries(),
+            [
+                "- **core:** Let a key in HashiCorp Vault also protect a new installation's data keys "
+                "(`encryption_key` and its backup are still required) "
+                "([#2717](https://github.com/gotempsh/temps/issues/2717))"
+            ],
+        )
+
     def test_same_text_in_different_scopes_is_listed_per_scope(self) -> None:
         self.commit("fix(web): handle an empty list")
         self.commit("fix(cli): handle an empty list")

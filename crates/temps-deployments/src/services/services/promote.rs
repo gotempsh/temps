@@ -251,6 +251,7 @@ impl DeploymentService {
 
         let admitted = match super::job_processor::JobProcessorService::try_admit_deployment(
             self.db.as_ref(),
+            self.audit_logger.get().map(|logger| logger.as_ref()),
             promoted_id,
         )
         .await
@@ -464,6 +465,12 @@ impl DeploymentService {
                 let mut resolved = resolver
                     .resolve(&project, &target_env, &promoted_deployment)
                     .await?;
+                crate::services::env_resolver::log_notices(
+                    &self.log_service,
+                    &deploy_log_id,
+                    resolved.token_notice,
+                )
+                .await;
                 crate::services::env_resolver::apply_deployment_owned_variables(
                     &mut resolved.values,
                     project.preset,
@@ -590,9 +597,15 @@ impl DeploymentService {
                         );
                     }
 
-                    return Err(DeploymentError::Other(format!(
-                        "Failed to deploy image during promotion: {failure_message}"
-                    )));
+                    return Err(match e {
+                        crate::workflow::WorkflowError::ImageRefused { reason } => DeploymentError::ImageRefused {
+                            deployment_id: promoted_id,
+                            reason,
+                        },
+                        _ => DeploymentError::Other(format!(
+                            "Failed to deploy image during promotion: {failure_message}"
+                        )),
+                    });
                 }
             }
 
@@ -684,7 +697,7 @@ impl DeploymentService {
         .await;
         if let Err(error) = execution_result {
             return Err(self
-                .fail_reuse_deployment(promoted_id, "Promotion artifact reuse failed", error)
+                .end_failed_reuse(promoted_id, "Promotion artifact reuse failed", error)
                 .await);
         }
 

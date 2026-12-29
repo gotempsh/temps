@@ -60,8 +60,15 @@ pub trait CertificateRepository: Send + Sync {
         days: i32,
     ) -> Result<Vec<Certificate>, RepositoryError>;
 
-    /// Bounded keyset page for the renewal scheduler. Production implementations
-    /// must page in the database; the default supports in-memory repositories.
+    /// Whether private keys that do not open may yet become replaceable, because
+    /// this server's encryption key is not on record.
+    async fn waits_for_key(&self) -> Result<bool, RepositoryError> {
+        Ok(false)
+    }
+
+    /// Bounded keyset page for the renewal scheduler: what expires within `days`,
+    /// and what has lost its private key. Production implementations must page in
+    /// the database; the default supports in-memory repositories.
     async fn expiring_certificate_page(
         &self,
         days: i32,
@@ -215,6 +222,53 @@ impl DefaultCertificateRepository {
 }
 
 impl DefaultCertificateRepository {
+    /// What the renewal scheduler gets of `rows`. A private key that does not
+    /// open keeps no other certificate from being renewed. When no other
+    /// encryption key opens it either ([`temps_config::replaceable_values`]), the
+    /// certificate is passed on without it, to be replaced. Until then it stays as
+    /// it is for the key that does open it.
+    async fn to_renew(
+        &self,
+        rows: Vec<temps_entities::domains::Model>,
+    ) -> Result<Vec<Certificate>, RepositoryError> {
+        let mut replaceable = None;
+        let mut certs = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mut cert = Certificate::from(row);
+            match self.decrypt_certificate(cert.clone()) {
+                Ok(opened) => certs.push(opened),
+                Err(error) => {
+                    let replaceable = match &replaceable {
+                        Some(replaceable) => replaceable,
+                        None => replaceable.insert(
+                            temps_config::replaceable_values(
+                                self.db.as_ref(),
+                                &self.encryption_service,
+                                "domains",
+                                "private_key",
+                            )
+                            .await?,
+                        ),
+                    };
+                    let renewing = replaceable.allows(&cert.private_key_pem);
+                    tracing::error!(
+                        domain = %cert.domain,
+                        domain_id = cert.id,
+                        renewing,
+                        %error,
+                        "The private key of this certificate does not open with this server's \
+                         encryption key"
+                    );
+                    if renewing {
+                        cert.private_key_pem.clear();
+                        certs.push(cert);
+                    }
+                }
+            }
+        }
+        Ok(certs)
+    }
+
     /// `cert` as its live row stores it, with the columns saving it over an
     /// existing row changes.
     fn certificate_row(
@@ -249,14 +303,21 @@ impl DefaultCertificateRepository {
         }
 
         // Encrypt the private key before saving
-        let encrypted_private_key = if !cert.private_key_pem.is_empty() {
+        let encrypting = |error: temps_core::EncryptionError| {
+            RepositoryError::Internal(format!("Failed to encrypt private key: {error}"))
+        };
+        let encrypted_private_key = if cert.private_key_pem.is_empty() {
+            String::new()
+        } else if cert.verification_method == "manual" {
+            // Somebody brought it, so Temps cannot get another one.
             self.encryption_service
                 .encrypt_string(&cert.private_key_pem)
-                .map_err(|e| {
-                    RepositoryError::Internal(format!("Failed to encrypt private key: {}", e))
-                })?
+                .map_err(encrypting)?
         } else {
-            String::new()
+            self.encryption_service
+                .made_by_temps()
+                .encrypt_string(&cert.private_key_pem)
+                .map_err(encrypting)?
         };
 
         // Create a modified certificate with encrypted key
@@ -665,12 +726,7 @@ impl CertificateRepository for DefaultCertificateRepository {
             .all(self.db.as_ref())
             .await?;
 
-        // Decrypt all certificates
-        let certs: Vec<Certificate> = results.into_iter().map(Into::into).collect();
-        certs
-            .into_iter()
-            .map(|cert| self.decrypt_certificate(cert))
-            .collect()
+        self.to_renew(results).await
     }
 
     async fn expiring_certificate_page(
@@ -679,21 +735,36 @@ impl CertificateRepository for DefaultCertificateRepository {
         after_id: i32,
     ) -> Result<Vec<Certificate>, RepositoryError> {
         use temps_entities::domains;
-        // Live rows only: a superseded duplicate is never renewed.
-        let results = domains::Entity::find()
-            .filter(domains::live())
-            .filter(domains::Column::Id.gt(after_id))
-            .filter(
-                domains::Column::ExpirationTime.lte(Utc::now() + Duration::days(i64::from(days))),
-            )
-            .order_by_asc(domains::Column::Id)
-            .limit(100)
-            .all(self.db.as_ref())
-            .await?;
-        results
-            .into_iter()
-            .map(|row| self.decrypt_certificate(row.into()))
-            .collect()
+        let soon = Utc::now() + Duration::days(i64::from(days));
+        let mut after_id = after_id;
+        loop {
+            // Live rows only: a superseded duplicate is never renewed. All of them,
+            // because only opening one shows that its private key is lost.
+            let rows = domains::Entity::find()
+                .filter(domains::live())
+                .filter(domains::Column::Id.gt(after_id))
+                .filter(domains::Column::ExpirationTime.is_not_null())
+                .order_by_asc(domains::Column::Id)
+                .limit(100)
+                .all(self.db.as_ref())
+                .await?;
+            let Some(last) = rows.last() else {
+                return Ok(Vec::new());
+            };
+            after_id = last.id;
+            let mut certs = self.to_renew(rows).await?;
+            certs.retain(|cert| cert.expiration_time <= soon || cert.has_lost_its_key());
+            // An empty page would end the caller's walk.
+            if !certs.is_empty() {
+                return Ok(certs);
+            }
+        }
+    }
+
+    async fn waits_for_key(&self) -> Result<bool, RepositoryError> {
+        let recorded =
+            temps_config::installation_key_is_recorded(self.db.as_ref(), &self.encryption_service);
+        Ok(!recorded.await?)
     }
 
     async fn save_dns_challenge(&self, data: DnsChallengeData) -> Result<(), RepositoryError> {
@@ -1121,6 +1192,7 @@ pub mod test_utils {
         challenges: Arc<RwLock<HashMap<String, DnsChallengeData>>>,
         http_challenges: Arc<RwLock<HashMap<String, HttpChallengeData>>>,
         accounts: Arc<RwLock<HashMap<String, AcmeAccount>>>,
+        pub waits_for_key: std::sync::atomic::AtomicBool,
     }
 
     impl Default for MockCertificateRepository {
@@ -1136,12 +1208,17 @@ pub mod test_utils {
                 challenges: Arc::new(RwLock::new(HashMap::new())),
                 http_challenges: Arc::new(RwLock::new(HashMap::new())),
                 accounts: Arc::new(RwLock::new(HashMap::new())),
+                waits_for_key: Default::default(),
             }
         }
     }
 
     #[async_trait]
     impl CertificateRepository for MockCertificateRepository {
+        async fn waits_for_key(&self) -> Result<bool, RepositoryError> {
+            Ok(self.waits_for_key.load(std::sync::atomic::Ordering::SeqCst))
+        }
+
         async fn find_certificate_by_id(
             &self,
             id: i32,
@@ -1223,7 +1300,7 @@ pub mod test_utils {
             let certs = self.certificates.read().await;
             Ok(certs
                 .values()
-                .filter(|c| c.days_until_expiry() <= days as i64)
+                .filter(|c| c.days_until_expiry() <= days as i64 || c.has_lost_its_key())
                 .cloned()
                 .collect())
         }

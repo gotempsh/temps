@@ -24,15 +24,27 @@ pub(crate) enum Admission {
     Malformed,
     #[default]
     Refused,
-    /// Admits any plan, as a database that mounts `volume` and never starts.
+    /// Admits any plan, as a database named `container` that mounts `volume`
+    /// and never starts. The agent creates one container per name at a time
+    /// in the whole process, so each test names its own.
     Admitted {
+        container: &'static str,
         volume: &'static str,
     },
 }
 
 struct AdmittedStub {
+    container: &'static str,
     volume: &'static str,
     attached: Arc<Mutex<Vec<Option<String>>>>,
+    replacement: Option<Arc<HungReplacement>>,
+}
+
+/// A replacement that never ends by itself, and is settled when a test says so.
+#[derive(Default)]
+pub(crate) struct HungReplacement {
+    pub(crate) started: tokio::sync::Notify,
+    pub(crate) settled: tokio::sync::Notify,
 }
 
 impl AdmittedStub {
@@ -47,7 +59,7 @@ impl AdmittedStub {
 #[async_trait]
 impl AdmittedWorkload for AdmittedStub {
     fn container_name(&self) -> &str {
-        "temps-db"
+        self.container
     }
     fn engine(&self) -> String {
         "postgres".to_string()
@@ -80,7 +92,16 @@ impl AdmittedWorkload for AdmittedStub {
         _after_create: temps_service_protocol::AfterCreate<'_>,
     ) -> Result<(), NodeServiceError> {
         self.attach(node);
+        if let Some(replacement) = &self.replacement {
+            replacement.started.notify_one();
+            std::future::pending::<()>().await;
+        }
         Err(not_available("replace"))
+    }
+    async fn replacement_settled(&self) {
+        if let Some(replacement) = &self.replacement {
+            replacement.settled.notified().await;
+        }
     }
 }
 
@@ -92,6 +113,8 @@ pub(crate) struct StubRuntime {
     pub(crate) admitted: Mutex<Vec<serde_json::Value>>,
     /// The network each admitted database was created or recreated on.
     pub(crate) attached: Arc<Mutex<Vec<Option<String>>>>,
+    /// When set, a replacement of an admitted database hangs.
+    pub(crate) replacement: Option<Arc<HungReplacement>>,
     /// The published address each runtime provisioning was given.
     pub(crate) provisioned_through: Mutex<Vec<Option<std::net::IpAddr>>>,
     /// The WAL-G base backups asked for, with the attachment a recreate
@@ -173,6 +196,20 @@ fn not_available(operation: &str) -> NodeServiceError {
 
 #[async_trait]
 impl NodeServiceRuntime for StubRuntime {
+    fn service_operation_command(
+        &self,
+        _operation: &temps_service_protocol::ServiceOperation,
+    ) -> Result<
+        temps_service_protocol::ServiceOperationCommand,
+        temps_service_protocol::ServiceOperationRefusal,
+    > {
+        Ok(temps_service_protocol::ServiceOperationCommand {
+            command: vec!["true".to_string()],
+            environment: Vec::new(),
+            user: None,
+        })
+    }
+
     fn admit_workload(
         &self,
         plan: serde_json::Value,
@@ -186,9 +223,11 @@ impl NodeServiceRuntime for StubRuntime {
                 container: "temps-db".to_string(),
                 message: "refused: privileged".to_string(),
             }),
-            Admission::Admitted { volume } => Ok(Box::new(AdmittedStub {
+            Admission::Admitted { container, volume } => Ok(Box::new(AdmittedStub {
+                container,
                 volume,
                 attached: Arc::clone(&self.attached),
+                replacement: self.replacement.clone(),
             })),
         }
     }

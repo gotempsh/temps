@@ -1492,7 +1492,8 @@ pub async fn get_group_env_var(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "The variable is secret (write-only), or insufficient permissions on a member project"),
         (status = 404, description = "Project group or variable not found"),
-        (status = 500, description = "The value could not be decrypted, or the reveal could not be audit-logged"),
+        (status = 409, description = "The stored value does not open with the server's encryption key"),
+        (status = 500, description = "The reveal could not be audit-logged"),
     ),
     security(("bearer_auth" = []))
 )]

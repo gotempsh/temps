@@ -6,10 +6,12 @@
 
 use std::path::Path;
 
-use sea_orm::DatabaseConnection;
+use sea_orm::{DatabaseConnection, DbErr};
 use temps_config::data_keys::{open_data_keys, probe, OpenedKeys, Unopened};
 use temps_config::key_provider_file::{KeyProviderFileError, KEY_PROVIDER_FILE};
-use temps_config::{ConfigServiceError, InspectedSecret};
+use temps_config::{
+    try_installation_key, ConfigServiceError, InspectedSecret, KeyEvidence, Unclear,
+};
 use temps_core::key_provider::LOCAL_KEY_PROVIDER;
 use temps_core::EncryptionService;
 
@@ -78,9 +80,7 @@ pub(super) async fn check(
             Ok(OpenedKeys {
                 opened: 0,
                 unopened,
-            }) if unopened.is_empty() => CheckResult::Info(
-                "None stored yet: `temps serve` stores the first when it starts".to_string(),
-            ),
+            }) if unopened.is_empty() => none_stored(try_installation_key(db, &encryption).await),
             Ok(opened) if opened.unopened.is_empty() => {
                 CheckResult::Pass(format!("{} stored, all open", opened.opened))
             }
@@ -95,6 +95,43 @@ pub(super) async fn check(
         checks.push((DATA_KEYS, result));
     }
     checks
+}
+
+/// Before the first is stored, the secrets show whether the key is the right one.
+fn none_stored(evidence: Result<KeyEvidence, DbErr>) -> CheckResult {
+    match evidence {
+        Ok(KeyEvidence::Unclear(unclear)) => CheckResult::Warn(in_doubt(&unclear)),
+        Ok(KeyEvidence::NothingStored | KeyEvidence::Opens) => CheckResult::Info(
+            "None stored yet: `temps serve` stores the first when it starts".to_string(),
+        ),
+        Err(error) => CheckResult::Info(format!(
+            "None stored yet, and whether the encryption key opens the secrets in the database \
+             could not be checked: {error}"
+        )),
+    }
+}
+
+fn in_doubt(unclear: &Unclear) -> String {
+    let mut text = format!(
+        "It is not clear whether this server's encryption key is the right one: it opens {} of \
+         the {} stored secrets",
+        unclear.opened, unclear.tried
+    );
+    if !unclear.columns.is_empty() {
+        text.push_str(&format!(" (not some in {})", unclear.columns.join(", ")));
+    }
+    if !unclear.not_judged.is_empty() {
+        text.push_str(&format!(
+            ". Some in {} cannot be judged",
+            unclear.not_judged.join(", ")
+        ));
+    }
+    text.push_str(
+        ". If another encryption_key file belongs here, put that one back. If this is the right \
+         one, or the original is lost, keep it with `temps encryption-key keep` and enter the \
+         secrets that do not open again",
+    );
+    text
 }
 
 fn would_not_start(error: &dyn std::error::Error) -> CheckResult {
@@ -125,6 +162,78 @@ mod tests {
             matches!(&checks[..], [(PROVIDER, CheckResult::Info(text))]
                 if text.contains(KEY_PROVIDER_FILE)),
             "{checks:?}"
+        );
+    }
+
+    #[test]
+    fn a_first_data_key_is_only_promised_when_the_next_start_stores_it() {
+        let text = |evidence| match none_stored(Ok(evidence)) {
+            CheckResult::Info(text) => text,
+            other => panic!("{other:?}"),
+        };
+        for stores_it in [KeyEvidence::NothingStored, KeyEvidence::Opens] {
+            assert!(text(stores_it).ends_with("when it starts"));
+        }
+    }
+
+    #[test]
+    fn a_key_in_doubt_is_reported_with_what_speaks_against_it() {
+        let checked = none_stored(Ok(KeyEvidence::Unclear(Unclear {
+            opened: 1,
+            tried: 4,
+            columns: vec!["secrets.value".into(), "s3_sources.secret_key".into()],
+            not_judged: vec!["git_providers.auth_config".into()],
+        })));
+        let CheckResult::Warn(text) = checked else {
+            panic!("{checked:?}");
+        };
+        for part in [
+            "1 of the 4 stored secrets",
+            "not some in secrets.value, s3_sources.secret_key",
+            "git_providers.auth_config cannot be judged",
+            "temps encryption-key keep",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_that_opens_no_secret_is_reported() {
+        let database = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&format!("{error:#}")) =>
+            {
+                println!("Skipping: no database and no container runtime: {error:#}");
+                return;
+            }
+            Err(error) => panic!("could not migrate a test database: {error:#}"),
+        };
+        let data_dir = tempfile::tempdir().unwrap();
+        let data_keys = || async {
+            let db = database.connection_arc();
+            check(data_dir.path(), &key(data_dir.path()), Some(db.as_ref()))
+                .await
+                .pop()
+                .unwrap()
+        };
+        assert!(matches!(
+            data_keys().await,
+            (DATA_KEYS, CheckResult::Info(_))
+        ));
+        let other = EncryptionService::new(&"b".repeat(64)).unwrap();
+        database
+            .execute_sql(&format!(
+                "INSERT INTO analytics_identity_salts (day, salt) VALUES ('2026-01-01', '{}')",
+                other.encrypt_string("salt").unwrap()
+            ))
+            .await
+            .unwrap();
+        let checked = data_keys().await;
+        assert!(
+            matches!(&checked, (DATA_KEYS, CheckResult::Warn(text))
+                if text.contains("analytics_identity_salts.salt")),
+            "{checked:?}"
         );
     }
 

@@ -109,7 +109,9 @@ fn secret_mount_frontend_options(
         .as_ref()
         .and_then(|path| path.strip_prefix(&request.context_path).ok())
         .unwrap_or_else(|| Path::new("Dockerfile"));
-    let mut options = ImageBuildFrontendOptions::builder().dockerfile(dockerfile);
+    let mut options = ImageBuildFrontendOptions::builder()
+        .dockerfile(dockerfile)
+        .pull(request.pull_base_images);
     // The same labels as a build without secrets: ownership labels included,
     // so the orphan sweep can still recognise the image. Sorted, so the same
     // request always renders the same options.
@@ -172,21 +174,8 @@ async fn build_host_gateway(
     if desktop {
         return None;
     }
-    let gateway = match docker
-        .inspect_network(
-            "bridge",
-            None::<bollard::query_parameters::InspectNetworkOptions>,
-        )
-        .await
-    {
-        Ok(network) => network
-            .ipam
-            .and_then(|ipam| ipam.config)
-            .into_iter()
-            .flatten()
-            .filter_map(|config| config.gateway)
-            .filter_map(|gateway| gateway.parse::<std::net::IpAddr>().ok())
-            .find(std::net::IpAddr::is_ipv4),
+    let gateway = match super::network::default_bridge_gateway(docker).await {
+        Ok(gateway) => gateway,
         Err(error) => {
             debug!(image = %image_name, error = %error, "Could not inspect Docker's default bridge network");
             None

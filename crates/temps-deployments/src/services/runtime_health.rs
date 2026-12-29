@@ -163,6 +163,21 @@ pub async fn save_revision(
     Ok(())
 }
 
+/// The reason recorded while nothing may monitor a container: it says that the
+/// times of its row are from before that.
+const INACTIVE: &str = "monitoring_inactive";
+
+/// The reasons for an unknown state that mean the node cannot monitor the
+/// container, as opposed to what it found.
+const LOSS_REASONS: &str = "'runtime_unavailable','unauthorized','endpoint_unavailable','identity_mismatch','cancelled','authorization_failed'";
+
+/// What the first write that finds a row inactive sets, and no later one: when
+/// that was (`valid_until`), and since when monitoring had been lost by then
+/// (`unknown_since`), the same time if it was not.
+fn become_inactive() -> String {
+    format!("valid_until=CASE WHEN a.reason='{INACTIVE}' THEN a.valid_until ELSE clock_timestamp() END,unknown_since=CASE WHEN a.reason='{INACTIVE}' THEN a.unknown_since ELSE LEAST(clock_timestamp(),COALESCE(LEAST(a.valid_until,a.lease_until),a.activated_at,a.created_at),CASE WHEN a.state='unknown' AND a.reason IN ({LOSS_REASONS}) THEN a.unknown_since END) END,state='unknown',reason='{INACTIVE}'")
+}
+
 #[derive(Clone, Debug, FromQueryResult)]
 struct Placement {
     id: Uuid,
@@ -176,13 +191,53 @@ struct Placement {
     loaded_at: DateTime<Utc>,
     container_port: Option<i32>,
     configuration: serde_json::Value,
+    /// Who may report under the grant of this row. Without an owner nothing is
+    /// accepted and the next grant takes a new epoch.
+    execution_owner: Option<serde_json::Value>,
+    /// Host session that got the grant.
     session: Option<Uuid>,
+    /// How long that session may still probe. Only a stop the node confirmed
+    /// ends it early, whether or not an owner is left.
     lease_until: Option<DateTime<Utc>>,
     current: bool,
     monitoring: bool,
+    /// Why the state is what it is. [`INACTIVE`] until monitoring starts again.
+    reason: String,
     epoch: i64,
     terminal: bool,
     accounting_due: bool,
+    /// The schedule this copy of the row was read with, then the one its claim
+    /// wrote. A policy change, a wake-up or a new placement sets another, so a
+    /// row that no longer carries it was rescheduled in the meantime.
+    next_reconcile_at: DateTime<Utc>,
+}
+
+impl Placement {
+    /// Read as a container that must not be monitored now.
+    fn inactive(&self) -> bool {
+        (!self.current && self.terminal) || !self.monitoring
+    }
+
+    /// Until when the host with this session may still probe under the grant of
+    /// this row. A row without an owner does not say that the node stopped. Only
+    /// another host session does, because grants do not outlive it.
+    fn held_until(&self, host: Uuid) -> Option<DateTime<Utc>> {
+        self.lease_until
+            .filter(|until| *until > Utc::now() && self.session == Some(host))
+    }
+}
+
+#[derive(FromQueryResult)]
+struct Claimed {
+    id: Uuid,
+    next_reconcile_at: DateTime<Utc>,
+}
+
+/// The rows a batch write is about, each with the schedule it must still carry.
+fn scheduled<'a>(rows: impl IntoIterator<Item = &'a Placement>) -> serde_json::Value {
+    rows.into_iter()
+        .map(|row| serde_json::json!({"id":row.id,"next_reconcile_at":row.next_reconcile_at}))
+        .collect()
 }
 
 #[derive(Clone)]
@@ -477,6 +532,90 @@ impl RuntimeHealthService {
         Ok(Some((term, rows)))
     }
 
+    /// Records that the rows read as inactive are, and takes the right to report
+    /// from them, also from those rescheduled since. What the node observed until
+    /// now is no longer accepted, and monitoring that is wanted again starts with
+    /// a new epoch. The session and the lease stay, because that node still has
+    /// to be told to stop.
+    async fn end_reporting(&self, rows: &[Placement], term: i64) -> Result<(), RuntimeHealthError> {
+        let ended = rows
+            .iter()
+            .filter(|row| {
+                row.inactive() && (row.execution_owner.is_some() || row.reason != INACTIVE)
+            })
+            .map(|row| serde_json::json!({"id":row.id,"epoch":row.epoch}))
+            .collect::<Vec<_>>();
+        if !ended.is_empty() {
+            self.db.execute(sql(&format!("UPDATE runtime_health_assignments a SET execution_owner=NULL,{} FROM jsonb_to_recordset($1) AS seen(id uuid,epoch bigint) WHERE a.id=seen.id AND a.epoch=seen.epoch AND EXISTS(SELECT 1 FROM runtime_health_coordinator WHERE owner=$2 AND term=$3 AND expires_at>clock_timestamp())",become_inactive()),vec![serde_json::Value::Array(ended).into(),self.coordinator.into(),term.into()])).await.map_err(|e| db_error("end reporting of inactive monitoring",e))?;
+        }
+        Ok(())
+    }
+
+    /// Starts the clock of lost monitoring again for the rows that are wanted
+    /// again, such as after a wake-up. A resume does it with its policy change.
+    /// Nothing could be observed in between, so that time does not count.
+    ///
+    /// Loss from before that counts for up to 60 of the 120 seconds until the
+    /// node reports, or one that stays silent would never be noticed in an
+    /// environment that is awake for less than that each time. A lease does not
+    /// end it: it is recorded before the node accepts it. That leaves a node
+    /// that is back at least 60 seconds to report, and it checks the container
+    /// as soon as it has a new grant. A lease that still runs is left as it is:
+    /// the node may be probing under it.
+    async fn restart_clock(&self, rows: &[Placement], term: i64) -> Result<(), RuntimeHealthError> {
+        let wanted = rows
+            .iter()
+            .filter(|row| row.current && row.monitoring && row.reason == INACTIVE)
+            .map(|row| serde_json::json!(row.id))
+            .collect::<Vec<_>>();
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        self.db.execute(sql("UPDATE runtime_health_assignments SET reason='not_checked',valid_until=clock_timestamp()-LEAST(GREATEST(valid_until-unknown_since,interval '0'),interval '60 seconds'),unknown_since=clock_timestamp()-LEAST(GREATEST(valid_until-unknown_since,interval '0'),interval '60 seconds'),lease_until=GREATEST(lease_until,clock_timestamp()) WHERE id IN (SELECT value::uuid FROM jsonb_array_elements_text($1)) AND reason=$4 AND EXISTS(SELECT 1 FROM runtime_health_coordinator WHERE owner=$2 AND term=$3 AND expires_at>clock_timestamp())",vec![serde_json::Value::Array(wanted).into(),self.coordinator.into(),term.into(),INACTIVE.into()])).await.map_err(|e| db_error("restart monitoring that was inactive",e))?;
+        Ok(())
+    }
+
+    /// Claims a batch in one write and keeps the rows it got. Pending completion
+    /// revisions remain pending; they must never be retired or probed before
+    /// activation. A row rescheduled since it was read is left as it is: it is
+    /// due already, and the next round reads it as it is now.
+    async fn claim_batch(
+        &self,
+        rows: Vec<Placement>,
+        term: i64,
+    ) -> Result<Vec<Placement>, RuntimeHealthError> {
+        let claimed = Claimed::find_by_statement(sql("UPDATE runtime_health_assignments a SET next_reconcile_at=clock_timestamp()+interval '5 seconds',activated_at=CASE WHEN e.current_deployment_id=r.deployment_id AND d.state IN ('completed','deployed') THEN COALESCE(a.activated_at,clock_timestamp()) ELSE a.activated_at END,retired_at=CASE WHEN (e.current_deployment_id IS DISTINCT FROM r.deployment_id OR d.state NOT IN ('completed','deployed') OR c.deleted_at IS NOT NULL OR p.is_deleted OR c.node_id IS DISTINCT FROM a.node_id) AND ((a.activated_at IS NOT NULL AND (e.current_deployment_id IS NULL OR EXISTS(SELECT 1 FROM deployments selected WHERE selected.id=e.current_deployment_id AND selected.state IN ('completed','deployed')))) OR d.state IN ('failed','cancelled','canceled','stopped') OR c.deleted_at IS NOT NULL OR p.is_deleted OR c.node_id IS DISTINCT FROM a.node_id) THEN COALESCE(a.retired_at,clock_timestamp()) ELSE a.retired_at END FROM jsonb_to_recordset($1) AS seen(id uuid,next_reconcile_at timestamptz),runtime_health_revisions r,deployments d,environments e,deployment_containers c,projects p WHERE a.id=seen.id AND a.next_reconcile_at=seen.next_reconcile_at AND r.id=a.revision_id AND d.id=r.deployment_id AND e.id=r.environment_id AND c.id=a.container_record_id AND p.id=r.project_id AND EXISTS(SELECT 1 FROM runtime_health_coordinator WHERE owner=$2 AND term=$3 AND expires_at>clock_timestamp()) RETURNING a.id,a.next_reconcile_at",vec![scheduled(&rows).into(),self.coordinator.into(),term.into()])).all(self.db.as_ref()).await.map_err(|e| db_error("claim assignment reconciliation batch", e))?;
+        let claimed = claimed
+            .into_iter()
+            .map(|row| (row.id, row.next_reconcile_at))
+            .collect::<std::collections::HashMap<_, _>>();
+        Ok(rows
+            .into_iter()
+            .filter_map(|mut row| {
+                row.next_reconcile_at = *claimed.get(&row.id)?;
+                Some(row)
+            })
+            .collect())
+    }
+
+    /// Stops scheduling rows that need no monitoring and hold no lease, and
+    /// returns the others. The policy subquery sees the snapshot this write
+    /// started with, so after waiting for a concurrent resume only the row's own
+    /// schedule tells that it is wanted again.
+    async fn park_unleased(
+        &self,
+        rows: Vec<Placement>,
+        term: i64,
+    ) -> Result<Vec<Placement>, RuntimeHealthError> {
+        let (expired, rows): (Vec<_>, Vec<_>) = rows.into_iter().partition(|row| {
+            row.inactive() && row.lease_until.is_none_or(|until| until <= Utc::now())
+        });
+        if !expired.is_empty() {
+            self.db.execute(sql(&format!("UPDATE runtime_health_assignments a SET next_reconcile_at='infinity'::timestamptz,{} FROM jsonb_to_recordset($1) AS seen(id uuid,next_reconcile_at timestamptz) WHERE a.id=seen.id AND a.next_reconcile_at=seen.next_reconcile_at AND (a.lease_until IS NULL OR a.lease_until<=clock_timestamp()) AND (a.retired_at IS NOT NULL OR EXISTS(SELECT 1 FROM runtime_health_revisions r JOIN environments e ON e.id=r.environment_id LEFT JOIN runtime_health_environments h ON h.environment_id=e.id WHERE r.id=a.revision_id AND (e.sleeping OR NOT COALESCE(h.enabled,TRUE) OR COALESCE(h.paused,FALSE)))) AND EXISTS(SELECT 1 FROM runtime_health_coordinator WHERE owner=$2 AND term=$3 AND expires_at>clock_timestamp())",become_inactive()),vec![scheduled(&expired).into(),self.coordinator.into(),term.into()])).await.map_err(|e| db_error("park revoked runtime assignments",e))?;
+        }
+        Ok(rows)
+    }
+
     async fn reconcile_node(
         &self,
         node: Option<i32>,
@@ -484,31 +623,13 @@ impl RuntimeHealthService {
         term: i64,
         changed: &mut std::collections::BTreeSet<i32>,
     ) -> Result<(), RuntimeHealthError> {
-        // Claim this batch in one write. Pending completion revisions remain
-        // pending; they must never be retired or probed before activation.
-        let ids = serde_json::to_value(rows.iter().map(|row| row.id).collect::<Vec<_>>())
-            .map_err(|_| RuntimeHealthError::Configuration { deployment_id: 0 })?;
-        self.db.execute(sql("UPDATE runtime_health_assignments a SET next_reconcile_at=clock_timestamp()+interval '5 seconds',activated_at=CASE WHEN e.current_deployment_id=r.deployment_id AND d.state IN ('completed','deployed') THEN COALESCE(a.activated_at,clock_timestamp()) ELSE a.activated_at END,retired_at=CASE WHEN (e.current_deployment_id IS DISTINCT FROM r.deployment_id OR d.state NOT IN ('completed','deployed') OR c.deleted_at IS NOT NULL OR p.is_deleted OR c.node_id IS DISTINCT FROM a.node_id) AND ((a.activated_at IS NOT NULL AND (e.current_deployment_id IS NULL OR EXISTS(SELECT 1 FROM deployments selected WHERE selected.id=e.current_deployment_id AND selected.state IN ('completed','deployed')))) OR d.state IN ('failed','cancelled','canceled','stopped') OR c.deleted_at IS NOT NULL OR p.is_deleted OR c.node_id IS DISTINCT FROM a.node_id) THEN COALESCE(a.retired_at,clock_timestamp()) ELSE a.retired_at END FROM runtime_health_revisions r,deployments d,environments e,deployment_containers c,projects p WHERE a.id IN (SELECT value::uuid FROM jsonb_array_elements_text($1)) AND r.id=a.revision_id AND d.id=r.deployment_id AND e.id=r.environment_id AND c.id=a.container_record_id AND p.id=r.project_id AND EXISTS(SELECT 1 FROM runtime_health_coordinator WHERE owner=$2 AND term=$3 AND expires_at>clock_timestamp())",vec![ids.into(),self.coordinator.into(),term.into()])).await.map_err(|e| db_error("claim assignment reconciliation batch", e))?;
+        self.end_reporting(&rows, term).await?;
+        self.restart_clock(&rows, term).await?;
+        let rows = self.claim_batch(rows, term).await?;
         if rows.iter().all(|row| !row.current && !row.terminal) {
             return Ok(());
         }
-        let expired = rows
-            .iter()
-            .filter(|row| {
-                ((!row.current && row.terminal) || !row.monitoring)
-                    && row.lease_until.is_none_or(|until| until <= Utc::now())
-            })
-            .map(|row| row.id)
-            .collect::<Vec<_>>();
-        if !expired.is_empty() {
-            let ids = serde_json::to_value(&expired)
-                .map_err(|_| RuntimeHealthError::Configuration { deployment_id: 0 })?;
-            self.db.execute(sql("UPDATE runtime_health_assignments a SET next_reconcile_at='infinity'::timestamptz,valid_until=clock_timestamp(),state='unknown',reason='monitoring_inactive' WHERE a.id IN (SELECT value::uuid FROM jsonb_array_elements_text($1)) AND (a.lease_until IS NULL OR a.lease_until<=clock_timestamp()) AND (a.retired_at IS NOT NULL OR EXISTS(SELECT 1 FROM runtime_health_revisions r JOIN environments e ON e.id=r.environment_id LEFT JOIN runtime_health_environments h ON h.environment_id=e.id WHERE r.id=a.revision_id AND (e.sleeping OR NOT COALESCE(h.enabled,TRUE) OR COALESCE(h.paused,FALSE)))) AND EXISTS(SELECT 1 FROM runtime_health_coordinator WHERE owner=$2 AND term=$3 AND expires_at>clock_timestamp())",vec![ids.into(),self.coordinator.into(),term.into()])).await.map_err(|e| db_error("park revoked runtime assignments",e))?;
-        }
-        let rows = rows
-            .into_iter()
-            .filter(|row| !expired.contains(&row.id))
-            .collect::<Vec<_>>();
+        let rows = self.park_unleased(rows, term).await?;
         if rows.is_empty() {
             return Ok(());
         }
@@ -534,15 +655,17 @@ impl RuntimeHealthService {
                 if !row.current && !row.terminal {
                     continue;
                 }
-                let mut quiescent = row.session != Some(identity.session)
-                    || row.lease_until.is_none_or(|until| until <= Utc::now());
+                let mut quiescent = row.held_until(identity.session).is_none();
                 if !quiescent {
                     quiescent = transport
                         .revoke(identity.session, row.id, row.epoch as u64)
                         .await
                         .is_ok();
                 }
-                self.db.execute(sql("UPDATE runtime_health_assignments SET lease_until=CASE WHEN $3 THEN clock_timestamp() ELSE lease_until END,next_reconcile_at=CASE WHEN $3 THEN 'infinity'::timestamptz ELSE clock_timestamp()+interval '5 seconds' END,valid_until=clock_timestamp(),state='unknown',reason='monitoring_inactive' WHERE id=$1 AND epoch=$2 AND EXISTS(SELECT 1 FROM runtime_health_coordinator WHERE owner=$4 AND term=$5 AND expires_at>clock_timestamp())",vec![row.id.into(),row.epoch.into(),quiescent.into(),self.coordinator.into(),term.into()])).await.map_err(|e| db_error("revoke inactive monitoring",e))?;
+                // The lease always ends once the node gave the container up. Its
+                // schedule is only replaced if it is still the claimed one:
+                // monitoring that was resumed meanwhile stays due.
+                self.db.execute(sql(&format!("UPDATE runtime_health_assignments a SET lease_until=CASE WHEN $3 THEN clock_timestamp() ELSE lease_until END,next_reconcile_at=CASE WHEN next_reconcile_at IS DISTINCT FROM $6 THEN next_reconcile_at WHEN $3 THEN 'infinity'::timestamptz ELSE clock_timestamp()+interval '5 seconds' END,{} WHERE id=$1 AND epoch=$2 AND EXISTS(SELECT 1 FROM runtime_health_coordinator WHERE owner=$4 AND term=$5 AND expires_at>clock_timestamp())",become_inactive()),vec![row.id.into(),row.epoch.into(),quiescent.into(),self.coordinator.into(),term.into(),row.next_reconcile_at.into()])).await.map_err(|e| db_error("revoke inactive monitoring",e))?;
                 continue;
             }
             let config: EffectiveProbeRevision = serde_json::from_value(row.configuration.clone())
@@ -555,7 +678,8 @@ impl RuntimeHealthService {
             let Some(probe) = config.probe.clone().map(Probe::for_node) else {
                 continue;
             };
-            let needs_renewal = row.session != Some(identity.session)
+            let needs_renewal = row.execution_owner.is_none()
+                || row.session != Some(identity.session)
                 || row
                     .lease_until
                     .is_none_or(|until| until < Utc::now() + chrono::Duration::seconds(60));
@@ -565,7 +689,7 @@ impl RuntimeHealthService {
                         deployment_id: row.deployment_id,
                     }
                 })?;
-                let renewed = self.db.query_one(sql("UPDATE runtime_health_assignments SET epoch=CASE WHEN session IS DISTINCT FROM $2 OR lease_until IS NULL OR lease_until<=clock_timestamp() THEN nextval('runtime_health_epoch') ELSE epoch END, last_sequence=CASE WHEN session IS DISTINCT FROM $2 OR lease_until IS NULL OR lease_until<=clock_timestamp() THEN 0 ELSE last_sequence END, session=$2,execution_owner=$3,renewal=renewal+1,lease_until=clock_timestamp()+interval '120 seconds' WHERE id=$1 AND retired_at IS NULL AND EXISTS(SELECT 1 FROM runtime_health_revisions r JOIN environments e ON e.id=r.environment_id JOIN deployments d ON d.id=r.deployment_id JOIN projects p ON p.id=r.project_id JOIN deployment_containers c ON c.id=runtime_health_assignments.container_record_id WHERE r.id=runtime_health_assignments.revision_id AND e.current_deployment_id=r.deployment_id AND d.state IN ('completed','deployed') AND NOT p.is_deleted AND NOT e.sleeping AND c.deleted_at IS NULL AND c.node_id IS NOT DISTINCT FROM runtime_health_assignments.node_id AND NOT EXISTS(SELECT 1 FROM runtime_health_environments h WHERE h.environment_id=e.id AND (h.paused OR NOT h.enabled))) AND EXISTS(SELECT 1 FROM runtime_health_coordinator WHERE owner=$4 AND term=$5 AND expires_at>clock_timestamp()) RETURNING epoch,renewal",vec![row.id.into(),identity.session.into(),owner.into(),self.coordinator.into(),term.into()])).await.map_err(|e| db_error("persist execution lease", e))?;
+                let renewed = self.db.query_one(sql("UPDATE runtime_health_assignments SET epoch=CASE WHEN execution_owner IS NULL OR session IS DISTINCT FROM $2 OR lease_until IS NULL OR lease_until<=clock_timestamp() THEN nextval('runtime_health_epoch') ELSE epoch END, last_sequence=CASE WHEN execution_owner IS NULL OR session IS DISTINCT FROM $2 OR lease_until IS NULL OR lease_until<=clock_timestamp() THEN 0 ELSE last_sequence END, session=$2,execution_owner=$3,renewal=renewal+1,lease_until=clock_timestamp()+interval '120 seconds' WHERE id=$1 AND retired_at IS NULL AND EXISTS(SELECT 1 FROM runtime_health_revisions r JOIN environments e ON e.id=r.environment_id JOIN deployments d ON d.id=r.deployment_id JOIN projects p ON p.id=r.project_id JOIN deployment_containers c ON c.id=runtime_health_assignments.container_record_id WHERE r.id=runtime_health_assignments.revision_id AND e.current_deployment_id=r.deployment_id AND d.state IN ('completed','deployed') AND NOT p.is_deleted AND NOT e.sleeping AND c.deleted_at IS NULL AND c.node_id IS NOT DISTINCT FROM runtime_health_assignments.node_id AND NOT EXISTS(SELECT 1 FROM runtime_health_environments h WHERE h.environment_id=e.id AND (h.paused OR NOT h.enabled))) AND EXISTS(SELECT 1 FROM runtime_health_coordinator WHERE owner=$4 AND term=$5 AND expires_at>clock_timestamp()) RETURNING epoch,renewal",vec![row.id.into(),identity.session.into(),owner.into(),self.coordinator.into(),term.into()])).await.map_err(|e| db_error("persist execution lease", e))?;
                 let Some(renewed) = renewed else {
                     continue;
                 };
@@ -602,16 +726,22 @@ impl RuntimeHealthService {
                     .await
                     .is_err()
                 {
-                    // Do not keep an unacknowledged lease looking authorized.
+                    // Do not keep an unacknowledged lease looking authorized. A
+                    // grant the node held before is not stopped by the refusal
+                    // (it may be busy with a check), so it stays recorded.
+                    let held = row.held_until(identity.session);
+                    let held_epoch = held.map_or(epoch, |_| row.epoch);
                     let rejection = self
                         .db
                         .begin()
                         .await
                         .map_err(|e| db_error("begin rejected authorization", e))?;
                     // Match policy updates' environment-before-assignment lock
-                    // order while ending the previous coverage atomically.
+                    // order while ending the previous coverage atomically. A loss
+                    // `restart_clock` carried over goes on, like an earlier
+                    // rejection.
                     rejection.query_one(sql("SELECT environment_id FROM runtime_health_environments WHERE environment_id=$1 FOR UPDATE",vec![row.environment_id.into()])).await.map_err(|e| db_error("lock rejected authorization coverage", e))?;
-                    rejection.execute(sql("WITH rejected AS (UPDATE runtime_health_assignments SET lease_until=clock_timestamp(),valid_until=clock_timestamp(),unknown_since=CASE WHEN state='unknown' AND reason='authorization_failed' THEN COALESCE(unknown_since,clock_timestamp()) ELSE clock_timestamp() END,state='unknown',reason='authorization_failed' WHERE id=$1 AND epoch=$2 AND renewal=$3 AND EXISTS(SELECT 1 FROM runtime_health_coordinator WHERE owner=$4 AND term=$5 AND expires_at>clock_timestamp()) RETURNING revision_id,valid_until) UPDATE runtime_health_environments h SET valid_until=LEAST(h.valid_until,rejected.valid_until) FROM rejected WHERE h.revision_id=rejected.revision_id",vec![row.id.into(),epoch.into(),renewal.into(),self.coordinator.into(),term.into()])).await.map_err(|e| db_error("expire rejected lease", e))?;
+                    rejection.execute(sql("WITH rejected AS (UPDATE runtime_health_assignments SET execution_owner=NULL,epoch=$6,lease_until=COALESCE($7,clock_timestamp()),valid_until=clock_timestamp(),unknown_since=CASE WHEN state='unknown' AND reason IN ('authorization_failed','not_checked') THEN COALESCE(unknown_since,clock_timestamp()) ELSE clock_timestamp() END,state='unknown',reason='authorization_failed' WHERE id=$1 AND epoch=$2 AND renewal=$3 AND EXISTS(SELECT 1 FROM runtime_health_coordinator WHERE owner=$4 AND term=$5 AND expires_at>clock_timestamp()) RETURNING revision_id,valid_until) UPDATE runtime_health_environments h SET valid_until=LEAST(h.valid_until,rejected.valid_until) FROM rejected WHERE h.revision_id=rejected.revision_id",vec![row.id.into(),epoch.into(),renewal.into(),self.coordinator.into(),term.into(),held_epoch.into(),held.into()])).await.map_err(|e| db_error("expire rejected lease", e))?;
                     rejection
                         .commit()
                         .await
@@ -734,7 +864,7 @@ WITH accepted AS (
   unknown_since=CASE WHEN sample.state='unknown' THEN COALESCE(a.unknown_since,clock_timestamp()) ELSE NULL END
  FROM jsonb_to_recordset($1) AS sample(id uuid,revision uuid,container_id text,epoch bigint,sequence bigint,state text,reason text,deadline timestamptz),
   runtime_health_revisions r,deployment_containers c,environments e,deployments d,projects p
- WHERE sample.deadline>clock_timestamp() AND a.id=sample.id AND a.session=$2 AND a.epoch=sample.epoch AND a.last_sequence<sample.sequence
+ WHERE sample.deadline>clock_timestamp() AND a.id=sample.id AND a.execution_owner IS NOT NULL AND a.session=$2 AND a.epoch=sample.epoch AND a.last_sequence<sample.sequence
   AND a.lease_until>clock_timestamp() AND a.retired_at IS NULL
   AND r.id=a.revision_id AND r.id=sample.revision AND p.id=r.project_id AND NOT p.is_deleted
   AND c.id=a.container_record_id AND c.container_id=sample.container_id
@@ -1335,11 +1465,13 @@ ORDER BY b
         )
         .await?;
         transaction.execute(sql("UPDATE runtime_health_environments SET enabled=$2,paused=$3,required_healthy=$4,state='unknown',reason='policy_changed',valid_until=$5,accounted_at=$5,accounted_excluded=($3 OR NOT $2 OR (SELECT sleeping FROM environments WHERE id=$1)) WHERE environment_id=$1",vec![environment_id.into(),policy.enabled.into(),policy.paused.into(),policy.required_healthy.into(),accounting.now.into()])).await.map_err(|e| db_error("update runtime monitoring policy",e))?;
-        // Keep an inactive lease until the node acknowledges revocation. On
-        // resume, expire its DB authority so the next grant must use a higher
-        // epoch and a new observation; a queued pre-pause success cannot revive
-        // current health or its alert streaks.
-        transaction.execute(sql("UPDATE runtime_health_assignments SET next_reconcile_at=clock_timestamp(),valid_until=clock_timestamp(),state='unknown',reason='policy_changed',failure_streak=0,recovery_streak=0,unknown_since=clock_timestamp(),lease_until=CASE WHEN $2 AND NOT $3 THEN clock_timestamp() ELSE lease_until END WHERE revision_id IN (SELECT id FROM runtime_health_revisions WHERE environment_id=$1) AND retired_at IS NULL",vec![environment_id.into(),policy.enabled.into(),policy.paused.into()])).await.map_err(|e| db_error("fence policy reconciliation",e))?;
+        // Keep a live lease until the node acknowledges revocation, also across
+        // a resume: another pause must still tell the node to stop. On resume,
+        // clear the owner so the next grant must use a higher epoch and a new
+        // observation; a queued pre-pause success cannot revive current health
+        // or its alert streaks. A lease that ended during the pause ends now
+        // instead, or the pause would count as lost monitoring.
+        transaction.execute(sql("UPDATE runtime_health_assignments SET next_reconcile_at=clock_timestamp(),valid_until=clock_timestamp(),state='unknown',reason='policy_changed',failure_streak=0,recovery_streak=0,unknown_since=clock_timestamp(),execution_owner=CASE WHEN $2 AND NOT $3 THEN NULL ELSE execution_owner END,lease_until=CASE WHEN $2 AND NOT $3 THEN GREATEST(lease_until,clock_timestamp()) ELSE lease_until END WHERE revision_id IN (SELECT id FROM runtime_health_revisions WHERE environment_id=$1) AND retired_at IS NULL",vec![environment_id.into(),policy.enabled.into(),policy.paused.into()])).await.map_err(|e| db_error("fence policy reconciliation",e))?;
         transaction
             .commit()
             .await
@@ -1406,7 +1538,7 @@ mod tests {
     }
     async fn grant(service: &RuntimeHealthService, row: &Placement, session: Uuid) -> i64 {
         let lease=service.db.query_one(sql("INSERT INTO runtime_health_coordinator(owner,expires_at) VALUES($1,clock_timestamp()+interval '1 hour') RETURNING term",vec![service.coordinator.into()])).await.unwrap().unwrap();
-        service.db.execute(sql("UPDATE runtime_health_assignments SET session=$1,lease_until=clock_timestamp()+interval '2 minutes' WHERE id=$2",vec![session.into(),row.id.into()])).await.unwrap();
+        service.db.execute(sql("UPDATE runtime_health_assignments SET execution_owner='{}',session=$1,lease_until=clock_timestamp()+interval '2 minutes' WHERE id=$2",vec![session.into(),row.id.into()])).await.unwrap();
         lease.try_get("", "term").unwrap()
     }
     fn sample(row: &Placement, sequence: u64) -> TimedObservation {
@@ -1437,6 +1569,8 @@ mod tests {
             .try_get("", "count")
             .unwrap()
     }
+
+    mod reschedule;
 
     #[tokio::test]
     async fn revisions_are_immutable_and_docker_free_startup_stays_unknown(
@@ -1529,7 +1663,7 @@ mod tests {
         let (term, rows) = service.take_due(Vec::new(), BATCH).await?.unwrap();
         assert_eq!(rows.len(), 2);
         let session = Uuid::new_v4();
-        service.db.execute(sql("UPDATE runtime_health_assignments SET session=$1,lease_until=clock_timestamp()+interval '2 minutes'",vec![session.into()])).await?;
+        service.db.execute(sql("UPDATE runtime_health_assignments SET execution_owner='{}',session=$1,lease_until=clock_timestamp()+interval '2 minutes'",vec![session.into()])).await?;
         let accepted = service
             .accept_batch(
                 &rows,
@@ -2460,7 +2594,9 @@ impl RuntimeHealthService {
         }
         let ids = serde_json::to_value(ids)
             .map_err(|_| RuntimeHealthError::Configuration { deployment_id: 0 })?;
-        let rows=AlarmCandidate::find_by_statement(sql("SELECT a.id,r.configuration,a.state,COALESCE(a.valid_until>clock_timestamp() AND a.lease_until>clock_timestamp(),FALSE) AS fresh,((a.state='unknown' AND a.reason IN ('runtime_unavailable','unauthorized','endpoint_unavailable','identity_mismatch','cancelled','authorization_failed') AND a.unknown_since<clock_timestamp()-interval '120 seconds') OR COALESCE(LEAST(a.valid_until,a.lease_until),a.activated_at,a.created_at)<clock_timestamp()-interval '120 seconds') AS lost,(a.retired_at IS NOT NULL OR e.current_deployment_id IS DISTINCT FROM r.deployment_id OR d.state NOT IN ('completed','deployed') OR c.deleted_at IS NOT NULL OR c.status IS NOT DISTINCT FROM 'stopped' OR p.is_deleted OR NOT COALESCE(h.enabled,TRUE) OR COALESCE(h.paused,FALSE) OR e.sleeping OR r.configuration->>'unavailable_reason' IS NOT NULL) AS inactive,a.failure_streak,a.recovery_streak,a.alarm_state,a.monitoring_lost FROM runtime_health_assignments a JOIN runtime_health_revisions r ON r.id=a.revision_id JOIN deployment_containers c ON c.id=a.container_record_id JOIN environments e ON e.id=r.environment_id JOIN deployments d ON d.id=r.deployment_id JOIN projects p ON p.id=r.project_id LEFT JOIN runtime_health_environments h ON h.environment_id=e.id WHERE a.id IN (SELECT value::uuid FROM jsonb_array_elements_text($1)) ORDER BY a.id FOR UPDATE OF a",vec![ids.into()])).all(&transaction).await.map_err(|e| db_error("load runtime alarm transitions",e))?;
+        // A row that is still marked inactive has the times from before that. When
+        // it is wanted again it is due, and the next round starts its clock.
+        let rows=AlarmCandidate::find_by_statement(sql(&format!("SELECT a.id,r.configuration,a.state,COALESCE(a.valid_until>clock_timestamp() AND a.lease_until>clock_timestamp(),FALSE) AS fresh,((a.state='unknown' AND a.reason IN ({LOSS_REASONS}) AND a.unknown_since<clock_timestamp()-interval '120 seconds') OR (a.reason<>$2 AND COALESCE(LEAST(a.valid_until,a.lease_until),a.activated_at,a.created_at)<clock_timestamp()-interval '120 seconds')) AS lost,(a.retired_at IS NOT NULL OR e.current_deployment_id IS DISTINCT FROM r.deployment_id OR d.state NOT IN ('completed','deployed') OR c.deleted_at IS NOT NULL OR c.status IS NOT DISTINCT FROM 'stopped' OR p.is_deleted OR NOT COALESCE(h.enabled,TRUE) OR COALESCE(h.paused,FALSE) OR e.sleeping OR r.configuration->>'unavailable_reason' IS NOT NULL) AS inactive,a.failure_streak,a.recovery_streak,a.alarm_state,a.monitoring_lost FROM runtime_health_assignments a JOIN runtime_health_revisions r ON r.id=a.revision_id JOIN deployment_containers c ON c.id=a.container_record_id JOIN environments e ON e.id=r.environment_id JOIN deployments d ON d.id=r.deployment_id JOIN projects p ON p.id=r.project_id LEFT JOIN runtime_health_environments h ON h.environment_id=e.id WHERE a.id IN (SELECT value::uuid FROM jsonb_array_elements_text($1)) ORDER BY a.id FOR UPDATE OF a"),vec![ids.into(),INACTIVE.into()])).all(&transaction).await.map_err(|e| db_error("load runtime alarm transitions",e))?;
         for row in rows {
             let config: EffectiveProbeRevision = serde_json::from_value(row.configuration)
                 .map_err(|_| RuntimeHealthError::Configuration { deployment_id: 0 })?;

@@ -426,7 +426,7 @@ jobs:
       - name: Verify published Python artifacts
         if: contains(fromJSON(needs.validate-release-ref.outputs.sdk_kinds), 'pypi')
         run: python3 scripts/sdk_release.py verify --tag "$RELEASE_TAG" --kind pypi
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable branch; version pinned below
         if: steps.registries.outputs.crate_pending == 'true'
         with:
           toolchain: 1.99.1
@@ -622,6 +622,14 @@ jobs:
       # insert range-extension stubs; on 2026-11-05 GNU ld stopped managing it
       # ("relocation truncated to fit" against `memcpy`), and lld places its
       # thunks reliably. The `.comment` check fails the step if lld was not used.
+      #
+      # `--no-relax` keeps lld from rewriting half of a GOT load that GCC shares
+      # between two paths, which made AWS-LC misread the CPU's features and run
+      # SHA-512 instructions on CPUs without them (SIGILL on Neoverse N1). lld 14,
+      # 15 and 19 all do it; the fix is in lld 23.1:
+      # https://github.com/llvm/llvm-project/issues/138254. The script reads the
+      # linked binary and fails the step if any such path is left; running the
+      # binary here proves nothing, as this runner's CPU has those instructions.
       - name: Build release binary
         run: |
           while :; do
@@ -636,9 +644,10 @@ jobs:
           cargo build --release --bin temps
           readelf -p .comment target/release/temps | grep -q 'LLD' \
             || { echo "::error::target/release/temps was not linked with lld"; exit 1; }
+          python3 .github/scripts/check_arm64_got_relaxation.py target/release/temps
         env:
           CARGO_BUILD_JOBS: 2
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=lld
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--no-relax
           TEMPS_RELEASE_IMAGE_MANIFEST: ${{ github.workspace }}/release-inputs/runtime-images.json
           SKIP_WEB_BUILD: 1
           CARGO_INCREMENTAL: 0

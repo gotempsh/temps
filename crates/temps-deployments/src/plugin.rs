@@ -667,6 +667,22 @@ impl TempsPlugin for DeploymentsPlugin {
                 .with_config_service(config_service.clone())
                 .with_orphan_sweeper(orphan_sweeper),
             );
+            // Names Temps did not give, on images uploaded to an older
+            // version. In the background, once per server.
+            let uploaded_image_names = Arc::new(
+                temps_docker_housekeeping::services::uploaded_image_names::UploadedImageNamesService::new(
+                    db.clone(),
+                    encryption_service.clone(),
+                    config_service.clone(),
+                    local_workloads.local_workloads_enabled().then(|| {
+                        Arc::new(crate::services::DefaultDockerClient)
+                            as Arc<dyn temps_docker_housekeeping::services::uploaded_image_names::ImageNameHost>
+                    }),
+                    deployment_service.clone(),
+                ),
+            );
+            context.register_service(uploaded_image_names.clone());
+            tokio::spawn(async move { uploaded_image_names.run().await });
             // Checkouts that older versions left in /tmp. In the background:
             // the first sweep may delete gigabytes and must not delay startup.
             #[cfg(target_os = "linux")]
@@ -1746,6 +1762,11 @@ impl TempsPlugin for DeploymentsPlugin {
                 handlers::docker_disk_usage::configure_routes()
                     .with_state(Arc::new(crate::services::DockerDiskUsageService::local())),
             )
+            .merge(
+                handlers::uploaded_image_names::configure_routes().with_state(
+                    context.require_service::<temps_docker_housekeeping::services::uploaded_image_names::UploadedImageNamesService>(),
+                ),
+            )
             .merge(deployment_token_routes)
             .merge(traefik_discovery_routes)
             .merge(compose_check_routes)
@@ -1864,6 +1885,7 @@ impl TempsPlugin for DeploymentsPlugin {
                 node_state_schema,
                 <handlers::ci_dispatch::CiDispatchApiDoc as UtoimaOpenApi>::openapi(),
                 <handlers::docker_disk_usage::DockerDiskUsageApiDoc as UtoimaOpenApi>::openapi(),
+                <handlers::uploaded_image_names::UploadedImageNamesApiDoc as UtoimaOpenApi>::openapi(),
                 deployment_tokens_schema,
                 traefik_discovery_schema,
                 compose_check_schema,

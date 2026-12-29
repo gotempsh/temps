@@ -140,6 +140,9 @@ pub enum MfaChallengeError {
     },
     #[error("MFA verifier configuration is invalid for user {user_id}: {reason}")]
     VerifierConfiguration { user_id: i32, reason: String },
+    /// No code can be checked against it, so trying another one does not help.
+    #[error("The stored second factor of user {user_id} cannot be read: {reason}")]
+    SecretUnreadable { user_id: i32, reason: String },
     #[error("MFA verification clock failed for user {user_id}: {reason}")]
     VerificationClock { user_id: i32, reason: String },
     #[error("MFA verifier could not run for user {user_id}: {reason}")]
@@ -170,8 +173,10 @@ pub enum MfaChallengeError {
 impl MfaChallengeError {
     fn from_guard(error: crate::mfa_guard::MfaGuardError) -> Self {
         match error {
-            crate::mfa_guard::MfaGuardError::InvalidSecret { user_id, reason }
-            | crate::mfa_guard::MfaGuardError::InvalidRecoveryCodes { user_id, reason } => {
+            crate::mfa_guard::MfaGuardError::InvalidSecret { user_id, reason } => {
+                MfaChallengeError::SecretUnreadable { user_id, reason }
+            }
+            crate::mfa_guard::MfaGuardError::InvalidRecoveryCodes { user_id, reason } => {
                 MfaChallengeError::VerifierConfiguration { user_id, reason }
             }
             crate::mfa_guard::MfaGuardError::VerifierUnavailable { user_id, reason }
@@ -939,10 +944,17 @@ impl AuthService {
             .external_url
             .unwrap_or_else(|| DEFAULT_EXTERNAL_URL.to_string());
 
-        let _ = self
+        if let Err(error) = self
             .email_service
             .send_verification_email(&request.email, &verification_token, &base_url)
-            .await;
+            .await
+        {
+            warn!(
+                user_id = updated_user.id,
+                %error,
+                "Verification email not sent"
+            );
+        }
 
         Ok(updated_user)
     }
@@ -1231,10 +1243,13 @@ impl AuthService {
                 .external_url
                 .unwrap_or_else(|| DEFAULT_EXTERNAL_URL.to_string());
 
-            let _ = self
+            if let Err(error) = self
                 .email_service
                 .send_password_reset_email(email, &reset_token, &base_url)
-                .await;
+                .await
+            {
+                warn!(user_id = user.id, %error, "Password reset email not sent");
+            }
         }
         Ok(())
     }
@@ -1675,8 +1690,27 @@ impl AuthService {
     /// Checks specifically for an enabled *email* notification provider —
     /// not just any provider — because password reset and email
     /// verification require real inbox delivery, not a Slack/webhook channel.
-    pub async fn is_email_configured(&self) -> bool {
-        self.email_service.is_email_provider_configured().await
+    pub async fn is_email_configured(&self) -> Result<bool, UserAuthError> {
+        self.email_service
+            .is_email_provider_configured()
+            .await
+            .map_err(|e| email_check_failed("an email provider", e))
+    }
+
+    /// Whether password reset and email verification mail can be sent: an
+    /// administrator marked an enabled email provider for account emails.
+    /// Account emails use no other provider, so this, not
+    /// [`is_email_configured`](Self::is_email_configured), says whether
+    /// password reset is available.
+    ///
+    /// A failed check is [`UserAuthError::EmailConfigurationCheckFailed`],
+    /// never `Ok(false)`, so callers can tell "could not look" from "nothing
+    /// is set up" and do not send an administrator to fix a correct setup.
+    pub async fn is_account_email_configured(&self) -> Result<bool, UserAuthError> {
+        self.email_service
+            .is_account_email_configured()
+            .await
+            .map_err(|e| email_check_failed("a provider for account emails", e))
     }
 
     /// Tell an account's previous address that it was replaced; does nothing
@@ -2285,6 +2319,22 @@ pub fn validate_password_complexity(password: &str) -> Result<(), UserAuthError>
     Ok(())
 }
 
+/// Logs a failed email configuration check and turns it into its typed error.
+fn email_check_failed(
+    check: &'static str,
+    error: temps_core::notifications::NotificationError,
+) -> UserAuthError {
+    tracing::error!(
+        check,
+        error = %error,
+        "Could not check whether {check} is configured; treating email as unavailable"
+    );
+    UserAuthError::EmailConfigurationCheckFailed {
+        check,
+        reason: error.to_string(),
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum UserAuthError {
     // Deliberately NOT `#[from]` -- see the manual `From<sea_orm::DbErr>` impl
@@ -2311,6 +2361,10 @@ pub enum UserAuthError {
     EmailServiceNotConfigured,
     #[error("Email service error: {0}")]
     EmailServiceError(String),
+    /// Reading the notification providers failed (a database error, for
+    /// example), so whether email is set up is unknown.
+    #[error("Could not check whether {check} is configured: {reason}")]
+    EmailConfigurationCheckFailed { check: &'static str, reason: String },
     #[error("Encryption error: {0}")]
     EncryptionError(String),
     /// Raised at login when `require_mfa_for_admins` is enabled, the user
@@ -2460,12 +2514,14 @@ mod tests {
             Ok(())
         }
 
-        async fn send_transactional_email(
+        async fn send_account_email(
             &self,
             message: temps_core::notifications::EmailMessage,
         ) -> Result<(), NotificationError> {
-            // The auth flows now send via the transactional path; record it
-            // through the same logic the tests assert against.
+            // Reset and verification mail must take the account-email path,
+            // which only uses providers marked for it; record it through the
+            // same logic the tests assert against. Nothing else is recorded,
+            // so a flow that fell back to another path sends no token here.
             self.send_email(message).await
         }
 
@@ -2484,6 +2540,10 @@ mod tests {
 
         async fn is_email_provider_configured(&self) -> Result<bool, NotificationError> {
             // Always configured for tests
+            Ok(true)
+        }
+
+        async fn is_account_email_configured(&self) -> Result<bool, NotificationError> {
             Ok(true)
         }
     }
@@ -2690,7 +2750,7 @@ mod tests {
             emails.clone(),
             crate::mfa_guard::test_support::encryption(),
         );
-        assert!(!auth.is_email_configured().await);
+        assert!(!auth.is_email_configured().await.unwrap());
         auth.tell_previous_address("old@example.test", false)
             .await
             .unwrap();
@@ -5079,7 +5139,7 @@ mod tests {
 
         assert!(matches!(
             result,
-            Err(MfaChallengeError::VerifierConfiguration { user_id, .. })
+            Err(MfaChallengeError::SecretUnreadable { user_id, .. })
                 if user_id == user.id
         ));
     }
@@ -5287,7 +5347,7 @@ mod tests {
 
         // Delegates to the notification service's email-provider check; the
         // test mock reports an email provider is configured.
-        assert!(auth_service.is_email_configured().await);
+        assert!(auth_service.is_email_configured().await.unwrap());
     }
 
     #[tokio::test]

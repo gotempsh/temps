@@ -632,6 +632,7 @@ pub async fn get_mcp(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Missing secrets:read permission"),
         (status = 404, description = "MCP server or field not found"),
+        (status = 409, description = "The stored value does not open with the server's encryption key"),
         (status = 500, description = "Configuration read or audit failed"),
     ),
     security(("bearer_auth" = []))
@@ -1149,6 +1150,7 @@ pub async fn get_global_mcp(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Missing secrets:read permission"),
         (status = 404, description = "MCP server or field not found"),
+        (status = 409, description = "The stored value does not open with the server's encryption key"),
         (status = 500, description = "Configuration read or audit failed"),
     ),
     security(("bearer_auth" = []))

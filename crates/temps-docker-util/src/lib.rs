@@ -15,6 +15,7 @@
 //!   the dump's exit status.
 //! - [`helper_limits`]: bound the memory of the containers Temps runs its own
 //!   work in.
+//! - [`image_archive`]: give an image archive one name before Docker loads it.
 //! - [`image_removal`]: remove images only when no container, running or
 //!   stopped, was created from them.
 //! - [`image_reference`]: the one spelling image references are compared by,
@@ -39,6 +40,8 @@ pub mod dump_script;
 pub mod error;
 pub mod exec;
 pub mod helper_limits;
+pub mod image_archive;
+pub mod image_names;
 pub mod image_reference;
 pub mod image_removal;
 pub mod image_user;

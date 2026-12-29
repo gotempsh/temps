@@ -93,12 +93,14 @@ fn environment_links(
 struct OrderedLinks {
     domains: Vec<String>,
     primary_url: Option<String>,
+    primary_extent: Option<temps_core::environment_address::ReachExtent>,
     no_address_reason: Option<String>,
 }
 
 /// Put the primary address first. A custom domain or private address is
 /// served by the same listener as the generated URL, so it takes its scheme
-/// and port; a tunnel host is served by the tunnel, on `https`. Without an
+/// and port; a tunnel host is served by the tunnel, on `https`; one Temps
+/// opened from this server is linked at the URL that opened. Without an
 /// answer from reachability the stored order stays, as before ADR 068.
 fn primary_first(
     links: Vec<String>,
@@ -110,6 +112,7 @@ fn primary_first(
         return OrderedLinks {
             domains: links,
             primary_url: None,
+            primary_extent: None,
             no_address_reason: None,
         };
     };
@@ -117,6 +120,7 @@ fn primary_first(
         return OrderedLinks {
             domains: links,
             primary_url: None,
+            primary_extent: None,
             no_address_reason: address.no_address_reason.clone(),
         };
     };
@@ -127,7 +131,8 @@ fn primary_first(
     };
     let wanted = primary.address.to_ascii_lowercase();
     let is_primary = |link: &String| host_of(link).as_deref() == Some(wanted.as_str());
-    let url = match primary.kind {
+    let opened = primary.url.clone();
+    let url = opened.unwrap_or_else(|| match primary.kind {
         // A bound tunnel host is listed on the generated listener's scheme
         // and port, which is not how the tunnel serves it.
         AddressKind::TunnelHost => https_url(&primary.address),
@@ -136,12 +141,13 @@ fn primary_first(
             .find(|link| is_primary(link))
             .cloned()
             .unwrap_or_else(|| on_listener_of(generated_url, &primary.address)),
-    };
+    });
     let mut domains = vec![url.clone()];
     domains.extend(links.into_iter().filter(|l| !is_primary(l)));
     OrderedLinks {
         domains,
         primary_url: Some(url),
+        primary_extent: primary.extent,
         no_address_reason: None,
     }
 }
@@ -343,6 +349,7 @@ impl DeploymentService {
                     slug: env.slug,
                     domains: ordered.domains,
                     primary_url: ordered.primary_url,
+                    primary_extent: ordered.primary_extent,
                     no_address_reason: ordered.no_address_reason,
                     reachability_warning: address.and_then(|a| a.warning),
                 },
@@ -610,6 +617,8 @@ mod environment_link_tests {
                     address: host.to_string(),
                     kind,
                     way_in: None,
+                    extent: None,
+                    url: None,
                 },
             ),
             no_address_reason: no_address.map(str::to_string),
@@ -694,6 +703,22 @@ mod environment_link_tests {
         assert!(!ordered
             .domains
             .contains(&"http://shop-production.example.org:8080".to_string()));
+
+        // One Temps opened from this server is linked at the URL that
+        // opened (the external URL can carry the console's own port), and
+        // says who it works for.
+        let mut inside = address(Some(("shop.example.com", AddressKind::Private)), None);
+        if let Some(primary) = inside.primary.as_mut() {
+            primary.extent = Some(temps_core::environment_address::ReachExtent::Network);
+            primary.url = Some("http://shop.example.com:8088".to_string());
+        }
+        let ordered = primary_first(links.clone(), generated, Some(&inside));
+        assert_eq!(ordered.domains[0], "http://shop.example.com:8088");
+        assert_eq!(ordered.domains.len(), links.len());
+        assert_eq!(
+            ordered.primary_extent,
+            Some(temps_core::environment_address::ReachExtent::Network)
+        );
 
         // Nobody can reach it: the links stay, the reason is reported.
         let none = primary_first(

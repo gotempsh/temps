@@ -13,9 +13,24 @@ use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
 use crate::check::{CheckResult, LoginChecker, LoginToCheck};
 use crate::services::{NewRegistryLogin, RegistryLoginService};
 
-/// `None` only when there is no Docker to run a database in. A migration that
-/// fails is a failure.
+/// The database of a server that has started with [`encryption`]. `None` only
+/// when there is no Docker to run one in. A migration that fails is a failure.
 pub(crate) async fn database() -> Option<TestDatabase> {
+    let database = database_before_the_first_start().await?;
+    start_with(&database, encryption()).await;
+    Some(database)
+}
+
+/// What a start does with its key before any plugin runs.
+pub(crate) async fn start_with(database: &TestDatabase, encryption: Arc<EncryptionService>) {
+    let provider = Arc::new(encryption.local_key_provider());
+    temps_config::data_keys::DataKeys::new(database.connection_arc(), encryption, provider)
+        .ensure_derivation_key()
+        .await
+        .expect("the server starts with any key");
+}
+
+pub(crate) async fn database_before_the_first_start() -> Option<TestDatabase> {
     match TestDatabase::with_migrations().await {
         Ok(database) => Some(database),
         Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
@@ -37,8 +52,18 @@ pub(crate) fn config(db: Arc<DatabaseConnection>) -> Arc<ConfigService> {
     Arc::new(ConfigService::new(Arc::new(config), db))
 }
 
+pub(crate) fn encryption() -> Arc<EncryptionService> {
+    Arc::new(EncryptionService::new(&"0".repeat(64)).unwrap())
+}
+
 pub(crate) fn logins(db: Arc<DatabaseConnection>) -> Arc<RegistryLoginService> {
-    let encryption = Arc::new(EncryptionService::new(&"0".repeat(64)).unwrap());
+    logins_with(db, encryption())
+}
+
+pub(crate) fn logins_with(
+    db: Arc<DatabaseConnection>,
+    encryption: Arc<EncryptionService>,
+) -> Arc<RegistryLoginService> {
     Arc::new(RegistryLoginService::new(
         db.clone(),
         encryption,

@@ -1513,6 +1513,34 @@ async fn an_entrypoint_needing_a_capability_is_annotated_and_explained() {
 }
 
 #[tokio::test]
+async fn an_image_that_has_to_start_as_root_is_annotated_and_explained() {
+    let output = "ready for start up\nnginx: [emerg] chown(\"/var/cache/nginx/client_temp\", 101) failed (1: Operation not permitted)";
+    let deployer = crash_looping(output, 1, None);
+    let job = builder().build(deployer.clone()).unwrap();
+    let writer = Arc::new(RecordingLogWriter::default());
+    let context = context_writing_to(&writer);
+
+    let message = execution_message(
+        deploy(&job, &context, &deployer, &NodeAssignment::Local, false)
+            .await
+            .unwrap_err(),
+    );
+    assert!(
+        message.starts_with("Container keeps restarting during startup [image_needs_root] ("),
+        "{message}"
+    );
+    // The image's own words stay in the job log.
+    assert!(!message.contains("client_temp"), "{message}");
+    let lines = writer.lines.lock().unwrap().clone();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("nginxinc/nginx-unprivileged instead of nginx")),
+        "{lines:?}"
+    );
+}
+
+#[tokio::test]
 async fn unreadable_file_capabilities_infer_net_bind_service() {
     let deployer = crash_looping(TINI_EPERM, 1, Some(Err("archive refused".to_string())));
     let job = builder().build(deployer.clone()).unwrap();

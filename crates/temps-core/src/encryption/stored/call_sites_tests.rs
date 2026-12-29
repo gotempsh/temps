@@ -157,6 +157,10 @@ const WRITERS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "temps-environments/src/services/env_var_encryption_backfill.rs",
+        &["env_vars.value"],
+    ),
+    (
         "temps-environments/src/services/env_var_service.rs",
         &["env_vars.value"],
     ),
@@ -382,6 +386,7 @@ const WRITERS: &[(&str, &[&str])] = &[
 const COOKIE: &str = "sealed with the cookie key, which protects no stored value";
 const RECIPIENT: &str = "sealed for one node or request with that recipient's key";
 const SERVICE: &str = "the encryption service itself";
+const KEY_PROVIDER: &str = "data keys sealed by the key service, kept as wraps and not as values";
 
 /// Files that call an `encrypt` which stores nothing under the installation
 /// key.
@@ -389,11 +394,13 @@ const OTHERS: &[(&str, &str)] = &[
     ("temps-auth/src/handlers.rs", COOKIE),
     ("temps-auth/src/oidc_handler.rs", COOKIE),
     ("temps-auth/src/plugin_page.rs", COOKIE),
+    ("temps-config/src/vault_key_provider.rs", KEY_PROVIDER),
     ("temps-core/src/cookie_crypto.rs", COOKIE),
     ("temps-core/src/ecies.rs", RECIPIENT),
     ("temps-core/src/encryption.rs", SERVICE),
     ("temps-core/src/encryption/keys.rs", SERVICE),
     ("temps-core/src/encryption/project_keys.rs", SERVICE),
+    ("temps-core/src/encryption/saves.rs", SERVICE),
     ("temps-core/src/preview_grant.rs", COOKIE),
     ("temps-core/src/sealed_request.rs", RECIPIENT),
     ("temps-external-plugins/src/actor.rs", COOKIE),
@@ -642,4 +649,273 @@ fn an_inline_test_module_and_comments_are_not_production_code() {
     );
     let declared = "#[cfg(test)]\nmod tests;\nfn seal() { x.encrypt( }\n";
     assert!(production_code(declared).contains(".encrypt("));
+}
+
+/// The files that, on their own, encrypt a value that is stored already or
+/// make a key that has to last, and what in them stops that while the
+/// encryption key is not known to be the installation's own. With the wrong
+/// key file such a step damages what the right one would still open.
+const ASK_FOR_THE_KEY: &[(&str, &str)] = &[
+    (
+        "temps-ai-agents/src/services/config_service.rs",
+        "check_key(",
+    ),
+    (
+        "temps-ai-agents/src/services/definition_service.rs",
+        "check_key(",
+    ),
+    (
+        "temps-ai-agents/src/services/legacy_encryption.rs",
+        "installation_key_is_recorded(",
+    ),
+    (
+        "temps-auth/src/mfa_guard.rs",
+        "installation_key_is_recorded(",
+    ),
+    (
+        "temps-ci-tokens/src/services/deployment_token_service/mod.rs",
+        "replaceable_values(",
+    ),
+    (
+        "temps-cli/src/commands/cloud_telemetry_backfill.rs",
+        "installation_key_is_recorded(",
+    ),
+    ("temps-cli/src/commands/domain.rs", "settle_for_command("),
+    ("temps-cloud-client/src/link.rs", "unless_plain("),
+    ("temps-cloud/src/plugin.rs", "installation_key_is_recorded("),
+    (
+        "temps-config/src/cluster_ca.rs",
+        "encryption_key_is_doubted(",
+    ),
+    ("temps-domains/src/tls/repository.rs", "replaceable_values("),
+    (
+        "temps-environments/src/services/env_var_encryption_backfill.rs",
+        "installation_key_is_recorded(",
+    ),
+    (
+        "temps-environments/src/services/env_var_service.rs",
+        "installation_key_is_recorded(",
+    ),
+    (
+        "temps-git/src/services/git_provider_manager/tokens.rs",
+        "installation_key_is_doubted(",
+    ),
+    ("temps-otel/src/plugin.rs", "encryption_key_is_recorded("),
+    (
+        "temps-providers/src/managed_tls.rs",
+        "installation_key_is_doubted(",
+    ),
+    (
+        "temps-registry-logins/src/services/settings_copy.rs",
+        "installation_key_is_recorded(",
+    ),
+    ("temps-routes/src/gate.rs", "installation_key_is_doubted("),
+    (
+        "temps-workflows/src/project_keys.rs",
+        "installation_key_is_doubted(",
+    ),
+];
+
+/// How many calls seal a value in each file of [`WRITERS`]. A new one has to be looked at once,
+/// also in a file that sealed something before.
+const CALLS: &[(&str, usize)] = &[
+    ("temps-ai-agents/src/handlers/ai_provider_login.rs", 1),
+    ("temps-ai-agents/src/handlers/ai_providers.rs", 3),
+    ("temps-ai-agents/src/handlers/trigger.rs", 1),
+    ("temps-ai-agents/src/services/config_service.rs", 4),
+    ("temps-ai-agents/src/services/definition_service.rs", 1),
+    ("temps-ai-agents/src/services/secret_service.rs", 1),
+    ("temps-ai-chat/src/secret_slots.rs", 1),
+    ("temps-ai-chat/src/sensitive.rs", 1),
+    ("temps-ai-gateway/src/services/provider_key_service.rs", 3),
+    ("temps-analytics/src/cookieless.rs", 1),
+    ("temps-auth/src/approvals/service/mod.rs", 2),
+    ("temps-auth/src/cli_device_handler.rs", 1),
+    ("temps-auth/src/mfa_guard.rs", 1),
+    ("temps-auth/src/oidc_service.rs", 2),
+    ("temps-auth/src/oidc_service/provider_change.rs", 1),
+    ("temps-backup/src/services/backup/s3_sources.rs", 2),
+    ("temps-backup/src/services/restore.rs", 3),
+    ("temps-ci-tokens/src/services/ci_dispatch.rs", 3),
+    (
+        "temps-ci-tokens/src/services/deployment_token_service/mod.rs",
+        3,
+    ),
+    ("temps-cli/src/commands/domain.rs", 1),
+    ("temps-cli/src/commands/serve/stateless.rs", 1),
+    ("temps-cli/src/commands/setup.rs", 4),
+    ("temps-cloud-client/src/state.rs", 1),
+    ("temps-config/src/app_settings/mod.rs", 1),
+    ("temps-config/src/app_settings/otel_backup.rs", 1),
+    ("temps-config/src/cluster_ca.rs", 2),
+    ("temps-deployments/src/services/sensitive_envelope.rs", 1),
+    ("temps-dns/src/services/domain_delivery.rs", 1),
+    ("temps-dns/src/services/provider_service.rs", 2),
+    ("temps-domains/src/domain_service.rs", 2),
+    ("temps-domains/src/tls/repository.rs", 2),
+    ("temps-email/src/services/provider_service.rs", 2),
+    ("temps-entities/src/s3_sources.rs", 3),
+    (
+        "temps-environments/src/services/env_var_encryption_backfill.rs",
+        1,
+    ),
+    ("temps-environments/src/services/env_var_service.rs", 2),
+    ("temps-environments/src/services/secret_service/mod.rs", 2),
+    ("temps-error-tracking/src/sentry/forwarding/settings.rs", 1),
+    (
+        "temps-git/src/services/git_provider_manager/connections.rs",
+        2,
+    ),
+    (
+        "temps-git/src/services/git_provider_manager/providers.rs",
+        2,
+    ),
+    (
+        "temps-git/src/services/git_provider_manager/reauthorize.rs",
+        2,
+    ),
+    ("temps-git/src/services/git_provider_manager/tokens.rs", 5),
+    ("temps-git/src/services/host_import.rs", 1),
+    ("temps-ingress/src/reachability/access_service.rs", 1),
+    ("temps-ingress/src/service.rs", 3),
+    ("temps-ingress/src/service/ensure.rs", 1),
+    ("temps-monitoring/src/http_checks/automatic.rs", 1),
+    ("temps-monitoring/src/http_checks/mod.rs", 2),
+    ("temps-nodes/src/handlers/nodes.rs", 1),
+    ("temps-nodes/src/services/node_pairing_admin.rs", 1),
+    ("temps-notifications/src/services.rs", 2),
+    ("temps-otel/src/plugin.rs", 1),
+    ("temps-project-groups/src/env_vars.rs", 3),
+    ("temps-project-groups/src/instantiation.rs", 1),
+    ("temps-projects/src/services/env_vars.rs", 1),
+    ("temps-projects/src/services/project/templates.rs", 1),
+    ("temps-projects/src/services/project/webhooks.rs", 1),
+    (
+        "temps-projects/src/services/project/webhooks/bitbucket.rs",
+        1,
+    ),
+    ("temps-projects/src/services/project/webhooks/gitea.rs", 1),
+    ("temps-projects/src/services/project/webhooks/github.rs", 1),
+    ("temps-projects/src/services/project/webhooks/gitlab.rs", 1),
+    ("temps-providers/src/managed_tls.rs", 2),
+    ("temps-providers/src/postgres_lifecycle.rs", 1),
+    ("temps-providers/src/services/manager/cluster_auth.rs", 2),
+    ("temps-providers/src/services/manager/crud.rs", 1),
+    (
+        "temps-providers/src/services/manager/environment_postgres_login.rs",
+        1,
+    ),
+    ("temps-providers/src/services/manager/import.rs", 1),
+    ("temps-providers/src/services/manager/lifecycle.rs", 1),
+    ("temps-providers/src/services/manager/persistence.rs", 1),
+    (
+        "temps-providers/src/services/manager/project_postgres_login.rs",
+        1,
+    ),
+    ("temps-providers/src/services/manager/runtime_limits.rs", 1),
+    ("temps-registry-logins/src/services/login_service.rs", 3),
+    ("temps-registry-logins/src/services/settings_copy.rs", 2),
+    ("temps-revenue/src/service/integration.rs", 2),
+    ("temps-routes/src/gate.rs", 1),
+    ("temps-service-access/src/authority/mod.rs", 1),
+    ("temps-service-access/src/service.rs", 1),
+    ("temps-status-page/src/services/checks/service.rs", 3),
+    ("temps-status-page/src/services/webhooks/service.rs", 1),
+    ("temps-webhooks/src/service.rs", 2),
+    ("temps-workflows/src/dev.rs", 1),
+    ("temps-workflows/src/payload.rs", 1),
+    ("temps-workflows/src/project_keys.rs", 1),
+];
+
+/// Files that encrypt what Temps makes itself, also with a key that opens none
+/// of the secrets people entered ([`crate::saves::MadeByTemps`]). None of them may
+/// write a column people enter secrets into this way: those show whether the key
+/// is the right one, and a value of that key would speak for it.
+const MADE_BY_TEMPS: &[(&str, usize)] = &[
+    ("temps-ai-chat/src/sensitive.rs", 1),
+    ("temps-analytics/src/cookieless.rs", 1),
+    ("temps-auth/src/approvals/service/mod.rs", 2),
+    ("temps-auth/src/cli_device_handler.rs", 1),
+    ("temps-backup/src/services/restore.rs", 1),
+    ("temps-ci-tokens/src/services/ci_dispatch.rs", 2),
+    (
+        "temps-ci-tokens/src/services/deployment_token_service/mod.rs",
+        2,
+    ),
+    ("temps-deployments/src/services/sensitive_envelope.rs", 1),
+    ("temps-domains/src/domain_service.rs", 2),
+    ("temps-domains/src/tls/repository.rs", 1),
+    ("temps-service-access/src/authority/mod.rs", 1),
+];
+
+#[test]
+fn a_new_call_for_what_temps_makes_itself_is_looked_at() {
+    let found: Vec<(String, usize)> = sources()
+        .into_iter()
+        .map(|(file, code)| {
+            let calls = code.matches(".made_by_temps()").count();
+            (file, calls)
+        })
+        .filter(|(_, calls)| *calls > 0)
+        .collect();
+    let listed: Vec<(String, usize)> = MADE_BY_TEMPS
+        .iter()
+        .map(|(file, calls)| (file.to_string(), *calls))
+        .collect();
+    assert_eq!(
+        found, listed,
+        "`made_by_temps` is for values nobody entered, that can be made again. If the new call \
+         is for one, correct MADE_BY_TEMPS"
+    );
+}
+
+const LOOK_AT_IT: &str = "If the new call runs without someone entering the value, and what it \
+                          seals is stored already or has to last, first ask \
+                          temps_config::installation_key_is_recorded: with the wrong key file \
+                          the value would be lost once the right one is back. Add the file to \
+                          ASK_FOR_THE_KEY then. In any case correct the number in CALLS";
+
+#[test]
+fn a_new_call_that_seals_a_value_is_looked_at() {
+    let listed: BTreeMap<&str, usize> = CALLS.iter().copied().collect();
+    let stores_nothing: BTreeSet<&str> = OTHERS.iter().map(|(file, _)| *file).collect();
+    let found: BTreeMap<String, usize> = sources()
+        .into_iter()
+        .filter(|(file, _)| !stores_nothing.contains(file.as_str()))
+        .map(|(file, code)| {
+            let calls = SEALING_CALLS.iter().map(|call| code.matches(call).count());
+            (file, calls.sum())
+        })
+        .filter(|(_, calls)| *calls > 0)
+        .collect();
+    let differ: Vec<String> = found
+        .iter()
+        .filter(|(path, calls)| listed.get(path.as_str()) != Some(*calls))
+        .map(|(path, calls)| format!("{path} has {calls}"))
+        .chain(
+            listed
+                .keys()
+                .filter(|path| !found.contains_key(**path))
+                .map(|path| format!("{path} has none")),
+        )
+        .collect();
+    assert!(
+        differ.is_empty(),
+        "The calls that seal a value changed: {differ:?}. {LOOK_AT_IT}"
+    );
+}
+
+#[test]
+fn a_step_that_seals_by_itself_asks_whether_the_key_is_the_right_one() {
+    let sources = sources();
+    for (path, question) in ASK_FOR_THE_KEY {
+        let code = sources
+            .get(*path)
+            .unwrap_or_else(|| panic!("{path} is gone: correct ASK_FOR_THE_KEY"));
+        assert!(
+            code.matches(question).count() > code.matches(&format!("fn {question}")).count(),
+            "{path} no longer calls {question}..): with the wrong encryption_key file it would \
+             damage stored values"
+        );
+    }
 }

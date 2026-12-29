@@ -1972,6 +1972,16 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         loaded
     }
 
+    /// The settings as last read, however long ago, without waiting: for a
+    /// caller that cannot. `None` before the first read and right after a
+    /// change, until something reads them again.
+    pub fn last_read_settings(&self) -> Option<Arc<AppSettings>> {
+        self.settings_snapshot
+            .load()
+            .as_ref()
+            .map(|cached| Arc::clone(&cached.settings))
+    }
+
     /// The cached snapshot, if it is younger than [`SETTINGS_CACHE_TTL`].
     fn fresh_settings(&self) -> Option<Arc<AppSettings>> {
         self.settings_snapshot
@@ -3979,6 +3989,39 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         transaction.commit().await?;
         self.invalidate_settings_cache().await;
         Ok(result)
+    }
+
+    /// Whether `encryption`'s key is not this installation's. Nothing that has
+    /// to last is made with it then.
+    pub(crate) async fn encryption_key_is_doubted(
+        &self,
+        encryption: &temps_core::EncryptionService,
+    ) -> Result<bool, ConfigServiceError> {
+        Ok(crate::installation_key_is_doubted(self.db.as_ref(), encryption).await?)
+    }
+
+    /// What is known about the encryption key of this process, for an
+    /// administrator.
+    pub async fn encryption_key_status(
+        &self,
+        encryption: &temps_core::EncryptionService,
+    ) -> Result<crate::InstallationKeyStatus, ConfigServiceError> {
+        Ok(crate::installation_key_doubt::status(self.db.as_ref(), encryption).await?)
+    }
+
+    /// Whether `encryption`'s key is on record as this installation's own, so
+    /// that Temps may encrypt with it what nobody just entered. One that cannot
+    /// be looked up is not.
+    pub async fn encryption_key_is_recorded(
+        &self,
+        encryption: &temps_core::EncryptionService,
+    ) -> bool {
+        crate::installation_key_is_recorded(self.db.as_ref(), encryption)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::error!(%error, "Could not read whether the encryption key is recorded");
+                false
+            })
     }
 
     /// Persist cluster CA material exactly once and return the material that

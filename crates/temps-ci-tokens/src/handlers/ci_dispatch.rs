@@ -134,7 +134,7 @@ async fn claim(
     Path(id): Path<Uuid>,
     Json(request): Json<RunnerClaim>,
 ) -> Result<impl IntoResponse, Problem> {
-    let result = match state.dispatch.claim(id, &request.identity_token).await {
+    let result = match state.dispatch.claim(id, &request).await {
         Ok(result) => result,
         Err(error) => {
             if matches!(error, CiError::Identity { .. }) {

@@ -96,6 +96,12 @@ pub const STEP_UP_TTL_MINUTES: i64 = 5;
 ///   one. It keeps everything else its permissions allow, and an API key may
 ///   still rotate itself.
 ///
+/// # Always a person with a second factor
+///
+/// Keeping an encryption key that does not open every stored secret
+/// ([`SensitiveAction::KeepEncryptionKey`]) cannot be undone, so it needs both
+/// whatever the settings say.
+///
 /// # Operators who want the stricter posture
 ///
 /// `AppSettings::require_mfa_for_admins` covers both sign-in paths: a
@@ -172,6 +178,28 @@ impl SensitiveActionAuthorizer for DefaultSensitiveActionAuthorizer {
     ) -> Result<SensitiveActionDecision, SensitiveActionAuthorizationError> {
         match action_assurance(action) {
             ActionAssurance::StepUp => {}
+            ActionAssurance::PersonWithSecondFactor => match principal {
+                SensitiveActionPrincipal::UserSession {
+                    mfa_enabled: true, ..
+                } => {}
+                SensitiveActionPrincipal::UserSession {
+                    mfa_enabled: false, ..
+                } => {
+                    return Ok(SensitiveActionDecision::RequireVerification {
+                        mfa_setup_required: true,
+                    });
+                }
+                SensitiveActionPrincipal::ApiKey { .. }
+                | SensitiveActionPrincipal::CliToken { .. }
+                | SensitiveActionPrincipal::DeploymentToken { .. }
+                | SensitiveActionPrincipal::Unattended { .. } => {
+                    return Ok(SensitiveActionDecision::Deny {
+                        reason: "it cannot be undone, so it needs a person signed in to the \
+                                 console with a second factor, not a key or a token"
+                            .to_string(),
+                    });
+                }
+            },
             ActionAssurance::SecondPerson => {
                 if self.approvals_on(action).await? {
                     return Ok(SensitiveActionDecision::RequireApproval);
@@ -366,6 +394,10 @@ enum ActionAssurance {
     /// account, which could then be the second person. While approvals are
     /// off it is [`StepUp`](Self::StepUp), as it always was.
     SecondPersonElseStepUp,
+    /// [`StepUp`](Self::StepUp), whatever the settings say: a person who has no
+    /// second factor sets one up first, and a machine credential is refused. For
+    /// what nobody can undo.
+    PersonWithSecondFactor,
     /// [`StepUp`](Self::StepUp) for the account's own browser session. While
     /// approvals are on, a machine credential is refused.
     StepUpInPerson,
@@ -379,7 +411,7 @@ pub(crate) fn may_need_second_person(
     principal: &SensitiveActionPrincipal,
 ) -> bool {
     match action_assurance(action) {
-        ActionAssurance::StepUp => false,
+        ActionAssurance::StepUp | ActionAssurance::PersonWithSecondFactor => false,
         ActionAssurance::SecondPerson | ActionAssurance::SecondPersonElseStepUp => true,
         ActionAssurance::StepUpInPerson => is_machine_credential(principal),
     }
@@ -444,6 +476,7 @@ fn action_assurance(action: &SensitiveAction) -> ActionAssurance {
         | SensitiveAction::ChangeTailnetPrincipals { .. }
         | SensitiveAction::PublishEnvironmentHosts { .. }
         | SensitiveAction::AllowContainerCapabilities { .. } => ActionAssurance::StepUp,
+        SensitiveAction::KeepEncryptionKey => ActionAssurance::PersonWithSecondFactor,
         SensitiveAction::CreateOidcProvider
         | SensitiveAction::UpdateOidcProvider { .. }
         | SensitiveAction::CreateOidcRoleMapping { .. }
@@ -492,6 +525,8 @@ pub enum StepUpError {
     UserNotFound { user_id: i32 },
     #[error("Session {session_id} for user {user_id} is invalid or expired")]
     SessionNotFound { user_id: i32, session_id: i32 },
+    #[error("The stored second factor of user {user_id} cannot be read: {reason}")]
+    SecretUnreadable { user_id: i32, reason: String },
     #[error("Failed to verify MFA for user {user_id}: {reason}")]
     Verification { user_id: i32, reason: String },
     #[error("Failed to {operation} for user {user_id}, session {session_id:?}: {reason}")]
@@ -557,6 +592,9 @@ impl StepUpService {
                         session_id: Some(session_id),
                         reason,
                     }
+                }
+                crate::user_service::UserServiceError::MfaSecretUnreadable { user_id, reason } => {
+                    StepUpError::SecretUnreadable { user_id, reason }
                 }
                 other => StepUpError::Verification {
                     user_id,
@@ -730,7 +768,7 @@ mod tests {
         }
     }
 
-    fn session(
+    pub(super) fn session(
         step_up_expires_at: Option<chrono::DateTime<Utc>>,
     ) -> temps_entities::sessions::Model {
         temps_entities::sessions::Model {
@@ -1560,6 +1598,41 @@ mod tests {
             matches!(replay, Err(StepUpError::InvalidCode { .. })),
             "the same TOTP code must not elevate twice: {replay:?}"
         );
+    }
+
+    /// The server runs with another key file than the one the secret was sealed
+    /// with. No code can be right, and the answer says what helps.
+    #[tokio::test]
+    async fn a_second_factor_the_key_does_not_open_is_not_a_failed_code() {
+        let Some((db, service, user_id, session_id)) = step_up_env().await else {
+            return;
+        };
+        let original = temps_core::EncryptionService::new(&"9".repeat(64)).unwrap();
+        temps_entities::users::ActiveModel {
+            id: Set(user_id),
+            mfa_secret: Set(Some(format!(
+                "{}{}",
+                crate::mfa_guard::MFA_SECRET_ENCRYPTED_PREFIX,
+                original.encrypt_string(STEP_UP_SECRET).unwrap()
+            ))),
+            ..Default::default()
+        }
+        .update(db.db.as_ref())
+        .await
+        .unwrap();
+        let refused = service
+            .verify_and_elevate(user_id, session_id, &current_totp_code())
+            .await;
+        assert!(
+            matches!(refused, Err(StepUpError::SecretUnreadable { user_id: of, .. }) if of == user_id),
+            "{refused:?}"
+        );
+        let answer = crate::handlers::second_factor_unreadable();
+        assert_eq!(answer.status_code, StatusCode::CONFLICT);
+        let body = serde_json::to_string(&answer.body).unwrap();
+        for command in ["temps encryption-key keep", "--clear-mfa"] {
+            assert!(body.contains(command), "{command}: {body}");
+        }
     }
 
     #[tokio::test]

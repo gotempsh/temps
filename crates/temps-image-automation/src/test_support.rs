@@ -11,6 +11,9 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait};
 use temps_core::jobs::{JobQueue, JobReceiver, QueueError};
+use temps_core::notifications::{
+    EmailMessage, NotificationData, NotificationError, NotificationService,
+};
 use temps_core::{AuditLogger, AuditOperation, AuditResult, Job};
 use temps_entities::environment_image_sources as sources;
 use temps_test_utils::TestDatabase;
@@ -69,7 +72,7 @@ pub(crate) fn follow_tag(image: &str, tag: &str) -> ImageSourceConfig {
         semver_range: None,
         tag_pattern: None,
         interval_seconds: None,
-        paused: false,
+        paused: Some(false),
     }
 }
 
@@ -300,5 +303,49 @@ pub(crate) struct AnonymousAccess;
 impl RegistryAccessSource for AnonymousAccess {
     async fn access_for(&self, _project_id: i32, _repository: &ImageRepository) -> RegistryAccess {
         RegistryAccess::default()
+    }
+}
+
+/// Keeps what people are told, and refuses it when `failing`.
+#[derive(Default)]
+pub(crate) struct RecordingNotifications {
+    sent: Mutex<Vec<NotificationData>>,
+    failing: bool,
+}
+
+impl RecordingNotifications {
+    pub(crate) fn failing() -> Self {
+        Self {
+            failing: true,
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn sent(&self) -> Vec<NotificationData> {
+        self.sent.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl NotificationService for RecordingNotifications {
+    async fn send_email(&self, _message: EmailMessage) -> Result<(), NotificationError> {
+        Ok(())
+    }
+
+    async fn send_notification(
+        &self,
+        notification: NotificationData,
+    ) -> Result<(), NotificationError> {
+        self.sent.lock().unwrap().push(notification);
+        if self.failing {
+            return Err(NotificationError::ServiceUnavailable(
+                "no provider answered".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn is_configured(&self) -> Result<bool, NotificationError> {
+        Ok(true)
     }
 }

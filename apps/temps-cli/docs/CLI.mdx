@@ -7,7 +7,7 @@ export const metadata = {
 
 > Auto-generated documentation for the Temps CLI.
 >
-> Generated on: 2026-12-25
+> Generated on: 2026-12-28
 
 ## Installation
 
@@ -2532,7 +2532,7 @@ Follow an image, or replace what the environment follows
 | `--semver-range <range>` | Version requirement, e.g. ">=1.0.0, \<2.0.0" (policy semver) | - | No |
 | `--tag-pattern <regex>` | Only tags matching this expression count; its first group is what is compared (not with policy tag) | - | No |
 | `--interval <seconds>` | Seconds between scans, 60 to 86400 (default 300) | - | No |
-| `--paused` | Save the configuration without scanning | - | No |
+| `--paused` | Save the configuration without scanning; left out, a paused source stays paused until it is resumed | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `environments image-source sync <environment>`
@@ -4508,6 +4508,7 @@ Manage notification providers (Slack, Email, Webhook, Telegram, etc.)
 - `create-webhook-provider` - Create a new Webhook notification provider
 - `update-webhook-provider` - Update a Webhook notification provider
 - `reveal-provider-config` - Reveal notification provider config
+- `account-email` - Show which email provider sends password reset and verification emails, and what is missing
 
 ### `notifications list` (alias: `ls`)
 
@@ -4581,6 +4582,8 @@ Update a notification provider
 | `--bot-token <token>` | Bot token from @BotFather (for telegram) | - | No |
 | `--chat-id <id>` | Chat ID, e.g. -1001234567890 or @channelname (for telegram) | - | No |
 | `--topic-id <id>` | Forum topic ID (for telegram; empty string clears it) | - | No |
+| `--use-for-account-email` | Send password reset and email verification through this email provider (administrators only) | - | No |
+| `--no-use-for-account-email` | Stop sending account emails through this email provider (administrators only) | - | No |
 | `--json` | Output in JSON format | - | No |
 | `-y, --yes` | Skip confirmation prompts | - | No |
 | `--webhook-url-file <path>` | Read the Slack webhook URL from a file (- reads stdin) instead of --webhook-url | - | No |
@@ -4802,6 +4805,8 @@ Create a new Email notification provider
 | `--enabled` | Body field enabled | - | No |
 | `--no-enabled` | Set enabled to false | - | No |
 | `--name <value>` | Body field name [required] | - | Value needed |
+| `--use-for-account-email` | Send password reset and email verification through this provider (administrators only) | - | No |
+| `--no-use-for-account-email` | Set use_for_account_email to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -4841,6 +4846,16 @@ Update a Webhook notification provider
 ### `notifications reveal-provider-config <id> <field>`
 
 Reveal notification provider config
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `notifications account-email`
+
+Show which email provider sends password reset and verification emails, and what is missing
 
 **Options:**
 
@@ -5238,7 +5253,7 @@ Update a service
 | `--id <id>` | Service ID | - | Yes |
 | `-n, --name <name>` | Docker image name (e.g., postgres:18-alpine) | - | No |
 | `-s, --set <key=value>` | Set a parameter (repeatable) | `` | No |
-| `-e, --env <KEY=VALUE>` | Set a container environment override (repeatable, e.g. TZ=Europe/Madrid). Recreates the container; data is kept | `` | No |
+| `-e, --env <KEY=VALUE>` | Set a container environment override (repeatable, e.g. TZ=Europe/Madrid). Temps recreates a container on the control plane to apply it, and refuses when the new one would not see its data. It does not recreate one on a worker node | `` | No |
 | `--unset-env <KEY>` | Remove a container environment override (repeatable) | `` | No |
 | `--clear-env` | Remove every container environment override | - | No |
 
@@ -6256,7 +6271,7 @@ Pg upgrade commands
 **Subcommands:**
 
 - `list` - List recent upgrades for a single service (newest first, page size 50)
-- `start` - Start a new PostgreSQL major-version upgrade for a service
+- `start` - Start a new PostgreSQL major-version upgrade for a standalone service (clusters are not supported)
 - `get` - Get a single upgrade by id, scoped to a service
 - `cancel` - Cancel an in-flight upgrade
 - `get-logs` - Get the accumulated JSONL log content for an upgrade (for dashboard display)
@@ -6275,7 +6290,7 @@ List recent upgrades for a single service (newest first, page size 50)
 
 #### `services pg-upgrade start <service-id>`
 
-Start a new PostgreSQL major-version upgrade for a service
+Start a new PostgreSQL major-version upgrade for a standalone service (clusters are not supported)
 
 **Options:**
 
@@ -6361,6 +6376,7 @@ Manage platform settings
 - `public-ingress` - Show where third parties (webhooks, email tracking) call back into Temps, and whether it is reachable
 - `refresh-routes` - Rebuild the proxy route table now instead of waiting for the next change
 - `weekly-digest` - Generate and send the weekly digest now
+- `encryption-key` - Show whether the server runs with the encryption key its stored secrets need
 - `outbound` - List every address this server contacts and what stops it, or make the server private
 - `unenforced-rules` - List rules that are set on this server while the plugin that enforces them is not running
 - `onboarding` - Onboarding commands
@@ -6560,6 +6576,16 @@ Rebuild the proxy route table now instead of waiting for the next change
 ### `settings weekly-digest`
 
 Generate and send the weekly digest now
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `settings encryption-key`
+
+Show whether the server runs with the encryption key its stored secrets need
 
 **Options:**
 
@@ -11245,6 +11271,7 @@ Resource usage of the machine running the Temps control plane (what /monitoring/
 - `reporting` - Whether each worker reports metrics, and why not
 - `disk-health` - Latest software RAID and drive SMART health for a node
 - `alert-rules` - CPU, memory and disk alerts on a node
+- `uploaded-image-names` - Names Temps removed from uploaded images after an upgrade or kept, per server (instance administrators)
 - `docker-disk-usage` (`df`) - Docker disk usage by images, containers, volumes and build cache (docker system df) on the control-plane host
 
 ### `server status`
@@ -11368,6 +11395,17 @@ Delete a node's resource alert
 |------|-------------|---------|----------|
 | `--node <id>` | Node ID (0 = control plane) | `0` | No |
 | `-y, --yes` | Do not ask for confirmation | - | No |
+
+### `server uploaded-image-names`
+
+Names Temps removed from uploaded images after an upgrade or kept, per server (instance administrators)
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--node <id>` | Only this server (0 = control plane) | - | No |
+| `--json` | Output in JSON format | - | No |
 
 ### `server docker-disk-usage` (alias: `df`)
 
@@ -15723,7 +15761,7 @@ Search collected logs across every project and database you can access
 - `global-capabilities` - Global log capabilities
 - `global-facets-attrs` - Global log facets attrs
 - `global-histogram` - Global log histogram
-- `ingest` - Ingest newline-delimited JSON log lines with a log ingest key
+- `ingest` - Ingest newline-delimited JSON log lines with a log ingest key. If the server fails while storing them, the lines before the failure are kept, and sending the input again stores those twice. Keep a copy of what you pipe in
 - `ingest-budget` - The ingestion budget and the containers dropping lines over it, for the warnings on the log views
 - `tail` - Live tail logs via Server-Sent Events
 - `purge` - Purge all logs for a project before a given timestamp
@@ -16121,7 +16159,7 @@ Global log histogram
 
 ### `logs ingest`
 
-Ingest newline-delimited JSON log lines with a log ingest key
+Ingest newline-delimited JSON log lines with a log ingest key. If the server fails while storing them, the lines before the failure are kept, and sending the input again stores those twice. Keep a copy of what you pipe in
 
 **Options:**
 

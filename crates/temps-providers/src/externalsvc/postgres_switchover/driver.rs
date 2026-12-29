@@ -46,14 +46,14 @@
 use std::future::Future;
 use std::time::Duration;
 
+use temps_service_protocol::ServiceOperation;
 use tokio::time::Instant;
 use tracing::{info, warn};
 
 use super::command::{CommandError, MemberScriptError, PROMOTION_OUTCOME_SETTLES};
 use super::fence::{
-    catch_up_script, fence_script, lift_standby_fence_script, parse_catch_up, parse_fence,
-    parse_standby_lift, parse_unfence, unfence_script, CatchUp, FenceReport, FenceToken,
-    StandbyLift,
+    parse_catch_up, parse_fence, parse_standby_lift, parse_unfence, CatchUp, FenceReport,
+    FenceToken, StandbyLift,
 };
 use super::{
     format_lsn, preflight, primary_may_resume_writes, promotion_progress, settled_writable,
@@ -75,12 +75,12 @@ pub trait SwitchoverHost: Send + Sync {
     /// The monitor's rows now.
     async fn monitor_nodes(&self) -> Result<Vec<MonitorNode>, CommandError>;
 
-    /// Run `script` with `sh -c` as the `postgres` user in the container of
-    /// the data member the monitor calls `nodename`.
+    /// Run `operation` in the container of the data member the monitor calls
+    /// `nodename`.
     async fn run_in_member(
         &self,
         nodename: &str,
-        script: &str,
+        operation: &ServiceOperation,
     ) -> Result<ScriptOutput, CommandError>;
 
     /// Call `pgautofailover.perform_promotion(formation, nodename)` on the
@@ -262,17 +262,17 @@ async fn bounded<T>(
         })
 }
 
-/// Run `script` in `nodename` within `limit`, and read its result with
+/// Run `operation` in `nodename` within `limit`, and read its result with
 /// `parse`.
 async fn run_checked<T>(
     host: &dyn SwitchoverHost,
     limit: Duration,
     nodename: &str,
     what: &str,
-    script: &str,
+    operation: &ServiceOperation,
     parse: impl FnOnce(&str) -> Result<T, String>,
 ) -> Result<T, MemberScriptError> {
-    let output = bounded(limit, what, host.run_in_member(nodename, script))
+    let output = bounded(limit, what, host.run_in_member(nodename, operation))
         .await
         .map_err(|source| MemberScriptError::Command {
             what: what.to_string(),
@@ -333,7 +333,9 @@ async fn lift_fence(
         timings.step,
         primary,
         "lifting the read-only fence",
-        &unfence_script(host.fence_token()),
+        &ServiceOperation::LiftPrimaryFence {
+            token: host.fence_token().into(),
+        },
         parse_unfence,
     )
     .await;
@@ -437,10 +439,13 @@ pub async fn start_switchover(
         timings.step,
         &target,
         "lifting an earlier fence from the target",
-        &lift_standby_fence_script(host.fence_token()),
+        &ServiceOperation::LiftStandbyFence {
+            token: host.fence_token().into(),
+        },
         parse_standby_lift,
     )
     .await;
+    let lifted_from = matches!(lifted, Ok(StandbyLift::Lifted)).then(|| target.clone());
     match lifted {
         Ok(StandbyLift::Unfenced) => {}
         Ok(StandbyLift::Lifted) => {
@@ -464,6 +469,14 @@ pub async fn start_switchover(
             .into());
         }
         Err(error) => {
+            if let Some(refusal) = error.refusal().cloned() {
+                return Err(SwitchoverRefusal::OperationRefused {
+                    member: target,
+                    refusal,
+                    lifted_from: None,
+                }
+                .into());
+            }
             return Err(SwitchoverRefusal::TargetStillFenced {
                 target,
                 reason: error.to_string(),
@@ -486,7 +499,9 @@ pub async fn start_switchover(
         timings.step,
         &primary,
         "making the primary read-only",
-        &fence_script(host.fence_token()),
+        &ServiceOperation::FencePrimary {
+            token: host.fence_token().into(),
+        },
         parse_fence,
     )
     .await;
@@ -504,6 +519,14 @@ pub async fn start_switchover(
             ));
         }
         Err(error) if error.changed_nothing() => {
+            if let Some(refusal) = error.refusal().cloned() {
+                return Err(SwitchoverRefusal::OperationRefused {
+                    member: primary.clone(),
+                    refusal,
+                    lifted_from,
+                }
+                .into());
+            }
             return Err(failed(
                 SwitchoverStage::Fence,
                 error.to_string(),
@@ -555,14 +578,17 @@ pub async fn start_switchover(
     // ---- 4. the target must hold every acknowledged write ----
     on_stage(SwitchoverStage::CatchUp);
     let deadline = Instant::now() + timings.catch_up;
-    let script = catch_up_script(target_nodeid, fence_lsn);
+    let catch_up = ServiceOperation::CheckStandbyCatchUp {
+        standby_node_id: target_nodeid,
+        fence_lsn,
+    };
     let target_flushed = loop {
         let checked = run_checked(
             host,
             timings.step,
             &primary,
             "checking the target's replication",
-            &script,
+            &catch_up,
             parse_catch_up,
         )
         .await;
@@ -570,7 +596,22 @@ pub async fn start_switchover(
             Ok(CatchUp::Reached { flushed }) => break flushed,
             Ok(CatchUp::Behind { flushed }) => format!("flushed up to {}", format_lsn(flushed)),
             Ok(CatchUp::NotStreaming) => "not streaming from the primary".to_string(),
-            Err(error) => error.to_string(),
+            // Asking again after a refusal gets the same answer, and the
+            // primary is read-only meanwhile.
+            Err(error) => match error.refusal() {
+                Some(refusal) => {
+                    let after = release_fence(host, timings, &primary).await;
+                    return Err(failed(
+                        SwitchoverStage::CatchUp,
+                        format!(
+                            "'{primary}' could not be asked whether '{target}' caught up: {}",
+                            refusal.with_remedy()
+                        ),
+                        after,
+                    ));
+                }
+                None => error.to_string(),
+            },
         };
         if Instant::now() >= deadline {
             let after = release_fence(host, timings, &primary).await;
@@ -742,7 +783,9 @@ pub async fn lift_fence_once_standby(
                     timings.step,
                     old_primary,
                     "lifting the old primary's fence",
-                    &lift_standby_fence_script(host.fence_token()),
+                    &ServiceOperation::LiftStandbyFence {
+                        token: host.fence_token().into(),
+                    },
                     parse_standby_lift,
                 )
                 .await;
@@ -835,7 +878,9 @@ pub async fn supervise_promotion(
                         timings.step,
                         &started.primary,
                         "re-applying the read-only fence",
-                        &fence_script(host.fence_token()),
+                        &ServiceOperation::FencePrimary {
+                            token: host.fence_token().into(),
+                        },
                         parse_fence,
                     )
                     .await
