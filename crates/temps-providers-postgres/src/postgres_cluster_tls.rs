@@ -32,6 +32,8 @@
 //! `sslmode=require`, so replication and failover never depend on which
 //! certificate a member serves.
 
+use crate::postgres_cluster::AUTOCTL_CONFIG_HELPERS;
+
 /// Symlink naming the slot of the pair a data node serves, on the member's
 /// persistent volume and outside `PGDATA`; pg_autoctl's settings name
 /// `server.crt` / `server.key` through it.
@@ -92,7 +94,7 @@ if [ -z "${NODE_PORT:-}" ]; then
   echo "temps: NODE_PORT is not set in this container; it is not a pg_auto_failover data node" >&2
   exit 2
 fi
-if ! gosu postgres pg_autoctl config get --pgdata "$PGDATA" postgresql.pgdata >/dev/null 2>&1; then
+if ! autoctl_config_run get postgresql.pgdata; then
   echo "temps: $PGDATA is not an initialized pg_auto_failover data node yet" >&2
   exit 10
 fi
@@ -125,7 +127,9 @@ if ! pg_isready -q -h 127.0.0.1 -p "$NODE_PORT"; then
 fi"#;
 
 /// Shell helpers for the slots and the link. `config set` is pg_autoctl's
-/// own command: it rewrites its configuration and reloads PostgreSQL.
+/// own command: it rewrites its configuration and reloads PostgreSQL. The
+/// keeper then writes the file again, so the next `config` command can find
+/// it empty: every one goes through [`AUTOCTL_CONFIG_HELPERS`].
 const SLOT_FNS: &str = r#"LINK_CERT="$LINK/server.crt"
 LINK_KEY="$LINK/server.key"
 # Whether a certificate and key exist and belong together.
@@ -161,21 +165,14 @@ point_link_at() {
   mv -Tf "$LINK.next" "$LINK"
 }
 set_pair() {
-  gosu postgres pg_autoctl config set --pgdata "$PGDATA" ssl.cert_file "$1" >/dev/null
-  gosu postgres pg_autoctl config set --pgdata "$PGDATA" ssl.key_file "$2" >/dev/null
+  autoctl_config_set ssl.cert_file "$1"
+  autoctl_config_set ssl.key_file "$2"
 }
-# One pg_autoctl setting. The keeper rewrites its configuration while it
-# reloads, so a failed read is retried, and one that keeps failing stops the
-# script: guessing a value could pair one pair's certificate with another's key.
+# One pg_autoctl setting. One that cannot be read stops the script: guessing a
+# value could pair one pair's certificate with another's key.
 read_setting() {
-  for _ in 1 2 3 4 5; do
-    if VALUE=$(gosu postgres pg_autoctl config get --pgdata "$PGDATA" "$1" 2>/dev/null); then
-      printf '%s' "$VALUE"
-      return 0
-    fi
-    sleep 1
-  done
-  return 1
+  autoctl_config_run get "$1" || return 1
+  printf '%s' "$AUTOCTL_OUT"
 }
 if ! CUR_CERT=$(read_setting ssl.cert_file) || ! CUR_KEY=$(read_setting ssl.key_file); then
   echo "temps: pg_autoctl's certificate settings could not be read on this data node; nothing was changed" >&2
@@ -253,8 +250,8 @@ fi"#;
 /// A PostgreSQL that stops accepting connections meanwhile ends the script
 /// with [`NOT_INITIALIZED_EXIT_CODE`] and no further signal: its keeper is
 /// restarting it, and a later pass finishes once it is back.
-const APPLY_AND_VERIFY: &str = r#"gosu postgres pg_autoctl config set --pgdata "$PGDATA" ssl.cert_file "$CERT" >/dev/null
-gosu postgres pg_autoctl config set --pgdata "$PGDATA" ssl.key_file "$KEY" >/dev/null
+const APPLY_AND_VERIFY: &str = r#"autoctl_config_set ssl.cert_file "$CERT"
+autoctl_config_set ssl.key_file "$KEY"
 EXPECTED=$(openssl x509 -in "$CERT" -noout -fingerprint -sha256 | sed 's/^.*=//; s/://g' | tr 'A-F' 'a-f')
 for POLL in $(seq 1 30); do
   if grep -qxF "ssl_cert_file = '$CERT'" "$CONF" && grep -qxF "ssl_key_file = '$KEY'" "$CONF" \
@@ -314,6 +311,7 @@ fn bounded_bash(deadline_secs: u64, script: String) -> Vec<String> {
 pub fn server_tls_apply_command(target: ClusterServerCertificate) -> Vec<String> {
     let [slot_a, slot_b] = CLUSTER_TLS_SLOTS;
     let mut script = vec![
+        AUTOCTL_CONFIG_HELPERS.to_string(),
         PREAMBLE.to_string(),
         "TLS_HOME=/var/lib/postgresql".to_string(),
         format!("LINK={CLUSTER_TLS_LINK}"),
@@ -476,7 +474,7 @@ mod tests {
         let select = &s[s.find("\nCERT=\"$PGDATA/server.crt\"").unwrap()..];
         let copy = select.find(r#"fill_slot "$SLOT" "$CERT" "$KEY""#).unwrap();
         let switch = select.find(r#"point_link_at "$SLOT""#).unwrap();
-        let set = select.find("pg_autoctl config set").unwrap();
+        let set = select.find("\nautoctl_config_set ssl.cert_file").unwrap();
         assert!(copy < switch && switch < set, "{select}");
     }
 
@@ -503,10 +501,11 @@ mod tests {
             ClusterServerCertificate::SelfSigned,
         ] {
             let s = script(target);
-            assert!(
-                s.contains("pg_autoctl config set --pgdata \"$PGDATA\" ssl.cert_file \"$CERT\"")
-            );
-            assert!(s.contains("pg_autoctl config set --pgdata \"$PGDATA\" ssl.key_file \"$KEY\""));
+            assert!(s.contains("\nautoctl_config_set ssl.cert_file \"$CERT\"\n"));
+            assert!(s.contains("\nautoctl_config_set ssl.key_file \"$KEY\"\n"));
+            // No `config` command runs outside the helper that retries it.
+            assert_eq!(s.matches("gosu postgres pg_autoctl config ").count(), 1);
+            assert!(s.contains(r#"gosu postgres pg_autoctl config "$1" --pgdata"#));
             assert!(s.contains("pg_autoctl reload"));
             assert!(s.contains("timeout 5 openssl s_client -starttls postgres"));
             assert!(s.contains(r#"[ "$(served_fingerprint)" = "$EXPECTED" ]"#));
@@ -618,6 +617,25 @@ mod tests {
     /// and is down after them; it serves `served` once up. `None` when bash
     /// is unavailable.
     fn run_apply(ready_checks: u32, served: &str) -> Option<ApplyRun> {
+        run_apply_with(ready_checks, served, &ConfigFault::default())
+    }
+
+    /// pg_autoctl `config` commands that fail: the first `times` whose
+    /// arguments match the shell pattern `command`, printing `message`.
+    #[derive(Default)]
+    struct ConfigFault {
+        command: &'static str,
+        times: u32,
+        message: &'static str,
+    }
+
+    /// What pg_autoctl prints when it reads its configuration just after the
+    /// keeper truncated it.
+    const REWRITTEN: &str = "ERROR Failed to find section pg_autoctl in \"pg_autoctl.cfg\"\n\
+         ERROR Failed to parse configuration file \"pg_autoctl.cfg\"";
+
+    /// [`run_apply`] on a member where `fault` happens.
+    fn run_apply_with(ready_checks: u32, served: &str, fault: &ConfigFault) -> Option<ApplyRun> {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -648,6 +666,19 @@ mod tests {
                 "gosu",
                 r#"#!/bin/sh
 printf '%s\n' "$*" >> "$GOSU_LOG"
+if [ "$FAULT_TIMES" -gt 0 ]; then
+  # Unquoted: `*` in FAULT_COMMAND is a wildcard.
+  case "$*" in
+    *"config "$FAULT_COMMAND*)
+      FAILED=$(cat "$GOSU_LOG.failed" 2>/dev/null || echo 0)
+      if [ "$FAILED" -lt "$FAULT_TIMES" ]; then
+        echo $((FAILED + 1)) > "$GOSU_LOG.failed"
+        printf '%s\n' "$FAULT_MESSAGE" >&2
+        exit 12
+      fi
+      ;;
+  esac
+fi
 case "$*" in
   *"config get"*"ssl.cert_file"*) printf '%s' "$PGDATA_DIR/server.crt" ;;
   *"config get"*"ssl.key_file"*) printf '%s' "$PGDATA_DIR/server.key" ;;
@@ -701,6 +732,9 @@ esac
             .env("READY_COUNT", root.join("ready.count"))
             .env("READY_CHECKS", ready_checks.to_string())
             .env("SERVED", served)
+            .env("FAULT_COMMAND", fault.command)
+            .env("FAULT_TIMES", fault.times.to_string())
+            .env("FAULT_MESSAGE", fault.message)
             .output()
             .ok()?;
         Some(ApplyRun {
@@ -785,6 +819,85 @@ esac
         };
         assert_eq!(run.exit_code, Some(0), "{}", run.stderr);
         assert_eq!(run.count("reload"), 0, "{:?}", run.gosu_calls);
+    }
+
+    /// Regression: each `config set` makes the keeper write its configuration
+    /// again, and the next `config` command can find the file empty. The
+    /// apply used to stop there, and a change of the TLS mode failed.
+    #[test]
+    fn a_configuration_being_rewritten_by_the_keeper_does_not_fail_the_apply() {
+        for (command, sets) in [
+            ("get", 2),
+            ("set", 2 + 3),
+            // Only the second setting, right after the first one's reload.
+            ("set*ssl.key_file", 2 + 3),
+        ] {
+            let fault = ConfigFault {
+                command,
+                times: 3,
+                message: REWRITTEN,
+            };
+            let Some(run) = run_apply_with(u32::MAX, "AB:CD", &fault) else {
+                eprintln!("bash unavailable; skipping");
+                return;
+            };
+            assert_eq!(run.exit_code, Some(0), "{command}: {}", run.stderr);
+            assert_eq!(
+                run.count("config set"),
+                sets,
+                "{command}: {:?}",
+                run.gosu_calls
+            );
+        }
+    }
+
+    /// Only the rewrite is worth another attempt: any other failure stops the
+    /// apply at once, with pg_autoctl's own message.
+    #[test]
+    fn a_real_configuration_failure_stops_the_apply_at_once() {
+        for message in [
+            "ERROR Failed to open file \"pg_autoctl.cfg\": Permission denied",
+            "ERROR Failed to find configuration option for path \"ssl.cert_file\"",
+            "FATAL Expected configuration file does not exist: \"pg_autoctl.cfg\"",
+        ] {
+            let fault = ConfigFault {
+                command: "set",
+                times: u32::MAX,
+                message,
+            };
+            let Some(run) = run_apply_with(u32::MAX, "AB:CD", &fault) else {
+                eprintln!("bash unavailable; skipping");
+                return;
+            };
+            assert_eq!(run.exit_code, Some(1), "{message}: {}", run.stderr);
+            assert_eq!(run.count("config set"), 1, "{:?}", run.gosu_calls);
+            assert!(run.stderr.contains(message), "{}", run.stderr);
+            assert!(
+                run.stderr
+                    .contains("config set ssl.cert_file exited 12 after 1 attempt(s)"),
+                "{}",
+                run.stderr
+            );
+        }
+    }
+
+    /// A configuration file that stays broken is reported after 20 attempts,
+    /// not retried until the script's deadline.
+    #[test]
+    fn a_configuration_that_stays_unreadable_is_reported() {
+        let fault = ConfigFault {
+            command: "set",
+            times: u32::MAX,
+            message: REWRITTEN,
+        };
+        let Some(run) = run_apply_with(u32::MAX, "AB:CD", &fault) else {
+            eprintln!("bash unavailable; skipping");
+            return;
+        };
+        assert_eq!(run.exit_code, Some(1), "{}", run.stderr);
+        assert_eq!(run.count("config set"), 20, "{:?}", run.gosu_calls);
+        assert!(run.stderr.contains(REWRITTEN), "{}", run.stderr);
+        assert!(run.stderr.contains("after 20 attempt(s)"), "{}", run.stderr);
     }
 }
 

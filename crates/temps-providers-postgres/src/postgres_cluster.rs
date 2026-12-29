@@ -311,10 +311,10 @@ fn is_valid_cluster_secret(value: &str) -> bool {
 // switched to SCRAM, so no connection that is needed for replication or
 // failover ever presents without a password.
 
-/// Shell functions the prepare snippets use to change a member's pg_autoctl
-/// configuration: `autoctl_config_run` (one `config get|set` that survives
-/// the keeper rewriting the file under it) and `autoctl_config_set` (store a
-/// value and read it back). Expect `PGDATA`.
+/// Shell functions every member script uses to read and change its pg_autoctl
+/// configuration while the keeper runs: `autoctl_config_run` (one
+/// `config get|set` that survives the keeper rewriting the file under it) and
+/// `autoctl_config_set` (store a value and read it back). Expect `PGDATA`.
 ///
 /// pg_autoctl rewrites `pg_autoctl.cfg` in place -- truncate, then write, no
 /// lock -- every time a running keeper reloads (`keeper_ensure_configuration`
@@ -324,10 +324,13 @@ fn is_valid_cluster_secret(value: &str) -> bool {
 /// fails with "Failed to find section pg_autoctl" (exit status 1, 2 or 12);
 /// its own write can also be overwritten by the keeper's older copy. The
 /// in-place upgrade runs several of these back to back against a live
-/// keeper, so a single failure proves nothing: retry while the file exists,
+/// keeper, so that failure alone proves nothing: retry it, at most 20 times,
 /// verify what was stored, and only then report -- with pg_autoctl's own
-/// message. `config set` echoes the value it stored, which can be a
-/// password, so stdout is captured into `AUTOCTL_OUT` and never printed.
+/// message. pg_autoctl says "Failed to parse configuration file" whenever it
+/// read an empty or cut file, and not for an unknown setting, a missing file
+/// or one it may not read, which are reported at once. `config set` echoes
+/// the value it stored, which can be a password, so stdout is captured into
+/// `AUTOCTL_OUT` and never printed.
 macro_rules! autoctl_config_helpers {
     () => {
         r#"autoctl_config_run() {
@@ -340,7 +343,7 @@ macro_rules! autoctl_config_helpers {
       rm -f "$err_file"
       return 0
     fi
-    if [ "$attempt" -ge 20 ] || [ ! -f "$(gosu postgres pg_autoctl show file --pgdata "$PGDATA" --config 2>/dev/null)" ]; then
+    if [ "$attempt" -ge 20 ] || ! grep -q "Failed to parse configuration file" "$err_file"; then
       echo "temps: pg_autoctl config $1 ${2:-} exited $status after $attempt attempt(s) on $PGDATA:" >&2
       cat "$err_file" >&2
       rm -f "$err_file"
@@ -369,6 +372,10 @@ autoctl_config_set() {
 "#
     };
 }
+
+/// The functions of `autoctl_config_helpers!`, for scripts assembled outside
+/// this module.
+pub(crate) const AUTOCTL_CONFIG_HELPERS: &str = autoctl_config_helpers!();
 
 /// Monitor, prepare: record `scram-sha-256` as the auth method pg_autoctl
 /// uses for rules it adds later, and set the `autoctl_node` password once
@@ -2141,6 +2148,7 @@ case "$*" in
     echo "$CALLS" > "$CONFIG_STORE.calls"
     if [ "$CALLS" -le "${FLAKY_CONFIG_CALLS:-0}" ]; then
       echo "ERROR Failed to find section pg_autoctl in \"$CONFIG_FILE\"" >&2
+      echo "ERROR Failed to parse configuration file \"$CONFIG_FILE\"" >&2
       exit 1
     fi
     # gosu postgres pg_autoctl config <verb> --pgdata <dir> <key> [value]
