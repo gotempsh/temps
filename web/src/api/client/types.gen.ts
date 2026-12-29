@@ -26297,6 +26297,21 @@ export type KeptImageName = {
 export type KeptImageNameReason = 'deployment' | 'plugin' | 'build' | 'service' | 'temps' | 'container';
 
 /**
+ * A data volume Temps did not remove and no longer keeps track of.
+ */
+export type KeptVolumeInfo = {
+    /**
+     * The worker node it is on; absent for the control plane.
+     */
+    node_id?: number | null;
+    /**
+     * Why it was left, and how to remove it.
+     */
+    reason: string;
+    volume_name: string;
+};
+
+/**
  * Where the control plane read the installation key from.
  */
 export type KeyMaterialLocation = 'data_directory' | 'injected_file' | 'environment' | 'unknown';
@@ -38547,6 +38562,13 @@ export type RemotePullCredentials = {
     password?: SecretString | null;
     server_address?: string | null;
     username?: string | null;
+};
+
+/**
+ * What removing a cluster member, or a whole cluster, left in place.
+ */
+export type RemovalWithKeptVolumes = {
+    kept_volumes: Array<KeptVolumeInfo>;
 };
 
 export type RemoveNodeResponse = {
@@ -72989,6 +73011,10 @@ export type DeleteServiceErrors = {
 
 export type DeleteServiceResponses = {
     /**
+     * Service deleted, but data volumes of its members were left in place because another service may use them; they are listed
+     */
+    200: RemovalWithKeptVolumes;
+    /**
      * Service deleted successfully
      */
     204: void;
@@ -73050,7 +73076,7 @@ export type UpdateServiceErrors = {
      */
     404: unknown;
     /**
-     * A major upgrade is in progress, duplicate service names prevent safe resource control, or the service runs on a worker node and the change needs a new container (then nothing was changed)
+     * The new name, or the container name that goes with it, belongs to another service or an active restore, a major upgrade is in progress, duplicate service names prevent safe resource control, or the service runs on a worker node and the change needs a new container (then nothing was changed)
      */
     409: unknown;
     /**
@@ -73864,6 +73890,10 @@ export type RemoveClusterMemberErrors = {
 };
 
 export type RemoveClusterMemberResponses = {
+    /**
+     * Cluster member removed, but its data volume was left in place because another service may use it; it is listed
+     */
+    200: RemovalWithKeptVolumes;
     /**
      * Cluster member removed
      */
@@ -75078,7 +75108,7 @@ export type RetryClusterData = {
 
 export type RetryClusterErrors = {
     /**
-     * Service is not a failed cluster
+     * Service is not a failed cluster, the members cannot be placed as requested (an unknown node, for example), or a member's data volume may be another service's; nothing was removed
      */
     400: unknown;
     /**
@@ -75089,6 +75119,10 @@ export type RetryClusterErrors = {
      * Service not found
      */
     404: unknown;
+    /**
+     * Another service has the container name of the monitor on its node, or another action on the cluster is in progress; nothing was removed
+     */
+    409: unknown;
     /**
      * Internal server error
      */
@@ -90953,7 +90987,7 @@ export type CreateProjectErrors = {
      */
     403: unknown;
     /**
-     * Expected project slug, or a managed service name, is already in use, or approvals were turned on after the request was checked (`error_code` `APPROVAL_NOW_REQUIRED`: send it again to have it approved); no project was created
+     * Expected project slug, or the name of a managed service or of its container, is already in use, or approvals were turned on after the request was checked (`error_code` `APPROVAL_NOW_REQUIRED`: send it again to have it approved); no project was created
      */
     409: unknown;
     /**
