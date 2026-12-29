@@ -627,6 +627,7 @@ fn log_report(
                 interface = MESH_INTERFACE,
                 iptables = ?report.changed,
                 firewalld = ?report.firewalld,
+                retry = unfinished,
                 "Removed the WireGuard mesh's host firewall rules: the mesh is off"
             ),
         }
@@ -661,8 +662,7 @@ fn log_report(
         ),
         (None, None) => info!(
             interface = MESH_INTERFACE,
-            "The WireGuard mesh is off and none of its host firewall rules are left; an earlier \
-             attempt to remove them had failed"
+            "The WireGuard mesh is off and none of its host firewall rules are left"
         ),
     }
 }
