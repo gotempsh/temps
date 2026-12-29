@@ -203,7 +203,7 @@ async function readAttachments(paths: string[]): Promise<EmailAttachmentBody[]> 
   const files: { path: string; file: Blob }[] = []
   let encoded = 0
   for (const path of paths) {
-    const file = await openFile(path)
+    const file = await openFile(path, MAX_SEND_BYTES)
     if (!file) throw new Error(`--attach: no such file: ${path}`)
     encoded += Math.ceil(file.size / 3) * 4
     if (encoded > MAX_SEND_BYTES) {
@@ -278,18 +278,21 @@ async function sendEmailAction(options: SendOptions): Promise<void> {
     }
   }
 
+  const email: SendEmailRequestBody = {
+    to: [to],
+    subject,
+    text: body,
+    from: from ?? to,
+    ...extra,
+    ...(attachments.length > 0 && { attachments }),
+  }
+  // The files alone fit, but the texts and names around them count too.
+  if (Buffer.byteLength(JSON.stringify(email)) > MAX_SEND_BYTES) {
+    throw new Error('The email is too large: its texts and files take up to 10 MB together, files counted a third larger than they are. Send large files as links')
+  }
+
   await withSpinner('Sending email...', async () => {
-    const { error } = await sendEmail({
-      client,
-      body: {
-        to: [to],
-        subject,
-        text: body,
-        from: from ?? to,
-        ...extra,
-        ...(attachments.length > 0 && { attachments }),
-      },
-    })
+    const { error } = await sendEmail({ client, body: email })
     if (error) {
       throw new Error(getErrorMessage(error))
     }

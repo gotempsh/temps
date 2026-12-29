@@ -133,16 +133,20 @@ if (error) {
 }`
 
 const replyCode = `// Answer an email your project received, with a file attached
+// received: the message, as the inbound email API returns it
 import { readFile } from 'node:fs/promises';
 
 const { data, error } = await temps.email.send({
   body: {
     from: 'support@mail.example.com',
-    to: [received.from_address],
+    to: [received.reply_to ?? received.from_address],
     subject: \`Re: \${received.subject}\`,
     text: 'Your invoice is attached.',
-    in_reply_to: received.message_id_header,
-    references: [received.message_id_header],
+    // Not every email has a message id to answer
+    ...(received.message_id_header && {
+      in_reply_to: received.message_id_header,
+      references: [received.message_id_header],
+    }),
     attachments: [
       {
         filename: 'invoice.pdf',
@@ -526,6 +530,7 @@ export function SdkDocumentation() {
           code={replyCode}
           language="typescript"
           title="Reply with an attachment"
+          defaultWrap
         />
       </section>
 

@@ -18,12 +18,8 @@ use tokio::sync::OwnedSemaphorePermit;
 use crate::attachments::{validate_attachments, EmailAttachment, MAX_SEND_BODY_BYTES};
 use crate::errors::EmailError;
 use crate::handlers::types::SendEmailRequestBody;
-use crate::services::EmailService;
+use crate::services::{EmailService, SMALL_SEND_BYTES};
 
-/// A body up to this size is read like that of any other route (it is axum's
-/// default limit). A larger one, or one that does not say how large it is,
-/// waits for one of the few places for large emails first.
-const SMALL_BODY_BYTES: u64 = 2 * 1024 * 1024;
 /// Longest a body may take to arrive, so a stalled upload gives its place
 /// back.
 const BODY_READ_DEADLINE: Duration = Duration::from_secs(60);
@@ -69,7 +65,9 @@ pub(super) async fn read_send_body(
         return Err(too_large().into());
     }
     let permit = match declared {
-        Some(length) if length <= SMALL_BODY_BYTES => None,
+        // Read like the body of any other route: it is axum's default limit.
+        Some(length) if length <= SMALL_SEND_BYTES => None,
+        // Larger, or it does not say: wait for a place for large emails.
         _ => Some(service.large_send_permit().await.map_err(Problem::from)?),
     };
     let parsed = tokio::time::timeout(

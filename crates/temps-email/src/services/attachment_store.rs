@@ -11,7 +11,8 @@
 use bytes::Bytes;
 use sea_orm::{
     sea_query::OnConflict, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseBackend,
-    DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder, Statement,
+    DatabaseConnection, DatabaseTransaction, DbErr, EntityTrait, QueryFilter, QueryOrder,
+    Statement,
 };
 use serde::{Deserialize, Serialize};
 use temps_entities::{email_attachment_contents, emails};
@@ -26,6 +27,9 @@ pub const KEPT_DAYS: i64 = 7;
 /// newly captured email are not kept, so an application that sends while
 /// delivery is broken cannot fill the disk within the retention.
 const MAX_KEPT_BYTES: i64 = 1024 * 1024 * 1024;
+/// Advisory lock around counting what is kept and adding to it, so two emails
+/// captured at once cannot both take the last of the space.
+const KEPT_BYTES_LOCK: i64 = 0x7465_6d70_6b65_7074; // "tempkept"
 
 /// One entry of `emails.attachments`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,14 +76,33 @@ pub fn described(email: &emails::Model) -> Result<Vec<StoredAttachment>, serde_j
 /// Keep the content of a captured email's files. `Ok(false)` when too much
 /// is kept already and nothing was written. Content that is already kept
 /// stays as it is, with its original age.
+///
+/// Other emails wait to be counted until `transaction` ends, so commit it
+/// right after.
 pub async fn keep(
-    db: &DatabaseConnection,
+    transaction: &DatabaseTransaction,
     email_id: Uuid,
     attachments: &[EmailAttachment],
 ) -> Result<bool, DbErr> {
+    keep_within(MAX_KEPT_BYTES, transaction, email_id, attachments).await
+}
+
+async fn keep_within(
+    max_kept_bytes: i64,
+    transaction: &DatabaseTransaction,
+    email_id: Uuid,
+    attachments: &[EmailAttachment],
+) -> Result<bool, DbErr> {
+    transaction
+        .execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT pg_advisory_xact_lock($1)",
+            [KEPT_BYTES_LOCK.into()],
+        ))
+        .await?;
     // `octet_length` of an uncompressed, out-of-line value reads its size
     // from the pointer in the row, not the content.
-    let kept: i64 = db
+    let kept: i64 = transaction
         .query_one(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             "SELECT COALESCE(SUM(octet_length(content)), 0)::bigint AS kept \
@@ -91,7 +114,7 @@ pub async fn keep(
         .transpose()?
         .unwrap_or(0);
     let adding: i64 = attachments.iter().map(|f| f.content().len() as i64).sum();
-    if kept.saturating_add(adding) > MAX_KEPT_BYTES {
+    if kept.saturating_add(adding) > max_kept_bytes {
         return Ok(false);
     }
     let rows = attachments.iter().enumerate().map(|(position, file)| {
@@ -112,7 +135,7 @@ pub async fn keep(
             .do_nothing()
             .to_owned(),
         )
-        .exec_without_returning(db)
+        .exec_without_returning(transaction)
         .await?;
     Ok(true)
 }
@@ -164,7 +187,7 @@ pub async fn load(
 }
 
 /// Delete the content of an email that will not be sent again.
-pub async fn discard(db: &DatabaseConnection, email_id: Uuid) -> Result<(), DbErr> {
+pub async fn discard(db: &impl ConnectionTrait, email_id: Uuid) -> Result<(), DbErr> {
     email_attachment_contents::Entity::delete_many()
         .filter(email_attachment_contents::Column::EmailId.eq(email_id))
         .exec(db)
@@ -191,17 +214,18 @@ pub async fn sweep(db: &DatabaseConnection) -> Result<u64, DbErr> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sea_orm::{MockDatabase, MockExecResult, Value};
+    use sea_orm::{ActiveModelTrait, MockDatabase, MockExecResult, TransactionTrait, Value};
     use std::collections::BTreeMap;
 
     /// A database that keeps `kept` bytes already.
     fn keeping(kept: i64) -> DatabaseConnection {
         MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results([[BTreeMap::from([("kept", Value::from(kept))])]])
-            .append_exec_results([MockExecResult {
+            // The lock, then the files.
+            .append_exec_results([1, 1].map(|rows_affected| MockExecResult {
                 last_insert_id: 0,
-                rows_affected: 1,
-            }])
+                rows_affected,
+            }))
             .into_connection()
     }
 
@@ -211,14 +235,77 @@ mod tests {
             .unwrap();
         for (kept, fits) in [(MAX_KEPT_BYTES - 3, true), (MAX_KEPT_BYTES - 2, false)] {
             let db = keeping(kept);
-            let result = keep(&db, Uuid::new_v4(), std::slice::from_ref(&file)).await;
+            let transaction = db.begin().await.unwrap();
+            let result = keep(&transaction, Uuid::new_v4(), std::slice::from_ref(&file)).await;
             assert_eq!(result.unwrap(), fits);
-            let inserted = db
+            transaction.commit().await.unwrap();
+            let statements: Vec<String> = db
                 .into_transaction_log()
                 .iter()
                 .flat_map(|entry| entry.statements().to_vec())
-                .any(|statement| statement.sql.starts_with("INSERT"));
-            assert_eq!(inserted, fits, "nothing is written past the total");
+                .map(|statement| statement.sql)
+                .collect();
+            let position = |start: &str| statements.iter().position(|sql| sql.starts_with(start));
+            assert!(
+                position("SELECT pg_advisory_xact_lock") < position("SELECT COALESCE"),
+                "counted before the lock was taken: {statements:?}"
+            );
+            assert_eq!(
+                position("INSERT").is_some(),
+                fits,
+                "nothing is written past the total"
+            );
         }
+    }
+
+    /// The last of the space, wanted by two emails at once.
+    #[tokio::test]
+    async fn two_emails_captured_at_once_do_not_share_the_last_of_the_space() {
+        let Ok(db) = temps_test_utils::TestDatabase::with_migrations().await else {
+            println!("Docker is not available, skipping");
+            return;
+        };
+        let ids = [Uuid::new_v4(), Uuid::new_v4()];
+        for id in ids {
+            emails::ActiveModel {
+                id: Set(id),
+                from_address: Set("app@example.com".to_string()),
+                to_addresses: Set(serde_json::json!(["a@example.com"])),
+                subject: Set("Hi".to_string()),
+                status: Set("captured".to_string()),
+                track_opens: Set(false),
+                track_clicks: Set(false),
+                open_count: Set(0),
+                click_count: Set(0),
+                ..Default::default()
+            }
+            .insert(db.db.as_ref())
+            .await
+            .expect("email");
+        }
+        let file = EmailAttachment::new(1, "a.txt", "text/plain", None, Bytes::from_static(b"abc"))
+            .unwrap();
+
+        let first = db.db.begin().await.unwrap();
+        assert!(keep_within(5, &first, ids[0], std::slice::from_ref(&file))
+            .await
+            .unwrap());
+        let mut second = tokio::spawn({
+            let db = db.db.clone();
+            async move {
+                let second = db.begin().await?;
+                let kept = keep_within(5, &second, ids[1], &[file]).await?;
+                second.commit().await?;
+                Ok::<_, DbErr>(kept)
+            }
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut second)
+                .await
+                .is_err(),
+            "the second did not wait for the first to be counted"
+        );
+        first.commit().await.unwrap();
+        assert!(!second.await.unwrap().unwrap(), "3 + 3 bytes fit in 5");
     }
 }

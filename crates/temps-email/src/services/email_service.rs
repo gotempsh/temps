@@ -5,9 +5,12 @@
 
 use chrono::{SubsecRound, Utc};
 use sea_orm::{
-    sea_query::Expr, ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition,
-    DatabaseConnection, EntityTrait, FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder,
-    QuerySelect, TransactionTrait,
+    sea_query::{Expr, LockType},
+    ActiveModelTrait,
+    ActiveValue::Set,
+    ColumnTrait, Condition, ConnectionTrait, DatabaseBackend, DatabaseConnection, EntityTrait,
+    FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Statement,
+    TransactionTrait,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -48,6 +51,8 @@ pub struct EmailService {
 /// memory up to four times over (as received, decoded, encoded for the
 /// provider, and on its way out), so this bounds them all to about 160 MB.
 const MAX_LARGE_SENDS: usize = 4;
+/// An email up to this size does not count as one of them.
+pub(crate) const SMALL_SEND_BYTES: u64 = 2 * 1024 * 1024;
 /// How long an email with large content waits for one of those to finish.
 const LARGE_SEND_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -557,13 +562,15 @@ impl EmailService {
     /// atomic `captured -> queued` transition, so concurrent resends deliver
     /// at most once (see `resend_without_project`).
     pub async fn resend(&self, email_id: Uuid) -> Result<SendEmailResponse, EmailError> {
+        // Asked before the content is read, and held until the delivery ends,
+        // as for a first send.
+        let permit = if self.resend_is_large(email_id).await? {
+            Some(self.large_send_permit().await?)
+        } else {
+            None
+        };
         let email = self.get(email_id).await?;
         ensure_resendable(&email, Utc::now())?;
-        // Held until the delivery ends, as for a first send with files.
-        let permit = match email.attachments {
-            Some(_) => Some(self.large_send_permit().await?),
-            None => None,
-        };
         let mut request = stored_email_request(&email)?;
         request.attachments = attachment_store::load(&self.db, &email).await?;
         // An email recorded before custom headers were restricted can carry
@@ -621,6 +628,24 @@ impl EmailService {
             History::Full,
         )
         .await
+    }
+
+    /// Whether sending this email again takes one of the places for large
+    /// content. Reads the sizes, not the content.
+    async fn resend_is_large(&self, email_id: Uuid) -> Result<bool, EmailError> {
+        let row = self
+            .db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT attachments IS NOT NULL \
+                     OR COALESCE(octet_length(html_body), 0)::bigint \
+                        + COALESCE(octet_length(text_body), 0)::bigint > $2 AS large \
+                 FROM emails WHERE id = $1",
+                [email_id.into(), (SMALL_SEND_BYTES as i64).into()],
+            ))
+            .await?
+            .ok_or_else(|| EmailError::EmailNotFound(email_id.to_string()))?;
+        Ok(row.try_get("", "large")?)
     }
 
     /// Claim and deliver an email that has no project, so no idempotency
@@ -990,7 +1015,7 @@ impl EmailService {
     ) {
         let email_id = response.id;
         let settled = match response.status.as_str() {
-            "sent" | "delivery_unknown" => attachment_store::discard(&self.db, email_id)
+            "sent" | "delivery_unknown" => attachment_store::discard(self.db.as_ref(), email_id)
                 .await
                 .map_err(EmailError::from),
             "captured" => self.keep_attachments(email_id, attachments).await,
@@ -1011,11 +1036,28 @@ impl EmailService {
         email_id: Uuid,
         attachments: &[EmailAttachment],
     ) -> Result<(), EmailError> {
-        // Not every captured email can be resent (see `ensure_resendable`).
-        if ensure_resendable(&self.get(email_id).await?, Utc::now()).is_err() {
+        let transaction = self.db.begin().await?;
+        // Locked, so a resend cannot deliver the email and drop its files
+        // while they are being written here.
+        let email = emails::Entity::find_by_id(email_id)
+            .lock(LockType::NoKeyUpdate)
+            .one(&transaction)
+            .await?
+            .ok_or_else(|| EmailError::EmailNotFound(email_id.to_string()))?;
+        if email.status != "captured" {
+            // Another attempt has it by now, and settles the files itself.
             return Ok(());
         }
-        if !attachment_store::keep(&self.db, email_id, attachments).await? {
+        // Not every captured email can be resent (see `ensure_resendable`).
+        // One that no longer can has no use for files kept earlier.
+        let kept = if ensure_resendable(&email, Utc::now()).is_ok() {
+            attachment_store::keep(&transaction, email_id, attachments).await?
+        } else {
+            attachment_store::discard(&transaction, email_id).await?;
+            true
+        };
+        transaction.commit().await?;
+        if !kept {
             warn!(
                 email_id = %email_id,
                 "The files of a captured email were not kept: the files of earlier captured \
@@ -2323,7 +2365,6 @@ fn filter_suppressed_recipients(
 mod tests {
     use super::*;
     use crate::providers::ses_test_endpoint;
-    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
     #[test]
     fn ambiguous_provider_transport_error_is_never_retryable() {
@@ -3220,8 +3261,6 @@ mod tests {
     /// the capture can deliver from a domain the project was not granted.
     #[tokio::test]
     async fn project_send_without_any_provider_is_captured_and_never_delivered() {
-        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
-
         let Some((db, email_service, provider_service, _domain_service)) = setup_test_env().await
         else {
             return;
@@ -3308,8 +3347,6 @@ mod tests {
 
     #[tokio::test]
     async fn deployment_send_requires_domain_grant_and_replays_without_a_second_email() {
-        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
-
         let Some((db, email_service, provider_service, domain_service)) = setup_test_env().await
         else {
             return;
@@ -3399,8 +3436,6 @@ mod tests {
 
     /// A project row for a test that sends through the project path.
     async fn insert_test_project(db: &TestDatabase, label: &str) -> i32 {
-        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
-
         let slug = format!("{label}-{}", Uuid::new_v4());
         db.db
             .query_one(Statement::from_string(
@@ -3656,8 +3691,6 @@ mod tests {
 
     #[tokio::test]
     async fn stale_delivery_lease_resumes_after_crash_without_creating_a_second_email() {
-        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
-
         let Some((db, email_service, provider_service, domain_service)) = setup_test_env().await
         else {
             return;
@@ -3738,8 +3771,6 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_project_delivery_is_fenced_to_one_provider_call() {
-        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
-
         let Some((db, email_service, _provider_service, _domain_service)) = setup_test_env().await
         else {
             return;
@@ -3835,8 +3866,6 @@ mod tests {
 
     #[tokio::test]
     async fn ambiguous_provider_timeout_is_terminal_to_prevent_duplicate_delivery() {
-        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
-
         let Some((db, email_service, _provider_service, _domain_service)) = setup_test_env().await
         else {
             return;
@@ -4086,6 +4115,81 @@ mod tests {
         assert_eq!(email_service.large_sends.available_permits(), 4);
     }
 
+    /// One resend captured the email again; before it keeps the files,
+    /// another delivers the email and drops them.
+    #[tokio::test]
+    async fn files_are_not_kept_once_another_resend_delivered_the_email() {
+        let Some((db, email_service, _provider_service, _domain_service)) = setup_test_env().await
+        else {
+            return;
+        };
+        let email_id = insert_email(&db.db, "captured", None).await;
+
+        let delivering = db.db.begin().await.expect("transaction");
+        emails::Entity::update_many()
+            .col_expr(emails::Column::Status, Expr::value("sent"))
+            .filter(emails::Column::Id.eq(email_id))
+            .exec(&delivering)
+            .await
+            .expect("deliver");
+        let mut captured_again = tokio::spawn({
+            let service = email_service.clone();
+            async move {
+                let files =
+                    [EmailAttachment::new(1, "a.txt", "text/plain", None, "one".into()).unwrap()];
+                let response = SendEmailResponse {
+                    id: email_id,
+                    status: "captured".to_string(),
+                    provider_message_id: None,
+                };
+                service.settle_attachments(&response, &files).await;
+            }
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut captured_again)
+                .await
+                .is_err(),
+            "the files were settled without waiting for the delivery"
+        );
+        delivering.commit().await.expect("commit");
+        captured_again.await.expect("task");
+        assert_eq!(kept_files(&db, email_id).await, 0);
+    }
+
+    /// A long text costs as much memory as a file of its size.
+    #[tokio::test]
+    async fn a_resend_with_a_large_body_or_files_takes_a_place() {
+        let Some((db, email_service, _provider_service, _domain_service)) = setup_test_env().await
+        else {
+            return;
+        };
+        let email_id = insert_email(&db.db, "captured", None).await;
+        let half = "x".repeat(SMALL_SEND_BYTES as usize / 2);
+        for (html, text, files, large) in [
+            (None, None, None, false),
+            (Some(half.clone()), Some(half.clone()), None, false),
+            (Some(half.clone()), Some(format!("{half}y")), None, true),
+            (None, None, Some(serde_json::json!([])), true),
+        ] {
+            emails::Entity::update_many()
+                .col_expr(emails::Column::HtmlBody, Expr::value(html))
+                .col_expr(emails::Column::TextBody, Expr::value(text))
+                .col_expr(emails::Column::Attachments, Expr::value(files))
+                .filter(emails::Column::Id.eq(email_id))
+                .exec(db.db.as_ref())
+                .await
+                .expect("content");
+            assert_eq!(
+                email_service.resend_is_large(email_id).await.expect("size"),
+                large
+            );
+        }
+        assert!(matches!(
+            email_service.resend(Uuid::new_v4()).await,
+            Err(EmailError::EmailNotFound(_))
+        ));
+    }
+
     #[tokio::test]
     async fn only_an_email_that_can_be_resent_keeps_its_files() {
         let Some((db, email_service, _provider_service, _domain_service)) = setup_test_env().await
@@ -4109,10 +4213,13 @@ mod tests {
         // its age, and leaves the files of another email alone.
         let delivered = insert_email(&db.db, "sent", None).await;
         let captured = insert_email(&db.db, "captured", None).await;
-        for email_id in [delivered, captured] {
-            assert!(attachment_store::keep(db.db.as_ref(), email_id, &files)
+        let suppressed = insert_email(&db.db, "captured", Some(SUPPRESSED_RECIPIENTS_ERROR)).await;
+        for email_id in [delivered, captured, suppressed] {
+            let transaction = db.db.begin().await.expect("transaction");
+            assert!(attachment_store::keep(&transaction, email_id, &files)
                 .await
                 .expect("keep"));
+            transaction.commit().await.expect("commit");
         }
         assert_eq!(
             attachment_store::sweep(db.db.as_ref())
@@ -4122,8 +4229,9 @@ mod tests {
         );
         assert_eq!(kept_files(&db, delivered).await, 0);
         assert_eq!(kept_files(&db, captured).await, 1);
+        assert_eq!(kept_files(&db, suppressed).await, 1);
 
-        let suppressed = insert_email(&db.db, "captured", Some(SUPPRESSED_RECIPIENTS_ERROR)).await;
+        // Its recipient was suppressed since, or it was delivered.
         for (id, status) in [(suppressed, "captured"), (captured, "sent")] {
             let response = SendEmailResponse {
                 id,
@@ -4222,8 +4330,6 @@ mod tests {
     /// captured without any provider call.
     #[tokio::test]
     async fn inactive_provider_captures_without_calling_send() {
-        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
-
         let Some((db, email_service, provider_service, _domain_service)) = setup_test_env().await
         else {
             return;
@@ -4286,8 +4392,6 @@ mod tests {
     /// must record `status = sent` and `attempt_count = 2`.
     #[tokio::test]
     async fn retryable_error_then_success_records_attempt_count_two() {
-        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
-
         let Some((db, email_service, provider_service, _domain_service)) = setup_test_env().await
         else {
             return;
@@ -4367,8 +4471,6 @@ mod tests {
     /// `status = captured` and `attempt_count = 1`.
     #[tokio::test]
     async fn non_retryable_rejection_records_attempt_count_one() {
-        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
-
         let Some((db, email_service, provider_service, _domain_service)) = setup_test_env().await
         else {
             return;
@@ -4442,8 +4544,6 @@ mod tests {
     /// `attempt_count = 1`; the provider must not be called twice.
     #[tokio::test]
     async fn delivery_unknown_records_attempt_count_one_and_is_not_retried() {
-        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
-
         let Some((db, email_service, provider_service, _domain_service)) = setup_test_env().await
         else {
             return;
@@ -5090,8 +5190,6 @@ mod tests {
 
     #[tokio::test]
     async fn resend_of_a_project_email_reuses_its_claim_and_respects_the_live_lease() {
-        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
-
         let Some((db, email_service, provider_service, domain_service)) = setup_test_env().await
         else {
             return;

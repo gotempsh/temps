@@ -97,6 +97,28 @@ describe('emails send', () => {
       await rm(dir, { recursive: true })
     }
   })
+
+  test('a file that fits only without the rest of the email is not sent', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'temps-cli-attach-'))
+    try {
+      const path = join(dir, 'a.bin')
+      await writeFile(path, '')
+      // Exactly 10 MB as base64.
+      await truncate(path, 7.5 * 1024 * 1024)
+      const run = await runWithApi(registerEmailsCommands, [...SEND, '--attach', path], {})
+      expect(run.error?.message).toMatch(/The email is too large/)
+      expect(run.requests).toEqual([])
+    } finally {
+      await rm(dir, { recursive: true })
+    }
+  })
+
+  test.skipIf(process.platform === 'win32')('a pipe is read only as far as it could fit', async () => {
+    // Never ends: reading all of it would hang.
+    const run = await runWithApi(registerEmailsCommands, [...SEND, '--attach', '/dev/zero'], {})
+    expect(run.error?.message).toMatch(/zero does not fit/)
+    expect(run.requests).toEqual([])
+  })
 })
 
 describe('emails show', () => {

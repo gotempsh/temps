@@ -87,15 +87,15 @@ impl EmailAttachment {
                 ),
             ));
         }
-        if !is_valid_content_type(content_type) {
-            return Err(invalid(
+        let content_type = normalize_content_type(content_type).ok_or_else(|| {
+            invalid(
                 "content_type",
                 &format!(
                     "use a media type like application/pdf or text/csv; charset=utf-8, at most \
                      {MAX_TOKEN_CHARS} characters; multipart and message types cannot be attached"
                 ),
-            ));
-        }
+            )
+        })?;
         let content_id = content_id
             .map(|id| {
                 let bare = id
@@ -119,7 +119,7 @@ impl EmailAttachment {
         }
         Ok(Self {
             filename: filename.to_string(),
-            content_type: content_type.to_string(),
+            content_type,
             content_id,
             sha256: hex::encode(Sha256::digest(&content)),
             content,
@@ -207,28 +207,35 @@ fn is_token(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`{|}~".contains(&byte))
 }
 
-/// `type/subtype`, optionally followed by `; name=value` parameters.
+/// `type/subtype`, optionally followed by `; name=value` parameters, written
+/// the one way every provider accepts. `None` when it is not valid.
 /// `multipart/*` and `message/*` are structure, not files: a mail program
 /// would look for parts inside, and neither may be base64-encoded.
-fn is_valid_content_type(value: &str) -> bool {
-    if value.len() > MAX_TOKEN_CHARS {
-        return false;
+fn normalize_content_type(value: &str) -> Option<String> {
+    let mut parts = value.split(';').map(|part| part.trim_matches(' '));
+    let essence = parts.next()?;
+    let (kind, subtype) = essence.split_once('/')?;
+    if !is_token(kind)
+        || !is_token(subtype)
+        || kind.eq_ignore_ascii_case("multipart")
+        || kind.eq_ignore_ascii_case("message")
+    {
+        return None;
     }
-    let mut parts = value.split(';');
-    let essence = parts.next().unwrap_or_default();
-    let Some((kind, subtype)) = essence.split_once('/') else {
-        return false;
-    };
-    is_token(kind)
-        && is_token(subtype)
-        && !kind.eq_ignore_ascii_case("multipart")
-        && !kind.eq_ignore_ascii_case("message")
-        && parts.all(|parameter| {
-            parameter
-                .trim_matches(' ')
-                .split_once('=')
-                .is_some_and(|(name, value)| is_token(name) && is_token(value))
-        })
+    let mut normalized = essence.to_string();
+    for parameter in parts {
+        let (name, value) = parameter.split_once('=')?;
+        if !is_token(name) || !is_token(value) {
+            return None;
+        }
+        normalized.push_str("; ");
+        normalized.push_str(parameter);
+    }
+    // SMTP mail is built with a parser stricter than the RFC. What it cannot
+    // read is refused here, not after the email was recorded.
+    (normalized.len() <= MAX_TOKEN_CHARS
+        && lettre::message::header::ContentType::parse(&normalized).is_ok())
+    .then_some(normalized)
 }
 
 fn is_valid_content_id(value: &str) -> bool {
@@ -265,16 +272,23 @@ mod tests {
             let file = attach("logo.png", "image/png", Some(id), "aGVsbG8=").unwrap();
             assert_eq!(file.content_id.as_deref(), Some("logo@app"));
         }
-        for content_type in [
-            "text/csv; charset=utf-8",
-            "text/csv;charset=utf-8",
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            "image/svg+xml",
+        let word = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+        for (content_type, stored) in [
+            ("text/csv; charset=utf-8", "text/csv; charset=utf-8"),
+            ("text/csv;charset=utf-8", "text/csv; charset=utf-8"),
+            ("text/csv; charset=utf-8 ", "text/csv; charset=utf-8"),
+            (
+                "text/csv ;  charset=utf-8 ;header=present",
+                "text/csv; charset=utf-8; header=present",
+            ),
+            (word, word),
+            ("image/svg+xml", "image/svg+xml"),
         ] {
-            assert!(
-                attach("a", content_type, None, "aA==").is_ok(),
-                "{content_type}"
-            );
+            let file = attach("a", content_type, None, "aA==").expect(content_type);
+            assert_eq!(file.content_type(), stored);
+            // What is stored is read back the same way for a resend.
+            let again = attach("a", stored, None, "aA==").expect(stored);
+            assert_eq!(again, file);
         }
     }
 

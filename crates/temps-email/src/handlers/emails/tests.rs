@@ -1482,7 +1482,12 @@ async fn a_resend_with_files_waits_for_its_turn_and_one_without_does_not() {
         let email = stored(attachments);
         // Only the email itself can be read; whatever comes after it fails.
         let db = sea_orm::MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results([[email.clone()], [email.clone()]])
+            .append_query_results([[email.clone()]])
+            .append_query_results([[std::collections::BTreeMap::from([(
+                "large",
+                sea_orm::Value::from(email.attachments.is_some()),
+            )])]])
+            .append_query_results([[email.clone()]])
             .into_connection();
         let state = build_state_on(db, Arc::new(MockAuditLogger));
         let mut held = Vec::new();

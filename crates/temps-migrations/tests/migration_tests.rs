@@ -17096,7 +17096,7 @@ async fn test_email_replies_and_attachments_are_additive() -> anyhow::Result<()>
         "only the files of the deleted email go"
     );
 
-    Migrator::down(&db, Some(2)).await?;
+    roll_back_through(&db, "m20261230_000001_email_reply_headers").await?;
     assert_eq!(count("SELECT count(*) AS n FROM emails").await?, 1);
     assert_eq!(
         count(

@@ -478,8 +478,8 @@ function EmailDetailContent({ email }: { email: EmailResponse }) {
             </ul>
             {canResend(email) ? (
               <p className="mt-3 text-xs text-muted-foreground">
-                The files are kept for 7 days. After that, this email can&apos;t
-                be resent from here.
+                The files are kept for up to 7 days. Without them, this email
+                can&apos;t be resent from here.
               </p>
             ) : null}
           </CardContent>
