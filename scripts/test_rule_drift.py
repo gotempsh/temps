@@ -480,6 +480,52 @@ class UnmountedHandlerTests(unittest.TestCase):
         files["src/lib.rs"] = 'fn routes() { Router::new().route("/b", get(b::list)).route("/d", get(d::list)) }\n'
         self.assertEqual(self.unmounted(files), [("c.rs", 2, "list")])
 
+    def test_same_named_modules_are_told_apart(self) -> None:
+        for number, routes in enumerate(
+            [
+                "fn routes() { Router::new().route(\"/a\", get(crate::a::handlers::list)) }",
+                "use a::handlers::list;\nfn routes() { Router::new().route(\"/a\", get(list)) }",
+                "use crate::a::handlers;\nfn routes() { Router::new().route(\"/a\", get(handlers::list)) }",
+                "use a::{b, handlers::{self, list as all}};\nfn routes() { Router::new().route(\"/a\", get(all)) }",
+            ]
+        ):
+            with self.subTest(routes=routes), tempfile.TemporaryDirectory() as root:
+                self.root = Path(root)
+                files = {f"src/{module}/handlers.rs": self.handler("list") for module in ("a", "b")}
+                files["src/lib.rs"] = routes + "\n"
+                self.assertEqual(self.unmounted(files), [("b/handlers.rs", 2, "list")], number)
+
+    def test_a_relative_path_starts_at_the_module_of_its_file(self) -> None:
+        files = {f"src/{module}/handlers.rs": self.handler("list") for module in ("a", "b")}
+        files["src/a/routes.rs"] = 'fn routes() { Router::new().route("/a", get(super::handlers::list)) }\n'
+        self.assertEqual(self.unmounted(files), [("b/handlers.rs", 2, "list")])
+
+    def test_a_route_through_a_glob_or_a_re_export_is_not_a_failure(self) -> None:
+        files = {"src/handlers/crud.rs": self.handler("list") + self.handler("create")}
+        files["src/handlers/mod.rs"] = "pub use crud::*;\n"
+        files["src/lib.rs"] = (
+            'use handlers::*;\nfn routes() { Router::new().route("/a", get(list).post(handlers::create)) }\n'
+        )
+        self.assertEqual(self.unmounted(files), [])
+
+    def test_a_handler_mounted_without_a_method_router_in_the_route_counts(self) -> None:
+        source = "".join(map(self.handler, ["direct", "by_closure", "by_value", "by_function", "forgotten"]))
+        source += """
+fn routes() {
+    let closure = || post(by_closure);
+    let value: MethodRouter<S> = get(by_value);
+    Router::new()
+        .route("/a", closure())
+        .route("/b", value.layer(limit()))
+        .route("/c", function())
+        .fallback(direct)
+}
+fn function() -> MethodRouter<S> {
+    get(by_function)
+}
+"""
+        self.assertEqual(self.unmounted({"src/lib.rs": source}), [("lib.rs", 10, "forgotten")])
+
 
 class BaselineTests(unittest.TestCase):
     def setUp(self) -> None:

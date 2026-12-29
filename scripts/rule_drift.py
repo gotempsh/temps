@@ -482,12 +482,16 @@ _IGNORE = re.compile(r"#\[ignore(\s*=\s*\"[^\"]*\"|\s*\])")
 
 _UTOIPA_PATH = re.compile(r"#\[\s*utoipa::path\s*\(")
 _FN_NAME = re.compile(r"\bfn\s+(\w+)")
-_ROUTE_CALL = re.compile(r"\.(?:route|fallback)\s*\(")
+_ROUTE_CALL = re.compile(r"\.(route|fallback)\s*\(")
 # `get(list)`, `.post(handlers::create)`, `on(MethodFilter::GET, list)`.
 _METHOD_ROUTER = re.compile(
     r"(?<!\w)(?:any|connect|delete|get|head|on|options|patch|post|put|trace)\s*\(\s*"
     r"(?:(?:\w+::)*MethodFilter\b[^,]*,\s*)?((?:\w+::)*\w+)"
 )
+_HANDLER_PATH = re.compile(r"\s*((?:\w+::)*\w+)\s*,?\s*")
+# A route's method router kept elsewhere: `.route("/x", events())`.
+_ROUTER_BINDING = re.compile(r"(?<![\w.:])(\w+)\s*(?:\(\s*\)\s*)?(?=[,.]|$)")
+_USE = re.compile(r"\buse\s+([^;]+);")
 
 
 @dataclass
@@ -496,11 +500,11 @@ class RouteUse:
 
     rel: str
     handlers: list[tuple[str, int]]  # function name, line
-    mounted: set[str]  # as written: `list` or `handlers::list`
+    mounted: set[tuple[str, ...]]  # `list` or `a::handlers::list`, imports resolved
 
 
 def route_use(source: SourceFile, text: str) -> RouteUse:
-    if not source.production or ("utoipa::path" not in text and "route" not in text and "fallback" not in text):
+    if not source.production or not any(word in text for word in ("utoipa::path", "route", "fallback")):
         return RouteUse(source.rel, [], set())
     _, masked = production_code(text)
     handlers = []
@@ -508,34 +512,92 @@ def route_use(source: SourceFile, text: str) -> RouteUse:
         function = _FN_NAME.search(masked, attribute.end())
         if function:
             handlers.append((function.group(1), line_of(masked, function.start())))
-    mounted = set()
+    written: set[str] = set()
     for call in _ROUTE_CALL.finditer(masked):
         arguments = masked[call.end() : matching_paren(masked, call.end() - 1)]
-        mounted.update(router.group(1) for router in _METHOD_ROUTER.finditer(arguments))
+        routers = _METHOD_ROUTER.findall(arguments)
+        if not routers and call.group(1) == "fallback":
+            direct = _HANDLER_PATH.fullmatch(arguments)
+            routers = [direct.group(1)] if direct else []
+        elif not routers:
+            for name in _ROUTER_BINDING.findall(arguments):
+                routers += _METHOD_ROUTER.findall(binding(masked, name))
+        written.update(routers)
+    imports = imported_names(masked) if written else {}
+    mounted = set()
+    for path in written:
+        first, *rest = path.split("::")
+        mounted.add((*imports.get(first, (first,)), *rest))
     return RouteUse(source.rel, handlers, mounted)
+
+
+def binding(masked: str, name: str) -> str:
+    """What `let name = ..;` or `fn name() {..}` holds in this file."""
+    held = re.search(rf"\blet\s+{name}\b[^=;]*=([^;]*);", masked)
+    if held:
+        return held.group(1)
+    function = re.search(rf"\bfn\s+{name}\b[^{{;]*\{{", masked)
+    return masked[function.end() : matching_brace(masked, function.end() - 1)] if function else ""
+
+
+def imported_names(masked: str) -> dict[str, tuple[str, ...]]:
+    """Local name to full path, for every `use` in the file (globs aside)."""
+    names: dict[str, tuple[str, ...]] = {}
+
+    def add(tree: str, prefix: tuple[str, ...]) -> None:
+        head, brace, group = tree.partition("{")
+        if brace:
+            inner = (*prefix, *filter(None, (part.strip() for part in head.split("::"))))
+            depth, start = 0, 0
+            group = group.rstrip().removesuffix("}") + ","
+            for at, ch in enumerate(group):
+                depth += (ch == "{") - (ch == "}")
+                if ch == "," and depth == 0:
+                    add(group[start:at], inner)
+                    start = at + 1
+            return
+        path, _, alias = tree.partition(" as ")
+        parts = (*prefix, *(part.strip() for part in path.split("::")))
+        if parts[-1] == "self":
+            parts = parts[:-1]
+        if parts and parts[-1] not in ("", "*"):
+            names[alias.strip() or parts[-1]] = parts
+
+    for statement in _USE.finditer(masked):
+        add(" ".join(statement.group(1).split()), ())
+    return names
 
 
 def unmounted_handlers(uses: list[RouteUse]) -> list[Finding]:
     """The documented handlers of one crate that none of its routes mount.
 
     Handlers in different modules may share a name, so a route counts only for
-    the one it can mean: the handler of its own file when the name is bare, or
-    of the module it names.
+    the one its path names, or the one of its own file when it names none. A
+    path that names none of them comes through a re-export or a glob import,
+    which are not followed: it counts for each, because failing a route that
+    is there would be worse than missing one that is not.
     """
-    defined: dict[str, set[str]] = {}
+    defined: dict[str, dict[str, tuple[str, ...]]] = {}
     for use in uses:
         for name, _ in use.handlers:
-            defined.setdefault(name, set()).add(use.rel)
+            defined.setdefault(name, {})[use.rel] = module_path(use.rel)
     mounted: set[tuple[str, str]] = set()
     for use in uses:
-        for route in use.mounted:
-            *modules, name = route.split("::")
-            files = defined.get(name, set())
-            if modules:
-                files = {rel for rel in files if module_name(rel) == modules[-1]} or files
-            elif use.rel in files:
-                files = {use.rel}
-            mounted.update((rel, name) for rel in files)
+        for *modules, name in use.mounted:
+            files = defined.get(name, {})
+            here = module_path(use.rel)
+            while modules and modules[0] in ("self", "super"):
+                here = here if modules[0] == "self" else here[:-1]
+                modules = modules[1:]
+                if not modules or modules[0] not in ("self", "super"):
+                    modules = ["crate", *here, *modules]
+            if modules[:1] == ["crate"]:
+                named = {rel for rel, path in files.items() if path == tuple(modules[1:])}
+            elif modules:
+                named = {rel for rel, path in files.items() if path[-len(modules) :] == tuple(modules)}
+            else:
+                named = {use.rel} & files.keys()
+            mounted.update((rel, name) for rel in named or files)
     return [
         Finding("unmounted_handler", use.rel, line, name)
         for use in uses
@@ -544,9 +606,10 @@ def unmounted_handlers(uses: list[RouteUse]) -> list[Finding]:
     ]
 
 
-def module_name(rel: str) -> str:
-    path = Path(rel)
-    return path.parent.name if path.name == "mod.rs" else path.stem
+def module_path(rel: str) -> tuple[str, ...]:
+    """`crates/x/src/a/handlers.rs` is the module `a::handlers`."""
+    parts = rel.removesuffix(".rs").split("/src/", 1)[-1].split("/")
+    return tuple(parts[:-1] if parts[-1] in ("mod", "lib", "main") else parts)
 
 
 def is_handler_file(rel: str) -> bool:
