@@ -11,6 +11,8 @@
 //! tagged, once, as its last message: when that ID arrived and is the image the
 //! name points at, this build produced it. Otherwise the build runs once more,
 //! which costs little when it had finished, because its layers are cached.
+//! A build in which BuildKit already reported a failed step is not run again:
+//! its result is known, whatever became of the connection.
 //!
 //! The legacy builder reports an ID at the end of every stage, before the image
 //! is tagged, so there an ID proves nothing and the build always runs again.
@@ -26,11 +28,14 @@ use super::build_output::{BuildOutput, StreamKey};
 use super::secret_mounts::emit_buildkit_status;
 use super::DockerRuntime;
 use crate::build_timings::BuildStepTimer;
-use crate::{BuildOutputSecrets, BuildRequest, BuilderError};
+use crate::{BuildOutputSecrets, BuildRequest, BuilderError, ImageImportStream, LogCallback};
+use bollard::grpc::build::moby::buildkit::v1::StatusResponse;
 use bollard::models::{BuildInfo, BuildInfoAux};
 use bollard::query_parameters::BuildImageOptions;
 use bollard::Docker;
 use futures::{Stream, StreamExt};
+use std::os::unix::fs::FileExt;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use temps_core::retry::RetryConfig;
 use tracing::{error, info, warn};
@@ -46,7 +51,7 @@ const RETRY_DELAY: Duration = Duration::from_secs(1);
 enum BuildEnd {
     /// The answer is complete and reports no error.
     Finished,
-    /// Docker reported that the build failed.
+    /// Docker reported that the build, or a step of it, failed.
     Failed(String),
     /// Docker refused the request, or could not be reached to send it.
     Refused(String),
@@ -59,14 +64,57 @@ enum BuildEnd {
     },
 }
 
-/// Whether `error` means the connection broke while Docker was answering. A
-/// failure Docker reports, a refused request, an unreachable daemon and a
-/// timeout are answers, not broken connections.
+/// Whether `error` means the connection broke while Docker was reporting a
+/// build it had accepted. A failure Docker reports, a refused request, an
+/// unreachable daemon and a timeout are answers, not broken connections.
+///
+/// bollard reports every error of reading an accepted build's output as an
+/// `IOError`. A `HyperResponseError` is not one of them: it is the text of a
+/// refusal that could not be read to its end, and the request stays refused.
 fn is_broken_connection(error: &bollard::errors::Error) -> bool {
-    matches!(
-        error,
-        bollard::errors::Error::IOError { .. } | bollard::errors::Error::HyperResponseError { .. }
-    )
+    matches!(error, bollard::errors::Error::IOError { .. })
+}
+
+/// The error of a step that failed the build, among the steps of a BuildKit
+/// progress update.
+///
+/// Two kinds of step carry an error without having failed anything: one that
+/// was stopped, because another step failed or the daemon is shutting down, and
+/// the import of a build cache, without which BuildKit builds on.
+fn failed_step_error(status: &StatusResponse) -> Option<String> {
+    status
+        .vertexes
+        .iter()
+        .find(|step| {
+            !step.error.is_empty()
+                && !step.error.ends_with("context canceled")
+                && !step.name.starts_with("importing cache manifest from ")
+        })
+        .map(|step| step.error.clone())
+}
+
+/// Stream the build context in `file` from its start, in bounded chunks. Each
+/// chunk is read at its position, so the streams of two runs of a build share
+/// the file and not a cursor.
+pub(super) fn context_body(file: Arc<std::fs::File>) -> ImageImportStream {
+    const CHUNK_BYTES: usize = 64 * 1024;
+    Box::pin(futures::stream::try_unfold(
+        (file, 0_u64),
+        |(file, position)| async move {
+            let read = tokio::task::spawn_blocking(move || {
+                let mut chunk = vec![0_u8; CHUNK_BYTES];
+                let length = file.read_at(&mut chunk, position)?;
+                chunk.truncate(length);
+                Ok::<_, std::io::Error>((file, chunk))
+            });
+            let (file, chunk) = read.await.map_err(std::io::Error::other)??;
+            if chunk.is_empty() {
+                return Ok(None);
+            }
+            let next = position + chunk.len() as u64;
+            Ok(Some((bytes::Bytes::from(chunk), (file, next))))
+        },
+    ))
 }
 
 /// Write a build's output to `output` until its stream ends.
@@ -82,18 +130,23 @@ where
 {
     let legacy_stream: StreamKey = (String::new(), 0);
     let mut image_id = None;
+    let mut failed_step = None;
     while let Some(message) = stream.next().await {
         let info = match message {
             Ok(info) => info,
             Err(error) => {
                 let text = build_stream_error_text(&error);
-                return if is_broken_connection(&error) {
-                    BuildEnd::Broke {
+                if !is_broken_connection(&error) {
+                    return BuildEnd::Refused(text);
+                }
+                // The build's result is known once a step failed. BuildKit
+                // reports an image only for a build in which none did.
+                return match (failed_step, &image_id) {
+                    (Some(step_error), None) => BuildEnd::Failed(step_error),
+                    _ => BuildEnd::Broke {
                         error: text,
                         image_id,
-                    }
-                } else {
-                    BuildEnd::Refused(text)
+                    },
                 };
             }
         };
@@ -103,6 +156,9 @@ where
         }
         if let Some(BuildInfoAux::BuildKit(ref status)) = info.aux {
             step_timer.observe_vertices(&status.vertexes);
+            if failed_step.is_none() {
+                failed_step = failed_step_error(status);
+            }
         }
         if let Some(detail) = info.error_detail {
             return BuildEnd::Failed(
@@ -137,9 +193,9 @@ async fn names_image(docker: &Docker, image_name: &str, image_id: &str) -> bool 
 }
 
 impl DockerRuntime {
-    /// Build `request` with `options` and write the build's log, running the
-    /// build once more when the connection to Docker breaks before the result is
-    /// known (see the module documentation).
+    /// Build `request` with `options` and write the build's log to its file and
+    /// `log_callback`, running the build once more when the connection to Docker
+    /// breaks before the result is known (see the module documentation).
     ///
     /// `start_time` is the build's, for its step timings.
     pub(super) async fn run_docker_build(
@@ -148,9 +204,26 @@ impl DockerRuntime {
         options: BuildImageOptions,
         request: &BuildRequest,
         output_secrets: &BuildOutputSecrets,
-        output: &mut BuildOutput,
+        log_callback: Option<LogCallback>,
         start_time: Instant,
     ) -> Result<(), BuilderError> {
+        // One snapshot for every run, so the second one finds the first one's
+        // layers in the cache, taken before the build's log is opened: the log
+        // may be inside the context.
+        let context = Arc::new(
+            self.write_tar_context_file(
+                request.context_path.clone(),
+                request.dockerfile_path.clone(),
+            )
+            .await?,
+        );
+        // Every sink of the build's output masks its secret values.
+        let output = &mut BuildOutput::open(
+            &request.log_path,
+            log_callback,
+            output_secrets.redactor.clone(),
+        )
+        .await?;
         let build_start = self.sample_build_start();
         let memory_cap_bytes = i64::from(options.memory.unwrap_or_default());
         // Owed from the first request on, whichever way the build ends.
@@ -158,12 +231,6 @@ impl DockerRuntime {
         let retry = RetryConfig::new(BUILD_MAX_ATTEMPTS).with_base_delay(RETRY_DELAY);
         let mut attempt = 0;
         loop {
-            let context = self
-                .create_tar_context_body(
-                    request.context_path.clone(),
-                    request.dockerfile_path.clone(),
-                )
-                .await?;
             let mut options = options.clone();
             if self.use_buildkit {
                 // A session ID belongs to one build request.
@@ -179,7 +246,7 @@ impl DockerRuntime {
             let stream = docker.build_image(
                 options,
                 request.registry_credentials.docker_credentials(),
-                Some(bollard::body_try_stream(context)),
+                Some(bollard::body_try_stream(context_body(context.clone()))),
             );
             let end = follow_build(
                 stream,
@@ -326,6 +393,31 @@ mod tests {
         format!("{{\"id\":\"moby.image.id\",\"aux\":{{\"ID\":\"{id}\"}}}}\r\n")
     }
 
+    /// BuildKit's report that the step `name` ended with `error`.
+    fn step_error(name: &str, error: &str) -> String {
+        use base64::Engine;
+        // A protobuf field holding bytes.
+        fn field(number: u8, value: &[u8]) -> Vec<u8> {
+            let mut encoded = vec![number << 3 | 2];
+            let mut length = value.len();
+            while length > 0x7f {
+                encoded.push(length as u8 | 0x80);
+                length >>= 7;
+            }
+            encoded.push(length as u8);
+            encoded.extend_from_slice(value);
+            encoded
+        }
+        let vertex = [
+            field(1, b"sha256:step"),
+            field(3, name.as_bytes()),
+            field(7, error.as_bytes()),
+        ]
+        .concat();
+        let status = base64::engine::general_purpose::STANDARD.encode(field(1, &vertex));
+        format!("{{\"id\":\"moby.buildkit.trace\",\"aux\":\"{status}\"}}\r\n")
+    }
+
     fn answer(chunks: Vec<String>, ending: Ending, tags: Option<&'static str>) -> Answer {
         Answer {
             status: "200 OK",
@@ -356,6 +448,8 @@ mod tests {
         tagged: Option<String>,
         /// The path and query of each `POST /build`.
         builds: Vec<String>,
+        /// The body of each, as sent.
+        contexts: Vec<Vec<u8>>,
     }
 
     /// Start a daemon that answers each build with the next of `answers`.
@@ -366,6 +460,7 @@ mod tests {
             answers: answers.into(),
             tagged: tagged.map(str::to_string),
             builds: Vec::new(),
+            contexts: Vec::new(),
         }));
         let shared = state.clone();
         tokio::spawn(async move {
@@ -414,6 +509,8 @@ mod tests {
             let answer = {
                 let mut state = state.lock().unwrap();
                 state.builds.push(path);
+                let body = request.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                state.contexts.push(request[body..].to_vec());
                 state.answers.pop_front().expect("an unexpected build")
             };
             let head = format!(
@@ -487,6 +584,7 @@ mod tests {
     struct Outcome {
         result: Result<BuildResult, BuilderError>,
         builds: Vec<String>,
+        contexts: Vec<Vec<u8>>,
         log: String,
     }
 
@@ -549,6 +647,7 @@ mod tests {
         Outcome {
             result,
             builds: state.builds.clone(),
+            contexts: state.contexts.clone(),
             log: std::fs::read_to_string(log_path).unwrap_or_default(),
         }
     }
@@ -705,6 +804,106 @@ mod tests {
             assert_eq!(outcome.builds.len(), expected_builds);
             assert!(outcome.log.contains(reason), "{}", outcome.log);
         }
+    }
+
+    /// A refusal stays a refusal when its text is cut off.
+    #[tokio::test]
+    async fn a_refused_build_whose_error_is_cut_off_is_not_run_again() {
+        let refused = Answer {
+            status: "500 Internal Server Error",
+            ..answer(vec!["{\"message\":\"no spa".to_string()], Ending::Cut, None)
+        };
+        let outcome = build(true, Some(EARLIER), vec![refused, finished(REBUILT)]).await;
+        assert!(
+            outcome.error().starts_with("Build failed: "),
+            "{}",
+            outcome.error()
+        );
+        assert_eq!(outcome.builds.len(), 1);
+    }
+
+    /// The result is known once a step failed, also when the connection breaks
+    /// before BuildKit's closing error.
+    #[tokio::test]
+    async fn a_build_with_a_failed_step_is_not_run_again() {
+        let reason = "process \"/bin/sh -c make\" did not complete successfully: exit code: 2";
+        let stopped = "process \"/bin/sh -c sleep 5\" did not complete successfully: \
+                       exit code: 137: context canceled: context canceled";
+        let failed = answer(
+            vec![
+                step(),
+                step_error("[b 2/2] RUN sleep 5", stopped),
+                step_error("[a 2/2] RUN make", reason),
+            ],
+            Ending::Cut,
+            None,
+        );
+        let outcome = build(true, Some(EARLIER), vec![failed, finished(REBUILT)]).await;
+        assert_eq!(outcome.error(), format!("Build failed: {reason}"));
+        assert_eq!(outcome.builds.len(), 1);
+        assert!(
+            outcome.log.contains(&format!("ERROR: {reason}\n")),
+            "{}",
+            outcome.log
+        );
+    }
+
+    /// A step that was stopped, as when the daemon restarts, and a build cache
+    /// that cannot be read do not fail a build, so they do not decide its result.
+    #[tokio::test]
+    async fn a_step_error_that_does_not_fail_the_build_is_not_taken_for_its_result() {
+        let unusable_cache = step_error(
+            "importing cache manifest from registry.example.com/app:cache",
+            "failed to configure registry cache importer: connection refused",
+        );
+        let stopped = step_error("[2/2] RUN make", "context canceled");
+        let unknown = answer(vec![unusable_cache.clone(), stopped], Ending::Cut, None);
+        let outcome = build(true, Some(EARLIER), vec![unknown, finished(REBUILT)]).await;
+        assert_eq!(outcome.image(), REBUILT);
+        assert_eq!(outcome.builds.len(), 2);
+
+        let built = answer(
+            vec![unusable_cache, exported(BUILT)],
+            Ending::Cut,
+            Some(BUILT),
+        );
+        let outcome = build(true, Some(EARLIER), vec![built]).await;
+        assert_eq!(outcome.image(), BUILT);
+        assert_eq!(outcome.builds.len(), 1);
+    }
+
+    /// The build's log is inside its context here. It grows from run to run, and
+    /// would change the layers that copy the context.
+    #[tokio::test]
+    async fn both_runs_send_the_same_context_without_the_log() {
+        let outcome = build(true, None, vec![cut_before_export(), finished(BUILT)]).await;
+        assert_eq!(outcome.image(), BUILT);
+        let [first, second] = outcome.contexts.as_slice() else {
+            panic!("{} builds", outcome.contexts.len());
+        };
+        let holds = |name: &[u8]| first.windows(name.len()).any(|window| window == name);
+        assert!(holds(b"Dockerfile"));
+        assert!(!holds(b"build.log"));
+        assert_eq!(first, second);
+    }
+
+    /// A context larger than one chunk arrives whole, and a stream dropped
+    /// halfway does not move the one that follows.
+    #[tokio::test]
+    async fn every_stream_of_a_context_starts_at_its_beginning() {
+        let content: Vec<u8> = (0..200_000_u32).map(|n| (n % 251) as u8).collect();
+        let mut file = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut file, &content).unwrap();
+        let file = Arc::new(file);
+        let mut dropped = context_body(file.clone());
+        dropped.next().await.unwrap().unwrap();
+        drop(dropped);
+        let mut stream = context_body(file);
+        let mut received = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            received.extend_from_slice(&chunk.unwrap());
+        }
+        assert!(received == content);
     }
 
     /// A cancelled or timed-out build is dropped by its caller, before or after its

@@ -5,7 +5,6 @@
 //! it relies on.
 
 use super::build_limits::describe_build_memory_request;
-use super::build_output::BuildOutput;
 use super::guards::{combine_extraction_and_cleanup, DockerContainerCleanupGuard};
 use super::static_archive::{
     static_archive_root, unpack_static_archive_stream, MAX_STATIC_ARCHIVE_STREAM_BYTES,
@@ -348,22 +347,6 @@ impl DockerRuntime {
             .unwrap_or_default()
     }
 
-    pub(super) async fn create_tar_context_body(
-        &self,
-        context_path: PathBuf,
-        dockerfile_path: Option<PathBuf>,
-    ) -> Result<ImageImportStream, BuilderError> {
-        let file = self
-            .write_tar_context_file(context_path, dockerfile_path)
-            .await?;
-        // Read back in bounded chunks rather than a Vec.
-        let file = tokio::fs::File::from_std(file);
-        Ok(Box::pin(
-            tokio_util::codec::FramedRead::new(file, tokio_util::codec::BytesCodec::new())
-                .map(|result| result.map(|chunk| chunk.freeze())),
-        ))
-    }
-
     /// The build context as a tar, in a file without a name: the kernel frees
     /// its space when the last descriptor closes, even if this process is
     /// killed. Positioned at its start.
@@ -580,19 +563,12 @@ impl DockerRuntime {
             ..Default::default()
         };
 
-        // Every sink of the build's output masks its secret values.
-        let mut output = BuildOutput::open(
-            &request.log_path,
-            log_callback,
-            output_secrets.redactor.clone(),
-        )
-        .await?;
         self.run_docker_build(
             &docker,
             build_options,
             &request,
             &output_secrets,
-            &mut output,
+            log_callback,
             start_time,
         )
         .await?;

@@ -143,6 +143,9 @@ mod tests {
     struct Fixture {
         database: TestDatabase,
         db: Arc<DbConnection>,
+        /// The name of every session this fixture opens, which tells them from
+        /// those of a test running at the same time in the same database.
+        sessions: String,
         project_id: i32,
         environment_id: i32,
         serving: i32,
@@ -152,7 +155,8 @@ mod tests {
     impl Fixture {
         async fn new() -> Option<Self> {
             let database = fixture_database_or_skip().await?;
-            let db = database.connection_arc();
+            let sessions = format!("promotion-{}", uuid::Uuid::new_v4().simple());
+            let db = pool(&database, &sessions, "1s").await;
             let (project, environment) = seed_project_env(&db).await;
             let serving =
                 insert_deployment(&db, project.id, environment.id, "serving", "completed").await;
@@ -183,6 +187,7 @@ mod tests {
             Some(Self {
                 database,
                 db,
+                sessions,
                 project_id: project.id,
                 environment_id: environment.id,
                 serving: serving.id,
@@ -190,16 +195,8 @@ mod tests {
             })
         }
 
-        /// A pool whose sessions look for a deadlock after `deadlock_timeout` of
-        /// waiting. PostgreSQL looks once per wait and aborts the session that
-        /// finds one, so this decides which side of a cycle loses.
         async fn pool(&self, deadlock_timeout: &str) -> Arc<DbConnection> {
-            let mut options = ConnectOptions::new(format!(
-                "{} -c deadlock_timeout={deadlock_timeout}",
-                self.database.database_url
-            ));
-            options.max_connections(4).sqlx_logging(false);
-            Arc::new(Database::connect(options).await.expect("connect a pool"))
+            pool(&self.database, &self.sessions, deadlock_timeout).await
         }
 
         fn job(&self, db: Arc<DbConnection>) -> MarkDeploymentCompleteJob {
@@ -214,15 +211,15 @@ mod tests {
             )
         }
 
-        /// Wait until `count` sessions of this database wait for a lock.
+        /// Wait until `count` sessions of this fixture wait for a lock.
         async fn wait_for_blocked(&self, count: i64) {
             tokio::time::timeout(TEST_TIMEOUT, async {
                 loop {
                     let blocked: i64 = self
                         .db
                         .query_one(sql(
-                            "SELECT COUNT(*)::bigint AS blocked FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'",
-                            [],
+                            "SELECT COUNT(*)::bigint AS blocked FROM pg_stat_activity WHERE application_name=$1 AND wait_event_type='Lock'",
+                            [self.sessions.clone().into()],
                         ))
                         .await
                         .unwrap()
@@ -292,6 +289,22 @@ mod tests {
                 .try_get("", "attempts")
                 .unwrap()
         }
+    }
+
+    /// A pool whose sessions are called `sessions` and look for a deadlock after
+    /// `deadlock_timeout` of waiting. PostgreSQL looks once per wait and aborts
+    /// the session that finds one, so this decides which side of a cycle loses.
+    async fn pool(
+        database: &TestDatabase,
+        sessions: &str,
+        deadlock_timeout: &str,
+    ) -> Arc<DbConnection> {
+        let mut options = ConnectOptions::new(format!(
+            "{} -c deadlock_timeout={deadlock_timeout}&application_name={sessions}",
+            database.database_url
+        ));
+        options.max_connections(4).sqlx_logging(false);
+        Arc::new(Database::connect(options).await.expect("connect a pool"))
     }
 
     fn sql<const N: usize>(query: &str, values: [sea_orm::Value; N]) -> Statement {
