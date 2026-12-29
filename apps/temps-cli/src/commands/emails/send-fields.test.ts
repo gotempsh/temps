@@ -7,6 +7,7 @@ import { runWithApi } from '../../lib/mock-api.js'
 import { mkdtemp, rm, truncate, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { stripVTControlCharacters } from 'node:util'
 
 const SEND = ['emails', 'send', '--to', 'a@example.com', '--subject', 'Hi', '--body', 'Hello', '--from', 'app@example.com', '--yes']
 
@@ -95,5 +96,52 @@ describe('emails send', () => {
     } finally {
       await rm(dir, { recursive: true })
     }
+  })
+})
+
+describe('emails show', () => {
+  const email = {
+    id: 'e1',
+    from_address: 'app@example.com',
+    to_addresses: ['a@example.com'],
+    subject: 'Hi',
+    status: 'sent',
+    created_at: '2026-01-02T03:04:05Z',
+    track_opens: false,
+    track_clicks: false,
+    open_count: 0,
+    click_count: 0,
+  }
+
+  test('lists the ids it answers and its files, without control characters', async () => {
+    const run = await runWithApi(registerEmailsCommands, ['emails', 'show', '--id', 'e1'], {
+      'GET /emails/e1': {
+        ...email,
+        in_reply_to: '<b@example.net>',
+        references: ['<a@example.net>', '<b@example.net>'],
+        attachments: [
+          { filename: 'report\x1b[2J.pdf', content_type: 'application/pdf', size_bytes: 12345 },
+          { filename: 'logo.png', content_type: 'image/png', content_id: 'logo', size_bytes: 5 },
+        ],
+      },
+    })
+    expect(run.error).toBeUndefined()
+    const lines = run.stdout.split('\n').map((line) => stripVTControlCharacters(line).trim())
+    expect(lines.find((line) => line.startsWith('In Reply To'))).toEndWith('<b@example.net>')
+    expect(lines.find((line) => line.startsWith('References'))).toEndWith('<a@example.net> <b@example.net>')
+    const files = lines.filter((line) => line.startsWith('Attachment'))
+    expect(files).toHaveLength(2)
+    expect(files[0]).toEndWith('report[2J.pdf (application/pdf, 12,345 bytes)')
+    expect(files[1]).toEndWith('logo.png (image/png, 5 bytes)')
+    expect(run.stdout).not.toContain('\x1b[2J')
+  })
+
+  test('leaves those lines out of an email that has neither', async () => {
+    const run = await runWithApi(registerEmailsCommands, ['emails', 'show', '--id', 'e1'], {
+      'GET /emails/e1': { ...email, in_reply_to: null, references: null, attachments: [] },
+    })
+    expect(run.error).toBeUndefined()
+    expect(run.stdout).toContain('Subject')
+    expect(run.stdout).not.toMatch(/In Reply To|References|Attachment/)
   })
 })
