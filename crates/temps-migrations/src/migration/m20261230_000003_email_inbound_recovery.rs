@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS email_inbound_handled (
         REFERENCES email_inbound_domains(id) ON DELETE CASCADE,
     ses_message_id TEXT NOT NULL,
     arrived_at TIMESTAMPTZ NOT NULL,
+    recipients JSONB NOT NULL DEFAULT '[]',
     PRIMARY KEY (inbound_domain_id, ses_message_id)
 );
 CREATE INDEX IF NOT EXISTS email_inbound_handled_arrived_idx
@@ -89,13 +90,13 @@ CREATE TABLE IF NOT EXISTS email_inbound_missed (
             // Nothing is added between the check and the drop.
             db.execute_unprepared("LOCK TABLE email_inbound_missed IN ACCESS EXCLUSIVE MODE")
                 .await?;
-            // The worker gives up after 5 failed or 10 started passes; those
-            // are not taken in whatever happens here.
+            // The worker gives up after 5 failed passes; those messages are
+            // not taken in whatever happens here.
             let waiting = db
                 .query_one(sea_orm::Statement::from_string(
                     sea_orm::DatabaseBackend::Postgres,
                     "SELECT count(*) AS waiting FROM email_inbound_missed \
-                     WHERE failures < 5 AND attempts < 10"
+                     WHERE failures < 5"
                         .to_owned(),
                 ))
                 .await?

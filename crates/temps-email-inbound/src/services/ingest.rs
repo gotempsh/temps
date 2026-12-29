@@ -26,7 +26,7 @@
 //! Load: received mail is control-plane volume. The hand-off holds at most
 //! [`QUEUE_CAPACITY`] receipt IDs; the worker holds one message (at most
 //! 40 MB, SES' own limit) at a time; the sweep reads at most
-//! [`SWEEP_BATCH`] receipts and missed messages a minute.
+//! [`SWEEP_BATCH`] receipts and as many missed messages a minute.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,11 +34,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use sea_orm::sea_query::OnConflict;
+use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait,
-    DatabaseConnection, EntityTrait, IntoActiveModel, PaginatorTrait, QueryFilter, QueryOrder,
-    QuerySelect, TransactionTrait, TryInsertResult,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait, DatabaseBackend,
+    DatabaseConnection, DatabaseTransaction, EntityTrait, IntoActiveModel, PaginatorTrait,
+    QueryFilter, QueryOrder, QuerySelect, Statement, TransactionTrait, TryInsertResult,
 };
 use temps_core::{EmailReceivedAttachment, EmailReceivedJob, Job, JobQueue};
 use temps_email::ProviderService;
@@ -235,6 +235,14 @@ impl IngestService {
             .into_iter()
             .collect();
 
+        // Stored and deleted since: this is the only trace of it.
+        let earlier_handled: HashSet<String> =
+            email_inbound_handled::Entity::find_by_id((domain.id, mail.ses_message_id.clone()))
+                .one(self.db.as_ref())
+                .await?
+                .and_then(|handled| serde_json::from_value(handled.recipients).ok())
+                .unwrap_or_default();
+
         let mut routed = Vec::new();
         let mut unrouted = Vec::new();
         let mut probes = 0;
@@ -251,6 +259,10 @@ impl IngestService {
                 continue;
             }
             if earlier_unrouted.contains(&recipient) {
+                continue;
+            }
+            if earlier_handled.contains(&recipient) {
+                already_stored += 1;
                 continue;
             }
             let existed_on_arrival = |address: &email_inbound_addresses::Model| {
@@ -278,22 +290,14 @@ impl IngestService {
             if !recovered && !self.object_referenced(&mail).await? {
                 self.delete_object(&domain, &mail).await;
             }
-            record_handled(self.db.as_ref(), domain.id, &mail).await?;
+            let txn = self.db.begin().await?;
+            finish(&txn, domain.id, &mail, recovered).await?;
+            txn.commit().await?;
             (0, already_stored)
         } else {
             let (stored, duplicates) = self.store(&domain, &mail, routed, stored).await?;
             (stored, duplicates + already_stored)
         };
-
-        let last_received_at = if recovered {
-            // It arrived long before now.
-            domain.last_received_at.max(Some(mail.received_at))
-        } else {
-            Some(chrono::Utc::now())
-        };
-        let mut active = domain.clone().into_active_model();
-        active.last_received_at = Set(last_received_at);
-        active.update(self.db.as_ref()).await?;
 
         info!(
             inbound_domain_id = domain.id,
@@ -562,9 +566,9 @@ impl IngestService {
                 jobs.push(job);
             }
         }
-        // With the message, so a restart can neither store it uncounted nor
-        // bring it back after it was deleted.
-        record_handled(&txn, domain.id, mail).await?;
+        // With the message, so a restart or an error can neither store it
+        // uncounted nor bring it back after it was deleted.
+        finish(&txn, domain.id, mail, recovered).await?;
         if recovered && inserted_count > 0 {
             super::recovery::count_recovered(&txn, domain.id).await?;
         }
@@ -707,20 +711,6 @@ impl IngestService {
         }
     }
 
-    /// The next batch for the worker: receipts, which are mail arriving now,
-    /// then as many missed messages as still fit.
-    async fn unfinished(&self) -> Result<Vec<Work>, InboundError> {
-        let receipts = self.unfinished_receipts().await?;
-        let missed = self
-            .unfinished_missed(SWEEP_BATCH.saturating_sub(receipts.len() as u64))
-            .await?;
-        Ok(receipts
-            .into_iter()
-            .map(Work::Receipt)
-            .chain(missed.into_iter().map(Work::Missed))
-            .collect())
-    }
-
     /// Receipts that are not in flight and have attempts left, oldest
     /// first. Also deletes receipts that ran out of attempts long ago.
     pub async fn unfinished_receipts(&self) -> Result<Vec<i64>, InboundError> {
@@ -754,35 +744,50 @@ impl IngestService {
     }
 }
 
-/// Remember that Temps finished with `mail`: deleting the message later
-/// leaves its object in the bucket, and the recovery sweep must not bring it
-/// back. If the sweep queued it (its notification came late), that is done
-/// too.
-async fn record_handled(
-    db: &impl ConnectionTrait,
+/// Record that Temps finished with `mail`, in the transaction that stores it:
+///
+/// - Who it was handled for. Deleting the message later leaves its object in
+///   the bucket, and neither the recovery sweep nor a late notification may
+///   bring it back.
+/// - If the sweep queued it, that is done too.
+/// - The domain receives. A recovered message arrived long before now.
+async fn finish(
+    txn: &DatabaseTransaction,
     domain_id: i32,
     mail: &ReceivedMail,
+    recovered: bool,
 ) -> Result<(), InboundError> {
-    email_inbound_handled::Entity::insert(email_inbound_handled::ActiveModel {
-        inbound_domain_id: Set(domain_id),
-        ses_message_id: Set(mail.ses_message_id.clone()),
-        arrived_at: Set(mail.received_at),
-    })
-    .on_conflict(
-        OnConflict::columns([
-            email_inbound_handled::Column::InboundDomainId,
-            email_inbound_handled::Column::SesMessageId,
-        ])
-        .do_nothing()
-        .to_owned(),
-    )
-    .do_nothing()
-    .exec(db)
+    txn.execute(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO email_inbound_handled AS h \
+             (inbound_domain_id, ses_message_id, arrived_at, recipients) \
+         VALUES ($1, $2, $3, $4) \
+         ON CONFLICT (inbound_domain_id, ses_message_id) DO UPDATE \
+             SET recipients = h.recipients || excluded.recipients \
+             WHERE NOT h.recipients @> excluded.recipients",
+        [
+            domain_id.into(),
+            mail.ses_message_id.clone().into(),
+            mail.received_at.into(),
+            serde_json::json!(mail.recipients).into(),
+        ],
+    ))
     .await?;
     email_inbound_missed::Entity::delete_many()
         .filter(email_inbound_missed::Column::InboundDomainId.eq(domain_id))
         .filter(email_inbound_missed::Column::SesMessageId.eq(mail.ses_message_id.clone()))
-        .exec(db)
+        .exec(txn)
+        .await?;
+    let now = chrono::Utc::now();
+    let received_at = if recovered { mail.received_at } else { now };
+    email_inbound_domains::Entity::update_many()
+        .col_expr(
+            email_inbound_domains::Column::LastReceivedAt,
+            Expr::cust_with_values("GREATEST(last_received_at, $1)", [received_at]),
+        )
+        .col_expr(email_inbound_domains::Column::UpdatedAt, Expr::value(now))
+        .filter(email_inbound_domains::Column::Id.eq(domain_id))
+        .exec(txn)
         .await?;
     Ok(())
 }
@@ -829,11 +834,26 @@ enum Work {
     Missed(i64),
 }
 
+/// Mail that is arriving goes ahead of everything the recovery sweep found,
+/// so a bucket that answers slowly delays a new message by one read at most.
+/// `None` when the queue was dropped.
+async fn next_work(
+    receipts: &mut mpsc::Receiver<i64>,
+    missed: &mut mpsc::Receiver<i64>,
+) -> Option<Work> {
+    tokio::select! {
+        biased;
+        id = receipts.recv() => id.map(Work::Receipt),
+        id = missed.recv() => id.map(Work::Missed),
+    }
+}
+
 /// Hand-off from the webhook to the single ingest worker. The receipt is
 /// durable before it gets here; the channel only carries its ID.
 pub struct IngestQueue {
     service: Arc<IngestService>,
-    sender: mpsc::Sender<Work>,
+    sender: mpsc::Sender<i64>,
+    missed: mpsc::Sender<i64>,
     deferred: AtomicU64,
     failed: AtomicU64,
 }
@@ -842,16 +862,18 @@ impl IngestQueue {
     /// Start the worker and the sweep. Dropping every `Arc<IngestQueue>`
     /// closes the channel and ends both.
     pub fn start(service: Arc<IngestService>) -> Arc<Self> {
-        let (sender, mut receiver) = mpsc::channel::<Work>(QUEUE_CAPACITY);
+        let (sender, mut receipts) = mpsc::channel::<i64>(QUEUE_CAPACITY);
+        let (missed, mut missed_receiver) = mpsc::channel::<i64>(SWEEP_BATCH as usize);
         let queue = Arc::new(Self {
             service: service.clone(),
             sender,
+            missed,
             deferred: AtomicU64::new(0),
             failed: AtomicU64::new(0),
         });
         let weak = Arc::downgrade(&queue);
         tokio::spawn(async move {
-            while let Some(work) = receiver.recv().await {
+            while let Some(work) = next_work(&mut receipts, &mut missed_receiver).await {
                 let receipt_id = match work {
                     Work::Receipt(id) => id,
                     Work::Missed(missed_id) => {
@@ -887,15 +909,30 @@ impl IngestQueue {
                 let Some(queue) = weak.upgrade() else {
                     break;
                 };
-                match queue.service.unfinished().await {
-                    Ok(unfinished) => {
-                        for work in unfinished {
-                            if queue.sender.try_send(work).is_err() {
+                match queue.service.unfinished_receipts().await {
+                    Ok(ids) => {
+                        for id in ids {
+                            if queue.sender.try_send(id).is_err() {
                                 break;
                             }
                         }
                     }
                     Err(error) => warn!(%error, "Could not look for unfinished email receipts"),
+                }
+                // Only once the worker took the last batch, so none of it is
+                // queued twice.
+                if queue.missed.capacity() < queue.missed.max_capacity() {
+                    continue;
+                }
+                match queue.service.unfinished_missed(SWEEP_BATCH).await {
+                    Ok(ids) => {
+                        for id in ids {
+                            if queue.missed.try_send(id).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(error) => warn!(%error, "Could not look for missed messages to take in"),
                 }
             }
             debug!("Inbound email sweep stopped");
@@ -916,7 +953,7 @@ impl IngestQueue {
         let Some(receipt_id) = self.service.accept(topic_arn, sns_message_id, body).await? else {
             return Ok(());
         };
-        if self.sender.try_send(Work::Receipt(receipt_id)).is_err() {
+        if self.sender.try_send(receipt_id).is_err() {
             self.deferred.fetch_add(1, Ordering::Relaxed);
             debug!(
                 receipt_id,

@@ -36,7 +36,7 @@ use sea_orm::sea_query::{ArrayType, Expr, OnConflict};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseBackend,
     DatabaseConnection, DatabaseTransaction, EntityTrait, IntoActiveModel, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, Statement, Value,
+    QueryFilter, QueryOrder, QuerySelect, QueryTrait, Statement, Value,
 };
 use temps_email::ProviderService;
 use temps_entities::{
@@ -45,7 +45,7 @@ use temps_entities::{
 };
 use tracing::{debug, error, info, warn};
 
-use super::ingest::given_up;
+use super::ingest::{given_up, DEAD_RECEIPT_DAYS, MAX_RECEIPT_ATTEMPTS, MAX_RECEIPT_PASSES};
 use super::{AwsFactory, OBJECT_PREFIX};
 use crate::aws::{InboundAws, ObjectSummary};
 use crate::error::InboundError;
@@ -326,6 +326,16 @@ impl RecoveryService {
         email_inbound_handled::Entity::delete_many()
             .filter(email_inbound_handled::Column::InboundDomainId.eq(domain_id))
             .filter(email_inbound_handled::Column::ArrivedAt.lt(needed_from))
+            // A message queued just as its notification was processed still
+            // needs its record, however long it waits.
+            .filter(
+                email_inbound_handled::Column::SesMessageId.not_in_subquery(
+                    missed(domain_id)
+                        .select_only()
+                        .column(email_inbound_missed::Column::SesMessageId)
+                        .into_query(),
+                ),
+            )
             .exec(self.db.as_ref())
             .await?;
         Ok(())
@@ -387,7 +397,7 @@ impl RecoveryService {
     }
 
     /// Remove the messages a notification still waiting for the worker is
-    /// about. The database finds the notifications that contain an ID
+    /// about (not one that was given up: the message is tried once more). The database finds the notifications that contain an ID
     /// anywhere; only the message they announce counts, because the rest of
     /// them (subject, headers) is written by senders.
     async fn leave_out_notified(
@@ -404,11 +414,14 @@ impl RecoveryService {
             .query_all(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 "SELECT r.id AS id FROM email_inbound_receipts r WHERE r.topic_arn = $2 \
+                 AND r.failures < $3 AND r.attempts < $4 \
                  AND EXISTS (SELECT 1 FROM unnest($1::text[]) AS k(id) \
                      WHERE strpos(r.body, k.id) > 0)",
                 [
                     Value::Array(ArrayType::String, Some(Box::new(wanted))),
                     topic_arn.into(),
+                    MAX_RECEIPT_ATTEMPTS.into(),
+                    MAX_RECEIPT_PASSES.into(),
                 ],
             ))
             .await?
@@ -553,7 +566,10 @@ pub(super) async fn status(
         status.last_recovered_at = row.last_recovered_at;
     }
     status.waiting = waiting(db, domain.id).await?;
-    let failed = missed(domain.id).filter(given_up());
+    let failed = missed(domain.id).filter(given_up()).filter(
+        email_inbound_missed::Column::UpdatedAt
+            .gte(Utc::now() - chrono::Duration::days(DEAD_RECEIPT_DAYS)),
+    );
     status.unrecoverable = failed.clone().count(db).await?;
     if status.unrecoverable > 0 {
         status.unrecoverable_reason = failed

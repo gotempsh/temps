@@ -7,6 +7,7 @@
 
 use super::super::recovery::SETTLE_MINUTES;
 use super::*;
+use sea_orm::sea_query::SimpleExpr;
 
 impl IngestService {
     /// Process one queued message and delete it from the queue once it is
@@ -18,7 +19,18 @@ impl IngestService {
         else {
             return Ok(());
         };
-        if missed.failures >= MAX_RECEIPT_ATTEMPTS || missed.attempts >= MAX_RECEIPT_PASSES {
+        if missed.failures >= MAX_RECEIPT_ATTEMPTS {
+            return Ok(());
+        }
+        if missed.attempts >= MAX_RECEIPT_PASSES {
+            // Given up here and not by the count alone: during the last pass
+            // the message may still be taken in.
+            let mut given_up = missed.into_active_model();
+            given_up.failures = Set(MAX_RECEIPT_ATTEMPTS);
+            given_up.last_error = Set(Some(format!(
+                "none of {MAX_RECEIPT_PASSES} passes finished: Temps stopped during each of them"
+            )));
+            given_up.update(self.db.as_ref()).await?;
             return Ok(());
         }
         // Counted as a receipt's passes are (see `process_receipt`).
@@ -150,8 +162,6 @@ impl IngestService {
 }
 
 /// Queued messages that ran out of attempts.
-pub(in crate::services) fn given_up() -> Condition {
-    Condition::any()
-        .add(email_inbound_missed::Column::Failures.gte(MAX_RECEIPT_ATTEMPTS))
-        .add(email_inbound_missed::Column::Attempts.gte(MAX_RECEIPT_PASSES))
+pub(in crate::services) fn given_up() -> SimpleExpr {
+    email_inbound_missed::Column::Failures.gte(MAX_RECEIPT_ATTEMPTS)
 }

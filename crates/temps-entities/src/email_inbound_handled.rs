@@ -18,6 +18,10 @@ pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub ses_message_id: String,
     pub arrived_at: DBDateTime,
+    /// Recipients it was handled for: `["support@example.com"]`. A later
+    /// notification is only processed for others.
+    #[sea_orm(column_type = "JsonBinary")]
+    pub recipients: Json,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

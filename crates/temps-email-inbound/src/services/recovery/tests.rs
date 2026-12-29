@@ -255,6 +255,144 @@ async fn a_message_deleted_while_it_is_queued_is_not_brought_back() {
     assert_eq!(outbox(&h).await.len(), 1, "announced once");
 }
 
+/// The outage was short: the sweep found the message, someone deleted it, and
+/// SNS' next try only comes now. A recipient SES' header left out still gets
+/// it.
+#[tokio::test]
+async fn a_late_notification_only_reaches_who_did_not_have_the_message() {
+    let Some((h, recovery)) = receiving().await else {
+        return;
+    };
+    h.address("sales", false).await;
+    execute(
+        &h,
+        "UPDATE email_inbound_addresses SET created_at = now() - interval '10 days'",
+    )
+    .await;
+    store(&h, "late", &[SUPPORT], Span::minutes(30));
+    assert_eq!(recovery.run_once().await.unwrap(), 1);
+    assert!(work(&h).await.is_empty());
+    let message = email_inbound_messages::Entity::find()
+        .one(h.db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    h.mailbox.delete_message(message.id).await.unwrap();
+
+    const SALES: &str = "sales@in.example.com";
+    let recipients = [SUPPORT, SALES];
+    let body = receipt_json("late", &recipients, &h.bucket(), "mail/late", &h.topic());
+    for _ in 0..2 {
+        h.ingest.ingest(&h.topic(), &body).await.unwrap();
+        assert_eq!(stored_for(&h, SUPPORT).await, 0, "deleted stays deleted");
+        assert_eq!(stored_for(&h, SALES).await, 1);
+        assert_eq!(outbox(&h).await.len(), 2, "announced once to each");
+    }
+    let handled = email_inbound_handled::Entity::find()
+        .one(h.db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        handled.recipients,
+        serde_json::json!([SUPPORT, SUPPORT, SALES])
+    );
+}
+
+/// Temps stopped during each pass. The last one may still succeed, so until
+/// the worker looks at the message again it is waiting, not lost.
+#[tokio::test]
+async fn a_message_whose_passes_never_finish_is_given_up_after_the_last() {
+    let Some((h, recovery)) = receiving().await else {
+        return;
+    };
+    store(&h, "fatal", &[SUPPORT], Span::hours(1));
+    assert_eq!(recovery.run_once().await.unwrap(), 1);
+    execute(
+        &h,
+        &format!(
+            "UPDATE email_inbound_missed SET attempts = {}",
+            MAX_RECEIPT_PASSES
+        ),
+    )
+    .await;
+    let status = found(&h).await;
+    assert_eq!((status.waiting, status.unrecoverable), (1, 0));
+
+    assert!(work(&h).await.is_empty());
+    let status = found(&h).await;
+    assert_eq!((status.waiting, status.unrecoverable), (0, 1));
+    assert!(status.unrecoverable_reason.unwrap().contains("stopped"));
+    assert_eq!(stored_for(&h, SUPPORT).await, 0);
+
+    // The health check says "during the last 7 days".
+    execute(
+        &h,
+        "UPDATE email_inbound_missed SET updated_at = now() - interval '8 days'",
+    )
+    .await;
+    assert_eq!(found(&h).await.unrecoverable, 0);
+}
+
+/// A message is queued again right after its notification was processed. Its
+/// record must outlive the wait.
+#[tokio::test]
+async fn the_record_of_a_queued_message_is_kept() {
+    let Some((h, recovery)) = receiving().await else {
+        return;
+    };
+    execute(
+        &h,
+        "INSERT INTO email_inbound_handled (inbound_domain_id, ses_message_id, arrived_at) \
+         SELECT d.id, m, now() - interval '9 days' \
+         FROM email_inbound_domains d, unnest(ARRAY['queued', 'done']) AS m",
+    )
+    .await;
+    execute(
+        &h,
+        "INSERT INTO email_inbound_missed (inbound_domain_id, ses_message_id, s3_key, stored_at) \
+         SELECT id, 'queued', 'mail/queued', now() - interval '9 days' FROM email_inbound_domains",
+    )
+    .await;
+    // The first run finishes its scan; the next cleans up what is past it.
+    recovery.run_once().await.unwrap();
+    recovery.run_once().await.unwrap();
+    let kept: Vec<String> = email_inbound_handled::Entity::find()
+        .select_only()
+        .column(email_inbound_handled::Column::SesMessageId)
+        .into_tuple()
+        .all(h.db.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(kept, ["queued"]);
+}
+
+/// The notification came, but storing the message failed for good (S3 refused
+/// the read for hours, say). The sweep tries the message once more.
+#[tokio::test]
+async fn a_message_whose_notification_was_given_up_is_found() {
+    let Some((h, recovery)) = receiving().await else {
+        return;
+    };
+    store(&h, "refused", &[SUPPORT], Span::hours(1));
+    let body = receipt_json(
+        "refused",
+        &[SUPPORT],
+        &h.bucket(),
+        "mail/refused",
+        &h.topic(),
+    );
+    h.ingest.accept(&h.topic(), "sns-1", &body).await.unwrap();
+    execute(
+        &h,
+        &format!("UPDATE email_inbound_receipts SET failures = {MAX_RECEIPT_ATTEMPTS}"),
+    )
+    .await;
+    assert_eq!(recovery.run_once().await.unwrap(), 1);
+    assert!(work(&h).await.is_empty());
+    assert_eq!(stored_for(&h, SUPPORT).await, 1);
+}
+
 /// A sender can write anything in the subject, also the ID of a message
 /// Temps has not seen.
 #[tokio::test]

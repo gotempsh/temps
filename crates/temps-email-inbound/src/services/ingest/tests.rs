@@ -831,50 +831,61 @@ async fn accepting_a_receipt_stamps_it_with_this_hosts_clock() {
     assert!(before <= stamped && stamped <= after, "{stamped}");
 }
 
-/// Mail that is arriving goes ahead of mail found without a notification, and
-/// what was given up long ago leaves both queues.
+/// However much the sweep found, the next message that arrives is next.
 #[tokio::test]
-async fn the_worker_gets_receipts_first_and_then_missed_messages() {
+async fn arriving_mail_goes_ahead_of_missed_messages() {
+    let (sender, mut receipts) = mpsc::channel(4);
+    let (missed_sender, mut missed) = mpsc::channel(4);
+    for id in [1, 2] {
+        missed_sender.try_send(id).unwrap();
+    }
+    let mut next = Vec::new();
+    next.push(next_work(&mut receipts, &mut missed).await.unwrap());
+    sender.try_send(101).unwrap();
+    for _ in 0..2 {
+        next.push(next_work(&mut receipts, &mut missed).await.unwrap());
+    }
+    assert_eq!(next, [Work::Missed(1), Work::Receipt(101), Work::Missed(2)]);
+
+    drop((sender, missed_sender));
+    assert_eq!(next_work(&mut receipts, &mut missed).await, None);
+}
+
+/// What was given up long ago leaves both queues, and nothing else does.
+#[tokio::test]
+async fn only_what_was_given_up_long_ago_is_cleaned_up() {
     let Some(h) = Harness::new().await else {
         return;
     };
     let statement = |sql: String| Statement::from_string(sea_orm::DbBackend::Postgres, sql);
+    let old = "now() - interval '9 days'";
     h.db.execute(statement(format!(
         "INSERT INTO email_inbound_missed \
              (id, inbound_domain_id, ses_message_id, s3_key, stored_at, failures, updated_at) \
-         SELECT n, {}, 'm' || n, 'mail/m' || n, now(), CASE n WHEN 2 THEN {MAX_RECEIPT_ATTEMPTS} \
-             ELSE 0 END, now() - interval '9 days' FROM generate_series(1, 60) AS n",
-        h.domain.id
+         VALUES (1, {domain}, 'm1', 'mail/m1', now(), 0, {old}), \
+             (2, {domain}, 'm2', 'mail/m2', now(), {MAX_RECEIPT_ATTEMPTS}, {old}), \
+             (3, {domain}, 'm3', 'mail/m3', now(), {MAX_RECEIPT_ATTEMPTS}, now())",
+        domain = h.domain.id
     )))
     .await
     .unwrap();
     h.db.execute(statement(format!(
         "INSERT INTO email_inbound_receipts \
              (id, topic_arn, sns_message_id, body, attempts, failures, created_at, updated_at) \
-         VALUES (101, 't', 'sns-1', '{{}}', 0, 0, now(), now() - interval '9 days'), \
-             (102, 't', 'sns-2', '{{}}', {MAX_RECEIPT_PASSES}, 0, now(), now() - interval '9 days')"
+         VALUES (101, 't', 'sns-1', '{{}}', 0, 0, now(), {old}), \
+             (102, 't', 'sns-2', '{{}}', {MAX_RECEIPT_PASSES}, 0, now(), {old})"
     )))
     .await
     .unwrap();
 
-    let work = h.ingest.unfinished().await.unwrap();
-    assert_eq!(work.len() as u64, SWEEP_BATCH);
-    assert_eq!(
-        work[..3],
-        [Work::Receipt(101), Work::Missed(1), Work::Missed(3)]
-    );
-    let left = |table: &str| {
-        let sql = format!("SELECT count(*) AS n FROM {table}");
-        let query = h.db.query_one(statement(sql));
-        async move {
-            query
-                .await
-                .unwrap()
-                .unwrap()
-                .try_get::<i64>("", "n")
-                .unwrap()
-        }
-    };
-    assert_eq!(left("email_inbound_receipts").await, 1);
-    assert_eq!(left("email_inbound_missed").await, 59);
+    assert_eq!(h.ingest.unfinished_receipts().await.unwrap(), [101]);
+    assert_eq!(h.ingest.unfinished_missed(50).await.unwrap(), [1]);
+    let receipts = email_inbound_receipts::Entity::find()
+        .count(h.db.as_ref())
+        .await;
+    assert_eq!(receipts.unwrap(), 1);
+    let missed = email_inbound_missed::Entity::find()
+        .count(h.db.as_ref())
+        .await;
+    assert_eq!(missed.unwrap(), 2);
 }
