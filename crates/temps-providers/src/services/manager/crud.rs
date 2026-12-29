@@ -1407,7 +1407,7 @@ impl ExternalServiceManager {
 
         // Every node the deletion touches is resolved first, so a failed
         // lookup leaves the service intact and the delete retryable.
-        let members = service_members::Entity::find()
+        let mut members = service_members::Entity::find()
             .filter(service_members::Column::ServiceId.eq(service_id))
             .all(self.db.as_ref())
             .await?;
@@ -1418,6 +1418,8 @@ impl ExternalServiceManager {
                     .into_iter()
                     .chain(members.iter().filter_map(|member| member.node_id)),
             )
+            .await?;
+        self.identify_deleted_members(service_id, &mut members, &lost_nodes)
             .await?;
         let service_node_lost = service
             .node_id

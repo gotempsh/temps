@@ -27,12 +27,51 @@ use crate::services::{ExternalServiceError, ExternalServiceManager, ServiceDelet
 pub(super) type LeftContainers = HashMap<i32, orphaned_service_containers::Model>;
 
 impl ExternalServiceManager {
+    /// Look up the container ID of each of `members` that has none, before cluster
+    /// `service_id` is deleted: the answer to its create was lost, and the
+    /// container may run all the same. While the row holds the name it can still be
+    /// told whose container that is. One that has no container keeps no ID.
+    ///
+    /// A worker that does not answer refuses the deletion, with nothing changed.
+    /// One in `lost_nodes`, and this host, are not asked.
+    pub(super) async fn identify_deleted_members(
+        &self,
+        service_id: i32,
+        members: &mut [service_members::Model],
+        lost_nodes: &HashMap<i32, LostNode>,
+    ) -> Result<(), ExternalServiceError> {
+        for member in members {
+            let Some(node_id) = member.node_id else {
+                continue;
+            };
+            if known(member.container_id.as_deref()).is_some() || lost_nodes.contains_key(&node_id)
+            {
+                continue;
+            }
+            let name = &member.container_name;
+            let found = match self.get_remote_client(node_id).await {
+                Ok(client) => client.service_status(name).await,
+                Err(error) => Err(error),
+            };
+            let found = found.map_err(|error| ExternalServiceError::DeletionFailed {
+                id: service_id,
+                reason: format!(
+                    "Nothing was deleted: container '{name}' could not be looked up on node \
+                     {node_id}. Delete the service again once the node answers: {error}"
+                ),
+            })?;
+            member.container_id = found.container_id;
+        }
+        Ok(())
+    }
+
     /// Record the containers of `members`, whose rows `conn` deletes in the same
     /// transaction. One on a node in `lost_nodes` is only reported, as left
     /// there, and one on this host has no record.
     ///
-    /// The record never leads to a removal by name: a member whose container ID
-    /// is not known gets [`GONE_CONTAINER_ID`], which stands for its volume alone.
+    /// The record never leads to a removal by name: a member that has no container
+    /// ([`Self::identify_deleted_members`]) gets [`GONE_CONTAINER_ID`], which stands
+    /// for its volume alone.
     pub(super) async fn record_deleted_members<C: sea_orm::ConnectionTrait>(
         conn: &C,
         members: &[service_members::Model],
@@ -360,8 +399,8 @@ mod tests {
         assert!(written.is_empty(), "{written:?}");
     }
 
-    /// A member whose container ID is not known is recorded for its volume alone,
-    /// so nothing is removed by name later. One on this host, and one on a lost
+    /// A member that has no container is recorded for its volume alone, so nothing
+    /// is removed by name later. One on this host, and one on a lost
     /// node, have no record.
     #[tokio::test]
     async fn a_deleted_clusters_record_never_asks_by_name() {
@@ -403,9 +442,70 @@ mod tests {
         );
     }
 
+    /// A member without a container ID may have a container: its worker is asked
+    /// before the row goes. One that does not answer refuses the deletion.
+    #[tokio::test]
+    async fn a_deleted_clusters_unknown_container_is_looked_up() {
+        const FOUND: Answer = (
+            "200 OK",
+            r#"{"success":true,"data":{"container_name":"postgres-orders-2","container_id":"02d0","running":true,"health":null},"error":null}"#,
+        );
+        const NONE: Answer = (
+            "200 OK",
+            r#"{"success":true,"data":{"container_name":"postgres-orders-2","container_id":null,"running":false,"health":null},"error":null}"#,
+        );
+        for (answer, expected) in [
+            (FOUND, Some(Some("02d0"))),
+            (NONE, Some(None)),
+            (BROKEN[0], None),
+        ] {
+            let worker = TestWorker::answering(move |_| answer).await;
+            let mock = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![worker.node.clone()]])
+                .append_query_results([vec![worker.settings.clone()]]);
+            let manager = mock_service_manager_with_db(Arc::new(mock.into_connection()));
+            let mut here = member(3, "replica");
+            (here.node_id, here.container_id) = (None, None);
+            let mut lost = member(4, "replica");
+            (lost.node_id, lost.container_id) = (Some(4), None);
+            // As a create that reported no ID stored it.
+            let mut unknown = member(2, "replica");
+            unknown.container_id = Some(String::new());
+            let mut members = [member(1, "primary"), here, lost, unknown];
+            let lost_nodes = HashMap::from([(
+                4,
+                LostNode {
+                    node_id: 4,
+                    node_name: "worker-4".to_string(),
+                },
+            )]);
+            let result = manager
+                .identify_deleted_members(7, &mut members, &lost_nodes)
+                .await;
+            assert_eq!(
+                worker.asked(),
+                ["/agent/services/postgres-orders-2/status"],
+                "only the member without an ID"
+            );
+            assert_eq!(members[0].container_id.as_deref(), Some("01d0"));
+            match expected {
+                Some(id) => {
+                    result.expect("an answer");
+                    assert_eq!(members[3].container_id.as_deref(), id);
+                }
+                None => {
+                    let error = result.expect_err("no answer").to_string();
+                    assert!(error.contains("'postgres-orders-2'"), "{error}");
+                    assert!(error.contains("Nothing was deleted"), "{error}");
+                }
+            }
+        }
+    }
+
     /// The whole deletion on a real database. The rows go only together with the
-    /// records, and before the worker is asked for anything. What it leaves keeps
-    /// its name until a later pass has cleared it.
+    /// records, and before the worker is asked to remove anything. What it leaves
+    /// keeps its name until a later pass has cleared it, also where Temps did not
+    /// know the container's ID.
     #[tokio::test]
     async fn a_deleted_clusters_rows_go_only_with_their_records() {
         use crate::services::ClusterMemberRequest;
@@ -424,9 +524,17 @@ mod tests {
         };
         let db = test_db.db.clone();
         let manager = mock_service_manager_with_db(db.clone());
-        // Removes the monitor, leaves the volume of member 1 and all of member 2.
-        let worker = TestWorker::answering(|path| {
-            if path.contains("postgres-orders-1/") {
+        // Removes the monitor, leaves the volume of member 1 and all of member 2,
+        // whose container it finds once it answers.
+        let answers = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let up = answers.clone();
+        let worker = TestWorker::answering(move |path| {
+            if path.ends_with("/status") && up.load(std::sync::atomic::Ordering::SeqCst) {
+                (
+                    "200 OK",
+                    r#"{"success":true,"data":{"container_name":"postgres-orders-2","container_id":"02d0","running":true,"health":null},"error":null}"#,
+                )
+            } else if path.contains("postgres-orders-1/") {
                 VOLUME_LEFT[0]
             } else if path.contains("postgres-orders-2/") {
                 BROKEN[0]
@@ -465,6 +573,9 @@ mod tests {
             member.service_id = service.id;
             let mut row = member.into_active_model().reset_all();
             row.id = sea_orm::ActiveValue::NotSet;
+            if row.container_name.as_ref() == "postgres-orders-2" {
+                row.container_id = Set(None);
+            }
             row.insert(db.as_ref()).await.expect("a member");
         }
         let records = || async {
@@ -476,6 +587,24 @@ mod tests {
             records
         };
 
+        // The worker cannot say whether member 2 has a container.
+        let kept = || async {
+            let members = service_members::Entity::find()
+                .all(db.as_ref())
+                .await
+                .expect("members");
+            assert_eq!(members.len(), 3);
+        };
+        let look_up = "/agent/services/postgres-orders-2/status";
+        let error = manager
+            .delete_service(service.id)
+            .await
+            .expect_err("no answer");
+        assert!(error.to_string().contains("postgres-orders-2"), "{error}");
+        assert_eq!(worker.asked(), [look_up]);
+        kept().await;
+        answers.store(true, std::sync::atomic::Ordering::SeqCst);
+
         // The records cannot be written: nothing is deleted, and nothing removed.
         db.execute_unprepared(
             "ALTER TABLE orphaned_service_containers ADD CONSTRAINT no_records CHECK (false)",
@@ -486,12 +615,8 @@ mod tests {
             .delete_service(service.id)
             .await
             .expect_err("no records");
-        assert!(worker.asked().is_empty(), "{:?}", worker.asked());
-        let members = service_members::Entity::find()
-            .all(db.as_ref())
-            .await
-            .expect("members");
-        assert_eq!(members.len(), 3);
+        assert_eq!(worker.asked(), [look_up, look_up]);
+        kept().await;
         db.execute_unprepared("ALTER TABLE orphaned_service_containers DROP CONSTRAINT no_records")
             .await
             .unwrap();
