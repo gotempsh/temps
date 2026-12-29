@@ -84,6 +84,53 @@ fn audit_fingerprint_is_independent_of_header_insertion_order() {
     );
 }
 
+/// The audit log tells two sends apart by this.
+#[test]
+fn audit_fingerprint_covers_the_reply_ids_and_the_files() {
+    let plain = || SendEmailRequestBody {
+        from: "sender@example.com".to_string(),
+        from_name: None,
+        to: vec!["recipient@example.com".to_string()],
+        cc: None,
+        bcc: None,
+        reply_to: None,
+        subject: "Reply".to_string(),
+        html: None,
+        text: Some("body".to_string()),
+        headers: None,
+        in_reply_to: None,
+        references: None,
+        attachments: None,
+        tags: None,
+        track_opens: None,
+        track_clicks: None,
+    };
+    let id = || "<a@example.com>".to_string();
+    let answering = SendEmailRequestBody {
+        in_reply_to: Some(id()),
+        ..plain()
+    };
+    let referencing = SendEmailRequestBody {
+        references: Some(vec![id()]),
+        ..plain()
+    };
+    let file = |name: &str, content: &'static str| {
+        vec![EmailAttachment::new(1, name, "text/plain", None, content.into()).unwrap()]
+    };
+    let fingerprints: std::collections::BTreeSet<String> = [
+        (plain(), vec![]),
+        (answering, vec![]),
+        (referencing, vec![]),
+        (plain(), file("a.txt", "one")),
+        (plain(), file("b.txt", "one")),
+        (plain(), file("a.txt", "two")),
+    ]
+    .iter()
+    .map(|(request, files)| email_request_fingerprint(request, files).unwrap())
+    .collect();
+    assert_eq!(fingerprints.len(), 6, "every one of them is another email");
+}
+
 struct MockAuditLogger;
 
 #[async_trait::async_trait]
@@ -1024,7 +1071,17 @@ async fn a_failed_email_lookup_answers_500_without_revealing_the_email() {
 }
 
 fn build_mock_db_state(audit_service: Arc<dyn AuditLogger>) -> Arc<AppState> {
-    let db = Arc::new(sea_orm::MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+    build_state_on(
+        sea_orm::MockDatabase::new(DatabaseBackend::Postgres).into_connection(),
+        audit_service,
+    )
+}
+
+fn build_state_on(
+    db: sea_orm::DatabaseConnection,
+    audit_service: Arc<dyn AuditLogger>,
+) -> Arc<AppState> {
+    let db = Arc::new(db);
     let encryption_service = create_test_encryption_service();
     let provider_service = Arc::new(crate::services::ProviderService::new(
         db.clone(),
@@ -1380,6 +1437,74 @@ async fn a_large_email_waits_for_its_turn_and_a_small_one_does_not() {
     held.pop();
     let response = app.oneshot(post_email(streamed(body), None)).await.unwrap();
     assert_eq!(json_body(response).await["title"], "Audit Log Unavailable");
+}
+
+/// Its files are read into memory again, so a resend takes a place too.
+#[tokio::test(start_paused = true)]
+async fn a_resend_with_files_waits_for_its_turn_and_one_without_does_not() {
+    let stored = |attachments| temps_entities::emails::Model {
+        id: uuid::Uuid::new_v4(),
+        domain_id: None,
+        project_id: None,
+        from_address: "hi@mail.example.com".to_string(),
+        from_name: None,
+        to_addresses: serde_json::json!(["valid@example.net"]),
+        cc_addresses: None,
+        bcc_addresses: None,
+        reply_to: None,
+        subject: "s".to_string(),
+        html_body: None,
+        tracked_html_body: None,
+        text_body: Some("t".to_string()),
+        headers: None,
+        in_reply_to: None,
+        reference_ids: None,
+        attachments,
+        tags: None,
+        status: "captured".to_string(),
+        provider_message_id: None,
+        error_message: None,
+        sent_at: None,
+        created_at: chrono::Utc::now(),
+        provider_id: None,
+        attempt_count: None,
+        track_opens: false,
+        track_clicks: false,
+        open_count: 0,
+        click_count: 0,
+        first_opened_at: None,
+        first_clicked_at: None,
+    };
+    let files = serde_json::json!([{
+        "filename": "a.txt", "content_type": "text/plain", "size_bytes": 3, "sha256": "x"
+    }]);
+    for (attachments, waits) in [(Some(files), true), (None, false)] {
+        let email = stored(attachments);
+        // Only the email itself can be read; whatever comes after it fails.
+        let db = sea_orm::MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[email.clone()], [email.clone()]])
+            .into_connection();
+        let state = build_state_on(db, Arc::new(MockAuditLogger));
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(state.email_service.large_send_permit().await.unwrap());
+        }
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/emails/{}/resend", email.id))
+            .body(Body::empty())
+            .unwrap();
+        let response = build_session_app_as(state, Role::Admin)
+            .oneshot(request)
+            .await
+            .unwrap();
+        if waits {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(response.headers().contains_key("retry-after"));
+        } else {
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]

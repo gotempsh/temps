@@ -4042,6 +4042,50 @@ mod tests {
         );
     }
 
+    /// A resend holds its files in memory until the provider has them.
+    #[tokio::test]
+    async fn a_resend_with_files_keeps_its_place_until_the_delivery_ends() {
+        use sea_orm::TransactionTrait;
+        let Some((db, email_service, provider_service, _domain_service)) = setup_test_env().await
+        else {
+            return;
+        };
+        let provider = create_test_provider(&provider_service).await;
+        create_test_domain(&db.db, provider.id, "test-pending.example.com").await;
+        let mut request = test_send_request("with files");
+        request.attachments =
+            vec![EmailAttachment::new(1, "a.txt", "text/plain", None, "one".into()).unwrap()];
+        let sent = email_service.send(request).await.expect("captured");
+        // Attaches the domain, so the next resend only asks for it while
+        // delivering.
+        email_service.resend(sent.id).await.expect("resend");
+        assert_eq!(email_service.large_sends.available_permits(), 4);
+
+        // Delivery stops where it looks up the sender's domain.
+        let blocker = db.db.begin().await.expect("transaction");
+        blocker
+            .execute_unprepared("LOCK TABLE email_domains IN ACCESS EXCLUSIVE MODE")
+            .await
+            .expect("lock");
+        let resend = tokio::spawn({
+            let service = email_service.clone();
+            async move { service.resend(sent.id).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while email_service.get(sent.id).await.expect("row").status != "queued" {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the resend was claimed");
+        assert_eq!(email_service.large_sends.available_permits(), 3);
+
+        blocker.rollback().await.expect("unlock");
+        let resent = resend.await.expect("task").expect("resend");
+        assert_eq!(resent.status, "captured");
+        assert_eq!(email_service.large_sends.available_permits(), 4);
+    }
+
     #[tokio::test]
     async fn only_an_email_that_can_be_resent_keeps_its_files() {
         let Some((db, email_service, _provider_service, _domain_service)) = setup_test_env().await
