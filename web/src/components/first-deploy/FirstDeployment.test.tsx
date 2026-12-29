@@ -11,7 +11,14 @@ import { jsonResponse, mockApi } from '@/test/fetch-mock'
 import { FirstDeployment } from './FirstDeployment'
 
 installBrowserWindow()
-afterEach(cleanup)
+
+const happyDom = (globalThis as { happyDOM?: { setURL(url: string): void } })
+  .happyDOM
+
+afterEach(() => {
+  cleanup()
+  happyDom?.setURL('http://localhost/')
+})
 
 const project = {
   id: 7,
@@ -71,6 +78,22 @@ test('a first deployment says what it is doing in plain words', async () => {
   await view.findByText('Deploying your app')
   await view.findByText('Build your app')
   expect(view.queryByRole('link', { name: /Open app/ })).toBeNull()
+})
+
+test('while it deploys, a browser that could not open the app says so', async () => {
+  happyDom?.setURL('http://192.168.1.20:8080/projects/hello')
+  const local = deployment(1, 'running')
+  local.environment.primary_url = 'http://hello.localho.st:8080'
+  local.environment.primary_extent = 'this_computer'
+  const { view } = show([local])
+  await view.findByText(/open only on the computer Temps runs on/)
+  cleanup()
+
+  const reachable = show([deployment(1, 'running')])
+  await reachable.view.findByText('Deploying your app')
+  expect(reachable.view.container.textContent).not.toContain(
+    'open only on the computer'
+  )
 })
 
 test('once live there is one link that opens the app', async () => {
