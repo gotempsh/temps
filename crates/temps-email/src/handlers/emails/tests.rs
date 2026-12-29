@@ -1439,6 +1439,21 @@ async fn a_large_email_waits_for_its_turn_and_a_small_one_does_not() {
     assert_eq!(json_body(response).await["title"], "Audit Log Unavailable");
 }
 
+/// The row [`EmailService::outline`] reads for `email`.
+fn outline_row(
+    email: &temps_entities::emails::Model,
+) -> std::collections::BTreeMap<String, sea_orm::Value> {
+    use sea_orm::{ActiveModelTrait, IntoActiveModel, Iterable};
+    let model = email.clone().into_active_model();
+    temps_entities::emails::Column::iter()
+        .map(|column| {
+            let value = model.get(column).into_value().expect("set");
+            (sea_orm::IdenStatic::as_str(&column).to_string(), value)
+        })
+        .chain([("text_bytes".to_string(), 1i64.into())])
+        .collect()
+}
+
 /// Its files are read into memory again, so a resend takes a place too.
 #[tokio::test(start_paused = true)]
 async fn a_resend_with_files_waits_for_its_turn_and_one_without_does_not() {
@@ -1478,15 +1493,21 @@ async fn a_resend_with_files_waits_for_its_turn_and_one_without_does_not() {
     let files = serde_json::json!([{
         "filename": "a.txt", "content_type": "text/plain", "size_bytes": 3, "sha256": "x"
     }]);
-    for (attachments, waits) in [(Some(files), true), (None, false)] {
-        let email = stored(attachments);
+    for (attachments, status, expected) in [
+        (
+            Some(files.clone()),
+            "captured",
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        // Refused at once: waiting could not change the answer.
+        (Some(files), "sent", StatusCode::CONFLICT),
+        (None, "captured", StatusCode::INTERNAL_SERVER_ERROR),
+    ] {
+        let mut email = stored(attachments);
+        email.status = status.to_string();
         // Only the email itself can be read; whatever comes after it fails.
         let db = sea_orm::MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results([[email.clone()]])
-            .append_query_results([[std::collections::BTreeMap::from([(
-                "large",
-                sea_orm::Value::from(email.attachments.is_some()),
-            )])]])
+            .append_query_results([[outline_row(&email)], [outline_row(&email)]])
             .append_query_results([[email.clone()]])
             .into_connection();
         let state = build_state_on(db, Arc::new(MockAuditLogger));
@@ -1503,12 +1524,11 @@ async fn a_resend_with_files_waits_for_its_turn_and_one_without_does_not() {
             .oneshot(request)
             .await
             .unwrap();
-        if waits {
-            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-            assert!(response.headers().contains_key("retry-after"));
-        } else {
-            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        }
+        assert_eq!(response.status(), expected);
+        assert_eq!(
+            response.headers().contains_key("retry-after"),
+            expected == StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 }
 

@@ -261,9 +261,15 @@ mod tests {
     /// The last of the space, wanted by two emails at once.
     #[tokio::test]
     async fn two_emails_captured_at_once_do_not_share_the_last_of_the_space() {
-        let Ok(db) = temps_test_utils::TestDatabase::with_migrations().await else {
-            println!("Docker is not available, skipping");
-            return;
+        let db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping Docker-dependent email test: {error}");
+                return;
+            }
+            Err(error) => panic!("Email test database or migrations failed: {error}"),
         };
         let ids = [Uuid::new_v4(), Uuid::new_v4()];
         for id in ids {

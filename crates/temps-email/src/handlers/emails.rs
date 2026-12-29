@@ -444,12 +444,23 @@ pub(super) async fn visible_email(
     auth: &temps_authz::AuthContext,
     email_id: Uuid,
 ) -> Result<temps_entities::emails::Model, Problem> {
+    let email = state.email_service.get(email_id).await;
+    ensure_visible(state, auth, email_id, email).await
+}
+
+/// The rule of [`visible_email`], for an email loaded in part or in full.
+async fn ensure_visible(
+    state: &AppState,
+    auth: &temps_authz::AuthContext,
+    email_id: Uuid,
+    email: Result<temps_entities::emails::Model, crate::errors::EmailError>,
+) -> Result<temps_entities::emails::Model, Problem> {
     let email_not_found = || {
         not_found()
             .detail(format!("Email {email_id} not found"))
             .build()
     };
-    let email = match state.email_service.get(email_id).await {
+    let email = match email {
         Ok(email) => email,
         Err(crate::errors::EmailError::EmailNotFound(_)) => return Err(email_not_found()),
         Err(error) => {
@@ -551,8 +562,11 @@ pub async fn resend_email(
         .map_err(|_| bad_request().detail("Invalid email ID format").build())?;
 
     // Before the audit entry and the resend: an email the caller cannot see
-    // is neither resent nor confirmed to exist.
-    visible_email(&state, &auth, email_id).await?;
+    // is neither resent nor confirmed to exist. Its texts can be large and are
+    // left for the resend, which bounds how many it holds.
+    let outline = state.email_service.outline(email_id).await;
+    let email = outline.map(|outline| outline.email);
+    ensure_visible(&state, &auth, email_id, email).await?;
 
     let correlation_id = Uuid::new_v4();
     let request_audit = EmailResendRequestedAudit {

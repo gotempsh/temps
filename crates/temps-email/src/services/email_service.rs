@@ -8,9 +8,8 @@ use sea_orm::{
     sea_query::{Expr, LockType},
     ActiveModelTrait,
     ActiveValue::Set,
-    ColumnTrait, Condition, ConnectionTrait, DatabaseBackend, DatabaseConnection, EntityTrait,
-    FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Statement,
-    TransactionTrait,
+    ColumnTrait, Condition, DatabaseConnection, EntityTrait, FromQueryResult, Iterable,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -562,14 +561,18 @@ impl EmailService {
     /// atomic `captured -> queued` transition, so concurrent resends deliver
     /// at most once (see `resend_without_project`).
     pub async fn resend(&self, email_id: Uuid) -> Result<SendEmailResponse, EmailError> {
-        // Asked before the content is read, and held until the delivery ends,
-        // as for a first send.
-        let permit = if self.resend_is_large(email_id).await? {
+        // A place for large content is taken before that content is read, and
+        // held until the delivery ends, as for a first send. An email that
+        // cannot be resent is refused without waiting for one.
+        let outline = self.outline(email_id).await?;
+        ensure_resendable(&outline.email, Utc::now())?;
+        let permit = if outline.is_large() {
             Some(self.large_send_permit().await?)
         } else {
             None
         };
         let email = self.get(email_id).await?;
+        // Again: it may have been resent during the wait.
         ensure_resendable(&email, Utc::now())?;
         let mut request = stored_email_request(&email)?;
         request.attachments = attachment_store::load(&self.db, &email).await?;
@@ -628,24 +631,6 @@ impl EmailService {
             History::Full,
         )
         .await
-    }
-
-    /// Whether sending this email again takes one of the places for large
-    /// content. Reads the sizes, not the content.
-    async fn resend_is_large(&self, email_id: Uuid) -> Result<bool, EmailError> {
-        let row = self
-            .db
-            .query_one(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                "SELECT attachments IS NOT NULL \
-                     OR COALESCE(octet_length(html_body), 0)::bigint \
-                        + COALESCE(octet_length(text_body), 0)::bigint > $2 AS large \
-                 FROM emails WHERE id = $1",
-                [email_id.into(), (SMALL_SEND_BYTES as i64).into()],
-            ))
-            .await?
-            .ok_or_else(|| EmailError::EmailNotFound(email_id.to_string()))?;
-        Ok(row.try_get("", "large")?)
     }
 
     /// Claim and deliver an email that has no project, so no idempotency
@@ -995,13 +980,16 @@ impl EmailService {
             History::Full => request.attachments.clone(),
             History::Withheld => Vec::new(),
         };
-        let response = self
+        let result = self
             .record_and_deliver(request, project_context, resend_of, history)
-            .await?;
+            .await;
         if !attachments.is_empty() {
-            self.settle_attachments(&response, &attachments).await;
+            if let Some((email_id, status)) = outcome_for_files(&result) {
+                self.settle_attachments(email_id, status, &attachments)
+                    .await;
+            }
         }
-        Ok(response)
+        result
     }
 
     /// Keep the files of an email that can be resent, and drop those of one
@@ -1010,11 +998,11 @@ impl EmailService {
     /// send; content left behind goes with the hourly sweep.
     async fn settle_attachments(
         &self,
-        response: &SendEmailResponse,
+        email_id: Uuid,
+        status: &str,
         attachments: &[EmailAttachment],
     ) {
-        let email_id = response.id;
-        let settled = match response.status.as_str() {
+        let settled = match status {
             "sent" | "delivery_unknown" => attachment_store::discard(self.db.as_ref(), email_id)
                 .await
                 .map_err(EmailError::from),
@@ -1024,7 +1012,7 @@ impl EmailService {
         if let Err(error) = settled {
             warn!(
                 email_id = %email_id,
-                status = %response.status,
+                status,
                 %error,
                 "Failed to update the kept files of an email"
             );
@@ -1967,6 +1955,30 @@ impl EmailService {
             .ok_or_else(|| EmailError::EmailNotFound(id.to_string()))
     }
 
+    /// An email without its texts, to decide about it before loading them.
+    pub(crate) async fn outline(&self, id: Uuid) -> Result<EmailOutline, EmailError> {
+        use emails::Column::{HtmlBody, TextBody, TrackedHtmlBody};
+        let mut query = emails::Entity::find_by_id(id).select_only().columns(
+            emails::Column::iter()
+                .filter(|column| !matches!(column, HtmlBody | TextBody | TrackedHtmlBody)),
+        );
+        for text in [HtmlBody, TextBody, TrackedHtmlBody] {
+            query = query.column_as(Expr::cust("NULL::text"), text);
+        }
+        query
+            .column_as(
+                Expr::cust(
+                    "COALESCE(octet_length(html_body), 0)::bigint \
+                     + COALESCE(octet_length(text_body), 0)::bigint",
+                ),
+                "text_bytes",
+            )
+            .into_model::<EmailOutline>()
+            .one(self.db.as_ref())
+            .await?
+            .ok_or_else(|| EmailError::EmailNotFound(id.to_string()))
+    }
+
     /// List emails with optional filtering
     pub async fn list(
         &self,
@@ -2152,6 +2164,34 @@ impl StoredCopy {
 /// this was abandoned by a crash, restart or stall and may be taken over.
 fn stale_resend_cutoff(now: chrono::DateTime<Utc>) -> chrono::DateTime<Utc> {
     now - chrono::Duration::seconds(DELIVERY_LEASE_SECONDS)
+}
+
+/// An email as [`EmailService::outline`] reads it: its texts are `None`.
+#[derive(Debug, FromQueryResult)]
+pub(crate) struct EmailOutline {
+    #[sea_orm(nested)]
+    pub email: emails::Model,
+    /// Size of the texts a resend sends.
+    pub text_bytes: i64,
+}
+
+impl EmailOutline {
+    /// Whether sending it again takes one of the places for large content.
+    fn is_large(&self) -> bool {
+        self.email.attachments.is_some() || self.text_bytes > SMALL_SEND_BYTES as i64
+    }
+}
+
+/// The email and the status that decide what happens to its files. A delivery
+/// that could not be recorded was a delivery all the same.
+fn outcome_for_files(result: &Result<SendEmailResponse, EmailError>) -> Option<(Uuid, &str)> {
+    match result {
+        Ok(response) => Some((response.id, &response.status)),
+        Err(EmailError::DeliveryOutcomeNotRecorded {
+            email_id, outcome, ..
+        }) => Some((*email_id, outcome)),
+        Err(_) => None,
+    }
 }
 
 /// Ownership of an email being resent without a project. `token` is the
@@ -2365,6 +2405,7 @@ fn filter_suppressed_recipients(
 mod tests {
     use super::*;
     use crate::providers::ses_test_endpoint;
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 
     #[test]
     fn ambiguous_provider_transport_error_is_never_retryable() {
@@ -4137,12 +4178,9 @@ mod tests {
             async move {
                 let files =
                     [EmailAttachment::new(1, "a.txt", "text/plain", None, "one".into()).unwrap()];
-                let response = SendEmailResponse {
-                    id: email_id,
-                    status: "captured".to_string(),
-                    provider_message_id: None,
-                };
-                service.settle_attachments(&response, &files).await;
+                service
+                    .settle_attachments(email_id, "captured", &files)
+                    .await;
             }
         });
         assert!(
@@ -4154,6 +4192,26 @@ mod tests {
         delivering.commit().await.expect("commit");
         captured_again.await.expect("task");
         assert_eq!(kept_files(&db, email_id).await, 0);
+    }
+
+    #[test]
+    fn files_are_dropped_after_a_delivery_that_could_not_be_recorded() {
+        let email_id = Uuid::new_v4();
+        for outcome in ["sent", "delivery_unknown"] {
+            let result = Err(EmailError::DeliveryOutcomeNotRecorded {
+                email_id,
+                outcome: outcome.to_string(),
+                reason: "connection reset".to_string(),
+            });
+            assert_eq!(outcome_for_files(&result), Some((email_id, outcome)));
+        }
+        // Not delivered, so a resend still needs them.
+        let rejected = Err(EmailError::DeliveryRejectionNotRecorded {
+            email_id,
+            rejection: "mailbox unavailable".to_string(),
+            reason: "connection reset".to_string(),
+        });
+        assert_eq!(outcome_for_files(&rejected), None);
     }
 
     /// A long text costs as much memory as a file of its size.
@@ -4179,13 +4237,16 @@ mod tests {
                 .exec(db.db.as_ref())
                 .await
                 .expect("content");
-            assert_eq!(
-                email_service.resend_is_large(email_id).await.expect("size"),
-                large
-            );
+            let mut email = email_service.get(email_id).await.expect("email");
+            let outline = email_service.outline(email_id).await.expect("outline");
+            assert_eq!(outline.is_large(), large);
+            // Everything but the texts.
+            email.html_body = None;
+            email.text_body = None;
+            assert_eq!(outline.email, email);
         }
         assert!(matches!(
-            email_service.resend(Uuid::new_v4()).await,
+            email_service.outline(Uuid::new_v4()).await,
             Err(EmailError::EmailNotFound(_))
         ));
     }
@@ -4233,12 +4294,7 @@ mod tests {
 
         // Its recipient was suppressed since, or it was delivered.
         for (id, status) in [(suppressed, "captured"), (captured, "sent")] {
-            let response = SendEmailResponse {
-                id,
-                status: status.to_string(),
-                provider_message_id: None,
-            };
-            email_service.settle_attachments(&response, &files).await;
+            email_service.settle_attachments(id, status, &files).await;
             assert_eq!(kept_files(&db, id).await, 0, "{status}");
         }
     }
