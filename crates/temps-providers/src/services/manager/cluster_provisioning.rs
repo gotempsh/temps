@@ -903,13 +903,7 @@ impl ExternalServiceManager {
                 });
                 // Recorded at once: a member that fails from here on, and whose
                 // container the rollback cannot reach, is still known by it.
-                service_members::Entity::update_many()
-                    .col_expr(
-                        service_members::Column::ContainerId,
-                        Expr::value(container_id.clone()),
-                    )
-                    .filter(service_members::Column::Id.eq(member_model.id))
-                    .exec(self.db.as_ref())
+                self.store_created_container(&member_model, &container_id)
                     .await?;
 
                 // Compute the FQDN for this member (ADR-011). Registered in the

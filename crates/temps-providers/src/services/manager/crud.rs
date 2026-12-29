@@ -1515,10 +1515,10 @@ impl ExternalServiceManager {
         };
 
         // Delete from database first
-        let (deleted_members, unreachable) = (members.clone(), lost_nodes.clone());
-        let left_containers = self
+        let unreachable = lost_nodes.clone();
+        let (members, left_containers) = self
             .db
-            .transaction::<_, LeftContainers, ExternalServiceError>(|txn| {
+            .transaction::<_, (Vec<_>, LeftContainers), ExternalServiceError>(|txn| {
                 Box::pin(async move {
                     // Restore admission holds this source row while it
                     // records its active run. Never cascade that reservation
@@ -1598,6 +1598,7 @@ impl ExternalServiceManager {
                         .exec(txn)
                         .await?;
 
+                    let members = Self::lock_deleted_members(txn, service_id, members).await?;
                     service_members::Entity::delete_many()
                         .filter(service_members::Column::ServiceId.eq(service_id))
                         .exec(txn)
@@ -1609,7 +1610,8 @@ impl ExternalServiceManager {
 
                     // From here on only these records know the members'
                     // containers.
-                    Self::record_deleted_members(txn, &deleted_members, &unreachable).await
+                    let left = Self::record_deleted_members(txn, &members, &unreachable).await?;
+                    Ok((members, left))
                 })
             })
             .await

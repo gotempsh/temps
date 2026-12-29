@@ -13,6 +13,8 @@
 
 use std::collections::HashMap;
 
+use sea_orm::sea_query::Expr;
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
 use temps_core::retry::RetryConfig;
 use temps_entities::{orphaned_service_containers, service_members};
 use temps_service_protocol::removal::GONE_CONTAINER_ID;
@@ -63,6 +65,64 @@ impl ExternalServiceManager {
             member.container_id = found.container_id;
         }
         Ok(())
+    }
+
+    /// The member rows of cluster `service_id` as they are now, locked until `conn`
+    /// has deleted them, which its caller does next. One may have changed since
+    /// `identified` was read: a create stored its container's ID, which counts, or
+    /// a member was added or removed. One without an ID has the one that was
+    /// looked up.
+    ///
+    /// A create that is still to store its ID waits for the lock, then finds no row
+    /// and removes its own container.
+    pub(super) async fn lock_deleted_members<C: sea_orm::ConnectionTrait>(
+        conn: &C,
+        service_id: i32,
+        identified: Vec<service_members::Model>,
+    ) -> Result<Vec<service_members::Model>, ExternalServiceError> {
+        let mut looked_up: HashMap<i32, Option<String>> = identified
+            .into_iter()
+            .map(|member| (member.id, member.container_id))
+            .collect();
+        let mut members = service_members::Entity::find()
+            .filter(service_members::Column::ServiceId.eq(service_id))
+            .lock_exclusive()
+            .all(conn)
+            .await?;
+        for member in &mut members {
+            if known(member.container_id.as_deref()).is_none() {
+                member.container_id = looked_up.remove(&member.id).flatten();
+            }
+        }
+        Ok(members)
+    }
+
+    /// Store the ID of the container just created for `member` of a new cluster.
+    /// If the cluster was deleted meanwhile no row holds the container's name: it
+    /// is recorded instead, and the error has the caller remove it.
+    pub(super) async fn store_created_container(
+        &self,
+        member: &service_members::Model,
+        container_id: &str,
+    ) -> Result<(), ExternalServiceError> {
+        let stored = service_members::Entity::update_many()
+            .col_expr(
+                service_members::Column::ContainerId,
+                Expr::value(container_id),
+            )
+            .filter(service_members::Column::Id.eq(member.id))
+            .exec(self.db.as_ref())
+            .await?;
+        if stored.rows_affected > 0 {
+            return Ok(());
+        }
+        let name = &member.container_name;
+        self.record_container_without_a_row(member.node_id, name, container_id)
+            .await?;
+        Err(ExternalServiceError::InitializationFailed {
+            id: member.service_id,
+            reason: format!("the cluster was deleted while container '{name}' was being created"),
+        })
     }
 
     /// Record the containers of `members`, whose rows `conn` deletes in the same
@@ -250,7 +310,7 @@ mod tests {
     use crate::services::test_support::*;
     use crate::services::test_worker::{TestWorker, NO_ROUTE};
     use chrono::Utc;
-    use sea_orm::{DatabaseBackend, EntityTrait, MockDatabase, MockExecResult};
+    use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
     use std::sync::Arc;
 
     type Answer = (&'static str, &'static str);
@@ -502,6 +562,41 @@ mod tests {
         }
     }
 
+    /// A container created for a cluster that was deleted meanwhile is recorded, and
+    /// its create fails, which removes it.
+    #[tokio::test]
+    async fn a_container_created_for_a_deleted_cluster_is_recorded() {
+        for rows in [1, 0] {
+            let created = member(1, "primary");
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_exec_results([MockExecResult {
+                        last_insert_id: 0,
+                        rows_affected: rows,
+                    }])
+                    .append_query_results([vec![record_of(&created)]])
+                    .into_connection(),
+            );
+            let manager = mock_service_manager_with_db(db.clone());
+            let result = manager.store_created_container(&created, "01d0").await;
+            drop(manager);
+            let written = written(db);
+            if rows == 1 {
+                result.expect("stored");
+                assert_eq!(written.len(), 1, "{written:?}");
+                continue;
+            }
+            let error = result.expect_err("no row").to_string();
+            assert!(error.contains("'postgres-orders-1'"), "{error}");
+            assert_eq!(written.len(), 2, "{written:?}");
+            assert!(
+                written[1].starts_with(r#"INSERT INTO "orphaned_service_containers""#)
+                    && written[1].contains("'01d0'"),
+                "{written:?}"
+            );
+        }
+    }
+
     /// The whole deletion on a real database. The rows go only together with the
     /// records, and before the worker is asked to remove anything. What it leaves
     /// keeps its name until a later pass has cleared it, also where Temps did not
@@ -524,16 +619,18 @@ mod tests {
         };
         let db = test_db.db.clone();
         let manager = mock_service_manager_with_db(db.clone());
-        // Removes the monitor, leaves the volume of member 1 and all of member 2,
-        // whose container it finds once it answers.
+        // Removes the monitor, leaves the volume of member 1 and all of member 2.
+        // Once it answers it finds member 1's container, and none for member 2 yet.
         let answers = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let up = answers.clone();
         let worker = TestWorker::answering(move |path| {
             if path.ends_with("/status") && up.load(std::sync::atomic::Ordering::SeqCst) {
-                (
-                    "200 OK",
-                    r#"{"success":true,"data":{"container_name":"postgres-orders-2","container_id":"02d0","running":true,"health":null},"error":null}"#,
-                )
+                let answer = if path.contains("postgres-orders-1/") {
+                    r#"{"success":true,"data":{"container_name":"postgres-orders-1","container_id":"01d0","running":true,"health":null},"error":null}"#
+                } else {
+                    r#"{"success":true,"data":{"container_name":"postgres-orders-2","container_id":null,"running":false,"health":null},"error":null}"#
+                };
+                ("200 OK", answer)
             } else if path.contains("postgres-orders-1/") {
                 VOLUME_LEFT[0]
             } else if path.contains("postgres-orders-2/") {
@@ -573,7 +670,7 @@ mod tests {
             member.service_id = service.id;
             let mut row = member.into_active_model().reset_all();
             row.id = sea_orm::ActiveValue::NotSet;
-            if row.container_name.as_ref() == "postgres-orders-2" {
+            if row.role.as_ref() != "monitor" {
                 row.container_id = Set(None);
             }
             row.insert(db.as_ref()).await.expect("a member");
@@ -587,7 +684,19 @@ mod tests {
             records
         };
 
-        // The worker cannot say whether member 2 has a container.
+        // The create of member 2 stores its container's ID after the look-up, while
+        // the deletion is under way.
+        db.execute_unprepared(
+            "CREATE FUNCTION store_id() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             UPDATE service_members SET container_id = '02d0' \
+             WHERE container_name = 'postgres-orders-2'; RETURN NULL; END $$; \
+             CREATE TRIGGER store_id BEFORE DELETE ON project_services \
+             FOR EACH STATEMENT EXECUTE FUNCTION store_id()",
+        )
+        .await
+        .unwrap();
+
+        // The worker cannot say whether member 1 has a container.
         let kept = || async {
             let members = service_members::Entity::find()
                 .all(db.as_ref())
@@ -595,12 +704,13 @@ mod tests {
                 .expect("members");
             assert_eq!(members.len(), 3);
         };
-        let look_up = "/agent/services/postgres-orders-2/status";
+        let look_up = "/agent/services/postgres-orders-1/status";
+        let and_the_other = "/agent/services/postgres-orders-2/status";
         let error = manager
             .delete_service(service.id)
             .await
             .expect_err("no answer");
-        assert!(error.to_string().contains("postgres-orders-2"), "{error}");
+        assert!(error.to_string().contains("postgres-orders-1"), "{error}");
         assert_eq!(worker.asked(), [look_up]);
         kept().await;
         answers.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -615,7 +725,7 @@ mod tests {
             .delete_service(service.id)
             .await
             .expect_err("no records");
-        assert_eq!(worker.asked(), [look_up, look_up]);
+        assert_eq!(worker.asked(), [look_up, look_up, and_the_other]);
         kept().await;
         db.execute_unprepared("ALTER TABLE orphaned_service_containers DROP CONSTRAINT no_records")
             .await
@@ -626,6 +736,16 @@ mod tests {
             .await
             .expect_err("member 2 stays");
         assert!(error.to_string().contains("postgres-orders-2"), "{error}");
+        let mut removals = worker.asked().split_off(5);
+        removals.sort_unstable();
+        assert_eq!(
+            removals,
+            [
+                "/agent/services/postgres-orders-1/containers/01d0",
+                "/agent/services/postgres-orders-2/containers/02d0",
+                "/agent/services/postgres-orders-monitor/containers/00d0",
+            ]
+        );
         let deleted = external_services::Entity::find_by_id(service.id)
             .one(db.as_ref())
             .await
