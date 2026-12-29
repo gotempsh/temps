@@ -132,6 +132,26 @@ test('says that a feature in use has no access, before anything is edited', asyn
   )
 })
 
+test('a failed save says why beside the save, and keeps the choice', async () => {
+  mockApi({
+    [`GET ${PATH}`]: () => jsonResponse(access),
+    [`PUT ${PATH}`]: () =>
+      jsonResponse({ detail: 'You may not give emails:send' }, 403),
+  })
+  const view = renderCard()
+  fireEvent.click(await view.findByLabelText('Chosen features'))
+  fireEvent.click(view.getByRole('button', { name: 'Save access' }))
+  expect((await view.findByRole('alert')).textContent).toBe(
+    'You may not give emails:send'
+  )
+  expect(
+    view.getByLabelText('Chosen features').getAttribute('data-state')
+  ).toBe('checked')
+  expect(
+    view.getByRole('button', { name: 'Save access' }).hasAttribute('disabled')
+  ).toBe(false)
+})
+
 test('says when the access could not be read', async () => {
   mockApi({
     [`GET ${PATH}`]: () => jsonResponse({ detail: 'no' }, 500),

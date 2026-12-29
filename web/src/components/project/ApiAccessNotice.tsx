@@ -32,7 +32,7 @@ export function ApiAccessNotice({
         </span>
         <Button asChild size="sm" variant="outline">
           <Link to={`/projects/${project.slug}/settings/deployment-tokens`}>
-            Allow access
+            Manage access
           </Link>
         </Button>
       </AlertDescription>

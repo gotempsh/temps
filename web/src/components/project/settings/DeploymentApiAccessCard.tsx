@@ -9,7 +9,6 @@ import {
   setDeploymentApiAccessMutation,
 } from '@/api/client/@tanstack/react-query.gen'
 import { DeploymentApiAccessFields } from '@/components/project/DeploymentApiAccessFields'
-import { Button } from '@/components/ui/button'
 import { ErrorAlert } from '@/components/utils/ErrorAlert'
 import { Skeleton } from '@/components/ui/skeleton'
 import {
@@ -21,9 +20,9 @@ import {
 } from '@/lib/deployment-api-access'
 import { useSensitiveActionVerification } from '@/hooks/useSensitiveActionVerification'
 import { zodResolver } from '@hookform/resolvers/zod'
+import { SaveRow } from '@temps-sdk/ds'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Loader2 } from 'lucide-react'
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import { useForm, useWatch } from 'react-hook-form'
 import { toast } from 'sonner'
 import { z } from 'zod'
@@ -73,8 +72,10 @@ function AccessForm({
 
   const { handleSensitiveActionError, verificationDialog } =
     useSensitiveActionVerification()
+  const [saveError, setSaveError] = useState<string>()
   const save = useMutation({
     ...setDeploymentApiAccessMutation(),
+    onMutate: () => setSaveError(undefined),
     onSuccess: (saved) => {
       queryClient.setQueryData(
         getDeploymentApiAccessQueryKey({ path: { project_id: projectId } }),
@@ -92,7 +93,7 @@ function AccessForm({
       if (handleSensitiveActionError(error, () => save.mutate(variables)))
         return
       const problem = error as { detail?: string; message?: string }
-      toast.error(
+      setSaveError(
         problem.detail || problem.message || 'Failed to save API access'
       )
     },
@@ -160,20 +161,17 @@ function AccessForm({
               : ' which its apps have no access to.'}
           </p>
         )}
-        <div className="flex flex-wrap items-center gap-3">
-          <Button
-            type="submit"
-            disabled={save.isPending || (access.chosen && !formState.isDirty)}
-          >
-            {save.isPending && (
-              <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-            )}
-            Save access
-          </Button>
-          <p className="text-sm text-muted-foreground">
-            Applies to running apps at once.
+        {saveError && (
+          <p role="alert" className="text-sm text-destructive">
+            {saveError}
           </p>
-        </div>
+        )}
+        <SaveRow
+          dirty={formState.isDirty || !access.chosen}
+          saving={save.isPending}
+          label="Save access"
+          hint="Applies to running apps at once."
+        />
       </form>
       {verificationDialog}
     </>
