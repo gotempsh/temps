@@ -2,7 +2,7 @@
 
 > Auto-generated documentation for the Temps CLI.
 >
-> Generated on: 2026-12-28
+> Generated on: 2026-12-29
 
 ## Installation
 
@@ -349,7 +349,7 @@ Create a new service (git-based or manual deployment); add it to a project with 
 | `--port <port>` | Application/container port (manual mode, default: 3000) | - | No |
 | `--external` | The app runs elsewhere (Vercel, Netlify, a VPS): Temps only receives its telemetry and never deploys it (needs --name with --yes) | - | No |
 | `--delivery-provider <provider>` | Delivery provider for the new service: none, cloudflare or bunny (default: instance setting; see `projects cloudflare-capability`) | - | No |
-| `--api-access <access>` | What its apps may do in the Temps API: none, full, or the features they use, e.g. flags,email (default: instance setting, none unless changed; change it later with `projects deployment-access`) | - | No |
+| `--api-access <access>` | What its apps may do in the Temps API: none, full, or the features they use, e.g. flags,email (default: instance setting, full unless changed; change it later with `projects deployment-access`) | - | No |
 | `-y, --yes` | Skip optional prompts (services, env vars, set-default) | - | No |
 | `--cloudflare-enabled` | Serve through Cloudflare (overrides the instance default) | - | No |
 | `--no-cloudflare-enabled` | Set cloudflare_enabled to false | - | No |
@@ -550,8 +550,8 @@ Show or change what the project's apps may do in the Temps API with the TEMPS_AP
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <project>` | Project slug or ID | - | No |
-| `--mode <mode>` | none (the default for new projects), features or full | - | No |
-| `--features <list>` | Comma-separated features the apps use: visitors, analytics, email, ai, flags, kv, blob, source_maps | - | No |
+| `--mode <mode>` | none, features or full (the default for new projects) | - | No |
+| `--features <list>` | Comma-separated features the apps use, all of them, as the list replaces the one before: visitors, analytics, email, ai, flags, kv, blob, source_maps | - | No |
 | `--json` | Output in JSON format | - | No |
 | `-y, --yes` | Skip the confirmation (for automation) | - | No |
 
@@ -631,7 +631,7 @@ Create a new project from a template
 | `--cpu-limit <n>` | CPU limit override in microcores | - | No |
 | `--cpu-request <n>` | CPU request override in microcores (1_000_000 = one CPU core) | - | No |
 | `--delivery-provider <value>` | Body field delivery_provider | - | No |
-| `--deployment-api-access <json>` | What its apps may do in the Temps API, e.g. {"mode":"features","features":["flags"]} (default: instance setting, none unless changed) (JSON) | - | No |
+| `--deployment-api-access <json>` | What its apps may do in the Temps API, e.g. {"mode":"features","features":["flags"]} (default: instance setting, full unless changed) (JSON) | - | No |
 | `--environment-variables <json>` | Environment variables to set (key-value pairs) (JSON) | - | No |
 | `--exposed-port <n>` | Public container port override | - | No |
 | `--git-provider-connection-id <n>` | Git provider connection ID | - | No |

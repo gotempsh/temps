@@ -3440,11 +3440,11 @@ export type AppSettings = {
     control_plane_resources?: ControlPlaneResourceSettings;
     /**
      * What the deployments of a project created from now on may do in the
-     * Temps API, until the project chooses for itself. `none`, the default,
-     * gives them no `TEMPS_API_TOKEN`; `full` is what every project had
-     * before the choice existed. A trigger on `projects` reads it from the
-     * stored settings row, by this name, and takes a missing one as `none`
-     * too. Projects that exist are not changed.
+     * Temps API, until the project chooses for itself. `full`, the default,
+     * is what every project had before the choice existed; `none` gives them
+     * no `TEMPS_API_TOKEN`. A trigger on `projects` reads it from the stored
+     * settings row, by this name, and takes a missing one as `full` too.
+     * Projects that exist are not changed.
      */
     default_deployment_api_access?: DeploymentApiAccess;
     disk_space_alert?: DiskSpaceAlertSettings;
@@ -14792,6 +14792,8 @@ export type DeploymentTokenResponse = {
      * `telemetry` for the token Temps minted for the environment's OTLP
      * exporter: it can only send telemetry. Deactivated or expired, the
      * exporter gets no token; deleted, the next deploy mints a new one.
+     * `telemetry_replaced` for one Temps could not read any more: it still
+     * works for the deployments that have it, and can only send telemetry too.
      * `null` for every other token.
      */
     managed_purpose?: string | null;
@@ -54282,11 +54284,11 @@ export type AppSettingsWritable = {
     control_plane_resources?: ControlPlaneResourceSettings;
     /**
      * What the deployments of a project created from now on may do in the
-     * Temps API, until the project chooses for itself. `none`, the default,
-     * gives them no `TEMPS_API_TOKEN`; `full` is what every project had
-     * before the choice existed. A trigger on `projects` reads it from the
-     * stored settings row, by this name, and takes a missing one as `none`
-     * too. Projects that exist are not changed.
+     * Temps API, until the project chooses for itself. `full`, the default,
+     * is what every project had before the choice existed; `none` gives them
+     * no `TEMPS_API_TOKEN`. A trigger on `projects` reads it from the stored
+     * settings row, by this name, and takes a missing one as `full` too.
+     * Projects that exist are not changed.
      */
     default_deployment_api_access?: DeploymentApiAccess;
     disk_space_alert?: DiskSpaceAlertSettings;

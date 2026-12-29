@@ -7084,8 +7084,8 @@
           },
           "default_deployment_api_access": {
             "$ref": "#/components/schemas/DeploymentApiAccess",
-            "default": "none",
-            "description": "What the deployments of a project created from now on may do in the\nTemps API, until the project chooses for itself. `none`, the default,\ngives them no `TEMPS_API_TOKEN`; `full` is what every project had\nbefore the choice existed. A trigger on `projects` reads it from the\nstored settings row, by this name, and takes a missing one as `none`\ntoo. Projects that exist are not changed."
+            "default": "full",
+            "description": "What the deployments of a project created from now on may do in the\nTemps API, until the project chooses for itself. `full`, the default,\nis what every project had before the choice existed; `none` gives them\nno `TEMPS_API_TOKEN`. A trigger on `projects` reads it from the stored\nsettings row, by this name, and takes a missing one as `full` too.\nProjects that exist are not changed."
           },
           "disk_space_alert": {
             "$ref": "#/components/schemas/DiskSpaceAlertSettings",
@@ -23533,7 +23533,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/SetDeploymentApiAccessRequest",
-                "description": "What the project's apps may do in the Temps API with the\n`TEMPS_API_TOKEN` deploys give them. Leave it out for the instance's\ndefault for new projects, which is no token unless changed. Giving any\nneeds `deployment_tokens:write` and every permission given."
+                "description": "What the project's apps may do in the Temps API with the\n`TEMPS_API_TOKEN` deploys give them. Leave it out for the instance's\ndefault for new projects, which is full access unless changed. Giving any\nneeds `deployment_tokens:write` and every permission given."
               },
               {
                 "type": "null"
@@ -23802,7 +23802,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/SetDeploymentApiAccessRequest",
-                "description": "What the project's apps may do in the Temps API with the\n`TEMPS_API_TOKEN` deploys give them. Leave it out for the instance's\ndefault for new projects, which is no token unless changed. Giving any\nneeds `deployment_tokens:write` and every permission given."
+                "description": "What the project's apps may do in the Temps API with the\n`TEMPS_API_TOKEN` deploys give them. Leave it out for the instance's\ndefault for new projects, which is full access unless changed. Giving any\nneeds `deployment_tokens:write` and every permission given."
               },
               {
                 "type": "null"
@@ -29683,7 +29683,7 @@
             ]
           },
           "managed_purpose": {
-            "description": "`telemetry` for the token Temps minted for the environment's OTLP\nexporter: it can only send telemetry. Deactivated or expired, the\nexporter gets no token; deleted, the next deploy mints a new one.\n`null` for every other token.",
+            "description": "`telemetry` for the token Temps minted for the environment's OTLP\nexporter: it can only send telemetry. Deactivated or expired, the\nexporter gets no token; deleted, the next deploy mints a new one.\n`telemetry_replaced` for one Temps could not read any more: it still\nworks for the deployments that have it, and can only send telemetry too.\n`null` for every other token.",
             "type": [
               "string",
               "null"
