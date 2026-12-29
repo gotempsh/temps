@@ -187,3 +187,38 @@ pub async fn sweep(db: &DatabaseConnection) -> Result<u64, DbErr> {
         .await?;
     Ok(result.rows_affected())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sea_orm::{MockDatabase, MockExecResult, Value};
+    use std::collections::BTreeMap;
+
+    /// A database that keeps `kept` bytes already.
+    fn keeping(kept: i64) -> DatabaseConnection {
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[BTreeMap::from([("kept", Value::from(kept))])]])
+            .append_exec_results([MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
+            .into_connection()
+    }
+
+    #[tokio::test]
+    async fn files_are_kept_up_to_the_total_and_not_past_it() {
+        let file = EmailAttachment::new(1, "a.txt", "text/plain", None, Bytes::from_static(b"abc"))
+            .unwrap();
+        for (kept, fits) in [(MAX_KEPT_BYTES - 3, true), (MAX_KEPT_BYTES - 2, false)] {
+            let db = keeping(kept);
+            let result = keep(&db, Uuid::new_v4(), std::slice::from_ref(&file)).await;
+            assert_eq!(result.unwrap(), fits);
+            let inserted = db
+                .into_transaction_log()
+                .iter()
+                .flat_map(|entry| entry.statements().to_vec())
+                .any(|statement| statement.sql.starts_with("INSERT"));
+            assert_eq!(inserted, fits, "nothing is written past the total");
+        }
+    }
+}

@@ -283,7 +283,8 @@ fn build_message(email: &SendEmailRequest) -> Result<Message, EmailError> {
         .partition(|file| email.html.is_some() && file.content_id().is_some());
     let mut content = message_body(email)?;
     if !inline.is_empty() {
-        content = Part::Multi(with_files(MultiPart::related(), content, &inline, true)?);
+        let related = related_to(&content)?;
+        content = Part::Multi(with_files(related, content, &inline, true)?);
     }
     if !files.is_empty() {
         content = Part::Multi(with_files(MultiPart::mixed(), content, &files, false)?);
@@ -320,6 +321,20 @@ fn message_body(email: &SendEmailRequest) -> Result<Part, EmailError> {
             "Email must contain either an HTML or text body".to_string(),
         )),
     }
+}
+
+/// A `multipart/related` whose root is `content`. RFC 2387 requires it to
+/// name the type of that root, which lettre leaves out.
+fn related_to(content: &Part) -> Result<MultiPartBuilder, EmailError> {
+    let root = match content {
+        Part::Single(_, _) => "text/html",
+        Part::Multi(_) => "multipart/alternative",
+    };
+    let boundary = MultiPart::related().build().boundary();
+    let content_type = format!("multipart/related; boundary=\"{boundary}\"; type=\"{root}\"");
+    let content_type = ContentType::parse(&content_type)
+        .map_err(|e| EmailError::Smtp(format!("Invalid content type '{content_type}': {e}")))?;
+    Ok(MultiPart::builder().header(content_type))
 }
 
 /// `content` followed by `files`, in one multipart of the given kind. `inline`
@@ -893,6 +908,29 @@ mod tests {
         // Line endings of a text file are kept: it is sent as base64.
         assert!(message.contains("\r\n\r\nYSxiCjEsMgo=\r\n"), "{message}");
         assert!(message.contains("\r\n\r\niVBORw==\r\n"), "{message}");
+    }
+
+    /// RFC 2387, 3.1: without it a reader may list the image as a file.
+    #[test]
+    fn a_related_part_names_the_type_of_its_root() {
+        let mut email = reply(None, &[]);
+        email.html = Some("<img src=\"cid:logo\">".to_string());
+        email.attachments = vec![file("logo.png", "image/png", Some("logo"), b"\x89PNG")];
+        for (text, root) in [
+            (Some("t".to_string()), "multipart/alternative"),
+            (None, "text/html"),
+        ] {
+            email.text = text;
+            let (lines, message) = outline(&email);
+            assert_eq!(lines[0], "multipart/related", "{message}");
+            let header = message
+                .replace("\r\n ", " ")
+                .lines()
+                .find(|line| line.starts_with("Content-Type: multipart/related"))
+                .unwrap()
+                .to_string();
+            assert!(header.contains(&format!("type=\"{root}\"")), "{header}");
+        }
     }
 
     #[test]

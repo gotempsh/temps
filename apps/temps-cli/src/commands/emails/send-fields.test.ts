@@ -4,7 +4,7 @@
 import { describe, expect, test } from 'bun:test'
 import { registerEmailsCommands } from './index.js'
 import { runWithApi } from '../../lib/mock-api.js'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm, truncate, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -78,5 +78,22 @@ describe('emails send', () => {
     const run = await runWithApi(registerEmailsCommands, [...SEND, '--attach', '/no/such/file.pdf'], {})
     expect(run.error?.message).toMatch(/--attach: no such file/)
     expect(run.requests).toEqual([])
+  })
+
+  test('files that are too large together fail before any is sent', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'temps-cli-attach-'))
+    try {
+      const paths = [join(dir, 'a.bin'), join(dir, 'b.bin')]
+      for (const path of paths) {
+        await writeFile(path, '')
+        // Sparse: takes no space, and reading it would be the mistake.
+        await truncate(path, 5 * 1024 * 1024)
+      }
+      const run = await runWithApi(registerEmailsCommands, [...SEND, '--attach', paths[0]!, '--attach', paths[1]!], {})
+      expect(run.error?.message).toMatch(/b\.bin does not fit/)
+      expect(run.requests).toEqual([])
+    } finally {
+      await rm(dir, { recursive: true })
+    }
   })
 })

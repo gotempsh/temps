@@ -1382,6 +1382,23 @@ async fn a_large_email_waits_for_its_turn_and_a_small_one_does_not() {
     assert_eq!(json_body(response).await["title"], "Audit Log Unavailable");
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_body_that_stops_arriving_answers_408_and_gives_its_place_back() {
+    let state = build_mock_db_state(Arc::new(FailingAuditLogger));
+    let service = state.email_service.clone();
+    let app = build_session_app_as(state, Role::Admin);
+    let stalled = Body::from_stream(futures::stream::pending::<
+        Result<axum::body::Bytes, std::io::Error>,
+    >());
+    let response = app.oneshot(post_email(stalled, None)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(json_body(response).await["title"], "Email Upload Too Slow");
+    let mut places = Vec::new();
+    for _ in 0..4 {
+        places.push(service.large_send_permit().await.unwrap());
+    }
+}
+
 #[tokio::test]
 async fn the_sent_email_lists_the_names_and_sizes_of_its_files() {
     let Some((_db, state)) = setup_test_env_with_audit(Arc::new(MockAuditLogger)).await else {

@@ -195,18 +195,28 @@ export const SEND_EXTRA = fieldFlags<SendEmailRequestBody>({
   references: { kind: 'strings', help: 'Message id of the conversation, oldest first' },
 })
 
-/** The files of `--attach`, as the API takes them. */
+/** The largest request the API takes for one email, its files included as base64. */
+const MAX_SEND_BYTES = 10 * 1024 * 1024
+
+/** The files of `--attach`, as the API takes them. Refuses what the API would before reading it. */
 async function readAttachments(paths: string[]): Promise<EmailAttachmentBody[]> {
+  const files: { path: string; file: Blob }[] = []
+  let encoded = 0
+  for (const path of paths) {
+    const file = await openFile(path)
+    if (!file) throw new Error(`--attach: no such file: ${path}`)
+    encoded += Math.ceil(file.size / 3) * 4
+    if (encoded > MAX_SEND_BYTES) {
+      throw new Error(`--attach: ${path} does not fit: an email takes about 7.5 MB of files in total. Send larger files as links`)
+    }
+    files.push({ path, file })
+  }
   return Promise.all(
-    paths.map(async (path) => {
-      const file = await openFile(path)
-      if (!file) throw new Error(`--attach: no such file: ${path}`)
-      return {
-        filename: basename(path),
-        content_type: contentTypeOf(path) || 'application/octet-stream',
-        content: Buffer.from(await file.arrayBuffer()).toString('base64'),
-      }
-    }),
+    files.map(async ({ path, file }) => ({
+      filename: basename(path),
+      content_type: contentTypeOf(path) || 'application/octet-stream',
+      content: Buffer.from(await file.arrayBuffer()).toString('base64'),
+    })),
   )
 }
 
