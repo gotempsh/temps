@@ -369,9 +369,9 @@ FORCE_WEB_BUILD=1 cargo build                # debug build with the web UI
 - **Rule drift**: `scripts/rule_drift.py` counts per crate the rule violations
   clippy cannot express (DB access in handlers, `_ =>` in
   `From<..> for Problem`, `serde_json::Value` responses, lazy error variants,
-  unguarded `RequireAuth`, `anyhow` in library crates, files over 3,000 lines,
-  functions over 300 lines, `#[ignore]` without a reason) against
-  `scripts/rule-baseline.json`; CI and pre-commit fail when a count rises. After
+  unguarded `RequireAuth`, `#[utoipa::path]` handlers that no route mounts,
+  `anyhow` in library crates, files over 3,000 lines, functions over 300 lines,
+  `#[ignore]` without a reason) against `scripts/rule-baseline.json`; CI and pre-commit fail when a count rises. After
   fixing violations, lower it with `python3 scripts/rule_drift.py
   --update-baseline` and commit the baseline; `--list <metric>` shows where the
   rest are.

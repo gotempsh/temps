@@ -15,7 +15,8 @@
     "reqwest_client_own_tls": "reqwest clients built with their own TLS configuration (use temps_core::http_client unless the client sets TLS options)",
     "rcgen_default_key": "certificates from rcgen::generate_simple_self_signed, whose key algorithm is rcgen's default (name one with KeyPair::generate_for, ADR-129)",
     "provider_named_outside_module": "temps-ingress code naming an ingress provider outside its module (go through the registry and the provider traits, ADR-117 D1)",
-    "settings_row_written_directly": "the settings row written without temps_config::settings_guard::store_settings_document (a plugin's guard never sees the change)"
+    "settings_row_written_directly": "the settings row written without temps_config::settings_guard::store_settings_document (a plugin's guard never sees the change)",
+    "unmounted_handler": "`#[utoipa::path]` handlers that no `.route(..)` in their crate mounts (mount the handler or remove it)"
   },
   "crates": {
     "temps-ai-agent-cli": {
@@ -73,7 +74,8 @@
     "temps-auth": {
       "lazy_error_variants": 28,
       "unguarded_require_auth": 6,
-      "functions_over_300_lines": 1
+      "functions_over_300_lines": 1,
+      "unmounted_handler": 1
     },
     "temps-authz": {
       "functions_over_300_lines": 1
@@ -182,7 +184,8 @@
       "lazy_error_variants": 30,
       "files_over_3000_lines": 1,
       "functions_over_300_lines": 3,
-      "reqwest_client_own_tls": 5
+      "reqwest_client_own_tls": 5,
+      "unmounted_handler": 1
     },
     "temps-git-credential": {
       "reqwest_client_own_tls": 1

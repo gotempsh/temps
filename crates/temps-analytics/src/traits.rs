@@ -179,14 +179,6 @@ pub trait Analytics: Send + Sync {
         limit: Option<i32>,
     ) -> Result<crate::types::responses::PagePathsResponse, AnalyticsError>;
 
-    /// Get active visitors count
-    async fn get_active_visitors_count(
-        &self,
-        project_id: i32,
-        environment_id: Option<i32>,
-        minutes: Option<i32>,
-    ) -> Result<i64, AnalyticsError>;
-
     /// Get active visitors details
     async fn get_active_visitors_details(
         &self,
