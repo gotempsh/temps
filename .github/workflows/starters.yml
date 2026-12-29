@@ -49,10 +49,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Check out the starters
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: gotempsh/temps-examples
           path: temps-examples
@@ -62,12 +62,12 @@ jobs:
           # Keep in sync with rust-toolchain.toml.
           toolchain: 1.99.1
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: starters
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Require Docker and Buildx
         run: |
@@ -137,10 +137,10 @@ jobs:
             starters: nextjs/app-router nuxt astro sveltekit nodejs/nestjs nodejs/express nodejs/fastify bun/bun-server bun/elysia dotnet/web
 
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Check out the starters
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: gotempsh/temps-examples
           path: temps-examples
@@ -150,7 +150,7 @@ jobs:
           # Keep in sync with rust-toolchain.toml.
           toolchain: 1.99.1
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # One shared cache for every job: they all build the same test
           # binary, so per-shard caches would be copies of it.
@@ -159,7 +159,7 @@ jobs:
           # evicts main's entry from the repository's single LRU pool.
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Build, run and serve
         # One starter at a time, pruning the builder in between: the harness
