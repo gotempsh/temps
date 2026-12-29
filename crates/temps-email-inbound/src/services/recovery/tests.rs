@@ -57,14 +57,21 @@ fn store(h: &Harness, id: &str, recipients: &[&str], age: Span) {
 
 /// Give the worker everything that waits, once. Returns the errors.
 async fn work(h: &Harness) -> Vec<InboundError> {
-    execute(
-        h,
-        "UPDATE email_inbound_receipts SET updated_at = now() - interval '10 minutes'",
-    )
-    .await;
+    for table in ["email_inbound_receipts", "email_inbound_missed"] {
+        execute(
+            h,
+            &format!("UPDATE {table} SET updated_at = now() - interval '10 minutes'"),
+        )
+        .await;
+    }
     let mut errors = Vec::new();
     for id in h.ingest.unfinished_receipts().await.unwrap() {
         if let Err(error) = h.ingest.process_receipt(id).await {
+            errors.push(error);
+        }
+    }
+    for id in h.ingest.unfinished_missed(100).await.unwrap() {
+        if let Err(error) = h.ingest.process_missed(id).await {
             errors.push(error);
         }
     }
@@ -94,6 +101,14 @@ async fn mail_whose_notification_was_lost_is_taken_in_once() {
 
     assert_eq!(recovery.run_once().await.unwrap(), 1);
     assert_eq!(found(&h).await.waiting, 1);
+    assert_eq!(
+        email_inbound_receipts::Entity::find()
+            .count(h.db.as_ref())
+            .await
+            .unwrap(),
+        0,
+        "an older release would read a receipt as a notification and give up"
+    );
     assert!(work(&h).await.is_empty());
 
     let message = email_inbound_messages::Entity::find()
@@ -157,7 +172,7 @@ async fn a_notification_that_arrives_at_the_same_moment_stores_nothing_twice() {
         .unwrap();
     assert_eq!(recovery.run_once().await.unwrap(), 0);
 
-    // The notification comes right after the sweep created its receipt.
+    // The notification comes right after the sweep queued the message.
     rewind(&h).await;
     store(&h, "raced", &[SUPPORT], Span::hours(1));
     assert_eq!(recovery.run_once().await.unwrap(), 1);
@@ -202,6 +217,127 @@ async fn a_deleted_message_is_not_brought_back() {
 
     assert_eq!(recovery.run_once().await.unwrap(), 0);
     assert_eq!(stored_for(&h, SUPPORT).await, 0);
+}
+
+/// Nor while it is queued: its notification came late, and someone read and
+/// deleted the message before the worker got to it.
+#[tokio::test]
+async fn a_message_deleted_while_it_is_queued_is_not_brought_back() {
+    let Some((h, recovery)) = receiving().await else {
+        return;
+    };
+    store(&h, "late", &[SUPPORT], Span::hours(1));
+    assert_eq!(recovery.run_once().await.unwrap(), 1);
+    let queued = email_inbound_missed::Entity::find()
+        .one(h.db.as_ref())
+        .await
+        .unwrap()
+        .expect("queued");
+    let body = receipt_json("late", &[SUPPORT], &h.bucket(), "mail/late", &h.topic());
+    h.ingest.ingest(&h.topic(), &body).await.unwrap();
+    assert_eq!(found(&h).await.waiting, 0, "the notification settled it");
+    let message = email_inbound_messages::Entity::find()
+        .one(h.db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    h.mailbox.delete_message(message.id).await.unwrap();
+
+    // As a sweep that compared the bucket just before would queue it.
+    email_inbound_missed::Entity::insert(queued.into_active_model().reset_all())
+        .exec(h.db.as_ref())
+        .await
+        .unwrap();
+    assert!(work(&h).await.is_empty());
+    assert_eq!(stored_for(&h, SUPPORT).await, 0);
+    let status = found(&h).await;
+    assert_eq!((status.waiting, status.recovered), (0, 0));
+    assert_eq!(outbox(&h).await.len(), 1, "announced once");
+}
+
+/// A sender can write anything in the subject, also the ID of a message
+/// Temps has not seen.
+#[tokio::test]
+async fn an_id_somewhere_in_a_notification_does_not_hide_a_message() {
+    let Some((h, recovery)) = receiving().await else {
+        return;
+    };
+    store(&h, "missed-1", &[SUPPORT], Span::hours(1));
+    store(&h, "announced", &[SUPPORT], Span::hours(1));
+    let mut body: serde_json::Value = serde_json::from_str(&receipt_json(
+        "announced",
+        &[SUPPORT],
+        &h.bucket(),
+        "mail/announced",
+        &h.topic(),
+    ))
+    .unwrap();
+    body["mail"]["commonHeaders"]["subject"] = "about missed-1".into();
+    body["mail"]["commonHeaders"]["messageId"] = "missed-1".into();
+    h.ingest
+        .accept(&h.topic(), "sns-1", &body.to_string())
+        .await
+        .unwrap();
+    assert_eq!(recovery.run_once().await.unwrap(), 1);
+    let queued = email_inbound_missed::Entity::find()
+        .one(h.db.as_ref())
+        .await
+        .unwrap()
+        .expect("queued");
+    assert_eq!(queued.ses_message_id, "missed-1");
+}
+
+/// This host's clock is behind S3's, so an address that another project
+/// created after the message arrived looks a little older than it.
+#[tokio::test]
+async fn an_address_taken_over_after_the_mail_came_does_not_get_it() {
+    let Some((h, recovery)) = receiving().await else {
+        return;
+    };
+    store(&h, "for-the-first-owner", &[SUPPORT], Span::hours(1));
+    for (behind, stored) in [(SETTLE_MINUTES - 1, 0), (SETTLE_MINUTES + 1, 1)] {
+        execute(
+            &h,
+            &format!(
+                "UPDATE email_inbound_addresses \
+                 SET created_at = now() - interval '{} minutes'",
+                60 + behind
+            ),
+        )
+        .await;
+        execute(&h, "DELETE FROM email_inbound_unrouted").await;
+        execute(&h, "DELETE FROM email_inbound_handled").await;
+        rewind(&h).await;
+        assert_eq!(recovery.run_once().await.unwrap(), 1);
+        assert!(work(&h).await.is_empty());
+        assert_eq!(
+            stored_for(&h, SUPPORT).await,
+            stored,
+            "{behind} minutes older"
+        );
+        assert_eq!(outbox(&h).await.len() as u64, stored);
+    }
+}
+
+/// S3 accepts the call and never answers: the other domains must not wait.
+#[tokio::test]
+async fn a_listing_that_hangs_ends_with_the_run() {
+    let Some((h, recovery)) = receiving().await else {
+        return;
+    };
+    let recovery = recovery.with_limits(Limits {
+        time: Duration::from_millis(100),
+        ..Limits::default()
+    });
+    store(&h, "missed", &[SUPPORT], Span::hours(1));
+    h.aws.state.lock().unwrap().list_hangs = true;
+    let run = tokio::time::timeout(Duration::from_secs(20), recovery.run_once());
+    assert_eq!(run.await.expect("ends by itself").unwrap(), 0);
+    assert_eq!(found(&h).await.last_swept_at, None, "not a sweep");
+
+    h.aws.state.lock().unwrap().list_hangs = false;
+    let recovery = recovery.with_limits(Limits::default());
+    assert_eq!(recovery.run_once().await.unwrap(), 1);
 }
 
 #[tokio::test]
@@ -293,7 +429,7 @@ async fn unreadable_objects_are_counted_and_given_up() {
     assert_eq!(recovery.run_once().await.unwrap(), 0, "not tried forever");
 
     // Readable, but nothing SES wrote: refused at the first look.
-    execute(&h, "DELETE FROM email_inbound_receipts").await;
+    execute(&h, "DELETE FROM email_inbound_missed").await;
     h.aws.state.lock().unwrap().deny = None;
     rewind(&h).await;
     assert_eq!(recovery.run_once().await.unwrap(), 2);
@@ -323,7 +459,7 @@ async fn a_bucket_that_cannot_be_listed_is_reported_and_tried_again() {
 /// An object that expired between the listing and the read is nobody's
 /// failure.
 #[tokio::test]
-async fn an_object_that_is_gone_ends_its_receipt() {
+async fn an_object_that_is_gone_is_no_longer_waited_for() {
     let Some((h, recovery)) = receiving().await else {
         return;
     };

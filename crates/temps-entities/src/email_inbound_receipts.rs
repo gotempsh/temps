@@ -20,13 +20,9 @@ pub struct Model {
     pub topic_arn: String,
     /// SNS `MessageId`: a redelivery of the same notification is stored once.
     pub sns_message_id: String,
-    /// The SNS `Message`: the SES receipt notification JSON. On a receipt
-    /// made from a stored object (`s3_key` set), the SES message ID.
+    /// The SNS `Message`: the SES receipt notification JSON.
     #[sea_orm(column_type = "Text")]
     pub body: String,
-    /// Object the recovery sweep found without a notification. The receipt's
-    /// `created_at` is then the time SES stored it.
-    pub s3_key: Option<String>,
     /// Processing passes started so far, including one cut short by a
     /// restart.
     pub attempts: i32,

@@ -14750,7 +14750,7 @@ async fn test_proxy_route_state_migration_up_and_down() -> anyhow::Result<()> {
     Ok(())
 }
 
-const EMAIL_INBOUND_TABLES: [&str; 10] = [
+const EMAIL_INBOUND_TABLES: [&str; 11] = [
     "email_inbound_domains",
     "email_inbound_addresses",
     "email_inbound_messages",
@@ -14760,6 +14760,7 @@ const EMAIL_INBOUND_TABLES: [&str; 10] = [
     "email_inbound_rule_sets",
     "email_inbound_receipts",
     "email_inbound_handled",
+    "email_inbound_missed",
     "email_inbound_recovery",
 ];
 
@@ -14863,6 +14864,7 @@ async fn test_email_inbound_migration_up_down_and_up_again() -> anyhow::Result<(
         "email_inbound_addresses USING btree (inbound_domain_id, local_part)",
         "email_inbound_rule_sets USING btree (account_id, region, name)",
         "email_inbound_receipts USING btree (sns_message_id)",
+        "email_inbound_missed USING btree (inbound_domain_id, ses_message_id)",
     ] {
         assert!(
             indexes.iter().any(|index| index.contains(needle)),
@@ -14930,6 +14932,22 @@ async fn test_email_inbound_migration_up_down_and_up_again() -> anyhow::Result<(
         .map(|row| row.try_get::<String>("", "day"))
         .collect::<Result<Vec<_>, _>>()?;
     assert_eq!(started, ["2025-07-07", "2025-07-01"]);
+
+    // A message found and not taken in yet would not be found again.
+    db.execute_unprepared(
+        "INSERT INTO email_inbound_missed (inbound_domain_id, ses_message_id, s3_key, stored_at) \
+         VALUES (901, 'm1', 'mail/m1', '2025-07-07T09:00:00Z')",
+    )
+    .await?;
+    let refused = roll_back_through(&db, "m20261230_000003_email_inbound_recovery").await;
+    assert!(
+        matches!(&refused, Err(sea_orm::DbErr::Migration(reason)) if reason.contains("1 received")),
+        "{refused:?}"
+    );
+    // One that was given up does not hold the rollback up.
+    db.execute_unprepared("UPDATE email_inbound_missed SET failures = 5")
+        .await?;
+    roll_back_through(&db, "m20261230_000003_email_inbound_recovery").await?;
     Ok(())
 }
 

@@ -120,6 +120,7 @@ pub mod email_inbound_attachments;
 pub mod email_inbound_domains;
 pub mod email_inbound_handled;
 pub mod email_inbound_messages;
+pub mod email_inbound_missed;
 pub mod email_inbound_probes;
 pub mod email_inbound_receipts;
 pub mod email_inbound_recovery;

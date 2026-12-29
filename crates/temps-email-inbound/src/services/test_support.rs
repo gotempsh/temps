@@ -53,6 +53,8 @@ pub struct FakeState {
     /// reaches AWS later. Applies once.
     pub land_late: Option<&'static str>,
     pub late_writes: Vec<(String, i32)>,
+    /// Listing a bucket never answers.
+    pub list_hangs: bool,
     /// After the next rule write, delete this set and create it again under
     /// the same name (empty, new identity), and activate it.
     pub replace_after_put_rule: Option<String>,
@@ -396,6 +398,10 @@ impl InboundAws for FakeAws {
         limit: i32,
     ) -> Result<ObjectPage, AwsCallError> {
         self.record("s3:ListBucket")?;
+        let hangs = self.state.lock().unwrap().list_hangs;
+        if hangs {
+            std::future::pending::<()>().await;
+        }
         let state = self.state.lock().unwrap();
         let mut objects: Vec<ObjectSummary> = state
             .objects

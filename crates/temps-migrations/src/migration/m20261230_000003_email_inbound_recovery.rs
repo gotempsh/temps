@@ -14,8 +14,8 @@
 //! - `email_inbound_handled`: messages Temps finished with. Deleting a
 //!   received message leaves its object in the bucket until it expires, so
 //!   without this record the sweep would bring deleted mail back.
-//! - `email_inbound_receipts.s3_key`: set on a receipt the sweep created from
-//!   a stored object; its details are read from that object.
+//! - `email_inbound_missed`: messages it found, waiting for the worker. Not
+//!   receipts, which an older binary would read as notifications and give up.
 //!
 //! For a domain that already receives, `swept_through` starts at the last
 //! time a message was processed. Mail stored after that was certainly never
@@ -23,6 +23,8 @@
 //! objects nobody can tell a missed message from one that was deleted.
 //!
 //! Additive only, so the previous binary keeps working against this schema.
+//! Rolling back is refused while found messages wait: `swept_through` would
+//! start after them the next time, and they would be lost.
 
 use sea_orm_migration::prelude::*;
 
@@ -62,7 +64,19 @@ CREATE TABLE IF NOT EXISTS email_inbound_handled (
 CREATE INDEX IF NOT EXISTS email_inbound_handled_arrived_idx
     ON email_inbound_handled (inbound_domain_id, arrived_at);
 
-ALTER TABLE email_inbound_receipts ADD COLUMN IF NOT EXISTS s3_key TEXT;
+CREATE TABLE IF NOT EXISTS email_inbound_missed (
+    id BIGSERIAL PRIMARY KEY,
+    inbound_domain_id INTEGER NOT NULL
+        REFERENCES email_inbound_domains(id) ON DELETE CASCADE,
+    ses_message_id TEXT NOT NULL,
+    s3_key TEXT NOT NULL,
+    stored_at TIMESTAMPTZ NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    failures INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (inbound_domain_id, ses_message_id)
+);
 "#,
             )
             .await?;
@@ -70,17 +84,40 @@ ALTER TABLE email_inbound_receipts ADD COLUMN IF NOT EXISTS s3_key TEXT;
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager
-            .get_connection()
-            .execute_unprepared(
-                r#"
-DELETE FROM email_inbound_receipts WHERE s3_key IS NOT NULL;
-ALTER TABLE email_inbound_receipts DROP COLUMN IF EXISTS s3_key;
+        let db = manager.get_connection();
+        if manager.has_table("email_inbound_missed").await? {
+            // Nothing is added between the check and the drop.
+            db.execute_unprepared("LOCK TABLE email_inbound_missed IN ACCESS EXCLUSIVE MODE")
+                .await?;
+            // The worker gives up after 5 failed or 10 started passes; those
+            // are not taken in whatever happens here.
+            let waiting = db
+                .query_one(sea_orm::Statement::from_string(
+                    sea_orm::DatabaseBackend::Postgres,
+                    "SELECT count(*) AS waiting FROM email_inbound_missed \
+                     WHERE failures < 5 AND attempts < 10"
+                        .to_owned(),
+                ))
+                .await?
+                .map(|row| row.try_get::<i64>("", "waiting"))
+                .transpose()?
+                .unwrap_or(0);
+            if waiting > 0 {
+                return Err(DbErr::Migration(format!(
+                    "email_inbound_missed still lists {waiting} received message(s) waiting to be \
+                     taken in; let Temps finish them (the domain's health check shows how many \
+                     are left) before rolling back this migration"
+                )));
+            }
+        }
+        db.execute_unprepared(
+            r#"
+DROP TABLE IF EXISTS email_inbound_missed;
 DROP TABLE IF EXISTS email_inbound_handled;
 DROP TABLE IF EXISTS email_inbound_recovery;
 "#,
-            )
-            .await?;
+        )
+        .await?;
         Ok(())
     }
 }

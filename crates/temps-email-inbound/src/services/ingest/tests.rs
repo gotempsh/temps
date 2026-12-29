@@ -780,7 +780,6 @@ async fn accepting_a_receipt_stamps_it_with_this_hosts_clock() {
                 topic_arn: "arn:aws:sns:us-east-1:123456789012:t".into(),
                 sns_message_id: "sns-1".into(),
                 body: "{}".into(),
-                s3_key: None,
                 attempts: 0,
                 failures: 0,
                 last_error: None,
