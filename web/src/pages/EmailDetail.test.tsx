@@ -61,12 +61,12 @@ test('a sent email lists its files and the conversation it belongs to', async ()
   view.getByText('application/pdf · 1.5 KB')
   view.getByText('<b@example.net>')
   view.getByText('<a@example.net> <b@example.net>')
-  expect(view.queryByText(/kept for up to 7 days/)).toBeNull()
+  expect(view.queryByText(/Kept for up to 7 days/)).toBeNull()
 })
 
 test('a captured email says how long its files can be resent', async () => {
   const view = renderEmail({ ...EMAIL, status: 'captured' })
-  await view.findByText(/kept for up to 7 days/)
+  await view.findByText(/Kept for up to 7 days/)
   view.getByRole('button', { name: 'Resend' })
 })
 
