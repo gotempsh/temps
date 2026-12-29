@@ -13,7 +13,7 @@ use crate::mime::fixtures::multipart_message;
 use crate::notification::fixtures::receipt_json;
 use crate::services::ingest::tests::{outbox, stored_for, Harness};
 use crate::services::test_support::FakeFactory;
-use crate::stored::fixtures::as_stored_by_ses;
+use crate::stored::fixtures::{as_stored_by_ses, without_recipient};
 
 const SUPPORT: &str = "support@in.example.com";
 
@@ -393,4 +393,178 @@ async fn a_long_outage_is_worked_off_in_bounded_runs() {
     recovery.run_once().await.unwrap();
     let passed = Utc::now() - state().await.swept_through;
     assert!(passed < Span::minutes(SETTLE_MINUTES + 5), "{passed}");
+}
+
+/// Whoever sent it wrote another project's address in `To`. SES did not say
+/// who received it, so nobody gets it, and the health check shows it.
+#[tokio::test]
+async fn mail_without_a_recipient_from_ses_reaches_no_project() {
+    let Some((h, recovery)) = receiving().await else {
+        return;
+    };
+    let raw = without_recipient(&multipart_message(SUPPORT), "blind-copy");
+    h.aws.put_object_at(
+        &h.bucket(),
+        "mail/blind-copy",
+        &raw,
+        Utc::now() - Span::hours(1),
+    );
+    assert_eq!(recovery.run_once().await.unwrap(), 1);
+    let errors = work(&h).await;
+    assert!(
+        matches!(errors[..], [InboundError::RecipientUnknown { .. }]),
+        "{errors:?}"
+    );
+
+    assert_eq!(stored_for(&h, SUPPORT).await, 0, "not stored");
+    assert!(outbox(&h).await.is_empty(), "no webhook queued");
+    assert!(h.jobs.received().is_empty(), "nothing announced");
+    let unrouted = email_inbound_unrouted::Entity::find()
+        .count(h.db.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(unrouted, 0, "not logged under an address either");
+    assert!(h.aws.has_object(&h.bucket(), "mail/blind-copy"), "kept");
+    let status = found(&h).await;
+    assert_eq!((status.unrecoverable, status.recovered), (1, 0));
+    assert!(status
+        .unrecoverable_reason
+        .unwrap()
+        .contains("mail/blind-copy"));
+    assert!(work(&h).await.is_empty(), "not tried again");
+}
+
+/// SES says it was for sales; `To` names the address of the first project.
+#[tokio::test]
+async fn recovered_mail_goes_where_ses_sent_it_not_where_it_is_written_to() {
+    let Some((h, recovery)) = receiving().await else {
+        return;
+    };
+    let other_project: i32 =
+        h.db.query_one(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "INSERT INTO projects(name,repo_name,repo_owner,directory,main_branch,preset,slug,\
+             created_at,updated_at) \
+             VALUES('Other','','','.','main','dockerfile','other-recovery',now(),now()) \
+             RETURNING id",
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "id")
+        .unwrap();
+    execute(
+        &h,
+        &format!(
+            "INSERT INTO email_inbound_addresses (inbound_domain_id, project_id, local_part, \
+             created_at) VALUES ({}, {other_project}, 'sales', now() - interval '10 days')",
+            h.domain.id
+        ),
+    )
+    .await;
+    let raw = as_stored_by_ses(
+        &multipart_message(SUPPORT),
+        "forwarded",
+        &["sales@in.example.com"],
+    );
+    h.aws.put_object_at(
+        &h.bucket(),
+        "mail/forwarded",
+        &raw,
+        Utc::now() - Span::hours(1),
+    );
+    assert_eq!(recovery.run_once().await.unwrap(), 1);
+    assert!(work(&h).await.is_empty());
+
+    let stored = email_inbound_messages::Entity::find()
+        .all(h.db.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].project_id, other_project);
+    assert_eq!(stored[0].recipient, "sales@in.example.com");
+    assert!(
+        outbox(&h).await.is_empty(),
+        "the project in To hears nothing"
+    );
+}
+
+/// A paused scan whose time range has expired, or that another run finished
+/// meanwhile, would otherwise never move again.
+#[tokio::test]
+async fn a_scan_that_cannot_go_on_starts_again() {
+    let Some((h, recovery)) = receiving().await else {
+        return;
+    };
+    recovery.run_once().await.unwrap();
+    for (n, scan_started) in ["40 days", "9 days"].iter().enumerate() {
+        execute(
+            &h,
+            &format!(
+                "UPDATE email_inbound_recovery SET swept_through = now() - interval '8 days', \
+                 last_swept_at = NULL, scan_started_at = now() - interval '{scan_started}', \
+                 scan_after_key = 'mail/zzz'"
+            ),
+        )
+        .await;
+        store(&h, &format!("missed-{n}"), &[SUPPORT], Span::hours(1));
+        assert_eq!(recovery.run_once().await.unwrap(), 1, "{scan_started}");
+        assert!(work(&h).await.is_empty());
+        let state = email_inbound_recovery::Entity::find_by_id(h.domain.id)
+            .one(h.db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((state.scan_started_at, state.scan_after_key), (None, None));
+        assert!(state.last_swept_at.is_some());
+    }
+    assert_eq!(stored_for(&h, SUPPORT).await, 2);
+}
+
+/// A run that read the state before another one finished must not put its
+/// older cursor back.
+#[tokio::test]
+async fn a_slower_run_does_not_undo_a_finished_scan() {
+    let Some((h, recovery)) = receiving().await else {
+        return;
+    };
+    let before = recovery.state(&h.domain).await.unwrap();
+    recovery.run_once().await.unwrap();
+    recovery
+        .update_state(
+            &before,
+            email_inbound_recovery::ActiveModel {
+                scan_started_at: Set(Some(Utc::now() - Span::days(1))),
+                scan_after_key: Set(Some("mail/a".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let after = recovery.state(&h.domain).await.unwrap();
+    assert!(after.swept_through > before.swept_through);
+    assert_eq!((after.scan_started_at, after.scan_after_key), (None, None));
+}
+
+/// While the worker cannot keep up, no sweep is claimed to have happened, so
+/// the health check notices.
+#[tokio::test]
+async fn a_run_that_could_not_look_is_not_recorded_as_a_sweep() {
+    let Some((h, recovery)) = receiving().await else {
+        return;
+    };
+    let recovery = recovery.with_limits(Limits {
+        waiting: 1,
+        ..Limits::default()
+    });
+    store(&h, "missed-1", &[SUPPORT], Span::hours(2));
+    store(&h, "missed-2", &[SUPPORT], Span::hours(2));
+    assert_eq!(recovery.run_once().await.unwrap(), 1);
+    execute(&h, "UPDATE email_inbound_recovery SET last_swept_at = NULL").await;
+    assert_eq!(recovery.run_once().await.unwrap(), 0);
+    assert_eq!(found(&h).await.last_swept_at, None);
+
+    assert!(work(&h).await.is_empty());
+    assert_eq!(recovery.run_once().await.unwrap(), 1);
+    assert!(found(&h).await.last_swept_at.is_some());
 }

@@ -92,8 +92,11 @@ impl From<InboundError> for Problem {
             InboundError::BucketList { .. } => problemdetails::new(StatusCode::BAD_GATEWAY)
                 .with_title("Could Not List The Bucket")
                 .with_detail(error.to_string()),
-            InboundError::StoredMessage { .. } => problemdetails::new(StatusCode::BAD_GATEWAY)
-                .with_title("Stored Message Not Usable")
+            InboundError::NotStoredBySes { .. } => problemdetails::new(StatusCode::BAD_GATEWAY)
+                .with_title("Not A Message From SES")
+                .with_detail(error.to_string()),
+            InboundError::RecipientUnknown { .. } => problemdetails::new(StatusCode::BAD_GATEWAY)
+                .with_title("Recipient Unknown")
                 .with_detail(error.to_string()),
             InboundError::InvalidNotification { .. } => {
                 problemdetails::new(StatusCode::BAD_REQUEST)

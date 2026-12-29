@@ -23,7 +23,15 @@
 //! A sender can write headers with the same names, so only this first block
 //! counts, and only when its `Received` header carries the message ID SES
 //! chose, which a sender cannot know.
+//!
+//! Who received the message is taken from that `Received` header only. `To`
+//! and `Cc` are the sender's words: a blind copy or a forwarded message names
+//! someone else's address there. And the receipt rule accepts every address
+//! on the domain, also ones nobody registered or that were removed since, so
+//! no set of addresses proves whose mail it is. A message without a recipient
+//! from SES is therefore never taken in; the health check counts it.
 
+use crate::error::InboundError;
 use crate::mime;
 use crate::notification::ReceivedMail;
 
@@ -51,9 +59,8 @@ pub struct StoredObject<'a> {
     pub stored_at: chrono::DateTime<chrono::Utc>,
 }
 
-/// The mail in `raw`, as its notification would have described it. `Err`
-/// says why the object cannot be taken in.
-pub fn received_mail(raw: &[u8], object: &StoredObject<'_>) -> Result<ReceivedMail, String> {
+/// The mail in `raw`, as its notification would have described it.
+pub fn received_mail(raw: &[u8], object: &StoredObject<'_>) -> Result<ReceivedMail, InboundError> {
     let head = header_section(raw);
     let headers = unfold(head);
 
@@ -90,24 +97,22 @@ pub fn received_mail(raw: &[u8], object: &StoredObject<'_>) -> Result<ReceivedMa
         }
     }
     if !received_by_ses {
-        return Err(format!(
-            "it does not start with the headers SES writes for message {}",
-            object.ses_message_id
-        ));
-    }
-
-    let parsed = mime::parse_message(head).unwrap_or_default();
-    if recipients.is_empty() {
-        // SES named nobody: the addresses the message is written to. Anyone
-        // could have sent mail to those directly, so this gives a sender
-        // nothing new.
-        recipients = parsed.to.iter().chain(&parsed.cc).cloned().collect();
+        return Err(InboundError::NotStoredBySes {
+            bucket: object.bucket.to_string(),
+            key: object.key.to_string(),
+            ses_message_id: object.ses_message_id.to_string(),
+        });
     }
     recipients.sort();
     recipients.dedup();
     if recipients.is_empty() {
-        return Err("it does not say which address it was sent to".to_string());
+        return Err(InboundError::RecipientUnknown {
+            bucket: object.bucket.to_string(),
+            key: object.key.to_string(),
+        });
     }
+
+    let parsed = mime::parse_message(head).unwrap_or_default();
     let from = parsed.from.map(|f| f.address);
     let auth = auth_results
         .as_deref()
@@ -167,7 +172,7 @@ fn unfold(head: &[u8]) -> Vec<(String, String)> {
 }
 
 /// The recipients in a `Received` header SES wrote for `message_id`, or
-/// `None` when someone else wrote it. Empty when it has no `for` part.
+/// `None` when someone else wrote it. Empty when it does not clearly name any.
 fn ses_received(value: &str, message_id: &str) -> Option<Vec<String>> {
     let (_, by) = value.split_once(" by ")?;
     if !by.starts_with("inbound-smtp.") {
@@ -182,12 +187,23 @@ fn ses_received(value: &str, message_id: &str) -> Option<Vec<String>> {
         return Some(Vec::new());
     };
     let list = list.split(';').next().unwrap_or_default();
-    Some(
-        list.split([',', ' '])
-            .map(|address| address.trim_matches(['<', '>']).to_ascii_lowercase())
-            .filter(|address| address.contains('@'))
-            .collect(),
-    )
+    let recipients: Vec<&str> = list
+        .split([',', ' '])
+        .map(|address| address.trim_matches(['<', '>']))
+        .filter(|address| !address.is_empty())
+        .collect();
+    // The sender chose these addresses. A quoted one can hold separators and
+    // so look like several: read all of them, or none.
+    let plain = |address: &&str| {
+        !address.contains('"')
+            && address
+                .split_once('@')
+                .is_some_and(|(local, domain)| !local.is_empty() && !domain.contains('@'))
+    };
+    if !recipients.iter().all(plain) {
+        return Some(Vec::new());
+    }
+    Some(recipients.iter().map(|a| a.to_ascii_lowercase()).collect())
 }
 
 /// `PASS`, `FAIL`, `GRAY`, `PROCESSING_FAILED`... as in the notification.
@@ -297,6 +313,14 @@ pub(crate) mod fixtures {
         raw.extend_from_slice(message);
         raw
     }
+
+    /// The same, with a `Received` header that names no recipient.
+    pub fn without_recipient(message: &[u8], ses_message_id: &str) -> Vec<u8> {
+        let raw = as_stored_by_ses(message, ses_message_id, &["nobody"]);
+        String::from_utf8_lossy(&raw)
+            .replacen("\r\n for nobody;", ";", 1)
+            .into_bytes()
+    }
 }
 
 #[cfg(test)]
@@ -306,7 +330,7 @@ mod tests {
 
     const ID: &str = "0a1b2c3d4e5f6071829301a2b3c4d5e6f70819a2";
 
-    fn read(raw: &[u8]) -> Result<ReceivedMail, String> {
+    fn read(raw: &[u8]) -> Result<ReceivedMail, InboundError> {
         received_mail(
             raw,
             &StoredObject {
@@ -363,27 +387,43 @@ mod tests {
         );
     }
 
+    /// `To` and `Cc` prove nothing: they are the sender's words.
     #[test]
-    fn without_a_recipient_from_ses_the_written_addresses_count() {
-        let raw =
-            fixtures::as_stored_by_ses(&multipart_message("support@in.example.com"), ID, &["x@y"]);
-        let raw = String::from_utf8(raw)
-            .unwrap()
-            .replace("\r\n for x@y;", ";");
-        assert_eq!(
-            read(raw.as_bytes()).unwrap().recipients,
-            ["other@example.org", "support@in.example.com"]
+    fn without_a_recipient_from_ses_nobody_is_guessed() {
+        let raw = fixtures::without_recipient(&multipart_message("support@in.example.com"), ID);
+        let error = read(&raw).unwrap_err();
+        assert!(
+            matches!(error, InboundError::RecipientUnknown { .. }),
+            "{error}"
         );
+        assert!(error.to_string().contains("mail/x"), "{error}");
+    }
+
+    /// One quoted address that reads like several must not reach the others.
+    #[test]
+    fn a_quoted_recipient_never_names_someone_else() {
+        for hostile in [
+            "\"x,boss@in.example.com,y\"@in.example.com",
+            "\"x boss@in.example.com \"@in.example.com",
+            "\"x;boss@in.example.com\"@in.example.com",
+        ] {
+            let raw = fixtures::as_stored_by_ses(b"From: a@b.example\r\n\r\nhi", ID, &[hostile]);
+            let error = read(&raw).expect_err(hostile);
+            assert!(matches!(error, InboundError::RecipientUnknown { .. }));
+        }
     }
 
     #[test]
     fn an_object_ses_did_not_write_is_refused() {
         // No SES headers at all, or a sender's imitation with another ID.
         let plain = multipart_message("support@in.example.com");
-        assert!(read(&plain).unwrap_err().contains(ID));
+        assert!(read(&plain).unwrap_err().to_string().contains(ID));
         let forged =
             fixtures::as_stored_by_ses(&plain, "some-other-id", &["support@in.example.com"]);
-        assert!(read(&forged).unwrap_err().contains(ID));
+        assert!(matches!(
+            read(&forged).unwrap_err(),
+            InboundError::NotStoredBySes { .. }
+        ));
         assert!(read(b"").is_err());
         assert!(read(b"\x00\xff\xfe no headers here").is_err());
     }

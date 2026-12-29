@@ -23,6 +23,9 @@
 //! for at most [`Limits::time`], one page in memory at a time, and keeps at
 //! most [`Limits::waiting`] recovered messages waiting for the worker. A
 //! scan that reaches one of them continues at the same key in the next run.
+//! One that can no longer continue (paused until its time range was swept or
+//! expired) is dropped for a new one, and a bucket nobody listed for
+//! [`OVERDUE_HOURS`] hours shows in the health check whatever the cause.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -38,7 +41,7 @@ use temps_email::ProviderService;
 use temps_entities::{
     email_inbound_domains, email_inbound_handled, email_inbound_receipts, email_inbound_recovery,
 };
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use super::ingest::{given_up, ses_message_id};
 use super::{AwsFactory, OBJECT_PREFIX};
@@ -50,6 +53,9 @@ use crate::notification::SETUP_NOTIFICATION_KEY;
 /// requests from a clock more than 15 minutes off, so comparing this host's
 /// clock with S3's times within this margin cannot skip an object.
 pub const SETTLE_MINUTES: i64 = 15;
+
+/// Without a listing for this long (runs are hourly) something is wrong.
+pub(super) const OVERDUE_HOURS: i64 = 3;
 
 /// How much one run may do for one domain.
 #[derive(Debug, Clone, Copy)]
@@ -76,6 +82,7 @@ impl Default for Limits {
 /// What the sweep found for one domain, for the health check.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RecoveryStatus {
+    /// Last time the bucket was listed.
     pub last_swept_at: Option<DateTime<Utc>>,
     /// Why the bucket could not be listed, if the last run failed.
     pub last_error: Option<String>,
@@ -154,17 +161,20 @@ impl RecoveryService {
         self.forget_handled(domain.id, state.swept_through, keep_from)
             .await?;
 
-        let started_at = match (&state.scan_after_key, state.scan_started_at) {
-            (Some(_), Some(started_at)) => started_at,
-            _ => {
-                state.scan_after_key = None;
-                now
-            }
-        };
-        let newest = started_at - chrono::Duration::minutes(SETTLE_MINUTES);
+        let settled = |at: DateTime<Utc>| at - chrono::Duration::minutes(SETTLE_MINUTES);
         let oldest = state.swept_through.max(keep_from);
+        // An unfinished scan goes on, unless all it still looks for was swept
+        // by another run or has expired (a long pause, a shorter retention).
+        let resumed = state
+            .scan_started_at
+            .filter(|at| state.scan_after_key.is_some() && settled(*at) > oldest);
+        if resumed.is_none() {
+            state.scan_after_key = None;
+        }
+        let started_at = resumed.unwrap_or(now);
+        let newest = settled(started_at);
         if newest <= oldest {
-            // Nothing old enough yet.
+            // Nothing old enough yet: just set up, or just swept.
             return Ok(0);
         }
 
@@ -179,11 +189,13 @@ impl RecoveryService {
         let mut after = state.scan_after_key.clone();
         let mut found = 0;
         let mut finished = false;
+        let mut listed = false;
         for _ in 0..self.limits.pages {
             if room == 0 || Instant::now() >= deadline {
                 break;
             }
             let page = self.page(aws.as_ref(), bucket, after.as_deref()).await?;
+            listed = true;
             let last = page.objects.last().map(|object| object.key.clone());
             let mut missing = self
                 .without_a_trace(domain.id, topic_arn, page.objects, oldest, newest)
@@ -206,24 +218,37 @@ impl RecoveryService {
             if finished {
                 break;
             }
-            self.save_scan(domain.id, started_at, after.as_deref())
-                .await?;
+            self.update_state(
+                &state,
+                email_inbound_recovery::ActiveModel {
+                    scan_started_at: Set(Some(started_at)),
+                    scan_after_key: Set(after.clone()),
+                    ..Default::default()
+                },
+            )
+            .await?;
         }
 
-        let mut active = email_inbound_recovery::ActiveModel {
-            inbound_domain_id: Set(domain.id),
+        if !listed {
+            // The worker has not finished what earlier runs found. Not a
+            // sweep: if it stays like this, the health check says so.
+            debug!(
+                inbound_domain_id = domain.id,
+                "Too many recovered messages waiting; not looking for more"
+            );
+            return Ok(0);
+        }
+        let mut changes = email_inbound_recovery::ActiveModel {
             last_swept_at: Set(Some(now)),
             last_error: Set(None),
             ..Default::default()
         };
         if finished {
-            active.swept_through = Set(newest);
-            active.scan_started_at = Set(None);
-            active.scan_after_key = Set(None);
+            changes.swept_through = Set(newest);
+            changes.scan_started_at = Set(None);
+            changes.scan_after_key = Set(None);
         }
-        email_inbound_recovery::Entity::update(active)
-            .exec(self.db.as_ref())
-            .await?;
+        self.update_state(&state, changes).await?;
         if found > 0 {
             info!(
                 inbound_domain_id = domain.id,
@@ -392,20 +417,19 @@ impl RecoveryService {
         Ok(())
     }
 
-    async fn save_scan(
+    /// Write `changes` unless another run finished a scan since `state` was
+    /// read: an older cursor must not replace its result.
+    async fn update_state(
         &self,
-        domain_id: i32,
-        started_at: DateTime<Utc>,
-        after: Option<&str>,
+        state: &email_inbound_recovery::Model,
+        changes: email_inbound_recovery::ActiveModel,
     ) -> Result<(), InboundError> {
-        email_inbound_recovery::Entity::update(email_inbound_recovery::ActiveModel {
-            inbound_domain_id: Set(domain_id),
-            scan_started_at: Set(Some(started_at)),
-            scan_after_key: Set(after.map(str::to_string)),
-            ..Default::default()
-        })
-        .exec(self.db.as_ref())
-        .await?;
+        email_inbound_recovery::Entity::update_many()
+            .set(changes)
+            .filter(email_inbound_recovery::Column::InboundDomainId.eq(state.inbound_domain_id))
+            .filter(email_inbound_recovery::Column::SweptThrough.eq(state.swept_through))
+            .exec(self.db.as_ref())
+            .await?;
         Ok(())
     }
 
@@ -423,7 +447,7 @@ impl RecoveryService {
         }
         .await;
         if let Err(db_error) = result {
-            warn!(inbound_domain_id = domain_id, %db_error, "Could not record a sweep failure");
+            error!(inbound_domain_id = domain_id, %db_error, "Could not record a sweep failure");
         }
     }
 }

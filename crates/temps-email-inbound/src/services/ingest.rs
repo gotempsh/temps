@@ -197,12 +197,7 @@ impl IngestService {
                 key,
                 stored_at,
             },
-        )
-        .map_err(|reason| InboundError::StoredMessage {
-            bucket: bucket.clone(),
-            key: key.to_string(),
-            reason,
-        })?;
+        )?;
         self.ingest_mail(topic_arn, mail, Some(stored_at), Some(raw))
             .await
             .map(Some)
@@ -331,8 +326,8 @@ impl IngestService {
             // mail is logged, not kept), unless a stored message still
             // reads it (a redelivery after its address was removed).
             // Best-effort; the bucket's expiration rule removes it otherwise,
-            // and always for a recovered message: its recipients come from
-            // its headers, and its notification may still name another.
+            // and always for a recovered message: its notification may still
+            // come and name a recipient the stored header left out.
             if !recovered && !self.object_referenced(&mail).await? {
                 self.delete_object(&domain, &mail).await;
             }

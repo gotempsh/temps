@@ -84,13 +84,23 @@ pub enum InboundError {
     #[error("Could not list the stored messages in s3://{bucket}: {reason}")]
     BucketList { bucket: String, reason: String },
 
-    /// An object found in the bucket is not a message Temps can take in.
-    #[error("Stored message s3://{bucket}/{key} cannot be taken in: {reason}")]
-    StoredMessage {
+    #[error(
+        "Stored object s3://{bucket}/{key} does not start with the headers SES writes for \
+         message {ses_message_id}, so it is not taken in"
+    )]
+    NotStoredBySes {
         bucket: String,
         key: String,
-        reason: String,
+        ses_message_id: String,
     },
+
+    /// Nothing SES wrote says who a stored message was for, and what the
+    /// sender wrote is no proof.
+    #[error(
+        "SES did not record which address the stored message s3://{bucket}/{key} was sent to, so \
+         no project was given it"
+    )]
+    RecipientUnknown { bucket: String, key: String },
 
     #[error("Invalid SES receipt notification: {reason}")]
     InvalidNotification { reason: String },
