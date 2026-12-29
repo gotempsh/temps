@@ -3,6 +3,9 @@
 
 //! Container runtime inspection, stats, resource limits and log ingestion.
 
+use super::data_carry_over::AdvisedContainer;
+use super::remote::expected_remote_container_name;
+use crate::externalsvc::postgres::postgres_volume_names;
 use crate::externalsvc::{ServiceConfig, ServiceType};
 use crate::remote_service_client::{AgentSupport, RemoteServiceClient, ServiceContainerRuntime};
 use crate::services::*;
@@ -610,6 +613,41 @@ impl ExternalServiceManager {
         .await
     }
 
+    /// Why a setting that needs a new container (`what`) is not applied to
+    /// `service` on worker `node_id`, where Temps does not replace it. For
+    /// PostgreSQL it says what to check before anybody replaces the container by
+    /// hand: it can keep the database outside the service's volume.
+    async fn worker_recreate_reason(
+        &self,
+        service: &external_services::Model,
+        node_id: i32,
+        what: &str,
+    ) -> Result<String, ExternalServiceError> {
+        let id = service.id;
+        if service.service_type != "postgres" {
+            return Ok(format!(
+                "Service {id} runs on a remote node; recreate it on that node to apply {what}"
+            ));
+        }
+        let parameters = self.get_service_parameters(id).await?;
+        let (container, _) =
+            expected_remote_container_name(id, &service.name, ServiceType::Postgres, &parameters)?;
+        let [volume] = postgres_volume_names(&service.name);
+        let advice = AdvisedContainer {
+            name: &container,
+            host: &format!("node {node_id}"),
+            on_worker: true,
+        }
+        .check_first(
+            "Temps did not read it",
+            &format!("the service's volume '{volume}'"),
+        );
+        Ok(format!(
+            "Service {id} runs on node {node_id}, where Temps does not replace its container, and \
+             only a new container applies {what}. {advice}"
+        ))
+    }
+
     /// Delete and recreate a standalone, control-plane service's container
     /// through the recreate guard, keeping its volumes and configuration, so
     /// a create-time-only setting (`what`) takes effect. See
@@ -628,10 +666,11 @@ impl ExternalServiceManager {
         // `self.docker`. Removing here would target the wrong daemon. The
         // worker's create path already honors shm; the operator must
         // redeploy/recreate the service on that node.
-        if service.node_id.is_some() {
-            return Err(ExternalServiceError::InternalError {
-                reason: worker_recreate_reason(service, purpose.what),
-            });
+        if let Some(node_id) = service.node_id {
+            let reason = self
+                .worker_recreate_reason(service, node_id, purpose.what)
+                .await?;
+            return Err(ExternalServiceError::InternalError { reason });
         }
 
         // Cluster recreate spans multiple members with ordering constraints
@@ -941,33 +980,6 @@ impl ExternalServiceManager {
             applied,
             shm_not_applied,
         })
-    }
-}
-
-/// What to check before the container of a PostgreSQL service on a worker is
-/// replaced by hand. Workers used to create it without `PGDATA`, so images that
-/// keep their data outside `/var/lib/postgresql/<version>/docker` never wrote
-/// it to the service's volume, and it is lost with the container.
-const WORKER_DATA_CHECK: &str =
-    "Do not stop, recreate or remove the container before you know where its data is: on a \
-     worker, PostgreSQL data can be outside the service's volume, and is then lost with the \
-     container. Run SHOW data_directory; in the database. Only \
-     /var/lib/postgresql/<version>/docker is on the volume. With any other directory, back the \
-     database up with pg_dumpall and restore it into a new service";
-
-/// Why a setting that needs a new container is not applied to a service on a
-/// worker node, whose container this process does not replace. For PostgreSQL
-/// it says what to check before anybody replaces it by hand.
-fn worker_recreate_reason(service: &external_services::Model, what: &str) -> String {
-    let id = service.id;
-    if service.service_type == "postgres" {
-        format!(
-            "Service {id} runs on a worker node, where Temps does not replace its container, and \
-             only a new container applies {what}. {}",
-            WORKER_DATA_CHECK
-        )
-    } else {
-        format!("Service {id} runs on a remote node; recreate it on that node to apply {what}")
     }
 }
 

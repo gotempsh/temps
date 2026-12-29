@@ -49258,10 +49258,9 @@ export type UpdateExperimentSafetySettingsRequest = {
 export type UpdateExternalServiceRequest = {
     /**
      * Docker image to use for the service (e.g., "gotempsh/postgres-walg:18-bookworm", "timescale/timescaledb-ha:pg18")
-     * On the control plane, the container is recreated with the new image and keeps its data;
-     * the change is refused when it would not. For a service on a worker node, do not use this: it
-     * stops the service, whose container is not replaced there. Back the data up and restore it into
-     * a new service with the new image.
+     * On the control plane, the container is recreated with the new image and keeps its data; the
+     * change is refused when it would not. On a worker node Temps does not replace the container, so
+     * another image is refused with a 409 and nothing is changed.
      */
     docker_image?: string | null;
     parameters: {

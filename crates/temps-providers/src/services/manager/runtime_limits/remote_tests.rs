@@ -332,26 +332,36 @@ async fn a_worker_whose_agent_reports_no_limit_still_records_usage() {
 /// A new /dev/shm size needs a new container, which Temps does not make on a
 /// worker. The refusal used to say only "recreate it on that node", which
 /// loses a PostgreSQL database whose data is not on the service's volume.
-#[test]
-fn a_worker_postgres_is_not_to_be_recreated_before_its_data_is_found() {
-    let mut service = worker_postgres();
-    let reason = worker_recreate_reason(&service, ContainerRecreate::SHM_SIZE.what);
-    assert!(
-        reason.contains("only a new container applies the new shm size"),
-        "{reason}"
-    );
-    assert!(
-        reason.contains("Do not stop, recreate or remove the container before"),
-        "{reason}"
-    );
-    assert!(reason.contains("SHOW data_directory;"), "{reason}");
-    assert!(reason.contains("restore it into a new service"), "{reason}");
+#[tokio::test]
+async fn a_worker_postgres_is_not_to_be_recreated_before_its_data_is_found() {
+    let refusal = |service: external_services::Model| async move {
+        let manager = manager_for(&service, worker_running(Router::new()).await);
+        match manager.recreate_service_container_for_shm(&service).await {
+            Err(ExternalServiceError::InternalError { reason }) => reason,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    };
+    let service = worker_postgres();
+    let reason = refusal(service.clone()).await;
+    for part in [
+        "only a new container applies the new shm size",
+        "Do not remove or recreate this container yet",
+        "docker exec postgres-orders printenv PGDATA",
+        "must be the service's volume 'postgres-orders_data'",
+        "pg_dumpall",
+    ] {
+        assert!(reason.contains(part), "'{part}' is missing: {reason}");
+    }
     assert!(!reason.contains("recreate it on that node"), "{reason}");
 
     // Other engines keep their data on the volume on a worker too.
-    service.service_type = "redis".to_string();
+    let reason = refusal(external_services::Model {
+        service_type: "redis".to_string(),
+        ..service
+    })
+    .await;
     assert_eq!(
-        worker_recreate_reason(&service, ContainerRecreate::SHM_SIZE.what),
+        reason,
         "Service 11 runs on a remote node; recreate it on that node to apply the new shm size"
     );
 }
