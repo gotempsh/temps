@@ -67,3 +67,6 @@ impl InstantiationEngine {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;
