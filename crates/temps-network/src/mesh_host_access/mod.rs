@@ -926,6 +926,42 @@ pub(crate) mod tests {
         assert!(report.settled(false));
     }
 
+    /// What is remembered as the last failure decides what is logged: neither
+    /// a refusal nor a removal that waits for firewalld ends it.
+    #[test]
+    fn a_failure_is_over_only_once_nothing_is_left_to_retry() {
+        let rejected = |reason: &str| {
+            vec![(
+                "iptables-legacy",
+                FirewallCommandError::Rejected {
+                    command: "iptables-legacy -S INPUT".into(),
+                    reason: reason.into(),
+                },
+            )]
+        };
+        let failed = |reason: &str| MeshAccessReport {
+            failed: rejected(reason),
+            ..Default::default()
+        };
+        let mut last = None;
+        log_report(None, failed("busy"), &mut last);
+        let busy = last.clone();
+        assert!(busy
+            .as_deref()
+            .is_some_and(|reason| reason.contains("busy")));
+
+        log_report(None, failed(crate::iptables_user::tests::LOCK), &mut last);
+        assert_eq!(last, busy);
+        let stopped = MeshAccessReport {
+            firewalld: firewalld::FirewalldOutcome::Stopped,
+            ..Default::default()
+        };
+        log_report(None, stopped, &mut last);
+        assert_eq!(last, busy);
+        log_report(None, MeshAccessReport::default(), &mut last);
+        assert_eq!(last, None);
+    }
+
     /// A host whose iptables cannot be read, on a node that was never on the
     /// mesh: nothing was opened, so nothing is asked and nothing can fail.
     #[tokio::test]

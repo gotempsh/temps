@@ -440,6 +440,36 @@ mod tests {
         assert!(slot.listens_on(6010));
     }
 
+    /// iptables refusing the user Temps runs as is told once for every step,
+    /// so this one neither logs it nor takes it for a recovery.
+    #[test]
+    fn a_refusal_is_not_this_steps_failure_and_not_its_recovery() {
+        let access = ResolverAccess::new(
+            ResolverAccessOwner::ControlPlane,
+            "br-0a1b2c3d4e5f",
+            "172.18.0.0/16".parse().unwrap(),
+            "172.18.0.1".parse().unwrap(),
+        )
+        .unwrap();
+        let report = |failed: &[(&'static str, &str)]| ResolverAccessReport {
+            failed: failed
+                .iter()
+                .map(|(backend, reason)| (*backend, reason.to_string()))
+                .collect(),
+            ..Default::default()
+        };
+        let refused = ("iptables-legacy", crate::iptables_user::tests::LOCK);
+        let mut state = ReachState::default();
+        state.apply_firewall(&access, &report(&[refused]));
+        assert_eq!(state.firewall_failure, None);
+        state.apply_firewall(&access, &report(&[("iptables", "exit 4"), refused]));
+        assert_eq!(state.firewall_failure.as_deref(), Some("iptables: exit 4"));
+        state.apply_firewall(&access, &report(&[refused]));
+        assert_eq!(state.firewall_failure.as_deref(), Some("iptables: exit 4"));
+        state.apply_firewall(&access, &report(&[]));
+        assert_eq!(state.firewall_failure, None);
+    }
+
     /// A probe that could not run (no container, no namespace access) knows
     /// nothing, so it keeps the last finding for the ports still listened
     /// on, and a port no longer listened on is forgotten.

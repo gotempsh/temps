@@ -144,6 +144,19 @@ impl Told {
     }
 }
 
+/// The user this process runs as. `None` without `/proc`: not Linux, where no
+/// firewall is touched.
+#[cfg(not(test))]
+fn process_user() -> Option<ProcessUser> {
+    ProcessUser::parse(&std::fs::read_to_string("/proc/self/status").ok()?)
+}
+
+/// The firewall steps are tested as a service user, whoever runs the tests.
+#[cfg(test)]
+fn process_user() -> Option<ProcessUser> {
+    Some(tests::service_user(tests::ALL))
+}
+
 static TOLD: Mutex<Told> = Mutex::new(Told(BTreeSet::new()));
 
 /// Take out of a firewall pass' failures (backend and reason) what iptables
@@ -154,11 +167,7 @@ pub(crate) fn tell_refusals<R: Display>(failed: Vec<(&'static str, R)>) -> Vec<(
     if failed.is_empty() {
         return failed;
     }
-    // No /proc: not Linux, where no firewall is touched.
-    let Some(user) = std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|status| ProcessUser::parse(&status))
-    else {
+    let Some(user) = process_user() else {
         return failed;
     };
     let (others, fix) = TOLD
@@ -196,10 +205,11 @@ pub fn note_failure<F: PartialEq>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    const LOCK: &str = "exit status Some(4): Fatal: can't open lock file /run/xtables.lock: \
+    pub(crate) const LOCK: &str =
+        "exit status Some(4): Fatal: can't open lock file /run/xtables.lock: \
                         Permission denied";
     const NOT_ROOT: &str =
         "exit status Some(4): iptables v1.8.9 (nf_tables): Could not fetch rule \
@@ -210,7 +220,7 @@ mod tests {
     const CAPABILITY_FIX: &str = "`AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW`";
 
     /// A service user, with the capabilities in `held`.
-    fn service_user(held: &str) -> ProcessUser {
+    pub(super) fn service_user(held: &str) -> ProcessUser {
         ProcessUser::parse(&format!(
             "Name:\ttemps\nUid:\t998\t998\t998\t998\nGid:\t997\t997\t997\t997\nGroups:\t985 \n\
              CapInh:\t0000000000000000\nCapEff:\t{held}\n"
@@ -219,7 +229,7 @@ mod tests {
     }
 
     /// `CAP_NET_ADMIN` and `CAP_NET_RAW`.
-    const ALL: &str = "0000000000003000";
+    pub(super) const ALL: &str = "0000000000003000";
     /// `CAP_NET_BIND_SERVICE` and `CAP_NET_ADMIN`.
     const ADMIN: &str = "0000000000001400";
     const NONE: &str = "0000000000000000";

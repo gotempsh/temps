@@ -124,16 +124,16 @@ impl ResolverReachability {
                 );
                 force_probe = true;
             }
-            if self.firewall.as_ref() != Some(&firewall) {
-                if let Some(reason) = report.failure_to_log() {
-                    warn!(
-                        bridge = access.bridge(),
-                        gateway = %access.gateway(),
-                        reason = %reason,
-                        manual_rule = %access.manual_rule_hint(),
-                        "Could not install the host firewall rules that let containers reach the Temps DNS resolver and internal proxy"
-                    );
-                }
+            let warning =
+                firewall_warning(self.firewall.as_ref(), &firewall, report.failure_to_log());
+            if let Some(reason) = warning {
+                warn!(
+                    bridge = access.bridge(),
+                    gateway = %access.gateway(),
+                    reason = %reason,
+                    manual_rule = %access.manual_rule_hint(),
+                    "Could not install the host firewall rules that let containers reach the Temps DNS resolver and internal proxy"
+                );
             }
             self.firewall = Some(firewall);
         }
@@ -180,6 +180,16 @@ impl ResolverReachability {
             ),
         }
     }
+}
+
+/// The failure to warn about after a pass: `own`, what is this step's to log
+/// (iptables refusing the user Temps runs as is not), when `now` is news.
+fn firewall_warning(
+    last: Option<&FirewallState>,
+    now: &FirewallState,
+    own: Option<String>,
+) -> Option<String> {
+    own.filter(|_| last != Some(now))
 }
 
 fn firewall_state(report: &ResolverAccessReport) -> FirewallState {
@@ -344,6 +354,18 @@ mod tests {
         assert!(reachability.note_access(&replacement));
         assert_eq!(reachability.state(), None);
         assert_eq!(reachability.last_probe, None);
+    }
+
+    #[test]
+    fn a_warning_names_this_steps_own_failure_once() {
+        let state = |reason: &str| FirewallState::Failed(reason.to_string());
+        let own = || Some("iptables: exit 4".to_string());
+        let both = state("iptables: exit 4; iptables-legacy: refused");
+        // The refusal is told for all steps, but the diagnostic keeps it.
+        let refused = state("iptables-legacy: refused");
+        assert_eq!(firewall_warning(None, &refused, None), None);
+        assert_eq!(firewall_warning(Some(&refused), &both, own()), own());
+        assert_eq!(firewall_warning(Some(&both), &both, own()), None);
     }
 
     #[test]
