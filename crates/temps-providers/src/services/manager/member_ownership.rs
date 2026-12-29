@@ -155,6 +155,8 @@ pub(super) struct MemberName<'a> {
     pub container_id: Option<&'a str>,
     /// Whether it ever had a container, and with it a volume.
     had_container: bool,
+    /// Whether it was only asked for ([`member_provisioning_step::NOT_CREATED`]).
+    pub never_created: bool,
 }
 
 impl<'a> From<&'a service_members::Model> for MemberName<'a> {
@@ -166,6 +168,9 @@ impl<'a> From<&'a service_members::Model> for MemberName<'a> {
             container_name: &member.container_name,
             container_id: recorded.filter(|id| *id != GONE_CONTAINER_ID),
             had_container: recorded.is_some(),
+            never_created: recorded.is_none()
+                && member.provisioning_step.as_deref()
+                    == Some(member_provisioning_step::NOT_CREATED),
         }
     }
 }
@@ -189,6 +194,10 @@ impl MemberName<'_> {
     pub(super) fn volume_without_container(&self) -> Option<KeptVolume> {
         self.had_container.then(|| self.volume())
     }
+}
+
+fn never_created() -> String {
+    "no container was ever created for the member".to_string()
 }
 
 pub(super) fn machine(node_id: Option<i32>) -> String {
@@ -515,6 +524,9 @@ impl ExternalServiceManager {
             container_name: name,
             ..
         } = member;
+        if member.never_created {
+            return Ok(Some(never_created()));
+        }
         if member.container_is_gone() {
             return Ok(Some(format!("its container '{name}' no longer exists")));
         }
@@ -576,7 +588,8 @@ impl ExternalServiceManager {
         let mut to_delete = MembersToDelete::default();
         for member in members {
             let others = holders_of(&others, &member.container_name, member.node_id);
-            let of_member = if member.node_id.is_some_and(&is_lost) {
+            let name = MemberName::from(&member);
+            let of_member = if member.node_id.is_some_and(&is_lost) && !name.never_created {
                 match owner_on_node((&member).into(), &others) {
                     None => MemberRemains::ContainerAndVolume,
                     Some(owner) => {
@@ -635,6 +648,9 @@ impl ExternalServiceManager {
             container_name: name,
             ..
         } = member;
+        if member.never_created {
+            return Ok(MemberRemains::NotTheMembers(never_created()));
+        }
         // A worker does not report labels, so without another service that has
         // the name there is nothing to ask it.
         if node_id.is_some() && others.is_empty() {

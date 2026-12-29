@@ -887,6 +887,10 @@ pub mod member_provisioning_step {
     pub const REGISTERING_DNS: &str = "registering_dns";
     pub const DONE: &str = "done";
     pub const FAILED: &str = "failed";
+    /// The member was only asked for, and nothing was created for it: its row
+    /// keeps the layout for a Retry. No phase, so not in [`ORDER`]. Nothing on any
+    /// machine is such a member's.
+    pub const NOT_CREATED: &str = "not_created";
 
     /// Ordered list, used by the frontend timeline.
     pub const ORDER: &[&str] = &[

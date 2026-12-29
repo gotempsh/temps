@@ -29,7 +29,8 @@ use tracing::warn;
 use super::cluster_members::{cluster_ordinals, within, MEMBER_CONTAINER_REMOVAL_TIMEOUT};
 use super::member_ownership::{machine, planned_containers, planned_monitors, PlannedContainer};
 use crate::services::{
-    is_role_monitor, ClusterMemberRequest, ExternalServiceError, ExternalServiceManager,
+    is_role_monitor, member_provisioning_step, ClusterMemberRequest, ExternalServiceError,
+    ExternalServiceManager,
 };
 
 /// What has a name that a new member would take.
@@ -85,16 +86,15 @@ fn is_missing(error: &bollard::errors::Error) -> bool {
     )
 }
 
-/// What the container name of a member ends in that was only asked for.
-const NOT_CREATED: &str = "-not-created";
-
 impl ExternalServiceManager {
     /// Keep which `members` were asked for of cluster `service_id` (named
     /// `cluster`) when no names were found for them, so that a Retry without a
     /// list builds them on the same nodes and not in the default layout.
     ///
-    /// They get names that nothing has. Under those they would have had, a
-    /// clean-up would take what is in the way for theirs, and remove it.
+    /// Their rows say that nothing was created
+    /// ([`member_provisioning_step::NOT_CREATED`]), so a clean-up removes nothing
+    /// for them. Nor do they get the names they would have had, which something
+    /// else may have.
     pub(super) async fn record_requested_members(
         &self,
         service_id: i32,
@@ -115,8 +115,9 @@ impl ExternalServiceManager {
                     service_id: Set(service_id),
                     node_id: Set(member.node_id),
                     role: Set(role.to_string()),
-                    container_name: Set(format!("{container_name}{NOT_CREATED}")),
+                    container_name: Set(format!("{container_name}-not-created")),
                     status: Set("failed".to_string()),
+                    provisioning_step: Set(Some(member_provisioning_step::NOT_CREATED.to_string())),
                     ordinal: Set(ordinal),
                     created_at: Set(now),
                     updated_at: Set(now),
@@ -184,8 +185,8 @@ impl ExternalServiceManager {
                 }
             };
         }
-        // Without a daemon nothing is created here either.
-        let Some(docker) = self.docker.get() else {
+        // Where nothing may run, or without a daemon, nothing is created either.
+        let Some(docker) = self.docker.get().filter(|_| self.local_workloads_enabled) else {
             return Ok(None);
         };
         let container = docker

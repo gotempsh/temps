@@ -2327,15 +2327,16 @@ impl ExternalServiceManager {
         };
         let (mut removal, container) = match (&dropped, lost_node) {
             (_, Some(lost)) => {
-                match self.others_name_on_same_node(member.into()).await {
+                let name = MemberName::from(member);
+                match self.others_name_on_same_node(name).await {
                     // It has none there to come back for.
-                    Ok(Some(_)) => {
-                        let container = MemberName::from(member)
+                    Ok(owner) if owner.is_some() || name.never_created => {
+                        let container = name
                             .volume_without_container()
                             .map_or(MemberContainer::Gone, MemberContainer::VolumeLeft);
                         (volume_left(&container), container)
                     }
-                    Ok(None) => self.leave_container_on_lost_node(member, lost),
+                    Ok(_) => self.leave_container_on_lost_node(member, lost),
                     Err(error) => (
                         ClusterMemberRemoval::default(),
                         MemberContainer::Kept(error.to_string()),

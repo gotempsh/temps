@@ -470,16 +470,106 @@ async fn a_retry_keeps_the_nodes_of_a_cluster_whose_names_could_not_be_checked()
             ("postgres-orders-2".to_string(), Some(3)),
         ]
     );
-    let of_volume =
-        |path: &String| path.contains("/postgres-orders-1") && !path.ends_with("/status");
-    let asked: Vec<_> = worker.asked().into_iter().filter(of_volume).collect();
-    assert!(
-        asked.iter().all(|path| path.contains("-not-created")),
-        "{asked:?}"
+    let of_member = |path: &String| path.contains("/postgres-orders") && !path.ends_with("/status");
+    let asked = worker.asked();
+    assert!(!asked.iter().any(of_member), "{asked:?}");
+}
+
+/// Nothing was created for a member that was only asked for: what has its
+/// placeholder name is not its. It stays, and no worker is asked about it, when
+/// the member or the cluster is deleted and when its node is lost.
+#[tokio::test]
+async fn a_member_that_was_only_asked_for_owns_nothing() {
+    const PLACEHOLDER: &str = "postgres-orders-1-not-created";
+    for (node_id, lost) in [(None, false), (Some(3), false), (Some(3), true)] {
+        let Some(host) = Installation::new("a member that was only asked for").await else {
+            return;
+        };
+        let worker = host.worker(agent).await;
+        host.volume(PLACEHOLDER);
+        let cluster = host.service("orders", "cluster", "failed").await;
+        let requested = [
+            placed("monitor", None),
+            placed("primary", node_id),
+            placed("replica", None),
+            placed("replica", None),
+        ];
+        host.manager
+            .record_requested_members(cluster.id, "orders", &requested)
+            .await;
+        if lost {
+            nodes::Entity::update_many()
+                .col_expr(nodes::Column::Status, Expr::value("offline"))
+                .exec(host.db())
+                .await
+                .expect("the worker is lost");
+        }
+        let members = host.members_of(cluster.id).await;
+        assert_eq!(members[1].container_name, PLACEHOLDER);
+        let not_its = host.manager.not_the_members_container((&members[1]).into());
+        assert!(not_its.await.expect("known without asking").is_some());
+
+        let removed = host
+            .manager
+            .remove_cluster_member(cluster.id, members[1].id)
+            .await;
+        // Only one on a lost node goes without a monitor that can be asked.
+        match (lost, removed) {
+            (true, Ok(removal)) => {
+                assert!(removal.orphaned_container.is_none(), "{removal:?}");
+                assert!(removal.kept_volume.is_none(), "{removal:?}");
+            }
+            (false, Err(ExternalServiceError::ClusterMemberRemovalNeedsMonitor { .. })) => {}
+            (_, removed) => panic!("{node_id:?}, lost {lost}: {removed:?}"),
+        }
+        host.manager
+            .delete_service(cluster.id)
+            .await
+            .expect("there is nothing to remove");
+
+        assert_eq!(host.changes_to(PLACEHOLDER), Vec::<String>::new());
+        assert_eq!(worker.asked(), Vec::<String>::new(), "{node_id:?}");
+        let recorded = orphaned_service_containers::Entity::find()
+            .all(host.db())
+            .await
+            .expect("read the records");
+        assert_eq!(recorded, [], "{node_id:?}");
+    }
+}
+
+/// A control plane that runs nothing itself does not ask its Docker about a
+/// name: the creation is refused for that reason, not for what Docker says.
+#[tokio::test]
+async fn a_control_plane_without_workloads_does_not_look_the_name_up() {
+    let Some(host) = Installation::new("a control plane without workloads").await else {
+        return;
+    };
+    let manager = ExternalServiceManager::new_with_handle(
+        host.manager.db.clone(),
+        host.manager.encryption_service.clone(),
+        host.manager.docker.clone(),
+        false,
+        host.manager.dns_registry.clone(),
     );
-    assert_eq!(
-        host.changes_to("postgres-orders-1_data"),
-        Vec::<String>::new()
+    host.docker.respond(
+        Method::GET,
+        "/containers/postgres-orders",
+        500,
+        json!({ "message": "the daemon is busy" }),
+    );
+    let cluster = host.service("orders", "cluster", "creating").await;
+
+    let refused = manager
+        .initialize_cluster(
+            cluster.id,
+            &[placed("monitor", None), placed("primary", None)],
+        )
+        .await
+        .expect_err("nothing may run here");
+
+    assert!(
+        matches!(refused, ExternalServiceError::LocalWorkloadsDisabled { .. }),
+        "{refused}"
     );
 }
 
