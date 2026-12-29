@@ -51,6 +51,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
+use super::recovery::SETTLE_MINUTES;
 use super::{AwsFactory, PROBE_PREFIX};
 use crate::error::InboundError;
 use crate::mime::{self, ParsedEmail, MAX_MESSAGE_BYTES};
@@ -268,6 +269,24 @@ impl IngestService {
             let existed_on_arrival = |address: &email_inbound_addresses::Model| {
                 accepted_at.is_none_or(|accepted| address.created_at <= accepted)
             };
+            // A recovered message has S3's arrival time and an address this
+            // host's creation time. Between clocks AWS still accepts, neither
+            // order is certain, and the address may have been another
+            // project's. Nothing is written, so a notification that still
+            // comes, accepted by this host's clock, decides as always.
+            if let (true, Some(arrived), Some(address)) =
+                (recovered, accepted_at, addresses.get(&base))
+            {
+                let apart = (address.created_at - arrived).abs();
+                if apart < chrono::Duration::minutes(SETTLE_MINUTES) {
+                    return Err(InboundError::AddressTooNew {
+                        bucket: mail.bucket,
+                        key: mail.key,
+                        address_id: address.id,
+                        minutes: SETTLE_MINUTES,
+                    });
+                }
+            }
             match addresses.get(&base).filter(|a| existed_on_arrival(a)) {
                 Some(address) => routed.push(Routed {
                     recipient,

@@ -98,6 +98,9 @@ impl From<InboundError> for Problem {
             InboundError::RecipientUnknown { .. } => problemdetails::new(StatusCode::BAD_GATEWAY)
                 .with_title("Recipient Unknown")
                 .with_detail(error.to_string()),
+            InboundError::AddressTooNew { .. } => problemdetails::new(StatusCode::BAD_GATEWAY)
+                .with_title("Address Too New")
+                .with_detail(error.to_string()),
             InboundError::InvalidNotification { .. } => {
                 problemdetails::new(StatusCode::BAD_REQUEST)
                     .with_title("Invalid SES Notification")

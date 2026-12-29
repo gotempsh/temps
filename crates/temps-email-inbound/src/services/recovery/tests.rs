@@ -390,36 +390,63 @@ async fn a_message_whose_notification_is_given_up_is_not_lost() {
     assert_eq!(stored_for(&h, SUPPORT).await, 1);
 }
 
-/// This host's clock is behind S3's, so an address that another project
-/// created after the message arrived looks a little older than it.
+/// The two clocks differ, so an address that another project created after the
+/// message arrived can look a little older than it.
 #[tokio::test]
-async fn an_address_taken_over_after_the_mail_came_does_not_get_it() {
+async fn an_address_made_at_about_the_time_the_mail_came_does_not_get_it() {
     let Some((h, recovery)) = receiving().await else {
         return;
     };
-    store(&h, "for-the-first-owner", &[SUPPORT], Span::hours(1));
-    for (behind, stored) in [(SETTLE_MINUTES - 1, 0), (SETTLE_MINUTES + 1, 1)] {
+    store(&h, "whose", &[SUPPORT], Span::hours(1));
+    for minutes_older in [SETTLE_MINUTES - 1, 1 - SETTLE_MINUTES] {
         execute(
             &h,
             &format!(
                 "UPDATE email_inbound_addresses \
                  SET created_at = now() - interval '{} minutes'",
-                60 + behind
+                60 + minutes_older
             ),
         )
         .await;
-        execute(&h, "DELETE FROM email_inbound_unrouted").await;
-        execute(&h, "DELETE FROM email_inbound_handled").await;
+        execute(&h, "DELETE FROM email_inbound_missed").await;
         rewind(&h).await;
         assert_eq!(recovery.run_once().await.unwrap(), 1);
-        assert!(work(&h).await.is_empty());
-        assert_eq!(
-            stored_for(&h, SUPPORT).await,
-            stored,
-            "{behind} minutes older"
+        let errors = work(&h).await;
+        assert!(
+            matches!(errors[..], [InboundError::AddressTooNew { .. }]),
+            "{minutes_older}: {errors:?}"
         );
-        assert_eq!(outbox(&h).await.len() as u64, stored);
+        assert_eq!(stored_for(&h, SUPPORT).await, 0);
+        assert!(outbox(&h).await.is_empty());
+        assert_eq!(found(&h).await.unrecoverable, 1, "and it shows");
     }
+
+    // The notification was only slow. This host accepted it after it made the
+    // address, by one clock, so the mail is delivered and nothing is lost.
+    let body = receipt_json("whose", &[SUPPORT], &h.bucket(), "mail/whose", &h.topic());
+    h.ingest.accept(&h.topic(), "sns-1", &body).await.unwrap();
+    assert!(work(&h).await.is_empty());
+    assert_eq!(stored_for(&h, SUPPORT).await, 1);
+    assert_eq!(found(&h).await.unrecoverable, 0);
+}
+
+#[tokio::test]
+async fn an_address_clearly_older_than_the_mail_gets_it() {
+    let Some((h, recovery)) = receiving().await else {
+        return;
+    };
+    store(&h, "mine", &[SUPPORT], Span::hours(1));
+    execute(
+        &h,
+        &format!(
+            "UPDATE email_inbound_addresses SET created_at = now() - interval '{} minutes'",
+            60 + SETTLE_MINUTES + 1
+        ),
+    )
+    .await;
+    assert_eq!(recovery.run_once().await.unwrap(), 1);
+    assert!(work(&h).await.is_empty());
+    assert_eq!(stored_for(&h, SUPPORT).await, 1);
 }
 
 /// S3 accepts the call and never answers: the other domains must not wait.

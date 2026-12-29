@@ -5,7 +5,6 @@
 //! (`recovery.rs`) queues it; everything the notification would have said is
 //! read from the stored object.
 
-use super::super::recovery::SETTLE_MINUTES;
 use super::*;
 use sea_orm::sea_query::SimpleExpr;
 
@@ -122,12 +121,7 @@ impl IngestService {
                 stored_at: missed.stored_at,
             },
         )?;
-        // Routing compares this with when an address was created, by this
-        // host's clock, which may be behind S3's. An address made for another
-        // project just after the mail came must not look older than it, so
-        // one from within the largest difference AWS accepts does not count.
-        let accepted_at = missed.stored_at - chrono::Duration::minutes(SETTLE_MINUTES);
-        self.ingest_mail(&topic_arn, mail, Some(accepted_at), Some(raw))
+        self.ingest_mail(&topic_arn, mail, Some(missed.stored_at), Some(raw))
             .await?;
         Ok(())
     }

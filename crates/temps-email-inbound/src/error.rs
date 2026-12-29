@@ -102,6 +102,21 @@ pub enum InboundError {
     )]
     RecipientUnknown { bucket: String, key: String },
 
+    /// A stored message for an address created at about the same time. S3's
+    /// clock says when the message came, this host's when the address was
+    /// made, so which was first is not known.
+    #[error(
+        "Stored message s3://{bucket}/{key} arrived within {minutes} minutes of the creation of \
+         receiving address {address_id}, so it may have been sent to someone who had the address \
+         before; it is not taken in"
+    )]
+    AddressTooNew {
+        bucket: String,
+        key: String,
+        address_id: i32,
+        minutes: i64,
+    },
+
     #[error("Invalid SES receipt notification: {reason}")]
     InvalidNotification { reason: String },
 
