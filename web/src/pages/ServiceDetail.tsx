@@ -16,7 +16,7 @@ import {
 import { serviceRefreshQueryKeys } from '@/lib/service-refresh-keys'
 import { announceMutationFailure } from '@/lib/mutation-error-toast'
 import { announceKeptVolumes } from '@/lib/kept-volumes'
-import type { ProblemDetails, RemovalWithKeptVolumes } from '@/api/client'
+import type { ProblemDetails } from '@/api/client'
 import { serviceDeletionPlan } from '@/lib/lost-service-deletion'
 import { ROUTE_FAILURE_IGNORE_REFUSAL } from '@/lib/route-query-failures'
 import { formatParameterValue } from '@/components/storage/edit-service-payload'
@@ -32,6 +32,7 @@ import {
   getServicePreviewEnvironmentVariablesMaskedOptions,
   linkServiceToProjectMutation,
   promoteClusterMemberMutation,
+  removeClusterMemberMutation,
   listServiceProjectsOptions,
   startServiceMutation,
   stopServiceMutation,
@@ -585,22 +586,8 @@ export function ServiceDetail() {
   // monitor / current primary / quorum-violating removals — surface the
   // detail message verbatim when that happens.
   const removeMember = useMutation({
-    mutationFn: async (options: { serviceId: number; memberId: number }) => {
-      const response = await fetch(
-        `/api/external-services/${options.serviceId}/members/${options.memberId}`,
-        {
-          method: 'DELETE',
-          credentials: 'include',
-        }
-      )
-      if (!response.ok) {
-        const err = await response.json().catch(() => ({}))
-        throw new Error(err.detail || 'Failed to remove member')
-      }
-      return response.status === 204
-        ? null
-        : ((await response.json()) as RemovalWithKeptVolumes)
-    },
+    ...removeClusterMemberMutation(),
+    meta: { errorTitle: 'Failed to remove cluster member' },
     onSuccess: (removal) => {
       toast.success('Cluster member removed')
       announceKeptVolumes(removal)
@@ -610,10 +597,8 @@ export function ServiceDetail() {
         queryKey: getClusterHealthQueryKey({ path: { id: parseInt(id!) } }),
       })
     },
-    onError: (error: Error) => {
-      toast.error('Failed to remove cluster member', {
-        description: error.message,
-      })
+    onError: (error, _variables, _onMutateResult, context) => {
+      announceMutationFailure(error as unknown as ProblemDetails, context)
     },
   })
 
@@ -2139,8 +2124,7 @@ export function ServiceDetail() {
         onConfirm={() => {
           if (memberToRemove)
             removeMember.mutate({
-              serviceId: parseInt(id!),
-              memberId: memberToRemove.id,
+              path: { id: parseInt(id!), member_id: memberToRemove.id },
             })
         }}
       />
