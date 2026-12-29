@@ -3188,7 +3188,7 @@ dependencies = [
  "ipnet",
  "libc",
  "log",
- "netlink-packet-core 0.9.0",
+ "netlink-packet-core",
  "netlink-packet-generic",
  "netlink-packet-route",
  "netlink-packet-utils",
@@ -7244,18 +7244,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2d6e2daf9a8c2e21302714706860a0e6be02e03d17294ecc66b354ea7d4059dd"
 
 [[package]]
-name = "netlink-packet-core"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed43a416493213560edf1239143c2c03aa61cb9e0dcbeacd5675057a37b69093"
-
-[[package]]
 name = "netlink-packet-generic"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e609a7be61318181c110df304d54ed3f3e129b9569b8ca16e40a9d644f46930c"
 dependencies = [
- "netlink-packet-core 0.9.0",
+ "netlink-packet-core",
  "zerocopy",
 ]
 
@@ -7268,7 +7262,7 @@ dependencies = [
  "bitflags 2.13.2",
  "libc",
  "log",
- "netlink-packet-core 0.9.0",
+ "netlink-packet-core",
  "zerocopy",
 ]
 
@@ -7292,7 +7286,7 @@ dependencies = [
  "bitflags 2.13.2",
  "libc",
  "log",
- "netlink-packet-core 0.9.0",
+ "netlink-packet-core",
  "netlink-packet-generic",
 ]
 
@@ -7306,7 +7300,7 @@ dependencies = [
  "futures-channel",
  "futures-util",
  "log",
- "netlink-packet-core 0.9.0",
+ "netlink-packet-core",
  "netlink-sys",
 ]
 
@@ -10083,7 +10077,7 @@ dependencies = [
  "futures-channel",
  "futures-util",
  "log",
- "netlink-packet-core 0.9.0",
+ "netlink-packet-core",
  "netlink-packet-route",
  "netlink-proto",
  "netlink-sys",
@@ -15203,7 +15197,7 @@ dependencies = [
  "hex",
  "ipnet",
  "libc",
- "netlink-packet-core 1.0.0",
+ "netlink-packet-core",
  "netlink-packet-route",
  "nix 0.32.0",
  "rtnetlink",

@@ -550,7 +550,9 @@ mockall = "0.15"
 mockito = "1.5"
 moka = { version = "0.12", features = ["future"] }
 mongodb = { version = "3.7.0", default-features = false }
-netlink-packet-core = "1.0"
+# Moves to 1.0 together with netlink-packet-route and rtnetlink, whose messages
+# implement its traits.
+netlink-packet-core = "0.9"
 netlink-packet-route = "0.34"
 nix = "0.32"
 num_cpus = "1.16"

@@ -224,11 +224,10 @@ fn accepts(expected: Option<&str>, presented: &str) -> bool {
 }
 
 fn config() -> Arc<client::Config> {
-    Arc::new(client::Config {
-        inactivity_timeout: Some(Duration::from_secs(120)),
-        keepalive_interval: Some(Duration::from_secs(15)),
-        ..Default::default()
-    })
+    let mut config = client::Config::default();
+    config.inactivity_timeout = Some(Duration::from_secs(120));
+    config.keepalive_interval = Some(Duration::from_secs(15));
+    Arc::new(config)
 }
 
 async fn connect(
@@ -1919,12 +1918,11 @@ mod tests {
                 russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[7; 32]),
             );
             let fingerprint = key.public_key().fingerprint(HashAlg::Sha256).to_string();
-            let config = Arc::new(server::Config {
-                keys: vec![key],
-                auth_rejection_time: Duration::ZERO,
-                auth_rejection_time_initial: Some(Duration::ZERO),
-                ..Default::default()
-            });
+            let mut config = server::Config::default();
+            config.keys = vec![key];
+            config.auth_rejection_time = Duration::ZERO;
+            config.auth_rejection_time_initial = Some(Duration::ZERO);
+            let config = Arc::new(config);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let seen = Arc::new(Seen::default());

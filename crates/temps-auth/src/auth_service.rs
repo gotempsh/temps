@@ -5145,7 +5145,8 @@ mod tests {
     }
 
     fn current_totp_code(secret: &str) -> String {
-        let secret_bytes = base32::decode(base32::Alphabet::Rfc4648 { padding: true }, secret)
+        let secret_bytes = base32::RFC4648
+            .decode(secret)
             .expect("test secret should be valid base32");
         // In totp-rs 6.0.0 the constructor is Builder-based and generate_current()
         // returns Token (implements Display), not Result<String, _>.
