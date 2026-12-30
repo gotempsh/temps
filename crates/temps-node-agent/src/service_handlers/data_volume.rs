@@ -5,6 +5,7 @@
 
 use std::time::Duration;
 
+use temps_core::retry::RetryConfig;
 use temps_service_protocol::LeftDataVolume;
 
 use super::absent_removal::container_already_absent;
@@ -12,7 +13,10 @@ use super::absent_removal::container_already_absent;
 /// How long all of it may take: the control plane waits for the answer.
 const LIMIT: Duration = Duration::from_secs(5);
 
-/// How long to wait before Docker is asked again after an error.
+/// How often Docker is asked while it answers with an error.
+const ATTEMPTS: u32 = 2;
+
+/// How long to wait before Docker is asked again.
 const RETRY_AFTER: Duration = Duration::from_millis(250);
 
 /// Whether the data volume of service container `name` is there. Docker is asked
@@ -20,16 +24,14 @@ const RETRY_AFTER: Duration = Duration::from_millis(250);
 /// control plane was building.
 pub(super) async fn look_up(docker: &bollard::Docker, name: &str) -> LeftDataVolume {
     let volume = format!("{name}_data");
-    let inspected = tokio::time::timeout(LIMIT, async {
-        match docker.inspect_volume(&volume).await {
-            Err(error) if !container_already_absent(&error) => {
-                tracing::warn!(%volume, %error, "Could not look up a service's data volume; asking again");
-                tokio::time::sleep(RETRY_AFTER).await;
-                docker.inspect_volume(&volume).await
-            }
-            answered => answered,
-        }
-    })
+    let again = RetryConfig::new(ATTEMPTS).with_base_delay(RETRY_AFTER);
+    let inspected = tokio::time::timeout(
+        LIMIT,
+        again.retry_if(
+            || docker.inspect_volume(&volume),
+            |error| !container_already_absent(error),
+        ),
+    )
     .await;
     match inspected {
         Ok(Ok(_)) => LeftDataVolume::Present,

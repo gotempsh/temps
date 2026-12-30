@@ -28,6 +28,7 @@ use temps_service_protocol::removal::{remove_service_container_only, GONE_CONTAI
 use tracing::{info, warn};
 
 use super::cluster_members::MemberStepError;
+use super::free_names::looked_up;
 use super::member_container::{known, RemovedContainer};
 use crate::externalsvc::ServiceType;
 use crate::services::*;
@@ -411,31 +412,24 @@ impl ExternalServiceManager {
         let Some(docker) = self.docker.get() else {
             return Ok(None);
         };
-        match docker
-            .inspect_container(
-                name,
-                None::<bollard::query_parameters::InspectContainerOptions>,
-            )
-            .await
-        {
-            Ok(container) => {
-                let labels = container
-                    .config
-                    .and_then(|config| config.labels)
-                    .unwrap_or_default();
-                let label = |key: &str| labels.get(key).map(String::as_str);
-                Ok(Some(Found {
-                    id: container.id,
-                    labelled_as_member: Some(
-                        label(TYPE_LABEL) == Some(MEMBER_TYPE) && label(NAME_LABEL) == Some(name),
-                    ),
-                }))
-            }
-            Err(bollard::errors::Error::DockerResponseServerError {
-                status_code: 404, ..
-            }) => Ok(None),
-            Err(error) => Err(unread(error.to_string())),
-        }
+        let asked = docker.inspect_container(
+            name,
+            None::<bollard::query_parameters::InspectContainerOptions>,
+        );
+        let Some(container) = looked_up(asked).await.map_err(unread)? else {
+            return Ok(None);
+        };
+        let labels = container
+            .config
+            .and_then(|config| config.labels)
+            .unwrap_or_default();
+        let label = |key: &str| labels.get(key).map(String::as_str);
+        Ok(Some(Found {
+            id: container.id,
+            labelled_as_member: Some(
+                label(TYPE_LABEL) == Some(MEMBER_TYPE) && label(NAME_LABEL) == Some(name),
+            ),
+        }))
     }
 
     /// Those of `holders` whose container under `name` is on the machine of

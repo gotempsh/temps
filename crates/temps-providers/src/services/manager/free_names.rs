@@ -21,6 +21,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 
 use temps_service_protocol::LeftDataVolume;
 use tracing::warn;
@@ -80,14 +81,23 @@ fn monitor_refused(
     }
 }
 
-fn is_missing(error: &bollard::errors::Error) -> bool {
-    matches!(
-        error,
-        bollard::errors::Error::DockerResponseServerError {
-            status_code: 404,
-            ..
-        }
-    )
+/// What this server's Docker says to the look-up `asked`, or `None` if there is no
+/// such object. `Err` says why that is not known, also when it does not answer in
+/// the time a worker has.
+pub(super) async fn looked_up<T>(
+    asked: impl Future<Output = Result<T, bollard::errors::Error>>,
+) -> Result<Option<T>, String> {
+    match tokio::time::timeout(MEMBER_CONTAINER_REMOVAL_TIMEOUT, asked).await {
+        Ok(Ok(found)) => Ok(Some(found)),
+        Ok(Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 404, ..
+        })) => Ok(None),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err(format!(
+            "Docker did not answer within {}s",
+            MEMBER_CONTAINER_REMOVAL_TIMEOUT.as_secs()
+        )),
+    }
 }
 
 impl ExternalServiceManager {
@@ -144,22 +154,16 @@ impl ExternalServiceManager {
         let Some(docker) = self.docker.get().filter(|_| self.local_workloads_enabled) else {
             return Ok(None);
         };
-        let container = docker
-            .inspect_container(
-                name,
-                None::<bollard::query_parameters::InspectContainerOptions>,
-            )
-            .await;
-        match container {
-            Ok(_) => return Ok(Some(InTheWay::Container)),
-            Err(error) if is_missing(&error) => {}
-            Err(error) => return Err(unread(error.to_string())),
+        let container = docker.inspect_container(
+            name,
+            None::<bollard::query_parameters::InspectContainerOptions>,
+        );
+        if looked_up(container).await.map_err(unread)?.is_some() {
+            return Ok(Some(InTheWay::Container));
         }
-        match docker.inspect_volume(&format!("{name}_data")).await {
-            Ok(_) => Ok(Some(InTheWay::Volume)),
-            Err(error) if is_missing(&error) => Ok(None),
-            Err(error) => Err(unread(error.to_string())),
-        }
+        let volume = format!("{name}_data");
+        let volume = looked_up(docker.inspect_volume(&volume)).await;
+        Ok(volume.map_err(unread)?.map(|_| InTheWay::Volume))
     }
 
     /// Refuse a new cluster `name` whose monitor's name is not free, while its
@@ -236,5 +240,22 @@ impl ExternalServiceManager {
                 return Ok((ordinals, taken));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A daemon that hangs must not hold a creation, a Retry or a restore.
+    #[tokio::test(start_paused = true)]
+    async fn a_docker_that_does_not_answer_is_not_waited_for() {
+        let asked = tokio::time::Instant::now();
+
+        let hangs = std::future::pending::<Result<(), bollard::errors::Error>>();
+        let reason = looked_up(hangs).await.expect_err("there is no answer");
+
+        assert!(reason.contains("did not answer within 30s"), "{reason}");
+        assert_eq!(asked.elapsed(), MEMBER_CONTAINER_REMOVAL_TIMEOUT);
     }
 }
