@@ -8,7 +8,7 @@ use sea_orm::{
     sea_query::{Expr, LockType},
     ActiveModelTrait,
     ActiveValue::Set,
-    ColumnTrait, Condition, DatabaseConnection, EntityTrait, FromQueryResult, Iterable,
+    ColumnTrait, Condition, DatabaseConnection, EntityTrait, FromQueryResult, IdenStatic, Iterable,
     PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
 };
 use sha2::{Digest, Sha256};
@@ -1037,9 +1037,13 @@ impl EmailService {
             return Ok(());
         }
         // Not every captured email can be resent (see `ensure_resendable`).
-        // One that no longer can has no use for files kept earlier.
-        let kept = if ensure_resendable(&email, Utc::now()).is_ok() {
-            attachment_store::keep(&transaction, email_id, attachments).await?
+        // One that no longer can has no use for files kept earlier, and one
+        // past the retention does not get it extended by a resend.
+        let now = Utc::now();
+        let kept = if ensure_resendable(&email, now).is_ok()
+            && !attachment_store::expired(email.created_at, now)
+        {
+            attachment_store::keep(&transaction, email_id, email.created_at, attachments).await?
         } else {
             attachment_store::discard(&transaction, email_id).await?;
             true
@@ -1763,10 +1767,57 @@ impl EmailService {
         Ok(DeliveryClaim::Acquired(attempt_token))
     }
 
+    /// Record what the provider answered. When that fails, the error still
+    /// says what the answer was, as for an email without a project: whoever
+    /// handles it must be able to tell a delivered email from a refused one.
+    async fn finalize_project_email_delivery(
+        &self,
+        email_id: Uuid,
+        attempt_token: chrono::DateTime<Utc>,
+        provider_outcome: ProviderDeliveryOutcome,
+        provider_id: Option<i32>,
+        attempt_count: Option<i32>,
+    ) -> Result<SendEmailResponse, EmailError> {
+        let (outcome, rejection) = match &provider_outcome {
+            ProviderDeliveryOutcome::Accepted(_) => ("sent", None),
+            ProviderDeliveryOutcome::Unknown(_) => ("delivery_unknown", None),
+            ProviderDeliveryOutcome::Rejected(error) => ("captured", Some(error.to_string())),
+        };
+        self.record_project_email_delivery(
+            email_id,
+            attempt_token,
+            provider_outcome,
+            provider_id,
+            attempt_count,
+        )
+        .await
+        .map_err(|error| {
+            error!(
+                email_id = %email_id,
+                outcome,
+                %error,
+                "The provider's answer to a project email could not be recorded"
+            );
+            let reason = error.to_string();
+            match rejection {
+                Some(rejection) => EmailError::DeliveryRejectionNotRecorded {
+                    email_id,
+                    rejection,
+                    reason,
+                },
+                None => EmailError::DeliveryOutcomeNotRecorded {
+                    email_id,
+                    outcome: outcome.to_string(),
+                    reason,
+                },
+            }
+        })
+    }
+
     /// Persist a provider result only when the attempt still owns the lease it
     /// claimed. A newer retry changes the lease before sending, fencing stale
     /// completions out of the state transition.
-    async fn finalize_project_email_delivery(
+    async fn record_project_email_delivery(
         &self,
         email_id: Uuid,
         attempt_token: chrono::DateTime<Utc>,
@@ -1955,24 +2006,50 @@ impl EmailService {
             .ok_or_else(|| EmailError::EmailNotFound(id.to_string()))
     }
 
-    /// An email without its texts, to decide about it before loading them.
+    /// An email without the fields its sender can make large, to decide about
+    /// it before loading them.
     pub(crate) async fn outline(&self, id: Uuid) -> Result<EmailOutline, EmailError> {
-        use emails::Column::{HtmlBody, TextBody, TrackedHtmlBody};
-        let mut query = emails::Entity::find_by_id(id).select_only().columns(
-            emails::Column::iter()
-                .filter(|column| !matches!(column, HtmlBody | TextBody | TrackedHtmlBody)),
-        );
-        for text in [HtmlBody, TextBody, TrackedHtmlBody] {
-            query = query.column_as(Expr::cust("NULL::text"), text);
+        use emails::Column::{
+            BccAddresses, CcAddresses, Headers, HtmlBody, Subject, Tags, TextBody, ToAddresses,
+            TrackedHtmlBody,
+        };
+        // Of the tags only the one `ensure_resendable` looks for is read.
+        let withheld = format!("'[\"{WITHHELD_TAG}\"]'::jsonb");
+        let withheld = format!("CASE WHEN tags @> {withheld} THEN {withheld} END");
+        let left_out = [
+            (HtmlBody, "NULL::text"),
+            (TrackedHtmlBody, "NULL::text"),
+            (TextBody, "NULL::text"),
+            (Subject, "''::text"),
+            (ToAddresses, "'[]'::jsonb"),
+            (CcAddresses, "NULL::jsonb"),
+            (BccAddresses, "NULL::jsonb"),
+            (Headers, "NULL::jsonb"),
+            (Tags, withheld.as_str()),
+        ];
+        let mut query =
+            emails::Entity::find_by_id(id)
+                .select_only()
+                .columns(emails::Column::iter().filter(|column| {
+                    !left_out
+                        .iter()
+                        .any(|(left_out, _)| left_out.as_str() == column.as_str())
+                }));
+        for (column, instead) in left_out {
+            query = query.column_as(Expr::cust(instead), column);
         }
+        // The tracked HTML is made from `html_body` again for every send.
+        let content_bytes = left_out
+            .iter()
+            .filter(|(column, _)| !matches!(column, TrackedHtmlBody))
+            .map(|(column, _)| {
+                let column = column.as_str();
+                format!("COALESCE(octet_length({column}::text), 0)::bigint")
+            })
+            .collect::<Vec<_>>()
+            .join(" + ");
         query
-            .column_as(
-                Expr::cust(
-                    "COALESCE(octet_length(html_body), 0)::bigint \
-                     + COALESCE(octet_length(text_body), 0)::bigint",
-                ),
-                "text_bytes",
-            )
+            .column_as(Expr::cust(content_bytes), "content_bytes")
             .into_model::<EmailOutline>()
             .one(self.db.as_ref())
             .await?
@@ -2166,19 +2243,20 @@ fn stale_resend_cutoff(now: chrono::DateTime<Utc>) -> chrono::DateTime<Utc> {
     now - chrono::Duration::seconds(DELIVERY_LEASE_SECONDS)
 }
 
-/// An email as [`EmailService::outline`] reads it: its texts are `None`.
+/// An email as [`EmailService::outline`] reads it: its texts, subject,
+/// recipients and headers are left empty.
 #[derive(Debug, FromQueryResult)]
 pub(crate) struct EmailOutline {
     #[sea_orm(nested)]
     pub email: emails::Model,
-    /// Size of the texts a resend sends.
-    pub text_bytes: i64,
+    /// Size of what was left out and a resend sends.
+    pub content_bytes: i64,
 }
 
 impl EmailOutline {
     /// Whether sending it again takes one of the places for large content.
     fn is_large(&self) -> bool {
-        self.email.attachments.is_some() || self.text_bytes > SMALL_SEND_BYTES as i64
+        self.email.attachments.is_some() || self.content_bytes > SMALL_SEND_BYTES as i64
     }
 }
 
@@ -4194,6 +4272,135 @@ mod tests {
         assert_eq!(kept_files(&db, email_id).await, 0);
     }
 
+    /// The hourly sweep deletes the files while a resend holds them in
+    /// memory; the resend is captured again and writes them back.
+    #[tokio::test]
+    async fn a_resend_that_overlaps_the_sweep_does_not_extend_the_retention() {
+        use temps_entities::email_attachment_contents;
+        let Some((db, email_service, _provider_service, _domain_service)) = setup_test_env().await
+        else {
+            return;
+        };
+        let files = [EmailAttachment::new(1, "a.txt", "text/plain", None, "one".into()).unwrap()];
+        for (age_days, kept) in [(attachment_store::KEPT_DAYS - 1, 1), (8, 0)] {
+            let email_id = insert_email(&db.db, "captured", None).await;
+            let recorded_at = fence_token(Utc::now() - chrono::Duration::days(age_days));
+            emails::Entity::update_many()
+                .col_expr(emails::Column::CreatedAt, Expr::value(recorded_at))
+                .filter(emails::Column::Id.eq(email_id))
+                .exec(db.db.as_ref())
+                .await
+                .expect("age the email");
+
+            // Nothing is kept any more by the time the resend settles.
+            email_service
+                .settle_attachments(email_id, "captured", &files)
+                .await;
+
+            let rows = email_attachment_contents::Entity::find()
+                .filter(email_attachment_contents::Column::EmailId.eq(email_id))
+                .all(db.db.as_ref())
+                .await
+                .expect("kept files");
+            assert_eq!(rows.len(), kept, "email of {age_days} days");
+            for row in rows {
+                assert_eq!(row.created_at, recorded_at, "the retention started again");
+            }
+        }
+    }
+
+    /// The provider answered about a project email and the answer cannot be
+    /// saved. Its files go if it may have been delivered, and stay if not.
+    #[tokio::test]
+    async fn a_project_delivery_that_could_not_be_recorded_still_settles_the_files() {
+        let Some((db, email_service, _provider_service, _domain_service)) = setup_test_env().await
+        else {
+            return;
+        };
+        let project_id = insert_test_project(&db, "email-unrecorded").await;
+        db.db
+            .execute_unprepared(
+                "CREATE FUNCTION refuse_outcome() RETURNS trigger LANGUAGE plpgsql AS \
+                 $$ BEGIN RAISE EXCEPTION 'disk full'; END $$; \
+                 CREATE TRIGGER refuse_outcome BEFORE UPDATE ON emails FOR EACH ROW \
+                 WHEN (OLD.status = 'sending') EXECUTE FUNCTION refuse_outcome();",
+            )
+            .await
+            .expect("trigger");
+        let files = [EmailAttachment::new(1, "a.txt", "text/plain", None, "one".into()).unwrap()];
+        let accepted = ProviderDeliveryOutcome::Accepted(crate::providers::SendEmailResponse {
+            message_id: "provider-message-1".to_string(),
+        });
+        let unknown = ProviderDeliveryOutcome::Unknown("provider timed out".to_string());
+        let rejected = ProviderDeliveryOutcome::Rejected(EmailError::SendFailed {
+            provider: "mock".to_string(),
+            retryable: false,
+            message: "mailbox unavailable".to_string(),
+        });
+
+        for (answer, delivered) in [
+            (accepted, Some("sent")),
+            (unknown, Some("delivery_unknown")),
+            (rejected, None),
+        ] {
+            let email_id = insert_email(&db.db, "captured", None).await;
+            emails::Entity::update_many()
+                .col_expr(emails::Column::ProjectId, Expr::value(project_id))
+                .filter(emails::Column::Id.eq(email_id))
+                .exec(db.db.as_ref())
+                .await
+                .expect("project");
+            email_idempotency_keys::ActiveModel {
+                project_id: Set(project_id),
+                idempotency_key: Set(email_id.to_string()),
+                payload_hash: Set("fixture-payload-hash".to_string()),
+                email_id: Set(email_id),
+                lease_expires_at: Set(Utc::now() - chrono::Duration::seconds(1)),
+                ..Default::default()
+            }
+            .insert(db.db.as_ref())
+            .await
+            .expect("claim");
+            email_service
+                .settle_attachments(email_id, "captured", &files)
+                .await;
+            assert_eq!(kept_files(&db, email_id).await, 1);
+            let DeliveryClaim::Acquired(token) = email_service
+                .claim_project_email_delivery(email_id)
+                .await
+                .expect("claim the delivery")
+            else {
+                panic!("a captured email must be claimable");
+            };
+
+            let result = email_service
+                .finalize_project_email_delivery(email_id, token, answer, None, Some(1))
+                .await;
+
+            let outcome = outcome_for_files(&result);
+            assert_eq!(outcome, delivered.map(|status| (email_id, status)));
+            match delivered {
+                Some(status) => {
+                    email_service
+                        .settle_attachments(email_id, status, &files)
+                        .await;
+                    assert_eq!(kept_files(&db, email_id).await, 0, "{status}");
+                }
+                None => {
+                    assert!(
+                        matches!(
+                            &result,
+                            Err(EmailError::DeliveryRejectionNotRecorded { rejection, .. })
+                                if rejection.contains("mailbox unavailable")
+                        ),
+                        "{result:?}"
+                    );
+                    assert_eq!(kept_files(&db, email_id).await, 1);
+                }
+            }
+        }
+    }
+
     #[test]
     fn files_are_dropped_after_a_delivery_that_could_not_be_recorded() {
         let email_id = Uuid::new_v4();
@@ -4222,11 +4429,18 @@ mod tests {
             return;
         };
         let email_id = insert_email(&db.db, "captured", None).await;
-        let half = "x".repeat(SMALL_SEND_BYTES as usize / 2);
+        // Leaves some room for the subject and the recipients, which count too.
+        let half = "x".repeat(SMALL_SEND_BYTES as usize / 2 - 512);
+        let more = "y".repeat(1024);
         for (html, text, files, large) in [
             (None, None, None, false),
             (Some(half.clone()), Some(half.clone()), None, false),
-            (Some(half.clone()), Some(format!("{half}y")), None, true),
+            (
+                Some(half.clone()),
+                Some(format!("{half}{more}")),
+                None,
+                true,
+            ),
             (None, None, Some(serde_json::json!([])), true),
         ] {
             emails::Entity::update_many()
@@ -4237,18 +4451,81 @@ mod tests {
                 .exec(db.db.as_ref())
                 .await
                 .expect("content");
-            let mut email = email_service.get(email_id).await.expect("email");
+            let email = email_service.get(email_id).await.expect("email");
             let outline = email_service.outline(email_id).await.expect("outline");
             assert_eq!(outline.is_large(), large);
-            // Everything but the texts.
-            email.html_body = None;
-            email.text_body = None;
-            assert_eq!(outline.email, email);
+            assert_eq!(outline.email, without_content(email));
         }
         assert!(matches!(
             email_service.outline(Uuid::new_v4()).await,
             Err(EmailError::EmailNotFound(_))
         ));
+    }
+
+    /// What [`EmailService::outline`] reads of `email`.
+    fn without_content(email: emails::Model) -> emails::Model {
+        emails::Model {
+            to_addresses: serde_json::json!([]),
+            cc_addresses: None,
+            bcc_addresses: None,
+            subject: String::new(),
+            html_body: None,
+            tracked_html_body: None,
+            text_body: None,
+            headers: None,
+            tags: None,
+            ..email
+        }
+    }
+
+    /// Any field a sender fills in can be as long as the request allows, not
+    /// only the texts.
+    #[tokio::test]
+    async fn a_resend_with_another_large_field_takes_a_place_too() {
+        let Some((db, email_service, _provider_service, _domain_service)) = setup_test_env().await
+        else {
+            return;
+        };
+        let long = "x".repeat(SMALL_SEND_BYTES as usize + 1);
+        for (column, value) in [
+            (emails::Column::Subject, Expr::value(long.clone())),
+            (
+                emails::Column::Headers,
+                Expr::value(serde_json::json!({ "X-Temps-Note": long })),
+            ),
+            (emails::Column::Tags, Expr::value(serde_json::json!([long]))),
+            (
+                emails::Column::ToAddresses,
+                Expr::value(serde_json::json!([format!("{long} <a@example.com>")])),
+            ),
+        ] {
+            let email_id = insert_email(&db.db, "captured", None).await;
+            emails::Entity::update_many()
+                .col_expr(column, value)
+                .filter(emails::Column::Id.eq(email_id))
+                .exec(db.db.as_ref())
+                .await
+                .expect("content");
+            let email = email_service.get(email_id).await.expect("email");
+            let outline = email_service.outline(email_id).await.expect("outline");
+            assert!(outline.is_large(), "{column:?} is not counted");
+            assert_eq!(outline.email, without_content(email), "{column:?} is read");
+        }
+
+        // The one tag that decides whether an email can be resent is kept.
+        let withheld = insert_email(&db.db, "captured", None).await;
+        emails::Entity::update_many()
+            .col_expr(
+                emails::Column::Tags,
+                Expr::value(serde_json::json!(["other", WITHHELD_TAG])),
+            )
+            .filter(emails::Column::Id.eq(withheld))
+            .exec(db.db.as_ref())
+            .await
+            .expect("tags");
+        let outline = email_service.outline(withheld).await.expect("outline");
+        assert_eq!(outline.email.tags, Some(serde_json::json!([WITHHELD_TAG])));
+        assert!(ensure_resendable(&outline.email, Utc::now()).is_err());
     }
 
     #[tokio::test]
@@ -4277,9 +4554,11 @@ mod tests {
         let suppressed = insert_email(&db.db, "captured", Some(SUPPRESSED_RECIPIENTS_ERROR)).await;
         for email_id in [delivered, captured, suppressed] {
             let transaction = db.db.begin().await.expect("transaction");
-            assert!(attachment_store::keep(&transaction, email_id, &files)
-                .await
-                .expect("keep"));
+            assert!(
+                attachment_store::keep(&transaction, email_id, Utc::now(), &files)
+                    .await
+                    .expect("keep")
+            );
             transaction.commit().await.expect("commit");
         }
         assert_eq!(

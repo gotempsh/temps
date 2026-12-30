@@ -1450,7 +1450,7 @@ fn outline_row(
             let value = model.get(column).into_value().expect("set");
             (sea_orm::IdenStatic::as_str(&column).to_string(), value)
         })
-        .chain([("text_bytes".to_string(), 1i64.into())])
+        .chain([("content_bytes".to_string(), 1i64.into())])
         .collect()
 }
 

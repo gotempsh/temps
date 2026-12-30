@@ -15,6 +15,7 @@ use sea_orm::{
     Statement,
 };
 use serde::{Deserialize, Serialize};
+use temps_core::DBDateTime;
 use temps_entities::{email_attachment_contents, emails};
 use uuid::Uuid;
 
@@ -73,24 +74,41 @@ pub fn described(email: &emails::Model) -> Result<Vec<StoredAttachment>, serde_j
     }
 }
 
+/// Whether the files of an email recorded at `recorded_at` are past their
+/// retention. It counts from the email's first send, not from its latest
+/// attempt, so resending an email never extends it.
+pub fn expired(recorded_at: DBDateTime, now: DBDateTime) -> bool {
+    recorded_at < now - chrono::Duration::days(KEPT_DAYS)
+}
+
 /// Keep the content of a captured email's files. `Ok(false)` when too much
 /// is kept already and nothing was written. Content that is already kept
-/// stays as it is, with its original age.
+/// stays as it is, and content written again, because the sweep took it
+/// during a resend, is as old as the email (`recorded_at`).
 ///
 /// Other emails wait to be counted until `transaction` ends, so commit it
 /// right after.
 pub async fn keep(
     transaction: &DatabaseTransaction,
     email_id: Uuid,
+    recorded_at: DBDateTime,
     attachments: &[EmailAttachment],
 ) -> Result<bool, DbErr> {
-    keep_within(MAX_KEPT_BYTES, transaction, email_id, attachments).await
+    keep_within(
+        MAX_KEPT_BYTES,
+        transaction,
+        email_id,
+        recorded_at,
+        attachments,
+    )
+    .await
 }
 
 async fn keep_within(
     max_kept_bytes: i64,
     transaction: &DatabaseTransaction,
     email_id: Uuid,
+    recorded_at: DBDateTime,
     attachments: &[EmailAttachment],
 ) -> Result<bool, DbErr> {
     transaction
@@ -122,7 +140,7 @@ async fn keep_within(
             email_id: Set(email_id),
             position: Set(position as i32),
             content: Set(file.content().to_vec()),
-            ..Default::default()
+            created_at: Set(recorded_at),
         }
     });
     // One statement, so either every file is kept or none is.
@@ -236,7 +254,13 @@ mod tests {
         for (kept, fits) in [(MAX_KEPT_BYTES - 3, true), (MAX_KEPT_BYTES - 2, false)] {
             let db = keeping(kept);
             let transaction = db.begin().await.unwrap();
-            let result = keep(&transaction, Uuid::new_v4(), std::slice::from_ref(&file)).await;
+            let result = keep(
+                &transaction,
+                Uuid::new_v4(),
+                chrono::Utc::now(),
+                std::slice::from_ref(&file),
+            )
+            .await;
             assert_eq!(result.unwrap(), fits);
             transaction.commit().await.unwrap();
             let statements: Vec<String> = db
@@ -293,14 +317,17 @@ mod tests {
             .unwrap();
 
         let first = db.db.begin().await.unwrap();
-        assert!(keep_within(5, &first, ids[0], std::slice::from_ref(&file))
-            .await
-            .unwrap());
+        let now = chrono::Utc::now();
+        assert!(
+            keep_within(5, &first, ids[0], now, std::slice::from_ref(&file))
+                .await
+                .unwrap()
+        );
         let mut second = tokio::spawn({
             let db = db.db.clone();
             async move {
                 let second = db.begin().await?;
-                let kept = keep_within(5, &second, ids[1], &[file]).await?;
+                let kept = keep_within(5, &second, ids[1], now, &[file]).await?;
                 second.commit().await?;
                 Ok::<_, DbErr>(kept)
             }
