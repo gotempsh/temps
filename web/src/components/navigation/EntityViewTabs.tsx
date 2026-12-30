@@ -1,16 +1,16 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { Plus } from 'lucide-react'
 import { Link } from 'react-router'
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuLabel,
-  DropdownMenuTrigger,
+  DropdownMenuSeparator,
 } from '@/components/ui/dropdown-menu'
-import { PageTabStrip, type PageTab } from './PageTabStrip'
+import { AreaOffItems } from '@/components/console-areas/AreaOffItems'
+import { AddTabTrigger, PageTabStrip, type PageTab } from './PageTabStrip'
 
 /** One view of an entity: its deployments, its logs, its settings. */
 export interface EntityView extends PageTab {
@@ -21,6 +21,11 @@ export interface EntityView extends PageTab {
   inUse: boolean
   /** What is missing, said beside the view under "Add". */
   missing?: string
+  /**
+   * The area the view belongs to, when the reader switched it off
+   * (`lib/console-areas`). It is then under "Add" whatever it holds.
+   */
+  areaOff?: string
 }
 
 /** The views that hold nothing yet, as the entries of an "Add" menu. */
@@ -31,12 +36,16 @@ export function UnusedViewItems({
   views: EntityView[]
   onNavigate?: () => void
 }) {
+  const notSetUp = views.filter((view) => !view.areaOff)
+  const switchedOff = views.filter((view) => view.areaOff)
   return (
     <>
-      <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">
-        Not set up yet
-      </DropdownMenuLabel>
-      {views.map((view) => (
+      {notSetUp.length > 0 && (
+        <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">
+          Not set up yet
+        </DropdownMenuLabel>
+      )}
+      {notSetUp.map((view) => (
         <DropdownMenuItem key={view.key} asChild>
           <Link
             to={view.to}
@@ -55,6 +64,20 @@ export function UnusedViewItems({
           </Link>
         </DropdownMenuItem>
       ))}
+      {notSetUp.length > 0 && switchedOff.length > 0 && (
+        <DropdownMenuSeparator />
+      )}
+      {switchedOff.length > 0 && (
+        <AreaOffItems
+          onNavigate={onNavigate}
+          entries={switchedOff.map((view) => ({
+            areaId: view.areaOff ?? view.key,
+            title: view.title,
+            icon: view.icon,
+            to: view.to,
+          }))}
+        />
+      )}
     </>
   )
 }
@@ -64,7 +87,8 @@ export function UnusedViewItems({
  * (deployments, logs, errors), then the data it has. A view with several
  * pages opens a menu of them. A view that holds nothing yet is not a tab;
  * it is listed under "Add", so what is not set up stays one click away
- * without a tab that opens on an empty page.
+ * without a tab that opens on an empty page. So is a view of an area the
+ * reader switched off.
  */
 export function EntityViewTabs({
   label,
@@ -79,7 +103,8 @@ export function EntityViewTabs({
   showAll?: boolean
   className?: string
 }) {
-  const listed = (view: EntityView) => showAll || view.inUse || view.active
+  const listed = (view: EntityView) =>
+    showAll || view.active || (view.inUse && !view.areaOff)
   const unused = views.filter((view) => !listed(view))
   return (
     <PageTabStrip
@@ -89,10 +114,7 @@ export function EntityViewTabs({
       trailing={
         unused.length > 0 && (
           <DropdownMenu>
-            <DropdownMenuTrigger className="inline-flex min-h-10 shrink-0 items-center gap-1.5 whitespace-nowrap border-b-2 border-transparent py-3 text-sm font-medium hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-[state=open]:text-foreground">
-              <Plus className="size-4" aria-hidden="true" />
-              Add
-            </DropdownMenuTrigger>
+            <AddTabTrigger />
             <DropdownMenuContent align="start" className="w-72">
               <UnusedViewItems views={unused} />
             </DropdownMenuContent>

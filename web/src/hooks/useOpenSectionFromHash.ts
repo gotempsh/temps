@@ -25,7 +25,7 @@ const HIGHLIGHT_CLASSES = [
 /**
  * Brings the element with this DOM id into view and briefly highlights it, so
  * someone who followed a link sees which setting it meant. Opens it first if
- * it is a native disclosure.
+ * it is a native disclosure, and every folded group it is inside.
  */
 export function openSettingsSection(id: string): boolean {
   const element = document.getElementById(id)
@@ -40,6 +40,13 @@ export function openSettingsSection(id: string): boolean {
  */
 function reveal(element: HTMLElement) {
   if (element instanceof HTMLDetailsElement) element.open = true
+  // A setting inside a folded group ("Advanced") is shown by opening it.
+  for (
+    let fold = element.parentElement?.closest('details');
+    fold;
+    fold = fold.parentElement?.closest('details')
+  )
+    fold.open = true
   scrollElementToTop(element)
   highlight(element)
 }
