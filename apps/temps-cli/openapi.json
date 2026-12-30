@@ -228551,6 +228551,9 @@
           },
           "429": {
             "description": "Rate limited"
+          },
+          "503": {
+            "description": "The server has just started and has not loaded its status pages yet; retry"
           }
         },
         "summary": "Public status page (HTML)",
@@ -228592,6 +228595,9 @@
           },
           "404": {
             "description": "Unknown page or malformed link"
+          },
+          "503": {
+            "description": "The server has just started and has not loaded its status pages yet; retry"
           }
         },
         "summary": "Confirmation link: asks for a click",
@@ -228634,6 +228640,9 @@
           },
           "429": {
             "description": "Rate limited"
+          },
+          "503": {
+            "description": "The server has just started and has not loaded its status pages yet; retry"
           }
         },
         "summary": "Confirm a subscription",
@@ -228670,6 +228679,9 @@
           },
           "429": {
             "description": "Rate limited"
+          },
+          "503": {
+            "description": "The server has just started and has not loaded its status pages yet; retry"
           }
         },
         "summary": "Public status page (Atom feed)",
@@ -228728,7 +228740,7 @@
             "content": {
               "text/html": {}
             },
-            "description": "The page cannot take more subscriptions"
+            "description": "The page cannot take more subscriptions, or the status pages are not loaded yet; retry"
           }
         },
         "summary": "Subscribe to a status page by email",
@@ -228771,6 +228783,9 @@
           },
           "429": {
             "description": "Rate limited"
+          },
+          "503": {
+            "description": "The server has just started and has not loaded its status pages yet; retry"
           }
         },
         "summary": "Public status page (JSON)",
@@ -228824,7 +228839,7 @@
             "content": {
               "text/html": {}
             },
-            "description": "Too many unlocks at once; retry"
+            "description": "Too many unlocks at once, or the status pages are not loaded yet; retry"
           }
         },
         "summary": "Unlock a password-protected status page",
@@ -228866,6 +228881,9 @@
           },
           "404": {
             "description": "Unknown page or malformed link"
+          },
+          "503": {
+            "description": "The server has just started and has not loaded its status pages yet; retry"
           }
         },
         "summary": "Unsubscribe link: asks for a click",
@@ -228908,6 +228926,9 @@
           },
           "429": {
             "description": "Rate limited"
+          },
+          "503": {
+            "description": "The server has just started and has not loaded its status pages yet; retry"
           }
         },
         "summary": "Unsubscribe",
