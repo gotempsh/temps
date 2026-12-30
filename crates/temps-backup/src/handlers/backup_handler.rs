@@ -236,6 +236,7 @@ impl From<BackupError> for Problem {
                 ref service_name,
                 ref container,
                 ref reason,
+                ..
             } => {
                 warn!(
                     service = %service_name,
@@ -4232,6 +4233,7 @@ mod tests {
             service_name: "orders-db".to_string(),
             container: "temps-postgres-orders-db-internal".to_string(),
             reason: "No such container: temps-postgres-orders-db-internal".to_string(),
+            deleted_objects: 0,
         });
 
         assert_eq!(problem.status_code, StatusCode::SERVICE_UNAVAILABLE);

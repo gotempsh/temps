@@ -102,6 +102,42 @@ pub(super) fn validated_snapshot_prefix(
     Ok(build_s3_key(configured_root, &relative_prefix))
 }
 
+/// The error of a deletion whose service still exists but whose container could
+/// not run WAL-G. With `deleted_objects` the backup itself was gone by then, so
+/// it is a partial deletion; without, the caller only has to retry.
+fn busy_service_error(
+    backup_id: &str,
+    service_name: String,
+    container: String,
+    reason: String,
+    deleted_objects: u64,
+) -> BackupError {
+    if deleted_objects == 0 {
+        return BackupError::ServiceContainerUnavailable {
+            service_name,
+            container,
+            reason,
+            deleted_objects,
+        };
+    }
+    error!(
+        backup_id = %backup_id,
+        service = %service_name,
+        container = %container,
+        reason = %reason,
+        "the service's container failed after the backup was deleted"
+    );
+    BackupError::PartialDeletion {
+        backup_id: backup_id.to_string(),
+        deleted_objects,
+        reason: format!(
+            "the backup itself is gone, but the container of service '{service_name}' failed \
+             before the rest was cleaned up. Delete the backup again to finish; the server log \
+             has the details"
+        ),
+    }
+}
+
 /// Whether a WAL-G deletion whose service container could not run the
 /// command can continue through the container-less orphan helper instead.
 ///
@@ -395,6 +431,7 @@ impl BackupService {
                     service_name: busy_service,
                     container: busy_container,
                     reason,
+                    deleted_objects: gone,
                 }) => {
                     let service_exists =
                         temps_entities::external_services::Entity::find_by_id(service_id)
@@ -402,11 +439,13 @@ impl BackupService {
                             .await?
                             .is_some();
                     if !orphan_cleanup_replaces_missing_container(service_exists, deletion_engine) {
-                        return Err(BackupError::ServiceContainerUnavailable {
-                            service_name: busy_service,
-                            container: busy_container,
+                        return Err(busy_service_error(
+                            &backup.backup_id,
+                            busy_service,
+                            busy_container,
                             reason,
-                        });
+                            gone,
+                        ));
                     }
                     warn!(
                         backup_id = %backup.backup_id,
@@ -722,6 +761,39 @@ mod tests {
             assert!(!orphan_cleanup_replaces_missing_container(false, engine));
             assert!(!orphan_cleanup_replaces_missing_container(true, engine));
         }
+    }
+
+    /// A service that stays and fails after its backup was deleted leaves a
+    /// partial deletion, not a backup that is still there.
+    #[test]
+    fn a_busy_service_reports_what_was_already_deleted() {
+        let failed = |deleted| {
+            busy_service_error(
+                "backup-7",
+                "orders-db".to_string(),
+                "internal-container".to_string(),
+                "connect /internal/docker.sock".to_string(),
+                deleted,
+            )
+        };
+        assert!(matches!(
+            failed(0),
+            BackupError::ServiceContainerUnavailable { .. }
+        ));
+        let partial = failed(1);
+        let message = partial.to_string();
+        assert!(
+            matches!(
+                partial,
+                BackupError::PartialDeletion {
+                    deleted_objects: 1,
+                    ..
+                }
+            ),
+            "{message}"
+        );
+        assert!(message.contains("orders-db"), "{message}");
+        assert!(!message.contains("internal"), "{message}");
     }
 
     #[test]

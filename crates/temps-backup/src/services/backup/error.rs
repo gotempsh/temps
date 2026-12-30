@@ -182,6 +182,9 @@ pub enum BackupError {
         service_name: String,
         container: String,
         reason: String,
+        /// 1 when a deletion had already removed the backup itself and only the
+        /// clean-up after it could not run; 0 otherwise.
+        deleted_objects: u64,
     },
 
     /// The repository of a WAL-G backup could not be listed, so nothing was

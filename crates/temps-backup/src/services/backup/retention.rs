@@ -726,6 +726,7 @@ mod tests {
                     service_name: "orders-db".to_string(),
                     container: "internal-container".to_string(),
                     reason: runtime,
+                    deleted_objects: 0,
                 },
                 "Managed service 'orders-db'",
             ),

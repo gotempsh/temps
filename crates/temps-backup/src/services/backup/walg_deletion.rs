@@ -476,7 +476,7 @@ impl WalgRunner<'_> {
     ) -> BackupError {
         match self {
             Self::Service(container) => {
-                service_container_unavailable(service_name, container, error)
+                service_container_unavailable(service_name, container, 0, error)
             }
             Self::Helper { .. } => {
                 helper_unavailable(backup_id, "WAL-G could not be started in it", error)
@@ -497,9 +497,11 @@ impl WalgRunner<'_> {
         error: impl std::fmt::Display,
     ) -> BackupError {
         match self {
-            // Says nothing about the backup, and the caller goes on with the
-            // helper when the service is gone.
-            Self::Service(_) => self.unavailable(service_name, backup_id, error),
+            // The caller goes on with the helper when the service is gone, and
+            // reports a partial deletion when it is not.
+            Self::Service(container) => {
+                service_container_unavailable(service_name, container, deleted_objects, error)
+            }
             Self::Helper { .. } => {
                 error!(
                     backup_id = %backup_id,
@@ -657,18 +659,32 @@ async fn helper_image_id(
     })
 }
 
+/// WAL-G was told to delete, and the repository could not be read afterwards to
+/// see whether the backup is gone.
+fn unverified_deletion(backup_id: &str, last_delete_detail: &str, reason: &str) -> BackupError {
+    BackupError::PartialDeletion {
+        backup_id: backup_id.to_string(),
+        deleted_objects: 0,
+        reason: format!(
+            "wal-g repository verification failed after {last_delete_detail}: {reason}"
+        ),
+    }
+}
+
 /// A WAL-G command could not be run in `container` at all (as opposed to
 /// running and failing): the container is missing, stopped or restarting,
 /// typically because its service is being stopped or deleted right now.
 fn service_container_unavailable(
     service_name: &str,
     container: &str,
+    deleted_objects: u64,
     error: impl std::fmt::Display,
 ) -> BackupError {
     BackupError::ServiceContainerUnavailable {
         service_name: service_name.to_string(),
         container: container.to_string(),
         reason: error.to_string(),
+        deleted_objects,
     }
 }
 
@@ -1022,13 +1038,15 @@ impl BackupService {
                             unavailable_after_delete(0, "checking what is left of it", error)
                         }
                     })?;
-                let unchanged = match &recheck {
-                    Ok(repository) => {
-                        stream_walg_target_name(repository, target_user_data, engine)?
-                            .is_some_and(|listed| listed == name)
+                let recheck = recheck.map_err(|reason| {
+                    if attempt == 1 {
+                        runner.storage_unreadable(service_name, &backup.backup_id, source, reason)
+                    } else {
+                        unverified_deletion(&backup.backup_id, &last_delete_detail, &reason)
                     }
-                    Err(_) => false,
-                };
+                })?;
+                let unchanged = stream_walg_target_name(&recheck, target_user_data, engine)?
+                    .is_some_and(|listed| listed == name);
                 if !unchanged {
                     return Err(BackupError::Validation(format!("Backup {} WAL-G stream inventory changed before deletion; retry with a fresh inventory", backup.backup_id)));
                 }
@@ -1067,12 +1085,8 @@ impl BackupService {
             repository = list_walg_repository(&docker, container, &env, &cancellation)
                 .await
                 .map_err(|error| unavailable_after_delete(0, "checking what is left of it", error))?
-                .map_err(|reason| BackupError::PartialDeletion {
-                    backup_id: backup.backup_id.clone(),
-                    deleted_objects: 0,
-                    reason: format!(
-                        "wal-g repository verification failed after {last_delete_detail}: {reason}"
-                    ),
+                .map_err(|reason| {
+                    unverified_deletion(&backup.backup_id, &last_delete_detail, &reason)
                 })?;
             identity_remains = if engine.deletes_by_user_data() {
                 json_contains_backup_identity(&repository, &backup.backup_id)
@@ -1312,9 +1326,15 @@ mod tests {
         assert!(!message.contains("temps-walg-cleanup-7"), "{message}");
 
         let service = WalgRunner::Service("temps-postgres-orders-db");
-        let busy = service.unavailable_after_delete("orders-db", "backup-7", 0, "deleting it", "x");
+        let busy = service.unavailable_after_delete("orders-db", "backup-7", 1, "cleaning up", "x");
         assert!(
-            matches!(busy, BackupError::ServiceContainerUnavailable { .. }),
+            matches!(
+                busy,
+                BackupError::ServiceContainerUnavailable {
+                    deleted_objects: 1,
+                    ..
+                }
+            ),
             "{busy:?}"
         );
     }
