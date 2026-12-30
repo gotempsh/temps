@@ -1102,7 +1102,44 @@ ON CONFLICT(environment_id,revision_id,bucket_at) DO UPDATE SET
  excluded_seconds=runtime_health_buckets.excluded_seconds+EXCLUDED.excluded_seconds
 "#;
 
+/// Locks an environment before its health state, in the order a promotion
+/// takes the two: it updates `environments`, whose trigger updates
+/// `runtime_health_environments`. A coverage bucket references the
+/// environment, so storing one locks that row in any case. Left to the foreign
+/// key, that lock would come after the health state's, and a promotion holding
+/// the environment and this transaction would each wait for the other.
+///
+/// It is the lock the foreign key takes. Changes to other columns of the
+/// environment do not wait for it.
+async fn lock_environment_first<C: ConnectionTrait>(
+    connection: &C,
+    environment_id: i32,
+) -> Result<(), RuntimeHealthError> {
+    connection
+        .query_one(sql(
+            "SELECT id FROM environments WHERE id=$1 FOR KEY SHARE",
+            vec![environment_id.into()],
+        ))
+        .await
+        .map_err(|e| db_error("lock environment before its runtime health", e))?;
+    Ok(())
+}
+
 impl RuntimeHealthService {
+    /// Account for one environment as the coordinator, taking its lease first,
+    /// for tests outside this module.
+    #[cfg(test)]
+    pub(crate) async fn account_environment_as_leader(
+        &self,
+        environment_id: i32,
+    ) -> Result<(), RuntimeHealthError> {
+        let (term, _) = self
+            .take_due(Vec::new(), 0)
+            .await?
+            .ok_or(RuntimeHealthError::StaleReport)?;
+        self.account_environment(environment_id, term).await
+    }
+
     async fn account_environment(
         &self,
         environment_id: i32,
@@ -1113,6 +1150,9 @@ impl RuntimeHealthService {
             .begin()
             .await
             .map_err(|e| db_error("begin uptime accounting", e))?;
+        // Before the coordinator's lease as well, so waiting for a promotion
+        // does not keep the lease from being renewed.
+        lock_environment_first(&transaction, environment_id).await?;
         let leader = transaction.query_one(sql("SELECT term FROM runtime_health_coordinator WHERE owner=$1 AND term=$2 AND expires_at>clock_timestamp() FOR SHARE",vec![self.coordinator.into(),term.into()])).await.map_err(|e| db_error("fence uptime accounting", e))?;
         if leader.is_none() {
             return Ok(());
@@ -1455,6 +1495,7 @@ ORDER BY b
             .begin()
             .await
             .map_err(|e| db_error("begin runtime policy update", e))?;
+        lock_environment_first(&transaction, environment_id).await?;
         transaction.execute(sql("INSERT INTO runtime_health_environments(environment_id) VALUES($1) ON CONFLICT(environment_id) DO NOTHING",vec![environment_id.into()])).await.map_err(|e| db_error("initialize runtime policy",e))?;
         let accounting=Accounting::find_by_statement(sql("SELECT h.*,clock_timestamp() AS now,(SELECT MIN(a.observed_at) FROM runtime_health_assignments a WHERE a.revision_id=h.revision_id AND a.observed_at>h.accounted_at) AS new_observation_at FROM runtime_health_environments h WHERE h.environment_id=$1 FOR UPDATE OF h",vec![environment_id.into()])).one(&transaction).await.map_err(|e| db_error("lock runtime policy",e))?.ok_or(RuntimeHealthError::NotFound { project_id,environment_id })?;
         persist_coverage(

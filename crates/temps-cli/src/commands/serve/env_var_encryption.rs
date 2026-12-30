@@ -18,41 +18,83 @@ const NAME: &str = "environment variable encryption";
 
 /// Encrypts the environment variables saved before values were encrypted, in
 /// the background: the server neither waits for it nor fails with it.
-///
-/// Sequenced like the access data model backfill: a successor does not write
-/// before it is released, and a handover or a plain shutdown waits for the row
-/// under way instead of dropping it. A database that is away is retried; a key
-/// that does not open the stored values is not, since only a restart with
-/// another key can change that.
 pub(super) fn encrypt_plain_text_env_vars(
     gates: &HandoffGates,
     db: Arc<sea_orm::DatabaseConnection>,
     encryption_service: Arc<EncryptionService>,
 ) -> impl Future<Output = ()> + Send + 'static {
-    let stop = gates.stop.clone();
-    let drain = gates.drain.clone();
-    let backfill =
-        EnvVarEncryptionBackfill::new(db.clone(), encryption_service, startup_audit_logger(db));
-    self_update::handoff::gated(gates, NAME, async move {
-        let _drain_hold = drain.hold(NAME);
-        let stopping = || stop.is_fired() || drain.is_fired();
-        let mut retry_delay = POST_MIGRATION_INDEX_INITIAL_RETRY;
-        loop {
-            match backfill.run_until(&stopping).await {
-                Ok(_) => return,
+    let backfill = Arc::new(EnvVarEncryptionBackfill::new(
+        db.clone(),
+        encryption_service,
+        startup_audit_logger(db),
+    ));
+    encrypt_plain_text(gates, NAME, move |stopping| {
+        let backfill = backfill.clone();
+        async move {
+            match backfill.run_until(&*stopping).await {
+                Ok(_) => Ok(()),
                 Err(error @ EnvVarEncryptionBackfillError::KeyNotRecorded) => {
-                    tracing::error!(task = NAME, "{error}");
-                    return;
+                    Err(NotEncrypted::UntilRestart(error.to_string()))
                 }
                 Err(error @ EnvVarEncryptionBackfillError::Database { .. }) => {
+                    Err(NotEncrypted::ForNow(error.to_string()))
+                }
+            }
+        }
+    })
+}
+
+/// Why a run that encrypts what is stored as plain text ended early.
+pub(super) enum NotEncrypted {
+    /// The database is away. It is tried again.
+    ForNow(String),
+    /// The key does not open the stored values. Only a restart with another key
+    /// can change that.
+    UntilRestart(String),
+}
+
+/// Whether this process is stopping or handing over. A run asks between rows.
+pub(super) type Stopping = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Run a job that encrypts what an earlier release stored as plain text.
+///
+/// Sequenced like the access data model backfill: a successor does not write
+/// before it is released, and a handover or a plain shutdown waits for the row
+/// under way instead of dropping it.
+pub(super) fn encrypt_plain_text<Run, Ran>(
+    gates: &HandoffGates,
+    name: &'static str,
+    run: Run,
+) -> impl Future<Output = ()> + Send + 'static
+where
+    Run: Fn(Stopping) -> Ran + Send + Sync + 'static,
+    Ran: Future<Output = Result<(), NotEncrypted>> + Send + 'static,
+{
+    let stop = gates.stop.clone();
+    let drain = gates.drain.clone();
+    self_update::handoff::gated(gates, name, async move {
+        let _drain_hold = drain.hold(name);
+        let stopping: Stopping = {
+            let (stop, drain) = (stop.clone(), drain.clone());
+            Arc::new(move || stop.is_fired() || drain.is_fired())
+        };
+        let mut retry_delay = POST_MIGRATION_INDEX_INITIAL_RETRY;
+        loop {
+            match run(stopping.clone()).await {
+                Ok(()) => return,
+                Err(NotEncrypted::UntilRestart(error)) => {
+                    tracing::error!(task = name, "{error}");
+                    return;
+                }
+                Err(NotEncrypted::ForNow(error)) => {
                     if stopping() {
                         return;
                     }
                     tracing::warn!(
-                        task = NAME,
+                        task = name,
                         retry_in = ?retry_delay,
                         %error,
-                        "Encrypting environment variables stored as plain text failed; retrying"
+                        "Encrypting what is stored as plain text failed; retrying"
                     );
                     tokio::select! {
                         () = tokio::time::sleep(retry_delay) => {}
@@ -68,7 +110,7 @@ pub(super) fn encrypt_plain_text_env_vars(
 
 /// The audit sink of a task no request caused: there is no client address, so
 /// the geolocation reader is never consulted.
-fn startup_audit_logger(db: Arc<sea_orm::DatabaseConnection>) -> Arc<dyn AuditLogger> {
+pub(super) fn startup_audit_logger(db: Arc<sea_orm::DatabaseConnection>) -> Arc<dyn AuditLogger> {
     let geoip = Arc::new(GeoIpService::Mock(MockGeoIpService::new()));
     Arc::new(AuditService::new(
         db.clone(),

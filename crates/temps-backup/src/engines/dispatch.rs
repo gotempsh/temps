@@ -1023,6 +1023,7 @@ pub(crate) mod tests {
             healthcheck_retries: None,
             claim_token: None,
             claim_heartbeat_at: None,
+            requested_members: None,
         }
     }
 

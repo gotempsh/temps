@@ -324,6 +324,9 @@ jobs:
       - name: Test release test gate
         run: python3 .github/scripts/test_release_test_gate.py
 
+      - name: Test which failed releases are retried
+        run: python3 .github/scripts/test_release_retry.py
+
       - name: Validate SDK release lifecycle
         run: |
           python3 scripts/sdk_release.py validate
@@ -1723,7 +1726,7 @@ jobs:
 
       - name: Verify TimescaleDB is ready
         run: |
-          timeout 60 bash -c 'until docker exec timescaledb pg_isready -U test_user -d test_db; do sleep 1; done'
+          timeout 60 bash -c 'until docker exec timescaledb pg_isready -h 127.0.0.1 -U test_user -d test_db; do sleep 1; done'
           echo "TimescaleDB is ready"
 
       - name: Serialise the tests CI has seen flake
@@ -2179,7 +2182,7 @@ jobs:
           # see the step above). A bare `nc -z` here would only prove the
           # TCP listener is up, not that Postgres has finished its
           # first-boot initdb+restart cycle.
-          timeout 60 bash -c 'until docker exec timescaledb pg_isready -U test_user -d test_db; do sleep 1; done'
+          timeout 60 bash -c 'until docker exec timescaledb pg_isready -h 127.0.0.1 -U test_user -d test_db; do sleep 1; done'
           echo "TimescaleDB is ready"
 
       - name: Serialise the tests CI has seen flake
@@ -2454,7 +2457,7 @@ jobs:
             postgres -c timescaledb.max_background_workers=0
           ready=false
           for attempt in {1..60}; do
-            if docker exec "$db_container" pg_isready -U test_user -d test_db; then
+            if docker exec "$db_container" pg_isready -h 127.0.0.1 -U test_user -d test_db; then
               ready=true
               break
             fi

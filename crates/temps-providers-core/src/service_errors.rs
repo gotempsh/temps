@@ -134,6 +134,11 @@ pub enum ExternalServiceError {
         existing_service_id: i32,
     },
 
+    /// Also the answer for a container of something the caller may not see, so
+    /// that it does not tell one from the other.
+    #[error("There is no container '{container}' that you can import. Check its ID or name; if it belongs to a project you cannot open, or was created by Temps, ask an instance administrator")]
+    ImportContainerNotFound { container: String },
+
     #[error("Service with name '{name}' not found")]
     ServiceNotFoundByName { name: String },
 
@@ -1009,6 +1014,7 @@ pub fn worker_node_required(error: &ExternalServiceError) -> Option<Problem> {
         | E::EncryptedVariableAccessDenied { .. }
         | E::DockerError { .. }
         | E::DuplicateServiceType { .. }
+        | E::ImportContainerNotFound { .. }
         | E::InternalError { .. }
         | E::AgentUnanswered { .. }
         | E::ServiceOperationRejected { .. }

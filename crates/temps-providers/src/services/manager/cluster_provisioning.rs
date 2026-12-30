@@ -578,14 +578,18 @@ impl ExternalServiceManager {
             MemberAddressing::SingleHost => {}
         }
 
+        // Until the rows below are written, only the service says what was asked
+        // for (`requested_members`).
+        //
         // A restore keeps the ordinals of the cluster it replaces: its data is
-        // staged under them, and it runs on this server only, where no
-        // clean-up has a name reserved.
-        let ordinals: Vec<i32> = if restore_seed.is_some() {
-            (0..).take(member_requests.len()).collect()
+        // staged under them, and their names were checked before the teardown.
+        let ordinals: Vec<i32> = if let Some(seed) = restore_seed {
+            seed.ordinals.clone()
         } else {
-            self.new_cluster_ordinals(self.db.as_ref(), service_id, &service.name, member_requests)
-                .await?
+            let (ordinals, _) = self
+                .free_cluster_ordinals(service_id, &service.name, member_requests, &[])
+                .await?;
+            ordinals
         };
         let mut member_specs = Vec::new();
         for (member, ordinal) in member_requests.iter().zip(ordinals) {
@@ -734,7 +738,7 @@ impl ExternalServiceManager {
             let roles: Vec<&str> = member_specs.iter().map(|m| m.role.as_str()).collect();
             // The data member created first becomes the primary.
             let first = match restore_seed {
-                Some(seed) => usize::try_from(seed.ordinal).ok(),
+                Some(seed) => member_specs.iter().position(|m| m.ordinal == seed.ordinal),
                 None => roles.iter().position(|role| *role == "primary"),
             };
             for index in super::cluster_restore::member_creation_order(&roles, first) {
@@ -1952,6 +1956,15 @@ async fn precreate_cluster_members(
         let model = record.insert(&transaction).await?;
         pre_created.insert(result.ordinal, model);
     }
+    // From here on the rows say what was asked for.
+    external_services::Entity::update_many()
+        .col_expr(
+            external_services::Column::RequestedMembers,
+            sea_orm::sea_query::Expr::value(Option::<serde_json::Value>::None),
+        )
+        .filter(external_services::Column::Id.eq(service_id))
+        .exec(&transaction)
+        .await?;
 
     transaction.commit().await?;
     Ok((pre_created, base_port))

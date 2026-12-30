@@ -80,6 +80,17 @@ test('renders backend-managed and selected-database variables without a false em
       body = ['POSTGRES_URL', 'POSTGRES_HOST']
     } else if (path === '/deployments/managed-environment-variables') {
       body = managedVariables
+    } else if (path === '/projects/cloudflare-capability') {
+      body = {
+        configured: false,
+        default_enabled: false,
+        reason: null,
+        setup_path: null,
+        bunny_configured: false,
+        bunny_default_enabled: false,
+        bunny_reason: null,
+        default_deployment_api_access: 'full',
+      }
     }
 
     await route.fulfill({
@@ -114,9 +125,10 @@ test('renders backend-managed and selected-database variables without a false em
 
   await page.getByRole('button', { name: 'Add variable' }).click()
   await page.getByPlaceholder('DATABASE_URL').fill('SENTRY_DSN')
-  await expect(page.getByRole('status')).toContainText(
-    'Temps will override this value'
-  )
+  // The page has other status messages, so pick the one about this variable.
+  await expect(
+    page.getByRole('status').filter({ hasText: 'SENTRY_DSN is provided by' })
+  ).toContainText('Temps will override this value')
 
   await page.screenshot({
     path: testInfo.outputPath('project-creation-environment.png'),

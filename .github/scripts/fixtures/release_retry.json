@@ -1,0 +1,330 @@
+{
+ "run": {
+  "id": 52276985111,
+  "path": ".github/workflows/release.yml",
+  "event": "workflow_dispatch",
+  "head_branch": "v0.1.0-nightly.20261228.31610208c",
+  "status": "completed",
+  "conclusion": "failure",
+  "run_attempt": 1,
+  "created_at": "2026-12-28T10:34:58Z",
+  "head_commit": {
+   "timestamp": "2026-12-28T08:25:18Z"
+  },
+  "repository": {
+   "full_name": "gotempsh/temps"
+  },
+  "head_repository": {
+   "full_name": "gotempsh/temps"
+  }
+ },
+ "passed_jobs": [
+  {
+   "id": 161667567441,
+   "name": "Validate Release Ref",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_id": 1000263453,
+   "runner_name": "GitHub Actions 1000263453",
+   "steps": [
+    {
+     "name": "Set up job",
+     "conclusion": "success"
+    },
+    {
+     "name": "Checkout release validation script",
+     "conclusion": "success"
+    }
+   ]
+  },
+  {
+   "id": 161672089499,
+   "name": "Build Linux AMD64",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_id": 1000263483,
+   "runner_name": "GitHub Actions 1000263483",
+   "steps": [
+    {
+     "name": "Set up job",
+     "conclusion": "success"
+    },
+    {
+     "name": "Checkout code",
+     "conclusion": "success"
+    }
+   ]
+  },
+  {
+   "id": 161672089555,
+   "name": "Build Linux ARM64",
+   "status": "completed",
+   "conclusion": "success",
+   "runner_id": 1000263482,
+   "runner_name": "GitHub Actions 1000263482",
+   "steps": [
+    {
+     "name": "Set up job",
+     "conclusion": "success"
+    },
+    {
+     "name": "Checkout code",
+     "conclusion": "success"
+    }
+   ]
+  },
+  {
+   "id": 161702575802,
+   "name": "Create Release",
+   "status": "completed",
+   "conclusion": "skipped",
+   "runner_id": null,
+   "runner_name": null,
+   "steps": []
+  }
+ ],
+ "no_runner_jobs": [
+  {
+   "id": 161672089501,
+   "name": "Build macOS AMD64",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "runner_id": 0,
+   "runner_name": "",
+   "steps": []
+  },
+  {
+   "id": 161672089541,
+   "name": "Build macOS ARM64",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "runner_id": 0,
+   "runner_name": "",
+   "steps": []
+  }
+ ],
+ "failed_job": {
+  "id": 160027830669,
+  "name": "Require passing Rust Tests",
+  "status": "completed",
+  "conclusion": "failure",
+  "runner_id": 1000256282,
+  "runner_name": "GitHub Actions 1000256282",
+  "steps": [
+   {
+    "name": "Set up job",
+    "conclusion": "success"
+   },
+   {
+    "name": "Checkout release gate script",
+    "conclusion": "success"
+   }
+  ]
+ },
+ "cancelled_by_person_jobs": [
+  {
+   "id": 161172861188,
+   "name": "Build macOS ARM64",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "runner_id": 1000262219,
+   "runner_name": "GitHub Actions 1000262219",
+   "steps": [
+    {
+     "name": "Set up job",
+     "conclusion": "success"
+    },
+    {
+     "name": "Checkout code",
+     "conclusion": "success"
+    }
+   ]
+  },
+  {
+   "id": 161196431055,
+   "name": "Create Release",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "runner_id": null,
+   "runner_name": null,
+   "steps": []
+  }
+ ],
+ "annotations": {
+  "161672089501": [
+   {
+    "annotation_level": "failure",
+    "message": "The job was not acquired by Runner of type hosted even after multiple attempts"
+   },
+   {
+    "annotation_level": "notice",
+    "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."
+   }
+  ],
+  "161672089541": [
+   {
+    "annotation_level": "failure",
+    "message": "The job was not acquired by Runner of type hosted even after multiple attempts"
+   },
+   {
+    "annotation_level": "notice",
+    "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."
+   }
+  ],
+  "160027830669": [
+   {
+    "annotation_level": "failure",
+    "message": "Process completed with exit code 1."
+   },
+   {
+    "annotation_level": "failure",
+    "message": "rust-tests.yml did not succeed for 664afd24a45e475bbbc57a02d2f814b6dab5a9a0. The release will not be published."
+   }
+  ],
+  "161172861188": [
+   {
+    "annotation_level": "failure",
+    "message": "The run was canceled by @maintainer."
+   },
+   {
+    "annotation_level": "failure",
+    "message": "The operation was canceled."
+   },
+   {
+    "annotation_level": "notice",
+    "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."
+   }
+  ],
+  "161196431055": []
+ },
+ "artifacts": [
+  {
+   "name": "web-dist",
+   "expired": false,
+   "created_at": "2026-12-29T10:17:43Z",
+   "expires_at": "2026-12-30T10:17:40Z"
+  },
+  {
+   "name": "runtime-image-manifest",
+   "expired": false,
+   "created_at": "2026-12-29T10:27:52Z",
+   "expires_at": "2026-12-30T10:27:51Z"
+  }
+ ],
+ "release_runs": [
+  {
+   "id": 52498708330,
+   "path": ".github/workflows/release.yml",
+   "event": "workflow_dispatch",
+   "head_branch": "v0.1.0-nightly.20261229.d2d787d19",
+   "status": "in_progress",
+   "conclusion": null,
+   "run_attempt": 1,
+   "created_at": "2026-12-29T10:13:47Z",
+   "head_commit": {
+    "timestamp": "2026-12-29T07:28:16Z"
+   },
+   "repository": {
+    "full_name": "gotempsh/temps"
+   },
+   "head_repository": {
+    "full_name": "gotempsh/temps"
+   }
+  },
+  {
+   "id": 52276985111,
+   "path": ".github/workflows/release.yml",
+   "event": "workflow_dispatch",
+   "head_branch": "v0.1.0-nightly.20261228.31610208c",
+   "status": "completed",
+   "conclusion": "failure",
+   "run_attempt": 1,
+   "created_at": "2026-12-28T10:34:58Z",
+   "head_commit": {
+    "timestamp": "2026-12-28T08:25:18Z"
+   },
+   "repository": {
+    "full_name": "gotempsh/temps"
+   },
+   "head_repository": {
+    "full_name": "gotempsh/temps"
+   }
+  },
+  {
+   "id": 52118828188,
+   "path": ".github/workflows/release.yml",
+   "event": "push",
+   "head_branch": "v0.1.0-beta.69",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "run_attempt": 1,
+   "created_at": "2026-12-27T13:55:28Z",
+   "head_commit": {
+    "timestamp": "2026-12-27T11:26:43Z"
+   },
+   "repository": {
+    "full_name": "gotempsh/temps"
+   },
+   "head_repository": {
+    "full_name": "gotempsh/temps"
+   }
+  },
+  {
+   "id": 52111122529,
+   "path": ".github/workflows/release.yml",
+   "event": "push",
+   "head_branch": "v0.1.0-beta.69",
+   "status": "completed",
+   "conclusion": "cancelled",
+   "run_attempt": 1,
+   "created_at": "2026-12-27T12:50:26Z",
+   "head_commit": {
+    "timestamp": "2026-12-26T19:00:06Z"
+   },
+   "repository": {
+    "full_name": "gotempsh/temps"
+   },
+   "head_repository": {
+    "full_name": "gotempsh/temps"
+   }
+  },
+  {
+   "id": 52089625975,
+   "path": ".github/workflows/release.yml",
+   "event": "workflow_dispatch",
+   "head_branch": "v0.1.0-nightly.20261227.8ef69319f",
+   "status": "completed",
+   "conclusion": "failure",
+   "run_attempt": 1,
+   "created_at": "2026-12-27T09:41:28Z",
+   "head_commit": {
+    "timestamp": "2026-12-27T08:27:00Z"
+   },
+   "repository": {
+    "full_name": "gotempsh/temps"
+   },
+   "head_repository": {
+    "full_name": "gotempsh/temps"
+   }
+  },
+  {
+   "id": 51926720957,
+   "path": ".github/workflows/release.yml",
+   "event": "workflow_dispatch",
+   "head_branch": "v0.1.0-nightly.20261226.707713724",
+   "status": "completed",
+   "conclusion": "failure",
+   "run_attempt": 2,
+   "created_at": "2026-12-26T09:14:08Z",
+   "head_commit": {
+    "timestamp": "2026-12-26T04:08:38Z"
+   },
+   "repository": {
+    "full_name": "gotempsh/temps"
+   },
+   "head_repository": {
+    "full_name": "gotempsh/temps"
+   }
+  }
+ ]
+}

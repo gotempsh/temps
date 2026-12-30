@@ -20,6 +20,7 @@ pub mod gitlab_provider;
 pub mod gitlab_webhook;
 pub mod pr_comment_listener;
 pub mod pr_commenter;
+pub mod provider_secrets;
 pub mod public_repo;
 pub mod repository;
 pub mod repository_directory;

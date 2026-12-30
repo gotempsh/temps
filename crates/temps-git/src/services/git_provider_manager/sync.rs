@@ -264,6 +264,25 @@ impl GitProviderManager {
         Arc::new(self.clone())
     }
 
+    /// The App id and the private key of a GitHub App provider.
+    pub(super) async fn github_app_credentials(
+        &self,
+        provider: &git_providers::Model,
+    ) -> Result<(i32, String), GitProviderManagerError> {
+        let auth_config = self.decrypt_sensitive_data(&provider.auth_config).await?;
+        match serde_json::from_value(auth_config)? {
+            AuthMethod::GitHubApp {
+                app_id,
+                private_key,
+                ..
+            } => Ok((app_id, private_key)),
+            _ => Err(GitProviderManagerError::InvalidConfiguration(format!(
+                "Provider {} has no GitHub App credentials",
+                provider.id
+            ))),
+        }
+    }
+
     async fn sync_repositories_internal(
         &self,
         connection_id: i32,
@@ -293,36 +312,10 @@ impl GitProviderManager {
                     )
                 })?;
 
-            // Get the GitHub App credentials from the provider's auth_config
-            let app_id = provider
-                .auth_config
-                .get("app_id")
-                .and_then(|v| v.as_i64())
-                .ok_or_else(|| {
-                    GitProviderManagerError::InvalidConfiguration(
-                        "GitHub App missing app_id".to_string(),
-                    )
-                })?;
+            let (app_id, private_key) = self.github_app_credentials(&provider).await?;
 
-            let private_key = provider
-                .auth_config
-                .get("private_key")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    GitProviderManagerError::InvalidConfiguration(
-                        "GitHub App missing private_key".to_string(),
-                    )
-                })?;
-
-            // Decrypt the private key if it's encrypted
-            let decrypted_private_key = if private_key.starts_with("enc:") {
-                self.decrypt_string(private_key).await?
-            } else {
-                private_key.to_string()
-            };
-
-            let key = jsonwebtoken::EncodingKey::from_rsa_pem(decrypted_private_key.as_bytes())
-                .map_err(|e| {
+            let key =
+                jsonwebtoken::EncodingKey::from_rsa_pem(private_key.as_bytes()).map_err(|e| {
                     GitProviderManagerError::InvalidConfiguration(format!(
                         "Invalid private key: {}",
                         e

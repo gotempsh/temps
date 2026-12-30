@@ -57,6 +57,7 @@ pub use manager::link_env_aliases::{
 pub(crate) use manager::member_labels;
 pub(crate) use manager::record_wal_outcome;
 pub use manager::FinishedMemberRemovals;
+pub use manager::ImportReach;
 pub(crate) use manager::WriteGuardStep;
 pub use manager::{
     abandoned_cluster_claim, member_restart_delay, member_watch_decision, AbandonedClaim,
@@ -149,6 +150,15 @@ pub(crate) async fn control_plane_member_dial_host<C: sea_orm::ConnectionTrait>(
             "failed to load node {node_id} of cluster member '{container_name}': {error}"
         )),
     }
+}
+
+/// The `port` recorded for the monitor `container_name` of a cluster. A monitor
+/// without one was never created: whatever listens on its host then is not it,
+/// and must not be offered the cluster's credentials.
+pub(crate) fn cluster_monitor_port(container_name: &str, port: Option<i32>) -> Result<i32, String> {
+    port.ok_or_else(|| {
+        format!("no port is recorded for monitor '{container_name}', so it was never created")
+    })
 }
 
 /// Every field is `Arc`-wrapped, so `Clone` is a cheap refcount bump that

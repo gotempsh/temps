@@ -340,9 +340,9 @@ pub(crate) struct RefreshData {
     /// Maintenance windows in progress or scheduled per status page,
     /// soonest first.
     pub maintenances: HashMap<i32, Vec<MaintenanceRow>>,
-    /// Environments visitors cannot get to: an address that was set up is
-    /// not reachable and none is. Only asked for the environments of
-    /// components that count it.
+    /// Environments visitors cannot get to
+    /// ([`load_unreachable_environments`]). Only asked for the environments
+    /// of components that count it.
     pub unreachable_environments: HashSet<i32>,
 }
 
@@ -707,8 +707,18 @@ async fn load_selections(
 }
 
 /// Which environments of the components that count it visitors cannot get
-/// to right now: at least one address a way in was set up for is not
-/// reachable, and none is. Read from the newest transition of each address
+/// to right now. Either of:
+///
+/// - an address a way in was set up for is not reachable, and none is;
+/// - an address that was open from the internet is not reachable, and none
+///   that is reachable is open from there. One that only opens on a private
+///   network does not hide what visitors of a public page lost. One whose
+///   row does not say who it is open to (it is from before `extent` was
+///   recorded) may be open to them, so it counts as if it were.
+///
+/// Only the environments leave this function: which addresses they have, and
+/// that some are private, is not for visitors. Read from the newest
+/// transition of each address
 /// (`reachability_transitions`), which the reachability checks keep current
 /// while the environment's monitor runs. An environment with nothing set up
 /// has no rows and is never an outage here.
@@ -729,13 +739,16 @@ async fn load_unreachable_environments(
             r#"
             SELECT environment_id
             FROM (
-                SELECT DISTINCT ON (environment_id, address) environment_id, state
+                SELECT DISTINCT ON (environment_id, address) environment_id, state, extent
                 FROM reachability_transitions
                 WHERE environment_id IN ({})
                 ORDER BY environment_id, address, at DESC, id DESC
             ) latest
             GROUP BY environment_id
-            HAVING bool_or(state = 'not_reachable') AND NOT bool_or(state = 'reachable')
+            HAVING (bool_or(state = 'not_reachable') AND NOT bool_or(state = 'reachable'))
+                OR (bool_or(state = 'not_reachable' AND extent = 'internet')
+                    AND NOT bool_or(state = 'reachable'
+                                    AND (extent IS NULL OR extent = 'internet')))
             "#,
             placeholders(1, chunk.len())
         );

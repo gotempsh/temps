@@ -17008,6 +17008,104 @@ async fn test_sandbox_preview_hosts_announce_only_new_ports() -> anyhow::Result<
     Ok(())
 }
 
+/// A service keeps the members it was asked for while it has none. No service
+/// that is there gets any, and `down` removes the column and no service.
+#[tokio::test]
+async fn test_requested_members_are_kept_on_the_service_and_reverse() -> anyhow::Result<()> {
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            // Only a missing Docker skips the test; any other startup failure
+            // is a broken setup and must stay visible.
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping requested members migration test: Docker unavailable");
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    requested_members_round_trip(&db).await
+}
+
+/// The round trip of [`test_requested_members_are_kept_on_the_service_and_reverse`]
+/// on an empty database.
+async fn requested_members_round_trip(db: &sea_orm::DatabaseConnection) -> anyhow::Result<()> {
+    let name = "m20261230_000001_add_external_services_requested_members";
+    let before = Migrator::migrations().len() as u32 - steps_back_to(name);
+    Migrator::up(db, Some(before)).await?;
+    let insert = |id: i32| {
+        format!(
+            "INSERT INTO external_services (id, name, service_type, status, topology, created_at, \
+             updated_at) VALUES ({id}, 'orders-{id}', 'postgres', 'failed', 'cluster', now(), now())"
+        )
+    };
+    db.execute_unprepared(&insert(9101)).await?;
+
+    Migrator::up(db, Some(1)).await?;
+    db.execute_unprepared(&insert(9102)).await?;
+    db.execute_unprepared(
+        "UPDATE external_services SET requested_members = \
+         '[{\"role\": \"monitor\", \"node_id\": 3}]'::jsonb WHERE id = 9102",
+    )
+    .await?;
+    let rows = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT requested_members -> 0 ->> 'node_id' AS node FROM external_services \
+             WHERE id > 9100 ORDER BY id"
+                .to_string(),
+        ))
+        .await?;
+    let kept = rows
+        .iter()
+        .map(|row| row.try_get::<Option<String>>("", "node"))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(kept, [None, Some("3".to_string())]);
+
+    Migrator::down(db, Some(steps_back_to(name))).await?;
+    let columns = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT column_name FROM information_schema.columns \
+             WHERE table_name = 'external_services' AND column_name = 'requested_members'"
+                .to_string(),
+        ))
+        .await?;
+    assert!(columns.is_empty(), "down must remove requested_members");
+    let services = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT id FROM external_services WHERE id > 9100".to_string(),
+        ))
+        .await?;
+    assert_eq!(services.len(), 2, "down must keep the services");
+    Ok(())
+}
+
 /// The files of a captured email go with it, a file is recorded once, and
 /// `down` leaves the emails themselves alone.
 #[tokio::test]

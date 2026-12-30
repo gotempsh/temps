@@ -1991,6 +1991,7 @@ fn only_a_postgres_service_is_checked_from_its_container() {
         healthcheck_retries: None,
         claim_token: None,
         claim_heartbeat_at: None,
+        requested_members: None,
     };
     assert!(require_container_upload(&service("postgres")).is_ok());
     for engine in ["mongodb", "redis", "mariadb"] {

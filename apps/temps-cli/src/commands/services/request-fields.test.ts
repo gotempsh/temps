@@ -33,6 +33,28 @@ describe('services create placement', () => {
   })
 })
 
+describe('services import', () => {
+  test('a refused container says why and who can help', async () => {
+    const reason =
+      "There is no container 'legacy-db' that you can import. Check its ID or name; if it belongs to a project " +
+      'you cannot open, or was created by Temps, ask an instance administrator'
+    const run = await runWithApi(
+      registerServicesCommands,
+      ['services', 'import', '-t', 'postgres', '-n', 'db', '--container-id', 'legacy-db', '--yes'],
+      {
+        'GET /external-services/types': ['postgres'],
+        'POST /external-services/import': Response.json(
+          { title: 'Container Not Found', status: 400, detail: reason },
+          { status: 400 },
+        ),
+      },
+    )
+    expect(run.requests).toContain('POST /external-services/import')
+    expect(run.error?.message).toContain(reason)
+    expect(run.stdout).not.toContain('imported successfully')
+  })
+})
+
 describe('services pg-upgrade', () => {
   const reason =
     'Major version upgrades are not supported for PostgreSQL clusters, so service 9 was left as it is. ' +

@@ -155,7 +155,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0-beta.69"
+version = "0.1.0-beta.70"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 authors = ["Temps Contributors"]
@@ -339,7 +339,7 @@ sigstore-verify = { version = "0.18.0", default-features = false, features = ["r
 # spec requires. Without this feature openidconnect rejects the
 # entire token response with `data did not match any variant of
 # untagged enum Timestamp`.
-openidconnect = { version = "4.0.1", default-features = false, features = ["reqwest", "rustls-tls", "accept-rfc3339-timestamps"] }
+openidconnect = { version = "4.1.1", default-features = false, features = ["reqwest", "rustls-tls", "accept-rfc3339-timestamps"] }
 
 # ============================================================================
 # TLS & Certificate Management
@@ -882,19 +882,17 @@ debug = false
 #      temps-email-tracking (SNS signature verification) and test-only key
 #      generation in temps-auth, temps-core, temps-ci-tokens,
 #      temps-traefik-discovery and examples/google-indexing-plugin.
-#      jsonwebtoken 12 and russh/ssh-key also use 0.10.0.
+#      jsonwebtoken 12, russh/ssh-key and openidconnect 4.1.1+ (OIDC id_token
+#      verification in temps-auth) also use 0.10.0.
 #    - rsa 0.9.10 remains only through (keep in sync with the ignore
 #      justification in .github/workflows/dependency-scan.yml):
-#        openidconnect 4.1.0 <- temps-auth: latest release requires rsa ^0.9.2;
-#          used to verify OIDC id_token signatures with public keys only.
 #        sqlx-mysql 0.8.6 <- sqlx 0.8: client-side RSA-OAEP *encryption* of
 #          the login password to the server's public key. sqlx 0.9 (rsa 0.10)
 #          needs the sea-orm 1 -> 2 migration first.
-#      Neither path performs an RSA private-key operation, which the attack
+#      That path performs no RSA private-key operation, which the attack
 #      needs. cargo-audit and cargo-deny keep ignoring the advisory until
 #      0.9.10 leaves Cargo.lock.
-#    - Follow-up: bump openidconnect when a release accepts rsa 0.10; move sqlx
-#      to 0.9 with the sea-orm 2 migration.
+#    - Follow-up: move sqlx to 0.9 with the sea-orm 2 migration.
 #
 # All remaining items are transitive dependencies from third-party crates that we
 # cannot directly patch without forking. Monitoring upstream for updates.

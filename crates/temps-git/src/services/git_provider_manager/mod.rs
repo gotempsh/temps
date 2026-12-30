@@ -10,6 +10,7 @@
 use super::git_provider::{
     AuthMethod, GitProviderError, GitProviderFactory, GitProviderService, GitProviderType,
 };
+use super::provider_secrets;
 use reqwest::Url;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
@@ -43,6 +44,8 @@ mod push_events;
 mod reauthorize;
 mod repo_write;
 mod repository_queries;
+#[cfg(test)]
+mod stored_credentials_tests;
 mod sync;
 #[cfg(test)]
 mod test_support;

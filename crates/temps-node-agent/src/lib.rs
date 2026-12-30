@@ -800,7 +800,7 @@ pub struct ServiceRestoreRequest {
 }
 
 /// Status of a service on this node.
-#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema, Default)]
 pub struct ServiceStatus {
     pub container_name: String,
     pub container_id: Option<String>,
@@ -820,6 +820,10 @@ pub struct ServiceStatus {
     /// with it whenever `compute_ip` is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed: Option<temps_service_protocol::ObservationStamp>,
+    /// The data volume `{container_name}_data` when no container has the name.
+    /// `None` when one has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_volume: Option<temps_service_protocol::LeftDataVolume>,
 }
 
 // ---------------------------------------------------------------------------
@@ -969,6 +973,7 @@ mod tests {
             state: None,
             compute_ip: None,
             observed: None,
+            data_volume: None,
         };
         assert!(!status.running);
         assert!(status.container_id.is_none());

@@ -236,6 +236,7 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
         | E::EncryptedVariableAccessDenied { .. }
         | E::DockerError { .. }
         | E::DuplicateServiceType { .. }
+        | E::ImportContainerNotFound { .. }
         | E::InternalError { .. }
         | E::AgentUnanswered { .. }
         | E::ServiceOperationRejected { .. }
@@ -323,6 +324,7 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
         | E::EncryptedVariableAccessDenied { .. }
         | E::DockerError { .. }
         | E::DuplicateServiceType { .. }
+        | E::ImportContainerNotFound { .. }
         | E::InternalError { .. }
         | E::AgentUnanswered { .. }
         | E::ServiceOperationRejected { .. }
@@ -460,6 +462,7 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         | E::EncryptedVariableAccessDenied { .. }
         | E::DockerError { .. }
         | E::DuplicateServiceType { .. }
+        | E::ImportContainerNotFound { .. }
         | E::InternalError { .. }
         | E::AgentUnanswered { .. }
         | E::ServiceOperationRejected { .. }
@@ -563,9 +566,16 @@ async fn list_available_containers(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesRead);
 
+    let reach = import_reach(
+        &auth,
+        &temps_auth::Permission::ExternalServicesRead,
+        state.project_access_checker.as_deref(),
+    )
+    .await?;
+
     let containers = state
         .external_service_manager
-        .list_available_containers()
+        .list_available_containers(&reach)
         .await
         .map_err(|e| {
             error!("Failed to list available containers: {}", e);
@@ -613,6 +623,12 @@ async fn import_external_service(
     Json(request): Json<ImportExternalServiceRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ExternalServicesCreate);
+    let reach = import_reach(
+        &auth,
+        &temps_auth::Permission::ExternalServicesCreate,
+        state.project_access_checker.as_deref(),
+    )
+    .await?;
 
     // Convert handler-layer request to service-layer request
     let service_type =
@@ -633,12 +649,18 @@ async fn import_external_service(
 
     let service = state
         .external_service_manager
-        .import_service_for_user(service_request, auth.user_id())
+        .import_service_for_user(service_request, auth.user_id(), &reach)
         .await
         .map_err(|e| {
             error!("Failed to import service: {}", e);
             if let Some(problem) = engine_problem(&e).or_else(|| service_name_problem(&e)) {
                 return problem;
+            }
+            if let crate::services::ExternalServiceError::ImportContainerNotFound { .. } = &e {
+                return bad_request()
+                    .title("Container Not Found")
+                    .detail(e.to_string())
+                    .build();
             }
             bad_request()
                 .detail(format!("Failed to import service: {}", e))
@@ -951,6 +973,47 @@ async fn resolve_external_service_list_scope(
                 .detail("Could not verify project access; please try again")
                 .build()
         })
+}
+
+/// Whose containers the caller may be offered and import: those of what its own
+/// service list shows, and no project outside its credential. A key or plugin
+/// limited to projects stays limited when an administrator made it.
+pub(super) async fn import_reach(
+    auth: &temps_auth::AuthContext,
+    permission: &temps_auth::Permission,
+    checker: Option<&dyn temps_core::ProjectAccessChecker>,
+) -> Result<crate::services::ImportReach, Problem> {
+    use crate::services::ImportReach;
+
+    let only = auth
+        .project_id()
+        .map(|project_id| vec![project_id])
+        .or_else(|| auth.delegated_project_filter(permission));
+    if auth.is_deployment_token() {
+        return Ok(ImportReach::Projects {
+            hidden: Vec::new(),
+            only,
+            user_id: None,
+        });
+    }
+    Ok(
+        match resolve_external_service_list_scope(auth, checker).await? {
+            ExternalServiceListScope::FleetWide if only.is_none() => ImportReach::Everything,
+            ExternalServiceListScope::FleetWide => ImportReach::Projects {
+                hidden: Vec::new(),
+                only,
+                user_id: auth.user_id_opt(),
+            },
+            ExternalServiceListScope::ProjectLinked {
+                hidden_project_ids,
+                creator_user_id,
+            } => ImportReach::Projects {
+                hidden: hidden_project_ids,
+                only,
+                user_id: Some(creator_user_id),
+            },
+        },
+    )
 }
 
 /// Get external service details
@@ -5158,6 +5221,7 @@ mod tests {
             healthcheck_retries: None,
             claim_token: None,
             claim_heartbeat_at: None,
+            requested_members: None,
         };
         let linked_service = project_services::Model {
             id: 1,
@@ -5281,6 +5345,7 @@ mod tests {
             healthcheck_retries: None,
             claim_token: None,
             claim_heartbeat_at: None,
+            requested_members: None,
             workload_mode: Default::default(),
         };
         let linked_service = project_services::Model {
@@ -6195,6 +6260,7 @@ mod tests {
             healthcheck_retries: None,
             claim_token: None,
             claim_heartbeat_at: None,
+            requested_members: None,
         };
         let db = Arc::new(
             MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
@@ -6374,6 +6440,7 @@ mod tests {
             healthcheck_retries: None,
             claim_token: None,
             claim_heartbeat_at: None,
+            requested_members: None,
         };
         let link = project_services::Model {
             id: 1,

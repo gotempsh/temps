@@ -94,6 +94,14 @@ impl MeshKey {
         }
     }
 
+    /// Whether `dir` holds a mesh key. A node gets one when it goes onto the
+    /// mesh, and keeps it when the mesh is turned off, so without one this
+    /// node was never on it. A directory that cannot be read counts as
+    /// holding one: nobody can say it does not.
+    pub fn exists(dir: &Path) -> bool {
+        dir.join(PRIVATE_KEY_FILE).try_exists().unwrap_or(true)
+    }
+
     fn generate() -> Result<Self, WireGuardError> {
         let secret = temps_core::ecies::generate_x25519_static_secret().map_err(|error| {
             WireGuardError::OperationFailed {

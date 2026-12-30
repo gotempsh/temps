@@ -215,6 +215,7 @@ pub(crate) fn postgres_cluster(id: i32) -> temps_entities::external_services::Mo
         healthcheck_retries: None,
         claim_token: None,
         claim_heartbeat_at: None,
+        requested_members: None,
     }
 }
 
