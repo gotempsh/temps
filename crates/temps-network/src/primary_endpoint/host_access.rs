@@ -42,6 +42,7 @@ use ipnet::Ipv4Net;
 use tracing::{debug, info, warn};
 
 use super::{NodeEndpointSlot, PrimaryEndpointError};
+use crate::iptables_user::note_failure;
 use crate::resolver_access::{
     NetnsConnectError, ResolverAccess, ResolverAccessGuard, ResolverAccessOwner,
     ResolverAccessReport,
@@ -300,16 +301,13 @@ impl ReachState {
                  through the host firewall"
             );
         }
-        let failure = (!report.failed.is_empty()).then(|| {
-            report
-                .failed
-                .iter()
-                .map(|(backend, reason)| format!("{backend}: {reason}"))
-                .collect::<Vec<_>>()
-                .join("; ")
-        });
-        if failure != self.firewall_failure {
-            if let Some(reason) = &failure {
+        let failure = report.failure_to_log();
+        if note_failure(
+            &mut self.firewall_failure,
+            failure,
+            !report.failed.is_empty(),
+        ) {
+            if let Some(reason) = &self.firewall_failure {
                 warn!(
                     bridge = access.bridge(),
                     reason = %reason,
@@ -318,7 +316,6 @@ impl ReachState {
                      endpoints"
                 );
             }
-            self.firewall_failure = failure;
         }
     }
 
@@ -441,6 +438,36 @@ mod tests {
         state.apply_probe(&slot, &[6010, 6020], ran(&[]), "allow it", now);
         assert_eq!(slot.listening_ports(), vec![6010, 6020]);
         assert!(slot.listens_on(6010));
+    }
+
+    /// iptables refusing the user Temps runs as is told once for every step,
+    /// so this one neither logs it nor takes it for a recovery.
+    #[test]
+    fn a_refusal_is_not_this_steps_failure_and_not_its_recovery() {
+        let access = ResolverAccess::new(
+            ResolverAccessOwner::ControlPlane,
+            "br-0a1b2c3d4e5f",
+            "172.18.0.0/16".parse().unwrap(),
+            "172.18.0.1".parse().unwrap(),
+        )
+        .unwrap();
+        let report = |failed: &[(&'static str, &str)]| ResolverAccessReport {
+            failed: failed
+                .iter()
+                .map(|(backend, reason)| (*backend, reason.to_string()))
+                .collect(),
+            ..Default::default()
+        };
+        let refused = ("iptables-legacy", crate::iptables_user::tests::LOCK);
+        let mut state = ReachState::default();
+        state.apply_firewall(&access, &report(&[refused]));
+        assert_eq!(state.firewall_failure, None);
+        state.apply_firewall(&access, &report(&[("iptables", "exit 4"), refused]));
+        assert_eq!(state.firewall_failure.as_deref(), Some("iptables: exit 4"));
+        state.apply_firewall(&access, &report(&[refused]));
+        assert_eq!(state.firewall_failure.as_deref(), Some("iptables: exit 4"));
+        state.apply_firewall(&access, &report(&[]));
+        assert_eq!(state.firewall_failure, None);
     }
 
     /// A probe that could not run (no container, no namespace access) knows

@@ -531,6 +531,20 @@ impl ResolverAccessReport {
     pub fn no_iptables(&self) -> bool {
         self.changed.is_empty() && self.current.is_empty() && self.failed.is_empty()
     }
+
+    /// The failure the caller has to log, if any: everything but iptables
+    /// refusing the user Temps runs as, which is the same for every step and
+    /// which this tells the operator about once.
+    pub fn failure_to_log(&self) -> Option<String> {
+        let failed = crate::iptables_user::tell_refusals(self.failed.clone());
+        (!failed.is_empty()).then(|| {
+            failed
+                .iter()
+                .map(|(backend, reason)| format!("{backend}: {reason}"))
+                .collect::<Vec<_>>()
+                .join("; ")
+        })
+    }
 }
 
 /// Keeps the resolver path open across reboots and firewall reloads. Repeated
