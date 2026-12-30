@@ -1019,6 +1019,8 @@ fi
         // A shared lock: access rules being written are not a replay.
         let probe = format!(
             "{OPEN_REPLAY_LOCK}
+# An image without flock runs no replay (`locked_dump_command` refuses to).
+command -v flock >/dev/null || {{ echo ended; exit 0; }}
 project_login_open_replay_lock || exit 1
 if flock -s -n 8; then echo ended; else echo running; fi"
         );

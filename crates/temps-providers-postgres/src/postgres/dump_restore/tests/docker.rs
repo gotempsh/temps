@@ -24,6 +24,10 @@ impl Database {
     /// A server whose container can write to its data volume and 1 MiB of
     /// `/tmp`, and nowhere else. `None` without Docker.
     async fn start(image: &str) -> Option<Self> {
+        Self::start_with(image, true).await
+    }
+
+    async fn start_with(image: &str, readonly_rootfs: bool) -> Option<Self> {
         let docker = match Docker::connect_with_local_defaults() {
             Ok(docker) if docker.ping().await.is_ok() => docker,
             _ => {
@@ -37,7 +41,7 @@ impl Database {
         let (name, tag) = image.rsplit_once(':').expect("a tag");
         let container = GenericImage::new(name, tag)
             .with_env_var("POSTGRES_PASSWORD", PASSWORD)
-            .with_readonly_rootfs(true)
+            .with_readonly_rootfs(readonly_rootfs)
             .with_mount(Mount::tmpfs_mount("/tmp").with_size("1m"))
             .with_mount(Mount::tmpfs_mount("/var/run/postgresql"))
             .with_test_labels()
@@ -932,4 +936,37 @@ async fn a_running_replay_is_seen_and_keeps_another_out() {
         .dump_replay_may_run_in(&absent)
         .await
         .expect("it does not exist"));
+}
+
+/// An image without `flock` runs no replay, so a restore it refused is over. If
+/// it counted as running, it would block the service for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_refused_without_flock_is_known_to_have_ended() {
+    let Some(database) = Database::start_with("postgres:17-alpine", false).await else {
+        return;
+    };
+    let remove = "rm \"$(command -v flock)\" && ! command -v flock";
+    database
+        .exec(&["sh", "-c", remove])
+        .await
+        .expect("an image without flock");
+
+    // That of a whole server, and that of one database.
+    let cluster = format!(
+        "{}\nCREATE ROLE late;\n",
+        crate::dump_filter::PG_DUMPALL_HEADER
+    );
+    for dump in [cluster.as_str(), "CREATE ROLE late;\n"] {
+        let gate = Gate::default();
+        let object = gzip(dump.as_bytes());
+        let (result, _) = database
+            .restore_gated(&database.docker, "db.sql.gz", &object, true, |_| {}, &gate)
+            .await;
+        let error = result.expect_err("no flock").to_string();
+        assert!(error.contains("has no flock command"), "{error}");
+        let recorded = gate.login_rules.lock().expect("rules").clone();
+        assert_eq!(recorded, [LoginRules::Removed, LoginRules::Rebuilt]);
+    }
+    let late = "SELECT count(*) FROM pg_roles WHERE rolname = 'late'";
+    assert_eq!(database.sql("postgres", late).await, "0");
 }
