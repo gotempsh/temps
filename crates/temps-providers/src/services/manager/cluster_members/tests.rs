@@ -1866,7 +1866,8 @@ async fn a_replacement_never_takes_the_name_of_a_container_awaiting_cleanup() {
 
     // The replacement's add on the same node picks its ordinal, and so its
     // container name, the way `plan_add_cluster_member` does: never the
-    // reserved one, although the member table no longer holds it.
+    // reserved one, although the member table no longer holds it. That node
+    // does not answer, so what else has the name is looked up here.
     let service = external_services::Entity::find_by_id(service_id)
         .one(db)
         .await
@@ -1882,7 +1883,7 @@ async fn a_replacement_never_takes_the_name_of_a_container_awaiting_cleanup() {
         "the lost member's ordinal is free in the member table"
     );
     let chosen = manager
-        .next_member_ordinal(service_id, &service.name, &members)
+        .next_member_ordinal(service_id, &service.name, None, &members)
         .await
         .unwrap();
     assert_ne!(chosen, lost.ordinal, "the reserved ordinal is skipped");
@@ -1937,7 +1938,7 @@ async fn a_replacement_never_takes_the_name_of_a_container_awaiting_cleanup() {
         .unwrap();
     assert_eq!(
         manager
-            .next_member_ordinal(service_id, &service.name, &members)
+            .next_member_ordinal(service_id, &service.name, None, &members)
             .await
             .unwrap(),
         lost.ordinal
@@ -1982,7 +1983,13 @@ async fn new_ordinals(
     let db = db.append_query_results([Vec::<external_services::Model>::new()]);
     let manager = mock_service_manager_with_db(Arc::new(db.into_connection()));
     manager
-        .new_cluster_ordinals(manager.db.as_ref(), 7, "orders", members)
+        .new_cluster_ordinals(
+            manager.db.as_ref(),
+            7,
+            "orders",
+            members,
+            &std::collections::HashSet::new(),
+        )
         .await
 }
 

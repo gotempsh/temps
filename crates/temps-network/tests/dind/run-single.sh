@@ -48,6 +48,7 @@ docker run -d --rm \
   --hostname "$NODE" \
   --privileged \
   -v "$REPO_ROOT":/workspace \
+  -v /lib/modules:/lib/modules:ro \
   -v "${NODE}-cargo-cache":/usr/local/cargo/registry \
   -v "${NODE}-target-cache":/workspace/target \
   -e DOCKER_TLS_CERTDIR="" \
@@ -75,6 +76,51 @@ docker exec "$NODE" sh -c '
     curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal >/dev/null
   fi
 '
+
+# What Temps tells an operator whose service does not run as root
+# (src/iptables_user.rs): iptables-legacy creates its lock file for root only,
+# refuses another user in the words Temps looks for, and accepts one whose group
+# may read the lock and who has both capabilities.
+log "checking the fix Temps names for iptables refusing its user"
+docker exec "$NODE" sh -c '
+  set -e
+  apk add --no-cache setpriv iptables-legacy >/dev/null
+  lock=/run/xtables.lock
+  as_temps() {
+    caps=$1; shift
+    setpriv --reuid 1500 --regid 1500 --clear-groups \
+      --inh-caps "$caps" --ambient-caps "$caps" iptables-legacy -w 5 "$@" 2>&1
+  }
+  refused() {
+    why=$1; shift
+    if out=$(as_temps "$@"); then echo "accepted, expected \"$why\": $out"; exit 1; fi
+    case $out in *"$why"*) ;; *) echo "expected \"$why\": $out"; exit 1 ;; esac
+  }
+
+  # Root loads the table, and creates the lock.
+  rm -f $lock
+  table=yes
+  if ! by_root=$(iptables-legacy -w 5 -S INPUT 2>&1); then
+    case $by_root in
+      *"Table does not exist"*) table=no ;;
+      *) echo "root cannot list the rules: $by_root"; exit 1 ;;
+    esac
+  fi
+  [ "$(stat -c "%a %u %g" $lock)" = "600 0 0" ] || { ls -l $lock; exit 1; }
+  refused "can'"'"'t open lock file $lock: Permission denied" +net_admin,+net_raw -S INPUT
+
+  # As the tmpfiles.d line that the operator gets.
+  chown root:1500 $lock; chmod 0640 $lock
+  if [ $table = no ]; then
+    echo "SKIP capabilities: this kernel has no iptables-legacy table: $by_root"
+    exit 0
+  fi
+  refused "Permission denied (you must be root)" +net_admin -S INPUT
+  as_temps +net_admin,+net_raw -S INPUT
+  as_temps +net_admin,+net_raw -A INPUT -s 192.0.2.77/32 -j ACCEPT
+  as_temps +net_admin,+net_raw -D INPUT -s 192.0.2.77/32 -j ACCEPT
+  echo "a user other than root can list, add and delete rules"
+' || fail "the fix for iptables refusing a user other than root does not work"
 
 log "running unit tests (no kernel access required)"
 docker exec "$NODE" sh -c '

@@ -4,6 +4,8 @@
 pub mod archive_target_handlers;
 pub mod audit;
 pub mod cluster_dns_handlers;
+#[cfg(test)]
+mod container_import_tests;
 pub mod data_import_handlers;
 pub mod environment_postgres_login_handlers;
 #[allow(clippy::module_inception)]

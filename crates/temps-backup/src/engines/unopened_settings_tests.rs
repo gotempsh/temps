@@ -57,6 +57,7 @@ fn service(service_type: &str, config: Option<String>) -> temps_entities::extern
         healthcheck_retries: None,
         claim_token: None,
         claim_heartbeat_at: None,
+        requested_members: None,
     }
 }
 

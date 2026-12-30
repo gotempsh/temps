@@ -1218,7 +1218,8 @@ impl ExternalServiceManager {
         )
         .await
         .map_err(unreachable)?;
-        let port = monitor.port.unwrap_or(5432);
+        let port =
+            cluster_monitor_port(&monitor.container_name, monitor.port).map_err(unreachable)?;
         let conn_str = self.monitor_conn_string(service_id, &host, port).await;
         // Connected, and the monitor told to cancel any statement past
         // the step bound, before the row lock is taken.

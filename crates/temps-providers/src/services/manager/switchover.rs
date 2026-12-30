@@ -1100,18 +1100,24 @@ impl ExternalServiceManager {
             .iter()
             .find(|m| is_role_monitor(&m.role))
             .ok_or(SwitchoverHostError::NoMonitor { service_id })?;
-        let monitor_host = control_plane_member_dial_host(
+        let monitor_address = control_plane_member_dial_host(
             self.db.as_ref(),
             monitor.node_id,
             &monitor.container_name,
         )
         .await
-        .map_err(|reason| SwitchoverHostError::MonitorUnreachable {
-            service_id,
-            container: monitor.container_name.clone(),
-            reason,
-        })?;
-        let monitor_port = monitor.port.unwrap_or(5432);
+        .and_then(|host| {
+            Ok((
+                host,
+                cluster_monitor_port(&monitor.container_name, monitor.port)?,
+            ))
+        });
+        let (monitor_host, monitor_port) =
+            monitor_address.map_err(|reason| SwitchoverHostError::MonitorUnreachable {
+                service_id,
+                container: monitor.container_name.clone(),
+                reason,
+            })?;
         let auth = crate::externalsvc::postgres_cluster::load_cluster_auth_secrets(
             self.db.as_ref(),
             self.encryption_service.as_ref(),

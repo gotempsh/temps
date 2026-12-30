@@ -111,7 +111,7 @@ const WRITERS: &[(&str, &[&str])] = &[
             "dns_providers.credentials",
             "domains.private_key",
             "git_provider_connections.access_token",
-            "git_providers.auth_config",
+            "git_providers.webhook_secret",
         ],
     ),
     (
@@ -203,6 +203,14 @@ const WRITERS: &[(&str, &[&str])] = &[
     (
         "temps-git/src/services/host_import.rs",
         &["git_provider_connections.access_token"],
+    ),
+    (
+        "temps-git/src/services/provider_secrets.rs",
+        &["git_providers.auth_config"],
+    ),
+    (
+        "temps-git/src/services/provider_secrets/backfill.rs",
+        &["git_providers.webhook_secret"],
     ),
     (
         "temps-ingress/src/reachability/access_service.rs",
@@ -704,6 +712,10 @@ const ASK_FOR_THE_KEY: &[(&str, &str)] = &[
         "temps-git/src/services/git_provider_manager/tokens.rs",
         "installation_key_is_doubted(",
     ),
+    (
+        "temps-git/src/services/provider_secrets/backfill.rs",
+        "installation_key_is_recorded(",
+    ),
     ("temps-otel/src/plugin.rs", "encryption_key_is_recorded("),
     (
         "temps-providers/src/managed_tls.rs",
@@ -780,6 +792,8 @@ const CALLS: &[(&str, usize)] = &[
     ),
     ("temps-git/src/services/git_provider_manager/tokens.rs", 5),
     ("temps-git/src/services/host_import.rs", 1),
+    ("temps-git/src/services/provider_secrets.rs", 1),
+    ("temps-git/src/services/provider_secrets/backfill.rs", 1),
     ("temps-ingress/src/reachability/access_service.rs", 1),
     ("temps-ingress/src/service.rs", 3),
     ("temps-ingress/src/service/ensure.rs", 1),

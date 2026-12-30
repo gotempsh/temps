@@ -50,8 +50,10 @@
 //! * as the firewalld zone [`FIREWALLD_ZONE`] bound to [`MESH_INTERFACE`],
 //!   holding one rich rule per path (see [`firewalld`]), when firewalld runs.
 //!
-//! When the mesh is turned off both are removed. Every shell-out goes through
-//! [`FirewallHost`], so the reconcile is tested without a kernel.
+//! When the mesh is turned off both are removed ([`remove`]), also by a start
+//! after that. A node that was never on the mesh has nothing to remove, and
+//! its firewall is not read. Every shell-out goes through [`FirewallHost`], so
+//! the reconcile is tested without a kernel.
 
 // The planning logic is exercised by tests everywhere but only applied on Linux.
 #![cfg_attr(
@@ -69,6 +71,7 @@ pub mod iptables;
 mod system;
 
 use std::net::Ipv4Addr;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use ipnet::Ipv4Net;
@@ -431,6 +434,16 @@ pub async fn reconcile_with(
     host: &dyn FirewallHost,
     desired: Option<&MeshHostAccess>,
 ) -> MeshAccessReport {
+    let mut report = reconcile_iptables(host, desired).await;
+    report.firewalld = firewalld::reconcile(host, desired).await;
+    report
+}
+
+/// The iptables half of [`reconcile_with`].
+async fn reconcile_iptables(
+    host: &dyn FirewallHost,
+    desired: Option<&MeshHostAccess>,
+) -> MeshAccessReport {
     let mut report = MeshAccessReport::default();
     // Sequential on purpose: `iptables` is an alias of one of the others, so
     // the second listing sees what the first one wrote and is a no-op.
@@ -452,7 +465,6 @@ pub async fn reconcile_with(
             },
         }
     }
-    report.firewalld = firewalld::reconcile(host, desired).await;
     report
 }
 
@@ -509,6 +521,22 @@ impl MeshAccessGuard {
         });
         Some(report)
     }
+
+    /// The mesh is off: remove what was opened for it. A node without a mesh
+    /// key in `mesh_key_dir` was never on the mesh ([`MeshKey::exists`]), so
+    /// nothing was opened and its firewall is not touched.
+    ///
+    /// [`MeshKey::exists`]: temps_wireguard::mesh::MeshKey::exists
+    pub async fn remove_with(
+        &mut self,
+        host: &dyn FirewallHost,
+        mesh_key_dir: &Path,
+    ) -> Option<MeshAccessReport> {
+        if !temps_wireguard::mesh::MeshKey::exists(mesh_key_dir) {
+            return None;
+        }
+        self.ensure_with(host, None).await
+    }
 }
 
 /// Process-wide guard and the last failure logged, so a repeated failure is
@@ -516,21 +544,23 @@ impl MeshAccessGuard {
 static STATE: tokio::sync::Mutex<(MeshAccessGuard, Option<String>)> =
     tokio::sync::Mutex::const_new((MeshAccessGuard::new(), None));
 
-/// Keep this host's firewall open for the mesh (`Some`), or remove what was
-/// opened (`None`, the mesh is off). Called on every mesh reconcile tick of
-/// `temps serve` and `temps agent`; reads the firewall at most every
+/// Keep this host's firewall open for the mesh. Called on every mesh reconcile
+/// tick of `temps serve` and `temps agent`; reads the firewall at most every
 /// [`MESH_ACCESS_RECHECK`]. Failures are logged, never returned: these rules
 /// only open paths the mesh lockdown already admits, so a host where they
 /// cannot be written keeps its mesh and the doctor names what is blocked.
-pub async fn ensure(desired: Option<&MeshHostAccess>) {
+pub async fn ensure(desired: &MeshHostAccess) {
     #[cfg(target_os = "linux")]
     {
         let mut state = STATE.lock().await;
         let (guard, last_failure) = &mut *state;
-        let Some(report) = guard.ensure_with(&system::SystemFirewall, desired).await else {
+        let Some(report) = guard
+            .ensure_with(&system::SystemFirewall, Some(desired))
+            .await
+        else {
             return;
         };
-        log_report(desired, &report, last_failure);
+        log_report(Some(desired), report, last_failure);
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -540,11 +570,50 @@ pub async fn ensure(desired: Option<&MeshHostAccess>) {
     }
 }
 
+/// The mesh is off: take back what [`ensure`] opened, in this run or an
+/// earlier one. A no-op once done, and on a node whose `mesh_key_dir` says it
+/// was never on the mesh. Failures are logged like those of [`ensure`].
+pub async fn remove(mesh_key_dir: &Path) {
+    #[cfg(target_os = "linux")]
+    {
+        let mut state = STATE.lock().await;
+        let (guard, last_failure) = &mut *state;
+        let Some(report) = guard
+            .remove_with(&system::SystemFirewall, mesh_key_dir)
+            .await
+        else {
+            return;
+        };
+        log_report(None, report, last_failure);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (mesh_key_dir, &STATE);
+    }
+}
+
+/// Remove the mesh's iptables rules now, for a node that leaves the cluster
+/// and forgets its mesh key (`temps agent leave`): no later start would. Its
+/// firewalld zone is that command's own step.
+pub async fn remove_input_rules() -> MeshAccessReport {
+    #[cfg(target_os = "linux")]
+    {
+        reconcile_iptables(&system::SystemFirewall, None).await
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        MeshAccessReport::default()
+    }
+}
+
 fn log_report(
     desired: Option<&MeshHostAccess>,
-    report: &MeshAccessReport,
+    mut report: MeshAccessReport,
     last_failure: &mut Option<String>,
 ) {
+    // Refused, or a removal that waits for firewalld to start.
+    let unfinished = !report.settled(desired.is_none());
+    report.failed = crate::iptables_user::tell_refusals(report.failed);
     if report.changed_anything() {
         match desired {
             Some(access) => info!(
@@ -558,15 +627,15 @@ fn log_report(
                 interface = MESH_INTERFACE,
                 iptables = ?report.changed,
                 firewalld = ?report.firewalld,
+                retry = unfinished,
                 "Removed the WireGuard mesh's host firewall rules: the mesh is off"
             ),
         }
     }
-    let failure = report.failure();
-    if failure == *last_failure {
+    if !crate::iptables_user::note_failure(last_failure, report.failure(), unfinished) {
         return;
     }
-    match (&failure, desired) {
+    match (&*last_failure, desired) {
         (Some(reason), Some(access)) => warn!(
             interface = MESH_INTERFACE,
             reason = %reason,
@@ -587,12 +656,15 @@ fn log_report(
             "Could not remove the WireGuard mesh's host firewall rules after the mesh was \
              turned off; they only accept traffic on the mesh interface"
         ),
-        (None, _) => info!(
+        (None, Some(_)) => info!(
             interface = MESH_INTERFACE,
             "The WireGuard mesh's host firewall rules are in place again"
         ),
+        (None, None) => info!(
+            interface = MESH_INTERFACE,
+            "The WireGuard mesh is off and none of its host firewall rules are left"
+        ),
     }
-    *last_failure = failure;
 }
 
 #[cfg(test)]
@@ -612,6 +684,7 @@ pub(crate) mod tests {
         firewalld: Mutex<HashMap<String, Result<String, i32>>>,
         listings: Mutex<HashMap<&'static str, ChainListing>>,
         restore_error: Mutex<Option<String>>,
+        listed: Mutex<Vec<&'static str>>,
         pub(crate) calls: Mutex<Vec<String>>,
         pub(crate) restores: Mutex<Vec<(&'static str, String)>>,
     }
@@ -644,6 +717,7 @@ pub(crate) mod tests {
     #[async_trait::async_trait]
     impl FirewallHost for FakeHost {
         async fn list_input(&self, backend: &'static str) -> ChainListing {
+            self.listed.lock().unwrap().push(backend);
             self.listings
                 .lock()
                 .unwrap()
@@ -850,6 +924,89 @@ pub(crate) mod tests {
         assert!(guard.due(None, Instant::now() + MESH_ACCESS_RECHECK));
         // Opening with firewalld stopped is settled: there is nothing to open.
         assert!(report.settled(false));
+    }
+
+    /// What is remembered as the last failure decides what is logged: neither
+    /// a refusal nor a removal that waits for firewalld ends it.
+    #[test]
+    fn a_failure_is_over_only_once_nothing_is_left_to_retry() {
+        let rejected = |reason: &str| {
+            vec![(
+                "iptables-legacy",
+                FirewallCommandError::Rejected {
+                    command: "iptables-legacy -S INPUT".into(),
+                    reason: reason.into(),
+                },
+            )]
+        };
+        let failed = |reason: &str| MeshAccessReport {
+            failed: rejected(reason),
+            ..Default::default()
+        };
+        let mut last = None;
+        log_report(None, failed("busy"), &mut last);
+        let busy = last.clone();
+        assert!(busy
+            .as_deref()
+            .is_some_and(|reason| reason.contains("busy")));
+
+        log_report(None, failed(crate::iptables_user::tests::LOCK), &mut last);
+        assert_eq!(last, busy);
+        let stopped = MeshAccessReport {
+            firewalld: firewalld::FirewalldOutcome::Stopped,
+            ..Default::default()
+        };
+        log_report(None, stopped, &mut last);
+        assert_eq!(last, busy);
+        log_report(None, MeshAccessReport::default(), &mut last);
+        assert_eq!(last, None);
+    }
+
+    /// A host whose iptables cannot be read, on a node that was never on the
+    /// mesh: nothing was opened, so nothing is asked and nothing can fail.
+    #[tokio::test]
+    async fn a_node_that_was_never_on_the_mesh_has_nothing_removed() {
+        let host = FakeHost::default();
+        host.listing(
+            "iptables-legacy",
+            ChainListing::Failed(FirewallCommandError::Rejected {
+                command: "iptables-legacy -S INPUT".into(),
+                reason: "can't open lock file /run/xtables.lock: Permission denied".into(),
+            }),
+        );
+        let key_dir = tempfile::tempdir().unwrap();
+        let mut guard = MeshAccessGuard::new();
+        assert_eq!(guard.remove_with(&host, key_dir.path()).await, None);
+        let missing = key_dir.path().join("never-created");
+        assert_eq!(guard.remove_with(&host, &missing).await, None);
+        assert!(host.listed.lock().unwrap().is_empty());
+        assert!(host.calls.lock().unwrap().is_empty());
+    }
+
+    /// The mesh was turned off while Temps was stopped, or Temps stopped
+    /// before it had removed the rules: the first pass of the next run finds
+    /// the key an earlier one left, and removes them.
+    #[tokio::test]
+    async fn the_rules_of_an_earlier_run_are_removed_once_the_mesh_is_off() {
+        let key_dir = tempfile::tempdir().unwrap();
+        temps_wireguard::mesh::MeshKey::load_or_create(key_dir.path()).unwrap();
+        let rule = "-A INPUT -s 10.201.0.0/16 -d 10.201.0.5/32 -i temps-wg0 -p udp -m udp --dport \
+                    4789 -m comment --comment temps-mesh-access-v1 -j ACCEPT";
+        let host = FakeHost::default();
+        host.listing(
+            "iptables",
+            ChainListing::Present(format!("-P INPUT DROP\n{rule}\n")),
+        );
+        let mut guard = MeshAccessGuard::new();
+        let report = guard.remove_with(&host, key_dir.path()).await.unwrap();
+        assert_eq!(report.changed, ["iptables"]);
+        let deletion = rule.replacen("-A", "-D", 1);
+        assert_eq!(
+            *host.restores.lock().unwrap(),
+            [("iptables", format!("*filter\n{deletion}\nCOMMIT\n"))]
+        );
+        // Done: not read again on the next tick.
+        assert_eq!(guard.remove_with(&host, key_dir.path()).await, None);
     }
 
     #[test]

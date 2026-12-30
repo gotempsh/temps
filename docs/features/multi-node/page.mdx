@@ -397,11 +397,11 @@ sudo temps agent leave
 - the overlay's VXLAN device and Linux bridge;
 - the `temps-wg0` mesh interface;
 - the agent's nftables tables, matched by name (`temps_internal_proxy`, `temps_netpol_boot_guard`, `temps_mesh`, `temps_metadata`, `temps_netpol*`); a control plane's `*_cp` tables are never touched;
-- the `temps-mesh` firewalld zone;
+- the mesh's iptables rules and the `temps-mesh` firewalld zone;
 - the agent's keys and caches in its data directory (the node TLS key and certificate, the cluster CA, `wireguard/`, `dns/`, and the network policy and Shield files);
 - `agent.json`, last, and only when everything before it was removed. A run that stopped partway keeps it, so running `leave` again still finds the worker's overlay network name.
 
-On a machine that also runs the control plane (`temps serve`, detected by its `temps.service` unit or its `temps_internal_proxy_cp` table), the mesh interface and its keys, the `temps_mesh`, `temps_metadata` and network policy tables, the overlay network, bridge and VXLAN device, `dns/` and the firewalld zone are shared with it. `leave` leaves those and says so, and removes only what is the agent's alone.
+On a machine that also runs the control plane (`temps serve`, detected by its `temps.service` unit or its `temps_internal_proxy_cp` table), the mesh interface and its keys, the `temps_mesh`, `temps_metadata` and network policy tables, the overlay network, bridge and VXLAN device, `dns/`, the mesh's iptables rules and the firewalld zone are shared with it. `leave` leaves those and says so, and removes only what is the agent's alone.
 
 It prints one line for each item: removed, not present, or not removed and why. Containers still running on the machine are left alone. A Docker network with containers attached cannot be removed; stop them and run `leave` again. `temps agent service uninstall` removes only the units and reminds you to run `leave`. To use the machine again, run `temps join`; it joins as a new node.
 

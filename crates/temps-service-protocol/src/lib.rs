@@ -36,6 +36,18 @@ pub use operation::{
 };
 pub mod removal;
 
+/// The data volume of a service container name that no container has, as a node
+/// agent reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LeftDataVolume {
+    Present,
+    Absent,
+    /// Docker did not say.
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ServiceConfig {
     pub name: String,

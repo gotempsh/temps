@@ -7,9 +7,9 @@
 //! `temps agent service uninstall` removes the systemd units only. A worker
 //! that leaves for good also has its WireGuard mesh interface, the overlay's
 //! Linux bridge and VXLAN device, the `temps_*` nftables tables, the overlay
-//! Docker network, the firewalld zone, and the agent's keys and config in its
-//! data directory. `leave` removes each of them and says what it removed,
-//! what was not there, and what it could not remove.
+//! Docker network, the mesh's iptables rules and firewalld zone, and the
+//! agent's keys and config in its data directory. `leave` removes each of them
+//! and says what it removed, what was not there, and what it could not remove.
 //!
 //! It never touches containers: workloads still running on the machine are
 //! the operator's to stop. It removes only Docker networks Temps labelled as
@@ -18,7 +18,7 @@
 //!
 //! A machine that also runs the control plane (`temps serve`) shares the
 //! mesh interface and its keys, the mesh lockdown table, the overlay network
-//! and the firewalld zone with it. There `leave` removes only what is the
+//! and the mesh's firewall rules with it. There `leave` removes only what is the
 //! agent's alone and says what it left for the control plane. The control
 //! plane's own tables (`*_cp`) are never touched.
 //!
@@ -127,6 +127,9 @@ pub enum LeaveStep {
     /// are there is not known, so this step fails with the reason and
     /// `agent.json` is kept for a retry.
     UnlistedNftTables(String),
+    /// The iptables rules the mesh opened. No later start removes them: the
+    /// mesh key, which says there may be some, goes too.
+    MeshInputRules,
     /// The firewalld zone the mesh opened.
     FirewalldZone(String),
     /// A file or directory in the data directory.
@@ -149,6 +152,7 @@ impl std::fmt::Display for LeaveStep {
             }
             Self::NftTable { family, name } => write!(f, "nftables table {family} {name}"),
             Self::UnlistedNftTables(_) => write!(f, "the agent's nftables tables"),
+            Self::MeshInputRules => write!(f, "the WireGuard mesh's iptables rules"),
             Self::FirewalldZone(zone) => write!(f, "firewalld zone '{zone}'"),
             Self::Path(path) => write!(f, "{}", path.display()),
             Self::Shared(step) => write!(f, "{step}"),
@@ -339,6 +343,7 @@ pub fn leave_plan(
                 }
             }),
     );
+    steps.push(shared(LeaveStep::MeshInputRules));
     steps.push(shared(LeaveStep::FirewalldZone(
         temps_network::mesh_host_access::FIREWALLD_ZONE.to_string(),
     )));
@@ -415,6 +420,14 @@ pub fn run_plan(
                     "it keeps mesh peers off this host's other ports (SSH included) while \
                      {MESH} stays; remove it with `sudo nft delete table {family} {name}` once \
                      {MESH} is gone",
+                    MESH = temps_wireguard::mesh::MESH_INTERFACE
+                ))
+            }
+            // What stays on the mesh keeps the traffic they let in.
+            LeaveStep::MeshInputRules | LeaveStep::FirewalldZone(_) if mesh_left => {
+                StepOutcome::Kept(format!(
+                    "{MESH} is still there and overlay traffic comes in over it; once {MESH} is \
+                     gone, run `{retry}` again",
                     MESH = temps_wireguard::mesh::MESH_INTERFACE
                 ))
             }
@@ -1408,6 +1421,24 @@ impl LeaveHost for SystemHost {
                 &["delete", "table", family, name],
                 QUICK_TIMEOUT,
             )),
+            LeaveStep::MeshInputRules => {
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime,
+                    Err(error) => {
+                        return StepOutcome::Failed(format!("could not start a runtime: {error}"))
+                    }
+                };
+                let report =
+                    runtime.block_on(temps_network::mesh_host_access::remove_input_rules());
+                match report.failure() {
+                    Some(reason) => StepOutcome::Failed(reason),
+                    None if report.changed.is_empty() => StepOutcome::Absent,
+                    None => StepOutcome::Removed,
+                }
+            }
             LeaveStep::FirewalldZone(zone) => {
                 match installed("firewall-cmd") {
                     Ok(true) => {}

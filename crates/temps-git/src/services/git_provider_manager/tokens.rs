@@ -856,7 +856,7 @@ impl GitProviderManager {
         })
     }
 
-    pub(super) async fn decrypt_string(
+    pub(in crate::services) async fn decrypt_string(
         &self,
         data: &str,
     ) -> Result<String, GitProviderManagerError> {
@@ -865,22 +865,24 @@ impl GitProviderManager {
         })
     }
 
+    /// A provider's `auth_config` with its credentials encrypted, to be stored.
     pub(super) async fn encrypt_sensitive_data(
         &self,
         data: &serde_json::Value,
     ) -> Result<serde_json::Value, GitProviderManagerError> {
-        // For now, just return the data as-is
-        // In production, encrypt sensitive fields
-        Ok(data.clone())
+        provider_secrets::seal(&self.encryption_service, data).map_err(|e| {
+            GitProviderManagerError::InvalidConfiguration(format!("Encryption failed: {}", e))
+        })
     }
 
+    /// The credentials of a provider's `auth_config`, readable.
     pub async fn decrypt_sensitive_data(
         &self,
         data: &serde_json::Value,
     ) -> Result<serde_json::Value, GitProviderManagerError> {
-        // For now, just return the data as-is
-        // In production, decrypt sensitive fields
-        Ok(data.clone())
+        provider_secrets::open(&self.encryption_service, data).map_err(|e| {
+            GitProviderManagerError::InvalidConfiguration(format!("Decryption failed: {}", e))
+        })
     }
 
     /// Check a replacement token for a connection (its token expired or was

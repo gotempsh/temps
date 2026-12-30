@@ -367,6 +367,45 @@ pub(super) fn merge_credentials(
     Ok(merged)
 }
 
+/// How `git_providers.auth_method` names an auth method.
+pub(super) fn auth_method_name(auth_method: &AuthMethod) -> &'static str {
+    match auth_method {
+        AuthMethod::GitHubApp { .. } => "github_app",
+        AuthMethod::GitLabApp { .. } => "gitlab_app",
+        AuthMethod::OAuth { .. } => "oauth",
+        AuthMethod::PersonalAccessToken { .. } => "pat",
+        AuthMethod::BasicAuth { .. } => "basic",
+        AuthMethod::SSHKey { .. } => "ssh",
+    }
+}
+
+/// Refuse an update that keeps a stored credential the server's encryption key
+/// does not open: it would be stored as empty.
+pub(super) fn require_replacements(
+    provider_id: i32,
+    merged: &AuthMethod,
+    unreadable: &[&'static str],
+    replaced: &[&'static str],
+) -> Result<(), GitProviderManagerError> {
+    let kept: Vec<&str> = unreadable
+        .iter()
+        .copied()
+        .filter(|field| !replaced.contains(field))
+        .collect();
+    if kept.is_empty() {
+        return Ok(());
+    }
+    Err(invalid(
+        provider_id,
+        auth_method_name(merged),
+        format!(
+            "the stored {} cannot be read with the server's encryption key; send it again too, \
+             or start the server with the key it was encrypted with",
+            kept.join(", ")
+        ),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

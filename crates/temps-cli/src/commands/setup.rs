@@ -555,10 +555,11 @@ async fn create_git_provider(
         provider
     } else {
         // Encrypt the token in auth_config
-        let auth_config = serde_json::json!({
-            "token": encryption_service.encrypt_string(token)
-                .map_err(|e| anyhow::anyhow!("Failed to encrypt token: {}", e))?
-        });
+        let auth_config = temps_git::services::provider_secrets::seal(
+            encryption_service,
+            &serde_json::json!({ "token": token }),
+        )
+        .map_err(|e| anyhow::anyhow!("Failed to encrypt token: {}", e))?;
 
         // Generate webhook secret
         let mut webhook_secret_bytes = [0u8; 32];
@@ -573,7 +574,11 @@ async fn create_git_provider(
             api_url: Set(Some("https://api.github.com".to_string())),
             auth_method: Set("pat".to_string()),
             auth_config: Set(auth_config),
-            webhook_secret: Set(Some(webhook_secret)),
+            webhook_secret: Set(Some(
+                encryption_service
+                    .encrypt_string(&webhook_secret)
+                    .map_err(|e| anyhow::anyhow!("Failed to encrypt the webhook secret: {}", e))?,
+            )),
             is_active: Set(true),
             is_default: Set(true),
             ..Default::default()
@@ -3322,6 +3327,56 @@ mod tests {
             assert_eq!(existing.password_hash, first.password_hash);
             assert_eq!(existing.updated_at, first.updated_at);
         }
+    }
+
+    /// The token and the webhook secret are encrypted, the way the server reads
+    /// them.
+    #[tokio::test]
+    async fn setup_stores_no_readable_git_credentials() {
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Docker unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("test database setup failed: {error}"),
+        };
+        let db = test_db.db.as_ref();
+        let encryption = EncryptionService::new_from_password("test");
+        UserService::new(
+            test_db.db.clone(),
+            std::sync::Arc::new(EncryptionService::new_from_password("test")),
+        )
+        .initialize_roles()
+        .await
+        .unwrap();
+        let AdminUserResult::Created(admin, _) =
+            create_admin_user(db, "admin@example.com", "Admin", None)
+                .await
+                .unwrap()
+        else {
+            panic!("expected a fresh administrator")
+        };
+
+        let created = create_git_provider(db, &encryption, "SECRET-token", "octocat", admin.id)
+            .await
+            .unwrap();
+        let stored = git_providers::Entity::find_by_id(created.provider.id)
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!stored.auth_config.to_string().contains("SECRET"));
+        assert_eq!(
+            temps_git::services::provider_secrets::open(&encryption, &stored.auth_config).unwrap(),
+            serde_json::json!({ "token": "SECRET-token" })
+        );
+        let webhook_secret = encryption
+            .decrypt_string(stored.webhook_secret.as_deref().unwrap())
+            .expect("the webhook secret is encrypted");
+        assert_eq!(webhook_secret.len(), 64);
     }
 
     /// Importing a certificate over a domain whose ACME or on-demand attempts

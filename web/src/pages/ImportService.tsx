@@ -312,8 +312,9 @@ export function ImportService() {
                 <Alert>
                   <AlertCircle className="h-4 w-4" />
                   <AlertDescription>
-                    No containers available to import. Make sure you have
-                    running containers in your environment.
+                    No containers available to import. A database must be
+                    running in Docker on the Temps server. Containers of
+                    projects you cannot open are not listed.
                   </AlertDescription>
                 </Alert>
               )}

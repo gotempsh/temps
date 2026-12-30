@@ -162,6 +162,7 @@ fn healthcheck_specific_problem(error: &ExternalServiceError) -> Option<Problem>
         | E::EncryptedVariableAccessDenied { .. }
         | E::DockerError { .. }
         | E::DuplicateServiceType { .. }
+        | E::ImportContainerNotFound { .. }
         | E::InternalError { .. }
         | E::NodeBusy { .. }
         | E::HostPolicyDenied { .. }

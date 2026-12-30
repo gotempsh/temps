@@ -42,6 +42,7 @@ fn service(id: i32, name: &str, service_type: &str) -> external_services::Model 
         healthcheck_retries: None,
         claim_token: None,
         claim_heartbeat_at: None,
+        requested_members: None,
     }
 }
 

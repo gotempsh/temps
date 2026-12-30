@@ -1554,6 +1554,7 @@ async fn test_restore_pitr_rejects_legacy_backup_without_docker_work() {
         healthcheck_retries: None,
         claim_token: None,
         claim_heartbeat_at: None,
+        requested_members: None,
     };
     // Build a MockDatabase for the `pool` slot — restore_pitr for
     // Postgres doesn't touch it in the legacy-reject path.

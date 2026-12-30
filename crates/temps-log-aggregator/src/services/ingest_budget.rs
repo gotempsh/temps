@@ -1725,6 +1725,7 @@ mod tests {
             healthcheck_retries: Set(None),
             claim_token: Set(None),
             claim_heartbeat_at: Set(None),
+            requested_members: Set(None),
             ..Default::default()
         }
         .insert(conn.as_ref())

@@ -442,7 +442,18 @@ mod tests {
             Err(error) => panic!("test database setup failed: {error}"),
         };
         let db = test_db.db.clone();
-        let manager = mock_service_manager_with_db(db.clone());
+        // This server's Docker has neither a container nor a volume.
+        let docker = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("a fake Docker daemon");
+        let manager = ExternalServiceManager::new(
+            db.clone(),
+            Arc::new(temps_core::EncryptionService::new_from_password(
+                "service-parameter-reveal-test",
+            )),
+            Arc::new(docker.docker()),
+            Arc::new(temps_dns::DnsRegistry::new(db.clone())),
+        );
         // Points node 3 at `worker`, as an update of its agent would.
         let install = |worker: &TestWorker| {
             let (node, settings) = (worker.node.clone(), worker.settings.clone());
@@ -466,7 +477,7 @@ mod tests {
             let mut first = service_member_model(1, 1, "replica");
             first.container_name = "postgres-orders-1".to_string();
             manager
-                .next_member_ordinal(7, "orders", &[first])
+                .next_member_ordinal(7, "orders", None, &[first])
                 .await
                 .expect("an ordinal")
         };
