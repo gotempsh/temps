@@ -102,12 +102,15 @@ export function DiskSpaceAlert({ dismissible = true }: DiskSpaceAlertProps) {
     undefined
   )
 
-  // Monitoring answered and the dismissed disk is no longer over the
-  // threshold: the episode the dismissal was for is over, so that disk's
-  // next one is announced. Another disk still alerting does not keep it.
+  // The dismissed disk was measured and is no longer over the threshold: the
+  // episode the dismissal was for is over, so that disk's next one is
+  // announced. Another disk still alerting does not keep it. A check that
+  // did not see the disk (its list came back empty, the disk is unmounted)
+  // says nothing about it, so the dismissal stays.
   const recovered =
     data?.enabled === true &&
     dismissal !== null &&
+    data.disks.some((disk) => disk.mount_point === dismissal.mount) &&
     !alerts.some((alert) => alert.mount_point === dismissal.mount)
   if (recovered) setDismissal(null)
   // The browser keeps what is dismissed now, whichever way it changed.

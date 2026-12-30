@@ -16,27 +16,35 @@ afterEach(() => {
 
 const DISMISSED_KEY = 'temps-disk-space-alert-dismissed'
 
-interface Alert {
+interface Disk {
   mount: string
   percent: number
 }
 
-function status(alerts: Alert[], enabled = true) {
+const THRESHOLD = 80
+
+/** What a check reports: every disk it measured, and those over the threshold. */
+function status(disks: Disk[], enabled = true) {
   return {
     enabled,
-    threshold_percent: 80,
+    threshold_percent: THRESHOLD,
     checked_at: '2026-01-01T00:00:00Z',
-    disks: [],
-    alerts: alerts.map((alert) => ({
-      mount_point: alert.mount,
-      usage_percent: alert.percent,
-      available_human: '10.00 GB',
+    disks: disks.map((disk) => ({
+      mount_point: disk.mount,
+      usage_percent: disk.percent,
     })),
+    alerts: disks
+      .filter((disk) => disk.percent >= THRESHOLD)
+      .map((disk) => ({
+        mount_point: disk.mount,
+        usage_percent: disk.percent,
+        available_human: '10.00 GB',
+      })),
   }
 }
 
 /** The banner as an administrator sees it; `set` replaces what the disks report. */
-function mount(alerts: Alert[], enabled = true) {
+function mount(alerts: Disk[], enabled = true) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: Infinity } },
   })
@@ -51,7 +59,7 @@ function mount(alerts: Alert[], enabled = true) {
     </QueryClientProvider>
   )
   // The query cache tells its observers on the next tick, not synchronously.
-  const set = (next: Alert[]) =>
+  const set = (next: Disk[]) =>
     act(async () => {
       client.setQueryData(getDiskStatusQueryKey(), status(next))
       await new Promise((resolve) => setTimeout(resolve, 0))
@@ -128,10 +136,29 @@ test('returns for a new episode after the disk recovered', async () => {
   dismiss(view)
   expect(localStorage.getItem(DISMISSED_KEY)).not.toBeNull()
 
-  await set([])
+  await set([{ mount: '/data', percent: 40 }])
   expect(localStorage.getItem(DISMISSED_KEY)).toBeNull()
   await set([{ mount: '/data', percent: 82 }])
   expect(shown(view)?.textContent).toBe('Disk space running low')
+})
+
+test('a check that measured no disk does not end the dismissal', async () => {
+  const { view, set } = mount([{ mount: '/data', percent: 83.3 }])
+  dismiss(view)
+  // The disks could not be listed: nothing says /data recovered.
+  await set([])
+  expect(localStorage.getItem(DISMISSED_KEY)).not.toBeNull()
+  // The same reading as before is the same episode, still dismissed.
+  await set([{ mount: '/data', percent: 83.3 }])
+  expect(shown(view)).toBeNull()
+})
+
+test('a check that did not see the dismissed disk does not end the dismissal', async () => {
+  const { view, set } = mount([{ mount: '/data', percent: 83.3 }])
+  dismiss(view)
+  await set([{ mount: '/backup', percent: 20 }])
+  await set([{ mount: '/data', percent: 83.3 }])
+  expect(shown(view)).toBeNull()
 })
 
 test('ignores a stored dismissal it cannot read', () => {
@@ -150,7 +177,10 @@ test('returns for a new episode of a disk that recovered while another kept aler
   dismiss(view)
   expect(shown(view)).toBeNull()
   // /data recovers; /backup is still over the threshold and is announced.
-  await set([{ mount: '/backup', percent: 85 }])
+  await set([
+    { mount: '/data', percent: 40 },
+    { mount: '/backup', percent: 85 },
+  ])
   expect(view.getByText('/backup')).toBeTruthy()
   expect(localStorage.getItem(DISMISSED_KEY)).toBeNull()
   // /data fills up again: a new episode, not the one that was dismissed.
