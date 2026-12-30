@@ -13,9 +13,11 @@
 //! The monitor has one name, and is refused.
 //!
 //! A worker's agent says whether a container has the name. Only one that reports
-//! [`data_volume`] also says whether a volume is there without a container; with an
-//! older one that is not known, and the name counts as free, as it always did. One
-//! whose Docker does not answer is not older: nothing is built then.
+//! [`data_volume`] also says whether a volume is there without a container. An
+//! older one may run on this very server and share its Docker, so a volume that
+//! this server has under the name counts as the worker's too. Otherwise the name
+//! counts as free, as it always did. One whose Docker does not answer is not older:
+//! nothing is built then.
 //!
 //! [`data_volume`]: crate::remote_service_client::RemoteServiceStatus::data_volume
 
@@ -27,7 +29,7 @@ use temps_service_protocol::LeftDataVolume;
 use tracing::warn;
 
 use super::cluster_members::{
-    refuse_reserved_monitor, reserved_member_containers, within, MEMBER_CONTAINER_REMOVAL_TIMEOUT,
+    left_by_a_gone_cluster, monitor_still_reserved, within, MEMBER_CONTAINER_REMOVAL_TIMEOUT,
 };
 use super::member_ownership::{machine, planned_containers, planned_monitors, PlannedContainer};
 use crate::remote_service_client::RemoteServiceClient;
@@ -43,6 +45,9 @@ pub(super) type WorkerClients = HashMap<i32, RemoteServiceClient>;
 pub(super) enum InTheWay {
     Container,
     Volume,
+    /// A volume on this server, where the worker may be too: its agent does not
+    /// say whether it has one.
+    VolumeOnThisServer,
 }
 
 impl InTheWay {
@@ -57,6 +62,11 @@ impl InTheWay {
             Self::Volume => format!(
                 "the data volume '{name}_data' is still on {machine}, and a new member would \
                  start on the old data in it; remove it there once that data is not needed"
+            ),
+            Self::VolumeOnThisServer => format!(
+                "the data volume '{name}_data' is still on this server, and the agent on {machine} \
+                 is too old to say whether it has the same one, which a new member would start on; \
+                 update that agent or remove the volume once its data is not needed"
             ),
         }
     }
@@ -146,7 +156,15 @@ impl ExternalServiceManager {
                         "The node's agent does not say whether a data volume is left under a new \
                          member's name; update the agent"
                     );
-                    Ok(None)
+                    let here = self.volume_beside_silent_worker(name).await;
+                    let here = here.map_err(|reason| {
+                        unread(format!(
+                            "its agent is too old to say whether the data volume '{name}_data' is \
+                             left, and Docker on this server, which may be the same one, does not \
+                             either ({reason}); update that agent"
+                        ))
+                    })?;
+                    Ok(here.then_some(InTheWay::VolumeOnThisServer))
                 }
             };
         }
@@ -166,6 +184,25 @@ impl ExternalServiceManager {
         Ok(volume.map_err(unread)?.map(|_| InTheWay::Volume))
     }
 
+    /// Whether this server has a data volume under `name` that may be a worker's
+    /// too. The worker has no container of that name, and its agent does not say
+    /// whether it has the volume. With a container here, it is another machine.
+    async fn volume_beside_silent_worker(&self, name: &str) -> Result<bool, String> {
+        // Asked also where nothing of Temps may run: the worker's containers may.
+        let Some(docker) = self.docker.get() else {
+            return Ok(false);
+        };
+        let volume = format!("{name}_data");
+        if looked_up(docker.inspect_volume(&volume)).await?.is_none() {
+            return Ok(false);
+        }
+        let container = docker.inspect_container(
+            name,
+            None::<bollard::query_parameters::InspectContainerOptions>,
+        );
+        Ok(looked_up(container).await?.is_none())
+    }
+
     /// Refuse a new cluster `name` whose monitor's name is not free, while its
     /// `members` can still be asked for differently. One that cannot be looked up
     /// now is looked up again when the cluster is built. `members` are
@@ -175,11 +212,14 @@ impl ExternalServiceManager {
         name: &str,
         members: &[ClusterMemberRequest],
     ) -> Result<(), ExternalServiceError> {
-        // What Temps itself is still to remove is not for the operator to.
-        let reserved = reserved_member_containers(self.db.as_ref(), 0).await?;
-        refuse_reserved_monitor(0, name, members, &reserved)?;
         let mut workers = WorkerClients::new();
         for (monitor, node_id) in planned_monitors(name, members) {
+            // What Temps itself is still to remove is not for the operator to.
+            if let Some(node_id) = node_id {
+                if left_by_a_gone_cluster(self.db.as_ref(), node_id, &monitor).await? {
+                    return Err(monitor_still_reserved(0, &monitor, node_id));
+                }
+            }
             match self.in_the_way(node_id, &monitor, &mut workers).await {
                 Ok(None) => {}
                 Ok(Some(what)) => return Err(monitor_refused(0, name, what, &monitor, node_id)),
@@ -220,7 +260,13 @@ impl ExternalServiceManager {
                     continue;
                 }
                 let (name, node_id) = &container;
-                let Some(what) = self.in_the_way(*node_id, name, &mut workers).await? else {
+                let what = self.in_the_way(*node_id, name, &mut workers).await?;
+                // One of the cluster's own on this server goes before it is built.
+                let what = what.filter(|what| {
+                    *what != InTheWay::VolumeOnThisServer
+                        || !cleared.contains(&(name.clone(), None))
+                });
+                let Some(what) = what else {
                     free.push(container);
                     continue;
                 };
@@ -246,6 +292,53 @@ impl ExternalServiceManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::test_support::mock_service_manager_with_db;
+    use sea_orm::{DatabaseBackend, MockDatabase};
+    use std::sync::Arc;
+    use temps_entities::orphaned_service_containers;
+
+    /// Only the record of that name on that worker is read, however many others
+    /// there are, and none for a monitor on this server.
+    #[tokio::test]
+    async fn only_the_record_of_the_monitors_name_on_its_worker_is_read() {
+        for (node_id, asked) in [(None, 0), (Some(3), 1)] {
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([Vec::<orphaned_service_containers::Model>::new()])
+                    .into_connection(),
+            );
+            let manager = mock_service_manager_with_db(db.clone());
+            let monitor = ClusterMemberRequest {
+                role: "monitor".to_string(),
+                node_id,
+            };
+            // Whatever else has the name cannot be looked up here, which is no refusal.
+            manager
+                .refuse_monitor_in_the_way("orders", &[monitor])
+                .await
+                .expect("nothing has the name");
+            drop(manager);
+
+            let read: Vec<String> = Arc::try_unwrap(db)
+                .expect("the manager is gone")
+                .into_transaction_log()
+                .iter()
+                .flat_map(|transaction| transaction.statements())
+                .map(ToString::to_string)
+                .filter(|sql| sql.contains(r#"FROM "orphaned_service_containers""#))
+                .collect();
+            assert_eq!(read.len(), asked, "{read:?}");
+            for sql in read {
+                for part in [
+                    r#""service_id" IS NULL"#,
+                    r#""node_id" = 3"#,
+                    "'postgres-orders-monitor'",
+                ] {
+                    assert!(sql.contains(part), "no {part} in: {sql}");
+                }
+            }
+        }
+    }
 
     /// A daemon that hangs must not hold a creation, a Retry or a restore.
     #[tokio::test(start_paused = true)]

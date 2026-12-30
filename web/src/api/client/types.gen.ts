@@ -39909,9 +39909,11 @@ export type RetiredPluginResponse = {
 export type RetryClusterRequest = {
     /**
      * Cluster member specifications (same format as create).
-     * If omitted, the original member configuration is reconstructed from
-     * the preserved service_members records, or, when none were recorded,
-     * the default monitor + primary + replica layout is used.
+     * If omitted, the cluster gets the members recorded for its failed
+     * attempt. When it failed before any were recorded, it gets the members
+     * that its creation or last retry asked for. Only when neither is known
+     * is the default monitor + primary + replica layout used, on the control
+     * plane.
      */
     members?: Array<ClusterMemberRequest>;
 };
@@ -75209,7 +75211,7 @@ export type RetryClusterData = {
 
 export type RetryClusterErrors = {
     /**
-     * Service is not a failed cluster; another Retry, the removal of a member or an in-place restore of it is running; there are too many members, or they cannot be placed as requested (an unknown node, for example); a member's data volume may be another service's; or something the failed attempt left could not be cleared. `detail` says what to do before the next Retry; in the last case other members' containers may already have been removed
+     * Service is not a failed cluster; it is still being created; another Retry, the removal of a member or an in-place restore of it is running; there are too many members, or they cannot be placed as requested (an unknown node, for example); a member's data volume may be another service's; or something the failed attempt left could not be cleared. `detail` says what to do before the next Retry; in the last case other members' containers may already have been removed
      */
     400: unknown;
     /**

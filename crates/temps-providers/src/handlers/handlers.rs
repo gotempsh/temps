@@ -2900,7 +2900,7 @@ async fn start_service(
     request_body = RetryClusterRequest,
     responses(
         (status = 200, description = "Cluster retry initiated", body = ExternalServiceInfo),
-        (status = 400, description = "Service is not a failed cluster; another Retry, the removal of a member or an in-place restore of it is running; there are too many members, or they cannot be placed as requested (an unknown node, for example); a member's data volume may be another service's; or something the failed attempt left could not be cleared. `detail` says what to do before the next Retry; in the last case other members' containers may already have been removed"),
+        (status = 400, description = "Service is not a failed cluster; it is still being created; another Retry, the removal of a member or an in-place restore of it is running; there are too many members, or they cannot be placed as requested (an unknown node, for example); a member's data volume may be another service's; or something the failed attempt left could not be cleared. `detail` says what to do before the next Retry; in the last case other members' containers may already have been removed"),
         (status = 403, description = "Insufficient permissions or deployment-token caller"),
         (status = 404, description = "Service not found"),
         (status = 409, description = "Another service has the container name of the monitor on its node, or too few member numbers are free"),
@@ -4900,7 +4900,12 @@ mod tests {
                 .as_str()
                 .is_some_and(|text| text.contains(what))
         };
-        for what in ["another Retry", "removal of a member", "in-place restore"] {
+        for what in [
+            "still being created",
+            "another Retry",
+            "removal of a member",
+            "in-place restore",
+        ] {
             assert!(mentions(status.as_str(), what), "{what}");
             assert!(!mentions("409", what), "{what}");
         }
