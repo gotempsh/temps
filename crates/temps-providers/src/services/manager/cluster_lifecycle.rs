@@ -3,6 +3,7 @@
 
 //! Cluster start/stop claims, role reconcilers and cluster retry.
 
+use super::requested_members::{requested_members, requested_members_column};
 use crate::services::*;
 use chrono::Utc;
 use sea_orm::{
@@ -541,17 +542,7 @@ impl ExternalServiceManager {
         // Reconstruct member specs from preserved records if none were provided
         let effective_members: Vec<ClusterMemberRequest> = if !member_requests.is_empty() {
             resolve_cluster_members(&service.name, member_requests)?
-        } else if leftover_members.is_empty() {
-            // Nothing to rebuild from: the cluster failed before any member
-            // was recorded, which is what a create without a member list used
-            // to do. Give it the default layout rather than asking the caller
-            // to guess the format.
-            info!(
-                "No member records for failed cluster {}; retrying with the default layout",
-                service_id
-            );
-            default_cluster_members()
-        } else {
+        } else if !leftover_members.is_empty() {
             info!(
                 "Reconstructing member config from {} preserved records for service {}",
                 leftover_members.len(),
@@ -564,6 +555,24 @@ impl ExternalServiceManager {
                     node_id: m.node_id,
                 })
                 .collect()
+        } else if let Some(requested) = requested_members(&service)? {
+            info!(
+                "No member records for failed cluster {}; retrying with the {} members that were \
+                 asked for",
+                service_id,
+                requested.len()
+            );
+            requested
+        } else {
+            // Nothing to rebuild from: the cluster failed before any member
+            // was recorded, which is what a create without a member list used
+            // to do. Give it the default layout rather than asking the caller
+            // to guess the format.
+            info!(
+                "No member records for failed cluster {}; retrying with the default layout",
+                service_id
+            );
+            default_cluster_members()
         };
         // Before tearing anything down: a member list that cannot fit would
         // only fail again after the leftover members were removed.
@@ -585,13 +594,20 @@ impl ExternalServiceManager {
                     }
                     other => other,
                 })?;
-        self.new_cluster_ordinals(lock, service_id, &service.name, &effective_members)
+        // What else has a name is looked up before the clean-up, with no lock held.
+        let taken = std::collections::HashSet::new();
+        self.new_cluster_ordinals(lock, service_id, &service.name, &effective_members, &taken)
             .await?;
+
+        // The clean-up deletes the rows, and the rebuild may fail before it
+        // writes new ones.
+        let requested = requested_members_column(&service.name, &effective_members)?;
 
         // Update status to "creating" and clear previous error
         let mut service_update: external_services::ActiveModel = service.into();
         service_update.status = Set("creating".to_string());
         service_update.error_message = Set(None);
+        service_update.requested_members = Set(Some(requested));
         service_update.updated_at = Set(Utc::now());
         service_update.update(lock).await?;
         Ok((leftover_members, effective_members))
@@ -605,7 +621,9 @@ impl ExternalServiceManager {
     ///
     /// If `member_requests` is empty, the original member configuration is
     /// reconstructed from the preserved `service_members` records (which are
-    /// now kept with "failed" status instead of being deleted on rollback).
+    /// now kept with "failed" status instead of being deleted on rollback), or
+    /// from what was asked for if it failed before it had any
+    /// ([`super::requested_members`]).
     pub async fn retry_cluster(
         &self,
         service_id: i32,

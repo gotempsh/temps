@@ -5221,6 +5221,7 @@ mod tests {
             healthcheck_retries: None,
             claim_token: None,
             claim_heartbeat_at: None,
+            requested_members: None,
         };
         let linked_service = project_services::Model {
             id: 1,
@@ -5344,6 +5345,7 @@ mod tests {
             healthcheck_retries: None,
             claim_token: None,
             claim_heartbeat_at: None,
+            requested_members: None,
             workload_mode: Default::default(),
         };
         let linked_service = project_services::Model {
@@ -6258,6 +6260,7 @@ mod tests {
             healthcheck_retries: None,
             claim_token: None,
             claim_heartbeat_at: None,
+            requested_members: None,
         };
         let db = Arc::new(
             MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
@@ -6437,6 +6440,7 @@ mod tests {
             healthcheck_retries: None,
             claim_token: None,
             claim_heartbeat_at: None,
+            requested_members: None,
         };
         let link = project_services::Model {
             id: 1,

@@ -340,6 +340,11 @@ async fn test_a_restore_rebuild_replaces_the_previous_rows_in_the_same_transacti
             vec![service_member_model(11, 0, "monitor")],
             vec![service_member_model(12, 1, "replica")],
         ])
+        // The requested members are cleared
+        .append_exec_results([sea_orm::MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        }])
         .into_connection();
     let results = [
         cluster_member_result(0, "monitor"),
@@ -416,6 +421,11 @@ async fn test_precreated_cluster_topology_is_one_transaction() {
             vec![service_member_model(1, 0, "monitor")],
             vec![service_member_model(2, 1, "replica")],
         ])
+        // The requested members are cleared
+        .append_exec_results([sea_orm::MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        }])
         .into_connection();
     let results = [
         cluster_member_result(0, "monitor"),
@@ -472,6 +482,16 @@ async fn test_precreated_cluster_topology_is_one_transaction() {
     // concurrent creation sees the block as taken.
     assert!(inserts[0].contains("Int(Some(6070))"), "{}", inserts[0]);
     assert!(inserts[1].contains("Int(Some(6071))"), "{}", inserts[1]);
+    // With the rows there, the service does not keep what was asked for.
+    let cleared: Vec<_> = statements
+        .iter()
+        .filter(|statement| statement.sql.contains("requested_members"))
+        .collect();
+    assert_eq!(cleared.len(), 1, "{cleared:?}");
+    assert_eq!(
+        cleared[0].values.as_ref().expect("values").0,
+        [sea_orm::Value::Json(None), sea_orm::Value::Int(Some(7))]
+    );
 }
 
 /// Regression: the port block was chosen without being reserved, and

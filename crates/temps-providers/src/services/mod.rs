@@ -152,6 +152,15 @@ pub(crate) async fn control_plane_member_dial_host<C: sea_orm::ConnectionTrait>(
     }
 }
 
+/// The `port` recorded for the monitor `container_name` of a cluster. A monitor
+/// without one was never created: whatever listens on its host then is not it,
+/// and must not be offered the cluster's credentials.
+pub(crate) fn cluster_monitor_port(container_name: &str, port: Option<i32>) -> Result<i32, String> {
+    port.ok_or_else(|| {
+        format!("no port is recorded for monitor '{container_name}', so it was never created")
+    })
+}
+
 /// Every field is `Arc`-wrapped, so `Clone` is a cheap refcount bump that
 /// shares the SAME `reconciler_shutdowns` map with the original -- unlike
 /// `ExternalServiceManager::new(...)`, which always allocates a fresh, empty

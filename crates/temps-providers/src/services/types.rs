@@ -207,7 +207,7 @@ pub(super) fn default_topology() -> String {
 }
 
 /// Request spec for a single cluster member.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClusterMemberRequest {
     /// Service-type-specific role (e.g., "monitor", "primary", "replica")
     pub role: String,

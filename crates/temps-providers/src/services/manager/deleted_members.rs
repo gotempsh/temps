@@ -839,6 +839,7 @@ mod tests {
                     service.id + 1,
                     "orders",
                     &[on_worker("monitor"), on_worker("primary")],
+                    &std::collections::HashSet::new(),
                 )
                 .await
                 .expect("names")

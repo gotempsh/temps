@@ -228,6 +228,7 @@ use absent_removal::{container_already_absent, remove_absent_service_volumes};
 mod attachments;
 mod container_name;
 mod create_claim;
+mod data_volume;
 use container_name::name_of_container;
 use create_claim::{create_refused, CreateInProgress, WorkloadCreateInProgress};
 pub mod identified_removal;
@@ -1620,20 +1621,17 @@ pub async fn service_status(
                 state: lifecycle,
                 compute_ip,
                 observed,
+                data_volume: None,
             })
             .into_response()
         }
         Err(e) => {
             // Container not found = not running
-            if e.to_string().contains("404") || e.to_string().contains("No such container") {
+            if container_already_absent(&e) {
                 ok_response(ServiceStatus {
+                    data_volume: Some(data_volume::look_up(docker, &name).await),
                     container_name: name,
-                    container_id: None,
-                    running: false,
-                    health: None,
-                    state: None,
-                    compute_ip: None,
-                    observed: None,
+                    ..Default::default()
                 })
                 .into_response()
             } else {
@@ -2431,6 +2429,7 @@ pub async fn list_services(State(state): State<Arc<AgentState>>) -> impl IntoRes
                         state: c.state.as_ref().map(|s| s.to_string()),
                         compute_ip: None,
                         observed: None,
+                        data_volume: None,
                     }
                 })
                 .collect();
@@ -4014,6 +4013,10 @@ mod failed_create_cleanup_tests {
         fail_start: bool,
         /// Volumes that exist before the create, made by nobody it knows.
         existing_volumes: std::collections::HashSet<String>,
+        /// How many more inspections of a volume fail.
+        failing_volumes: std::sync::atomic::AtomicUsize,
+        /// Fail inspecting containers, with this message.
+        fail_containers: Option<&'static str>,
         events: std::sync::Mutex<Vec<String>>,
         /// Labels of the container under the requested name, once there is one.
         container_labels: std::sync::Mutex<Option<serde_json::Value>>,
@@ -4031,6 +4034,8 @@ mod failed_create_cleanup_tests {
                 fail_networks: false,
                 fail_start: false,
                 existing_volumes: Default::default(),
+                failing_volumes: Default::default(),
+                fail_containers: None,
                 events: Default::default(),
                 container_labels: Default::default(),
                 joined: Default::default(),
@@ -4044,6 +4049,17 @@ mod failed_create_cleanup_tests {
 
         fn failing_start(mut self) -> Self {
             self.fail_start = true;
+            self
+        }
+
+        fn failing_volumes(self, times: usize) -> Self {
+            self.failing_volumes
+                .store(times, std::sync::atomic::Ordering::SeqCst);
+            self
+        }
+
+        fn failing_containers(mut self, message: &'static str) -> Self {
+            self.fail_containers = Some(message);
             self
         }
 
@@ -4126,8 +4142,25 @@ mod failed_create_cleanup_tests {
                     .into_response()
             }
             (Method::GET, p) if p.starts_with("volumes/") => {
-                daemon.record(format!("inspect volume {}", &p["volumes/".len()..]));
-                (StatusCode::NOT_FOUND, message("no such volume")).into_response()
+                let name = &p["volumes/".len()..];
+                daemon.record(format!("inspect volume {name}"));
+                use std::sync::atomic::Ordering::SeqCst;
+                let fails = daemon
+                    .failing_volumes
+                    .try_update(SeqCst, SeqCst, |left| left.checked_sub(1))
+                    .is_ok();
+                if fails {
+                    let failed = StatusCode::INTERNAL_SERVER_ERROR;
+                    (failed, message("cannot read volumes")).into_response()
+                } else if daemon.existing_volumes.contains(name) {
+                    axum::Json(serde_json::json!({
+                        "Name": name, "Driver": "local", "Mountpoint": "/stub",
+                        "Labels": {}, "Scope": "local", "Options": {}
+                    }))
+                    .into_response()
+                } else {
+                    (StatusCode::NOT_FOUND, message("no such volume")).into_response()
+                }
             }
             (Method::DELETE, p) if p.starts_with("volumes/") => {
                 daemon.record(format!("remove volume {}", &p["volumes/".len()..]));
@@ -4225,6 +4258,10 @@ mod failed_create_cleanup_tests {
             }
             (Method::GET, p) if p.starts_with("containers/") && p.ends_with("/json") => {
                 daemon.record("inspect container".to_string());
+                if let Some(failure) = daemon.fail_containers {
+                    let failed = StatusCode::INTERNAL_SERVER_ERROR;
+                    return (failed, message(failure)).into_response();
+                }
                 match daemon.container_labels.lock().expect("labels").clone() {
                     Some(labels) => (
                         StatusCode::OK,
@@ -4304,6 +4341,90 @@ mod failed_create_cleanup_tests {
                 .await
                 .into_response()
         })
+    }
+
+    /// The control plane gives a new cluster member a name only if no data volume
+    /// is left under it: the status says so when no container has the name, and
+    /// asks Docker nothing more when one has.
+    #[tokio::test]
+    async fn a_status_without_a_container_says_whether_its_volume_is_there() {
+        use axum::response::IntoResponse;
+        let docker_with = |volume| {
+            StubDaemon::new(Pull::Hang, ContainerCreate::Created, false)
+                .with_existing_volume(volume)
+        };
+        for (daemon, container, data_volume) in [
+            (docker_with("orders_data"), false, Some("present")),
+            (docker_with("other_data"), false, Some("absent")),
+            (
+                docker_with("orders_data").failing_volumes(2),
+                false,
+                Some("unknown"),
+            ),
+            // One error is not an answer yet.
+            (
+                docker_with("orders_data").failing_volumes(1),
+                false,
+                Some("present"),
+            ),
+            (docker_with("orders_data"), true, None),
+        ] {
+            let failing = daemon
+                .failing_volumes
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let daemon = std::sync::Arc::new(daemon);
+            if container {
+                *daemon.container_labels.lock().expect("labels") = Some(serde_json::json!({}));
+            }
+            let (state, server) = agent_on(&daemon).await;
+
+            let response = super::service_status(
+                axum::extract::State(state),
+                axum::extract::Path("orders".to_string()),
+            )
+            .await
+            .into_response();
+            let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .expect("the answer");
+            let answer: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+
+            assert_eq!(
+                answer["data"]["data_volume"].as_str(),
+                data_volume,
+                "{answer}"
+            );
+            assert_eq!(
+                daemon.count("inspect volume"),
+                usize::from(!container) + failing.min(1),
+                "{:?}",
+                daemon.events()
+            );
+            server.abort();
+        }
+    }
+
+    /// Docker's error says "404", and not that there is no such container: the
+    /// status is not known then, and is not reported as a free name.
+    #[tokio::test]
+    async fn an_error_that_mentions_404_is_not_a_missing_container() {
+        use axum::response::IntoResponse;
+        let daemon = StubDaemon::new(Pull::Hang, ContainerCreate::Created, false)
+            .failing_containers("the registry mirror answered 404: No such container");
+        let (state, server) = agent_on(&std::sync::Arc::new(daemon)).await;
+
+        let response = super::service_status(
+            axum::extract::State(state),
+            axum::extract::Path("orders".to_string()),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        server.abort();
     }
 
     /// Regression: the control plane gives up on a create after its request

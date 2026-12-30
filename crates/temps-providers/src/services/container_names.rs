@@ -94,6 +94,20 @@ pub(crate) enum HeldAs {
     Restore,
 }
 
+/// What tells that the container under a name is a service's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ContainerEvidence {
+    /// Its container is on record under the name.
+    Recorded,
+    /// It runs, or did, so its container has the name, or one of these others.
+    RunsAsOneOf { others: Vec<String> },
+    /// Nothing: it may never have had a container.
+    Nothing,
+}
+
+/// The states of a service that has a container.
+const WITH_A_CONTAINER: [&str; 5] = ["running", "stopping", "stopped", "starting", "unavailable"];
+
 /// A service that has a container name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ContainerNameHolder {
@@ -104,6 +118,7 @@ pub(crate) struct ContainerNameHolder {
     pub node_id: Option<i32>,
     /// Docker's id of the container, for a [`HeldAs::Member`] that has one.
     pub container_id: Option<String>,
+    pub evidence: ContainerEvidence,
 }
 
 impl ContainerNameHolder {
@@ -122,6 +137,8 @@ struct HolderRow {
     name: String,
     node_id: Option<i32>,
     container_id: Option<String>,
+    service_type: String,
+    status: String,
     /// The encrypted parameters of a `bare_name` or a `name`, which may name
     /// the service's container. `NULL` for the others.
     config: Option<String>,
@@ -137,10 +154,26 @@ fn recorded_container(encryption: &EncryptionService, config: Option<&str>) -> O
 }
 
 impl HolderRow {
-    /// Whether the service's container is recorded under another name.
-    fn has_another_container(&self, encryption: &EncryptionService) -> bool {
-        recorded_container(encryption, self.config.as_deref())
-            .is_some_and(|name| name != self.container)
+    /// What tells that a service that is `held_as` one has its container under
+    /// the name, with the name `recorded` in its parameters.
+    fn evidence(&self, held_as: HeldAs, recorded: Option<&str>) -> ContainerEvidence {
+        let imported = self.held_as == "container";
+        if imported || recorded == Some(self.container.as_str()) {
+            return ContainerEvidence::Recorded;
+        }
+        if !matches!(held_as, HeldAs::ItsContainer | HeldAs::ItsName)
+            || !WITH_A_CONTAINER.contains(&self.status.as_str())
+        {
+            return ContainerEvidence::Nothing;
+        }
+        // Only a worker ever ran a service under its bare name.
+        let mut others = match self.node_id {
+            Some(_) => container_names_of(&self.service_type, "standalone", &self.name),
+            None => Vec::new(),
+        };
+        others.extend(self.node_id.map(|_| self.name.clone()));
+        others.retain(|name| *name != self.container);
+        ContainerEvidence::RunsAsOneOf { others }
     }
 
     /// `None` for a service that is only called like the container.
@@ -148,10 +181,14 @@ impl HolderRow {
         self,
         encryption: &EncryptionService,
     ) -> Result<Option<ContainerNameHolder>, DbErr> {
+        let recorded = recorded_container(encryption, self.config.as_deref());
+        let has_another = recorded
+            .as_ref()
+            .is_some_and(|name| *name != self.container);
         let held_as = match self.held_as.as_str() {
-            "bare_name" if self.has_another_container(encryption) => return Ok(None),
+            "bare_name" if has_another => return Ok(None),
             "container" | "bare_name" => HeldAs::ItsContainer,
-            "name" if self.has_another_container(encryption) => HeldAs::ItsNameOnly,
+            "name" if has_another => HeldAs::ItsNameOnly,
             "name" => HeldAs::ItsName,
             "name_only" => HeldAs::ItsNameOnly,
             "member" => HeldAs::Member,
@@ -164,6 +201,7 @@ impl HolderRow {
                 )))
             }
         };
+        let evidence = self.evidence(held_as, recorded.as_deref());
         let owner = match held_as {
             HeldAs::Restore => ContainerNameOwner::Restore {
                 restore_run_id: self.id,
@@ -180,6 +218,7 @@ impl HolderRow {
             owner,
             node_id: self.node_id,
             container_id: self.container_id.filter(|id| !id.is_empty()),
+            evidence,
         }))
     }
 }
@@ -196,33 +235,33 @@ WITH wanted AS (
         AS w(container text, cluster text, service_type text, service text)
 )
 SELECT w.container, 'container' AS held_as, s.id, s.name, s.node_id, NULL::text AS container_id,
-       NULL::text AS config
+       NULL::text AS config, s.service_type, s.status
   FROM wanted w JOIN external_services s ON s.container_name = w.container
  WHERE w.service IS NULL AND s.id IS DISTINCT FROM $2
 UNION ALL
-SELECT w.container, 'bare_name', s.id, s.name, s.node_id, NULL, s.config
+SELECT w.container, 'bare_name', s.id, s.name, s.node_id, NULL, s.config, s.service_type, s.status
   FROM wanted w JOIN external_services s ON s.name = w.container
  WHERE w.service IS NULL AND s.id IS DISTINCT FROM $2
    AND s.node_id IS NOT NULL AND s.topology <> 'cluster' AND s.container_name IS NULL
 UNION ALL
 SELECT w.container, CASE WHEN s.container_name IS NULL THEN 'name' ELSE 'name_only' END,
        s.id, s.name, s.node_id, NULL,
-       CASE WHEN s.container_name IS NULL THEN s.config END
+       CASE WHEN s.container_name IS NULL THEN s.config END, s.service_type, s.status
   FROM wanted w JOIN external_services s
     ON s.name = w.service AND s.service_type = w.service_type AND s.topology <> 'cluster'
  WHERE s.id IS DISTINCT FROM $2
 UNION ALL
-SELECT w.container, 'member', s.id, s.name, m.node_id, m.container_id, NULL
+SELECT w.container, 'member', s.id, s.name, m.node_id, m.container_id, NULL, s.service_type, s.status
   FROM wanted w
   JOIN service_members m ON m.container_name = w.container
   JOIN external_services s ON s.id = m.service_id
  WHERE w.service IS NULL AND s.id IS DISTINCT FROM $2
 UNION ALL
-SELECT w.container, 'range', s.id, s.name, s.node_id, NULL, NULL
+SELECT w.container, 'range', s.id, s.name, s.node_id, NULL, NULL, s.service_type, s.status
   FROM wanted w JOIN external_services s ON s.name = w.cluster AND s.topology = 'cluster'
  WHERE s.id IS DISTINCT FROM $2
 UNION ALL
-SELECT w.container, 'restore', r.id, r.target_service_name, NULL, NULL, NULL
+SELECT w.container, 'restore', r.id, r.target_service_name, NULL, NULL, NULL, s.service_type, r.status
   FROM wanted w
   JOIN restore_runs r ON r.target_service_name = w.service
   JOIN external_services s ON s.id = r.source_service_id AND s.service_type = w.service_type

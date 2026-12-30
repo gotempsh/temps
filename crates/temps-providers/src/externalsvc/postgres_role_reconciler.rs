@@ -209,7 +209,7 @@ pub enum ReconcilerError {
     #[error("Monitor not found for cluster service {service_id}")]
     MonitorMissing { service_id: i32 },
 
-    #[error("Monitor for cluster service {service_id} has no compute_ip yet")]
+    #[error("The address of the monitor of cluster service {service_id} is not known yet")]
     MonitorNotReady { service_id: i32 },
 
     #[error("Failed to connect to monitor at {host}:{port} for service {service_id}: {reason}")]
@@ -597,7 +597,11 @@ pub async fn reconcile_once(
         warn!(service_id, reason = %reason, "Cluster monitor address is not known yet");
         ReconcilerError::MonitorNotReady { service_id }
     })?;
-    let monitor_port = monitor.port.unwrap_or(5432);
+    let monitor_port = crate::services::cluster_monitor_port(&monitor.container_name, monitor.port)
+        .map_err(|reason| {
+            warn!(service_id, reason = %reason, "Cluster monitor port is not known yet");
+            ReconcilerError::MonitorNotReady { service_id }
+        })?;
 
     // Build {nodehost → compute_ip} for the role-record DNS targets.
     // pg_auto_failover's `nodehost` is the worker's underlay IP
