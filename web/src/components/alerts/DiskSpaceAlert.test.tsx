@@ -141,3 +141,40 @@ test('ignores a stored dismissal it cannot read', () => {
   localStorage.setItem(DISMISSED_KEY, JSON.stringify({ mount: 7 }))
   expect(shown(mount([{ mount: '/data', percent: 83.3 }]).view)).not.toBeNull()
 })
+
+test('returns for a new episode of a disk that recovered while another kept alerting', async () => {
+  const { view, set } = mount([
+    { mount: '/data', percent: 95 },
+    { mount: '/backup', percent: 85 },
+  ])
+  dismiss(view)
+  expect(shown(view)).toBeNull()
+  // /data recovers; /backup is still over the threshold and is announced.
+  await set([{ mount: '/backup', percent: 85 }])
+  expect(view.getByText('/backup')).toBeTruthy()
+  expect(localStorage.getItem(DISMISSED_KEY)).toBeNull()
+  // /data fills up again: a new episode, not the one that was dismissed.
+  await set([
+    { mount: '/data', percent: 95 },
+    { mount: '/backup', percent: 85 },
+  ])
+  expect(shown(view)?.textContent).toBe('Disk space critically low')
+  expect(view.getByText('/data')).toBeTruthy()
+})
+
+test('a dismissed disk stays dismissed while it is still over the threshold beside another', async () => {
+  const { view, set } = mount([
+    { mount: '/data', percent: 95 },
+    { mount: '/backup', percent: 85 },
+  ])
+  dismiss(view)
+  await set([
+    { mount: '/data', percent: 96 },
+    { mount: '/backup', percent: 86 },
+  ])
+  expect(shown(view)).toBeNull()
+  expect(JSON.parse(localStorage.getItem(DISMISSED_KEY) ?? 'null')).toEqual({
+    mount: '/data',
+    severity: 'critical',
+  })
+})

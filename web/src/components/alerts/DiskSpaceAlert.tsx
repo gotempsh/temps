@@ -88,7 +88,8 @@ function covers(
  * Dismissing it is remembered in this browser, so it does not return on the
  * next page load or sign-in. It comes back when there is something new to
  * say: the disk reached critical, another disk became the worst one, or the
- * disk recovered and filled up again.
+ * disk recovered and filled up again (whether or not another disk kept
+ * alerting meanwhile).
  */
 export function DiskSpaceAlert({ dismissible = true }: DiskSpaceAlertProps) {
   const { data } = useDiskStatus()
@@ -101,13 +102,18 @@ export function DiskSpaceAlert({ dismissible = true }: DiskSpaceAlertProps) {
     undefined
   )
 
-  // Monitoring answered and no disk is over the threshold: the episode the
-  // dismissal was for is over, so the next one is announced.
-  const recovered = data?.enabled === true && alerts.length === 0
-  if (recovered && dismissal) setDismissal(null)
+  // Monitoring answered and the dismissed disk is no longer over the
+  // threshold: the episode the dismissal was for is over, so that disk's
+  // next one is announced. Another disk still alerting does not keep it.
+  const recovered =
+    data?.enabled === true &&
+    dismissal !== null &&
+    !alerts.some((alert) => alert.mount_point === dismissal.mount)
+  if (recovered) setDismissal(null)
+  // The browser keeps what is dismissed now, whichever way it changed.
   useEffect(() => {
-    if (recovered) storeDismissal(null)
-  }, [recovered])
+    storeDismissal(dismissal)
+  }, [dismissal])
 
   if (!data?.enabled || !worst) {
     return null
@@ -119,9 +125,7 @@ export function DiskSpaceAlert({ dismissible = true }: DiskSpaceAlertProps) {
   }
 
   const dismiss = () => {
-    const next = { mount: worst.mount_point, severity }
-    setDismissal(next)
-    storeDismissal(next)
+    setDismissal({ mount: worst.mount_point, severity })
   }
 
   const isCritical = severity === 'critical'
