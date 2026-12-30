@@ -3220,21 +3220,7 @@ async fn delete_backup(
     let (deleted, deleted_objects) = match app_state.backup_service.delete_backup(&id).await {
         Ok(result) => result,
         Err(error) => {
-            let (outcome, deleted_objects) = match &error {
-                BackupError::PartialDeletion {
-                    deleted_objects, ..
-                } => ("partial", *deleted_objects),
-                _ => ("failed", 0),
-            };
-            let failed = BackupDeletedAudit {
-                context: audit_context,
-                backup_id: existing.backup_id,
-                s3_source_id: existing.s3_source_id,
-                s3_location: existing.s3_location,
-                outcome: outcome.to_string(),
-                failure_reason: Some(error.to_string()),
-                deleted_objects,
-            };
+            let failed = failed_deletion_audit(audit_context, existing, &error);
             if let Err(audit_error) = app_state.audit_service.create_audit_log(&failed).await {
                 error!(error = %audit_error, "Failed to create backup deletion failure audit log");
             }
@@ -3415,7 +3401,7 @@ async fn cleanup_expired_backups(
                 partially_deleted_backup_ids: Vec::new(),
                 partially_deleted_backup_ids_truncated: false,
                 outcome: "failed".to_string(),
-                failure_reason: Some(error.to_string()),
+                failure_reason: Some(error.client_message()),
             };
             if let Err(audit_error) = app_state.audit_service.create_audit_log(&failed).await {
                 error!(error = %audit_error, "Failed to create retention cleanup failure audit log");
@@ -4097,6 +4083,31 @@ async fn list_backup_alerts(
     Ok(Json(BackupAlertListResponse { alerts }))
 }
 
+/// The audit entry of a deletion that ended with `error`. Whoever may read the
+/// audit log is a client too, so it says what a client may read; the container
+/// runtime's message is in the server log.
+fn failed_deletion_audit(
+    context: AuditContext,
+    backup: temps_entities::backups::Model,
+    error: &BackupError,
+) -> BackupDeletedAudit {
+    let (outcome, deleted_objects) = match error {
+        BackupError::PartialDeletion {
+            deleted_objects, ..
+        } => ("partial", *deleted_objects),
+        _ => ("failed", 0),
+    };
+    BackupDeletedAudit {
+        context,
+        backup_id: backup.backup_id,
+        s3_source_id: backup.s3_source_id,
+        s3_location: backup.s3_location,
+        outcome: outcome.to_string(),
+        failure_reason: Some(error.client_message()),
+        deleted_objects,
+    }
+}
+
 fn audit_context(auth: &temps_auth::AuthContext, metadata: &RequestMetadata) -> AuditContext {
     AuditContext {
         user_id: auth.user_id(),
@@ -4190,6 +4201,65 @@ mod tests {
         assert_eq!(
             problem.body["detail"],
             "The backup operation could not be completed"
+        );
+    }
+
+    /// The audit log is read through the API as well, so it does not say more
+    /// than the response did.
+    #[test]
+    fn a_failed_deletion_is_audited_without_the_container_runtimes_message() {
+        let backup = temps_entities::backups::Model {
+            id: 7,
+            name: "Backup 7".to_string(),
+            backup_id: "backup-7".to_string(),
+            schedule_id: None,
+            schedule_run_id: None,
+            backup_type: "full".to_string(),
+            state: "completed".to_string(),
+            started_at: chrono::Utc::now(),
+            finished_at: Some(chrono::Utc::now()),
+            s3_source_id: 1,
+            s3_location: "s3://bucket/path".to_string(),
+            error_message: None,
+            metadata: "{}".to_string(),
+            checksum: None,
+            compression_type: "lz4".to_string(),
+            created_by: 1,
+            expires_at: None,
+            size_bytes: Some(1024),
+            file_count: None,
+            tags: "[]".to_string(),
+        };
+        let audited = |error: BackupError| {
+            let context = AuditContext {
+                user_id: 1,
+                ip_address: None,
+                user_agent: "test".to_string(),
+            };
+            failed_deletion_audit(context, backup.clone(), &error)
+        };
+
+        let failed = audited(BackupError::BackupCleanupUnavailable {
+            backup_id: backup.backup_id.clone(),
+            problem: "Docker on the control plane did not answer".to_string(),
+            reason: "connect /internal/docker.sock".to_string(),
+        });
+        assert_eq!(
+            (failed.outcome.as_str(), failed.deleted_objects),
+            ("failed", 0)
+        );
+        let reason = failed.failure_reason.unwrap_or_default();
+        assert!(reason.contains("Docker on the control plane"), "{reason}");
+        assert!(!reason.contains("docker.sock"), "{reason}");
+
+        let partial = audited(BackupError::PartialDeletion {
+            backup_id: backup.backup_id.clone(),
+            deleted_objects: 1,
+            reason: "archive cleanup failed".to_string(),
+        });
+        assert_eq!(
+            (partial.outcome.as_str(), partial.deleted_objects),
+            ("partial", 1)
         );
     }
 
