@@ -23,7 +23,7 @@ pub(super) async fn look_up(docker: &bollard::Docker, name: &str) -> LeftDataVol
     let inspected = tokio::time::timeout(LIMIT, async {
         match docker.inspect_volume(&volume).await {
             Err(error) if !container_already_absent(&error) => {
-                tracing::debug!(%volume, %error, "Looking up a service's data volume again");
+                tracing::warn!(%volume, %error, "Could not look up a service's data volume; asking again");
                 tokio::time::sleep(RETRY_AFTER).await;
                 docker.inspect_volume(&volume).await
             }
