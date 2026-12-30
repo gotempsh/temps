@@ -17,19 +17,19 @@ use crate::services::{AddressInput, MailboxService, SetupService};
 
 const WEBHOOK: &str = "https://temps.example.com/api/t/webhook/ses-inbound";
 
-struct Harness {
+pub(in crate::services) struct Harness {
     _db: temps_test_utils::TestDatabase,
-    db: Arc<DatabaseConnection>,
-    fx: Fixture,
-    aws: FakeAws,
-    jobs: RecordingQueue,
-    ingest: IngestService,
-    mailbox: MailboxService,
-    domain: email_inbound_domains::Model,
+    pub db: Arc<DatabaseConnection>,
+    pub fx: Fixture,
+    pub aws: FakeAws,
+    pub jobs: RecordingQueue,
+    pub ingest: IngestService,
+    pub mailbox: MailboxService,
+    pub domain: email_inbound_domains::Model,
 }
 
 impl Harness {
-    async fn new() -> Option<Self> {
+    pub async fn new() -> Option<Self> {
         let test_db = database().await?;
         let db = test_db.db.clone();
         let fx = fixture(&db, None).await;
@@ -66,15 +66,15 @@ impl Harness {
         })
     }
 
-    fn topic(&self) -> String {
+    pub fn topic(&self) -> String {
         self.domain.topic_arn.clone().unwrap()
     }
 
-    fn bucket(&self) -> String {
+    pub fn bucket(&self) -> String {
         self.domain.bucket.clone().unwrap()
     }
 
-    async fn address(
+    pub async fn address(
         &self,
         local: &str,
         deliver_suspicious: bool,
@@ -92,7 +92,7 @@ impl Harness {
     }
 
     /// Put a message in the bucket and return its notification body.
-    fn deliver(&self, message_id: &str, recipients: &[&str]) -> String {
+    pub fn deliver(&self, message_id: &str, recipients: &[&str]) -> String {
         let key = format!("mail/{message_id}");
         self.aws
             .put_object(&self.bucket(), &key, &multipart_message(recipients[0]));
@@ -281,7 +281,7 @@ async fn suspicious_mail_is_stored_but_announced_only_when_allowed() {
     assert_eq!(outbox(&h).await.len(), 1, "a virus is never announced");
 }
 
-async fn outbox(h: &Harness) -> Vec<temps_entities::webhook_outbox::Model> {
+pub(in crate::services) async fn outbox(h: &Harness) -> Vec<temps_entities::webhook_outbox::Model> {
     temps_entities::webhook_outbox::Entity::find()
         .filter(temps_entities::webhook_outbox::Column::ProjectId.eq(h.fx.project_id))
         .all(h.db.as_ref())
@@ -448,7 +448,7 @@ async fn a_missing_object_is_a_fetch_error_naming_the_object() {
     assert!(row.last_error.unwrap().contains("mail/gone-1"));
 }
 
-async fn stored_for(h: &Harness, recipient: &str) -> u64 {
+pub(in crate::services) async fn stored_for(h: &Harness, recipient: &str) -> u64 {
     email_inbound_messages::Entity::find()
         .filter(email_inbound_messages::Column::Recipient.eq(recipient))
         .count(h.db.as_ref())
@@ -670,6 +670,44 @@ async fn a_delayed_receipt_never_reaches_an_address_recreated_for_another_projec
     assert_eq!(stored[0].project_id, other_project);
 }
 
+/// SNS was late, not Temps: the address was created before the notification
+/// came, but well after SES received the mail.
+#[tokio::test]
+async fn a_late_notification_never_reaches_an_address_created_after_the_mail_came() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    h.address("support", false).await;
+    let time = |at: chrono::DateTime<chrono::Utc>| serde_json::to_string(&at).unwrap();
+    let received_at = crate::notification::fixtures::received_at();
+    let earlier = |body: &str, minutes: i64| {
+        let at = received_at - chrono::Duration::minutes(minutes);
+        let changed = body.replace(&time(received_at), &time(at));
+        assert_ne!(changed, body);
+        changed
+    };
+
+    let body = earlier(&h.deliver("ses-late", &["support@in.example.com"]), 30);
+    let id = h.ingest.accept(&h.topic(), "sns-late", &body).await;
+    let id = id.unwrap().unwrap();
+    h.ingest.process_receipt(id).await.unwrap();
+    assert_eq!(stored_for(&h, "support@in.example.com").await, 0);
+    assert!(outbox(&h).await.is_empty(), "no webhook queued");
+    let unrouted = email_inbound_unrouted::Entity::find()
+        .count(h.db.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(unrouted, 1, "logged as unrouted instead");
+
+    // A server clock that runs a few minutes ahead must not cost a new
+    // address its first mail.
+    let body = earlier(&h.deliver("ses-first", &["support@in.example.com"]), 5);
+    let id = h.ingest.accept(&h.topic(), "sns-first", &body).await;
+    let id = id.unwrap().unwrap();
+    h.ingest.process_receipt(id).await.unwrap();
+    assert_eq!(stored_for(&h, "support@in.example.com").await, 1);
+}
+
 #[tokio::test]
 async fn a_database_error_loading_the_provider_is_retried_not_abandoned() {
     let Some(h) = Harness::new().await else {
@@ -829,4 +867,63 @@ async fn accepting_a_receipt_stamps_it_with_this_hosts_clock() {
         })
         .expect("a timestamp value");
     assert!(before <= stamped && stamped <= after, "{stamped}");
+}
+
+/// However much the sweep found, the next message that arrives is next.
+#[tokio::test]
+async fn arriving_mail_goes_ahead_of_missed_messages() {
+    let (sender, mut receipts) = mpsc::channel(4);
+    let (missed_sender, mut missed) = mpsc::channel(4);
+    for id in [1, 2] {
+        missed_sender.try_send(id).unwrap();
+    }
+    let mut next = Vec::new();
+    next.push(next_work(&mut receipts, &mut missed).await.unwrap());
+    sender.try_send(101).unwrap();
+    for _ in 0..2 {
+        next.push(next_work(&mut receipts, &mut missed).await.unwrap());
+    }
+    assert_eq!(next, [Work::Missed(1), Work::Receipt(101), Work::Missed(2)]);
+
+    drop((sender, missed_sender));
+    assert_eq!(next_work(&mut receipts, &mut missed).await, None);
+}
+
+/// What was given up long ago leaves both queues, and nothing else does.
+#[tokio::test]
+async fn only_what_was_given_up_long_ago_is_cleaned_up() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+    let statement = |sql: String| Statement::from_string(sea_orm::DbBackend::Postgres, sql);
+    let old = "now() - interval '9 days'";
+    h.db.execute(statement(format!(
+        "INSERT INTO email_inbound_missed \
+             (id, inbound_domain_id, ses_message_id, s3_key, stored_at, failures, updated_at) \
+         VALUES (1, {domain}, 'm1', 'mail/m1', now(), 0, {old}), \
+             (2, {domain}, 'm2', 'mail/m2', now(), {MAX_RECEIPT_ATTEMPTS}, {old}), \
+             (3, {domain}, 'm3', 'mail/m3', now(), {MAX_RECEIPT_ATTEMPTS}, now())",
+        domain = h.domain.id
+    )))
+    .await
+    .unwrap();
+    h.db.execute(statement(format!(
+        "INSERT INTO email_inbound_receipts \
+             (id, topic_arn, sns_message_id, body, attempts, failures, created_at, updated_at) \
+         VALUES (101, 't', 'sns-1', '{{}}', 0, 0, now(), {old}), \
+             (102, 't', 'sns-2', '{{}}', {MAX_RECEIPT_PASSES}, 0, now(), {old})"
+    )))
+    .await
+    .unwrap();
+
+    assert_eq!(h.ingest.unfinished_receipts().await.unwrap(), [101]);
+    assert_eq!(h.ingest.unfinished_missed(50).await.unwrap(), [1]);
+    let receipts = email_inbound_receipts::Entity::find()
+        .count(h.db.as_ref())
+        .await;
+    assert_eq!(receipts.unwrap(), 1);
+    let missed = email_inbound_missed::Entity::find()
+        .count(h.db.as_ref())
+        .await;
+    assert_eq!(missed.unwrap(), 2);
 }

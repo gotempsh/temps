@@ -28,6 +28,7 @@ pub use manager::{
     cpu_utilization_percent, ContainerStatsBaseline, CpuLimit, PolledContainerStats,
     CPU_LIMIT_REFRESH,
 };
+pub(crate) mod running_replay;
 mod schema;
 mod service_metadata;
 #[cfg(test)]
@@ -58,6 +59,7 @@ pub(crate) use manager::member_labels;
 pub(crate) use manager::record_wal_outcome;
 pub use manager::FinishedMemberRemovals;
 pub use manager::ImportReach;
+pub use manager::RestoreRecords;
 pub(crate) use manager::WriteGuardStep;
 pub use manager::{
     abandoned_cluster_claim, member_restart_delay, member_watch_decision, AbandonedClaim,
@@ -107,6 +109,7 @@ pub use manager::{
 pub use manager::{WalHealthReading, WalHealthUnchecked, WalProbeOutcome};
 #[cfg(test)]
 pub(crate) use manager::{HEALTHCHECK_CHANNEL, HEALTHCHECK_REGISTRY_TEST_LOCK};
+pub use running_replay::replay_that_may_run;
 pub use schema::*;
 pub use temps_providers_core::service_errors::*;
 pub use transactions::*;

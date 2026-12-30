@@ -9,7 +9,9 @@
 # "corrects" letter runs inside them, silently corrupting the very data the
 # fixture exists to preserve.
 # Vendored detection rules contain opaque regex data and upstream identifiers.
-extend-exclude = ["README.*.md", "**/__fixtures__/**", "crates/temps-credential-checks/catalog/gitleaks.toml"]
+# CHANGELOG.md is generated and never edited by hand, and the checker "corrects"
+# letters inside the commit hashes of its nightly versions.
+extend-exclude = ["README.*.md", "CHANGELOG.md", "**/__fixtures__/**", "crates/temps-credential-checks/catalog/gitleaks.toml"]
 
 [default]
 # This exact upstream Gitleaks rule ID has a historical spelling.
@@ -73,6 +75,8 @@ helth = "helth"
 rin = "rin"
 
 [default.extend-identifiers]
+# The company that makes Vault; typos "corrects" it to `HashCorp`.
+HashiCorp = "HashiCorp"
 # W3C traceparent spec example span-id used in test fixtures
 # (crates/temps-proxy/src/proxy.rs `extract_traceparent_trace_id` tests).
 # Hex string contains "ba" which the spell-checker mistakes for "by"/"be".

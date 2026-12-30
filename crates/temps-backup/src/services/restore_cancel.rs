@@ -35,7 +35,10 @@ use async_trait::async_trait;
 use chrono::Utc;
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter};
-use temps_providers::externalsvc::{RestoreCancelled, RestoreGate, ServiceType};
+use temps_entities::restore_runs::{LOGIN_RULES_NOT_REBUILT, LOGIN_RULES_REMOVED};
+use temps_providers::externalsvc::{
+    LoginRules, LoginRulesNotRecorded, RestoreCancelled, RestoreGate, ServiceType,
+};
 use temps_providers::ExternalServiceManager;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -413,6 +416,36 @@ impl<C: ConnectionTrait> RestoreGate for WorkerGate<'_, C> {
             }
         }
     }
+
+    /// Kept on the run, so it survives both the worker and a restart (see
+    /// [`super::restore_login_rules`]).
+    async fn record_login_rules(&self, state: LoginRules) -> Result<(), LoginRulesNotRecorded> {
+        use temps_entities::restore_runs::{Column, Entity};
+        let failed = |reason: String| LoginRulesNotRecorded {
+            target: self.target.clone(),
+            reason,
+        };
+        let recorded = match state {
+            LoginRules::Removed => Some(LOGIN_RULES_REMOVED),
+            LoginRules::NotRebuilt => Some(LOGIN_RULES_NOT_REBUILT),
+            LoginRules::Rebuilt => None,
+        };
+        let updated = Entity::update_many()
+            .col_expr(Column::LoginRules, Expr::value(recorded))
+            .col_expr(Column::UpdatedAt, Expr::value(Utc::now()))
+            .filter(Column::Id.eq(self.run_id))
+            .filter(Column::Status.is_in(ACTIVE_RESTORE_STATUSES))
+            .exec(self.conn)
+            .await
+            .map_err(|error| failed(format!("restore run {}: {error}", self.run_id)))?;
+        if updated.rows_affected == 0 {
+            return Err(failed(format!(
+                "restore run {} is no longer active",
+                self.run_id
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Removes a new service's container and volume that a cancelled restore
@@ -631,6 +664,7 @@ mod tests {
             cancel_requested_by: None,
             restored_login_encrypted: None,
             restored_inventory: None,
+            login_rules: None,
         }
     }
 

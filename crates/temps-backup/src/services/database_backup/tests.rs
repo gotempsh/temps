@@ -1434,6 +1434,87 @@ mod with_database {
         assert_eq!(backups_of(&service).await.len(), 1);
     }
 
+    /// Whichever starts first keeps the other out: both write into the service.
+    /// So does an in-place restore that ended without Temps knowing whether its
+    /// replay did.
+    #[tokio::test]
+    async fn a_database_and_its_whole_server_are_not_restored_at_once() {
+        use super::super::super::restore::{insert_restore_run, RestoreError};
+        use temps_entities::restore_runs;
+
+        let Some((_db, service)) = shared_server().await else {
+            return;
+        };
+        let db = service.db.as_ref();
+        db.execute_unprepared(
+            "INSERT INTO users (id, name, email, email_verified, created_at, updated_at) VALUES \
+             (1, 'Tester', 'tester@example.com', true, now(), now());
+             INSERT INTO external_services (id, name, service_type, status, topology, created_at, \
+             updated_at) VALUES (11, 'neighbour', 'postgres', 'running', 'standalone', now(), now());",
+        )
+        .await
+        .expect("a user and another service");
+        let key =
+            temps_core::EncryptionService::new("test_encryption_key_1234567890ab").expect("a key");
+        let in_place = |service_id: i32| {
+            let run = restore_runs::ActiveModel {
+                source_service_id: Set(service_id),
+                mode: Set("in_place".to_string()),
+                status: Set("running".to_string()),
+                phase: Set("restore".to_string()),
+                parameter_overrides: Set(serde_json::json!({})),
+                log_id: Set(uuid::Uuid::new_v4().to_string()),
+                attempt: Set(1),
+                created_by: Set(1),
+                ..Default::default()
+            };
+            insert_restore_run(db, &key, run, None, service_id, true)
+        };
+        let backup = insert_backup(&service, None).await;
+        let one_database = || service.record_restore(&backup, 10, "shop_restored", false, None);
+
+        let run = in_place(10).await.expect("nothing else runs");
+        let refused = |result: Result<database_restores::Model>, why: &str| {
+            assert!(
+                matches!(
+                    result,
+                    Err(DatabaseBackupError::ServiceBeingRestored { service_id: 10, restore_run_id })
+                        if restore_run_id == run.id
+                ),
+                "{why}: {result:?}"
+            );
+        };
+        refused(one_database().await, "it is running");
+        let mut unknown = run.clone().into_active_model();
+        unknown.status = Set("failed".to_string());
+        unknown.login_rules = Set(Some(restore_runs::LOGIN_RULES_REMOVED.to_string()));
+        let ended = unknown.update(db).await.expect("its end is unknown");
+        refused(one_database().await, "its end is unknown");
+
+        let mut known = ended.into_active_model();
+        known.login_rules = Set(None);
+        known.update(db).await.expect("it ended");
+        let restore = one_database().await.expect("nothing else runs");
+        let result = in_place(10).await;
+        assert!(
+            matches!(
+                &result,
+                Err(RestoreError::DatabaseRestoreActive {
+                    service_id: 10,
+                    database_restore_id,
+                    database,
+                }) if *database_restore_id == restore.id && database == "shop_restored"
+            ),
+            "{result:?}"
+        );
+        in_place(11).await.expect("another service");
+
+        let mut done = restore.into_active_model();
+        done.status = Set(STATUS_COMPLETED.to_string());
+        done.update(db).await.expect("done");
+        in_place(10).await.expect("the database restore ended");
+    }
+
     #[tokio::test]
     async fn an_expired_dump_that_cannot_be_deleted_waits_and_lets_others_go_first() {
         let Some((_db, service)) = shared_server().await else {

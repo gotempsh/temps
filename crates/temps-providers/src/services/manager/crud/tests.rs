@@ -93,6 +93,8 @@ fn image_change_db(
             // No other service has its name.
             .append_query_results([Vec::<external_services::Model>::new()])
             .append_query_results([vec![service.clone()]])
+            // No restore may be writing into it.
+            .append_query_results([Vec::<temps_entities::restore_runs::Model>::new()])
             .into_connection(),
     )
 }
@@ -3499,7 +3501,7 @@ fn a_delete_asks_whose_the_containers_are_before_it_changes_anything() {
     for question in [
         ".members_to_delete(",
         ".containers_of_clusters(",
-        ".local_instance_is_anothers(",
+        ".local_instance_is_another(",
     ] {
         let asked = body.find(question).expect("it is asked");
         assert!(asked < revocation, "{question}");
@@ -3510,7 +3512,7 @@ fn a_delete_asks_whose_the_containers_are_before_it_changes_anything() {
         .find("for legacy_name in legacy_names {")
         .expect("the delete removes the containers with an older name")..];
     let asked = sweep
-        .find(".local_instance_is_anothers(")
+        .find(".local_instance_is_another(")
         .expect("it is asked again");
     let removed = sweep.find("instance.remove()").expect("it is removed");
     assert!(asked < removed);

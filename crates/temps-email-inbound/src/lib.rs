@@ -16,6 +16,7 @@ pub mod mime;
 pub mod notification;
 pub mod plugin;
 pub mod services;
+mod stored;
 
 pub use error::InboundError;
 
