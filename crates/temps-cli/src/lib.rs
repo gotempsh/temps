@@ -16,6 +16,7 @@ pub mod commands;
 pub(crate) mod database_url_source;
 mod docker_context;
 mod file_limit;
+pub(crate) mod inherited_sockets;
 mod key_providers;
 pub mod otel_export;
 pub(crate) mod server_secrets;
@@ -610,6 +611,9 @@ fn database_url_source_or<E>(
 }
 
 pub fn run(extra_plugins: Vec<Box<dyn temps_core::plugin::TempsPlugin>>) -> anyhow::Result<()> {
+    // First of all: it owns the descriptors after stderr and changes the
+    // environment, so nothing may open a file or spawn a thread before it.
+    inherited_sockets::adopt();
     // Mutates the environment, so it runs before anything can spawn a thread.
     let docker_context = docker_context::adopt_active_docker_context();
     // Also mutates the environment: exports TEMPS_DATABASE_URL from
@@ -658,6 +662,7 @@ pub fn run(extra_plugins: Vec<Box<dyn temps_core::plugin::TempsPlugin>>) -> anyh
             tracing::warn!("{}", database_url_source::command_line_warning());
         }
     }
+    inherited_sockets::report(matches!(cli.command, Commands::Serve(_)));
     match docker_context {
         // Its output is a list for a script to read, and it uses no Docker.
         _ if matches!(cli.command, Commands::Images(_)) => {}

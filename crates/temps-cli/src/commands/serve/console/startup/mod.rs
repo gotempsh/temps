@@ -81,7 +81,10 @@ pub async fn start_console_api(params: ConsoleApiParams) -> anyhow::Result<()> {
         control_plane_tunnels,
         control_plane_private_ingress,
         handoff_gates,
+        exit,
     } = params;
+    // Whether the proxy of this installation runs here too (`--role=all`).
+    let proxy_in_process = control_plane_process.serves_public_traffic;
 
     // Count panics for the anonymous `error_summary` telemetry event. Only
     // the sanitized source location (crate-relative file:line) is recorded —
@@ -213,6 +216,8 @@ pub async fn start_console_api(params: ConsoleApiParams) -> anyhow::Result<()> {
             startup_state,
             release_listeners: handoff_gates.stop.clone(),
             drain: handoff_gates.drain.clone(),
+            exit,
+            proxy_in_process,
         },
     )
     .await

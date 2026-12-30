@@ -2129,12 +2129,13 @@ pub(super) mod status_page_host_tests {
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
             let peer = if ctx.status_page_host {
-                Some(
-                    h.lb.upstream_peer(&mut session, &mut ctx)
-                        .await?
-                        .address()
-                        .to_string(),
-                )
+                let peer = h.lb.upstream_peer(&mut session, &mut ctx).await?;
+                assert_eq!(
+                    peer.options.idle_timeout,
+                    Some(crate::CONSOLE_POOL_IDLE_TIMEOUT),
+                    "a restarting console must not close a pooled connection under a request"
+                );
+                Some(peer.address().to_string())
             } else {
                 None
             };

@@ -25,6 +25,31 @@
 /// connection" bug this timeout extension exists to fix.
 pub(super) const CONSOLE_IO_TIMEOUT_SECS: u64 = 3600;
 
+/// How long the proxy keeps an idle connection to the console for reuse.
+///
+/// A console that restarts asks its clients to stop reusing connections and
+/// gives idle ones a little longer than this before it closes them. The proxy
+/// has let go of every idle connection by then, so none is closed at the
+/// moment a request is written to it. That matters for a POST: it may have
+/// been processed when such a connection breaks, so it is never replayed and
+/// would fail.
+pub const CONSOLE_POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// How long an idle connection to `peer_addr` stays in the pool: a short time
+/// for the console, whose process restarts on its own
+/// ([`CONSOLE_POOL_IDLE_TIMEOUT`]), and the I/O timeout for everything else.
+pub(super) fn upstream_idle_timeout(
+    peer_addr: &str,
+    control_plane_addr: &str,
+    io_timeout: Option<std::time::Duration>,
+) -> Option<std::time::Duration> {
+    if !control_plane_addr.is_empty() && peer_addr == control_plane_addr {
+        Some(CONSOLE_POOL_IDLE_TIMEOUT)
+    } else {
+        io_timeout
+    }
+}
+
 /// The control-plane listener `peer_addr` belongs to, for timeout purposes.
 ///
 /// The public-only listener (ADR-051) is the same console process as
@@ -298,6 +323,30 @@ mod upstream_io_timeout_tests {
     /// 60s hot-path default before the handler finished — the import would
     /// complete successfully server-side while the browser saw a 503 with
     /// no way to tell the user it actually worked.
+    #[test]
+    fn an_idle_connection_to_the_console_is_let_go_before_a_restart_closes_it() {
+        let (console, ingress) = ("127.0.0.1:8081", "127.0.0.1:8082");
+        let io_timeout = Some(Duration::from_secs(CONSOLE_IO_TIMEOUT_SECS));
+        for peer in [console, ingress] {
+            assert_eq!(
+                upstream_idle_timeout(
+                    peer,
+                    control_plane_address(peer, console, Some(ingress)),
+                    io_timeout
+                ),
+                Some(CONSOLE_POOL_IDLE_TIMEOUT),
+                "{peer}"
+            );
+        }
+        // An application's connections keep what is configured for it.
+        assert_eq!(
+            upstream_idle_timeout("10.0.0.9:3000", console, Some(Duration::from_secs(60))),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(upstream_idle_timeout("10.0.0.9:3000", console, None), None);
+        assert_eq!(upstream_idle_timeout("", "", None), None);
+    }
+
     #[test]
     fn console_traffic_gets_the_extended_timeout() {
         let console = "10.0.0.5:8081";

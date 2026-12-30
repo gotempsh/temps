@@ -225,6 +225,11 @@ pub(crate) struct InheritedListeners {
     /// would pick a different one while the predecessor still holds this.
     #[serde(default)]
     pub(crate) tunnel_origin: Option<std::net::SocketAddr>,
+    /// Console sockets the service manager passed to the predecessor, by the
+    /// descriptor number they keep in the successor. Nothing else can bind
+    /// their addresses while the service manager holds its own copy.
+    #[serde(default)]
+    pub(crate) console_sockets: Vec<std::os::fd::RawFd>,
 }
 
 impl InheritedListeners {
@@ -348,6 +353,7 @@ async fn run_handoff(
             .map(|port| {
                 std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port)
             }),
+        console_sockets: crate::inherited_sockets::descriptors(),
     };
     if let Err(error) = inherited.write(paths) {
         warn!(
@@ -357,7 +363,7 @@ async fn run_handoff(
         );
     }
 
-    let mut successor = match Successor::spawn(binary_path, paths) {
+    let mut successor = match Successor::spawn(binary_path, paths, inherited.console_sockets) {
         Ok(successor) => successor,
         Err(error) => {
             return HandoffOutcome::Aborted {
@@ -506,19 +512,27 @@ struct Successor {
 impl Successor {
     /// Start the new binary with this process's own arguments plus
     /// `--successor <dir>`.
-    fn spawn(binary_path: &Path, paths: &HandoffPaths) -> std::io::Result<Self> {
+    ///
+    /// `console_sockets` stay open in it, under the same descriptor numbers.
+    fn spawn(
+        binary_path: &Path,
+        paths: &HandoffPaths,
+        console_sockets: Vec<std::os::fd::RawFd>,
+    ) -> std::io::Result<Self> {
         let log = paths.successor_log();
         let out = std::fs::File::create(&log)?;
         let err = out.try_clone()?;
-        let child = tokio::process::Command::new(binary_path)
+        let mut command = tokio::process::Command::new(binary_path);
+        command
             .args(successor_args(std::env::args_os().skip(1), paths.dir()))
             .stdin(std::process::Stdio::null())
             // Into a file, not a pipe: a pipe nobody drains blocks the
             // successor's first noisy boot, and the predecessor is about to
             // exit, so there would be nothing left to drain it.
             .stdout(out)
-            .stderr(err)
-            .spawn()?;
+            .stderr(err);
+        crate::inherited_sockets::pass_on(&mut command, console_sockets);
+        let child = command.spawn()?;
         Ok(Self { child, log })
     }
 

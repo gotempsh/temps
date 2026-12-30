@@ -222,8 +222,10 @@ use policy::{evaluate_request_policy, AccessRequest, IP_DENY_LOG_LIMITER};
 pub(crate) use policy::{legacy_ip_gate_denies, normalize_client_ip};
 use security_headers::{mark_served_by_proxy, strip_proxy_owned_response_headers};
 use temps_core::probe_auth::ResponseSource;
+pub use timeouts::CONSOLE_POOL_IDLE_TIMEOUT;
 use timeouts::{
-    control_plane_address, resolve_customer_io_timeout, upstream_io_timeout, TimeoutTrafficKind,
+    control_plane_address, resolve_customer_io_timeout, upstream_idle_timeout, upstream_io_timeout,
+    TimeoutTrafficKind,
 };
 use visitor::{get_session_cookie_name, get_visitor_cookie_name};
 pub use visitor::{SESSION_ID_COOKIE, VISITOR_ID_COOKIE};
@@ -4922,6 +4924,7 @@ impl ProxyHttp for LoadBalancer {
             let mut peer = Box::new(HttpPeer::new(ingress_address, false, String::new()));
             peer.options.connection_timeout = Some(std::time::Duration::from_secs(5));
             peer.options.read_timeout = Some(std::time::Duration::from_secs(30));
+            peer.options.idle_timeout = Some(CONSOLE_POOL_IDLE_TIMEOUT);
             ctx.upstream_host = Some(ingress_address.to_string());
             return Ok(peer);
         }
@@ -5109,13 +5112,14 @@ impl ProxyHttp for LoadBalancer {
         // server-side — the import completes, but the browser sees a 503
         // and the user has no way to know it worked.
         let peer_address = peer.address().to_string();
+        let control_plane = control_plane_address(
+            &peer_address,
+            self.upstream_resolver.console_address(),
+            self.upstream_resolver.console_ingress_address(),
+        );
         let io_timeout = upstream_io_timeout(
             &peer_address,
-            control_plane_address(
-                &peer_address,
-                self.upstream_resolver.console_address(),
-                self.upstream_resolver.console_ingress_address(),
-            ),
+            control_plane,
             is_websocket,
             customer_io_timeout,
         );
@@ -5132,8 +5136,8 @@ impl ProxyHttp for LoadBalancer {
         peer.options.read_timeout = io_timeout;
         peer.options.write_timeout = io_timeout;
         // Close idle pooled connections after the same window to avoid stale
-        // keep-alive reuse.
-        peer.options.idle_timeout = io_timeout;
+        // keep-alive reuse, and those to the console sooner than it does.
+        peer.options.idle_timeout = upstream_idle_timeout(&peer_address, control_plane, io_timeout);
         // A replica's node that dies sends no reset: without this a pooled
         // connection to it, and a request written on one, waits until the
         // node is marked offline. Keep-alive and the user timeout find the

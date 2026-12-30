@@ -16,9 +16,17 @@ pub(super) struct ServeInputs {
     pub(super) upgrade_probe: Option<crate::commands::serve::upgrade_telemetry::UpgradeProbe>,
     pub(super) startup_state: Arc<temps_core::console_startup::ConsoleStartupState>,
     pub(super) release_listeners: temps_core::ReleaseSignal,
-    /// Released on Ctrl+C ([`temps_core::HandoffGates::drain`]).
+    /// Released when this process exits ([`temps_core::HandoffGates::drain`]).
     pub(super) drain: temps_core::ReleaseSignal,
+    pub(super) exit: ExitSignal,
+    /// `--role=all`: the process that forwards requests here is this one.
+    pub(super) proxy_in_process: bool,
 }
+
+/// How long the background services that outlive the listeners get to stop.
+/// New connections wait for this, so it is short; what they have not sent by
+/// then they send after the restart.
+const SERVICES_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Start the platform-console listener when configured, hand the console
 /// router to the console-proxy dispatcher and the API to external plugins,
@@ -52,30 +60,28 @@ pub(super) async fn serve(
         startup_state,
         release_listeners,
         drain,
+        exit,
+        proxy_in_process,
     } = inputs;
+    let server = ConsoleServer::new();
 
-    if let (Some(router), Some(addr)) = (platform_router, PLATFORM_CONSOLE_ADDR.get()) {
-        let platform_app = Router::new()
-            .nest("/api", router)
-            .fallback(serve_original_console)
-            .layer(axum::middleware::from_fn(track_server_errors))
-            .layer(axum::middleware::from_fn_with_state(
-                admin_gate_handle.clone(),
-                crate::commands::serve::admin_gate::admin_gate,
-            ));
-        let listener = bind_console_listener(addr).await?;
-        info!("Platform console (original temps UI) listening on {addr}");
-        tokio::spawn(async move {
-            if let Err(e) = axum::serve(
-                listener,
-                platform_app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .await
-            {
-                tracing::error!("Platform console listener failed: {e}");
-            }
-        });
-    }
+    let platform_fut = match (platform_router, PLATFORM_CONSOLE_ADDR.get()) {
+        (Some(router), Some(addr)) => {
+            let platform_app = Router::new()
+                .nest("/api", router)
+                .fallback(serve_original_console)
+                .layer(axum::middleware::from_fn(track_server_errors))
+                .layer(axum::middleware::from_fn_with_state(
+                    admin_gate_handle.clone(),
+                    crate::commands::serve::admin_gate::admin_gate,
+                ));
+            let listener = bind_console_listener(addr).await?;
+            info!("Platform console (original temps UI) listening on {addr}");
+            // Serving from here on, before the rest of the console is up.
+            Some(tokio::spawn(server.serve(listener, platform_app)))
+        }
+        _ => None,
+    };
 
     info!("Plugin system initialized successfully with static file serving");
 
@@ -158,54 +164,20 @@ pub(super) async fn serve(
         }
     }
 
-    let shutdown_signal = {
-        let svc = external_plugins_service.clone();
-        let cloud = cloud_service.clone();
-        // Seal every unsealed log head so a restart never loses the last
-        // minutes of container logs (ADR-046 §1). The WAL covers crashes;
-        // this covers the ordinary upgrade restart.
-        let log_writer = plugin_manager
+    let leave = Leaving {
+        server: server.clone(),
+        exit: exit.clone(),
+        release_listeners,
+        drain,
+        proxy_in_process,
+        log_writer: plugin_manager
             .service_context()
-            .get_service::<temps_log_aggregator::ChunkWriterService>();
-        async move {
-            // Two reasons to stop, and the console treats them the same way:
-            // Ctrl+C/SIGINT, and a self-update handing this process's
-            // listeners to a successor (ADR-130 step 5). In both cases the
-            // listeners stop accepting and the background services below are
-            // wound down; the difference is only that after a handoff another
-            // process picks them straight up.
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {
-                    info!("Console API received shutdown signal, stopping background services...");
-                    crate::commands::serve::shutdown::drain_before_shutdown(&drain).await;
-                }
-                () = release_listeners.wait() => info!(
-                    "Releasing the console listeners to the new version, stopping background \
-                     services..."
-                ),
-            }
-            join_cloud_enrollment_bootstrap(enrollment_bootstrap).await;
-            if let Some(writer) = log_writer {
-                match tokio::time::timeout(std::time::Duration::from_secs(20), writer.flush_all())
-                    .await
-                {
-                    Ok(()) => info!("Log heads sealed"),
-                    Err(_) => {
-                        warn!("Sealing log heads exceeded 20s; unsealed lines stay in the WAL")
-                    }
-                }
-            }
-            if let Some(service) = cloud {
-                service.shutdown().await;
-                info!("Managed telemetry mirror shut down");
-            }
-            if let Some(service) = svc {
-                service.shutdown_all().await;
-                info!("External plugins shut down");
-            }
-        }
-        .shared()
-    };
+            .get_service::<temps_log_aggregator::ChunkWriterService>(),
+        enrollment_bootstrap,
+        cloud: cloud_service,
+        plugins: external_plugins_service,
+    }
+    .run();
 
     // Bound before `/readyz` flips, so a proxy that is told the console is
     // ready can already reach the public-only surface.
@@ -216,11 +188,19 @@ pub(super) async fn serve(
                 "Console PUBLIC-ONLY API server listening on {} (third-party callbacks, ADR-051)",
                 address
             );
-            Some((listener, app))
+            Some(server.serve(listener, app))
         }
         _ => None,
     };
-    let ingress_fut = serve_public_only(ingress, shutdown_signal.clone());
+    // This process has no such listener when a split console is started without
+    // `--console-ingress-address`.
+    let ingress_fut = async {
+        if let Some(ingress) = ingress {
+            ingress.await;
+        }
+    };
+    // Until the console has closed, a proxy in this process keeps serving.
+    let _serving = exit.hold_for_console();
 
     match config.console_admin_address.as_deref() {
         Some(admin_addr) if !admin_addr.is_empty() => {
@@ -249,19 +229,11 @@ pub(super) async fn serve(
             // route would be a bare 404. (In single-listener mode the admin
             // app's fallback answers it.)
             let public_app = public_app.fallback(temps_core::api_problems::api_route_not_found);
-            let public_fut = axum::serve(
-                public_listener,
-                public_app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .with_graceful_shutdown(shutdown_signal.clone());
+            let public_fut = server.serve(public_listener, public_app);
+            let admin_fut = server.serve(admin_listener, admin_app);
 
-            let admin_fut = axum::serve(
-                admin_listener,
-                admin_app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .with_graceful_shutdown(shutdown_signal);
-
-            tokio::try_join!(public_fut, admin_fut, ingress_fut)?;
+            report_unused_sockets(&config);
+            tokio::join!(public_fut, admin_fut, ingress_fut, leave);
         }
         _ => {
             // Single-listener mode (backwards compatible): merge public + admin
@@ -285,16 +257,121 @@ pub(super) async fn serve(
                 &config.data_dir,
             );
 
-            let console_fut = axum::serve(
-                listener,
-                merged.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .with_graceful_shutdown(shutdown_signal);
+            let console_fut = server.serve(listener, merged);
 
-            tokio::try_join!(console_fut, ingress_fut)?;
+            report_unused_sockets(&config);
+            tokio::join!(console_fut, ingress_fut, leave);
+        }
+    }
+
+    if let Some(platform) = platform_fut {
+        if let Err(error) = platform.await {
+            tracing::error!(%error, "Platform console listener failed");
         }
     }
 
     info!("Console API server exited");
     Ok(())
+}
+
+/// What the console winds down when this process, or its listeners, leave.
+struct Leaving {
+    server: ConsoleServer,
+    exit: ExitSignal,
+    release_listeners: temps_core::ReleaseSignal,
+    drain: temps_core::ReleaseSignal,
+    proxy_in_process: bool,
+    /// Seals every unsealed log head so a restart never loses the last minutes
+    /// of container logs (ADR-046 §1). The WAL covers crashes; this covers the
+    /// ordinary upgrade restart.
+    log_writer: Option<Arc<temps_log_aggregator::ChunkWriterService>>,
+    enrollment_bootstrap: Option<tokio::task::JoinHandle<()>>,
+    cloud: Option<Arc<CloudService>>,
+    plugins: Option<Arc<temps_external_plugins::ExternalPluginsService>>,
+}
+
+impl Leaving {
+    /// Wait for the end, then finish the console's requests and stop the
+    /// background services.
+    async fn run(self) {
+        // Two reasons to stop, and the console treats them the same way: this
+        // process exits, and a self-update handing this process's listeners to
+        // a successor (ADR-130 step 5). In both cases the console finishes what
+        // it is serving, and the background services below are wound down; the
+        // difference is only that after a handoff another process picks them
+        // straight up.
+        let (bounds, exiting) = tokio::select! {
+            cause = self.exit.requested() => {
+                info!("Exiting because of {cause}: finishing the console's requests...");
+                // With the proxy in this process, its connections to the
+                // console leave together with the console.
+                let bounds = if cause.expects_successor() && !self.proxy_in_process {
+                    ExitBounds::RESTART
+                } else {
+                    ExitBounds::STOP
+                };
+                (bounds, true)
+            }
+            () = self.release_listeners.wait() => {
+                info!(
+                    "Releasing the console listeners to the new version, stopping background \
+                     services..."
+                );
+                (ExitBounds::RESTART, false)
+            }
+        };
+        // Everything slow happens while the console still answers: from `close`
+        // on, new requests wait for the next process.
+        tokio::join!(
+            async {
+                self.server.settle(&bounds).await;
+                if let Some(writer) = self.log_writer {
+                    seal_log_heads(&writer).await;
+                }
+            },
+            async {
+                if exiting {
+                    crate::commands::serve::shutdown::drain_before_shutdown(&self.drain).await;
+                }
+            },
+            join_cloud_enrollment_bootstrap(self.enrollment_bootstrap),
+        );
+        self.server.close(&bounds).await;
+        info!("Console listeners closed");
+
+        let stop_services = async {
+            if let Some(service) = self.cloud {
+                service.shutdown().await;
+                info!("Managed telemetry mirror shut down");
+            }
+            if let Some(service) = self.plugins {
+                service.shutdown_all().await;
+                info!("External plugins shut down");
+            }
+        };
+        if tokio::time::timeout(SERVICES_STOP_TIMEOUT, stop_services)
+            .await
+            .is_err()
+        {
+            warn!(
+                timeout_secs = SERVICES_STOP_TIMEOUT.as_secs(),
+                "Background services are still stopping; leaving without them"
+            );
+        }
+    }
+}
+
+async fn seal_log_heads(writer: &Arc<temps_log_aggregator::ChunkWriterService>) {
+    match tokio::time::timeout(std::time::Duration::from_secs(20), writer.flush_all()).await {
+        Ok(()) => info!("Log heads sealed"),
+        Err(_) => warn!("Sealing log heads exceeded 20s; unsealed lines stay in the WAL"),
+    }
+}
+
+/// Say which sockets the service manager passed that nothing listens on, once
+/// every listener is bound.
+fn report_unused_sockets(config: &ServerConfig) {
+    crate::inherited_sockets::report_unused(
+        &crate::commands::serve::topology::console_listener_addresses(config),
+    );
 }

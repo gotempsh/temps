@@ -423,8 +423,114 @@ launchctl kickstart -k gui/$(id -u)/dev.temps.temps
 
 </CodeGroup>
 
-In a split topology, restart the console (`temps serve --role=console`) and then the separate proxy service (`sudo systemctl restart temps-proxy`). Run `temps upgrade --split` to print these steps for your install. In a terminal, stop `temps serve` with Ctrl+C and start it again.
+In a split topology, restart the console (`temps serve --role=console`) and then the separate proxy service (`sudo systemctl restart temps-proxy`). Run `temps upgrade --split` to print these steps for your install. To restart the console without failing a request, [let systemd hold its ports](#keep-the-console-ports-open). In a terminal, stop `temps serve` with Ctrl+C and start it again.
 
+---
+
+## Keep the console ports open {{ anchor: true, id: 'keep-the-console-ports-open' }}
+
+This applies to an installation that runs as two services on Linux with systemd: `temps proxy` on ports 80 and 443, and `temps serve --role=console` behind it. The proxy keeps serving your sites while the console restarts. What the console itself answers does not have that luxury: the dashboard and its API, analytics and error ingest, webhooks, and public status pages fail from the moment the old process exits until the new one listens again.
+
+With a systemd socket unit, systemd opens the console's ports and lends them to the service. They stay open while the service restarts, so requests that arrive in between wait a few seconds and are answered by the new process. It covers **Update now**, `systemctl restart` and a crash alike; after a crash, only the requests that were already in progress are lost.
+
+The three units below use `127.0.0.1:8081` for the console and `127.0.0.1:8082` for its public routes. Change the addresses, the data directory and the user to yours.
+
+```ini {{ title: '/etc/systemd/system/temps-console.socket' }}
+[Unit]
+Description=Temps console listening sockets
+
+[Socket]
+# One line per console address of temps-console.service, written the same way.
+# Add the --console-admin-address too, if you use one.
+ListenStream=127.0.0.1:8081
+ListenStream=127.0.0.1:8082
+# Connections that can wait per address while the console restarts. The kernel
+# caps it at net.core.somaxconn.
+Backlog=4096
+
+[Install]
+WantedBy=sockets.target
+```
+
+```ini {{ title: '/etc/systemd/system/temps-console.service' }}
+[Unit]
+Description=Temps console
+Requires=temps-console.socket
+After=network-online.target temps-console.socket
+Wants=network-online.target
+# Keep trying after repeated failures: giving up would also close the ports.
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=temps
+EnvironmentFile=/etc/temps/temps.env
+ExecStart=/usr/local/bin/temps serve --role=console \
+  --data-dir /var/lib/temps \
+  --console-address 127.0.0.1:8081 \
+  --console-ingress-address 127.0.0.1:8082 \
+  --proxy-address 127.0.0.1:80 \
+  --proxy-tls-address 127.0.0.1:443
+Restart=always
+RestartSec=1
+TimeoutStartSec=600
+TimeoutStopSec=90
+KillMode=process
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```ini {{ title: '/etc/systemd/system/temps-proxy.service' }}
+[Unit]
+Description=Temps proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=temps
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+EnvironmentFile=/etc/temps/temps.env
+ExecStart=/usr/local/bin/temps proxy \
+  --data-dir /var/lib/temps \
+  --address 0.0.0.0:80 \
+  --tls-address 0.0.0.0:443 \
+  --console-address 127.0.0.1:8081 \
+  --console-ingress-address 127.0.0.1:8082
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`/etc/temps/temps.env` holds `TEMPS_DATABASE_URL`, readable by root only. Both services need the same `--data-dir`: the encryption key is read from it. The user needs access to that directory and to Docker (`usermod -aG docker temps`). `KillMode=process` leaves sandbox VMs running when the console restarts.
+
+If your services already exist, add the socket unit and the `Requires=` and `After=` lines to them. The ports can only change hands while the console is stopped, so this is the last restart that interrupts it:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl stop temps-console
+sudo systemctl enable --now temps-console.socket
+sudo systemctl enable --now temps-console temps-proxy
+```
+
+Check that it worked:
+
+```bash
+sudo journalctl -u temps-console -b | grep -i "inherited"
+sudo systemctl restart temps-console & sleep 0.5; curl -sS -o /dev/null -w '%{http_code} after %{time_total}s\n' http://127.0.0.1:8081/readyz; wait
+```
+
+The log has one line per address taken from systemd, and the request made during the restart is answered instead of refused. The confirmation of **Update now** also says whether requests will wait or fail.
+
+- **An address is still bound by Temps itself.** The address in the socket unit has to equal the one in the service: `ListenStream=8081` listens on `[::]:8081`, which is not `127.0.0.1:8081`. The log names every socket that no configured address uses. A mismatch never stops the console from starting.
+- **Stopping the console.** While the socket unit is active, the next request starts the console again. To keep it stopped, for example to roll back or restore the database, stop both: `sudo systemctl stop temps-console.socket temps-console`.
+- **What a restart still interrupts.** Requests in progress get up to 10 seconds to finish. Live streams (log tails, the assistant, terminals) are closed, and the dashboard connects again. Requests that wait are answered once the new process has started, including any database migrations it has to run.
+- **Restarting the proxy** still interrupts ports 80 and 443 for a moment.
 
 ---
 
