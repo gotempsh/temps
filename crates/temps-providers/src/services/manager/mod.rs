@@ -15,6 +15,7 @@ mod cluster_members;
 mod cluster_provisioning;
 mod cluster_restore;
 mod cluster_superuser;
+mod container_visibility;
 mod crud;
 mod data_carry_over;
 mod deleted_members;
@@ -30,6 +31,7 @@ pub(crate) use healthcheck::{HEALTHCHECK_CHANNEL, HEALTHCHECK_WRITES};
 #[cfg(all(test, feature = "docker-tests"))]
 pub(crate) use member_ownership::member_labels;
 mod import;
+pub use container_visibility::ImportReach;
 mod interrupted_creations;
 mod lifecycle;
 pub mod link_env_aliases;

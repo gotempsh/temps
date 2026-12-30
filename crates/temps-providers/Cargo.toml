@@ -32,6 +32,7 @@ temps-node-dns = { path = "../temps-node-dns" }
 temps-network = { path = "../temps-network" }
 temps-metrics = { path = "../temps-metrics" }
 temps-alarms = { path = "../temps-alarms" }
+temps-workload = { path = "../temps-workload" }
 temps-workload-docker = { path = "../temps-workload-docker" }
 serde = { workspace = true }
 tokio = { workspace = true }

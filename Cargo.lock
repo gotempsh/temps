@@ -15745,6 +15745,7 @@ dependencies = [
  "temps-service-protocol",
  "temps-test-containers",
  "temps-test-utils",
+ "temps-workload",
  "temps-workload-docker",
  "testcontainers",
  "thiserror 2.0.21",

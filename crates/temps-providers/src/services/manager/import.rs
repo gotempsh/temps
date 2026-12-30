@@ -3,6 +3,7 @@
 
 //! Importing existing containers as managed services.
 
+use super::container_visibility::{ImportReach, LocalContainer};
 use crate::externalsvc::{
     managed_instance_name, mariadb::MariaDbService, mongodb::MongodbService,
     postgres::PostgresService, redis::RedisService, rustfs::RustfsService, s3::S3Service,
@@ -15,9 +16,11 @@ use std::sync::Arc;
 use temps_entities::external_services;
 
 impl ExternalServiceManager {
-    /// List available Docker containers that can be imported as services
+    /// List available Docker containers that can be imported as services,
+    /// without those outside the caller's `reach`.
     pub async fn list_available_containers(
         &self,
+        reach: &ImportReach,
     ) -> Result<Vec<AvailableContainer>, ExternalServiceError> {
         use bollard::query_parameters::ListContainersOptions;
 
@@ -45,6 +48,7 @@ impl ExternalServiceManager {
             })?;
 
         let mut available: Vec<AvailableContainer> = Vec::new();
+        let mut described: Vec<LocalContainer> = Vec::new();
 
         for container in containers {
             let container_id = container.id.clone().unwrap_or_default();
@@ -109,6 +113,16 @@ impl ExternalServiceManager {
                 .map(|port| port.private_port)
                 .collect::<Vec<u16>>();
 
+            described.push(LocalContainer {
+                id: container_id.clone(),
+                names: container
+                    .names
+                    .iter()
+                    .flatten()
+                    .map(|name| name.trim_start_matches('/').to_string())
+                    .collect(),
+                labels: container.labels.clone().unwrap_or_default(),
+            });
             available.push(AvailableContainer {
                 container_id,
                 container_name: container_name_raw
@@ -126,6 +140,8 @@ impl ExternalServiceManager {
             });
         }
 
+        let out_of_reach = self.containers_out_of_reach(reach, &described).await?;
+        available.retain(|container| !out_of_reach.contains(&container.container_id));
         Ok(available)
     }
 
@@ -134,17 +150,22 @@ impl ExternalServiceManager {
         &self,
         request: ImportExternalServiceRequest,
     ) -> Result<ExternalServiceInfo, ExternalServiceError> {
-        self.import_service_with_creator(request, None).await
+        self.import_service_with_creator(request, None, &ImportReach::Everything)
+            .await
     }
 
     /// Import a service on behalf of an authenticated user, preserving the
     /// same one-time pre-link ownership semantics as newly provisioned services.
+    ///
+    /// A container outside the user's `reach` answers like one that does not
+    /// exist.
     pub async fn import_service_for_user(
         &self,
         request: ImportExternalServiceRequest,
         user_id: i32,
+        reach: &ImportReach,
     ) -> Result<ExternalServiceInfo, ExternalServiceError> {
-        self.import_service_with_creator(request, Some(user_id))
+        self.import_service_with_creator(request, Some(user_id), reach)
             .await
     }
 
@@ -181,43 +202,104 @@ impl ExternalServiceManager {
             })
     }
 
+    /// The container a caller names, as Docker describes it, and its image. One
+    /// out of the caller's reach answers like one that does not exist.
+    async fn container_to_import(
+        &self,
+        requested: &str,
+        user_id: Option<i32>,
+        reach: &ImportReach,
+    ) -> Result<(LocalContainer, Option<String>), ExternalServiceError> {
+        let not_found = || ExternalServiceError::ImportContainerNotFound {
+            container: requested.to_string(),
+        };
+        // An id or a name, as Docker allows them: the text becomes a part of
+        // the path of a request to it.
+        let reference = requested.trim_start_matches('/');
+        let is_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-');
+        if !reference.starts_with(|c: char| c.is_ascii_alphanumeric())
+            || !reference.chars().all(is_name)
+        {
+            return Err(not_found());
+        }
+        let container = self
+            .require_docker()?
+            .inspect_container(
+                reference,
+                None::<bollard::query_parameters::InspectContainerOptions>,
+            )
+            .await
+            .map_err(|error| match error {
+                // Not only a 404: a prefix that several containers share is
+                // refused with another status, and would tell that they exist.
+                bollard::errors::Error::DockerResponseServerError {
+                    status_code: 400..=499,
+                    ..
+                } => not_found(),
+                error => ExternalServiceError::InternalError {
+                    reason: format!("Failed to inspect container '{requested}': {error}"),
+                },
+            })?;
+        let inspected = LocalContainer {
+            id: container.id.unwrap_or_default(),
+            names: container
+                .name
+                .iter()
+                .map(|name| name.trim_start_matches('/').to_string())
+                .filter(|name| !name.is_empty())
+                .collect(),
+            labels: container
+                .config
+                .as_ref()
+                .and_then(|config| config.labels.clone())
+                .unwrap_or_default(),
+        };
+        if !self
+            .containers_out_of_reach(reach, std::slice::from_ref(&inspected))
+            .await?
+            .is_empty()
+        {
+            tracing::info!(
+                container_id = %inspected.id,
+                user_id = ?user_id,
+                "Refused to import a container outside the caller's projects"
+            );
+            return Err(not_found());
+        }
+        let image = container.config.and_then(|config| config.image);
+        Ok((inspected, image))
+    }
+
     async fn import_service_with_creator(
         &self,
         request: ImportExternalServiceRequest,
         created_by_user_id: Option<i32>,
+        reach: &ImportReach,
     ) -> Result<ExternalServiceInfo, ExternalServiceError> {
+        // Whose container it is comes first: nothing is reserved, and no name in
+        // the request is compared with anything, for one the caller may not see.
+        let docker = self.require_docker()?;
+        let (inspected, image) = self
+            .container_to_import(&request.container_id, created_by_user_id, reach)
+            .await?;
+        let container_name =
+            inspected
+                .names
+                .first()
+                .ok_or_else(|| ExternalServiceError::InternalError {
+                    reason: "The import container has no canonical Docker name".to_string(),
+                })?;
+        // The container that was checked is the one that is imported, whatever
+        // the name or shortened id in the request would find by then.
+        let container_id = &inspected.id;
+        if container_id.is_empty() {
+            return Err(ExternalServiceError::InternalError {
+                reason: "The import container has no immutable Docker identity".to_string(),
+            });
+        }
+
         let name_transaction = self.db.begin().await?;
         reserve_service_name(&name_transaction, &request.name, None).await?;
-        // Get the service-specific implementation based on Docker inspection
-        let docker = self.require_docker()?;
-        let container = docker
-            .inspect_container(
-                &request.container_id,
-                None::<bollard::query_parameters::InspectContainerOptions>,
-            )
-            .await
-            .map_err(|e| ExternalServiceError::InternalError {
-                reason: format!(
-                    "Failed to inspect container '{}': {}",
-                    request.container_id, e
-                ),
-            })?;
-
-        let container_name = container
-            .name
-            .as_deref()
-            .map(|name| name.trim_start_matches('/'))
-            .filter(|name| !name.is_empty())
-            .ok_or_else(|| ExternalServiceError::InternalError {
-                reason: "The import container has no canonical Docker name".to_string(),
-            })?;
-        let container_id =
-            container
-                .id
-                .as_deref()
-                .ok_or_else(|| ExternalServiceError::InternalError {
-                    reason: "The import container has no immutable Docker identity".to_string(),
-                })?;
         // Name and ID aliases of the same Docker workload share this lock,
         // even when concurrent callers choose different service names.
         self.reserve_imported_container(&name_transaction, container_id, container_name)
@@ -225,13 +307,11 @@ impl ExternalServiceManager {
         self.reserve_import_names(&name_transaction, &request, container_name)
             .await?;
 
-        let _image = container.config.and_then(|c| c.image).ok_or_else(|| {
-            ExternalServiceError::InternalError {
-                reason: format!(
-                    "Could not determine image for container '{}'",
-                    request.container_id
-                ),
-            }
+        let _image = image.ok_or_else(|| ExternalServiceError::InternalError {
+            reason: format!(
+                "Could not determine image for container '{}'",
+                request.container_id
+            ),
         })?;
 
         // Convert request parameters to credentials and additional_config for compatibility
@@ -266,7 +346,7 @@ impl ExternalServiceManager {
                 let mariadb = MariaDbService::new(request.name.clone(), Arc::clone(&docker));
                 mariadb
                     .import_from_container(
-                        request.container_id.clone(),
+                        container_id.clone(),
                         request.name.clone(),
                         credentials,
                         additional_config,
@@ -277,7 +357,7 @@ impl ExternalServiceManager {
                 let postgres = PostgresService::new(request.name.clone(), Arc::clone(&docker));
                 postgres
                     .import_from_container(
-                        request.container_id.clone(),
+                        container_id.clone(),
                         request.name.clone(),
                         credentials,
                         additional_config,
@@ -288,7 +368,7 @@ impl ExternalServiceManager {
                 let redis = RedisService::new(request.name.clone(), Arc::clone(&docker));
                 redis
                     .import_from_container(
-                        request.container_id.clone(),
+                        container_id.clone(),
                         request.name.clone(),
                         credentials,
                         additional_config,
@@ -299,7 +379,7 @@ impl ExternalServiceManager {
                 let mongodb = MongodbService::new(request.name.clone(), Arc::clone(&docker));
                 mongodb
                     .import_from_container(
-                        request.container_id.clone(),
+                        container_id.clone(),
                         request.name.clone(),
                         credentials,
                         additional_config,
@@ -315,7 +395,7 @@ impl ExternalServiceManager {
                 );
                 rustfs
                     .import_from_container(
-                        request.container_id.clone(),
+                        container_id.clone(),
                         request.name.clone(),
                         credentials,
                         additional_config,
@@ -330,7 +410,7 @@ impl ExternalServiceManager {
                 );
                 redis
                     .import_from_container(
-                        request.container_id.clone(),
+                        container_id.clone(),
                         request.name.clone(),
                         credentials,
                         additional_config,
@@ -346,7 +426,7 @@ impl ExternalServiceManager {
                 );
                 rustfs
                     .import_from_container(
-                        request.container_id.clone(),
+                        container_id.clone(),
                         request.name.clone(),
                         credentials,
                         additional_config,
@@ -362,7 +442,7 @@ impl ExternalServiceManager {
                 );
                 rustfs
                     .import_from_container(
-                        request.container_id.clone(),
+                        container_id.clone(),
                         request.name.clone(),
                         credentials,
                         additional_config,
@@ -377,7 +457,7 @@ impl ExternalServiceManager {
                     Arc::clone(&self.encryption_service),
                 );
                 s3.import_from_container(
-                    request.container_id.clone(),
+                    container_id.clone(),
                     request.name.clone(),
                     credentials,
                     additional_config,
@@ -472,6 +552,8 @@ mod tests {
     #[cfg(feature = "docker-tests")]
     use crate::services::test_support::*;
     #[cfg(feature = "docker-tests")]
+    use crate::services::ImportReach;
+    #[cfg(feature = "docker-tests")]
     use bollard::Docker;
     #[cfg(feature = "docker-tests")]
     use std::sync::Arc;
@@ -495,7 +577,10 @@ mod tests {
         // For now, we just verify that the manager can be created and list_available_containers works
 
         // Test list_available_containers - should return Ok even if no containers match
-        match manager.list_available_containers().await {
+        match manager
+            .list_available_containers(&ImportReach::Everything)
+            .await
+        {
             Ok(_containers) => {
                 println!("✅ list_available_containers test passed");
             }
@@ -521,7 +606,9 @@ mod tests {
         let (manager, _test_db) = setup_test_manager_or_skip!();
 
         // List available containers
-        let result = manager.list_available_containers().await;
+        let result = manager
+            .list_available_containers(&ImportReach::Everything)
+            .await;
 
         assert!(
             result.is_ok(),
@@ -737,7 +824,7 @@ mod tests {
         //   - Allow 5-10 seconds for full initialization
         //
         // Step 3: Import the container as a service
-        //   - Call manager.list_available_containers()
+        //   - Call manager.list_available_containers(&ImportReach::Everything)
         //   - Verify PostgreSQL v17 container is found
         //   - Call manager.import_service() with credentials:
         //     * username: pguser

@@ -722,6 +722,7 @@ pub fn enable_failure_problem(kind: ManagedServiceKind, error: &ExternalServiceE
         | ExternalServiceError::EncryptedVariableAccessDenied { .. }
         | ExternalServiceError::DockerError { .. }
         | ExternalServiceError::DuplicateServiceType { .. }
+        | ExternalServiceError::ImportContainerNotFound { .. }
         | ExternalServiceError::InternalError { .. }
         | ExternalServiceError::AgentUnanswered { .. }
         | ExternalServiceError::ServiceOperationRejected { .. }
@@ -821,6 +822,7 @@ pub fn update_failure_problem(kind: ManagedServiceKind, error: &ExternalServiceE
         | ExternalServiceError::EncryptedVariableAccessDenied { .. }
         | ExternalServiceError::DockerError { .. }
         | ExternalServiceError::DuplicateServiceType { .. }
+        | ExternalServiceError::ImportContainerNotFound { .. }
         | ExternalServiceError::InternalError { .. }
         | ExternalServiceError::AgentUnanswered { .. }
         | ExternalServiceError::ServiceOperationRejected { .. }
