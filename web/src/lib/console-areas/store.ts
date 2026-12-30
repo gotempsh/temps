@@ -21,7 +21,14 @@ export const CONSOLE_AREAS_KEY = 'temps-console-areas'
 
 const listeners = new Set<() => void>()
 
+/**
+ * The choice storage refused to keep (blocked, full): it still applies
+ * until the page reloads, so a switch never does nothing.
+ */
+let unsaved: string | null = null
+
 function readRaw(): string | null {
+  if (unsaved !== null) return unsaved
   try {
     return localStorage.getItem(CONSOLE_AREAS_KEY)
   } catch {
@@ -59,14 +66,13 @@ export function readConsoleAreas(): ConsoleAreas {
 }
 
 export function writeConsoleAreas(areas: ConsoleAreas): void {
+  const raw = JSON.stringify({ base: areas.base, except: areas.except })
   try {
-    localStorage.setItem(
-      CONSOLE_AREAS_KEY,
-      JSON.stringify({ base: areas.base, except: areas.except })
-    )
+    localStorage.setItem(CONSOLE_AREAS_KEY, raw)
+    unsaved = null
   } catch {
     // Without storage the choice lasts until the page reloads.
-    return
+    unsaved = raw
   }
   for (const listener of listeners) listener()
 }

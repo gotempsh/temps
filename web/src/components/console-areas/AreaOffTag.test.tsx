@@ -4,14 +4,19 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { act, cleanup, render, within } from '@testing-library/react'
 import { Toaster } from 'sonner'
-import { EVERYTHING, SIMPLE, isAreaOn } from '@/lib/console-areas/areas'
+import {
+  EVERYTHING,
+  SIMPLE,
+  isAreaOn,
+  withArea,
+} from '@/lib/console-areas/areas'
 import {
   readConsoleAreas,
   setAreaOn,
   writeConsoleAreas,
 } from '@/lib/console-areas/store'
 import { installBrowserWindow } from '@/test/dom'
-import { offerAreaBack } from './area-actions'
+import { offerAreaBack, switchAreaOn } from './area-actions'
 import { AreaOffTag } from './AreaOffTag'
 
 installBrowserWindow()
@@ -87,4 +92,29 @@ test('nothing is offered for a page whose area is listed', () => {
   act(() => offerAreaBack(readConsoleAreas(), '/errors'))
   act(() => offerAreaBack(readConsoleAreas(), '/settings/users'))
   expect(view.queryByText('Errors is switched off in your menus')).toBeNull()
+})
+
+test('turning on an area that is already listed changes nothing and offers no undo', () => {
+  writeConsoleAreas(withArea(SIMPLE, 'workflows', true))
+  const before = readConsoleAreas()
+  const view = render(<Toaster />)
+  // The offer was made while it was off; another tab has listed it since.
+  act(() => switchAreaOn('workflows', 'Workflows'))
+  expect(readConsoleAreas()).toEqual(before)
+  expect(view.queryByText('Workflows is in your menus')).toBeNull()
+})
+
+test('a service page of an area switched off is tagged like the area own page', () => {
+  writeConsoleAreas(SIMPLE)
+  const view = render(
+    <>
+      <AreaOffTag url="/projects/web/errors" />
+      <AreaOffTag url="/projects/web/deployments" />
+    </>
+  )
+  expect(
+    [...view.container.querySelectorAll('[data-area-off]')].map((tag) =>
+      tag.getAttribute('data-area-off')
+    )
+  ).toEqual(['errors'])
 })

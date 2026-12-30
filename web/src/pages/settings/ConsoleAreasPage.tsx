@@ -9,7 +9,6 @@ import { Switch } from '@/components/ui/switch'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import {
-  CORE_AREA_TITLES,
   EVERYTHING,
   OPTIONAL_AREA_GROUPS,
   SIMPLE,
@@ -76,22 +75,20 @@ export function ConsoleAreasPage() {
   const preset = presetOf(areas)
   return (
     <>
-      <PageHeader
-        title="Console"
-        description="Applies to this browser. An area that is off still opens from search."
-      />
+      <PageHeader title="Console" description="Applies to this browser." />
       <ConsoleStartChoice
         value={preset === 'custom' ? null : preset}
         onChange={(base) => writeConsoleAreas(PRESETS[base])}
       />
-      {OPTIONAL_AREA_GROUPS.map((group) => (
+      {OPTIONAL_AREA_GROUPS.map((group, index) => (
         <section
           key={group.label}
-          aria-labelledby={`console-areas-${group.label}`}
+          // By position: a label may hold a space, which an id cannot.
+          aria-labelledby={`console-areas-${index}`}
           className="space-y-3"
         >
           <h2
-            id={`console-areas-${group.label}`}
+            id={`console-areas-${index}`}
             className="text-sm font-medium text-muted-foreground"
           >
             {group.label}
@@ -107,9 +104,6 @@ export function ConsoleAreasPage() {
           </ul>
         </section>
       ))}
-      <p className="text-xs text-muted-foreground">
-        Always listed: {CORE_AREA_TITLES.join(', ')}.
-      </p>
     </>
   )
 }

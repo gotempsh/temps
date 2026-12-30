@@ -17,7 +17,11 @@
  * follows the starting point the reader chose.
  */
 
-import type { ProjectSectionId } from '@/lib/project-navigation'
+import { GROUP_NAV_SECTIONS } from '@/lib/console-scope'
+import {
+  resolveProjectLocation,
+  type ProjectSectionId,
+} from '@/lib/project-navigation'
 import {
   SERVER_AREAS,
   SERVER_PAGE,
@@ -129,12 +133,30 @@ export function presetOf(areas: ConsoleAreas): ConsoleBase | 'custom' {
   return 'custom'
 }
 
-/** The optional area whose page `pathname` is, if it is one's. */
+const optionalArea = (id: string | undefined) =>
+  id === undefined ? undefined : OPTIONAL_AREAS.find((area) => area.id === id)
+
+/**
+ * The optional area whose page `pathname` is, if it is one's: a server-wide
+ * page of the area, a service's page of it (`/projects/web/errors`) or a
+ * project's (`/p/shop/errors`).
+ */
 export function optionalAreaOfPath(
   pathname: string
 ): ServerNavArea | undefined {
+  const service = /^\/projects\/[^/]+\/(.+)$/.exec(pathname)
+  if (service)
+    return optionalArea(
+      SERVICE_SECTION_AREA[resolveProjectLocation(service[1]).section.id]
+    )
+  // A project's views go by the id of the area they are a part of.
+  const group = /^\/p\/[^/]+\/([^/]+)/.exec(pathname)
+  if (group)
+    return optionalArea(
+      GROUP_NAV_SECTIONS.find((section) => section.url === group[1])?.id
+    )
   const { area } = resolveServerLocation(pathname)
-  return area && OPTIONAL_IDS.has(area.id) ? area : undefined
+  return optionalArea(area?.id)
 }
 
 /**

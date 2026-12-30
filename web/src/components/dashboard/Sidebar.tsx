@@ -42,6 +42,7 @@ import {
   setupMenuEntry,
 } from './primary-navigation'
 import { AskEntry } from '@/components/navigation/AskEntry'
+import { SettingsAddArea } from '@/components/console-areas/SettingsAddArea'
 import { WhatsNewNavItem } from '@/components/whats-new/WhatsNewNavItem'
 import { EntityTree } from '@/components/navigation/EntityTree'
 import { cn } from '@/lib/utils'
@@ -722,6 +723,7 @@ function SettingsNav({ onBack }: { onBack: () => void }) {
           />
         )
       })}
+      <SettingsAddArea />
     </>
   )
 }

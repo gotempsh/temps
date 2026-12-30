@@ -9,6 +9,7 @@ import { BreadcrumbProvider } from '@/contexts/BreadcrumbContext'
 import {
   EVERYTHING,
   OPTIONAL_AREAS,
+  OPTIONAL_AREA_GROUPS,
   SIMPLE,
   isAreaOn,
 } from '@/lib/console-areas/areas'
@@ -60,12 +61,11 @@ test('every optional area has a switch, named and described; the core has none',
   expect(
     view.getByText('Review application issues across services.')
   ).toBeTruthy()
-  expect(
-    view.getByText(
-      'Always listed: Projects, Logs, Server, Databases, Domains, Git, Assistant.'
-    )
-  ).toBeTruthy()
+  // The core has no switch; "Start simple" is where it is named.
   expect(view.queryByRole('switch', { name: 'Logs' })).toBeNull()
+  expect(
+    view.getByRole('radio', { name: /Start simple/ }).textContent
+  ).toContain('Projects, Logs, Server, Databases, Domains, Git, Assistant.')
 })
 
 test('a browser that never chose shows everything on, and stores nothing by being opened', () => {
@@ -116,11 +116,17 @@ test('"Show everything" brings every area back', () => {
   expect(readConsoleAreas()).toEqual(EVERYTHING)
 })
 
-test('the page says where the choice applies and that search still finds what is off', () => {
+test('the page says where the choice applies, in one line', () => {
   const view = renderPage()
-  expect(
-    view.getByText(
-      'Applies to this browser. An area that is off still opens from search.'
-    )
-  ).toBeTruthy()
+  expect(view.getByText('Applies to this browser.')).toBeTruthy()
+})
+
+test('each group of switches is a region named by its heading', () => {
+  const view = renderPage()
+  // A label with a space in it is still one name.
+  for (const group of OPTIONAL_AREA_GROUPS)
+    expect(view.getByRole('region', { name: group.label })).toBeTruthy()
+  expect(OPTIONAL_AREA_GROUPS.map((group) => group.label)).toContain(
+    'Across projects'
+  )
 })

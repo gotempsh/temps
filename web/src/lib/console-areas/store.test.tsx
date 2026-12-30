@@ -4,6 +4,7 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { act, cleanup, render } from '@testing-library/react'
 import { installBrowserWindow } from '@/test/dom'
+import { refuseStorage } from '@/test/refuse-storage'
 import { EVERYTHING, SIMPLE, isAreaOn } from './areas'
 import {
   CONSOLE_AREAS_KEY,
@@ -95,4 +96,27 @@ test('a choice made in another tab applies to this one', () => {
     )
   })
   expect(view.getByText('chosen: errors off')).toBeTruthy()
+})
+
+test('a choice storage refuses still applies for the rest of the visit', () => {
+  const view = render(<Probe />)
+  const restore = refuseStorage()
+  try {
+    act(() => writeConsoleAreas(SIMPLE))
+    expect(view.getByText('chosen: errors off')).toBeTruthy()
+    act(() => setAreaOn('errors', true))
+    expect(view.getByText('chosen: errors on')).toBeTruthy()
+    expect(isAreaOn(readConsoleAreas(), 'traces')).toBe(false)
+    // Nothing reached storage.
+    expect(localStorage.getItem(CONSOLE_AREAS_KEY)).toBeNull()
+  } finally {
+    restore()
+  }
+  // Once storage takes a write again, it is the stored choice that counts.
+  act(() => writeConsoleAreas(EVERYTHING))
+  expect(JSON.parse(localStorage.getItem(CONSOLE_AREAS_KEY) ?? '')).toEqual({
+    base: 'everything',
+    except: [],
+  })
+  expect(readConsoleAreas()).toEqual(EVERYTHING)
 })

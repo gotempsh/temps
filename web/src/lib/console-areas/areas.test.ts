@@ -124,9 +124,13 @@ describe('areaOffForUrl', () => {
     expect(areaOffForUrl(SIMPLE, '/chat')).toBeUndefined()
     expect(areaOffForUrl(EVERYTHING, '/errors')).toBeUndefined()
     expect(areaOffForUrl(SIMPLE, '/settings/users')).toBeUndefined()
-    // A service's own pages belong to Projects, which is core.
-    expect(areaOffForUrl(SIMPLE, '/projects/web/errors')).toBeUndefined()
-    expect(optionalAreaOfPath('/projects/web/errors')).toBeUndefined()
+    // A service's own everyday pages belong to Projects, which is core.
+    expect(areaOffForUrl(SIMPLE, '/projects/web/deployments')).toBeUndefined()
+    expect(areaOffForUrl(SIMPLE, '/projects/web/logs')).toBeUndefined()
+    expect(optionalAreaOfPath('/projects/web')).toBeUndefined()
+    expect(optionalAreaOfPath('/projects/new')).toBeUndefined()
+    expect(optionalAreaOfPath('/p/shop')).toBeUndefined()
+    expect(optionalAreaOfPath('/p/shop/databases')).toBeUndefined()
   })
 })
 
@@ -150,5 +154,33 @@ describe('parseConsoleAreas', () => {
       { base: 'simple', except: 'errors' },
     ])
       expect(parseConsoleAreas(value)).toBeNull()
+  })
+})
+
+describe('a page of an area inside a service or a project', () => {
+  test("a service's page goes by the area its section belongs to", () => {
+    expect(areaOffForUrl(SIMPLE, '/projects/web/errors')?.id).toBe('errors')
+    expect(areaOffForUrl(SIMPLE, '/projects/web/analytics')?.id).toBe(
+      'analytics'
+    )
+    expect(areaOffForUrl(SIMPLE, '/projects/web/traces?range=1d')?.id).toBe(
+      'traces'
+    )
+    // The rules that alert on errors are Alerts', not Errors'.
+    expect(optionalAreaOfPath('/projects/web/errors/alert-rules')?.id).toBe(
+      'alerts'
+    )
+  })
+
+  test("a project's view goes by the area of the same name", () => {
+    expect(areaOffForUrl(SIMPLE, '/p/shop/errors')?.id).toBe('errors')
+    expect(areaOffForUrl(SIMPLE, '/p/shop/traces')?.id).toBe('traces')
+  })
+
+  test('nothing is named once the area is on', () => {
+    const on = withArea(SIMPLE, 'errors', true)
+    expect(areaOffForUrl(on, '/projects/web/errors')).toBeUndefined()
+    expect(areaOffForUrl(on, '/p/shop/errors')).toBeUndefined()
+    expect(areaOffForUrl(on, '/projects/web/analytics')?.id).toBe('analytics')
   })
 })

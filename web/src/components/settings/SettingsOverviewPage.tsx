@@ -89,7 +89,7 @@ export function SettingsOverviewPage() {
                 .join(', ')}.`}{' '}
           <Link
             to={CONSOLE_AREAS_URL}
-            className="font-medium text-foreground underline-offset-4 hover:underline"
+            className="font-medium text-foreground underline underline-offset-4"
           >
             Choose areas
           </Link>
