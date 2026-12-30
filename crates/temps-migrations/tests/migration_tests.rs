@@ -17105,3 +17105,106 @@ async fn requested_members_round_trip(db: &sea_orm::DatabaseConnection) -> anyho
     assert_eq!(services.len(), 2, "down must keep the services");
     Ok(())
 }
+
+/// The files of a captured email go with it, a file is recorded once, and
+/// `down` leaves the emails themselves alone.
+#[tokio::test]
+async fn test_email_replies_and_attachments_are_additive() -> anyhow::Result<()> {
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping email attachment migration test: Docker unavailable");
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let url = format!("postgresql://postgres:postgres@localhost:{port}/postgres");
+    let db = connect_with_retries(&url).await?;
+    let before =
+        Migrator::migrations().len() as u32 - steps_back_to("m20261230_000001_email_reply_headers");
+    Migrator::up(&db, Some(before)).await?;
+    let first = "00000000-0000-4000-8000-000000000001";
+    let second = "00000000-0000-4000-8000-000000000002";
+    for id in [first, second] {
+        db.execute_unprepared(&format!(
+            "INSERT INTO emails (id, from_address, to_addresses, subject, status) \
+             VALUES ('{id}', 'a@example.com', '[\"b@example.net\"]', 's', 'captured')"
+        ))
+        .await?;
+    }
+    Migrator::up(&db, Some(2)).await?;
+
+    let count = |sql: &'static str| {
+        let db = &db;
+        async move {
+            db.query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                sql.to_string(),
+            ))
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("no count row"))?
+            .try_get::<i64>("", "n")
+            .map_err(anyhow::Error::from)
+        }
+    };
+    assert_eq!(
+        count(
+            "SELECT count(*) AS n FROM emails \
+             WHERE in_reply_to IS NULL AND reference_ids IS NULL AND attachments IS NULL"
+        )
+        .await?,
+        2,
+        "emails sent before the upgrade answer nothing and have no files"
+    );
+    for id in [first, second] {
+        let add = format!(
+            "INSERT INTO email_attachment_contents (email_id, position, content) \
+             VALUES ('{id}', 0, 'x')"
+        );
+        db.execute_unprepared(&add).await?;
+        assert!(db.execute_unprepared(&add).await.is_err(), "recorded twice");
+    }
+    db.execute_unprepared(&format!("DELETE FROM emails WHERE id = '{first}'"))
+        .await?;
+    assert_eq!(
+        count("SELECT count(*) AS n FROM email_attachment_contents").await?,
+        1,
+        "only the files of the deleted email go"
+    );
+
+    roll_back_through(&db, "m20261230_000001_email_reply_headers").await?;
+    assert_eq!(count("SELECT count(*) AS n FROM emails").await?, 1);
+    assert_eq!(
+        count(
+            "SELECT count(*) AS n FROM information_schema.columns \
+             WHERE table_name = 'email_attachment_contents' \
+                OR (table_name = 'emails' \
+                    AND column_name IN ('in_reply_to', 'reference_ids', 'attachments'))"
+        )
+        .await?,
+        0
+    );
+    Ok(())
+}

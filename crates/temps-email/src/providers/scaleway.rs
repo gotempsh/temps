@@ -4,6 +4,7 @@
 //! Scaleway Transactional Email provider implementation
 
 use async_trait::async_trait;
+use base64::{engine::general_purpose::STANDARD, Engine};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, error};
@@ -161,6 +162,80 @@ impl ScalewayProvider {
 
     fn api_url(&self, path: &str) -> String {
         format!("{}/regions/{}{}", Self::BASE_URL, self.region, path)
+    }
+
+    /// The body of the "send an email" call for `email`.
+    fn send_request(
+        &self,
+        email: &SendEmailRequest,
+    ) -> Result<ScalewaySendEmailRequest, EmailError> {
+        // Scaleway has no field for a content id, so the HTML would show a
+        // broken image; better to say so than to deliver that.
+        if let Some(index) = email
+            .attachments
+            .iter()
+            .position(|file| file.content_id().is_some())
+        {
+            return Err(EmailError::SendFailed {
+                provider: "scaleway".to_string(),
+                retryable: false,
+                message: format!(
+                    "Scaleway cannot show attached files inside the HTML body, and attachment \
+                     {} has a content_id. Send it without one, or link to the image instead",
+                    index + 1
+                ),
+            });
+        }
+        Ok(ScalewaySendEmailRequest {
+            project_id: self.project_id.clone(),
+            from: ScalewayEmailAddress {
+                email: email.from.clone(),
+                name: email.from_name.clone(),
+            },
+            to: email
+                .to
+                .iter()
+                .map(|e| ScalewayEmailAddress {
+                    email: e.clone(),
+                    name: None,
+                })
+                .collect(),
+            cc: email.cc.as_ref().map(|addrs| {
+                addrs
+                    .iter()
+                    .map(|e| ScalewayEmailAddress {
+                        email: e.clone(),
+                        name: None,
+                    })
+                    .collect()
+            }),
+            bcc: email.bcc.as_ref().map(|addrs| {
+                addrs
+                    .iter()
+                    .map(|e| ScalewayEmailAddress {
+                        email: e.clone(),
+                        name: None,
+                    })
+                    .collect()
+            }),
+            subject: email.subject.clone(),
+            html: email.html.clone(),
+            text: email.text.clone(),
+            additional_headers: email
+                .reply_headers()
+                .into_iter()
+                .map(|(key, value)| ScalewayHeader { key, value })
+                .collect(),
+            attachments: email
+                .attachments
+                .iter()
+                .map(|file| ScalewayAttachment {
+                    name: file.filename().to_string(),
+                    content_type: file.content_type().to_string(),
+                    content: STANDARD.encode(file.content()),
+                })
+                .collect(),
+        })
     }
 }
 
@@ -330,7 +405,7 @@ struct ScalewayCreateDomainRequest {
     domain_name: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 struct ScalewaySendEmailRequest {
     project_id: String,
     from: ScalewayEmailAddress,
@@ -344,6 +419,25 @@ struct ScalewaySendEmailRequest {
     html: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     text: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    additional_headers: Vec<ScalewayHeader>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    attachments: Vec<ScalewayAttachment>,
+}
+
+#[derive(Serialize)]
+struct ScalewayAttachment {
+    name: String,
+    #[serde(rename = "type")]
+    content_type: String,
+    /// Base64
+    content: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ScalewayHeader {
+    key: &'static str,
+    value: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -803,42 +897,7 @@ impl EmailProvider for ScalewayProvider {
     async fn send(&self, email: &SendEmailRequest) -> Result<SendEmailResponse, EmailError> {
         debug!("Sending email via Scaleway from: {}", email.from);
 
-        let request = ScalewaySendEmailRequest {
-            project_id: self.project_id.clone(),
-            from: ScalewayEmailAddress {
-                email: email.from.clone(),
-                name: email.from_name.clone(),
-            },
-            to: email
-                .to
-                .iter()
-                .map(|e| ScalewayEmailAddress {
-                    email: e.clone(),
-                    name: None,
-                })
-                .collect(),
-            cc: email.cc.as_ref().map(|addrs| {
-                addrs
-                    .iter()
-                    .map(|e| ScalewayEmailAddress {
-                        email: e.clone(),
-                        name: None,
-                    })
-                    .collect()
-            }),
-            bcc: email.bcc.as_ref().map(|addrs| {
-                addrs
-                    .iter()
-                    .map(|e| ScalewayEmailAddress {
-                        email: e.clone(),
-                        name: None,
-                    })
-                    .collect()
-            }),
-            subject: email.subject.clone(),
-            html: email.html.clone(),
-            text: email.text.clone(),
-        };
+        let request = self.send_request(email)?;
 
         let response = self
             .client
@@ -940,6 +999,57 @@ impl EmailProvider for ScalewayProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::attachments::EmailAttachment;
+
+    fn text_email() -> SendEmailRequest {
+        SendEmailRequest {
+            from: "sender@example.com".to_string(),
+            from_name: None,
+            to: vec!["recipient@example.net".to_string()],
+            cc: None,
+            bcc: None,
+            reply_to: None,
+            subject: "Re: subject".to_string(),
+            html: None,
+            text: Some("body".to_string()),
+            headers: None,
+            in_reply_to: None,
+            references: None,
+            attachments: Vec::new(),
+        }
+    }
+
+    fn sent_body(email: &SendEmailRequest) -> serde_json::Value {
+        let provider = ScalewayProvider::new(
+            &ScalewayCredentials {
+                api_key: "key".to_string(),
+                project_id: "project".to_string(),
+            },
+            "fr-par",
+        )
+        .unwrap();
+        serde_json::to_value(provider.send_request(email).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_reply_carries_in_reply_to_and_references() {
+        let body = sent_body(&SendEmailRequest {
+            in_reply_to: Some("<second@example.net>".to_string()),
+            references: Some(vec![
+                "<first@example.net>".to_string(),
+                "<second@example.net>".to_string(),
+            ]),
+            ..text_email()
+        });
+        assert_eq!(
+            body["additional_headers"],
+            serde_json::json!([
+                { "key": "In-Reply-To", "value": "<second@example.net>" },
+                { "key": "References", "value": "<first@example.net> <second@example.net>" },
+            ])
+        );
+        assert!(sent_body(&text_email()).get("additional_headers").is_none());
+    }
 
     #[test]
     fn domain_paths_only_accept_uuid_identity_components() {
@@ -1333,5 +1443,52 @@ mod tests {
         let parsed: ScalewayListDomainsResponse = serde_json::from_str(json).unwrap();
         assert_eq!(parsed.domains.len(), 1);
         assert_eq!(parsed.domains[0].name, "example.com");
+    }
+
+    #[test]
+    fn files_are_sent_as_base64() {
+        let mut email = text_email();
+        email.attachments =
+            vec![
+                EmailAttachment::new(1, "report.pdf", "application/pdf", None, "%PDF".into())
+                    .unwrap(),
+            ];
+        assert_eq!(
+            sent_body(&email)["attachments"],
+            serde_json::json!([
+                { "name": "report.pdf", "type": "application/pdf", "content": "JVBERg==" },
+            ])
+        );
+        assert!(sent_body(&text_email()).get("attachments").is_none());
+    }
+
+    #[test]
+    fn a_file_shown_in_the_body_is_refused_instead_of_delivered_broken() {
+        let provider = ScalewayProvider::new(
+            &ScalewayCredentials {
+                api_key: "key".to_string(),
+                project_id: "project".to_string(),
+            },
+            "fr-par",
+        )
+        .unwrap();
+        let mut email = text_email();
+        email.attachments =
+            vec![
+                EmailAttachment::new(1, "logo.png", "image/png", Some("logo"), "png".into())
+                    .unwrap(),
+            ];
+        match provider.send_request(&email).err() {
+            Some(EmailError::SendFailed {
+                retryable, message, ..
+            }) => {
+                assert!(!retryable);
+                assert!(
+                    message.contains("attachment 1 has a content_id"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
     }
 }

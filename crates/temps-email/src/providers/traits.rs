@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+use crate::attachments::EmailAttachment;
 use crate::errors::EmailError;
 
 /// Supported email provider types
@@ -171,7 +172,7 @@ impl std::fmt::Display for VerificationStatus {
 }
 
 /// Request to send an email
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct SendEmailRequest {
     /// Sender email address
     pub from: String,
@@ -193,6 +194,29 @@ pub struct SendEmailRequest {
     pub text: Option<String>,
     /// Custom headers
     pub headers: Option<std::collections::HashMap<String, String>>,
+    /// Message id this email answers, with its angle brackets
+    pub in_reply_to: Option<String>,
+    /// Message ids of the conversation, oldest first, with angle brackets
+    pub references: Option<Vec<String>>,
+    /// Attached files
+    pub attachments: Vec<EmailAttachment>,
+}
+
+impl SendEmailRequest {
+    /// The `In-Reply-To` and `References` headers this email carries.
+    pub(crate) fn reply_headers(&self) -> Vec<(&'static str, String)> {
+        let references = self
+            .references
+            .as_deref()
+            .and_then(crate::threading::references_value);
+        [
+            ("In-Reply-To", self.in_reply_to.clone()),
+            ("References", references),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| value.map(|value| (name, value)))
+        .collect()
+    }
 }
 
 /// Response from sending an email

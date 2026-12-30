@@ -15,9 +15,12 @@ import type { EmailResponse } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
 import { promptText, promptConfirm } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, info, warning, keyValue, formatDate, cancelled } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, failure, info, warning, keyValue, formatDate, cancelled } from '../../ui/output.js'
+import { EXIT_OUTCOME_UNKNOWN, markFailed } from '../../utils/exit-status.js'
 import { fieldFlags } from '../../lib/endpoint.js'
-import type { SendEmailRequestBody } from '../../api/types.gen.js'
+import { contentTypeOf, openFile } from '../../lib/files.js'
+import type { EmailAttachmentBody, SendEmailRequestBody } from '../../api/types.gen.js'
+import { basename } from 'node:path'
 
 interface ListOptions {
   json?: boolean
@@ -34,6 +37,7 @@ interface SendOptions {
   subject?: string
   body?: string
   from?: string
+  attach?: string[]
   yes?: boolean
 }
 
@@ -108,6 +112,11 @@ export function registerEmailsCommands(program: Command): void {
       .option('--subject <subject>', 'Email subject')
       .option('--body <body>', 'Email body')
       .option('--from <email>', 'Sender email address')
+      .option(
+        '--attach <file>',
+        'File to attach (repeatable; about 7.5 MB in total)',
+        (path: string, paths: string[] = []) => [...paths, path],
+      )
       .option('-y, --yes', 'Skip confirmation prompts (for automation)'),
   ).action(sendEmailAction)
 
@@ -182,11 +191,39 @@ export const SEND_EXTRA = fieldFlags<SendEmailRequestBody>({
   bcc: { kind: 'strings', help: 'BCC recipient (repeatable)' },
   reply_to: { kind: 'string', help: 'Reply-to address' },
   html: { kind: 'string', help: 'HTML body, sent alongside the text body' },
-  headers: { kind: 'json', help: 'Extra headers as a JSON object, e.g. {"X-Campaign":"spring"}' },
+  headers: { kind: 'json', help: 'Extra X-Temps-* headers as a JSON object, e.g. {"X-Temps-Campaign":"spring"}' },
+  in_reply_to: { kind: 'string', help: 'Message id of the email this one answers' },
+  references: { kind: 'strings', help: 'Message id of the conversation, oldest first' },
 })
+
+/** The largest request the API takes for one email, its files included as base64. */
+const MAX_SEND_BYTES = 10 * 1024 * 1024
+
+/** The files of `--attach`, as the API takes them. Refuses what the API would before reading it. */
+async function readAttachments(paths: string[]): Promise<EmailAttachmentBody[]> {
+  const files: { path: string; file: Blob }[] = []
+  let encoded = 0
+  for (const path of paths) {
+    const file = await openFile(path, MAX_SEND_BYTES)
+    if (!file) throw new Error(`--attach: no such file: ${path}`)
+    encoded += Math.ceil(file.size / 3) * 4
+    if (encoded > MAX_SEND_BYTES) {
+      throw new Error(`--attach: ${path} does not fit: an email takes about 7.5 MB of files in total. Send larger files as links`)
+    }
+    files.push({ path, file })
+  }
+  return Promise.all(
+    files.map(async ({ path, file }) => ({
+      filename: basename(path),
+      content_type: contentTypeOf(path) || 'application/octet-stream',
+      content: Buffer.from(await file.arrayBuffer()).toString('base64'),
+    })),
+  )
+}
 
 async function sendEmailAction(options: SendOptions): Promise<void> {
   const extra = await SEND_EXTRA.read(options)
+  const attachments = await readAttachments(options.attach ?? [])
   await requireAuth()
   await setupClient()
 
@@ -228,6 +265,7 @@ async function sendEmailAction(options: SendOptions): Promise<void> {
       info(`To: ${to}`)
       info(`Subject: ${subject}`)
       if (from) info(`From: ${from}`)
+      if (attachments.length > 0) info(`Attachments: ${attachments.map((a) => a.filename).join(', ')}`)
       newline()
 
       const confirmed = await promptConfirm({
@@ -241,24 +279,38 @@ async function sendEmailAction(options: SendOptions): Promise<void> {
     }
   }
 
-  await withSpinner('Sending email...', async () => {
-    const { error } = await sendEmail({
-      client,
-      body: {
-        to: [to],
-        subject,
-        text: body,
-        from: from ?? to,
-        ...extra,
-      },
-    })
-    if (error) {
+  const email: SendEmailRequestBody = {
+    to: [to],
+    subject,
+    text: body,
+    from: from ?? to,
+    ...extra,
+    ...(attachments.length > 0 && { attachments }),
+  }
+  // The files alone fit, but the texts and names around them count too.
+  if (Buffer.byteLength(JSON.stringify(email)) > MAX_SEND_BYTES) {
+    throw new Error('The email is too large: its texts and files take up to 10 MB together, files counted a third larger than they are. Send large files as links')
+  }
+
+  const result = await withSpinner('Sending email...', async () => {
+    const { data, error } = await sendEmail({ client, body: email })
+    if (error || !data) {
       throw new Error(getErrorMessage(error))
     }
+    return data
   })
 
-  success('Email sent successfully')
-  info(`Recipient: ${to}`)
+  // The API answers 201 for every email it recorded, delivered or not.
+  const details = `temps emails show --id ${result.id}`
+  if (result.status === 'sent') {
+    success('Email sent successfully')
+    info(`Recipient: ${to}`)
+  } else if (result.status === 'captured') {
+    failure(`The email was not delivered. Temps kept a copy (status: captured). To see why, run: ${details}`)
+  } else {
+    warning(`The email may not have been delivered (status: ${result.status}). Check it before sending it again: ${details}`)
+    markFailed(EXIT_OUTCOME_UNKNOWN)
+  }
 }
 
 async function showEmail(options: ShowOptions): Promise<void> {
@@ -307,6 +359,15 @@ async function showEmail(options: ShowOptions): Promise<void> {
   }
   if (email.tags && email.tags.length > 0) {
     keyValue('Tags', email.tags.join(', '))
+  }
+  if (email.in_reply_to) {
+    keyValue('In Reply To', email.in_reply_to)
+  }
+  if (email.references && email.references.length > 0) {
+    keyValue('References', email.references.join(' '))
+  }
+  for (const file of email.attachments ?? []) {
+    keyValue('Attachment', `${sanitizeEmailBody(file.filename)} (${file.content_type}, ${file.size_bytes.toLocaleString('en')} bytes)`)
   }
 
   newline()

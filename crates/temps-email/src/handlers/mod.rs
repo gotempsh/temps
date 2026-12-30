@@ -110,8 +110,10 @@ pub fn configure_public_routes() -> Router<Arc<AppState>> {
             types::AuthorizedEmailDomainProjectResponse,
             // Email types
             types::SendEmailRequestBody,
+            types::EmailAttachmentBody,
             types::SendEmailResponseBody,
             types::EmailResponse,
+            types::EmailAttachmentResponse,
             types::EmailStatsResponse,
             types::PaginatedEmailsResponse,
             // Tracking types

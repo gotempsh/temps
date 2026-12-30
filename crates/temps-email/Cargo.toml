@@ -22,6 +22,10 @@ temps-entities = { path = "../temps-entities" }
 tokio = { workspace = true }
 async-trait = { workspace = true }
 
+# Attachments
+base64 = { workspace = true }
+bytes = { workspace = true }
+
 # Serialization
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -75,6 +79,8 @@ testcontainers = { workspace = true }
 tower = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true }
+futures = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

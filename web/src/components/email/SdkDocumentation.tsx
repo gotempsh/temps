@@ -132,6 +132,31 @@ if (error) {
   console.log('Email sent:', data.id);
 }`
 
+const replyCode = `// Answer an email your project received, with a file attached
+// received: the message, as the inbound email API returns it
+import { readFile } from 'node:fs/promises';
+
+const { data, error } = await temps.email.send({
+  body: {
+    from: 'support@mail.example.com',
+    to: [received.reply_to ?? received.from_address],
+    subject: \`Re: \${received.subject}\`,
+    text: 'Your invoice is attached.',
+    // Not every email has a message id to answer
+    ...(received.message_id_header && {
+      in_reply_to: received.message_id_header,
+      references: [received.message_id_header],
+    }),
+    attachments: [
+      {
+        filename: 'invoice.pdf',
+        content_type: 'application/pdf',
+        content: (await readFile('invoice.pdf')).toString('base64'),
+      },
+    ],
+  }
+});`
+
 const reactEmailCode = `// emails/WelcomeEmail.tsx
 import {
   Body,
@@ -501,6 +526,12 @@ export function SdkDocumentation() {
           language="typescript"
           title="Send a simple email"
         />
+        <CodeBlock
+          code={replyCode}
+          language="typescript"
+          title="Reply with an attachment"
+          defaultWrap
+        />
       </section>
 
       {/* Framework Integration */}
@@ -722,7 +753,34 @@ export function SdkDocumentation() {
                       <td className="p-3">object</td>
                       <td className="p-3">No</td>
                       <td className="p-3 text-muted-foreground">
-                        Custom email headers
+                        Custom headers; only X-Temps-* names are accepted
+                      </td>
+                    </tr>
+                    <tr className="border-t">
+                      <td className="p-3 font-mono">in_reply_to</td>
+                      <td className="p-3">string</td>
+                      <td className="p-3">No</td>
+                      <td className="p-3 text-muted-foreground">
+                        Message id of the email this one answers, so mail
+                        programs show both in one conversation
+                      </td>
+                    </tr>
+                    <tr className="border-t">
+                      <td className="p-3 font-mono">references</td>
+                      <td className="p-3">string[]</td>
+                      <td className="p-3">No</td>
+                      <td className="p-3 text-muted-foreground">
+                        Message ids of the conversation, oldest first
+                      </td>
+                    </tr>
+                    <tr className="border-t">
+                      <td className="p-3 font-mono">attachments</td>
+                      <td className="p-3">object[]</td>
+                      <td className="p-3">No</td>
+                      <td className="p-3 text-muted-foreground">
+                        Files to attach: filename, content_type, content
+                        (base64) and, for an image shown in the HTML,
+                        content_id. The whole request can be at most 10 MiB
                       </td>
                     </tr>
                     <tr className="border-t">
