@@ -1989,7 +1989,8 @@ jobs:
                 test(catalog_readiness_failure_restores_the_live_database) or
                 test(staged_catalog_recovers_an_older_base_without_the_live_wal) or
                 test(the_control_plane_database_gets_the_stored_key_once_it_can) or
-                test(bundled_database_stops_retaining_wal_after_the_reconcile)))))
+                test(bundled_database_stops_retaining_wal_after_the_reconcile) or
+                test(walg_deletion::worker_tests)))))
             extra_args: --no-capture
             test_threads: "1"
             redis_image: true
