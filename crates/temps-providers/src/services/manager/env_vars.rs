@@ -292,6 +292,8 @@ impl ExternalServiceManager {
                 service_type: service.service_type.clone(),
             }
         })?;
+        // Creates databases and logins, and opens the logins.
+        self.refuse_during_replay(&service).await?;
         let assignment_guard = if service_type == ServiceType::Postgres {
             Some(
                 self.project_database_assignment_locks
@@ -579,6 +581,7 @@ impl ExternalServiceManager {
         scope: &temps_core::SandboxScope,
     ) -> Result<HashMap<String, String>, ExternalServiceError> {
         let service = self.get_service(service_id_val).await?;
+        self.refuse_during_replay(&service).await?;
         let engine =
             crate::sandbox_engines::engine_for(&service.service_type).ok_or_else(|| {
                 ExternalServiceError::NoSandboxAccessEngine {
@@ -2503,6 +2506,7 @@ mod tests {
         };
         let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
             .append_query_results([vec![service]])
+            .append_query_results([Vec::<temps_entities::restore_runs::Model>::new()])
             .append_query_results([vec![link]])
             // Environment 20 belongs to another project, so the combined
             // id + project_id + deleted_at query returns no row.

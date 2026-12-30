@@ -1243,6 +1243,33 @@ pub struct StagedRestoreStillRunning {
     pub reason: String,
 }
 
+/// How soon after it was recorded ([`LoginRules::Removed`]) the replay of a dump
+/// has to start: later, it refuses to. A replay that does not run after that time
+/// will not run any more either.
+pub const REPLAY_START_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Where the replay of a PostgreSQL dump into a service that holds data stands.
+/// That of a whole server removes the access rules of the project logins, which are
+/// rebuilt once it ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginRules {
+    /// The replay starts now, and may be running until it is known to have ended.
+    Removed,
+    /// The replay ended, but the rules could not be rebuilt.
+    NotRebuilt,
+    /// The replay ended and the rules are in place.
+    Rebuilt,
+}
+
+/// [`RestoreGate::record_login_rules`] could not record its state.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("Could not record the state of the project login rules of {target}: {reason}")]
+pub struct LoginRulesNotRecorded {
+    /// Name of the service (or container) the restore is writing to.
+    pub target: String,
+    pub reason: String,
+}
+
 /// Hooks a restore orchestrator hands to an engine so a restore can be
 /// cancelled while it is still only *reading* the backup.
 ///
@@ -1260,6 +1287,20 @@ pub trait RestoreGate: Send + Sync {
 
     /// Enter the write phase. `Err` means a cancellation was recorded first.
     async fn begin_target_writes(&self) -> std::result::Result<(), RestoreCancelled>;
+
+    /// Remember, also across a restart, where an in-place restore stands with
+    /// the access rules of the project logins. An engine must not remove them
+    /// when [`LoginRules::Removed`] was not recorded, so a gate that keeps no
+    /// record has to say that none is needed.
+    async fn record_login_rules(
+        &self,
+        _state: LoginRules,
+    ) -> std::result::Result<(), LoginRulesNotRecorded> {
+        Err(LoginRulesNotRecorded {
+            target: "the service".to_string(),
+            reason: "this kind of restore keeps no record of them".to_string(),
+        })
+    }
 }
 
 /// A gate for callers with no cancellation (CLI restores, tests): never
@@ -1273,6 +1314,15 @@ impl RestoreGate for NoopRestoreGate {
     }
 
     async fn begin_target_writes(&self) -> std::result::Result<(), RestoreCancelled> {
+        Ok(())
+    }
+
+    /// Whoever runs the command sees how it ends, and there is no run to record
+    /// it on.
+    async fn record_login_rules(
+        &self,
+        _state: LoginRules,
+    ) -> std::result::Result<(), LoginRulesNotRecorded> {
         Ok(())
     }
 }
@@ -2259,5 +2309,22 @@ mod temporary_credential_tests {
         assert!(!rendered.contains("operator-secret"));
         assert!(!rendered.contains("sts-session-token"));
         assert!(rendered.contains("AKIAOPERATOR"));
+    }
+}
+
+#[cfg(test)]
+mod restore_gate_tests {
+    use super::{LoginRules, NoopRestoreGate, RestoreGate};
+
+    /// An engine stops before it removes the access rules of the project logins
+    /// when nothing would remember that they are to be rebuilt.
+    #[tokio::test]
+    async fn a_gate_that_keeps_no_record_of_the_login_rules_says_so() {
+        let on_a_node = temps_service_protocol::TargetWriteBoundary::new("orders");
+        let recorded = on_a_node.record_login_rules(LoginRules::Removed).await;
+        let error = recorded.expect_err("nothing was recorded").to_string();
+        assert!(error.contains("keeps no record"), "{error}");
+        let command_line = NoopRestoreGate.record_login_rules(LoginRules::Removed);
+        command_line.await.expect("it needs none");
     }
 }

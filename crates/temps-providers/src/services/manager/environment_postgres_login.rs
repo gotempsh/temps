@@ -908,6 +908,7 @@ impl ExternalServiceManager {
             return Ok(());
         }
         let service = self.get_service(service_id).await?;
+        self.refuse_during_replay(&service).await?;
         let parameters = self.parameters_of(&service)?;
         let target = self.postgres_admin_target(&service, &parameters).await?;
         let database = handover.database_name.as_str();

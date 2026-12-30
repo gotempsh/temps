@@ -101,6 +101,13 @@ pub enum ExternalServiceError {
     #[error("Service name '{name}' is reserved by restore run {restore_run_id}. Wait for that restore to finish or choose a unique name.")]
     ServiceNameRestoreConflict { name: String, restore_run_id: i32 },
 
+    /// The replay of a dump writes into the service, or its end is unknown.
+    #[error("Restore run {restore_run_id} may still be writing into service {service_id}, so nothing was changed. Temps checks every minute whether it ended; try again then. Restarting the service also ends it.")]
+    RestoreMayBeWriting {
+        service_id: i32,
+        restore_run_id: i32,
+    },
+
     /// Two services with different names can still derive the same container
     /// name: `orders-1`, and member 1 of the cluster `orders`.
     #[error("Service '{name}' would use the Docker container name '{container}', which another service already has. {advice}.")]
@@ -971,6 +978,7 @@ pub fn worker_node_required(error: &ExternalServiceError) -> Option<Problem> {
         }
         E::ServiceNameConflict { .. }
         | E::ServiceNameRestoreConflict { .. }
+        | E::RestoreMayBeWriting { .. }
         | E::ServiceContainerRestoreConflict { .. }
         | E::AmbiguousServiceName { .. }
         | E::ServiceResourceConflict { .. }

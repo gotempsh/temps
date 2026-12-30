@@ -78,7 +78,17 @@ pub struct Model {
     /// Names only. `NULL` for other engines, runs that predate the column,
     /// and when the list could not be read.
     pub restored_inventory: Option<serde_json::Value>,
+    /// What an in-place restore of a whole-server PostgreSQL dump left to do for
+    /// the access rules of the project logins, which its replay removes:
+    /// [`LOGIN_RULES_REMOVED`] or [`LOGIN_RULES_NOT_REBUILT`]. `NULL`: nothing.
+    pub login_rules: Option<String>,
 }
+
+/// The replay started and is not known to have ended: the rules are still to be
+/// rebuilt, and no other restore may write into the service.
+pub const LOGIN_RULES_REMOVED: &str = "removed";
+/// The replay ended, but the rules are still to be rebuilt.
+pub const LOGIN_RULES_NOT_REBUILT: &str = "not_rebuilt";
 
 impl std::fmt::Debug for Model {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -109,6 +119,7 @@ impl std::fmt::Debug for Model {
                 &self.restored_login_encrypted.is_some(),
             )
             .field("restored_inventory", &self.restored_inventory)
+            .field("login_rules", &self.login_rules)
             .finish()
     }
 }
@@ -205,6 +216,7 @@ mod tests {
             cancel_requested_by: None,
             restored_login_encrypted: Some(SEALED.into()),
             restored_inventory: None,
+            login_rules: None,
         }
     }
 

@@ -710,6 +710,12 @@ impl TempsPlugin for BackupPlugin {
                 ),
             }
 
+            spawn_login_rules_rebuild(
+                db.clone(),
+                context.require_service::<temps_providers::ExternalServiceManager>(),
+                std::time::Duration::from_secs(60),
+            );
+
             // Per-database backups and restores a restart interrupted (those
             // created before now) are failed, retrying until the database
             // answers, then the schedule loop starts.
@@ -1039,6 +1045,45 @@ async fn reconcile_restores_with_retry(
          restore helpers could not be fenced; they will be retried at the next restart",
         RESTORE_RECONCILE_MAX_ATTEMPTS
     );
+}
+
+/// Finish, every `every`, what restores left to do for the access rules of
+/// project logins (see [`crate::services::rebuild_login_rules`]).
+fn spawn_login_rules_rebuild(
+    db: Arc<sea_orm::DatabaseConnection>,
+    manager: Arc<temps_providers::ExternalServiceManager>,
+    every: std::time::Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let failures = FailureLatch::default();
+        let waiting =
+            KeyedFailureLatch::new(temps_core::log_transitions::DEFAULT_REMINDER_INTERVAL);
+        loop {
+            tick.tick().await;
+            match crate::services::rebuild_login_rules(db.as_ref(), &manager).await {
+                Ok(report) => {
+                    report_periodic_success(&failures, "project login rules rebuild");
+                    waiting.retain(|id| report.waiting.iter().any(|run| run.restore_run_id == *id));
+                    for run in report.waiting {
+                        if waiting.record_failure(run.restore_run_id).should_log() {
+                            warn!(
+                                restore_run_id = run.restore_run_id,
+                                service_id = run.service_id,
+                                reason = %run.reason,
+                                "Apps may not connect with project logins after a restore: the \
+                                 access rules are not rebuilt yet"
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    report_periodic_failure(&failures, "project login rules rebuild", &e);
+                }
+            }
+        }
+    })
 }
 
 /// Run [`close_recovered_backup_alarms`] every `every`, in a task of its own: a
