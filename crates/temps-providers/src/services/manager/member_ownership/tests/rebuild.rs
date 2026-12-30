@@ -7,6 +7,7 @@
 use super::super::super::cluster_restore::restore_seed_index;
 use super::super::super::cluster_superuser::SuperuserGate;
 use super::*;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 impl Installation {
@@ -19,6 +20,29 @@ impl Installation {
             .initialize_cluster(cluster.id, members)
             .await
             .expect_err("the fake daemon creates no container")
+    }
+
+    /// Have `cluster` keep that `members` were asked for, as its creation does.
+    async fn ask_for(&self, cluster: &external_services::Model, members: &[ClusterMemberRequest]) {
+        let requested = asked_for(members).expect("a list");
+        self.store_requested(cluster, requested).await;
+    }
+
+    async fn store_requested(&self, cluster: &external_services::Model, value: serde_json::Value) {
+        external_services::Entity::update_many()
+            .col_expr(
+                external_services::Column::RequestedMembers,
+                Expr::value(value),
+            )
+            .filter(external_services::Column::Id.eq(cluster.id))
+            .exec(self.db())
+            .await
+            .expect("store the requested members");
+    }
+
+    async fn requested(&self, service_id: i32) -> Option<serde_json::Value> {
+        let service = self.find(service_id).await.expect("the cluster");
+        service.requested_members
     }
 
     /// Build `cluster` again as an in-place restore does, once its members are
@@ -54,6 +78,14 @@ impl Installation {
             .await
             .expect_err("the fake daemon creates no container")
     }
+}
+
+/// `members` as a service keeps them.
+fn asked_for(members: &[ClusterMemberRequest]) -> Option<serde_json::Value> {
+    let members = members
+        .iter()
+        .map(|member| json!({ "role": member.role, "node_id": member.node_id }));
+    Some(serde_json::Value::Array(members.collect()))
 }
 
 /// A deleted cluster of the same name left a data volume. A new one does not
@@ -414,8 +446,8 @@ async fn a_restore_that_needs_a_name_in_use_removes_nothing() {
 }
 
 /// The worker's Docker does not answer while a cluster is created. The members
-/// that were asked for are kept, so a Retry without a list goes to the same
-/// worker. By then an old volume is seen under the name of member 1: it was never
+/// that were asked for are kept on the service, so a Retry without a list goes to
+/// the same worker. By then an old volume is seen under the name of member 1: it was never
 /// the cluster's, so the Retry does not remove it.
 #[tokio::test]
 async fn a_retry_keeps_the_nodes_of_a_cluster_whose_names_could_not_be_checked() {
@@ -435,28 +467,17 @@ async fn a_retry_keeps_the_nodes_of_a_cluster_whose_names_could_not_be_checked()
             }
         })
         .await;
-    let cluster = host.service("orders", "cluster", "creating").await;
-    let requested = ["monitor", "primary"].map(|role| placed(role, Some(3)));
-    host.initialize(&cluster, &requested).await;
-    let kept: Vec<_> = host
-        .members_of(cluster.id)
-        .await
-        .into_iter()
-        .map(|member| (member.role, member.node_id))
-        .collect();
-    let roles = ["monitor", "replica"].map(str::to_string);
-    assert_eq!(
-        kept,
-        roles.into_iter().zip([Some(3); 2]).collect::<Vec<_>>()
-    );
+    let requested = ["monitor", "primary", "replica"].map(|role| placed(role, Some(3)));
+    let mut request = creation("orders", "cluster");
+    request.members = requested.to_vec();
+    let cluster = host.manager.create_service(request).await;
+    let cluster = cluster.expect("it is built in the background");
+    host.settled(cluster.id).await;
+    // It has no members, so nothing takes one for the cluster's.
+    assert_eq!(host.members_of(cluster.id).await, []);
+    assert_eq!(host.requested(cluster.id).await, asked_for(&requested));
 
     answers.store(true, Ordering::SeqCst);
-    external_services::Entity::update_many()
-        .col_expr(external_services::Column::Status, Expr::value("failed"))
-        .filter(external_services::Column::Id.eq(cluster.id))
-        .exec(host.db())
-        .await
-        .expect("the creation has failed");
     host.manager
         .retry_cluster(cluster.id, &[])
         .await
@@ -468,73 +489,355 @@ async fn a_retry_keeps_the_nodes_of_a_cluster_whose_names_could_not_be_checked()
         [
             ("postgres-orders-monitor".to_string(), Some(3)),
             ("postgres-orders-2".to_string(), Some(3)),
+            ("postgres-orders-3".to_string(), Some(3)),
         ]
     );
+    assert_eq!(host.requested(cluster.id).await, None);
     let of_member = |path: &String| path.contains("/postgres-orders") && !path.ends_with("/status");
     let asked = worker.asked();
     assert!(!asked.iter().any(of_member), "{asked:?}");
 }
 
-/// Nothing was created for a member that was only asked for: what has its
-/// placeholder name is not its. It stays, and no worker is asked about it, when
-/// the member or the cluster is deleted and when its node is lost.
+/// A cluster that was only asked for has no members. It is not polled on the
+/// worker it was meant for, with its credentials or without. It can be stopped and
+/// deleted, a start says to retry it, and nobody is asked to remove anything.
 #[tokio::test]
-async fn a_member_that_was_only_asked_for_owns_nothing() {
-    const PLACEHOLDER: &str = "postgres-orders-1-not-created";
-    for (node_id, lost) in [(None, false), (Some(3), false), (Some(3), true)] {
-        let Some(host) = Installation::new("a member that was only asked for").await else {
-            return;
-        };
-        let worker = host.worker(agent).await;
-        host.volume(PLACEHOLDER);
-        let cluster = host.service("orders", "cluster", "failed").await;
-        let requested = [
-            placed("monitor", None),
-            placed("primary", node_id),
-            placed("replica", None),
-            placed("replica", None),
-        ];
-        host.manager
-            .record_requested_members(cluster.id, "orders", &requested)
-            .await;
-        if lost {
-            nodes::Entity::update_many()
-                .col_expr(nodes::Column::Status, Expr::value("offline"))
-                .exec(host.db())
-                .await
-                .expect("the worker is lost");
-        }
-        let members = host.members_of(cluster.id).await;
-        assert_eq!(members[1].container_name, PLACEHOLDER);
-        let not_its = host.manager.not_the_members_container((&members[1]).into());
-        assert!(not_its.await.expect("known without asking").is_some());
+async fn a_cluster_that_was_only_asked_for_has_nothing_anywhere() {
+    let Some(host) = Installation::new("a cluster without members").await else {
+        return;
+    };
+    let worker = host.worker(agent).await;
+    let cluster = host.service("orders", "cluster", "failed").await;
+    let requested = ["monitor", "primary"].map(|role| placed(role, Some(3)));
+    host.ask_for(&cluster, &requested).await;
+    // What a standalone service of the name would have.
+    host.container("postgres-orders", "operators-id", "something-else");
 
-        let removed = host
-            .manager
-            .remove_cluster_member(cluster.id, members[1].id)
-            .await;
-        // Only one on a lost node goes without a monitor that can be asked.
-        match (lost, removed) {
-            (true, Ok(removal)) => {
-                assert!(removal.orphaned_container.is_none(), "{removal:?}");
-                assert!(removal.kept_volume.is_none(), "{removal:?}");
-            }
-            (false, Err(ExternalServiceError::ClusterMemberRemovalNeedsMonitor { .. })) => {}
-            (_, removed) => panic!("{node_id:?}, lost {lost}: {removed:?}"),
-        }
-        host.manager
-            .delete_service(cluster.id)
-            .await
-            .expect("there is nothing to remove");
+    let probed = host.manager.probe_cluster(&cluster).await;
+    let reason = format!("{probed:?}");
+    assert!(reason.contains("has no monitor member"), "{reason}");
+    let report = host.manager.cluster_health(&cluster).await;
+    let reason = report.monitor_error.expect("there is no monitor");
+    assert!(reason.contains("has no monitor member"), "{reason}");
 
-        assert_eq!(host.changes_to(PLACEHOLDER), Vec::<String>::new());
-        assert_eq!(worker.asked(), Vec::<String>::new(), "{node_id:?}");
-        let recorded = orphaned_service_containers::Entity::find()
-            .all(host.db())
-            .await
-            .expect("read the records");
-        assert_eq!(recorded, [], "{node_id:?}");
+    let stopped = host.manager.stop_service(cluster.id).await;
+    assert_eq!(stopped.expect("nothing to stop").status, "failed");
+    let started = host.manager.start_service(cluster.id).await;
+    let refused = started
+        .map(|service| service.status)
+        .expect_err("it has nothing to start");
+    assert!(refused.to_string().contains("use Retry"), "{refused}");
+    // Neither forgets what was asked for.
+    assert_eq!(host.requested(cluster.id).await, asked_for(&requested));
+
+    host.manager
+        .delete_service(cluster.id)
+        .await
+        .expect("there is nothing to remove");
+    assert!(host.find(cluster.id).await.is_none());
+    assert_eq!(worker.asked(), Vec::<String>::new());
+    for name in ["postgres-orders", "operators-id"] {
+        assert_eq!(host.changes_to(name), Vec::<String>::new());
     }
+    let recorded = orphaned_service_containers::Entity::find()
+        .all(host.db())
+        .await
+        .expect("read the records");
+    assert_eq!(recorded, []);
+}
+
+/// A Retry with a list clears the rows of the failed attempt and then fails before
+/// it has new ones. The next one, without a list, still goes where that list said.
+/// While there are rows, they say it, also if what is on the service cannot be
+/// read.
+#[tokio::test]
+async fn a_retry_that_fails_early_keeps_its_list() {
+    let Some(host) = Installation::new("a Retry that fails early").await else {
+        return;
+    };
+    let _worker = host
+        .worker(|path| {
+            if path.ends_with("/postgres-orders-1/status") {
+                VOLUME_UNKNOWN
+            } else {
+                agent_without_containers(path)
+            }
+        })
+        .await;
+    let cluster = host.failed_cluster(1).await;
+    let requested = [
+        placed("monitor", None),
+        placed("replica", None),
+        placed("primary", Some(3)),
+    ];
+    host.ask_for(&cluster, &[placed("monitor", Some(3))]).await;
+    let claim = |list: Vec<ClusterMemberRequest>| {
+        let host = &host;
+        async move {
+            let lock = host.db().begin().await.expect("a transaction");
+            let claimed = host
+                .manager
+                .claim_cluster_retry(&lock, cluster.id, &list)
+                .await;
+            lock.commit().await.expect("the claim is stored");
+            claimed.map(|(_, members)| asked_for(&members))
+        }
+    };
+
+    // The rows come first.
+    let of_the_rows = [placed("monitor", None), placed("replica", None)];
+    let rebuilt = claim(Vec::new()).await.expect("a Retry");
+    assert_eq!(rebuilt, asked_for(&of_the_rows));
+
+    let rebuilt = claim(requested.to_vec()).await.expect("a Retry");
+    assert_eq!(rebuilt, asked_for(&requested));
+    service_members::Entity::delete_many()
+        .exec(host.db())
+        .await
+        .expect("the clean-up clears the rows");
+    let rebuilt = claim(Vec::new()).await.expect("a Retry");
+    assert_eq!(rebuilt, asked_for(&requested));
+
+    host.store_requested(&cluster, json!({ "monitor": 3 }))
+        .await;
+    let refused = claim(Vec::new()).await.expect_err("it says nothing");
+    assert!(refused.to_string().contains("list of members"), "{refused}");
+}
+
+/// A monitor without a port on record was never created, so nothing is asked on
+/// its host: whatever listens there is not it.
+#[tokio::test]
+async fn a_monitor_without_a_port_is_not_dialled() {
+    let Some(host) = Installation::new("a monitor without a port").await else {
+        return;
+    };
+    let cluster = host.failed_cluster(1).await;
+    service_members::Entity::update_many()
+        .col_expr(service_members::Column::Status, Expr::value("running"))
+        .exec(host.db())
+        .await
+        .expect("the members run");
+
+    let probed = format!("{:?}", host.manager.probe_cluster(&cluster).await);
+    let report = host.manager.cluster_health(&cluster).await;
+    let promoted = host
+        .manager
+        .promote_cluster_member(cluster.id, host.members_of(cluster.id).await[1].id)
+        .await
+        .map(|_| ())
+        .expect_err("there is no monitor to ask");
+
+    for reason in [
+        probed,
+        report.monitor_error.expect("no monitor"),
+        promoted.to_string(),
+    ] {
+        assert!(reason.contains("no port is recorded"), "{reason}");
+    }
+
+    use crate::externalsvc::postgres_role_reconciler::{
+        reconcile_once, ReconcilerError, WriteGuard,
+    };
+    let manager = &host.manager;
+    let reconciled = reconcile_once(
+        host.db(),
+        &manager.encryption_service,
+        &manager.dns_registry,
+        &manager.primary_endpoints,
+        &WriteGuard::new(Arc::new(manager.as_ref().clone())),
+        cluster.id,
+        "orders",
+    )
+    .await;
+    assert!(
+        matches!(reconciled, Err(ReconcilerError::MonitorNotReady { .. })),
+        "{reconciled:?}"
+    );
+}
+
+/// Another service has the name, or its container's. That is a conflict, also
+/// while a container has the monitor's name: it is that service's, and nobody is
+/// told to remove it.
+#[tokio::test]
+async fn a_name_on_record_is_a_conflict_before_docker_is_asked() {
+    let Some(host) = Installation::new("creating a cluster twice").await else {
+        return;
+    };
+    host.container("postgres-orders-monitor", "monitor-id", "postgres-cluster");
+    let cluster = host.service("orders", "cluster", "running").await;
+    let create = || async {
+        host.manager
+            .create_service(creation("orders", "cluster"))
+            .await
+            .map(|service| service.status)
+            .expect_err("the name is taken")
+    };
+
+    let again = create().await;
+    assert!(
+        matches!(again, ExternalServiceError::ServiceNameConflict { .. }),
+        "{again:?}"
+    );
+
+    external_services::Entity::delete_by_id(cluster.id)
+        .exec(host.db())
+        .await
+        .expect("no cluster any more");
+    host.service("orders-monitor", "standalone", "running")
+        .await;
+    let beside = create().await;
+    assert_taken(&beside, "orders", "orders-monitor");
+}
+
+/// What an earlier cluster left under the monitor's name on a worker is Temps' to
+/// remove, and the operator is not told to.
+#[tokio::test]
+async fn a_monitor_name_that_is_still_to_be_cleared_is_not_the_operators_to_clear() {
+    let Some(host) = Installation::new("a monitor still to be cleared").await else {
+        return;
+    };
+    let worker = host.worker(agent).await;
+    orphaned_service_containers::ActiveModel {
+        node_id: Set(3),
+        container_name: Set("postgres-orders-monitor".to_string()),
+        attempts: Set(0),
+        created_at: Set(chrono::Utc::now()),
+        updated_at: Set(chrono::Utc::now()),
+        ..Default::default()
+    }
+    .insert(host.db())
+    .await
+    .expect("record a container");
+    let mut request = creation("orders", "cluster");
+    request.members = ["monitor", "primary", "replica"]
+        .map(|role| placed(role, Some(3)))
+        .to_vec();
+
+    let refused = host
+        .manager
+        .create_service(request)
+        .await
+        .map(|service| service.status)
+        .expect_err("the name is not free yet");
+
+    assert!(
+        refused.to_string().contains("happens by itself"),
+        "{refused}"
+    );
+    assert_eq!(worker.asked(), Vec::<String>::new());
+}
+
+/// A node that does not exist is the request's fault, whichever one it is, and
+/// is found before anybody asks it anything.
+#[tokio::test]
+async fn a_member_on_a_node_that_does_not_exist_is_refused() {
+    let Some(host) = Installation::new("a node that does not exist").await else {
+        return;
+    };
+    let mut request = creation("orders", "cluster");
+    let nowhere = ["monitor", "primary", "replica"].map(|role| placed(role, Some(99)));
+    request.members = nowhere.to_vec();
+    let created = host
+        .manager
+        .create_service(request)
+        .await
+        .map(|service| service.status)
+        .expect_err("there is no such node");
+    let stored = external_services::Entity::find().all(host.db()).await;
+    assert_eq!(stored.expect("read the services"), []);
+
+    let cluster = host.failed_cluster(1).await;
+    let members = host.members_of(cluster.id).await;
+    let retried = host
+        .manager
+        .retry_cluster(cluster.id, &nowhere)
+        .await
+        .map(|service| service.status)
+        .expect_err("there is no such node");
+    host.assert_untouched(&cluster, &members).await;
+
+    for refused in [created, retried] {
+        assert!(
+            matches!(&refused, ExternalServiceError::ParameterValidationFailed { reason, .. }
+                if reason.contains("99")),
+            "{refused:?}"
+        );
+    }
+
+    external_services::Entity::update_many()
+        .col_expr(external_services::Column::Status, Expr::value("running"))
+        .exec(host.db())
+        .await
+        .expect("the cluster runs");
+    let added = host
+        .manager
+        .add_cluster_member(cluster.id, "replica", Some(99))
+        .await
+        .map(|member| member.container_name)
+        .expect_err("there is no such node");
+    assert!(
+        matches!(
+            added,
+            ExternalServiceError::NodeNotFound { node_id: 99, .. }
+        ),
+        "{added:?}"
+    );
+}
+
+/// A volume on worker 3 keeps number 1 from a member there, and not from one on
+/// this server.
+#[tokio::test]
+async fn a_name_in_use_on_one_machine_is_free_on_another() {
+    let Some(host) = Installation::new("a name in use elsewhere").await else {
+        return;
+    };
+    let _worker = host
+        .worker(|path| {
+            if path.ends_with("/postgres-orders-1/status") {
+                VOLUME_ONLY
+            } else {
+                NOT_FOUND
+            }
+        })
+        .await;
+    let cluster = host.service("orders", "cluster", "creating").await;
+
+    let (ordinals, taken) = host
+        .manager
+        .free_cluster_ordinals(
+            cluster.id,
+            "orders",
+            &[
+                placed("monitor", None),
+                placed("primary", Some(3)),
+                placed("replica", None),
+            ],
+            &[],
+        )
+        .await
+        .expect("there are free names");
+
+    assert_eq!(ordinals, [0, 2, 1]);
+    assert_eq!(taken, HashSet::from([(SHARED.to_string(), Some(3))]));
+}
+
+/// No member is the primary, and the monitor is listed second. It is created
+/// first all the same: the others register with it.
+#[tokio::test]
+async fn the_monitor_is_created_first_wherever_it_is_listed() {
+    let Some(host) = Installation::new("creating the monitor first").await else {
+        return;
+    };
+    let cluster = host.service("orders", "cluster", "creating").await;
+
+    let listed = ["replica", "monitor", "replica"].map(|role| placed(role, None));
+    host.initialize(&cluster, &listed).await;
+
+    let first = host.docker.creates().into_iter().next();
+    assert_eq!(
+        first.expect("a create").name.as_deref(),
+        Some("postgres-orders-monitor")
+    );
 }
 
 /// A control plane that runs nothing itself does not ask its Docker about a

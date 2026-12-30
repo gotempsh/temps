@@ -33,6 +33,7 @@ use super::cluster_members::{
     cluster_ordinals, removal_may_still_run, MEMBER_REMOVAL_SETTLED_AFTER,
 };
 use super::cluster_superuser::SuperuserGate;
+use super::free_names::WorkerClients;
 use super::member_ownership::{
     planned_containers, volume_to_keep, MemberRemains, PlannedContainer,
 };
@@ -43,6 +44,7 @@ use crate::services::*;
 use chrono::Utc;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
 use temps_entities::{external_services, service_members};
+use temps_service_protocol::removal::{remove_service_container_only, ContainerRemoval};
 use tracing::{debug, error, info, warn};
 
 /// How long fetching and recovering the backup in the scratch volume may take.
@@ -142,7 +144,7 @@ pub(super) fn rebuilt_ordinals(members: &[service_members::Model]) -> Vec<i32> {
     if data_fits && distinct.len() == ordinals.len() {
         ordinals
     } else {
-        cluster_ordinals(&member_requests(members), |_| false)
+        cluster_ordinals(&member_requests(members), |_, _| false)
     }
 }
 
@@ -158,18 +160,13 @@ fn member_requests(members: &[service_members::Model]) -> Vec<ClusterMemberReque
 }
 
 /// The order the rebuild creates `members` in: the monitor first, then the
-/// seed, then every other member, each in ordinal order. Without a seed,
-/// ordinal order (a new cluster, where any data member may become primary).
+/// seed, then every other member, each in the order they are listed. Without a
+/// seed (a new cluster, where any data member may become primary) the data
+/// members only follow the monitor, which each of them registers with.
 pub(super) fn member_creation_order(roles: &[&str], seed: Option<usize>) -> Vec<usize> {
-    let Some(seed) = seed.filter(|&seed| seed < roles.len()) else {
-        return (0..roles.len()).collect();
-    };
-    let monitors = (0..roles.len()).filter(|&i| is_role_monitor(roles[i]));
-    let others = (0..roles.len()).filter(|&i| i != seed && !is_role_monitor(roles[i]));
-    monitors
-        .chain(std::iter::once(seed).filter(|&i| !is_role_monitor(roles[i])))
-        .chain(others)
-        .collect()
+    let mut order: Vec<usize> = (0..roles.len()).collect();
+    order.sort_by_key(|&i| (!is_role_monitor(roles[i]), Some(i) != seed));
+    order
 }
 
 /// What the monitor says about the primary of a cluster being restored.
@@ -581,13 +578,17 @@ impl ExternalServiceManager {
             .await
             .map_err(|error| restore_failed(service, step::TEARDOWN, error, OUTCOME_UNTOUCHED))?;
         // A name none of the members has is not cleared by the teardown.
+        let mut workers = WorkerClients::new();
         for (name, node_id) in &planned {
             if members.iter().any(|m| m.container_name == *name) {
                 continue;
             }
-            let what = self.in_the_way(*node_id, name).await.map_err(|error| {
-                restore_failed(service, step::TEARDOWN, error, OUTCOME_UNTOUCHED)
-            })?;
+            let what = self
+                .in_the_way(*node_id, name, &mut workers)
+                .await
+                .map_err(|error| {
+                    restore_failed(service, step::TEARDOWN, error, OUTCOME_UNTOUCHED)
+                })?;
             if let Some(what) = what {
                 return Err(restore_failed(
                     service,
@@ -804,15 +805,15 @@ impl ExternalServiceManager {
             if !matches!(remains, MemberRemains::ContainerAndVolume { .. }) {
                 continue;
             }
-            self.remove_remains(m, remains).await.map_err(|error| {
-                ExternalServiceError::DockerError {
+            remove_container_for_restore(docker, m, remains)
+                .await
+                .map_err(|reason| ExternalServiceError::DockerError {
                     id: service.id,
                     reason: format!(
-                        "could not remove the container of member '{}': {error}",
+                        "could not remove the container of member '{}': {reason}",
                         m.container_name
                     ),
-                }
-            })?;
+                })?;
             let volume_name = format!("{}_data", m.container_name);
             if let Err(error) = docker
                 .remove_volume(
@@ -1211,6 +1212,28 @@ pub(super) fn members_changed_since_staging(
         names(staged),
         names(current)
     ))
+}
+
+/// Remove the container of `member`, by what `remains` of it. Only the container:
+/// of the volumes it has mounted, the restore replaces the member's own. `Err`,
+/// with nothing touched, if the name is another container's by now.
+async fn remove_container_for_restore(
+    docker: &bollard::Docker,
+    member: &service_members::Model,
+    remains: &MemberRemains,
+) -> Result<(), String> {
+    let name = &member.container_name;
+    let expected = remains
+        .container_id(member)
+        .ok_or_else(|| format!("nobody looked at what is under the name '{name}'"))?;
+    match remove_service_container_only(docker, name, expected).await {
+        Ok(ContainerRemoval::Removed { .. } | ContainerRemoval::Absent { .. }) => Ok(()),
+        Ok(ContainerRemoval::Replaced { container_id }) => Err(format!(
+            "the name '{name}' belongs to another container now ({container_id}), so that one was \
+             not removed"
+        )),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// Why the teardown of `members` would not clear the names of the containers
@@ -1924,9 +1947,9 @@ mod tests {
         assert_eq!(member_creation_order(&roles, Some(3)), vec![1, 3, 0, 2]);
         assert_eq!(member_creation_order(&roles, Some(0)), vec![1, 0, 2, 3]);
         // No seed (a new cluster): ordinal order, unchanged.
-        assert_eq!(member_creation_order(&roles, None), vec![0, 1, 2, 3]);
+        assert_eq!(member_creation_order(&roles, None), vec![1, 0, 2, 3]);
         // A seed out of range or naming the monitor never drops a member.
-        assert_eq!(member_creation_order(&roles, Some(9)), vec![0, 1, 2, 3]);
+        assert_eq!(member_creation_order(&roles, Some(9)), vec![1, 0, 2, 3]);
         assert_eq!(member_creation_order(&roles, Some(1)), vec![1, 0, 2, 3]);
     }
 

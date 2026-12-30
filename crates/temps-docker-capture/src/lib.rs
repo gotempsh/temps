@@ -207,13 +207,17 @@ impl FakeDocker {
     /// Answer `GET path_prefix` with `body` until one of the paths `deletes` is
     /// asked to be deleted, as for a container or volume that is there.
     pub fn respond_until_deleted(&self, path_prefix: &str, body: Value, deletes: &[&str]) {
-        self.respond(Method::GET, path_prefix, 200, body);
+        let deletes = deletes.iter().map(ToString::to_string).collect();
         let mut state = lock(&self.state);
         let before = state.calls.len();
-        if let Some(rule) = state.rules.last_mut() {
-            let deletes = deletes.iter().map(ToString::to_string).collect();
-            rule.until_deleted = Some((deletes, before));
-        }
+        state.rules.push(Rule {
+            method: Method::GET,
+            path_prefix: path_prefix.to_string(),
+            query_contains: None,
+            status: StatusCode::OK,
+            body,
+            until_deleted: Some((deletes, before)),
+        });
     }
 
     /// Like [`Self::respond`], for requests whose raw query string also

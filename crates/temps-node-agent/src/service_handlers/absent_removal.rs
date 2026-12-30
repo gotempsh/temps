@@ -11,8 +11,7 @@ use temps_service_protocol::removal::clear_volumes;
 
 use super::{error_response, ok_response, CreateInProgress};
 
-/// Whether removing a container failed only because Docker has no such
-/// container.
+/// Whether Docker failed only because it has no such container, or volume.
 pub(super) fn container_already_absent(error: &bollard::errors::Error) -> bool {
     matches!(
         error,

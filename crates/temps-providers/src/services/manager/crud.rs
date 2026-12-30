@@ -7,6 +7,7 @@ use super::deleted_members::LeftContainers;
 use super::member_ownership::MembersToDelete;
 use super::persistence::PublishedHostPorts;
 use super::remote::expected_remote_container_name;
+use super::requested_members::requested_members_column;
 use crate::externalsvc::postgres_cluster::DEFAULT_CLUSTER_IMAGE;
 use crate::externalsvc::postgres_upgrade::{changes_major_version, cluster_major_change_refusal};
 use crate::externalsvc::{
@@ -80,6 +81,20 @@ fn refuse_cluster_major_change(
             reason: cluster_major_change_refusal(service.id),
         });
     }
+    Ok(())
+}
+
+/// Reserve the name and the container names of the new service `request` until
+/// `txn` ends. `Err` if another service has one of them.
+async fn reserve_names_of_new(
+    txn: &sea_orm::DatabaseTransaction,
+    encryption: &temps_core::EncryptionService,
+    request: &CreateExternalServiceRequest,
+) -> Result<(), ExternalServiceError> {
+    reserve_service_name(txn, &request.name, None).await?;
+    let service_type = request.service_type.to_string();
+    let containers = container_names_of(&service_type, &request.topology, &request.name);
+    reserve_container_names(txn, encryption, &request.name, containers, None, None).await?;
     Ok(())
 }
 
@@ -190,32 +205,34 @@ impl ExternalServiceManager {
         self.check_initial_tls_mode(&request.name, default_tls_mode)
             .await?;
 
-        if topology == "cluster" {
-            self.refuse_monitor_in_the_way(&request.name, &request.members)
-                .await?;
-        }
+        let requested_members = if topology == "cluster" {
+            // A name that Temps has on record is a conflict, whatever its
+            // container is doing. Docker is asked with no transaction open, so
+            // the name is reserved again below, and looked up again here before
+            // the operator is told to clear something away.
+            self.refuse_names_on_record(&request).await?;
+            let members =
+                Self::resolve_member_placement(self.db.as_ref(), 0, &request.members).await?;
+            if let Err(refused) = self
+                .refuse_monitor_in_the_way(&request.name, &members)
+                .await
+            {
+                self.refuse_names_on_record(&request).await?;
+                return Err(refused);
+            }
+            Some(requested_members_column(&request.name, &members)?)
+        } else {
+            None
+        };
 
         let encryption = self.encryption_service.clone();
+        let members = request.members.clone();
         // Start transaction
         let service = self
             .db
             .transaction::<_, external_services::Model, ExternalServiceError>(|txn| {
                 Box::pin(async move {
-                    reserve_service_name(txn, &request.name, None).await?;
-                    let containers = container_names_of(
-                        &request.service_type.to_string(),
-                        &topology_for_txn,
-                        &request.name,
-                    );
-                    reserve_container_names(
-                        txn,
-                        &encryption,
-                        &request.name,
-                        containers,
-                        None,
-                        None,
-                    )
-                    .await?;
+                    reserve_names_of_new(txn, &encryption, &request).await?;
                     // Create service record with encrypted config
                     let new_service = external_services::ActiveModel {
                         name: Set(request.name.clone()),
@@ -238,6 +255,7 @@ impl ExternalServiceManager {
                         // existing instance-wide schedules still apply.
                         default_backup_provisioned: Set(true),
                         created_by_user_id: Set(created_by_user_id),
+                        requested_members: Set(requested_members),
                         created_at: Set(Utc::now()),
                         updated_at: Set(Utc::now()),
                         ..Default::default()
@@ -269,7 +287,6 @@ impl ExternalServiceManager {
             let manager = self.clone();
             let db = self.db.clone();
             let service_id = service.id;
-            let members = request.members.clone();
 
             tokio::spawn(async move {
                 let result = manager.initialize_cluster(service_id, &members).await;
@@ -338,6 +355,18 @@ impl ExternalServiceManager {
                 }),
             }
         }
+    }
+
+    /// Refuse a new service whose name, or a container name of which, another one
+    /// has on record, as the creation itself does. Holds nothing afterwards.
+    async fn refuse_names_on_record(
+        &self,
+        request: &CreateExternalServiceRequest,
+    ) -> Result<(), ExternalServiceError> {
+        let txn = self.db.begin().await?;
+        let free = reserve_names_of_new(&txn, &self.encryption_service, request).await;
+        txn.rollback().await?;
+        free
     }
 
     /// Initialize a newly inserted standalone service, rolling it back when
@@ -1440,7 +1469,9 @@ impl ExternalServiceManager {
                     .chain(members.iter().filter_map(|member| member.node_id)),
             )
             .await?;
-        let is_cluster = !members.is_empty();
+        // Also one without members, which failed before it had any: what has the
+        // name of a standalone service is not its.
+        let is_cluster = service.topology == "cluster" || !members.is_empty();
         // Whose the names are comes first: a container looked up by a name that
         // is another service's would pass for the member's.
         let mut to_delete = self

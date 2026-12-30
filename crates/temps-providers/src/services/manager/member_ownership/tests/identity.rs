@@ -439,3 +439,50 @@ async fn a_restore_leaves_a_container_that_replaced_a_members() {
     assert_eq!(host.changes_to("replacement-id"), Vec::<String>::new());
     assert_eq!(host.changes_to(SHARED), Vec::<String>::new());
 }
+
+/// Member 1 had no container and no recorded ID when the restore looked, and one
+/// with another volume took the name before the teardown. It stays, with both
+/// volumes, and the restore says why it stopped. Of a member that has its
+/// container, only the volume of its own name goes.
+#[tokio::test]
+async fn a_restore_leaves_a_container_that_took_an_absent_members_name() {
+    const MONITOR: &str = "postgres-orders-monitor";
+    let Some(host) = Installation::new("restoring under a name that is taken").await else {
+        return;
+    };
+    let with_more = |name: &str, id: &str| {
+        host.container(name, id, "postgres-cluster");
+        let path = format!("/containers/{name}/json");
+        let volumes = [format!("{name}_data"), format!("{name}-reports")];
+        let mounts = volumes.map(|volume| json!({ "Type": "volume", "Name": volume }));
+        let labels = json!({
+            "sh.temps.managed": "true",
+            "sh.temps.service.type": "postgres-cluster",
+            "sh.temps.service.name": name,
+        });
+        let container = json!({
+            "Id": id, "Name": format!("/{name}"), "Mounts": mounts, "Config": { "Labels": labels },
+        });
+        let gone = format!("/containers/{id}");
+        host.docker
+            .respond_until_deleted(&path, container, &[&gone]);
+    };
+    with_more(MONITOR, "monitor-id");
+    let cluster = host.failed_cluster(1).await;
+    let members = host.members_of(cluster.id).await;
+    let remains = host.manager.remains_by_member(cluster.id, &members).await;
+    let remains = remains.expect("whose the containers are");
+
+    with_more(SHARED, "late-id");
+    let stopped = host
+        .manager
+        .tear_down_cluster_for_restore(&cluster, &host.docker.docker(), &members, &remains)
+        .await
+        .expect_err("the name is another container's");
+
+    assert!(stopped.to_string().contains("late-id"), "{stopped}");
+    assert_eq!(host.changes_to("late-id"), Vec::<String>::new());
+    assert_eq!(host.changes_to(SHARED), Vec::<String>::new());
+    host.assert_removed(MONITOR, "monitor-id");
+    assert_eq!(host.changes_to("-reports"), Vec::<String>::new());
+}

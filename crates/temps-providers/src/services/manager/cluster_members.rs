@@ -9,9 +9,10 @@ use super::cluster_provisioning::{
     cluster_member_fqdn, control_plane_members_publish_on_host_address, select_member_addressing,
     MemberAddressing,
 };
+use super::free_names::WorkerClients;
 use super::lost_members::MemberStanding;
 use super::member_container::RemovedContainer;
-use super::member_ownership::{planned_monitors, refuse_taken_names, MemberName};
+use super::member_ownership::{planned_monitors, refuse_taken_names, MemberName, PlannedContainer};
 use crate::externalsvc::postgres_switchover::state_accepts_writes;
 use crate::externalsvc::{
     postgres_cluster::PostgresClusterService, ClusterMemberSpec, ServiceConfig, ServiceType,
@@ -801,6 +802,7 @@ impl ExternalServiceManager {
                 ordinal,
             )
         };
+        let mut workers = WorkerClients::new();
         loop {
             let ordinal = lowest_free_ordinal(&used, &reserved, name_of);
             let name = name_of(ordinal);
@@ -808,7 +810,7 @@ impl ExternalServiceManager {
             if ordinal >= i32::from(CLUSTER_PORT_BLOCK_SIZE) {
                 return Ok(ordinal);
             }
-            let Some(what) = self.in_the_way(node_id, &name).await? else {
+            let Some(what) = self.in_the_way(node_id, &name, &mut workers).await? else {
                 return Ok(ordinal);
             };
             warn!(
@@ -840,7 +842,7 @@ impl ExternalServiceManager {
     /// for a lost node, and the clean-up still finds only the removed member's
     /// container under the name. Nor does it take one another service has, which
     /// both may have since before that was refused, or one of the names `taken` by
-    /// something else on its machine ([`Self::free_cluster_ordinals`]). The monitor
+    /// something else on the machine it goes to ([`Self::free_cluster_ordinals`]). The monitor
     /// has no other name to take: it is refused on a node where its name is not
     /// free.
     ///
@@ -855,31 +857,10 @@ impl ExternalServiceManager {
         service_id: i32,
         service_name: &str,
         members: &[ClusterMemberRequest],
-        taken: &HashSet<String>,
+        taken: &HashSet<PlannedContainer>,
     ) -> Result<Vec<i32>, ExternalServiceError> {
         let containers = reserved_member_containers(conn, service_id).await?;
-        // The monitor has one name whatever its number, so a container left
-        // under it is only avoided on another node.
-        let monitor = format!("postgres-{service_name}-monitor");
-        for member in members
-            .iter()
-            .filter(|member| is_role_monitor(&member.role))
-        {
-            let taken = containers.iter().find(|(node_id, container_name)| {
-                member.node_id == Some(*node_id) && *container_name == monitor
-            });
-            if let Some((node_id, _)) = taken {
-                return Err(ExternalServiceError::ParameterValidationFailed {
-                    service_id,
-                    reason: format!(
-                        "the monitor cannot go to node {node_id}: container '{monitor}' of an \
-                         earlier cluster, or its data, is still to be removed there. That happens \
-                         by itself within minutes of the node being back with an up-to-date agent; \
-                         until then place the monitor on another node"
-                    ),
-                });
-            }
-        }
+        refuse_reserved_monitor(service_id, service_name, members, &containers)?;
         let others = self
             .names_of_other_services(conn, service_id, service_name)
             .await?;
@@ -889,15 +870,14 @@ impl ExternalServiceManager {
             .into_iter()
             .map(|(_, name)| name)
             .chain(others.into_iter().map(|holder| holder.container))
-            .chain(taken.iter().cloned())
             .collect();
-        let ordinals = cluster_ordinals(members, |ordinal| {
-            reserved.contains(
-                &temps_providers_core::externalsvc::naming::postgres_cluster_member_container_name(
+        let ordinals = cluster_ordinals(members, |node_id, ordinal| {
+            let name =
+                temps_providers_core::externalsvc::naming::postgres_cluster_member_container_name(
                     service_name,
                     ordinal,
-                ),
-            )
+                );
+            reserved.contains(&name) || taken.contains(&(name, node_id))
         });
         // Each ordinal has its own host port in the cluster's block.
         let last = ordinals.iter().max().copied().unwrap_or_default();
@@ -1011,6 +991,15 @@ impl ExternalServiceManager {
             .filter(nodes::Column::Id.is_in(placement_nodes))
             .all(self.db.as_ref())
             .await?;
+        if let Some(node_id) = node_id
+            .filter(|id| *id != Self::CONTROL_PLANE_NODE_ID)
+            .filter(|id| candidates.iter().all(|node| node.id != *id))
+        {
+            return Err(ExternalServiceError::NodeNotFound {
+                service_id,
+                node_id,
+            });
+        }
         Self::refuse_nodes_without_overlay(service_id, &placements, &candidates)?;
 
         let readiness = self.overlay_readiness(&placements).await?;
@@ -2330,13 +2319,13 @@ impl ExternalServiceManager {
                 let name = MemberName::from(member);
                 match self.others_name_on_same_node(name).await {
                     // It has none there to come back for.
-                    Ok(owner) if owner.is_some() || name.never_created => {
+                    Ok(Some(_)) => {
                         let container = name
                             .volume_without_container()
                             .map_or(MemberContainer::Gone, MemberContainer::VolumeLeft);
                         (volume_left(&container), container)
                     }
-                    Ok(_) => self.leave_container_on_lost_node(member, lost),
+                    Ok(None) => self.leave_container_on_lost_node(member, lost),
                     Err(error) => (
                         ClusterMemberRemoval::default(),
                         MemberContainer::Kept(error.to_string()),
@@ -2610,7 +2599,7 @@ async fn reserved_member_names<C: sea_orm::ConnectionTrait>(
 }
 
 /// [`reserved_member_names`], each with the node its container is on.
-async fn reserved_member_containers<C: sea_orm::ConnectionTrait>(
+pub(super) async fn reserved_member_containers<C: sea_orm::ConnectionTrait>(
     conn: &C,
     service_id: i32,
 ) -> Result<Vec<(i32, String)>, ExternalServiceError> {
@@ -2628,33 +2617,68 @@ async fn reserved_member_containers<C: sea_orm::ConnectionTrait>(
 }
 
 /// The numbers of `members`, in their order, in a cluster built from scratch: 0
-/// for the monitor, wherever it is listed, and 1, 2 and so on for the data
-/// members, without those that are `taken`. The monitor listens on the first
-/// port of the cluster's block, which would be the port of data member 0.
+/// for the monitor, wherever it is listed, and for each data member the lowest
+/// from 1 that no earlier one has and that is not `taken` on its node. The
+/// monitor listens on the first port of the cluster's block, which would be the
+/// port of data member 0.
 pub(super) fn cluster_ordinals(
     members: &[ClusterMemberRequest],
-    taken: impl Fn(i32) -> bool,
+    taken: impl Fn(Option<i32>, i32) -> bool,
 ) -> Vec<i32> {
-    let mut free = (1..).filter(|ordinal| !taken(*ordinal));
+    let mut used = HashSet::new();
     members
         .iter()
         .map(|member| {
             if is_role_monitor(&member.role) {
-                0
-            } else {
-                free.next().unwrap_or(i32::MAX)
+                return 0;
             }
+            let ordinal = (1..)
+                .find(|ordinal| !used.contains(ordinal) && !taken(member.node_id, *ordinal))
+                .unwrap_or(i32::MAX);
+            used.insert(ordinal);
+            ordinal
         })
         .collect()
 }
 
+/// Refuse a monitor among `members` of cluster `service_name` on a node where the
+/// container an earlier cluster left under its name, one of `reserved`, is still
+/// to be removed. The monitor has one name whatever its number, so that is only
+/// avoided on another node.
+pub(super) fn refuse_reserved_monitor(
+    service_id: i32,
+    service_name: &str,
+    members: &[ClusterMemberRequest],
+    reserved: &[(i32, String)],
+) -> Result<(), ExternalServiceError> {
+    for (monitor, node_id) in planned_monitors(service_name, members) {
+        let Some(node_id) = node_id else { continue };
+        if reserved
+            .iter()
+            .any(|(node, container)| *node == node_id && *container == monitor)
+        {
+            return Err(ExternalServiceError::ParameterValidationFailed {
+                service_id,
+                reason: format!(
+                    "the monitor cannot go to node {node_id}: container '{monitor}' of an earlier \
+                     cluster, or its data, is still to be removed there. That happens by itself \
+                     within minutes of the node being back with an up-to-date agent; until then \
+                     place the monitor on another node"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// For an error: which names `taken` by something else are left out, if any.
-fn names_in_use(taken: &HashSet<String>) -> String {
+fn names_in_use(taken: &HashSet<PlannedContainer>) -> String {
     if taken.is_empty() {
         return String::new();
     }
-    let mut names: Vec<&str> = taken.iter().map(String::as_str).collect();
+    let mut names: Vec<&str> = taken.iter().map(|(name, _)| name.as_str()).collect();
     names.sort_unstable();
+    names.dedup();
     format!(
         " A container or a data volume (`<name>_data`) that is already there has the name of {}; \
          remove it if nothing needs it",

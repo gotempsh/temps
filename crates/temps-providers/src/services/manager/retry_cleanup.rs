@@ -68,7 +68,7 @@ impl ExternalServiceManager {
         service_id: i32,
         leftover: &[service_members::Model],
         rebuilt: &[ClusterMemberRequest],
-        taken: &HashSet<String>,
+        taken: &HashSet<PlannedContainer>,
     ) -> Result<(), ExternalServiceError> {
         // Whose container is known to be gone.
         let mut gone = Vec::new();
@@ -205,7 +205,8 @@ impl ExternalServiceManager {
         service_id: i32,
         mut leftover: Vec<service_members::Model>,
         rebuilt: &[ClusterMemberRequest],
-    ) -> Result<(Vec<service_members::Model>, HashSet<String>), ExternalServiceError> {
+    ) -> Result<(Vec<service_members::Model>, HashSet<PlannedContainer>), ExternalServiceError>
+    {
         let not_rebuilt = |error: ExternalServiceError| match error {
             refused @ (ExternalServiceError::ServiceContainerNameConflict { .. }
             | ExternalServiceError::ParameterValidationFailed { .. }
@@ -263,7 +264,7 @@ impl ExternalServiceManager {
         service_id: i32,
         to_record: &[StillThere<'_>],
         rebuilt: &[ClusterMemberRequest],
-        taken: &HashSet<String>,
+        taken: &HashSet<PlannedContainer>,
     ) -> Result<(), ExternalServiceError> {
         let service = self.get_service(service_id).await?;
         let txn = self.db.begin().await?;

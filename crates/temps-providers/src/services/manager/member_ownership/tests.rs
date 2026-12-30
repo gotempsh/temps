@@ -1154,7 +1154,7 @@ async fn a_name_on_a_worker_counts_here_only_if_it_is_the_same_container() {
     assert_eq!(
         host.manager.member_remains((&member).into()).await.ok(),
         Some(MemberRemains::ContainerAndVolume {
-            found: Some("member-id".to_string())
+            found: UnderName::Container("member-id".to_string())
         })
     );
 }
@@ -1209,7 +1209,7 @@ async fn a_restores_teardown_leaves_the_service_with_a_members_name_alone() {
         .expect("the cluster is torn down");
 
     assert_eq!(host.changes_to(SHARED), Vec::<String>::new());
-    assert_eq!(host.changes_to("postgres-orders-monitor").len(), 2);
+    host.assert_removed("postgres-orders-monitor", "monitor-id");
 }
 
 /// A removed member's container was recorded on a node that was lost. Another

@@ -123,6 +123,11 @@ pub struct Model {
     /// abandoned by this, not by `updated_at`. NULL with no claim, or for
     /// one taken by a binary older than this column.
     pub claim_heartbeat_at: Option<DBDateTime>,
+    /// The members a cluster was asked for (`[{ "role", "node_id" }]`), while it
+    /// has no `service_members` rows that say so: a Retry without a list builds
+    /// them. NULL once the rows are written. Added by
+    /// `m20261230_000001_add_external_services_requested_members`.
+    pub requested_members: Option<Json>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

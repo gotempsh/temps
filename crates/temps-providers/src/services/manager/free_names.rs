@@ -19,19 +19,23 @@
 //!
 //! [`data_volume`]: crate::remote_service_client::RemoteServiceStatus::data_volume
 
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 
-use sea_orm::{ActiveValue::Set, EntityTrait};
-use temps_entities::service_members;
 use temps_service_protocol::LeftDataVolume;
 use tracing::warn;
 
-use super::cluster_members::{cluster_ordinals, within, MEMBER_CONTAINER_REMOVAL_TIMEOUT};
-use super::member_ownership::{machine, planned_containers, planned_monitors, PlannedContainer};
-use crate::services::{
-    is_role_monitor, member_provisioning_step, ClusterMemberRequest, ExternalServiceError,
-    ExternalServiceManager,
+use super::cluster_members::{
+    refuse_reserved_monitor, reserved_member_containers, within, MEMBER_CONTAINER_REMOVAL_TIMEOUT,
 };
+use super::member_ownership::{machine, planned_containers, planned_monitors, PlannedContainer};
+use crate::remote_service_client::RemoteServiceClient;
+use crate::services::{
+    is_role_monitor, ClusterMemberRequest, ExternalServiceError, ExternalServiceManager,
+};
+
+/// The clients of the workers that one plan asks about names.
+pub(super) type WorkerClients = HashMap<i32, RemoteServiceClient>;
 
 /// What has a name that a new member would take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,63 +91,14 @@ fn is_missing(error: &bollard::errors::Error) -> bool {
 }
 
 impl ExternalServiceManager {
-    /// Keep which `members` were asked for of cluster `service_id` (named
-    /// `cluster`) when no names were found for them, so that a Retry without a
-    /// list builds them on the same nodes and not in the default layout.
-    ///
-    /// Their rows say that nothing was created
-    /// ([`member_provisioning_step::NOT_CREATED`]), so a clean-up removes nothing
-    /// for them. Nor do they get the names they would have had, which something
-    /// else may have.
-    pub(super) async fn record_requested_members(
-        &self,
-        service_id: i32,
-        cluster: &str,
-        members: &[ClusterMemberRequest],
-    ) {
-        let ordinals = cluster_ordinals(members, |_| false);
-        let planned = planned_containers(cluster, members, &ordinals);
-        let now = chrono::Utc::now();
-        let rows = members.iter().zip(ordinals).zip(planned).map(
-            |((member, ordinal), (container_name, _))| {
-                let role = if is_role_monitor(&member.role) {
-                    "monitor"
-                } else {
-                    "replica"
-                };
-                service_members::ActiveModel {
-                    service_id: Set(service_id),
-                    node_id: Set(member.node_id),
-                    role: Set(role.to_string()),
-                    container_name: Set(format!("{container_name}-not-created")),
-                    status: Set("failed".to_string()),
-                    provisioning_step: Set(Some(member_provisioning_step::NOT_CREATED.to_string())),
-                    ordinal: Set(ordinal),
-                    created_at: Set(now),
-                    updated_at: Set(now),
-                    ..Default::default()
-                }
-            },
-        );
-        if let Err(error) = service_members::Entity::insert_many(rows)
-            .exec_without_returning(self.db.as_ref())
-            .await
-        {
-            warn!(
-                service_id,
-                %cluster,
-                %error,
-                "Could not keep which members were asked for; a Retry needs the list of members"
-            );
-        }
-    }
-
     /// What has the container name `name`, or its data volume's, on worker
-    /// `node_id`, or on this server.
+    /// `node_id`, or on this server. `workers` keeps the client of each worker
+    /// between the names of one plan.
     pub(super) async fn in_the_way(
         &self,
         node_id: Option<i32>,
         name: &str,
+        workers: &mut WorkerClients,
     ) -> Result<Option<InTheWay>, ExternalServiceError> {
         let unread = |reason: String| ExternalServiceError::InternalError {
             reason: format!(
@@ -156,11 +111,11 @@ impl ExternalServiceManager {
                 MEMBER_CONTAINER_REMOVAL_TIMEOUT,
                 "looking up the name on the worker",
                 async {
-                    Ok(self
-                        .get_remote_client(node_id)
-                        .await?
-                        .service_status(name)
-                        .await?)
+                    let client = match workers.entry(node_id) {
+                        Entry::Occupied(known) => known.into_mut(),
+                        Entry::Vacant(new) => new.insert(self.get_remote_client(node_id).await?),
+                    };
+                    Ok(client.service_status(name).await?)
                 },
             )
             .await
@@ -209,15 +164,19 @@ impl ExternalServiceManager {
 
     /// Refuse a new cluster `name` whose monitor's name is not free, while its
     /// `members` can still be asked for differently. One that cannot be looked up
-    /// now is looked up again when the cluster is built.
+    /// now is looked up again when the cluster is built. `members` are
+    /// [resolved](Self::resolve_member_placement).
     pub(super) async fn refuse_monitor_in_the_way(
         &self,
         name: &str,
         members: &[ClusterMemberRequest],
     ) -> Result<(), ExternalServiceError> {
+        // What Temps itself is still to remove is not for the operator to.
+        let reserved = reserved_member_containers(self.db.as_ref(), 0).await?;
+        refuse_reserved_monitor(0, name, members, &reserved)?;
+        let mut workers = WorkerClients::new();
         for (monitor, node_id) in planned_monitors(name, members) {
-            let node_id = node_id.filter(|id| *id != Self::CONTROL_PLANE_NODE_ID);
-            match self.in_the_way(node_id, &monitor).await {
+            match self.in_the_way(node_id, &monitor, &mut workers).await {
                 Ok(None) => {}
                 Ok(Some(what)) => return Err(monitor_refused(0, name, what, &monitor, node_id)),
                 Err(error) => warn!(
@@ -242,9 +201,10 @@ impl ExternalServiceManager {
         service_name: &str,
         members: &[ClusterMemberRequest],
         cleared: &[PlannedContainer],
-    ) -> Result<(Vec<i32>, HashSet<String>), ExternalServiceError> {
+    ) -> Result<(Vec<i32>, HashSet<PlannedContainer>), ExternalServiceError> {
         let mut taken = HashSet::new();
         let mut free: Vec<PlannedContainer> = cleared.to_vec();
+        let mut workers = WorkerClients::new();
         loop {
             let ordinals = self
                 .new_cluster_ordinals(self.db.as_ref(), service_id, service_name, members, &taken)
@@ -256,7 +216,7 @@ impl ExternalServiceManager {
                     continue;
                 }
                 let (name, node_id) = &container;
-                let Some(what) = self.in_the_way(*node_id, name).await? else {
+                let Some(what) = self.in_the_way(*node_id, name, &mut workers).await? else {
                     free.push(container);
                     continue;
                 };
@@ -270,7 +230,7 @@ impl ExternalServiceManager {
                     what.describe(name, *node_id)
                 );
                 all_free = false;
-                taken.insert(container.0);
+                taken.insert(container);
             }
             if all_free {
                 return Ok((ordinals, taken));

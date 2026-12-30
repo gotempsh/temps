@@ -726,7 +726,15 @@ impl ExternalServiceManager {
                 ))
             }
         };
-        let monitor_port = monitor.port.unwrap_or(5432);
+        let monitor_port = match cluster_monitor_port(&monitor.container_name, monitor.port) {
+            Ok(port) => port,
+            Err(reason) => {
+                return ClusterProbeResult::down(format!(
+                    "Cannot reach the monitor of cluster service {}: {reason}",
+                    service.id
+                ))
+            }
+        };
 
         // SECURITY: `sslmode=require` prevents tokio-postgres from silently
         // accepting a cleartext socket; `autoctl_node` authenticates with
@@ -979,7 +987,18 @@ impl ExternalServiceManager {
                 );
             }
         };
-        let monitor_port = monitor.port.unwrap_or(5432);
+        let monitor_port = match cluster_monitor_port(&monitor.container_name, monitor.port) {
+            Ok(port) => port,
+            Err(reason) => {
+                return ClusterHealthReport::unreadable(
+                    0,
+                    format!(
+                        "Cannot reach the monitor of cluster service {}: {reason}",
+                        service.id
+                    ),
+                );
+            }
+        };
 
         let monitor_conn_str = self
             .monitor_conn_string(service.id, &monitor_host, monitor_port)

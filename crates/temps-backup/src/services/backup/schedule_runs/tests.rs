@@ -448,6 +448,7 @@ async fn integration_fan_out_skips_control_plane_when_flag_off() {
         healthcheck_retries: Set(None),
         claim_token: Set(None),
         claim_heartbeat_at: Set(None),
+        requested_members: Set(None),
         created_at: Set(chrono::Utc::now()),
         updated_at: Set(chrono::Utc::now()),
     }

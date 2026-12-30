@@ -711,6 +711,7 @@ fn service_row(service_id: i32, name: &str) -> temps_entities::external_services
         healthcheck_retries: None,
         claim_token: None,
         claim_heartbeat_at: None,
+        requested_members: None,
     }
 }
 
