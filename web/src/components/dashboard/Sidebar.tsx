@@ -42,6 +42,7 @@ import {
   setupMenuEntry,
 } from './primary-navigation'
 import { AskEntry } from '@/components/navigation/AskEntry'
+import { WhatsNewNavItem } from '@/components/whats-new/WhatsNewNavItem'
 import { EntityTree } from '@/components/navigation/EntityTree'
 import { cn } from '@/lib/utils'
 import { type LucideIcon } from 'lucide-react'
@@ -261,6 +262,8 @@ export default function AppSidebar() {
       </SidebarContent>
       <SidebarFooter>
         <SidebarMenu>
+          {/* What changed in this build, above the links that leave it. */}
+          <WhatsNewNavItem />
           {SIDEBAR_HELP_LINKS.map((link) => (
             <SidebarMenuItem key={link.id}>
               <SidebarMenuButton

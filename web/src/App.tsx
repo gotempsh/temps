@@ -32,6 +32,7 @@ import {
 import { getCurrentUser } from '@/api/client'
 import { getCurrentUserOptions } from '@/api/client/@tanstack/react-query.gen'
 import { createSessionActivity, watchInput } from '@/lib/session-activity'
+import { WHATS_NEW_URL, useWhatsNewBaseline } from '@/lib/whats-new/seen'
 import { lazy, Suspense, useEffect, type ReactNode } from 'react'
 import {
   BrowserRouter,
@@ -113,6 +114,10 @@ const Account = lazy(() =>
 )
 const Setup = lazy(() =>
   import('./pages/Setup').then((m) => ({ default: m.Setup }))
+)
+// Loaded on demand: the page's chunk carries the bundled release notes.
+const WhatsNew = lazy(() =>
+  import('./pages/WhatsNew').then((m) => ({ default: m.WhatsNew }))
 )
 const GetStarted = lazy(() =>
   import('./pages/GetStarted').then((m) => ({ default: m.GetStarted }))
@@ -671,6 +676,9 @@ const FullAppRoutes = () => {
   useVisualViewportFit(chatPage)
   // A link to a setting lands on that setting, on every page.
   useScrollToLinkedSection()
+  // The release running when a browser first opens the console is not news;
+  // only a later upgrade marks "What's new" unread.
+  useWhatsNewBaseline()
 
   // Lock the document to the viewport while the app shell is mounted. The shell
   // is a fixed-height (`dvh`) layout whose content scrolls in inner containers,
@@ -860,6 +868,7 @@ const FullAppRoutes = () => {
                         />
                         <Route path="/account" element={<Account />} />
                         <Route path="/setup" element={<Setup />} />
+                        <Route path={WHATS_NEW_URL} element={<WhatsNew />} />
                         <Route path="/get-started" element={<GetStarted />} />
                         <Route path="/welcome" element={<Welcome />} />
                         <Route path="/setup/ai" element={<AiOnboarding />} />

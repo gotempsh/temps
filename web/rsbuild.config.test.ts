@@ -5,6 +5,7 @@ import { describe, expect, it } from 'bun:test'
 import { readFileSync } from 'node:fs'
 
 import config, {
+  changelogPath,
   consoleSocketProxy,
   deriveConsoleTarget,
   devServerCors,
@@ -14,8 +15,10 @@ import config, {
   isLocalTarget,
   isMcpPath,
   isWebSocketUpgrade,
+  loadReleaseNotes,
   rewriteDevServerOrigin,
 } from './rsbuild.config'
+import { BUNDLED_RELEASE_LIMIT } from './src/lib/whats-new/changelog'
 
 describe('deriveConsoleTarget', () => {
   it('keeps a non-zero dev slot on its matching Console listener', () => {
@@ -183,5 +186,52 @@ describe('dev server cross-origin rules', () => {
       expect(devServerCors.origin.test(origin)).toBe(true)
     }
     expect(devServerCors.origin.test('https://example.test')).toBe(false)
+  })
+})
+
+describe("release notes bundled for What's new", () => {
+  const notes = loadReleaseNotes(changelogPath)
+
+  it("reads the repository's changelog, newest release first", () => {
+    // The first dated release heading of the file is the newest release.
+    const newest = /^## \[v?([^\]]+)\] - \d{4}-\d{2}-\d{2}/m.exec(
+      readFileSync(changelogPath, 'utf8')
+    )?.[1]
+    expect(newest).toBeDefined()
+    expect(notes[0]?.version).toBe(newest)
+    expect(notes.length).toBeGreaterThan(0)
+    expect(notes.length).toBeLessThanOrEqual(BUNDLED_RELEASE_LIMIT)
+    for (const release of notes) {
+      expect(Object.values(release.changes).flat().length).toBeGreaterThan(0)
+    }
+  })
+
+  it('hands the console the notes and, apart from them, the newest version', () => {
+    const define = config.source?.define as Record<string, string>
+    expect(JSON.parse(define['import.meta.env.TEMPS_RELEASE_NOTES'])).toEqual(
+      notes
+    )
+    expect(
+      JSON.parse(define['import.meta.env.TEMPS_RELEASE_NOTES_VERSION'])
+    ).toBe(notes[0].version)
+  })
+
+  it('builds without notes when the changelog is not there', () => {
+    const warn = console.warn
+    const warnings: unknown[][] = []
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args)
+    }
+    try {
+      expect(loadReleaseNotes(`${changelogPath}.missing`)).toEqual([])
+    } finally {
+      console.warn = warn
+    }
+    expect(String(warnings[0]?.[0])).toContain('built without release notes')
+  })
+
+  it('stops the build on a changelog it cannot read', () => {
+    // A directory is there and is not a file: not the "absent" case.
+    expect(() => loadReleaseNotes(import.meta.dirname)).toThrow()
   })
 })

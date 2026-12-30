@@ -55,6 +55,7 @@ import { resolvePluginIcon } from '@/lib/pluginIcons'
 import { TERMS, groupHref } from '@/lib/terminology'
 import { groupSectionDestinations } from '@/lib/console-scope'
 import { ALERTS_URL } from '@/lib/server-navigation'
+import { WHATS_NEW_URL } from '@/lib/whats-new/seen'
 import {
   firstPaletteValue,
   issueCommandValue,
@@ -103,6 +104,7 @@ import {
   Key,
   KeyRound,
   Mail,
+  Megaphone,
   MessageSquare,
   Monitor,
   Network,
@@ -639,6 +641,19 @@ const settingsNavItems: NavigationItem[] = [
     url: '/ai-gateway/activity',
     icon: Activity,
     keywords: ['ai', 'activity', 'traces', 'telemetry', 'otel', 'spans'],
+  },
+  {
+    title: "What's new",
+    url: WHATS_NEW_URL,
+    icon: Megaphone,
+    keywords: [
+      'changelog',
+      'release notes',
+      'releases',
+      'updates',
+      'new features',
+      'changes',
+    ],
   },
   {
     // Always listed: Settings drops its Setup entry once the checklist is
