@@ -182,6 +182,38 @@ pub enum BackupError {
         service_name: String,
         container: String,
         reason: String,
+        /// 1 when a deletion had already removed the backup itself and only the
+        /// clean-up after it could not run; 0 otherwise.
+        deleted_objects: u64,
+    },
+
+    /// The repository of a WAL-G backup could not be listed, so nothing was
+    /// deleted: whether the backup is still there cannot be told. `reader`
+    /// says where the listing ran, `reason` is what WAL-G answered.
+    #[error(
+        "Backup {backup_id} was not deleted: its storage (S3 source '{s3_source}') could not be \
+         read from {reader}: {reason}. The backup is kept; delete it again once the storage can \
+         be reached from there"
+    )]
+    BackupStorageUnreadable {
+        backup_id: String,
+        s3_source: String,
+        reader: String,
+        reason: String,
+    },
+
+    /// The control plane could not run the temporary container that deletes a
+    /// WAL-G backup when the database's own container is not on this host.
+    /// Nothing was deleted. `problem` is for clients; `reason` is the
+    /// container runtime's message, which is logged and never sent to them.
+    #[error(
+        "Backup {backup_id} was not deleted: {problem} ({reason}). The control plane deletes this \
+         backup with a temporary container, which needs Docker there. The backup is kept"
+    )]
+    BackupCleanupUnavailable {
+        backup_id: String,
+        problem: String,
+        reason: String,
     },
 
     /// A schedule would back up nothing: it targets neither all databases
@@ -208,6 +240,57 @@ pub enum BackupError {
 }
 
 impl BackupError {
+    /// What a client may read about this error. The container runtime's messages
+    /// name containers and hosts, so they are left out here and belong in the
+    /// log; every other error reads the same as its `Display`.
+    pub fn client_message(&self) -> String {
+        match self {
+            BackupError::ServiceContainerUnavailable { service_name, .. } => format!(
+                "Managed service '{service_name}' could not run the backup command in \
+                 its container; it may be restarting, stopping or being deleted. \
+                 Retry the request"
+            ),
+            BackupError::BackupCleanupUnavailable {
+                backup_id, problem, ..
+            } => format!(
+                "Backup {backup_id} was not deleted: {problem}. The control plane \
+                 deletes this backup with a temporary container, which needs Docker \
+                 there. The backup is kept, and the server log has the details"
+            ),
+            // Named one by one, so a new error needs a decision here.
+            BackupError::Database(..)
+            | BackupError::S3(..)
+            | BackupError::S3Unreachable { .. }
+            | BackupError::InvalidS3Endpoint { .. }
+            | BackupError::Schedule(..)
+            | BackupError::Io(..)
+            | BackupError::NotFound { .. }
+            | BackupError::Configuration(..)
+            | BackupError::ExternalService(..)
+            | BackupError::Validation(..)
+            | BackupError::Serialization(..)
+            | BackupError::Internal { .. }
+            | BackupError::Unsupported(..)
+            | BackupError::NotificationError(..)
+            | BackupError::ClusterBackupUnsupported { .. }
+            | BackupError::AlreadyInFlight { .. }
+            | BackupError::ScheduleRunAlreadyInFlight { .. }
+            | BackupError::BackupNotTerminal { .. }
+            | BackupError::BackupHasRestoreHistory { .. }
+            | BackupError::PartialDeletion { .. }
+            | BackupError::CleanupPreviewStale { .. }
+            | BackupError::ScheduleTargetsChanged { .. }
+            | BackupError::DefaultSourceConflict { .. }
+            | BackupError::TemporarilyUnavailable { .. }
+            | BackupError::ServiceClusterDnsUnavailable { .. }
+            | BackupError::ServiceOperationRefused { .. }
+            | BackupError::BackupStorageUnreadable { .. }
+            | BackupError::ScheduleHasNoTargets { .. }
+            | BackupError::Forbidden { .. }
+            | BackupError::Authorization { .. } => self.to_string(),
+        }
+    }
+
     /// A database failure that clears without operator action: the pool
     /// could not hand out a connection, or the connection dropped. Repeating
     /// the request is the right response to it.
