@@ -4,7 +4,7 @@
 //! Restores into real PostgreSQL containers. Each test skips without Docker.
 
 use super::*;
-use crate::externalsvc::exec_util::run_exec;
+use crate::externalsvc::exec_util::{run_exec, run_exec_as};
 use crate::postgres::project_login::ProjectLoginAccess;
 use temps_test_containers::TestContainerExt;
 use testcontainers::core::Mount;
@@ -61,6 +61,14 @@ impl Database {
         run_exec(&self.docker, self.container.id(), command, None, TIMEOUT)
             .await
             .map(|result| result.output.trim().to_string())
+    }
+
+    async fn exec_as(&self, user: &str, command: &[&str]) -> Result<()> {
+        let command = command.iter().map(|part| String::from(*part)).collect();
+        let container = self.container.id();
+        run_exec_as(&self.docker, container, command, None, TIMEOUT, Some(user))
+            .await
+            .map(|_| ())
     }
 
     async fn sql(&self, database: &str, sql: &str) -> String {
@@ -766,6 +774,42 @@ async fn project_logins_come_back_after_a_replay_whose_end_was_unknown() {
     }
     let running = service.dump_replay_may_run_in(container).await;
     assert!(!running.expect("the container answers"), "it never ended");
+
+    // A restore that Temps has no run for starts and ends between the reading of
+    // who owns what and the writing of the rules: those are not written.
+    let owned = || {
+        ProjectLoginAccess::read_owned_databases(
+            &database.docker,
+            container,
+            "postgres",
+            PASSWORD,
+            "postgres",
+        )
+    };
+    let replay = format!(
+        "export TEMPS_RESTORE_START_BY=9999999999\n{}",
+        ProjectLoginAccess::locked_dump_command("true")
+    );
+    for user in ["postgres", "root"] {
+        let before = owned().await.expect("the replay ended");
+        database
+            .exec_as(user, &["sh", "-c", &replay])
+            .await
+            .expect("another restore");
+        let error = ProjectLoginAccess::install_owned_rules(
+            &database.docker,
+            container,
+            "postgres",
+            PASSWORD,
+            before,
+        )
+        .await
+        .expect_err("written for what was there before")
+        .to_string();
+        assert!(error.contains("Another restore wrote"), "{user}: {error}");
+        login().await.expect_err("still closed");
+    }
+
     ProjectLoginAccess::restore_database_rules(
         &database.docker,
         container,

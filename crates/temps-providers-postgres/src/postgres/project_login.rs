@@ -32,6 +32,28 @@ const STANDALONE_PORT: u16 = 5432;
 /// Opens the file the replay of a dump locks for as long as it runs, as file
 /// descriptor 8. A restart of the container ends the replay and with it the lock.
 const OPEN_REPLAY_LOCK: &str = include_str!("replay_lock.sh");
+/// Run a command under that lock, shared with everything but a replay, after a
+/// line with the replays so far. When `TEMPS_PROJECT_REPLAYS` is set, it has to be
+/// that line. An image that cannot lock the file runs no replay either.
+const WITHOUT_A_REPLAY: &str = concat!(
+    include_str!("replay_lock.sh"),
+    r#"
+if command -v flock >/dev/null && (project_login_open_replay_lock) 2>/dev/null; then
+    project_login_open_replay_lock
+    if ! flock -s -n 8; then
+        echo 'A restore may still be writing into this database, so project logins stay closed until it ended' >&2
+        exit 1
+    fi
+fi
+replays=$(project_login_replays_so_far)
+if [ "${TEMPS_PROJECT_REPLAYS-$replays}" != "$replays" ]; then
+    echo 'Another restore wrote into this database meanwhile, so project logins stay closed until their access is read again' >&2
+    exit 1
+fi
+printf 'replays=%s\n' "$replays"
+exec "$@"
+"#
+);
 pub(super) const MIN_PROJECT_LOGIN_MAJOR: u32 = 16;
 pub(super) const INITIALIZING_DATABASE_PREFIX: &str = "temps_project_init_";
 pub(super) const INSTALL_COMMON_EXTENSIONS: &str = r#"
@@ -199,6 +221,13 @@ pub struct ProjectLoginAccess {
     databases: Vec<String>,
     role: String,
     hba_rules: String,
+}
+
+/// The databases each project login owns, and the replays there had been when
+/// they were read.
+pub(super) struct OwnedDatabases {
+    replays: String,
+    by_role: HashMap<String, Vec<String>>,
 }
 
 /// Interpret the version tag stored for a managed PostgreSQL service.
@@ -838,6 +867,16 @@ impl ProjectLoginAccess {
         if let Some(identity) = expected_identity {
             env.insert("TEMPS_PROJECT_POSTGRES_IDENTITY".into(), identity.into());
         }
+        self.run_install(docker, container, command, env).await
+    }
+
+    async fn run_install(
+        &self,
+        docker: &Docker,
+        container: &str,
+        command: Vec<String>,
+        env: HashMap<String, String>,
+    ) -> Result<()> {
         run_exec_as(
             docker,
             container,
@@ -966,6 +1005,10 @@ if [ \"$(date +%s)\" -gt \"$TEMPS_RESTORE_START_BY\" ]; then
     echo 'The restore did not start in time, so Temps no longer waits for it. Nothing was changed' >&2
     exit 1
 fi
+if ! project_login_note_replay; then
+    echo 'Could not note the restore in /tmp of the database container. Nothing was changed' >&2
+    exit 1
+fi
 {replay}"
         )
     }
@@ -1000,6 +1043,10 @@ if flock -s -n 8; then echo ended; else echo running; fi"
 
     /// WAL and logical dumps preserve role membership and database ownership,
     /// which reconstruct the allowed names even when the file is older.
+    ///
+    /// No replay runs from the moment the ownership is read until the last rule is
+    /// written, or this fails: each step holds the replay's lock, and refuses when
+    /// a replay ran since the first one.
     pub async fn restore_database_rules(
         docker: &Docker,
         container: &str,
@@ -1007,10 +1054,32 @@ if flock -s -n 8; then echo ended; else echo running; fi"
         admin_password: &str,
         admin_database: &str,
     ) -> Result<()> {
+        let owned = Self::read_owned_databases(
+            docker,
+            container,
+            admin_user,
+            admin_password,
+            admin_database,
+        )
+        .await?;
+        Self::install_owned_rules(docker, container, admin_user, admin_password, owned).await
+    }
+
+    pub(super) async fn read_owned_databases(
+        docker: &Docker,
+        container: &str,
+        admin_user: &str,
+        admin_password: &str,
+        admin_database: &str,
+    ) -> Result<OwnedDatabases> {
         let output = run_exec_as(
             docker,
             container,
             vec![
+                "sh".into(),
+                "-c".into(),
+                WITHOUT_A_REPLAY.into(),
+                "sh".into(),
                 "env".into(),
                 "-u".into(),
                 "PGSERVICE".into(),
@@ -1047,14 +1116,33 @@ if flock -s -n 8; then echo ended; else echo running; fi"
             Some("postgres"),
         )
         .await?;
-        let owned: HashMap<String, Vec<String>> = serde_json::from_str(output.output.trim())
-            .map_err(|error| {
+        let (replays, owned) = output
+            .output
+            .strip_prefix("replays=")
+            .and_then(|output| output.split_once('\n'))
+            .ok_or_else(|| {
+                EngineError::failed(container, "Could not tell which restores ran before")
+            })?;
+        Ok(OwnedDatabases {
+            replays: replays.to_string(),
+            by_role: serde_json::from_str(owned.trim()).map_err(|error| {
                 EngineError::failed(
                     container,
                     format!("Could not parse PostgreSQL project ownership after recovery: {error}"),
                 )
-            })?;
-        for (role, databases) in owned {
+            })?,
+        })
+    }
+
+    pub(super) async fn install_owned_rules(
+        docker: &Docker,
+        container: &str,
+        admin_user: &str,
+        admin_password: &str,
+        owned: OwnedDatabases,
+    ) -> Result<()> {
+        let replays = ("TEMPS_PROJECT_REPLAYS".to_string(), owned.replays);
+        for (role, databases) in owned.by_role {
             let id = role
                 .strip_prefix(ROLE_PREFIX)
                 .and_then(|id| Uuid::parse_str(id).ok())
@@ -1064,18 +1152,29 @@ if flock -s -n 8; then echo ended; else echo running; fi"
                         format!("Invalid restored PostgreSQL project login '{role}'"),
                     )
                 })?;
-            Self::new(id, databases.iter().map(String::as_str))?
-                .install(
-                    docker,
-                    container,
-                    admin_user,
-                    admin_password,
-                    STANDALONE_PORT,
-                    None,
-                )
-                .await?;
+            let access = Self::new(id, databases.iter().map(String::as_str))?;
+            let (command, mut env) =
+                access.install_command(admin_user, admin_password, STANDALONE_PORT);
+            env.extend([replays.clone()]);
+            access.run_install(docker, container, command, env).await?;
         }
-        Ok(())
+        // Also when no login owns a database: a replay could have brought one.
+        run_exec_as(
+            docker,
+            container,
+            vec![
+                "sh".into(),
+                "-c".into(),
+                WITHOUT_A_REPLAY.into(),
+                "sh".into(),
+                "true".into(),
+            ],
+            Some(exec_environment(HashMap::from([replays]))),
+            Duration::from_secs(30),
+            Some("postgres"),
+        )
+        .await
+        .map(|_| ())
     }
 }
 

@@ -1290,12 +1290,16 @@ pub trait RestoreGate: Send + Sync {
 
     /// Remember, also across a restart, where an in-place restore stands with
     /// the access rules of the project logins. An engine must not remove them
-    /// when [`LoginRules::Removed`] was not recorded.
+    /// when [`LoginRules::Removed`] was not recorded, so a gate that keeps no
+    /// record has to say that none is needed.
     async fn record_login_rules(
         &self,
         _state: LoginRules,
     ) -> std::result::Result<(), LoginRulesNotRecorded> {
-        Ok(())
+        Err(LoginRulesNotRecorded {
+            target: "the service".to_string(),
+            reason: "this kind of restore keeps no record of them".to_string(),
+        })
     }
 }
 
@@ -1310,6 +1314,15 @@ impl RestoreGate for NoopRestoreGate {
     }
 
     async fn begin_target_writes(&self) -> std::result::Result<(), RestoreCancelled> {
+        Ok(())
+    }
+
+    /// Whoever runs the command sees how it ends, and there is no run to record
+    /// it on.
+    async fn record_login_rules(
+        &self,
+        _state: LoginRules,
+    ) -> std::result::Result<(), LoginRulesNotRecorded> {
         Ok(())
     }
 }
@@ -2296,5 +2309,22 @@ mod temporary_credential_tests {
         assert!(!rendered.contains("operator-secret"));
         assert!(!rendered.contains("sts-session-token"));
         assert!(rendered.contains("AKIAOPERATOR"));
+    }
+}
+
+#[cfg(test)]
+mod restore_gate_tests {
+    use super::{LoginRules, NoopRestoreGate, RestoreGate};
+
+    /// An engine stops before it removes the access rules of the project logins
+    /// when nothing would remember that they are to be rebuilt.
+    #[tokio::test]
+    async fn a_gate_that_keeps_no_record_of_the_login_rules_says_so() {
+        let on_a_node = temps_service_protocol::TargetWriteBoundary::new("orders");
+        let recorded = on_a_node.record_login_rules(LoginRules::Removed).await;
+        let error = recorded.expect_err("nothing was recorded").to_string();
+        assert!(error.contains("keeps no record"), "{error}");
+        let command_line = NoopRestoreGate.record_login_rules(LoginRules::Removed);
+        command_line.await.expect("it needs none");
     }
 }

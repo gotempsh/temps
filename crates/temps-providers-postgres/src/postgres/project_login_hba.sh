@@ -16,6 +16,11 @@ if [ -n "$TEMPS_PROJECT_ROLE" ]; then
         echo 'A restore may still be writing into this database, so project logins stay closed until it ended' >&2
         exit 1
     fi
+    # Set when the rules come from what the server held a moment ago.
+    if [ "${TEMPS_PROJECT_REPLAYS-$(project_login_replays_so_far)}" != "$(project_login_replays_so_far)" ]; then
+        echo 'Another restore wrote into this database meanwhile, so project logins stay closed until their access is read again' >&2
+        exit 1
+    fi
 fi
 q() { psql -X -At -v ON_ERROR_STOP=1 -d postgres "$@"; }
 

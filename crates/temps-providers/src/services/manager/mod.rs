@@ -70,7 +70,7 @@ mod worker_update;
 pub use archive_target::{ArchiveTargetTestError, ArchiveTargetTestOutcome};
 pub use cluster_dns_readiness::{ClusterDnsAction, ClusterDnsReadiness, ServiceClusterDnsStatus};
 pub(crate) use cluster_lifecycle::ClusterWork;
-pub use cluster_restore::in_place_cluster_restore_refusal;
+pub use cluster_restore::{in_place_cluster_restore_refusal, RestoreRecords};
 pub use environment_postgres_login::{
     EnvironmentPostgresLogin, PostgresLoginNotSettled, PostgresLoginScope,
 };

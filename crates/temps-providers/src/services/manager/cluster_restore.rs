@@ -34,9 +34,12 @@ use super::member_ownership::{planned_containers, volume_to_keep, MemberRemains}
 use crate::externalsvc::postgres_cluster_walg_restore::{
     self as node, ClusterRestoreStage, StageFetch, StagedClusterBackup,
 };
+use crate::services::running_replay::{none_without_the_schema, RunId};
 use crate::services::*;
 use chrono::Utc;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+};
 use temps_entities::{external_services, service_members};
 use tracing::{debug, error, info, warn};
 
@@ -649,7 +652,7 @@ impl ExternalServiceManager {
         staged: &[service_members::Model],
         rebuilt: &[ClusterMemberRequest],
     ) -> Result<Vec<service_members::Model>, String> {
-        use sea_orm::{QuerySelect, TransactionTrait};
+        use sea_orm::TransactionTrait;
 
         let read_error = |error: sea_orm::DbErr| {
             format!("could not claim the cluster for the teardown: {error}; nothing was removed")
@@ -1074,12 +1077,43 @@ pub(super) async fn active_in_place_restore_run<C: sea_orm::ConnectionTrait>(
             ),
         )
         .order_by_desc(Column::Id)
+        .select_only()
+        .column(Column::Id)
+        .into_model::<RunId>()
         .one(conn)
         .await?
         .map(|run| run.id))
 }
 
+/// Which control plane the restore runs a command reads belong to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreRecords {
+    /// The one that manages the services now.
+    Live,
+    /// One the same command has just restored: it tells what ran when it was
+    /// backed up, not what runs on this server.
+    FromBackup,
+}
+
 impl ExternalServiceManager {
+    /// Whether the command line may restore `service` in place (see
+    /// [`Self::refuse_restore_during_in_place_run`]).
+    ///
+    /// A run that a restored control plane remembers does not keep a standalone
+    /// service from being restored: the command would find it again each time.
+    /// A replay that does run on this server still refuses another one, by the
+    /// lock it holds in the container.
+    pub async fn refuse_command_line_restore(
+        &self,
+        service: &external_services::Model,
+        records: RestoreRecords,
+    ) -> Result<(), ExternalServiceError> {
+        if records == RestoreRecords::FromBackup && service.topology != "cluster" {
+            return Ok(());
+        }
+        self.refuse_restore_during_in_place_run(service.id).await
+    }
+
     /// Refuse an in-place restore of `service_id` started outside a restore run
     /// (the CLI) while a restore run restores it in place, or the replay of one
     /// may still be writing into it. On a cluster, its teardown would remove the
@@ -1090,7 +1124,8 @@ impl ExternalServiceManager {
         &self,
         service_id: i32,
     ) -> Result<(), ExternalServiceError> {
-        if let Some(run_id) = active_in_place_restore_run(self.db.as_ref(), service_id).await? {
+        let active = active_in_place_restore_run(self.db.as_ref(), service_id).await;
+        if let Some(run_id) = none_without_the_schema(active)? {
             return Err(ExternalServiceError::ParameterValidationFailed {
                 service_id,
                 reason: format!(
@@ -1099,7 +1134,8 @@ impl ExternalServiceManager {
                 ),
             });
         }
-        match crate::services::replay_that_may_run(self.db.as_ref(), service_id).await? {
+        let replay = replay_that_may_run(self.db.as_ref(), service_id).await;
+        match none_without_the_schema(replay)? {
             Some(restore_run_id) => Err(ExternalServiceError::RestoreMayBeWriting {
                 service_id,
                 restore_run_id,

@@ -431,7 +431,16 @@ impl QueryService {
         self.external_service_manager
             .refuse_during_replay(&placement)
             .await
-            .map_err(|e| DataError::ConnectionFailed(e.to_string()))?;
+            .map_err(|error| match error {
+                crate::services::ExternalServiceError::RestoreMayBeWriting {
+                    service_id,
+                    restore_run_id,
+                } => DataError::RestoreMayBeWriting {
+                    service_id,
+                    restore_run_id,
+                },
+                error => DataError::ConnectionFailed(error.to_string()),
+            })?;
         let mut host_from_node = false;
         if placement.topology != "cluster" {
             let worker_address = self
