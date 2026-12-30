@@ -968,6 +968,16 @@ async fn a_retry_that_moves_to_a_worker_clears_its_own_volumes_here() {
     );
 }
 
+/// Lets a worker's answer go on when it is dropped, also by a test that fails: the
+/// runtime waits for the thread the answer blocks.
+struct GoOn(Arc<AtomicBool>);
+
+impl Drop for GoOn {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 /// While a cluster is created, a Retry is refused, and what the creation was asked
 /// for stays: the creation would clear the list of the Retry with its own. Once it
 /// has failed, the Retry gets the cluster.
@@ -977,8 +987,8 @@ async fn a_retry_waits_for_the_creation_to_end() {
         return;
     };
     let building = Arc::new(AtomicBool::new(false));
-    let go_on = Arc::new(AtomicBool::new(false));
-    let (is_building, may_go_on) = (building.clone(), go_on.clone());
+    let go_on = GoOn(Arc::new(AtomicBool::new(false)));
+    let (is_building, may_go_on) = (building.clone(), go_on.0.clone());
     let _worker = host
         .worker(move |path| {
             if path.ends_with("/postgres-orders-1/status") {
@@ -1011,7 +1021,7 @@ async fn a_retry_waits_for_the_creation_to_end() {
     let elsewhere = ["monitor", "primary"].map(|role| placed(role, None));
     let retried = host.manager.retry_cluster(cluster.id, &elsewhere).await;
     let kept = host.requested(cluster.id).await;
-    go_on.store(true, Ordering::SeqCst);
+    drop(go_on);
     let refused = retried
         .map(|service| service.status)
         .expect_err("the creation still runs")

@@ -292,7 +292,6 @@ impl ExternalServiceManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::test_support::mock_service_manager_with_db;
     use sea_orm::{DatabaseBackend, MockDatabase};
     use std::sync::Arc;
     use temps_entities::orphaned_service_containers;
@@ -301,18 +300,27 @@ mod tests {
     /// there are, and none for a monitor on this server.
     #[tokio::test]
     async fn only_the_record_of_the_monitors_name_on_its_worker_is_read() {
+        // Has neither a container nor a volume of any name.
+        let docker = temps_docker_capture::FakeDocker::start()
+            .await
+            .expect("a fake Docker daemon");
         for (node_id, asked) in [(None, 0), (Some(3), 1)] {
             let db = Arc::new(
                 MockDatabase::new(DatabaseBackend::Postgres)
                     .append_query_results([Vec::<orphaned_service_containers::Model>::new()])
                     .into_connection(),
             );
-            let manager = mock_service_manager_with_db(db.clone());
+            let manager = ExternalServiceManager::new(
+                db.clone(),
+                Arc::new(temps_core::EncryptionService::new_from_password("a-test")),
+                Arc::new(docker.docker()),
+                Arc::new(temps_dns::DnsRegistry::new(db.clone())),
+            );
             let monitor = ClusterMemberRequest {
                 role: "monitor".to_string(),
                 node_id,
             };
-            // Whatever else has the name cannot be looked up here, which is no refusal.
+            // The worker cannot be asked here, which is no refusal.
             manager
                 .refuse_monitor_in_the_way("orders", &[monitor])
                 .await
