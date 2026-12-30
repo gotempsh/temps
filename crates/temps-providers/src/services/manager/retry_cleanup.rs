@@ -31,7 +31,7 @@ use tracing::{debug, error, info, warn};
 
 use super::cluster_members::MemberStepError;
 use super::member_container::RemovedContainer;
-use super::member_ownership::{planned_monitors, volume_to_keep, MemberRemains, PlannedContainer};
+use super::member_ownership::{planned_monitors, volume_to_keep, PlannedContainer};
 use crate::services::{
     is_role_monitor, rollback_before_error, ClusterMemberRequest, ExternalServiceError,
     ExternalServiceManager,
@@ -235,8 +235,11 @@ impl ExternalServiceManager {
                 ),
             });
         }
-        leftover
-            .retain(|member| remains.get(&member.id) == Some(&MemberRemains::ContainerAndVolume));
+        leftover.retain_mut(|member| {
+            remains
+                .get(&member.id)
+                .is_some_and(|remains| remains.is_all_of(member))
+        });
         let own: Vec<PlannedContainer> = leftover
             .iter()
             .map(|member| (member.container_name.clone(), member.node_id))

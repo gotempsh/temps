@@ -357,3 +357,85 @@ async fn deleting_a_service_leaves_a_container_with_a_members_labels() {
         );
     }
 }
+
+/// Nothing else has the name, and the container under it carries the labels of a
+/// member whose create answer was lost. Another one takes the name between the
+/// look and the removal: it and its data stay, and the member is not taken for
+/// removed.
+#[tokio::test]
+async fn a_container_that_replaces_an_unrecorded_one_stays() {
+    let Some(host) = Installation::new("an unrecorded container that is replaced").await else {
+        return;
+    };
+    host.container(SHARED, "lost-id", "postgres-cluster");
+    let cluster = host.failed_cluster(1).await;
+    let mut member = host.members_of(cluster.id).await.pop().expect("member 1");
+    let remains = host
+        .manager
+        .member_remains((&member).into())
+        .await
+        .expect("it is the member's");
+
+    host.container(SHARED, "replacement-id", "postgres-cluster");
+    let removed = host.manager.remove_remains(&member, &remains).await;
+
+    assert!(
+        matches!(removed, Err(MemberStepError::Replaced { .. })),
+        "{removed:?}"
+    );
+    assert_eq!(host.changes_to("replacement-id"), Vec::<String>::new());
+    assert_eq!(host.changes_to(SHARED), Vec::<String>::new());
+
+    // A deletion and a Retry go by the same ID. A recorded one is never replaced.
+    assert!(remains.is_all_of(&mut member));
+    assert_eq!(member.container_id.as_deref(), Some("lost-id"));
+    let mut remains = host.manager.member_remains((&member).into()).await;
+    let recorded = remains.as_mut().expect("nobody else has the name");
+    assert!(recorded.is_all_of(&mut member));
+    assert_eq!(member.container_id.as_deref(), Some("lost-id"));
+}
+
+/// Somebody replaced the container of member 1 by hand, and no other service has
+/// the name. An in-place restore would take the replacement down by its name: it
+/// is refused with the cluster whole. The recorded one is torn down.
+#[tokio::test]
+async fn a_restore_leaves_a_container_that_replaced_a_members() {
+    let Some(host) = Installation::new("restoring over a replacement").await else {
+        return;
+    };
+    host.container(SHARED, "replacement-id", "postgres-cluster");
+    let cluster = host.service("orders", "cluster", "running").await;
+    host.member(&cluster, 0, "monitor", "postgres-orders-monitor")
+        .await;
+    host.member(&cluster, 1, "replica", SHARED).await;
+    host.know_container(SHARED, "member-id").await;
+    let members = host.members_of(cluster.id).await;
+
+    let refused = host
+        .restore_in_place(&cluster)
+        .await
+        .expect_err("it is not the member's");
+    assert!(
+        matches!(
+            &refused,
+            ExternalServiceError::ClusterRestoreFailed { outcome, reason, .. }
+                if outcome == OUTCOME_UNTOUCHED && reason.contains("not the one that was created")
+        ),
+        "{refused:?}"
+    );
+    host.assert_untouched(&cluster, &members).await;
+
+    // Replaced only after that was checked.
+    let remains = host.manager.remains_by_member(cluster.id, &members).await;
+    host.manager
+        .tear_down_cluster_for_restore(
+            &cluster,
+            &host.docker.docker(),
+            &members,
+            &remains.expect("whose the containers are"),
+        )
+        .await
+        .expect_err("the name is not the member's any more");
+    assert_eq!(host.changes_to("replacement-id"), Vec::<String>::new());
+    assert_eq!(host.changes_to(SHARED), Vec::<String>::new());
+}

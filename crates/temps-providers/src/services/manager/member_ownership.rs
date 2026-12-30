@@ -52,8 +52,11 @@ pub(crate) fn member_labels(container_name: &str) -> HashMap<String, String> {
 /// What a clean-up of a member may remove by the member's name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum MemberRemains {
-    /// The container, if there is one, and the volume.
-    ContainerAndVolume,
+    /// The container, if there is one, and the volume. With the ID Docker has for
+    /// what is under the name now, if that was looked at. It stands in for an ID
+    /// the row does not know: the name can be another container's by the time it is
+    /// removed. The ID on record decides, also when it is another one.
+    ContainerAndVolume { found: Option<String> },
     /// The container only, by Docker's ID: the volume may be another
     /// service's.
     ContainerOnly { container_id: String },
@@ -63,10 +66,35 @@ pub(super) enum MemberRemains {
 }
 
 impl MemberRemains {
+    /// Whether all under the name of `member` is its, and may be removed. If so,
+    /// `member` learns the ID its container was found with.
+    pub(super) fn is_all_of(&self, member: &mut service_members::Model) -> bool {
+        let Self::ContainerAndVolume { found } = self else {
+            return false;
+        };
+        if known(member.container_id.as_deref()).is_none() {
+            member.container_id = found.clone();
+        }
+        true
+    }
+
+    /// Why the container that is under the name of `member` now is not its, though
+    /// no other service has the name.
+    pub(super) fn replaced(&self, member: &service_members::Model) -> Option<String> {
+        let recorded = known(member.container_id.as_deref())?;
+        match self {
+            Self::ContainerAndVolume { found: Some(found) } if found != recorded => Some(format!(
+                "the container '{}' is not the one that was created for the member",
+                member.container_name
+            )),
+            _ => None,
+        }
+    }
+
     /// The volume of `member` that a removal of these remains leaves.
     pub(super) fn kept_volume(&self, member: MemberName<'_>) -> Option<KeptVolume> {
         match self {
-            Self::ContainerAndVolume => None,
+            Self::ContainerAndVolume { .. } => None,
             Self::ContainerOnly { .. } => Some(member.volume()),
             Self::NotTheMembers(_) => member.volume_without_container(),
         }
@@ -86,16 +114,18 @@ pub(super) struct MembersToDelete {
 }
 
 impl MembersToDelete {
-    fn add(&mut self, member: service_members::Model, remains: MemberRemains) {
+    fn add(&mut self, mut member: service_members::Model, remains: MemberRemains) {
         self.kept_volumes
             .extend(remains.kept_volume((&member).into()));
         if matches!(remains, MemberRemains::NotTheMembers(_)) {
             self.without.push(member);
             return;
         }
-        if remains != MemberRemains::ContainerAndVolume {
-            self.remains.insert(member.id, remains);
+        if remains.is_all_of(&mut member) {
+            self.own.push(member);
+            return;
         }
+        self.remains.insert(member.id, remains);
         self.own.push(member);
     }
 
@@ -591,7 +621,7 @@ impl ExternalServiceManager {
             let name = MemberName::from(&member);
             let of_member = if member.node_id.is_some_and(&is_lost) && !name.never_created {
                 match owner_on_node((&member).into(), &others) {
-                    None => MemberRemains::ContainerAndVolume,
+                    None => MemberRemains::ContainerAndVolume { found: None },
                     Some(owner) => {
                         info!(
                             service_id,
@@ -654,7 +684,7 @@ impl ExternalServiceManager {
         // A worker does not report labels, so without another service that has
         // the name there is nothing to ask it.
         if node_id.is_some() && others.is_empty() {
-            return Ok(MemberRemains::ContainerAndVolume);
+            return Ok(MemberRemains::ContainerAndVolume { found: None });
         }
         let mut found = self.container_under(node_id, name).await?;
         let holders = self
@@ -664,7 +694,9 @@ impl ExternalServiceManager {
             .whose_container(member, found.as_ref(), &holders)
             .await?;
         match whose {
-            Whose::Members if holders.is_empty() => Ok(MemberRemains::ContainerAndVolume),
+            Whose::Members if holders.is_empty() => Ok(MemberRemains::ContainerAndVolume {
+                found: found.and_then(|found| found.id),
+            }),
             Whose::NotTheMembers(reason) => {
                 self.refuse_renamed(member).await?;
                 info!(
@@ -846,14 +878,12 @@ impl ExternalServiceManager {
         // Never on a worker, see `remains_beside`.
         let container_id = match remains {
             MemberRemains::NotTheMembers(_) => return Ok(nothing_left),
-            MemberRemains::ContainerAndVolume => {
+            MemberRemains::ContainerAndVolume { found } => {
+                let recorded = known(member.container_id.as_deref());
+                let container_id = recorded.or(found.as_deref());
                 return self
-                    .remove_container_of_member(
-                        member.node_id,
-                        name,
-                        member.container_id.as_deref(),
-                    )
-                    .await
+                    .remove_container_of_member(member.node_id, name, container_id)
+                    .await;
             }
             MemberRemains::ContainerOnly { container_id } => container_id,
         };

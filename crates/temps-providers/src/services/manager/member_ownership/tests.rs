@@ -155,6 +155,9 @@ impl Installation {
             json!({
                 "Id": id,
                 "Name": format!("/{name}"),
+                "Mounts": [{
+                    "Type": "volume", "Name": format!("{name}_data"), "Destination": "/data",
+                }],
                 "Config": { "Labels": {
                     "sh.temps.managed": "true",
                     "sh.temps.service.type": service_type,
@@ -1150,7 +1153,9 @@ async fn a_name_on_a_worker_counts_here_only_if_it_is_the_same_container() {
     host.container(SHARED, "member-id", "postgres-cluster");
     assert_eq!(
         host.manager.member_remains((&member).into()).await.ok(),
-        Some(MemberRemains::ContainerAndVolume)
+        Some(MemberRemains::ContainerAndVolume {
+            found: Some("member-id".to_string())
+        })
     );
 }
 

@@ -801,18 +801,18 @@ impl ExternalServiceManager {
                 warn!(member_id = m.id, error = %error, "Restore: could not drop a member's DNS records");
             }
             // A volume to keep has already refused the restore.
-            if *remains != MemberRemains::ContainerAndVolume {
+            if !matches!(remains, MemberRemains::ContainerAndVolume { .. }) {
                 continue;
             }
-            let _ = docker
-                .remove_container(
-                    &m.container_name,
-                    Some(bollard::query_parameters::RemoveContainerOptions {
-                        force: true,
-                        ..Default::default()
-                    }),
-                )
-                .await;
+            self.remove_remains(m, remains).await.map_err(|error| {
+                ExternalServiceError::DockerError {
+                    id: service.id,
+                    reason: format!(
+                        "could not remove the container of member '{}': {error}",
+                        m.container_name
+                    ),
+                }
+            })?;
             let volume_name = format!("{}_data", m.container_name);
             if let Err(error) = docker
                 .remove_volume(
@@ -1216,7 +1216,7 @@ pub(super) fn members_changed_since_staging(
 /// Why the teardown of `members` would not clear the names of the containers
 /// `needed` by the rebuilt cluster, by what `remains` of each member: the seed
 /// needs an empty volume, and a container that is not a member's stays where it
-/// is.
+/// is, also one that took the place of a member's.
 fn name_not_cleared(
     members: &[service_members::Model],
     needed: &[PlannedContainer],
@@ -1231,7 +1231,8 @@ fn name_not_cleared(
                 {
                     Some(reason.clone())
                 }
-                _ => None,
+                Some(remains) => remains.replaced(member),
+                None => None,
             }
         })
     });
