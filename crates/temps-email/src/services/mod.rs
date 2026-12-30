@@ -3,6 +3,7 @@
 
 //! Email services
 
+pub(crate) mod attachment_store;
 mod dns_setup;
 mod domain_service;
 mod email_service;
@@ -21,6 +22,7 @@ pub use domain_service::{
     CreateDomainRequest, DomainService, DomainWithDnsRecords, ImportDomainRequest,
 };
 pub(crate) use email_service::validate_email_recipients;
+pub(crate) use email_service::SMALL_SEND_BYTES;
 pub use email_service::{
     EmailService, EmailStats, ListEmailsOptions, SendEmailRequest, SendEmailResponse,
     TrackingRewriter, SUPPRESSED_RECIPIENTS_ERROR, WITHHELD_BODY, WITHHELD_RECIPIENT, WITHHELD_TAG,

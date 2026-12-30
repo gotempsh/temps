@@ -8097,11 +8097,20 @@
                     "403": {
                         "description": "Insufficient permissions"
                     },
+                    "408": {
+                        "description": "The body did not arrive in time"
+                    },
                     "409": {
                         "description": "Idempotency key was already used with a different payload"
                     },
+                    "413": {
+                        "description": "The request is larger than 10 MiB, counting its attachments as base64"
+                    },
                     "500": {
                         "description": "Internal server error"
+                    },
+                    "503": {
+                        "description": "Too many large emails are being sent at once; repeat the request after the `Retry-After` delay"
                     }
                 },
                 "security": [
@@ -36513,6 +36522,76 @@
                     }
                 }
             },
+            "EmailAttachmentBody": {
+                "description": "A file to attach to an email.",
+                "properties": {
+                    "content": {
+                        "description": "The file itself, as standard base64 with padding",
+                        "example": "SGVsbG8sIHdvcmxkIQ==",
+                        "type": "string"
+                    },
+                    "content_id": {
+                        "description": "Set it to show the file inside the HTML body, as\n`<img src=\"cid:logo\">` for the content id `logo`. Not supported by\nScaleway.",
+                        "example": "logo",
+                        "maxLength": 78,
+                        "type": [
+                            "string",
+                            "null"
+                        ]
+                    },
+                    "content_type": {
+                        "description": "Media type of the file",
+                        "example": "application/pdf",
+                        "maxLength": 78,
+                        "type": "string"
+                    },
+                    "filename": {
+                        "description": "File name shown to the recipient. No path, quotes or control\ncharacters, at most 255 bytes.",
+                        "example": "invoice.pdf",
+                        "maxLength": 255,
+                        "type": "string"
+                    }
+                },
+                "required": [
+                    "filename",
+                    "content_type",
+                    "content"
+                ],
+                "type": "object"
+            },
+            "EmailAttachmentResponse": {
+                "description": "A file that was attached to an email. Its content cannot be downloaded.",
+                "properties": {
+                    "content_id": {
+                        "description": "Set on a file shown inside the HTML body",
+                        "type": [
+                            "string",
+                            "null"
+                        ]
+                    },
+                    "content_type": {
+                        "example": "application/pdf",
+                        "type": "string"
+                    },
+                    "filename": {
+                        "example": "invoice.pdf",
+                        "type": "string"
+                    },
+                    "size_bytes": {
+                        "description": "Size of the file in bytes, before base64",
+                        "example": 48213,
+                        "format": "int64",
+                        "minimum": 0,
+                        "type": "integer"
+                    }
+                },
+                "required": [
+                    "filename",
+                    "content_type",
+                    "size_bytes"
+                ],
+                "type": "object"
+            },
             "EmailDomainResponse": {
                 "type": "object",
                 "required": [
@@ -36638,6 +36717,7 @@
                     "from_address",
                     "to_addresses",
                     "subject",
+                    "attachments",
                     "status",
                     "created_at",
                     "track_opens",
@@ -36646,6 +36726,13 @@
                     "click_count"
                 ],
                 "properties": {
+                    "attachments": {
+                        "description": "Files attached to the email",
+                        "items": {
+                            "$ref": "#/components/schemas/EmailAttachmentResponse"
+                        },
+                        "type": "array"
+                    },
                     "bcc_addresses": {
                         "type": [
                             "array",
@@ -36732,6 +36819,13 @@
                         "type": "string",
                         "example": "550e8400-e29b-41d4-a716-446655440000"
                     },
+                    "in_reply_to": {
+                        "description": "Message id this email answers (its `In-Reply-To` header)",
+                        "type": [
+                            "string",
+                            "null"
+                        ]
+                    },
                     "open_count": {
                         "type": "integer",
                         "format": "int32",
@@ -36747,6 +36841,16 @@
                     "provider_message_id": {
                         "type": [
                             "string",
+                            "null"
+                        ]
+                    },
+                    "references": {
+                        "description": "Message ids of the conversation, oldest first",
+                        "items": {
+                            "type": "string"
+                        },
+                        "type": [
+                            "array",
                             "null"
                         ]
                     },
@@ -49742,6 +49846,17 @@
                     "subject"
                 ],
                 "properties": {
+                    "attachments": {
+                        "description": "Files to attach, at most 20. The whole request, with the files as\nbase64, may be at most 10 MiB (about 7.5 MB of files); a larger one is\nanswered with 413. Email providers have limits of their own:\nScaleway accepts 2 MB of files per email.",
+                        "items": {
+                            "$ref": "#/components/schemas/EmailAttachmentBody"
+                        },
+                        "maxItems": 20,
+                        "type": [
+                            "array",
+                            "null"
+                        ]
+                    },
                     "bcc": {
                         "type": [
                             "array",
@@ -49776,17 +49891,17 @@
                         "example": "My App"
                     },
                     "headers": {
-                        "type": [
-                            "object",
-                            "null"
-                        ],
-                        "description": "Custom headers",
                         "additionalProperties": {
                             "type": "string"
                         },
+                        "description": "Custom headers. Only `X-Temps-*` names are accepted.",
                         "propertyNames": {
                             "type": "string"
-                        }
+                        },
+                        "type": [
+                            "object",
+                            "null"
+                        ]
                     },
                     "html": {
                         "type": [
@@ -49795,6 +49910,30 @@
                         ],
                         "description": "HTML body content",
                         "example": "<h1>Hello World</h1>"
+                    },
+                    "in_reply_to": {
+                        "description": "Message id of the email this one answers, sent as `In-Reply-To` so\nmail programs show both in one conversation. For received mail, pass\nits `message_id_header`. The angle brackets may be left out.",
+                        "example": "<b7c1a2@mail.example.com>",
+                        "maxLength": 512,
+                        "type": [
+                            "string",
+                            "null"
+                        ]
+                    },
+                    "references": {
+                        "description": "Message ids of the conversation, oldest first, ending with the one in\n`in_reply_to`; sent as `References`. When they do not fit in one\nheader, the first id and the most recent ones are sent.",
+                        "example": [
+                            "<5e0f91@mail.example.com>",
+                            "<b7c1a2@mail.example.com>"
+                        ],
+                        "items": {
+                            "type": "string"
+                        },
+                        "maxItems": 100,
+                        "type": [
+                            "array",
+                            "null"
+                        ]
                     },
                     "reply_to": {
                         "type": [

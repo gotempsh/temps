@@ -673,6 +673,9 @@ impl ProviderService {
                 &timestamp,
             )),
             headers: None,
+            in_reply_to: None,
+            references: None,
+            attachments: Vec::new(),
         };
 
         // Try to send the email. Every provider gets the same ceiling here:

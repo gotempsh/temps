@@ -68,6 +68,14 @@ pub enum EmailError {
         reason: String,
     },
 
+    /// Too many emails with large content are being sent at once; the caller
+    /// should wait and repeat the request.
+    #[error(
+        "{limit} emails with large content are already being sent; this one was not sent. \
+         Try again shortly"
+    )]
+    LargeSendsBusy { limit: usize },
+
     /// The background task delivering a console resend ended without a
     /// result (it panicked, or the runtime shut down underneath it).
     #[error("Resend of email {email_id} was interrupted: {reason}")]
