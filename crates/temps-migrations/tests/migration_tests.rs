@@ -17086,7 +17086,34 @@ async fn requested_members_round_trip(db: &sea_orm::DatabaseConnection) -> anyho
         .collect::<Result<Vec<_>, _>>()?;
     assert_eq!(kept, [None, Some("3".to_string())]);
 
-    Migrator::down(db, Some(steps_back_to(name))).await?;
+    // The request is the only record of that cluster's members.
+    let refused = roll_back_through(db, name)
+        .await
+        .expect_err("down must not lose a request");
+    assert!(refused.to_string().contains("9102"), "{refused}");
+    let kept = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(requested_members)::int AS requests FROM external_services".to_string(),
+        ))
+        .await?
+        .expect("a count");
+    assert_eq!(kept.try_get::<i32>("", "requests")?, 1);
+
+    // Once it has member rows, they say it.
+    db.execute_unprepared(
+        "INSERT INTO service_members (service_id, role, container_name, status, ordinal, \
+         created_at, updated_at) \
+         VALUES (9102, 'monitor', 'postgres-orders-9102-monitor', 'failed', 0, now(), now())",
+    )
+    .await?;
+    let earlier = Migrator::get_applied_migrations(db).await?.len() - 1;
+    roll_back_through(db, name).await?;
+    assert_eq!(
+        Migrator::get_applied_migrations(db).await?.len(),
+        earlier,
+        "only this migration is undone"
+    );
     let columns = db
         .query_all(sea_orm::Statement::from_string(
             sea_orm::DatabaseBackend::Postgres,
