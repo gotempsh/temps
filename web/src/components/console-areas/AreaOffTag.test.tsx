@@ -3,7 +3,7 @@
 
 import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { act, cleanup, render, within } from '@testing-library/react'
-import { Toaster } from 'sonner'
+import { Toaster, toast } from 'sonner'
 import {
   EVERYTHING,
   SIMPLE,
@@ -97,11 +97,13 @@ test('nothing is offered for a page whose area is listed', () => {
 test('turning on an area that is already listed changes nothing and offers no undo', () => {
   writeConsoleAreas(withArea(SIMPLE, 'workflows', true))
   const before = readConsoleAreas()
-  const view = render(<Toaster />)
+  render(<Toaster />)
+  // Toasts are rendered a tick later, so what was asked for is what counts.
+  const asked = toast.getHistory().length
   // The offer was made while it was off; another tab has listed it since.
   act(() => switchAreaOn('workflows', 'Workflows'))
   expect(readConsoleAreas()).toEqual(before)
-  expect(view.queryByText('Workflows is in your menus')).toBeNull()
+  expect(toast.getHistory().length).toBe(asked)
 })
 
 test('a service page of an area switched off is tagged like the area own page', () => {

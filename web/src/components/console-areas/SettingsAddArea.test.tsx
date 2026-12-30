@@ -4,6 +4,7 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
 import { MemoryRouter, useLocation } from 'react-router'
+import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet'
 import { SidebarProvider } from '@/components/ui/sidebar'
 import { SIMPLE, isAreaOn, withArea } from '@/lib/console-areas/areas'
 import { readConsoleAreas, writeConsoleAreas } from '@/lib/console-areas/store'
@@ -75,6 +76,26 @@ test('choosing one lists it again and opens it', async () => {
   )
   expect(isAreaOn(readConsoleAreas(), 'email')).toBe(true)
   expect(isAreaOn(readConsoleAreas(), 'vault')).toBe(false)
+})
+
+test('the list opens above the drawer that holds the menu on a phone', async () => {
+  writeConsoleAreas(SIMPLE)
+  const menu = await openMenu(mount())
+  const layer = (name: string) =>
+    Number(/(?:^|\s)z-\[?(\d+)\]?(?:\s|$)/.exec(name)?.[1])
+  // The drawer and its backdrop are the sheet's own layer.
+  const { container } = render(
+    <Sheet open>
+      <SheetContent aria-describedby={undefined}>
+        <SheetTitle>Menu</SheetTitle>
+      </SheetContent>
+    </Sheet>
+  )
+  const drawer = container.ownerDocument.querySelector(
+    '[role="dialog"]'
+  ) as HTMLElement
+  expect(layer(drawer.className)).toBeGreaterThan(0)
+  expect(layer(menu.className)).toBeGreaterThan(layer(drawer.className))
 })
 
 test('there is no row while every area of Settings is listed', () => {

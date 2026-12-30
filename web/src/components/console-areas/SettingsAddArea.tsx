@@ -60,7 +60,9 @@ export function SettingsAddArea() {
             <DropdownMenuContent
               side={isMobile ? 'bottom' : 'right'}
               align="start"
-              className="w-72"
+              // Above the drawer that holds this menu on a phone, which
+              // would otherwise cover what it opens.
+              className="z-[10002] w-72"
             >
               <AreaOffItems
                 // Choosing one closes a phone's drawer like any other row.
