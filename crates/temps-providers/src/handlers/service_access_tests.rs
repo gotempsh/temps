@@ -10,9 +10,9 @@ use super::container_import_tests::{
 use axum::{http::StatusCode, Router};
 use sea_orm::{
     sea_query::Expr, ActiveModelTrait, ColumnTrait, DatabaseBackend, DatabaseConnection,
-    EntityTrait, IntoMockRow, MockDatabase, QueryFilter, Set,
+    EntityTrait, MockDatabase, QueryFilter, Set,
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 use temps_auth::{AuthContext, Role};
 use temps_entities::{external_services, project_services, users};
 
@@ -119,32 +119,11 @@ fn service(id: i32, slug: &str) -> external_services::Model {
     }
 }
 
-fn link(service_id: i32, project_id: i32) -> project_services::Model {
-    let now = chrono::Utc::now();
-    project_services::Model {
-        id: 1,
-        project_id,
-        service_id,
-        database_provisioning_mode: "project_environment".to_string(),
-        custom_database_name: None,
-        env_aliases: serde_json::json!({}),
-        created_at: now,
-        updated_at: now,
-    }
-}
-
-/// A database that finds the service `team-db`, linked to `project_id`. Every
-/// row reads as the service and as its link, whichever is asked for first.
-fn found_service(project_id: i32) -> Arc<DatabaseConnection> {
-    let service = service(17, "team-db").into_mock_row();
-    let link = link(17, project_id).into_mock_row();
-    let row: BTreeMap<String, sea_orm::Value> = link
-        .into_column_value_tuples()
-        .chain(service.into_column_value_tuples())
-        .collect();
+/// A database that answers every query with `rows`.
+fn answers(rows: Vec<external_services::Model>) -> Arc<DatabaseConnection> {
     Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results(vec![vec![row]; 8])
+            .append_query_results(vec![rows; 4])
             .into_connection(),
     )
 }
@@ -168,49 +147,48 @@ fn statements(db: &DatabaseConnection) -> Vec<String> {
 
 const BY_SLUG: &str = "/external-services/by-slug/team-db";
 
-#[tokio::test]
-async fn a_slug_answers_as_missing_when_the_service_is_not_the_callers() {
-    let unknown = Arc::new(
-        MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results([Vec::<external_services::Model>::new()])
-            .into_connection(),
-    );
-    let missing = get(
-        &router(&unknown, Closed(CLOSED)),
-        caller(Role::User),
-        BY_SLUG,
-    )
-    .await;
-    assert_eq!(missing.0, StatusCode::NOT_FOUND);
-
-    let refused = get(
-        &router(&found_service(CLOSED), Closed(CLOSED)),
-        caller(Role::User),
-        BY_SLUG,
-    )
-    .await;
-    assert_eq!(refused, missing);
+/// Whether a statement looks only among the services of the caller's list.
+fn is_limited(statement: &str) -> bool {
+    statement.contains(r#""project_services"."project_id" NOT IN (2)"#)
+        && statement.contains(r#""external_services"."created_by_user_id" = 42"#)
 }
 
 #[tokio::test]
-async fn a_slug_finds_the_callers_own_service() {
-    for (role, project_id) in [
-        (Role::User, OPEN),
-        (Role::Admin, OPEN),
-        (Role::Admin, CLOSED),
-    ] {
-        let router = router(&found_service(project_id), Closed(CLOSED));
+async fn a_slug_is_looked_up_among_the_callers_services() {
+    for (role, limited) in [(Role::User, true), (Role::Admin, false)] {
+        let db = answers(vec![service(17, "team-db")]);
+        let router = router(&db, Closed(CLOSED));
         let (status, body) = get(&router, caller(role.clone()), BY_SLUG).await;
-        assert_eq!(status, StatusCode::OK, "{role:?}: {project_id}: {body}");
+        assert_eq!(status, StatusCode::OK, "{role:?}: {body}");
         assert_eq!(body["service"]["id"], 17);
+
+        let sent = statements(&db);
+        assert!(sent[0].contains(r#""slug" = 'team-db'"#), "{}", sent[0]);
+        assert_eq!(is_limited(&sent[0]), limited, "{role:?}: {}", sent[0]);
     }
 }
 
 #[tokio::test]
-async fn a_slug_is_not_reported_missing_when_access_cannot_be_checked() {
-    let router = router(&found_service(OPEN), Unreadable);
-    let (status, body) = get(&router, caller(Role::User), BY_SLUG).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+async fn only_a_slug_that_was_not_found_is_reported_missing() {
+    let cases = [
+        (
+            router(&answers(vec![]), Closed(CLOSED)),
+            StatusCode::NOT_FOUND,
+        ),
+        // The database, then the team setup cannot be read.
+        (
+            router(&no_answers(), Closed(CLOSED)),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            router(&answers(vec![]), Unreadable),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    ];
+    for (router, expected) in cases {
+        let (status, body) = get(&router, caller(Role::User), BY_SLUG).await;
+        assert_eq!(status, expected, "{body}");
+    }
 }
 
 /// Credentials for one project are refused before anything is looked up.
@@ -236,11 +214,7 @@ const HEALTH: &str = "/external-services/health-status-batch";
 async fn service_health_takes_one_query_whatever_is_asked() {
     for (role, limited) in [(Role::User, true), (Role::Admin, false)] {
         for ids in [None, Some("17,18,999999")] {
-            let db = Arc::new(
-                MockDatabase::new(DatabaseBackend::Postgres)
-                    .append_query_results([vec![service(17, "one"), service(18, "two")]])
-                    .into_connection(),
-            );
+            let db = answers(vec![service(17, "one"), service(18, "two")]);
             let uri = match ids {
                 Some(ids) => format!("{HEALTH}?ids={ids}"),
                 None => HEALTH.to_string(),
@@ -252,9 +226,7 @@ async fn service_health_takes_one_query_whatever_is_asked() {
 
             let sent = statements(&db);
             assert_eq!(sent.len(), 1, "{sent:?}");
-            let by_access = sent[0].contains(r#""project_services"."project_id" NOT IN (2)"#)
-                && sent[0].contains(r#""external_services"."created_by_user_id" = 42"#);
-            assert_eq!(by_access, limited, "{role:?}: {}", sent[0]);
+            assert_eq!(is_limited(&sent[0]), limited, "{role:?}: {}", sent[0]);
             let by_id = sent[0].contains(r#""external_services"."id" IN (17, 18, 999999)"#);
             assert_eq!(by_id, ids.is_some(), "{}", sent[0]);
         }

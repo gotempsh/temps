@@ -4019,25 +4019,33 @@ async fn get_service_by_slug(
     // No project_id/service-id to scope against here; a deployment token has no
     // business resolving services by global slug. Require user/API-key auth.
     deny_deployment_token!(auth);
-    let missing = |error: crate::services::ExternalServiceError| {
-        not_found()
-            .detail(format!("Service not found: {}", error))
-            .build()
+    // Among the services `list_services` shows.
+    let scope =
+        resolve_external_service_list_scope(&auth, app_state.project_access_checker.as_deref())
+            .await?;
+    let found = match scope {
+        ExternalServiceListScope::FleetWide => {
+            app_state
+                .external_service_manager
+                .get_service_by_slug(&slug)
+                .await
+        }
+        ExternalServiceListScope::ProjectLinked {
+            hidden_project_ids,
+            creator_user_id,
+        } => {
+            app_state
+                .external_service_manager
+                .get_project_accessible_service_by_slug(&slug, &hidden_project_ids, creator_user_id)
+                .await
+        }
     };
-    let service = app_state
-        .external_service_manager
-        .get_service_by_slug(&slug)
-        .await
-        .map_err(missing)?;
-    // A refusal reads like a slug that names no service.
-    super::metrics_handlers::assert_service_owned_by_caller(service.id, &auth, &app_state)
-        .await
-        .map_err(|problem| match problem.status_code {
-            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => {
-                missing(crate::services::ExternalServiceError::ServiceNotFoundBySlug { slug })
-            }
-            _ => problem,
-        })?;
+    let service = found.map_err(|e| match e {
+        crate::services::ExternalServiceError::ServiceNotFoundBySlug { .. } => not_found()
+            .detail(format!("Service not found: {}", e))
+            .build(),
+        _ => external_service_problem(&e, format!("Failed to get service: {}", e)),
+    })?;
     // .ok_or_else(|| (StatusCode::NOT_FOUND, Json("Service not found")).into_response());
     match app_state
         .external_service_manager

@@ -117,14 +117,34 @@ impl ExternalServiceManager {
         &self,
         slug_param: &str,
     ) -> Result<external_services::Model, ExternalServiceError> {
-        let service = external_services::Entity::find()
+        self.service_with_slug(external_services::Entity::find(), slug_param)
+            .await
+    }
+
+    /// [`Self::get_service_by_slug`] among the services that
+    /// [`Self::list_project_accessible_services_paginated`] lists.
+    pub async fn get_project_accessible_service_by_slug(
+        &self,
+        slug_param: &str,
+        hidden_project_ids: &[i32],
+        creator_user_id: i32,
+    ) -> Result<external_services::Model, ExternalServiceError> {
+        let services = project_accessible_services(hidden_project_ids, creator_user_id);
+        self.service_with_slug(services, slug_param).await
+    }
+
+    async fn service_with_slug(
+        &self,
+        services: Select<external_services::Entity>,
+        slug_param: &str,
+    ) -> Result<external_services::Model, ExternalServiceError> {
+        services
             .filter(external_services::Column::Slug.eq(slug_param))
             .one(self.db.as_ref())
-            .await?;
-
-        service.ok_or(ExternalServiceError::ServiceNotFoundBySlug {
-            slug: slug_param.to_string(),
-        })
+            .await?
+            .ok_or_else(|| ExternalServiceError::ServiceNotFoundBySlug {
+                slug: slug_param.to_string(),
+            })
     }
 
     pub async fn create_service(
