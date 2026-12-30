@@ -2789,26 +2789,29 @@ async fn list_service_health_statuses(
         })
         .unwrap_or_default();
 
-    // When `ids` is omitted, fall back to every service the user can see.
-    let ids = if ids.is_empty() {
-        match app_state.external_service_manager.list_services().await {
-            Ok(svcs) => svcs.into_iter().map(|s| s.id).collect::<Vec<_>>(),
-            Err(e) => {
-                return Err(external_service_problem(
-                    &e,
-                    format!("Failed to list services: {}", e),
-                ))
-            }
+    // The same services as `list_services` shows, whether or not `ids` names them.
+    let scope =
+        resolve_external_service_list_scope(&auth, app_state.project_access_checker.as_deref())
+            .await?;
+    let statuses = match scope {
+        ExternalServiceListScope::FleetWide => {
+            app_state
+                .external_service_manager
+                .list_health_statuses(&ids)
+                .await
         }
-    } else {
-        ids
+        ExternalServiceListScope::ProjectLinked {
+            hidden_project_ids,
+            creator_user_id,
+        } => {
+            app_state
+                .external_service_manager
+                .list_project_accessible_health_statuses(&ids, &hidden_project_ids, creator_user_id)
+                .await
+        }
     };
 
-    match app_state
-        .external_service_manager
-        .list_health_statuses(&ids)
-        .await
-    {
+    match statuses {
         Ok(entries) => Ok((
             StatusCode::OK,
             Json(ServiceHealthStatusBatchResponse {
@@ -4026,18 +4029,33 @@ async fn get_service_by_slug(
     // No project_id/service-id to scope against here; a deployment token has no
     // business resolving services by global slug. Require user/API-key auth.
     deny_deployment_token!(auth);
-    let service = match app_state
-        .external_service_manager
-        .get_service_by_slug(&slug)
-        .await
-    {
-        Ok(service) => service,
-        Err(e) => {
-            return Err(not_found()
-                .detail(format!("Service not found: {}", e))
-                .build());
+    // Among the services `list_services` shows.
+    let scope =
+        resolve_external_service_list_scope(&auth, app_state.project_access_checker.as_deref())
+            .await?;
+    let found = match scope {
+        ExternalServiceListScope::FleetWide => {
+            app_state
+                .external_service_manager
+                .get_service_by_slug(&slug)
+                .await
+        }
+        ExternalServiceListScope::ProjectLinked {
+            hidden_project_ids,
+            creator_user_id,
+        } => {
+            app_state
+                .external_service_manager
+                .get_project_accessible_service_by_slug(&slug, &hidden_project_ids, creator_user_id)
+                .await
         }
     };
+    let service = found.map_err(|e| match e {
+        crate::services::ExternalServiceError::ServiceNotFoundBySlug { .. } => not_found()
+            .detail(format!("Service not found: {}", e))
+            .build(),
+        _ => external_service_problem(&e, format!("Failed to get service: {}", e)),
+    })?;
     // .ok_or_else(|| (StatusCode::NOT_FOUND, Json("Service not found")).into_response());
     match app_state
         .external_service_manager
