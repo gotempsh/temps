@@ -19,7 +19,7 @@ use crate::services::*;
 use chrono::Utc;
 use sea_orm::{
     sea_query::Expr, ActiveModelTrait, ColumnTrait, Condition, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
+    QueryFilter, QueryOrder, QuerySelect, Select, Set, TransactionTrait,
 };
 use temps_entities::{
     backup_schedule_services, backup_schedules, external_service_backups, external_services,
@@ -858,24 +858,7 @@ impl ExternalServiceManager {
         hidden_project_ids: &[i32],
         creator_user_id: i32,
     ) -> Result<Vec<ExternalServiceInfo>, ExternalServiceError> {
-        let linked_to_visible_project = if hidden_project_ids.is_empty() {
-            Condition::all().add(project_services::Column::ServiceId.is_not_null())
-        } else {
-            Condition::all().add(
-                project_services::Column::ProjectId.is_not_in(hidden_project_ids.iter().copied()),
-            )
-        };
-        let creator_owned_and_unlinked = Condition::all()
-            .add(external_services::Column::CreatedByUserId.eq(creator_user_id))
-            .add(project_services::Column::ServiceId.is_null());
-        let query = external_services::Entity::find()
-            .left_join(project_services::Entity)
-            .filter(
-                Condition::any()
-                    .add(linked_to_visible_project)
-                    .add(creator_owned_and_unlinked),
-            )
-            .distinct()
+        let query = project_accessible_services(hidden_project_ids, creator_user_id)
             .order_by_desc(external_services::Column::CreatedAt);
 
         let services = query
@@ -2049,6 +2032,31 @@ impl ExternalServiceManager {
             sensitive_parameters,
         })
     }
+}
+
+/// The services a caller's own list shows: those linked to at least one project
+/// visible to them, and those they created and have not linked yet.
+pub(super) fn project_accessible_services(
+    hidden_project_ids: &[i32],
+    creator_user_id: i32,
+) -> Select<external_services::Entity> {
+    let linked_to_visible_project = if hidden_project_ids.is_empty() {
+        Condition::all().add(project_services::Column::ServiceId.is_not_null())
+    } else {
+        Condition::all()
+            .add(project_services::Column::ProjectId.is_not_in(hidden_project_ids.iter().copied()))
+    };
+    let creator_owned_and_unlinked = Condition::all()
+        .add(external_services::Column::CreatedByUserId.eq(creator_user_id))
+        .add(project_services::Column::ServiceId.is_null());
+    external_services::Entity::find()
+        .left_join(project_services::Entity)
+        .filter(
+            Condition::any()
+                .add(linked_to_visible_project)
+                .add(creator_owned_and_unlinked),
+        )
+        .distinct()
 }
 
 /// Remove from `updates` every parameter an update may not change whose

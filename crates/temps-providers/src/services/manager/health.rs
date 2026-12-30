@@ -3,9 +3,10 @@
 
 //! Service and cluster health: probes, snapshots and health history.
 
+use super::crud::project_accessible_services;
 use crate::externalsvc::{HealthProbeStatus, ServiceType};
 use crate::services::*;
-use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder};
+use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Select};
 use temps_entities::{external_service_health_checks, external_services};
 use tracing::{info, warn};
 
@@ -469,21 +470,44 @@ impl ExternalServiceManager {
         Ok(service.health_status.as_deref() == Some(HealthProbeStatus::Operational.as_str()))
     }
 
-    /// Return the current health status for many services in one query.
+    /// Return the current health status for many services in one query, or for
+    /// every service when no ids are given.
     /// Used by the Storage list page to render per-row status dots without
     /// issuing one HTTP request per service.
     pub async fn list_health_statuses(
         &self,
         service_ids: &[i32],
     ) -> Result<Vec<ServiceHealthStatusEntry>, ExternalServiceError> {
-        if service_ids.is_empty() {
-            return Ok(Vec::new());
-        }
+        self.health_statuses_of(external_services::Entity::find(), service_ids)
+            .await
+    }
 
-        let rows = external_services::Entity::find()
-            .filter(external_services::Column::Id.is_in(service_ids.to_vec()))
-            .all(self.db.as_ref())
-            .await?;
+    /// [`Self::list_health_statuses`] for the services that
+    /// [`Self::list_project_accessible_services_paginated`] lists. Other ids
+    /// are left out, like ids that do not exist.
+    pub async fn list_project_accessible_health_statuses(
+        &self,
+        service_ids: &[i32],
+        hidden_project_ids: &[i32],
+        creator_user_id: i32,
+    ) -> Result<Vec<ServiceHealthStatusEntry>, ExternalServiceError> {
+        self.health_statuses_of(
+            project_accessible_services(hidden_project_ids, creator_user_id),
+            service_ids,
+        )
+        .await
+    }
+
+    async fn health_statuses_of(
+        &self,
+        mut services: Select<external_services::Entity>,
+        service_ids: &[i32],
+    ) -> Result<Vec<ServiceHealthStatusEntry>, ExternalServiceError> {
+        if !service_ids.is_empty() {
+            services =
+                services.filter(external_services::Column::Id.is_in(service_ids.iter().copied()));
+        }
+        let rows = services.all(self.db.as_ref()).await?;
 
         Ok(rows
             .into_iter()

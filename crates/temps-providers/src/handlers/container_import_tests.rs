@@ -27,7 +27,7 @@ use tower::ServiceExt;
 type CheckResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 /// A team setup that closes one project to every member.
-struct Closed(i32);
+pub(super) struct Closed(pub(super) i32);
 
 #[async_trait::async_trait]
 impl temps_core::ProjectAccessChecker for Closed {
@@ -51,7 +51,7 @@ impl temps_core::AuditLogger for NoAudit {
     }
 }
 
-const PASSWORD: &str = "container-import-test";
+pub(super) const PASSWORD: &str = "container-import-test";
 
 fn manager(
     db: Arc<DatabaseConnection>,
@@ -67,6 +67,14 @@ fn manager(
 }
 
 fn router(db: Arc<DatabaseConnection>, closed: i32, docker: temps_core::DockerHandle) -> Router {
+    router_with(db, Arc::new(Closed(closed)), docker)
+}
+
+pub(super) fn router_with(
+    db: Arc<DatabaseConnection>,
+    checker: Arc<dyn temps_core::ProjectAccessChecker>,
+    docker: temps_core::DockerHandle,
+) -> Router {
     let manager = manager(db.clone(), docker);
     super::handlers::configure_routes().with_state(Arc::new(AppState {
         external_service_manager: manager.clone(),
@@ -84,7 +92,7 @@ fn router(db: Arc<DatabaseConnection>, closed: i32, docker: temps_core::DockerHa
         api_key_service: Arc::new(temps_auth::ApiKeyService::new(db)),
         config_service: None,
         telemetry: Arc::new(temps_core::NoopTelemetryReporter),
-        project_access_checker: Some(Arc::new(Closed(closed))),
+        project_access_checker: Some(checker),
         application_network_reconciler: None,
         notification_service: Arc::new(super::types::StaticNotificationService {
             destinations: Some(0),
@@ -92,7 +100,7 @@ fn router(db: Arc<DatabaseConnection>, closed: i32, docker: temps_core::DockerHa
     }))
 }
 
-fn caller(role: Role) -> AuthContext {
+pub(super) fn caller(role: Role) -> AuthContext {
     let now = Utc::now();
     AuthContext::new_session(
         temps_entities::users::Model {
@@ -120,7 +128,7 @@ fn caller(role: Role) -> AuthContext {
 }
 
 /// A key of a user with `role` that is for one project only.
-fn project_key(role: Role, project_id: i32) -> AuthContext {
+pub(super) fn project_key(role: Role, project_id: i32) -> AuthContext {
     let mut auth = caller(role.clone());
     let user = auth.user.clone().expect("a session has a user");
     auth.source = temps_auth::AuthSource::ApiKey {
@@ -140,7 +148,7 @@ fn project_key(role: Role, project_id: i32) -> AuthContext {
     auth
 }
 
-async fn send(
+pub(super) async fn send(
     router: &Router,
     auth: AuthContext,
     method: &str,
@@ -175,7 +183,7 @@ async fn send(
     (status, serde_json::from_slice(&bytes).unwrap_or_default())
 }
 
-async fn test_database(name: &str) -> Option<TestDatabase> {
+pub(super) async fn test_database(name: &str) -> Option<TestDatabase> {
     match TestDatabase::with_migrations().await {
         Ok(db) => Some(db),
         Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
@@ -186,7 +194,7 @@ async fn test_database(name: &str) -> Option<TestDatabase> {
     }
 }
 
-async fn project(db: &DatabaseConnection, slug: &str) -> i32 {
+pub(super) async fn project(db: &DatabaseConnection, slug: &str) -> i32 {
     projects::ActiveModel {
         name: Set(slug.to_string()),
         slug: Set(slug.to_string()),
@@ -205,7 +213,7 @@ async fn project(db: &DatabaseConnection, slug: &str) -> i32 {
     .id
 }
 
-async fn service_of(db: &DatabaseConnection, name: &str, project_id: i32) -> i32 {
+pub(super) async fn service_of(db: &DatabaseConnection, name: &str, project_id: i32) -> i32 {
     service_with(db, name, project_id, serde_json::json!({})).await
 }
 

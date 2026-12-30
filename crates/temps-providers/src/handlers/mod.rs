@@ -17,6 +17,8 @@ pub mod pg_stat_statements_handlers;
 pub mod project_postgres_login_handlers;
 pub mod query_handlers;
 pub mod server_tls_handlers;
+#[cfg(test)]
+mod service_access_tests;
 pub mod types;
 pub mod workload_handlers;
 pub use audit::*;
