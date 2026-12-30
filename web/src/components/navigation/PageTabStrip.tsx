@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { Check, ChevronDown } from 'lucide-react'
+import { Check, ChevronDown, Plus } from 'lucide-react'
 import {
   Fragment,
   useEffect,
@@ -55,6 +55,19 @@ const MORE_WIDTH = 68
 const TAB =
   'inline-flex min-h-10 shrink-0 items-center gap-2 whitespace-nowrap border-b-2 border-transparent py-3 text-sm font-medium hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-[state=open]:text-foreground'
 const TAB_ACTIVE = 'border-foreground text-foreground'
+
+/**
+ * The strip's trailing "Add": opens what else the page can list (a view
+ * not set up yet, an area switched off).
+ */
+export function AddTabTrigger() {
+  return (
+    <DropdownMenuTrigger className={cn(TAB, 'gap-1.5')}>
+      <Plus className="size-4" aria-hidden="true" />
+      Add
+    </DropdownMenuTrigger>
+  )
+}
 
 interface Measured {
   /** The tabs these widths were read for. */

@@ -8,6 +8,8 @@ import { FeatureMaturityBadge } from '@/components/feature-maturity/FeatureMatur
 import { PageHeader } from '@/components/layout/PageContainer'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
+import { CONSOLE_AREAS_URL, areasOff } from '@/lib/console-areas/areas'
+import { useConsoleAreas } from '@/lib/console-areas/store'
 import { useSettingsGroups } from './use-settings-groups'
 
 /**
@@ -16,6 +18,8 @@ import { useSettingsGroups } from './use-settings-groups'
  */
 export function SettingsOverviewPage() {
   const groups = useSettingsGroups()
+  // What the reader's menus leave out is named here, with the way back.
+  const off = areasOff(useConsoleAreas())
   const { setBreadcrumbs } = useBreadcrumbs()
   useEffect(() => {
     setBreadcrumbs([{ label: 'Settings' }])
@@ -76,6 +80,21 @@ export function SettingsOverviewPage() {
           </ul>
         </section>
       ))}
+      {off.length > 0 && (
+        <p className="text-sm text-muted-foreground">
+          {off.length === 1
+            ? `${off[0].title} is switched off.`
+            : `${off.length} areas are switched off: ${off
+                .map((area) => area.title)
+                .join(', ')}.`}{' '}
+          <Link
+            to={CONSOLE_AREAS_URL}
+            className="font-medium text-foreground underline-offset-4 hover:underline"
+          >
+            Choose areas
+          </Link>
+        </p>
+      )}
     </>
   )
 }

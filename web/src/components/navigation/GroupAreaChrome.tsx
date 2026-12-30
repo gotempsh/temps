@@ -17,6 +17,8 @@ import {
 } from '@/lib/service-kinds'
 import { listsAsTab } from './area-state'
 import { EntityViewTabs } from './EntityViewTabs'
+import { isAreaOn } from '@/lib/console-areas/areas'
+import { useConsoleAreas } from '@/lib/console-areas/store'
 import { useGroupAreaStates } from './use-group-area-states'
 
 /**
@@ -43,6 +45,7 @@ export function GroupAreaChrome({
   children: ReactNode
 }) {
   const statuses = useGroupAreaStates(group)
+  const areas = useConsoleAreas()
   const { section, tab } = resolveGroupLocation(route)
   // A record or a form below a view is one task and stands alone.
   const ownPage = route === section.url || tab !== undefined
@@ -65,6 +68,8 @@ export function GroupAreaChrome({
           active: item.id === section.id,
           inUse: listsAsTab(statuses[item.id]),
           missing: item.missing,
+          // A project's view goes by the id of the area it is a part of.
+          areaOff: isAreaOn(areas, item.id) ? undefined : item.id,
           pages: item.tabs?.map((page) => ({
             key: page.url,
             title: page.title,

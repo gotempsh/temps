@@ -8,6 +8,8 @@ import { SidebarProvider, useSidebar } from '@/components/ui/sidebar'
 import { projectLocationFor } from '@/lib/project-navigation'
 import { installBrowserWindow } from '@/test/dom'
 import { ProjectSectionTabs } from './ProjectSectionTabs'
+import { SIMPLE } from '@/lib/console-areas/areas'
+import { writeConsoleAreas } from '@/lib/console-areas/store'
 
 installBrowserWindow()
 type HappyDomWindow = {
@@ -229,4 +231,39 @@ test('"Add hosting" belongs to no view: no tabs, and the button says so', () => 
   expect(
     view.getByRole('button', { name: 'Add hosting. Show all views' })
   ).toBeTruthy()
+})
+
+test('a held section of an area switched off is under Add, not a tab', async () => {
+  writeConsoleAreas(SIMPLE)
+  const view = renderTabs('metrics/dashboards')
+  const pages = view.getByRole('navigation', { name: 'Overview pages' })
+  const tabs = [...pages.querySelectorAll('[data-tab]')].map(
+    (tab) => tab.textContent
+  )
+  // Alerts is an area with a switch; the rest of the Overview is the service's.
+  expect(tabs).not.toContain('Alerts')
+  expect(tabs).toContain('Uptime')
+  open(view.getByRole('button', { name: 'Add' }))
+  const menu = await view.findByRole('menu')
+  expect(
+    [...menu.querySelectorAll('[data-area-off]')].map((item) =>
+      item.getAttribute('data-area-off')
+    )
+  ).toEqual(['alerts'])
+})
+
+test('the held section shown keeps its tab while its area is switched off', () => {
+  writeConsoleAreas(SIMPLE)
+  const view = renderTabs('traces')
+  const pages = view.getByRole('navigation', { name: 'Logs pages' })
+  expect(pages.querySelector('[aria-current]')?.textContent).toContain('Traces')
+  expect(view.queryByRole('button', { name: 'Add' })).toBeNull()
+})
+
+test('Logs lists no Traces tab once traces are switched off', () => {
+  writeConsoleAreas(SIMPLE)
+  const view = renderTabs('logs')
+  const pages = view.getByRole('navigation', { name: 'Logs pages' })
+  expect(pages.textContent).not.toContain('Traces')
+  expect(view.getByRole('button', { name: 'Add' })).toBeTruthy()
 })

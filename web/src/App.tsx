@@ -448,6 +448,11 @@ const CloudSettingsPage = lazy(() =>
     default: m.CloudSettingsPage,
   }))
 )
+const ConsoleAreasPage = lazy(() =>
+  import('./pages/settings/ConsoleAreasPage').then((m) => ({
+    default: m.ConsoleAreasPage,
+  }))
+)
 const VersionPage = lazy(() =>
   import('./pages/settings/VersionPage').then((m) => ({
     default: m.VersionPage,
@@ -1140,6 +1145,10 @@ const FullAppRoutes = () => {
                           />
                           {/* Security */}
                           <Route path="version" element={<VersionPage />} />
+                          <Route
+                            path="console"
+                            element={<ConsoleAreasPage />}
+                          />
                           <Route path="security" element={<SecurityPage />} />
                           <Route
                             path="shield-proposals"
