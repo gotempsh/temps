@@ -257,6 +257,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **deps:** Patch security vulnerabilities reported by Dependabot ([#2772](https://github.com/gotempsh/temps/issues/2772))
 - **providers:** Never remove, forget or reuse a container or data volume that may not be a cluster's ([#2791](https://github.com/gotempsh/temps/issues/2791))
 - **git:** Encrypt the credentials of Git providers in the database ([#2775](https://github.com/gotempsh/temps/issues/2775))
+- **backup:** Delete WAL-G backups of databases on worker nodes ([#2784](https://github.com/gotempsh/temps/issues/2784))
 
 ### Miscellaneous
 
