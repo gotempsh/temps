@@ -23,6 +23,7 @@ import { bundledReleaseNotes } from '@/lib/whats-new/bundled'
 import {
   RELEASES_URL,
   isRunningRelease,
+  publishedVersion,
   pullRequestUrl,
   releaseUrl,
   unseenVersions,
@@ -109,7 +110,7 @@ function ChangeList({ entries }: { entries: readonly ChangeEntry[] }) {
                 target="_blank"
                 rel="noreferrer"
                 aria-label={`Pull request ${entry.pr} (opens in a new tab)`}
-                className="ml-2 whitespace-nowrap font-mono text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+                className="ml-2 whitespace-nowrap font-mono text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground"
               >
                 #{entry.pr}
               </a>
@@ -138,7 +139,7 @@ function AreaGroups({ entries }: { entries: readonly ChangeEntry[] }) {
               <Link
                 to={area.href}
                 aria-label={`Open ${area.linkLabel}`}
-                className="inline-flex shrink-0 items-center gap-1 text-sm text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+                className="inline-flex shrink-0 items-center gap-1 text-sm text-primary hover:text-primary/80"
               >
                 {area.linkLabel}
                 <ArrowRight aria-hidden="true" className="size-3.5" />
@@ -169,7 +170,7 @@ function ReleaseBody({ release }: { release: ReleaseNotes }) {
         if (!entries) return null
         return (
           <div key={kind} data-kind={kind} className="space-y-3">
-            <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+            <h3 className="text-xs font-semibold text-muted-foreground">
               {KIND_LABEL[kind].title}
             </h3>
             <AreaGroups entries={entries} />
@@ -210,7 +211,8 @@ function ReleaseSection({
     <section
       aria-labelledby={headingId}
       data-release={release.version}
-      className="space-y-4 border-t pt-6 first:border-t-0 first:pt-0"
+      // The page is as wide as the console; the notes keep a reading width.
+      className="max-w-4xl space-y-4 border-t pt-6 first:border-t-0 first:pt-0"
     >
       <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
         <div className="min-w-0 space-y-1">
@@ -233,7 +235,7 @@ function ReleaseSection({
           target="_blank"
           rel="noreferrer"
           aria-label={`Release page of v${release.version} (opens in a new tab)`}
-          className="inline-flex shrink-0 items-center gap-1 text-sm text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+          className="inline-flex shrink-0 items-center gap-1 text-sm text-primary hover:text-primary/80"
         >
           Release page
           <ExternalLink aria-hidden="true" className="size-3.5" />
@@ -258,6 +260,43 @@ function ReleaseSection({
         </details>
       )}
     </section>
+  )
+}
+
+/**
+ * Said above the notes when the build that is running is not one of the
+ * releases they cover. The changelog is written when a release is cut, so a
+ * nightly carries the notes of the release before it; what the nightly
+ * itself changed is on its own release page.
+ */
+function RunningBuildNote({
+  releases,
+  runningVersion,
+}: {
+  releases: readonly ReleaseNotes[]
+  runningVersion: string | undefined
+}) {
+  const version = publishedVersion(runningVersion)
+  if (
+    !version ||
+    releases.some((release) => isRunningRelease(release, runningVersion))
+  )
+    return null
+  return (
+    <p data-running-build="" className="text-sm text-muted-foreground">
+      This server runs <span className="font-mono">v{version}</span>, which is
+      newer than these notes.{' '}
+      <a
+        href={releaseUrl(version)}
+        target="_blank"
+        rel="noreferrer"
+        className="font-medium text-foreground underline underline-offset-4"
+      >
+        Its release page
+        <span className="sr-only"> (opens in a new tab)</span>
+      </a>{' '}
+      lists what it changed.
+    </p>
   )
 }
 
@@ -291,7 +330,7 @@ export function WhatsNew({
   }, [latest])
 
   return (
-    <PageContainer width="form" innerClassName="space-y-6 pb-6">
+    <PageContainer width="full" innerClassName="space-y-6 pb-6">
       <PageHeader
         title={PAGE_TITLE}
         actions={
@@ -320,6 +359,10 @@ export function WhatsNew({
         />
       ) : (
         <div className="space-y-6">
+          <RunningBuildNote
+            releases={releases}
+            runningVersion={runningVersion}
+          />
           {releases.map((release, index) => {
             const isNew = unseen.has(release.version)
             const isRunning = isRunningRelease(release, runningVersion)

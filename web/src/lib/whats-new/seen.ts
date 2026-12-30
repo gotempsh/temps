@@ -27,7 +27,14 @@ export const SEEN_VERSION_KEY = 'temps-whats-new-seen'
 
 const listeners = new Set<() => void>()
 
+/**
+ * The mark storage refused to keep (blocked, full): the notes were opened,
+ * so they are read for the rest of this visit.
+ */
+let unsaved: string | null = null
+
 export function readSeenVersion(): string | null {
+  if (unsaved !== null) return unsaved
   try {
     return localStorage.getItem(SEEN_VERSION_KEY)
   } catch {
@@ -41,9 +48,10 @@ export function markSeenVersion(version: string): void {
   if (!version || readSeenVersion() === version) return
   try {
     localStorage.setItem(SEEN_VERSION_KEY, version)
+    unsaved = null
   } catch {
-    // Without storage the mark returns on the next load; nothing to undo.
-    return
+    // Without storage the mark returns on the next load.
+    unsaved = version
   }
   for (const listener of listeners) listener()
 }

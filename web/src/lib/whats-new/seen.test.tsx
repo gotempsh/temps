@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { act, cleanup, render } from '@testing-library/react'
 import { installBrowserWindow } from '@/test/dom'
+import { refuseStorage } from '@/test/refuse-storage'
 import {
   SEEN_VERSION_KEY,
   hasUnseenNotes,
@@ -48,19 +49,18 @@ describe('markSeenVersion', () => {
   })
 
   test('reads as never seen, and does not throw, when storage is unavailable', () => {
-    const get = spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
-      throw new Error('storage disabled')
-    })
-    const set = spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
-      throw new Error('storage disabled')
-    })
+    const restore = refuseStorage({ reads: true })
     try {
       expect(readSeenVersion()).toBeNull()
       expect(() => markSeenVersion('0.3.0')).not.toThrow()
+      // The notes were opened: they are read for the rest of the visit.
+      expect(readSeenVersion()).toBe('0.3.0')
     } finally {
-      get.mockRestore()
-      set.mockRestore()
+      restore()
     }
+    // A write storage takes replaces the mark this visit kept in memory.
+    markSeenVersion('0.3.1')
+    expect(localStorage.getItem(SEEN_VERSION_KEY)).toBe('0.3.1')
   })
 })
 
@@ -120,4 +120,22 @@ describe('useSeenVersion', () => {
     })
     expect(view.getByRole('status').textContent).toBe('0.4.0')
   })
+})
+
+test('opening the notes clears the mark for the visit even when storage refuses the write', () => {
+  localStorage.setItem(SEEN_VERSION_KEY, '0.2.0')
+  const restore = refuseStorage()
+  try {
+    expect(hasUnseenNotes('0.3.0', readSeenVersion())).toBe(true)
+    markSeenVersion('0.3.0')
+    expect(hasUnseenNotes('0.3.0', readSeenVersion())).toBe(false)
+    // Storage still holds the older mark: it returns on the next load.
+    expect(localStorage.getItem(SEEN_VERSION_KEY)).toBe('0.2.0')
+  } finally {
+    restore()
+  }
+  // The next write that storage takes is the one that counts again.
+  markSeenVersion('0.4.0')
+  expect(localStorage.getItem(SEEN_VERSION_KEY)).toBe('0.4.0')
+  expect(readSeenVersion()).toBe('0.4.0')
 })

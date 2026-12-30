@@ -174,9 +174,24 @@ test('marks nothing new once the newest was read, and says which release runs', 
   ).toBeNull()
 })
 
-test('names no release as running for a nightly build', () => {
+test('names no release as running for a nightly build, and says where its own changes are', () => {
   const view = mount(RELEASES, 'v0.3.0-nightly.20260305.abc1234')
   expect(view.queryByText('Running')).toBeNull()
+  const note = view.container.querySelector('[data-running-build]')
+  expect(note?.textContent).toContain(
+    'This server runs v0.3.0-nightly.20260305.abc1234, which is newer than these notes.'
+  )
+  expect(note?.querySelector('a')?.getAttribute('href')).toBe(
+    'https://github.com/gotempsh/temps/releases/tag/v0.3.0-nightly.20260305.abc1234'
+  )
+})
+
+test('says nothing more when the running build is one of the releases, or is not a published one', () => {
+  for (const running of ['v0.3.0', '0.2.0', 'dev', '', undefined]) {
+    const view = mount(RELEASES, running)
+    expect(view.container.querySelector('[data-running-build]')).toBeNull()
+    cleanup()
+  }
 })
 
 test('links to every release and to the page of each one', () => {

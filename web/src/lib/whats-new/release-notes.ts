@@ -29,6 +29,20 @@ export function isRunningRelease(
 }
 
 /**
+ * `runningVersion` as the version of a published build (`0.3.0`,
+ * `0.3.0-nightly.20260101.abc1234`), or nothing for a build with no release
+ * page: a local one, or one whose version is not a version.
+ */
+export function publishedVersion(
+  runningVersion: string | undefined
+): string | undefined {
+  const version = runningVersion?.trim().replace(/^v/, '')
+  return version && /^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$/.test(version)
+    ? version
+    : undefined
+}
+
+/**
  * The releases the reader has not opened yet: those above the one they last
  * saw. Someone with no reading mark has none: a new installation is not
  * news. One whose last-seen release is no longer bundled is shown the newest

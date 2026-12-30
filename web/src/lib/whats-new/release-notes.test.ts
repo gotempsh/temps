@@ -5,6 +5,7 @@ import { describe, expect, test } from 'bun:test'
 import {
   RELEASES_URL,
   isRunningRelease,
+  publishedVersion,
   pullRequestUrl,
   releaseUrl,
   unseenVersions,
@@ -64,5 +65,20 @@ describe('unseenVersions', () => {
   test('is nothing when the build has no notes', () => {
     expect([...unseenVersions([], null)]).toEqual([])
     expect([...unseenVersions([], '0.3.0')]).toEqual([])
+  })
+})
+
+describe('publishedVersion', () => {
+  test('reads the version of a release or a nightly, with or without the v', () => {
+    expect(publishedVersion('v0.3.0')).toBe('0.3.0')
+    expect(publishedVersion(' 0.3.0-beta.4 ')).toBe('0.3.0-beta.4')
+    expect(publishedVersion('v0.3.0-nightly.20260101.abc1234')).toBe(
+      '0.3.0-nightly.20260101.abc1234'
+    )
+  })
+
+  test('is nothing for a build with no release page', () => {
+    for (const version of [undefined, '', 'dev', 'main', 'v0.3', '0.3.0/../x'])
+      expect(publishedVersion(version)).toBeUndefined()
   })
 })
