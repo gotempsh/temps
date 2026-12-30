@@ -12,6 +12,7 @@ use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement, T
 use serde::{Deserialize, Serialize};
 
 use super::error_crud_service::validate_group_status;
+use super::group_environments::seen_in_sql;
 use super::types::ErrorTrackingError;
 
 pub mod activity;
@@ -101,7 +102,7 @@ impl BulkGroupAction {
 pub struct BulkGroupFilter {
     /// Only groups currently in this status.
     pub status: Option<String>,
-    /// Only groups first seen in this environment.
+    /// Only groups seen in this environment, first or later.
     pub environment_id: Option<i32>,
     /// With `end_date`: only groups with at least one event in the window.
     pub start_date: Option<DateTime<Utc>>,
@@ -466,9 +467,12 @@ fn filter_sql(
         values.push(status.to_owned().into());
         conditions.push(format!("g.status = ${}", values.len()));
     }
-    if let Some(environment_id) = filter.environment_id {
+    let environment = filter.environment_id.map(|environment_id| {
         values.push(environment_id.into());
-        conditions.push(format!("g.environment_id = ${}", values.len()));
+        values.len()
+    });
+    if let Some(environment) = environment {
+        conditions.push(seen_in_sql("g.id", environment));
     }
     match (filter.start_date, filter.end_date) {
         (Some(start), Some(end)) => {
@@ -481,9 +485,8 @@ fn filter_sql(
             let start_index = values.len();
             values.push(end.into());
             let end_index = values.len();
-            let environment = filter
-                .environment_id
-                .map(|_| " AND e.environment_id = g.environment_id".to_string())
+            let environment = environment
+                .map(|environment| format!(" AND e.environment_id = ${environment}"))
                 .unwrap_or_default();
             // Always time-bounded: error_events is a hypertable.
             conditions.push(format!(

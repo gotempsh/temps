@@ -12867,7 +12867,7 @@
             ]
           },
           "environment_id": {
-            "description": "Only groups first seen in this environment.",
+            "description": "Only groups with at least one event in this environment.",
             "format": "int32",
             "type": [
               "integer",

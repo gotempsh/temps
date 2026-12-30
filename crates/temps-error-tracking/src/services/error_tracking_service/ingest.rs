@@ -17,7 +17,7 @@ use futures::StreamExt;
 use temps_entities::{error_alert_rules, error_groups};
 
 use super::ErrorTrackingService;
-use crate::services::error_alert_service::LaterInBatch;
+use crate::services::error_alert_service::{EvaluatedEvent, LaterInBatch};
 use crate::services::error_ingestion_service::{
     keyed_hex, BatchFailure, IngestedError, PreparedEvent,
 };
@@ -31,6 +31,7 @@ const PREPARE_CONCURRENCY: usize = 8;
 /// stored (storing consumes the event).
 pub(super) struct EventFacts {
     project_id: i32,
+    environment_id: Option<i32>,
     has_user_context: bool,
     /// The event carries a visitor, which `new_user` rules count.
     has_visitor: bool,
@@ -51,25 +52,49 @@ pub(super) struct FinishMemo {
     spent: HashSet<(i32, i32)>,
 }
 
+/// The events of an event's group stored after it in the batch.
+#[derive(Clone, Default)]
+pub(super) struct Later {
+    /// In every environment.
+    all: LaterInBatch,
+    /// In the event's own environment, for the rules limited to it.
+    in_environment: LaterInBatch,
+}
+
 /// For each event, the events of its group stored after it in the batch.
 fn later_in_batch<'a>(
     stored: impl DoubleEndedIterator<Item = (&'a EventFacts, Option<&'a IngestedError>)>,
-) -> Vec<LaterInBatch> {
+) -> Vec<Later> {
     let mut seen: HashMap<i32, LaterInBatch> = HashMap::new();
-    let mut later: Vec<LaterInBatch> = stored
+    let mut seen_in_environment: HashMap<(i32, i32), LaterInBatch> = HashMap::new();
+    let mut later: Vec<Later> = stored
         .rev()
         .map(|(facts, outcome)| {
             let Some(outcome) = outcome.filter(|outcome| outcome.inserted) else {
-                return LaterInBatch::default();
+                return Later::default();
             };
-            let after = seen.entry(outcome.group_id).or_default();
-            let this = after.clone();
-            after.events += 1;
-            if facts.has_visitor {
-                after.visitor_events += 1;
-                after.visitor_event_ids.extend(outcome.event_id);
+            let count = |after: &mut LaterInBatch| {
+                let this = after.clone();
+                after.events += 1;
+                if facts.has_visitor {
+                    after.visitor_events += 1;
+                    after.visitor_event_ids.extend(outcome.event_id);
+                }
+                this
+            };
+            Later {
+                all: count(seen.entry(outcome.group_id).or_default()),
+                in_environment: facts
+                    .environment_id
+                    .map(|environment_id| {
+                        count(
+                            seen_in_environment
+                                .entry((outcome.group_id, environment_id))
+                                .or_default(),
+                        )
+                    })
+                    .unwrap_or_default(),
             }
-            this
         })
         .collect();
     later.reverse();
@@ -167,6 +192,7 @@ impl ErrorTrackingService {
             .unwrap_or_else(|| self.ingestion.generate_fingerprint_versions(&error_data));
         let facts = EventFacts {
             project_id: error_data.project_id,
+            environment_id: error_data.environment_id,
             has_user_context: error_data.user_id.is_some()
                 || error_data.user_email.is_some()
                 || error_data.visitor_id.is_some(),
@@ -187,7 +213,7 @@ impl ErrorTrackingService {
         &self,
         facts: &EventFacts,
         outcome: IngestedError,
-        later: LaterInBatch,
+        later: Later,
         memo: &mut FinishMemo,
     ) -> ErrorIngestReceipt {
         let project_id = facts.project_id;
@@ -241,6 +267,14 @@ impl ErrorTrackingService {
             return stored;
         };
         let is_new_group = outcome.created;
+        let event = EvaluatedEvent {
+            has_user_context: facts.has_user_context,
+            level: facts.level.as_deref(),
+            environment_id: facts.environment_id,
+            reached_environment: outcome.reached_environment,
+            later: later.all,
+            later_in_environment: later.in_environment,
+        };
         let is_regression =
             reopened && (pre_ingestion_status == "resolved" || pre_ingestion_status == "ignored");
         tracing::debug!(
@@ -286,24 +320,11 @@ impl ErrorTrackingService {
         }
         let notifications = if is_new_group {
             self.alerts
-                .evaluate_new_group_with_rules(
-                    &rules,
-                    &group,
-                    facts.has_user_context,
-                    facts.level.as_deref(),
-                    later,
-                )
+                .evaluate_new_group_with_rules(&rules, &group, &event)
                 .await
         } else {
             self.alerts
-                .evaluate_event_added_with_rules(
-                    &rules,
-                    &group,
-                    facts.has_user_context,
-                    &pre_ingestion_status,
-                    facts.level.as_deref(),
-                    later,
-                )
+                .evaluate_event_added_with_rules(&rules, &group, &pre_ingestion_status, &event)
                 .await
         };
         for notification in &notifications {

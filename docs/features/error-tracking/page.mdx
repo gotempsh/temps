@@ -863,6 +863,8 @@ await fetch('https://your-temps-instance.com/api/projects/42/error-saved-searche
 
 One request resolves, reopens or ignores up to 1,000 groups. Select them by ID, or by the same filters the list uses — status, environment, event window and a text search over the title, error type and message. A request carries either IDs or filters, never both.
 
+An error is one group in every environment it happens in. Filtering by an environment, in the list or in a bulk request, returns each group with at least one event there, even when it was first seen somewhere else. An alert rule limited to an environment looks at the environment of the event: its `new_issue` trigger fires once, when the group first reaches that environment.
+
 <CodeGroup title="Bulk Triage">
 ```bash {{ title: 'CLI' }}
 # Resolve three groups

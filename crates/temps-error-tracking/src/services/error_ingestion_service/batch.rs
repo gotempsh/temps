@@ -24,6 +24,8 @@
 //! - **Counting.** An open (`unresolved`) group is counted once for all its
 //!   events: an event never changes its status. A resolved or ignored group
 //!   is counted event by event, in order, because one event can reopen it.
+//! - **Environments.** One statement records the environments the batch's
+//!   groups were seen in and says which are new.
 //!
 //! Anything the batch cannot place (a group deleted between its lookup and
 //! its lock) is stored alone after the batch commits.
@@ -39,6 +41,7 @@ use super::{
     error_event_model, is_transaction_abort, receive_time, sdk_event_id, ErrorIngestionService,
     IngestedError,
 };
+use crate::services::group_environments;
 use crate::services::group_workflow::count_event::count_event_in_group;
 use crate::services::types::{CreateErrorEventData, ErrorTrackingError};
 
@@ -267,6 +270,7 @@ impl ErrorIngestionService {
                     current_status: String::new(),
                     inserted: false,
                     event_id: None,
+                    reached_environment: false,
                     owner: None,
                 }),
                 // The first occurrence failed: this one is tried alone.
@@ -489,6 +493,15 @@ impl ErrorIngestionService {
             .await?;
         }
 
+        // The first event, in order, of each new (group, environment) pair is
+        // the one that reached the environment.
+        let mut reached = group_environments::record(
+            &tx,
+            rows.iter()
+                .map(|(index, group_id, at)| (*group_id, events[*index].data.environment_id, *at)),
+        )
+        .await?;
+
         // Counting: open groups once, the others event by event.
         let mut open: HashMap<i32, (i32, DateTime<Utc>, DateTime<Utc>)> = HashMap::new();
         let mut status_now: HashMap<i32, String> = locked
@@ -497,6 +510,10 @@ impl ErrorIngestionService {
             .collect();
         for ((index, group_id, at), event_id) in rows.iter().zip(&event_ids) {
             let status = status_now.get(group_id).cloned().unwrap_or_default();
+            let reached_environment = events[*index]
+                .data
+                .environment_id
+                .is_some_and(|environment_id| reached.remove(&(*group_id, environment_id)));
             if status == "unresolved" {
                 let entry = open.entry(*group_id).or_insert((0, *at, *at));
                 entry.0 += 1;
@@ -504,7 +521,13 @@ impl ErrorIngestionService {
                 entry.2 = entry.2.max(*at);
                 placed.push((
                     *index,
-                    Placed::Done(Ok(stored_in(*group_id, *event_id, &status, &status))),
+                    Placed::Done(Ok(stored_in(
+                        *group_id,
+                        *event_id,
+                        &status,
+                        &status,
+                        reached_environment,
+                    ))),
                 ));
             } else {
                 let after =
@@ -512,7 +535,13 @@ impl ErrorIngestionService {
                         .await?;
                 placed.push((
                     *index,
-                    Placed::Done(Ok(stored_in(*group_id, *event_id, &status, &after))),
+                    Placed::Done(Ok(stored_in(
+                        *group_id,
+                        *event_id,
+                        &status,
+                        &after,
+                        reached_environment,
+                    ))),
                 ));
                 status_now.insert(*group_id, after);
             }
@@ -759,6 +788,7 @@ fn stored_in(
     event_id: i64,
     previous_status: &str,
     current_status: &str,
+    reached_environment: bool,
 ) -> IngestedError {
     IngestedError {
         group_id,
@@ -767,6 +797,7 @@ fn stored_in(
         current_status: current_status.to_string(),
         inserted: true,
         event_id: Some(event_id),
+        reached_environment,
         owner: None,
     }
 }
@@ -787,6 +818,7 @@ fn duplicate_of(
         current_status: String::new(),
         inserted: false,
         event_id: None,
+        reached_environment: false,
         owner: None,
     })
 }

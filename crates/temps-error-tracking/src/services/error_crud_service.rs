@@ -272,7 +272,7 @@ impl ErrorCRUDService {
         }
 
         if let Some(env_id) = environment_id {
-            query = query.filter(error_groups::Column::EnvironmentId.eq(env_id));
+            query = query.filter(super::group_environments::seen_in(env_id));
         }
 
         if let Some(assignee) = refine.assignee {

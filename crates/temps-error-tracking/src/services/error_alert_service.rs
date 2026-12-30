@@ -13,6 +13,7 @@ use temps_entities::{
 };
 use tracing::{error, info, warn};
 
+use super::group_environments;
 use super::types::ErrorTrackingError;
 
 /// Error alert rules one project may hold (#1210). Rules are evaluated for
@@ -29,7 +30,8 @@ pub const BULK_STATUS_CHANGE_NOTIFICATION_LIMIT: usize = 50;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum AlertTriggerType {
-    /// First event in a new error group
+    /// First event in a new error group or, for a rule limited to an
+    /// environment, the group's first event in that environment
     NewIssue,
     /// Resolved/ignored issue gets a new event
     Regression,
@@ -481,6 +483,33 @@ impl LaterInBatch {
     }
 }
 
+/// The event rules are evaluated for.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct EvaluatedEvent<'a> {
+    pub has_user_context: bool,
+    pub level: Option<&'a str>,
+    /// Where the event happened. A rule with an environment filter is judged
+    /// on this, not on where the group was first seen.
+    pub environment_id: Option<i32>,
+    /// This is the group's first event in `environment_id`.
+    pub reached_environment: bool,
+    pub later: LaterInBatch,
+    /// The later events of the batch in the same environment.
+    pub later_in_environment: LaterInBatch,
+}
+
+impl EvaluatedEvent<'_> {
+    /// The later events a rule must not count: a rule with an environment
+    /// filter counts only that environment, which is this event's.
+    fn later_for(&self, rule: &error_alert_rules::Model) -> &LaterInBatch {
+        if rule.environment_filter.is_some() {
+            &self.later_in_environment
+        } else {
+            &self.later
+        }
+    }
+}
+
 /// Result of alert evaluation — carries rich context for notification rendering
 #[derive(Debug, Clone)]
 pub struct AlertNotification {
@@ -605,6 +634,27 @@ struct AlertRuleFireRow {
     project_slug: String,
 }
 
+/// The environment an alert names: the rule's, or where the group was first
+/// seen for a rule that covers every environment.
+fn alert_environment(rule: &error_alert_rules::Model, group: &error_groups::Model) -> Option<i32> {
+    rule.environment_filter.or(group.environment_id)
+}
+
+/// The group's events a rule counts: those of its environment, or all.
+fn rule_events(
+    rule: &error_alert_rules::Model,
+    group: &error_groups::Model,
+) -> sea_orm::Select<error_events::Entity> {
+    let events =
+        error_events::Entity::find().filter(error_events::Column::ErrorGroupId.eq(group.id));
+    match rule.environment_filter {
+        Some(environment_id) => {
+            events.filter(error_events::Column::EnvironmentId.eq(environment_id))
+        }
+        None => events,
+    }
+}
+
 pub struct ErrorAlertService {
     db: Arc<DatabaseConnection>,
 }
@@ -628,9 +678,13 @@ impl ErrorAlertService {
         self.evaluate_new_group_with_rules(
             &rules,
             group,
-            has_user_context,
-            event_level,
-            LaterInBatch::default(),
+            &EvaluatedEvent {
+                has_user_context,
+                level: event_level,
+                environment_id: group.environment_id,
+                reached_environment: true,
+                ..Default::default()
+            },
         )
         .await
     }
@@ -658,14 +712,12 @@ impl ErrorAlertService {
         &self,
         rules: &[error_alert_rules::Model],
         group: &error_groups::Model,
-        has_user_context: bool,
-        event_level: Option<&str>,
-        later: LaterInBatch,
+        event: &EvaluatedEvent<'_>,
     ) -> Vec<AlertNotification> {
-        let group = &later.group_as_of(group);
+        let group = &event.later.group_as_of(group);
         let mut notifications = Vec::new();
         for rule in rules {
-            if !self.matches_filters(rule, group, event_level) {
+            if !self.matches_event(rule, group, event) {
                 continue;
             }
 
@@ -676,7 +728,7 @@ impl ErrorAlertService {
 
             let should_fire = match trigger_type {
                 AlertTriggerType::NewIssue => true,
-                AlertTriggerType::NewUser if has_user_context => true,
+                AlertTriggerType::NewUser if event.has_user_context => true,
                 _ => false,
             };
 
@@ -695,7 +747,9 @@ impl ErrorAlertService {
     /// new_issue rules with a minimum event count, which cannot fire when
     /// the group is created (it has one event then): they fire once per
     /// group, at the first event that finds the group at or past the count
-    /// (and passing the rule's other filters).
+    /// (and passing the rule's other filters). A new_issue rule with an
+    /// environment filter and no minimum count fires at the group's first
+    /// event in that environment.
     /// Uses pre_ingestion_status for regression detection (the status before the new event was added).
     pub async fn evaluate_event_added_with_status(
         &self,
@@ -710,10 +764,13 @@ impl ErrorAlertService {
         self.evaluate_event_added_with_rules(
             &rules,
             group,
-            has_user_context,
             pre_ingestion_status,
-            event_level,
-            LaterInBatch::default(),
+            &EvaluatedEvent {
+                has_user_context,
+                level: event_level,
+                environment_id: group.environment_id,
+                ..Default::default()
+            },
         )
         .await
     }
@@ -724,15 +781,13 @@ impl ErrorAlertService {
         &self,
         rules: &[error_alert_rules::Model],
         group: &error_groups::Model,
-        has_user_context: bool,
         pre_ingestion_status: &str,
-        event_level: Option<&str>,
-        later: LaterInBatch,
+        event: &EvaluatedEvent<'_>,
     ) -> Vec<AlertNotification> {
-        let group = &later.group_as_of(group);
+        let group = &event.later.group_as_of(group);
         let mut notifications = Vec::new();
         for rule in rules {
-            if !self.matches_filters(rule, group, event_level) {
+            if !self.matches_event(rule, group, event) {
                 continue;
             }
 
@@ -742,22 +797,29 @@ impl ErrorAlertService {
             };
 
             let should_fire = match &trigger_type {
-                // `matches_filters` already checked the count.
+                // `matches_event` already checked the count.
                 AlertTriggerType::NewIssue if rule.min_event_count.is_some() => {
                     !self.has_fired_for_group(rule.id, group.id).await
+                        && !self.arrival_predates_recording(rule, group).await
+                }
+                AlertTriggerType::NewIssue => {
+                    rule.environment_filter.is_some() && event.reached_environment
                 }
                 AlertTriggerType::Regression => {
                     // Use the pre-ingestion status to detect regression correctly
                     pre_ingestion_status == "resolved" || pre_ingestion_status == "ignored"
                 }
                 AlertTriggerType::Frequency => {
-                    self.check_frequency_trigger(rule, group, &later).await
+                    self.check_frequency_trigger(rule, group, event.later_for(rule))
+                        .await
                 }
-                AlertTriggerType::NewUser if has_user_context => {
-                    self.check_new_user_trigger(group, &later).await
+                AlertTriggerType::NewUser if event.has_user_context => {
+                    self.check_new_user_trigger(rule, group, event.later_for(rule))
+                        .await
                 }
                 AlertTriggerType::UserCount => {
-                    self.check_user_count_trigger(rule, group, &later).await
+                    self.check_user_count_trigger(rule, group, event.later_for(rule))
+                        .await
                 }
                 _ => false,
             };
@@ -792,8 +854,11 @@ impl ErrorAlertService {
             }
         };
 
+        let seen = self
+            .rule_environments_seen(&rules, std::slice::from_ref(group))
+            .await;
         for rule in &rules {
-            if !self.matches_filters(rule, group, None) {
+            if !self.matches_status_change(rule, group, &seen) {
                 continue;
             }
 
@@ -852,6 +917,7 @@ impl ErrorAlertService {
         let mut notifications = Vec::new();
         let mut budget = BULK_STATUS_CHANGE_NOTIFICATION_LIMIT;
         let mut suppressed = 0_usize;
+        let seen = self.rule_environments_seen(&rules, groups).await;
         for rule in &rules {
             if AlertTriggerType::from_str(&rule.trigger_type)
                 != Some(AlertTriggerType::StatusChange)
@@ -869,7 +935,7 @@ impl ErrorAlertService {
             }
             let candidates: Vec<&error_groups::Model> = groups
                 .iter()
-                .filter(|group| self.matches_filters(rule, group, None))
+                .filter(|group| self.matches_status_change(rule, group, &seen))
                 .collect();
             if candidates.is_empty() {
                 continue;
@@ -903,7 +969,7 @@ impl ErrorAlertService {
                     group_title: group.title.clone(),
                     group_id: group.id,
                     project_id: group.project_id,
-                    environment_id: group.environment_id,
+                    environment_id: alert_environment(rule, group),
                     priority: rule.notification_priority.clone(),
                     message: format!("Error group status changed to '{new_status}'."),
                     project_name: None,
@@ -1524,11 +1590,97 @@ impl ErrorAlertService {
         Ok(rules)
     }
 
+    /// The rule's filters against an event and its group.
+    fn matches_event(
+        &self,
+        rule: &error_alert_rules::Model,
+        group: &error_groups::Model,
+        event: &EvaluatedEvent<'_>,
+    ) -> bool {
+        self.matches_filters(rule, group, event.level, |environment_id| {
+            event.environment_id == Some(environment_id)
+        })
+    }
+
+    /// The rule's filters against a group whose status changed. No event has
+    /// an environment here: the group counts for each one in `seen`.
+    fn matches_status_change(
+        &self,
+        rule: &error_alert_rules::Model,
+        group: &error_groups::Model,
+        seen: &std::collections::HashSet<(i32, i32)>,
+    ) -> bool {
+        self.matches_filters(rule, group, None, |environment_id| {
+            group.environment_id == Some(environment_id)
+                || seen.contains(&(group.id, environment_id))
+        })
+    }
+
+    /// Which groups were seen in the environments the rules filter on, in
+    /// one query, or none when no rule has such a filter. After a failed
+    /// read (logged) only each group's first environment is known.
+    async fn rule_environments_seen(
+        &self,
+        rules: &[error_alert_rules::Model],
+        groups: &[error_groups::Model],
+    ) -> std::collections::HashSet<(i32, i32)> {
+        let environments: Vec<i32> = rules
+            .iter()
+            .filter(|rule| rule.trigger_type == AlertTriggerType::StatusChange.as_str())
+            .filter_map(|rule| rule.environment_filter)
+            .collect();
+        if environments.is_empty() {
+            return Default::default();
+        }
+        let group_ids = groups.iter().map(|group| group.id).collect();
+        match group_environments::seen_pairs(self.db.as_ref(), group_ids, environments).await {
+            Ok(seen) => seen,
+            Err(e) => {
+                error!(
+                    "Failed to read the environments of {} error groups for status_change rules: {}",
+                    groups.len(),
+                    e
+                );
+                Default::default()
+            }
+        }
+    }
+
+    /// Whether the group reached the rule's environment before Temps
+    /// recorded environments. The rule was never evaluated for it there, and
+    /// its next event must not announce it as new. A failed read counts as
+    /// yes, so a database error never sends an alert.
+    async fn arrival_predates_recording(
+        &self,
+        rule: &error_alert_rules::Model,
+        group: &error_groups::Model,
+    ) -> bool {
+        let Some(environment_id) = rule
+            .environment_filter
+            .filter(|environment_id| group.environment_id != Some(*environment_id))
+        else {
+            return false;
+        };
+        match group_environments::known_before_recording(self.db.as_ref(), group.id, environment_id)
+            .await
+        {
+            Ok(known) => known,
+            Err(e) => {
+                error!(
+                    "Failed to read whether error group {} was known in environment {}: {}",
+                    group.id, environment_id, e
+                );
+                true
+            }
+        }
+    }
+
     fn matches_filters(
         &self,
         rule: &error_alert_rules::Model,
         group: &error_groups::Model,
         event_level: Option<&str>,
+        in_environment: impl Fn(i32) -> bool,
     ) -> bool {
         if rule
             .min_event_count
@@ -1541,7 +1693,7 @@ impl ErrorAlertService {
         }
         // Check environment filter
         if let Some(env_filter) = rule.environment_filter {
-            if group.environment_id != Some(env_filter) {
+            if !in_environment(env_filter) {
                 return false;
             }
         }
@@ -1652,7 +1804,7 @@ impl ErrorAlertService {
             group_title: group.title.clone(),
             group_id: group.id,
             project_id: group.project_id,
-            environment_id: group.environment_id,
+            environment_id: alert_environment(rule, group),
             priority: rule.notification_priority.clone(),
             message,
             // These get populated by enrich_notifications in ErrorTrackingService
@@ -1675,6 +1827,13 @@ impl ErrorAlertService {
         trigger_type: &AlertTriggerType,
     ) -> String {
         match trigger_type {
+            AlertTriggerType::NewIssue
+                if rule
+                    .environment_filter
+                    .is_some_and(|environment_id| group.environment_id != Some(environment_id)) =>
+            {
+                "An error first seen elsewhere has reached this environment.".to_string()
+            }
             AlertTriggerType::NewIssue => "A new error has been detected.".to_string(),
             AlertTriggerType::Regression => {
                 "A previously resolved error has reappeared.".to_string()
@@ -1763,8 +1922,7 @@ impl ErrorAlertService {
             return false;
         };
 
-        let count = error_events::Entity::find()
-            .filter(error_events::Column::ErrorGroupId.eq(group.id))
+        let count = rule_events(rule, group)
             .filter(error_events::Column::CreatedAt.gte(window_start))
             .count(self.db.as_ref())
             .await
@@ -1775,13 +1933,13 @@ impl ErrorAlertService {
 
     async fn check_new_user_trigger(
         &self,
+        rule: &error_alert_rules::Model,
         group: &error_groups::Model,
         later: &LaterInBatch,
     ) -> bool {
         // Check if this is the first event with user context in this group
         // by counting events that have visitor_id set
-        let user_event_count = error_events::Entity::find()
-            .filter(error_events::Column::ErrorGroupId.eq(group.id))
+        let user_event_count = rule_events(rule, group)
             .filter(error_events::Column::VisitorId.is_not_null())
             .count(self.db.as_ref())
             .await
@@ -1814,8 +1972,13 @@ impl ErrorAlertService {
             sea_orm::FromQueryResult::find_by_statement(sea_orm::Statement::from_sql_and_values(
                 sea_orm::DatabaseBackend::Postgres,
                 "SELECT COUNT(DISTINCT visitor_id) as count FROM error_events \
-                 WHERE error_group_id = $1 AND visitor_id IS NOT NULL AND id <> ALL($2::bigint[])",
-                vec![group.id.into(), later.visitor_event_ids.clone().into()],
+                 WHERE error_group_id = $1 AND visitor_id IS NOT NULL AND id <> ALL($2::bigint[]) \
+                   AND ($3::int IS NULL OR environment_id = $3)",
+                vec![
+                    group.id.into(),
+                    later.visitor_event_ids.clone().into(),
+                    rule.environment_filter.into(),
+                ],
             ))
             .one(self.db.as_ref())
             .await

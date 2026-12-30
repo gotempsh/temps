@@ -112,7 +112,7 @@ impl From<BulkErrorGroupAction> for BulkGroupAction {
 pub struct BulkErrorGroupFilter {
     /// Only groups currently in this status.
     pub status: Option<String>,
-    /// Only groups first seen in this environment.
+    /// Only groups with at least one event in this environment.
     pub environment_id: Option<i32>,
     /// With `end_date`: only groups with at least one event in the window.
     pub start_date: Option<DateTime>,
