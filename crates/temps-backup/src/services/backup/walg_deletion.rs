@@ -628,12 +628,15 @@ fn helper_unavailable(
     }
 }
 
-/// The helper could not be removed after the deletion ended with `result`. The
-/// container runtime's messages are logged and never sent to clients.
+/// The error of a deletion that ended with `result` and left its helper behind.
+/// The container runtime's messages are logged and never sent to clients.
+///
+/// A deletion that failed before it removed anything keeps its own error, which
+/// says so; the helper ends and removes itself later.
 fn helper_not_removed(
     backup_id: &str,
     helper: &str,
-    result: &Result<(), BackupError>,
+    result: Result<(), BackupError>,
     error: &bollard::errors::Error,
 ) -> BackupError {
     error!(
@@ -649,8 +652,8 @@ fn helper_not_removed(
             deleted_objects,
             reason,
             ..
-        }) => (*deleted_objects, reason.clone()),
-        Err(error) => (0, error.client_message()),
+        }) => (deleted_objects, reason),
+        Err(error) => return error,
     };
     BackupError::PartialDeletion {
         backup_id: backup_id.to_string(),
@@ -944,7 +947,7 @@ impl BackupService {
                     ..
                 }
             ) {
-                return Err(helper_not_removed(backup_id, &helper, &result, &error));
+                return Err(helper_not_removed(backup_id, &helper, result, &error));
             }
         }
         helper_owner.armed = false;
@@ -1437,15 +1440,12 @@ mod tests {
             deleted_objects,
             reason: "archive cleanup failed".to_string(),
         };
-        let unavailable =
-            helper_unavailable("backup-7", "it could not be started", "host-9 is down");
         for (result, count, says) in [
             (Ok(()), 1, "the backup itself is gone"),
             (Err(partial(1)), 1, "archive cleanup failed"),
             (Err(partial(0)), 0, "archive cleanup failed"),
-            (Err(unavailable), 0, "it could not be started"),
         ] {
-            let error = helper_not_removed("backup-7", helper, &result, &runtime());
+            let error = helper_not_removed("backup-7", helper, result, &runtime());
             assert!(
                 matches!(&error, BackupError::PartialDeletion { deleted_objects, .. }
                     if *deleted_objects == count),
@@ -1453,10 +1453,20 @@ mod tests {
             );
             let message = error.to_string();
             assert!(message.contains(says), "{message}");
-            for hidden in [helper, "private.sock", "host-9"] {
+            for hidden in [helper, "private.sock"] {
                 assert!(!message.contains(hidden), "{message}");
             }
         }
+
+        // Nothing was deleted: the error says that the backup is kept, and the
+        // caller, who knows whether it was gone before, may have to correct it.
+        let unavailable =
+            helper_unavailable("backup-7", "it could not be started", "host-9 is down");
+        let error = helper_not_removed("backup-7", helper, Err(unavailable), &runtime());
+        assert!(
+            matches!(error, BackupError::BackupCleanupUnavailable { .. }),
+            "{error:?}"
+        );
     }
 
     #[test]

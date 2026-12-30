@@ -257,7 +257,37 @@ impl BackupError {
                  deletes this backup with a temporary container, which needs Docker \
                  there. The backup is kept, and the server log has the details"
             ),
-            other => other.to_string(),
+            // Named one by one, so a new error needs a decision here.
+            BackupError::Database(..)
+            | BackupError::S3(..)
+            | BackupError::S3Unreachable { .. }
+            | BackupError::InvalidS3Endpoint { .. }
+            | BackupError::Schedule(..)
+            | BackupError::Io(..)
+            | BackupError::NotFound { .. }
+            | BackupError::Configuration(..)
+            | BackupError::ExternalService(..)
+            | BackupError::Validation(..)
+            | BackupError::Serialization(..)
+            | BackupError::Internal { .. }
+            | BackupError::Unsupported(..)
+            | BackupError::NotificationError(..)
+            | BackupError::ClusterBackupUnsupported { .. }
+            | BackupError::AlreadyInFlight { .. }
+            | BackupError::ScheduleRunAlreadyInFlight { .. }
+            | BackupError::BackupNotTerminal { .. }
+            | BackupError::BackupHasRestoreHistory { .. }
+            | BackupError::PartialDeletion { .. }
+            | BackupError::CleanupPreviewStale { .. }
+            | BackupError::ScheduleTargetsChanged { .. }
+            | BackupError::DefaultSourceConflict { .. }
+            | BackupError::TemporarilyUnavailable { .. }
+            | BackupError::ServiceClusterDnsUnavailable { .. }
+            | BackupError::ServiceOperationRefused { .. }
+            | BackupError::BackupStorageUnreadable { .. }
+            | BackupError::ScheduleHasNoTargets { .. }
+            | BackupError::Forbidden { .. }
+            | BackupError::Authorization { .. } => self.to_string(),
         }
     }
 
