@@ -15,7 +15,8 @@ import type { EmailResponse } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
 import { promptText, promptConfirm } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, info, warning, keyValue, formatDate, cancelled } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, failure, info, warning, keyValue, formatDate, cancelled } from '../../ui/output.js'
+import { EXIT_OUTCOME_UNKNOWN, markFailed } from '../../utils/exit-status.js'
 import { fieldFlags } from '../../lib/endpoint.js'
 import { contentTypeOf, openFile } from '../../lib/files.js'
 import type { EmailAttachmentBody, SendEmailRequestBody } from '../../api/types.gen.js'
@@ -291,15 +292,25 @@ async function sendEmailAction(options: SendOptions): Promise<void> {
     throw new Error('The email is too large: its texts and files take up to 10 MB together, files counted a third larger than they are. Send large files as links')
   }
 
-  await withSpinner('Sending email...', async () => {
-    const { error } = await sendEmail({ client, body: email })
-    if (error) {
+  const result = await withSpinner('Sending email...', async () => {
+    const { data, error } = await sendEmail({ client, body: email })
+    if (error || !data) {
       throw new Error(getErrorMessage(error))
     }
+    return data
   })
 
-  success('Email sent successfully')
-  info(`Recipient: ${to}`)
+  // The API answers 201 for every email it recorded, delivered or not.
+  const details = `temps emails show --id ${result.id}`
+  if (result.status === 'sent') {
+    success('Email sent successfully')
+    info(`Recipient: ${to}`)
+  } else if (result.status === 'captured') {
+    failure(`The email was not delivered. Temps kept a copy (status: captured). To see why, run: ${details}`)
+  } else {
+    warning(`The email may not have been delivered (status: ${result.status}). Check it before sending it again: ${details}`)
+    markFailed(EXIT_OUTCOME_UNKNOWN)
+  }
 }
 
 async function showEmail(options: ShowOptions): Promise<void> {

@@ -20,7 +20,7 @@ describe('emails send', () => {
         '--cc', 'b@example.com', '--cc', 'c@example.com', '--bcc', 'd@example.com', '--reply-to', 'help@example.com',
         '--html', '<p>Hello</p>', '--headers', '{"X-Temps-Campaign":"spring"}', '--yes',
       ],
-      { 'POST /emails': { id: 'e1' } },
+      { 'POST /emails': { id: 'e1', status: 'sent' } },
     )
     expect(run.error).toBeUndefined()
     expect(run.bodies[0]?.body).toEqual({
@@ -46,13 +46,34 @@ describe('emails send', () => {
     const run = await runWithApi(
       registerEmailsCommands,
       [...SEND, '--in-reply-to', '<b@example.net>', '--references', '<a@example.net>', '--references', '<b@example.net>'],
-      { 'POST /emails': { id: 'e1' } },
+      { 'POST /emails': { id: 'e1', status: 'sent' } },
     )
     expect(run.error).toBeUndefined()
     expect(run.bodies[0]?.body).toMatchObject({
       in_reply_to: '<b@example.net>',
       references: ['<a@example.net>', '<b@example.net>'],
     })
+  })
+
+  test('says it was sent only when it was', async () => {
+    const send = (status: string) => runWithApi(registerEmailsCommands, SEND, { 'POST /emails': { id: 'e1', status } })
+
+    const sent = await send('sent')
+    expect(sent.exitCode).toBe(0)
+    expect(sent.stdout).toContain('Email sent successfully')
+
+    // Recorded, but the provider refused it or there is none.
+    const captured = await send('captured')
+    expect(captured.exitCode).toBe(1)
+    expect(captured.stdout).not.toContain('sent successfully')
+    expect(captured.stderr).toContain('was not delivered')
+    expect(captured.stderr).toContain('temps emails show --id e1')
+
+    // Not a failure to retry blindly: it may have arrived.
+    const unknown = await send('delivery_unknown')
+    expect(unknown.exitCode).toBe(3)
+    expect(unknown.stdout).not.toContain('sent successfully')
+    expect(unknown.stderr).toContain('may not have been delivered')
   })
 
   test('attaches every file with its name and type', async () => {
@@ -63,7 +84,7 @@ describe('emails send', () => {
       const run = await runWithApi(
         registerEmailsCommands,
         [...SEND, '--attach', join(dir, 'report.pdf'), '--attach', join(dir, 'data.unknown')],
-        { 'POST /emails': { id: 'e1' } },
+        { 'POST /emails': { id: 'e1', status: 'sent' } },
       )
       expect(run.error).toBeUndefined()
       expect((run.bodies[0]?.body as { attachments: unknown }).attachments).toEqual([
