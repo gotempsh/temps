@@ -82,6 +82,14 @@ impl From<RestoreError> for Problem {
                 .with_title("Data Import In Progress")
                 .with_detail(error.to_string())
                 .with_value("active_data_import_run_id", data_import_run_id),
+            RestoreError::DatabaseRestoreActive {
+                database_restore_id,
+                ..
+            } => problemdetails::new(StatusCode::CONFLICT)
+                .with_type("https://temps.sh/probs/database-restore-active")
+                .with_title("Database Restore In Progress")
+                .with_detail(error.to_string())
+                .with_value("active_database_restore_id", database_restore_id),
             RestoreError::RestoreNotActive { ref status, .. } => {
                 let status = status.clone();
                 problemdetails::new(StatusCode::CONFLICT)

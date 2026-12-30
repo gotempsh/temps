@@ -1080,22 +1080,29 @@ pub(super) async fn active_in_place_restore_run<C: sea_orm::ConnectionTrait>(
 }
 
 impl ExternalServiceManager {
-    /// Refuse an in-place restore of cluster `service_id` started outside a
-    /// restore run (the CLI) while a restore run restores it in place: its
-    /// teardown would remove the members that run is replacing, and its
-    /// cleanup the scratch copy that run is about to seed from. Call before
-    /// [`Self::restore_postgres_cluster`].
+    /// Refuse an in-place restore of `service_id` started outside a restore run
+    /// (the CLI) while a restore run restores it in place, or the replay of one
+    /// may still be writing into it. On a cluster, its teardown would remove the
+    /// members that run is replacing, and its cleanup the scratch copy that run
+    /// is about to seed from. Call before [`Self::restore_postgres_cluster`] and
+    /// before a standalone restore.
     pub async fn refuse_restore_during_in_place_run(
         &self,
         service_id: i32,
     ) -> Result<(), ExternalServiceError> {
-        match active_in_place_restore_run(self.db.as_ref(), service_id).await? {
-            Some(run_id) => Err(ExternalServiceError::ParameterValidationFailed {
+        if let Some(run_id) = active_in_place_restore_run(self.db.as_ref(), service_id).await? {
+            return Err(ExternalServiceError::ParameterValidationFailed {
                 service_id,
                 reason: format!(
-                    "restore run {run_id} is restoring this cluster in place; nothing was \
+                    "restore run {run_id} is restoring this service in place; nothing was \
                      changed. Run this restore again once that run has finished, or cancel it"
                 ),
+            });
+        }
+        match crate::services::replay_that_may_run(self.db.as_ref(), service_id).await? {
+            Some(restore_run_id) => Err(ExternalServiceError::RestoreMayBeWriting {
+                service_id,
+                restore_run_id,
             }),
             None => Ok(()),
         }
@@ -1810,7 +1817,11 @@ mod tests {
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results([vec![restore_run(77, "in_place")]])
-                .append_query_results([Vec::<temps_entities::restore_runs::Model>::new()])
+                // No active run, and none whose replay may still be writing.
+                .append_query_results([
+                    Vec::<temps_entities::restore_runs::Model>::new(),
+                    Vec::new(),
+                ])
                 .into_connection(),
         );
         let manager = mock_service_manager_with_db(db.clone());

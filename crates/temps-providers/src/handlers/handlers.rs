@@ -193,6 +193,14 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
                 .value("service_id", *service_id)
                 .build(),
         ),
+        E::RestoreMayBeWriting { restore_run_id, .. } => Some(
+            conflict()
+                .title("Restore May Still Be Running")
+                .detail(error.to_string())
+                .value("error_code", "RESTORE_MAY_BE_WRITING")
+                .value("restore_run_id", *restore_run_id)
+                .build(),
+        ),
         // Every other condition keeps its own classification.
         E::ServiceNameConflict { .. }
         | E::ServiceNameRestoreConflict { .. }
@@ -288,7 +296,8 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
                 .build(),
         ),
         // Other conditions retain the worker, placement or handler classification.
-        E::ServiceNotFound { .. }
+        E::RestoreMayBeWriting { .. }
+        | E::ServiceNotFound { .. }
         | E::ServiceNotFoundByName { .. }
         | E::ServiceNotFoundBySlug { .. }
         | E::ClusterMemberNotFound { .. }
@@ -418,6 +427,7 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         // (and `worker_node_required` owns the two "no daemon" variants).
         E::ServiceNameConflict { .. }
         | E::ServiceNameRestoreConflict { .. }
+        | E::RestoreMayBeWriting { .. }
         | E::ServiceContainerRestoreConflict { .. }
         | E::ServiceContainerNameConflict { .. }
         | E::AmbiguousServiceName { .. }

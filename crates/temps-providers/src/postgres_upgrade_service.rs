@@ -213,6 +213,8 @@ impl PostgresUpgradeService {
                 service_id: req.service_id,
             })?;
 
+        self.refuse_during_replay(req.service_id).await?;
+
         // 6. Insert the row.
         let log_id = format!("pg-upgrade-{}", Uuid::new_v4());
         let active = postgres_major_upgrades::ActiveModel {
@@ -273,6 +275,18 @@ impl PostgresUpgradeService {
         });
 
         Ok(inserted)
+    }
+
+    /// An upgrade copies the databases as they are, so none starts while the
+    /// replay of a dump may be writing into them.
+    async fn refuse_during_replay(&self, service_id: i32) -> Result<(), PostgresUpgradeError> {
+        match crate::services::replay_that_may_run(self.db.as_ref(), service_id).await? {
+            Some(restore_run_id) => Err(PostgresUpgradeError::RestoreMayBeWriting {
+                service_id,
+                restore_run_id,
+            }),
+            None => Ok(()),
+        }
     }
 
     /// List the newest upgrade records for one external service. Query
@@ -405,6 +419,8 @@ impl PostgresUpgradeService {
                 ),
             });
         }
+
+        self.refuse_during_replay(row.service_id).await?;
 
         let attempt = row.attempt + 1;
         let row_id = row.id;
@@ -676,7 +692,8 @@ fn pg_upgrade_failure_code(error: &PostgresUpgradeError) -> OperationFailureCode
         | PostgresUpgradeError::NoDefaultS3Source { .. } => {
             OperationFailureCode::InvalidConfiguration
         }
-        PostgresUpgradeError::ConcurrentUpgrade { .. } => OperationFailureCode::Conflict,
+        PostgresUpgradeError::ConcurrentUpgrade { .. }
+        | PostgresUpgradeError::RestoreMayBeWriting { .. } => OperationFailureCode::Conflict,
         PostgresUpgradeError::CancelRequested { .. } => OperationFailureCode::Cancelled,
         other => OperationFailureCode::classify(&other.to_string()),
     }
@@ -1496,6 +1513,56 @@ mod tests {
         );
     }
 
+    /// It would copy databases a restore may still be writing into.
+    #[tokio::test]
+    async fn no_major_upgrade_starts_while_the_end_of_a_restore_is_unknown() {
+        let now = chrono::Utc::now();
+        let restore: temps_entities::restore_runs::Model =
+            serde_json::from_value(serde_json::json!({
+                "id": 9, "source_service_id": 7, "mode": "in_place", "status": "failed",
+                "phase": "restore", "parameter_overrides": {}, "log_id": "log", "attempt": 1,
+                "created_by": 1, "created_at": now, "updated_at": now, "login_rules": "removed",
+            }))
+            .expect("a restore run");
+        let failed = postgres_major_upgrades::Model {
+            status: status::FAILED.to_string(),
+            ..sample_upgrade(31, 7, now)
+        };
+        let logs = tempfile::tempdir().expect("create log tempdir");
+        for retried in [false, true] {
+            let db = MockDatabase::new(DatabaseBackend::Postgres);
+            let db = if retried {
+                db.append_query_results(vec![vec![failed.clone()]])
+                    .append_query_results(vec![vec![postgres_row(None, None)]])
+            } else {
+                db.append_query_results(vec![vec![postgres_row(None, None)]])
+                    .append_query_results(vec![Vec::<postgres_major_upgrades::Model>::new()])
+            };
+            // Nothing can be written: a further query would fail the mock.
+            let db = Arc::new(
+                db.append_query_results(vec![vec![restore.clone()]])
+                    .into_connection(),
+            );
+            let service = build_read_service(db, logs.path().to_path_buf());
+            let result = if retried {
+                service.retry_major_upgrade(31).await
+            } else {
+                service.start_major_upgrade(sample_request()).await
+            };
+            let error = result.expect_err("a restore may still be writing");
+            assert!(
+                matches!(
+                    error,
+                    PostgresUpgradeError::RestoreMayBeWriting {
+                        service_id: 7,
+                        restore_run_id: 9
+                    }
+                ),
+                "retried {retried}: {error}"
+            );
+        }
+    }
+
     /// A database on a worker node has no container on this server's
     /// Docker: the migration would start an empty server here. Refused
     /// before Docker is asked for, so a control-plane profile names the node
@@ -1738,6 +1805,8 @@ mod tests {
                 .append_query_results(vec![vec![postgres_row(None, None)]])
                 // No other upgrade is active.
                 .append_query_results(vec![Vec::<postgres_major_upgrades::Model>::new()])
+                // No restore may be writing.
+                .append_query_results(vec![Vec::<temps_entities::restore_runs::Model>::new()])
                 .append_query_results(vec![vec![pending.clone()]])
                 .into_connection(),
         );
@@ -1751,6 +1820,7 @@ mod tests {
             MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results(vec![vec![failed]])
                 .append_query_results(vec![vec![postgres_row(None, None)]])
+                .append_query_results(vec![Vec::<temps_entities::restore_runs::Model>::new()])
                 .append_query_results(vec![vec![pending]])
                 .into_connection(),
         );

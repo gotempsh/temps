@@ -427,6 +427,11 @@ impl QueryService {
             .get_service(service_id)
             .await
             .map_err(|e| DataError::ConnectionFailed(format!("Service not found: {}", e)))?;
+        // Connecting writes the console's own role and its grants.
+        self.external_service_manager
+            .refuse_during_replay(&placement)
+            .await
+            .map_err(|e| DataError::ConnectionFailed(e.to_string()))?;
         let mut host_from_node = false;
         if placement.topology != "cluster" {
             let worker_address = self

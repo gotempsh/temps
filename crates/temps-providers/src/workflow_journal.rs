@@ -53,6 +53,15 @@ impl PostgresWorkflowJournal {
         if service.service_type != "postgres" {
             return Err(fail("service must be managed PostgreSQL"));
         }
+        self.manager
+            .refuse_during_replay(&service)
+            .await
+            .map_err(|error| match error {
+                crate::services::ExternalServiceError::RestoreMayBeWriting { .. } => {
+                    fail("a restore may still be writing into this database")
+                }
+                _ => fail("cannot check for a running restore"),
+            })?;
         let config = self
             .manager
             .get_service_config(scope.service_id)

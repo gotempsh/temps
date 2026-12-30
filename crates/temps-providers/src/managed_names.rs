@@ -660,6 +660,7 @@ pub fn enable_failure_problem(kind: ManagedServiceKind, error: &ExternalServiceE
         }
         ExternalServiceError::ServiceNameConflict { .. }
         | ExternalServiceError::ServiceNameRestoreConflict { .. }
+        | ExternalServiceError::RestoreMayBeWriting { .. }
         | ExternalServiceError::ServiceContainerRestoreConflict { .. }
         | ExternalServiceError::ServiceContainerNameConflict { .. }
         | ExternalServiceError::ServiceContainerConflict { .. }
@@ -768,6 +769,7 @@ pub fn update_failure_problem(kind: ManagedServiceKind, error: &ExternalServiceE
         ExternalServiceError::ServiceResourceConflict { .. }
         | ExternalServiceError::ServiceNameConflict { .. }
         | ExternalServiceError::ServiceNameRestoreConflict { .. }
+        | ExternalServiceError::RestoreMayBeWriting { .. }
         | ExternalServiceError::ServiceContainerRestoreConflict { .. }
         | ExternalServiceError::ServiceContainerNameConflict { .. }
         | ExternalServiceError::ServiceContainerConflict { .. }

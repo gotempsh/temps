@@ -205,6 +205,12 @@ pub enum PostgresUpgradeError {
     #[error("Pre-upgrade backup failed for service {service_id}: {reason}. Nothing was migrated and the database is unchanged; fix the cause and retry the upgrade")]
     PreBackupFailed { service_id: i32, reason: String },
 
+    #[error("Restore run {restore_run_id} may still be writing into service {service_id}, so the upgrade was not started. Temps checks every minute whether it ended; try again then. Restarting the service also ends it")]
+    RestoreMayBeWriting {
+        service_id: i32,
+        restore_run_id: i32,
+    },
+
     #[error("Another upgrade is already active for service {service_id} (upgrade {existing_upgrade_id}, status {status})")]
     ConcurrentUpgrade {
         service_id: i32,
@@ -2484,6 +2490,12 @@ impl From<PostgresUpgradeError> for temps_core::problemdetails::Problem {
             PostgresUpgradeError::ConcurrentUpgrade { .. } => {
                 problemdetails::new(StatusCode::CONFLICT)
                     .with_title("Upgrade Already In Progress")
+                    .with_detail(error.to_string())
+            }
+
+            PostgresUpgradeError::RestoreMayBeWriting { .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_title("Restore May Still Be Running")
                     .with_detail(error.to_string())
             }
 

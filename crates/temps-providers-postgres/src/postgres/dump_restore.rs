@@ -15,7 +15,7 @@ use super::*;
 use crate::dump_filter::{is_cluster_dump, PG_DUMPALL_RESTORE_FILTER_AWK};
 use crate::externalsvc::exec_util::{keep_tail, restore_tool_outcome, RESTORE_ERROR_TAIL};
 use crate::externalsvc::{
-    ExternalService, LoginRules, RestoreCancelled, RestoreGate, ServiceConfig,
+    ExternalService, LoginRules, RestoreCancelled, RestoreGate, ServiceConfig, REPLAY_START_WINDOW,
 };
 use aws_sdk_s3::error::DisplayErrorContext;
 use aws_sdk_s3::operation::get_object::GetObjectOutput;
@@ -667,9 +667,11 @@ impl PostgresService {
         let container = target.container;
         let cluster = format == DumpFormat::Cluster;
         let mut script = format.replay_script();
+        let start_by = chrono::Utc::now().timestamp() + REPLAY_START_WINDOW.as_secs() as i64;
         let mut env = vec![
             format!("PGPASSWORD={}", target.password),
             format!("TEMPS_RESTORE_USER={}", target.username),
+            format!("TEMPS_RESTORE_START_BY={start_by}"),
         ];
         if cluster {
             script =
@@ -685,6 +687,7 @@ impl PostgresService {
                 ),
             ]);
         }
+        script = super::project_login::ProjectLoginAccess::locked_dump_command(&script);
         let exec = self
             .docker
             .create_exec(
@@ -704,8 +707,7 @@ impl PostgresService {
                 EngineError::failed(&self.name, format!("Failed to create exec: {}", e))
             })?;
         // From here on the replay may run without Temps knowing how it ends.
-        let removes_rules = cluster && target.in_place;
-        if removes_rules {
+        if target.in_place {
             gate.record_login_rules(LoginRules::Removed)
                 .await
                 .map_err(|error| {
@@ -811,12 +813,18 @@ impl PostgresService {
                 format!(
                     "Could not confirm the end of the PostgreSQL dump replay in '{container}'; it \
                      may still be running{}",
-                    if removes_rules {
-                        ". Apps that use a project login cannot connect until it ended; Temps \
-                         checks every minute and then restores their access. Until then this \
-                         service cannot be restored in place again"
-                    } else {
-                        ""
+                    match (target.in_place, cluster) {
+                        (true, true) => {
+                            ". Apps that use a project login cannot connect until it ended; Temps \
+                             checks every minute and then restores their access. Until then Temps \
+                             changes nothing in this service: no restore, import or deployment \
+                             that uses it"
+                        }
+                        (true, false) => {
+                            ". Temps checks every minute whether it ended. Until then it changes \
+                             nothing in this service: no restore, import or deployment that uses it"
+                        }
+                        (false, _) => "",
                     }
                 ),
             )),
@@ -840,34 +848,55 @@ impl PostgresService {
                 ))
             }),
         };
-        if cluster && exit_code.is_some() {
-            let rules = super::project_login::ProjectLoginAccess::restore_database_rules(
+        if exit_code.is_none() {
+            return replay;
+        }
+        let rules = if cluster {
+            super::project_login::ProjectLoginAccess::restore_database_rules(
                 &self.docker,
                 container,
                 target.username,
                 target.password,
                 "postgres",
             )
-            .await;
-            if removes_rules {
-                let state = match &rules {
-                    Ok(()) => LoginRules::Rebuilt,
-                    Err(_) => LoginRules::NotRebuilt,
-                };
-                // Left as removed, they are checked and rebuilt again.
-                if let Err(error) = gate.record_login_rules(state).await {
-                    warn!(%container, %error, "the project login rules will be rebuilt once more");
-                }
-            }
-            if let (Err(replay_error), Err(rules_error)) = (&replay, &rules) {
-                return Err(EngineError::failed(
-                    &self.name,
-                    format!("Cluster dump replay failed: {replay_error}. Could not restore project login rules: {rules_error}"),
-                ));
-            }
-            return replay.and(rules);
+            .await
+        } else {
+            Ok(())
+        };
+        if target.in_place {
+            self.record_replay_end(container, rules.is_ok(), gate).await;
         }
-        replay
+        if let (Err(replay_error), Err(rules_error)) = (&replay, &rules) {
+            return Err(EngineError::failed(
+                &self.name,
+                format!("Cluster dump replay failed: {replay_error}. Could not restore project login rules: {rules_error}"),
+            ));
+        }
+        replay.and(rules)
+    }
+
+    /// Record that the replay ended, once nothing of it runs any more. Until that
+    /// is recorded, its end is checked again and the rules are rebuilt again.
+    async fn record_replay_end(&self, container: &str, rebuilt: bool, gate: &dyn RestoreGate) {
+        match self.dump_replay_may_run_in(container).await {
+            Ok(false) => {}
+            Ok(true) => {
+                warn!(%container, "a part of the restore still runs after its end");
+                return;
+            }
+            Err(error) => {
+                warn!(%container, %error, "could not tell whether all of the restore ended");
+                return;
+            }
+        }
+        let state = if rebuilt {
+            LoginRules::Rebuilt
+        } else {
+            LoginRules::NotRebuilt
+        };
+        if let Err(error) = gate.record_login_rules(state).await {
+            warn!(%container, %error, "the end of the restore will be checked once more");
+        }
     }
 
     /// Wait for the replay to end and return its exit code: a broken
@@ -892,8 +921,8 @@ impl PostgresService {
         }
     }
 
-    /// Whether the replay of a whole-server dump may still be running in this
-    /// service's container, whoever started it. An error means that it could
+    /// Whether the replay of a dump may still be running in this service's
+    /// container, whoever started it. An error means that it could
     /// not be told.
     pub async fn dump_replay_may_run(&self, service_config: ServiceConfig) -> Result<bool> {
         let config = self.get_postgres_config(service_config)?;

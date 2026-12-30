@@ -6,6 +6,17 @@
 set -eu
 unset PGSERVICE
 export PGCONNECT_TIMEOUT=5 PGOPTIONS='-c statement_timeout=5s -c lock_timeout=2s'
+
+# These rules open a login. The replay of a dump removes them and rewrites the
+# roles they are for, so it holds this lock for as long as it runs. Held here
+# until the rules are written: a replay can then not start in between either.
+if [ -n "$TEMPS_PROJECT_ROLE" ]; then
+    project_login_open_replay_lock
+    if ! flock -s -n 8; then
+        echo 'A restore may still be writing into this database, so project logins stay closed until it ended' >&2
+        exit 1
+    fi
+fi
 q() { psql -X -At -v ON_ERROR_STOP=1 -d postgres "$@"; }
 
 # The HA switchover uses this same lock when changing pg_hba.conf.

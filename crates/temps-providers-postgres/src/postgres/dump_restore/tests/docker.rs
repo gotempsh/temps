@@ -740,6 +740,22 @@ async fn project_logins_come_back_after_a_replay_whose_end_was_unknown() {
     assert_eq!(recorded, [LoginRules::Removed]);
     login().await.expect_err("the rules are gone");
 
+    // Whoever asks, no login is opened next to a running replay.
+    let running = service.dump_replay_may_run_in(container).await;
+    assert!(running.expect("the container answers"), "it ended early");
+    let error = ProjectLoginAccess::restore_database_rules(
+        &database.docker,
+        container,
+        "postgres",
+        PASSWORD,
+        "postgres",
+    )
+    .await
+    .expect_err("the replay is running")
+    .to_string();
+    assert!(error.contains("may still be writing"), "{error}");
+    login().await.expect_err("still closed");
+
     // Known only from the container itself, so also after a restart of Temps.
     for _ in 0..120 {
         let running = service.dump_replay_may_run_in(container).await;
@@ -770,6 +786,19 @@ async fn project_logins_come_back_after_a_replay_whose_end_was_unknown() {
     let recorded = gate.login_rules.lock().expect("rules").clone();
     assert_eq!(recorded, [LoginRules::Removed, LoginRules::Rebuilt]);
     login().await.expect("still there");
+
+    // The dump of one database removes no rules, but nobody else may write while
+    // it may be running either.
+    let gate = Gate::default();
+    let one = gzip(b"SELECT pg_sleep(5);\n");
+    let (result, _) = database
+        .restore_gated(&silent, "db.sql.gz", &one, true, |_| {}, &gate)
+        .await;
+    let error = result.expect_err("an unknown end").to_string();
+    assert!(error.contains("no restore, import or"), "{error}");
+    assert!(!error.contains("project login"), "{error}");
+    let recorded = gate.login_rules.lock().expect("rules").clone();
+    assert_eq!(recorded, [LoginRules::Removed]);
 }
 
 /// A replay is known to run or to have ended from its container alone, and a
@@ -781,9 +810,25 @@ async fn a_running_replay_is_seen_and_keeps_another_out() {
     };
     let service = PostgresService::new("orders".to_string(), Arc::new(database.docker.clone()));
     let container = database.container.id();
-    let command = ProjectLoginAccess::guarded_cluster_dump_command("sleep 600");
+    let command = ProjectLoginAccess::locked_dump_command(
+        &ProjectLoginAccess::guarded_cluster_dump_command("sleep 600"),
+    );
     let environment = "export PGUSER=postgres PGHOST= TEMPS_RESTORE_HAS_PROJECT_LOGINS=0";
-    let replay = format!("{environment}\n{command}");
+
+    // One that starts so late that Temps stopped waiting for it does nothing.
+    let late = format!("{environment} TEMPS_RESTORE_START_BY=1\n{command}");
+    let error = database
+        .exec(&["sh", "-c", &late])
+        .await
+        .expect_err("too late")
+        .to_string();
+    assert!(error.contains("did not start in time"), "{error}");
+    assert!(!service
+        .dump_replay_may_run_in(container)
+        .await
+        .expect("no replay"));
+
+    let replay = format!("{environment} TEMPS_RESTORE_START_BY=9999999999\n{command}");
     let exec = database
         .docker
         .create_exec(
@@ -822,15 +867,18 @@ async fn a_running_replay_is_seen_and_keeps_another_out() {
         "{}\nCREATE ROLE late;\n",
         crate::dump_filter::PG_DUMPALL_HEADER
     );
-    let error = database
-        .restore("db.sql.gz", &gzip(dump.as_bytes()))
-        .await
-        .expect_err("next to another")
-        .to_string();
-    assert!(
-        error.contains("Another restore is still running"),
-        "{error}"
-    );
+    // That of a whole server, and that of one database.
+    for dump in [dump.as_str(), "CREATE ROLE late;\n"] {
+        let error = database
+            .restore("db.sql.gz", &gzip(dump.as_bytes()))
+            .await
+            .expect_err("next to another")
+            .to_string();
+        assert!(
+            error.contains("Another restore is still running"),
+            "{error}"
+        );
+    }
     let late = "SELECT count(*) FROM pg_roles WHERE rolname = 'late'";
     assert_eq!(database.sql("postgres", late).await, "0");
 

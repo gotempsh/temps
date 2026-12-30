@@ -949,6 +949,7 @@ impl ExternalServiceManager {
         self.ensure_unambiguous_service_name(&service).await?;
         let old_parameters = self.get_service_parameters(service_id).await?;
         refuse_cluster_major_change(&service, &new_docker_image)?;
+        self.refuse_during_replay(&service).await?;
         self.check_service_image(
             &Self::update_strategy_key(&service.service_type, &old_parameters),
             &new_docker_image,
@@ -1165,6 +1166,7 @@ impl ExternalServiceManager {
             if let Some(image) = existing_params.get("docker_image").and_then(|v| v.as_str()) {
                 refuse_cluster_major_change(&service, image)?;
             }
+            self.refuse_during_replay(&service).await?;
             self.check_image_parameter(&strategy_key, &existing_params)
                 .await?;
             self.ensure_recreate_keeps_data(&service, &existing_params, "changing its image")
@@ -1475,7 +1477,7 @@ impl ExternalServiceManager {
         if service.node_id.is_none() && imported_container.is_none() {
             for name in legacy_managed_instance_names(&service.name, service_type_enum) {
                 if !self
-                    .local_instance_is_anothers(service_type_enum, &name, service_id)
+                    .local_instance_is_another(service_type_enum, &name, service_id)
                     .await?
                 {
                     legacy_names.push(name);
@@ -1822,7 +1824,7 @@ impl ExternalServiceManager {
             // The answer from before the deletion may be old by now: a service
             // made since then can have the name.
             match self
-                .local_instance_is_anothers(service_type_enum, &legacy_name, service_id)
+                .local_instance_is_another(service_type_enum, &legacy_name, service_id)
                 .await
             {
                 Ok(false) => {}

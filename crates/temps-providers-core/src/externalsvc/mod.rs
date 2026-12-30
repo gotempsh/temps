@@ -1243,16 +1243,21 @@ pub struct StagedRestoreStillRunning {
     pub reason: String,
 }
 
-/// Where a restore stands with the access rules of the project logins, which the
-/// replay of a whole-server PostgreSQL dump removes and which are rebuilt once
-/// it ended.
+/// How soon after it was recorded ([`LoginRules::Removed`]) the replay of a dump
+/// has to start: later, it refuses to. A replay that does not run after that time
+/// will not run any more either.
+pub const REPLAY_START_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Where the replay of a PostgreSQL dump into a service that holds data stands.
+/// That of a whole server removes the access rules of the project logins, which are
+/// rebuilt once it ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoginRules {
     /// The replay starts now, and may be running until it is known to have ended.
     Removed,
     /// The replay ended, but the rules could not be rebuilt.
     NotRebuilt,
-    /// The rules are in place again.
+    /// The replay ended and the rules are in place.
     Rebuilt,
 }
 

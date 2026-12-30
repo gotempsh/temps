@@ -28,6 +28,7 @@ pub use manager::{
     cpu_utilization_percent, ContainerStatsBaseline, CpuLimit, PolledContainerStats,
     CPU_LIMIT_REFRESH,
 };
+pub(crate) mod running_replay;
 mod schema;
 mod service_metadata;
 #[cfg(test)]
@@ -106,6 +107,7 @@ pub use manager::{
 pub use manager::{WalHealthReading, WalHealthUnchecked, WalProbeOutcome};
 #[cfg(test)]
 pub(crate) use manager::{HEALTHCHECK_CHANNEL, HEALTHCHECK_REGISTRY_TEST_LOCK};
+pub use running_replay::replay_that_may_run;
 pub use schema::*;
 pub use temps_providers_core::service_errors::*;
 pub use transactions::*;

@@ -2118,6 +2118,12 @@ impl BackupCommand {
             backing_service_id: None,
         };
 
+        // This restore takes no restore run: refuse while one is restoring the
+        // service in place, or its replay may still be writing.
+        manager
+            .refuse_restore_during_in_place_run(service_model.id)
+            .await
+            .map_err(|error| anyhow::anyhow!("Cannot restore the service now: {}", error))?;
         if service_model.topology == "cluster" && service_model.service_type == "postgres" {
             let metadata = serde_json::from_str::<serde_json::Value>(&backup_model.metadata)
                 .map_err(|error| anyhow::anyhow!("Invalid cluster backup metadata: {}", error))?;
@@ -2126,13 +2132,6 @@ impl BackupCommand {
                 .map(serde_json::to_string)
                 .transpose()
                 .map_err(|error| anyhow::anyhow!("Invalid WAL-G snapshot selector: {}", error))?;
-            // This restore takes no restore run: refuse while one is
-            // restoring the cluster in place, whose members and scratch copy
-            // this one would remove.
-            manager
-                .refuse_restore_during_in_place_run(service_model.id)
-                .await
-                .map_err(|error| anyhow::anyhow!("Cannot restore the cluster now: {}", error))?;
             manager
                 .restore_postgres_cluster(
                     service_model,

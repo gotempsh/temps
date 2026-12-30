@@ -40,7 +40,7 @@ use super::{
     TransferTarget,
 };
 use crate::externalsvc::{ExternalService, ServiceConfig, ServiceType};
-use crate::services::{ExternalServiceError, ExternalServiceManager};
+use crate::services::{replay_that_may_run, ExternalServiceError, ExternalServiceManager};
 
 /// Run status: the import is in progress.
 pub const STATUS_RUNNING: &str = "running";
@@ -655,7 +655,8 @@ impl DataImportService {
 }
 
 /// Refuse when a restore may be writing into `service_id`: one restoring in
-/// place (or a PITR in place) onto it, or one whose new service it is.
+/// place (or a PITR in place) onto it, one whose new service it is, or an ended
+/// one whose replay nobody knows the end of.
 async fn ensure_no_active_restore<C: ConnectionTrait>(
     conn: &C,
     service_id: i32,
@@ -678,7 +679,13 @@ async fn ensure_no_active_restore<C: ConnectionTrait>(
             service_id,
             restore_run_id: restore.id,
         }),
-        None => Ok(()),
+        None => match replay_that_may_run(conn, service_id).await? {
+            Some(restore_run_id) => Err(DataImportError::RestoreMayBeWriting {
+                service_id,
+                restore_run_id,
+            }),
+            None => Ok(()),
+        },
     }
 }
 
@@ -1842,6 +1849,69 @@ mod tests {
         }
     }
 
+    /// The run ended, but its replay may still be writing: an import would write
+    /// next to it. Only once the replay is known to have ended is one accepted.
+    #[tokio::test]
+    async fn an_import_is_refused_while_the_end_of_a_restore_is_unknown() {
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                println!("Skipping import admission test: {error}");
+                return;
+            }
+            Err(error) => panic!("import admission test database setup failed: {error}"),
+        };
+        let db = test_db.connection_arc();
+        db.execute_unprepared(
+            "INSERT INTO users (id, name, email, email_verified, created_at, updated_at) VALUES \
+             (1, 'Tester', 'tester@example.com', true, now(), now());
+             INSERT INTO external_services (id, name, service_type, status, topology, created_at, \
+             updated_at) VALUES \
+             (4, 'orders', 'postgres', 'running', 'standalone', now(), now()), \
+             (5, 'billing', 'postgres', 'running', 'standalone', now(), now());",
+        )
+        .await
+        .expect("seed the services");
+        let restore = restore_runs::ActiveModel {
+            source_service_id: Set(4),
+            mode: Set("in_place".to_string()),
+            status: Set("failed".to_string()),
+            phase: Set("restore".to_string()),
+            parameter_overrides: Set(serde_json::json!({})),
+            log_id: Set("log".to_string()),
+            attempt: Set(1),
+            created_by: Set(1),
+            login_rules: Set(Some(restore_runs::LOGIN_RULES_REMOVED.to_string())),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("insert the restore");
+
+        let refused = insert_run_locked(db.as_ref(), 4, "shop_production", new_run(4)).await;
+        assert!(
+            matches!(
+                refused,
+                Err(DataImportError::RestoreMayBeWriting { service_id: 4, restore_run_id })
+                    if restore_run_id == restore.id
+            ),
+            "{refused:?}"
+        );
+        insert_run_locked(db.as_ref(), 5, "shop_production", new_run(5))
+            .await
+            .expect("another service is not held up");
+
+        // Its replay ended; the rules it left to rebuild do not matter here.
+        let mut ended: restore_runs::ActiveModel = restore.into();
+        ended.login_rules = Set(Some(restore_runs::LOGIN_RULES_NOT_REBUILT.to_string()));
+        ended.update(db.as_ref()).await.expect("it ended");
+        insert_run_locked(db.as_ref(), 4, "shop_production", new_run(4))
+            .await
+            .expect("accepted once the replay ended");
+    }
+
     fn run(id: i32, service_id: i32, status: &str) -> service_data_imports::Model {
         let now = Utc::now();
         service_data_imports::Model {
@@ -2089,6 +2159,7 @@ mod tests {
     async fn the_run_is_recorded_under_the_service_lock() {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results([vec![service_model(4)]])
+            .append_query_results([Vec::<restore_runs::Model>::new()])
             .append_query_results([Vec::<restore_runs::Model>::new()])
             .append_query_results([vec![run(11, 4, STATUS_RUNNING)]])
             .into_connection();

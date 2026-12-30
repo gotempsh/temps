@@ -636,7 +636,7 @@ impl ExternalServiceManager {
     /// Whether another service may have a container of an instance of
     /// `service_type` named `instance` on this server: one that runs here, or
     /// on a worker whose agent shares this server's Docker.
-    pub(super) async fn local_instance_is_anothers(
+    pub(super) async fn local_instance_is_another(
         &self,
         service_type: ServiceType,
         instance: &str,

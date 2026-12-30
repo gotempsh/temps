@@ -17,6 +17,8 @@ use tokio_postgres::Client;
 use uuid::Uuid;
 
 const INSTALL_HBA: &str = concat!(
+    include_str!("replay_lock.sh"),
+    "\n",
     include_str!("project_login_hba_guard.sh"),
     "\n",
     include_str!("project_login_hba.sh")
@@ -27,9 +29,9 @@ pub(super) const ADOPT_DATABASE_CONNECT: &str = include_str!("project_login_adop
 pub(super) const ROLE_PREFIX: &str = "temps_project_";
 const GUARD_ROLE: &str = "temps_project_login_guard";
 const STANDALONE_PORT: u16 = 5432;
-/// Held by the replay of a whole-server dump for as long as it runs. A restart of
-/// the container ends the replay and with it the lock.
-const REPLAY_LOCK: &str = "/tmp/temps-replay.lock";
+/// Opens the file the replay of a dump locks for as long as it runs, as file
+/// descriptor 8. A restart of the container ends the replay and with it the lock.
+const OPEN_REPLAY_LOCK: &str = include_str!("replay_lock.sh");
 pub(super) const MIN_PROJECT_LOGIN_MAJOR: u32 = 16;
 pub(super) const INITIALIZING_DATABASE_PREFIX: &str = "temps_project_init_";
 pub(super) const INSTALL_COMMON_EXTENSIONS: &str = r#"
@@ -927,21 +929,56 @@ impl ProjectLoginAccess {
     /// `TEMPS_RESTORE_HAS_PROJECT_LOGINS=1` in the exec's environment makes the
     /// guard refuse a server that cannot restrict those logins.
     ///
-    /// Every process of the replay holds [`REPLAY_LOCK`] until it ends, so
-    /// [`Self::replay_holds_lock`] can tell without the exec's ID.
+    /// To be passed to [`Self::locked_dump_command`].
     pub(super) fn guarded_cluster_dump_command(replay: &str) -> String {
         format!(
-            "set -e\nexec 8>>{REPLAY_LOCK}\nflock -n 8 || {{ \
-             echo 'Another restore is still running in this database' >&2; exit 1; }}\n(export TEMPS_PROJECT_ROLE='' TEMPS_PROJECT_HBA_RULES='' \
+            "set -e\n(export TEMPS_PROJECT_ROLE='' TEMPS_PROJECT_HBA_RULES='' \
              TEMPS_RESET_PROJECT_HBA=1\n{INSTALL_HBA}\n) </dev/null\nset +e\n{replay}"
         )
     }
 
-    /// Whether a replay started by [`Self::guarded_cluster_dump_command`] is
-    /// still running in `container`.
+    /// Run `replay` only while no other replay runs, and only if it starts by
+    /// `TEMPS_RESTORE_START_BY` (in seconds since 1970).
+    ///
+    /// Every process of the replay holds the lock until it ends, so
+    /// [`Self::replay_holds_lock`] can tell without the exec's ID. Because the
+    /// replay never starts late, one that holds no lock after that time ended or
+    /// will never run.
+    pub(super) fn locked_dump_command(replay: &str) -> String {
+        format!(
+            "{OPEN_REPLAY_LOCK}
+command -v flock >/dev/null || {{
+    echo 'The database image has no flock command, which a restore needs. Nothing was changed' >&2
+    exit 1
+}}
+project_login_open_replay_lock || exit 1
+# Access rules being written hold it for a moment.
+attempt=0
+until flock -n 8; do
+    attempt=$((attempt + 1))
+    if [ \"$attempt\" -ge 60 ]; then
+        echo 'Another restore is still running in this database. Nothing was changed' >&2
+        exit 1
+    fi
+    sleep 0.25
+done
+if [ \"$(date +%s)\" -gt \"$TEMPS_RESTORE_START_BY\" ]; then
+    echo 'The restore did not start in time, so Temps no longer waits for it. Nothing was changed' >&2
+    exit 1
+fi
+{replay}"
+        )
+    }
+
+    /// Whether a replay started by [`Self::locked_dump_command`] is still
+    /// running in `container`.
     pub(super) async fn replay_holds_lock(docker: &Docker, container: &str) -> Result<bool> {
-        let probe =
-            format!("exec 8>>{REPLAY_LOCK}; if flock -n 8; then echo ended; else echo running; fi");
+        // A shared lock: access rules being written are not a replay.
+        let probe = format!(
+            "{OPEN_REPLAY_LOCK}
+project_login_open_replay_lock || exit 1
+if flock -s -n 8; then echo ended; else echo running; fi"
+        );
         let result = run_exec_as(
             docker,
             container,

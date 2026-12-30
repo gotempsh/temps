@@ -106,6 +106,7 @@ fn healthcheck_specific_problem(error: &ExternalServiceError) -> Option<Problem>
         | E::SettingsRefused(_)
         | E::ServiceNameConflict { .. }
         | E::ServiceNameRestoreConflict { .. }
+        | E::RestoreMayBeWriting { .. }
         | E::ServiceContainerRestoreConflict { .. }
         | E::ServiceContainerNameConflict { .. }
         | E::AmbiguousServiceName { .. }
