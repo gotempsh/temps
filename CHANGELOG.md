@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.0-beta.70] - 2026-12-29
+## [0.1.0-beta.70] - 2026-12-30
 
 ### Added
 
@@ -87,6 +87,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **workflows:** Try image downloads again in the workflow template tests ([#2633](https://github.com/gotempsh/temps/issues/2633))
 - **release:** Run the first-run and upgrade tests on Linux ARM64 for every published nightly ([#2635](https://github.com/gotempsh/temps/issues/2635))
 - Run every GitHub Action from a fixed commit ([#2770](https://github.com/gotempsh/temps/issues/2770))
+- **release:** Retry a release whose macOS builds never got a runner ([#2774](https://github.com/gotempsh/temps/issues/2774))
 
 ### Documentation
 
@@ -251,6 +252,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **status-page:** Show an outage when an app loses its last address open from the internet ([#2782](https://github.com/gotempsh/temps/issues/2782))
 - **analytics:** Remove the active-visitors count endpoint that was never served ([#2781](https://github.com/gotempsh/temps/issues/2781))
 - **postgres:** Changing a cluster's certificate no longer fails while pg_autoctl rewrites its configuration ([#2783](https://github.com/gotempsh/temps/issues/2783))
+- **deployments:** Keep healthy deployments from failing on a promotion deadlock or a broken build stream ([#2787](https://github.com/gotempsh/temps/issues/2787))
+- **network:** Say once how to let iptables accept a Temps that does not run as root ([#2789](https://github.com/gotempsh/temps/issues/2789))
+- **deps:** Patch security vulnerabilities reported by Dependabot ([#2772](https://github.com/gotempsh/temps/issues/2772))
+- **providers:** Never remove, forget or reuse a container or data volume that may not be a cluster's ([#2791](https://github.com/gotempsh/temps/issues/2791))
+- **git:** Encrypt the credentials of Git providers in the database ([#2775](https://github.com/gotempsh/temps/issues/2775))
 
 ### Miscellaneous
 
@@ -276,6 +282,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **web:** Find the email field of the new user form by its role ([#2750](https://github.com/gotempsh/temps/issues/2750))
 - **status-page:** Keep the current time from failing the HTTPS port test ([#2751](https://github.com/gotempsh/temps/issues/2751))
 - Make the console UI specs and the HA PostgreSQL Docker tests reliable ([#2777](https://github.com/gotempsh/temps/issues/2777))
+- **web:** Pick the variable warning on the New service page by its text ([#2792](https://github.com/gotempsh/temps/issues/2792))
 
 ### Security
 
