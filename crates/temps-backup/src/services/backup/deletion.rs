@@ -138,6 +138,43 @@ fn busy_service_error(
     }
 }
 
+/// The error of what followed the removal of the backup itself. Errors such as
+/// `BackupCleanupUnavailable` say that the backup was kept; with
+/// `deleted_objects` that is no longer true, so they become a partial deletion.
+/// Their text is logged and never sent to clients.
+fn after_removal(backup_id: &str, deleted_objects: u64, error: BackupError) -> BackupError {
+    if deleted_objects == 0 {
+        return error;
+    }
+    match error {
+        BackupError::PartialDeletion {
+            backup_id,
+            deleted_objects: later,
+            reason,
+        } => BackupError::PartialDeletion {
+            backup_id,
+            deleted_objects: deleted_objects.max(later),
+            reason,
+        },
+        error => {
+            error!(
+                backup_id = %backup_id,
+                deleted_objects,
+                reason = %error,
+                "cleaning up after a deleted backup failed"
+            );
+            BackupError::PartialDeletion {
+                backup_id: backup_id.to_string(),
+                deleted_objects,
+                reason: "the backup itself is gone, but the clean-up after it could not be \
+                         finished. Delete the backup again to finish; the server log has the \
+                         details"
+                    .to_string(),
+            }
+        }
+    }
+}
+
 /// Whether a WAL-G deletion whose service container could not run the
 /// command can continue through the container-less orphan helper instead.
 ///
@@ -436,7 +473,8 @@ impl BackupService {
                     let service_exists =
                         temps_entities::external_services::Entity::find_by_id(service_id)
                             .one(self.db.as_ref())
-                            .await?
+                            .await
+                            .map_err(|error| after_removal(&backup.backup_id, gone, error.into()))?
                             .is_some();
                     if !orphan_cleanup_replaces_missing_container(service_exists, deletion_engine) {
                         return Err(busy_service_error(
@@ -465,7 +503,8 @@ impl BackupService {
                         ),
                     )
                     .await
-                    .map_err(|_| walg_timeout())??;
+                    .unwrap_or_else(|_| Err(walg_timeout()))
+                    .map_err(|error| after_removal(&backup.backup_id, gone, error))?;
                 }
                 Err(error) => return Err(error),
             }
@@ -794,6 +833,37 @@ mod tests {
         );
         assert!(message.contains("orders-db"), "{message}");
         assert!(!message.contains("internal"), "{message}");
+    }
+
+    /// The helper that takes over from a deleted service can fail too. Its
+    /// errors say that the backup is kept, which is wrong once it is gone.
+    #[test]
+    fn a_failed_clean_up_after_the_removal_is_a_partial_deletion() {
+        let unavailable = || BackupError::BackupCleanupUnavailable {
+            backup_id: "backup-7".to_string(),
+            problem: "Docker on the control plane did not answer".to_string(),
+            reason: "connect /internal/docker.sock".to_string(),
+        };
+        assert!(matches!(
+            after_removal("backup-7", 0, unavailable()),
+            BackupError::BackupCleanupUnavailable { .. }
+        ));
+
+        let message = after_removal("backup-7", 1, unavailable()).to_string();
+        assert!(message.contains("1 object(s)"), "{message}");
+        assert!(message.contains("Delete the backup again"), "{message}");
+        for wrong in ["is kept", "was not deleted", "internal"] {
+            assert!(!message.contains(wrong), "{message}");
+        }
+
+        let timed_out = BackupError::PartialDeletion {
+            backup_id: "backup-7".to_string(),
+            deleted_objects: 0,
+            reason: "Timed out".to_string(),
+        };
+        let message = after_removal("backup-7", 1, timed_out).to_string();
+        assert!(message.contains("1 object(s)"), "{message}");
+        assert!(message.contains("Timed out"), "{message}");
     }
 
     #[test]

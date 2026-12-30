@@ -435,6 +435,26 @@ fn refuse_walg_delta_parent(
     Ok(())
 }
 
+/// [`refuse_walg_delta_parent`] before each `attempt`, because another program
+/// can write a delta between two of them. After the first one a copy of the
+/// backup may be gone already, so refusing is then a partial deletion.
+fn refuse_delta_before_attempt(
+    attempt: u32,
+    repository: &serde_json::Value,
+    backup_id: &str,
+) -> Result<(), BackupError> {
+    refuse_walg_delta_parent(repository, backup_id).map_err(|error| {
+        if attempt == 1 {
+            return error;
+        }
+        BackupError::PartialDeletion {
+            backup_id: backup_id.to_string(),
+            deleted_objects: 0,
+            reason: format!("the deletion stopped before attempt {attempt}: {error}"),
+        }
+    })
+}
+
 /// Where the WAL-G commands of a deletion run.
 #[derive(Debug, Clone, Copy)]
 enum WalgRunner<'a> {
@@ -605,6 +625,42 @@ fn helper_unavailable(
         backup_id: backup_id.to_string(),
         problem: problem.into(),
         reason: error.to_string(),
+    }
+}
+
+/// The helper could not be removed after the deletion ended with `result`. The
+/// container runtime's messages are logged and never sent to clients.
+fn helper_not_removed(
+    backup_id: &str,
+    helper: &str,
+    result: &Result<(), BackupError>,
+    error: &bollard::errors::Error,
+) -> BackupError {
+    error!(
+        backup_id = %backup_id,
+        helper = %helper,
+        result = ?result,
+        reason = %error,
+        "the backup cleanup container could not be removed"
+    );
+    let (deleted_objects, outcome) = match result {
+        Ok(()) => (1, "the backup itself is gone".to_string()),
+        Err(BackupError::PartialDeletion {
+            deleted_objects,
+            reason,
+            ..
+        }) => (*deleted_objects, reason.clone()),
+        Err(error) => (0, error.client_message()),
+    };
+    BackupError::PartialDeletion {
+        backup_id: backup_id.to_string(),
+        deleted_objects,
+        reason: format!(
+            "{}. The temporary container of the deletion could not be removed from the \
+             control plane; it carries the label temps.backup_cleanup_id={backup_id}. Delete the \
+             backup again to finish; the server log has the details",
+            outcome.trim_end_matches('.')
+        ),
     }
 }
 
@@ -888,7 +944,7 @@ impl BackupService {
                     ..
                 }
             ) {
-                return Err(BackupError::PartialDeletion { backup_id: backup.backup_id.clone(), deleted_objects: 0, reason: format!("WAL-G cleanup result: {result:?}; helper '{helper}' cleanup failed: {error}; inspect the helper labelled temps.backup_cleanup_id={} and remove only that owned helper if cleanup remains unsuccessful", backup.backup_id) });
+                return Err(helper_not_removed(backup_id, &helper, &result, &error));
             }
         }
         helper_owner.armed = false;
@@ -1013,14 +1069,12 @@ impl BackupService {
                 ))
             }
         };
-        if engine.deletes_by_user_data() {
-            refuse_walg_delta_parent(&repository, &backup.backup_id)?;
-        }
         let mut identity_remains = true;
         let mut last_delete_detail = String::new();
         for attempt in 1..=3 {
             let mut attempt_env = env.clone();
             let delete_command = if engine.deletes_by_user_data() {
+                refuse_delta_before_attempt(attempt, &repository, &backup.backup_id)?;
                 "timeout -k 5s 35s wal-g delete target --target-user-data \"$WALG_TARGET_USER_DATA\" --confirm"
             } else {
                 let Some(name) = stream_walg_target_name(&repository, target_user_data, engine)?
@@ -1337,6 +1391,72 @@ mod tests {
             ),
             "{busy:?}"
         );
+    }
+
+    /// Another program can write a delta between two attempts. The next one
+    /// would delete it too, so it is refused like the first.
+    #[test]
+    fn a_delta_that_appears_between_attempts_stops_the_deletion() {
+        let full = serde_json::json!({
+            "backup_name": "base_000000010000000000000004",
+            "user_data": { "temps_backup_id": "backup-7" },
+        });
+        let alone = serde_json::json!([full]);
+        let with_delta = serde_json::json!([
+            full,
+            { "backup_name": "base_000000010000000000000006_D_000000010000000000000004" },
+        ]);
+
+        for attempt in 1..=3 {
+            assert!(refuse_delta_before_attempt(attempt, &alone, "backup-7").is_ok());
+        }
+        let first = refuse_delta_before_attempt(1, &with_delta, "backup-7").unwrap_err();
+        assert!(matches!(first, BackupError::Unsupported(_)), "{first:?}");
+        let later = refuse_delta_before_attempt(2, &with_delta, "backup-7").unwrap_err();
+        assert!(
+            matches!(
+                &later,
+                BackupError::PartialDeletion { deleted_objects: 0, reason, .. }
+                    if reason.contains("base_000000010000000000000006_D_")
+            ),
+            "{later:?}"
+        );
+    }
+
+    /// A helper that cannot be removed does not hide how far the deletion got,
+    /// and what the container runtime said stays in the log.
+    #[test]
+    fn a_helper_that_cannot_be_removed_keeps_the_count_and_hides_the_runtime() {
+        let helper = "temps-backup-cleanup-7";
+        let runtime = || bollard::errors::Error::DockerResponseServerError {
+            status_code: 500,
+            message: "dial unix /run/private.sock: refused".to_string(),
+        };
+        let partial = |deleted_objects| BackupError::PartialDeletion {
+            backup_id: "backup-7".to_string(),
+            deleted_objects,
+            reason: "archive cleanup failed".to_string(),
+        };
+        let unavailable =
+            helper_unavailable("backup-7", "it could not be started", "host-9 is down");
+        for (result, count, says) in [
+            (Ok(()), 1, "the backup itself is gone"),
+            (Err(partial(1)), 1, "archive cleanup failed"),
+            (Err(partial(0)), 0, "archive cleanup failed"),
+            (Err(unavailable), 0, "it could not be started"),
+        ] {
+            let error = helper_not_removed("backup-7", helper, &result, &runtime());
+            assert!(
+                matches!(&error, BackupError::PartialDeletion { deleted_objects, .. }
+                    if *deleted_objects == count),
+                "{error:?}"
+            );
+            let message = error.to_string();
+            assert!(message.contains(says), "{message}");
+            for hidden in [helper, "private.sock", "host-9"] {
+                assert!(!message.contains(hidden), "{message}");
+            }
+        }
     }
 
     #[test]
