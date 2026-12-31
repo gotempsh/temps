@@ -230,7 +230,10 @@ is a new dependency to justify against the 2 GB target.
   that environment, not only first seen there. `error_group_environments`
   holds one row per group and environment, added with the pair's first
   event, so no filter scans `error_events` for it. The same new row is what
-  fires a `new_issue` rule limited to that environment, once.
+  fires a `new_issue` rule limited to that environment, once. An upgrade
+  runs migrations before it restarts the server, so the earlier release
+  still stores events without that row. For a week after the migration, the
+  server looks for those events and records their environments as known.
 
 ### D1.2 Merge and split
 
@@ -257,6 +260,9 @@ is a new dependency to justify against the 2 GB target.
 - A merge does not rewrite the environments either: a survivor counts as
   seen wherever it or a group merged into it was. A split copies them, so
   the new group is not announced again where the error already happened.
+  Events count the same way: in a time range, and for an alert rule limited
+  to an environment, the survivor's include those of the groups merged into
+  it.
 
 ### D1.3 Ignore until
 

@@ -12867,7 +12867,7 @@
             ]
           },
           "environment_id": {
-            "description": "Only groups with at least one event in this environment.",
+            "description": "Only groups with at least one event in this environment, or split\nfrom a group that has one.",
             "format": "int32",
             "type": [
               "integer",

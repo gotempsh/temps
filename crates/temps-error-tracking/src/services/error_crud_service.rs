@@ -520,7 +520,8 @@ impl ErrorCRUDService {
     }
 
     /// Return the set of `error_group_id` values that have at least one event in the given
-    /// time window for the project (and optionally a specific environment).
+    /// time window for the project (and optionally a specific environment), themselves or
+    /// through a group merged into them.
     ///
     /// Always time-bounded — safe to call against the TimescaleDB hypertable.
     async fn get_candidate_group_ids(
@@ -535,36 +536,32 @@ impl ErrorCRUDService {
             error_group_id: i32,
         }
 
-        let rows = if let Some(env_id) = environment_id {
-            ErrorGroupIdRow::find_by_statement(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                r#"
+        let rows = ErrorGroupIdRow::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            r#"
+                WITH own AS (
                     SELECT DISTINCT error_group_id
                     FROM error_events
                     WHERE project_id = $1
                         AND timestamp >= $2
                         AND timestamp <= $3
-                        AND environment_id = $4
-                "#,
-                vec![project_id.into(), start.into(), end.into(), env_id.into()],
-            ))
-            .all(self.db.as_ref())
-            .await?
-        } else {
-            ErrorGroupIdRow::find_by_statement(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                r#"
-                    SELECT DISTINCT error_group_id
-                    FROM error_events
-                    WHERE project_id = $1
-                        AND timestamp >= $2
-                        AND timestamp <= $3
-                "#,
-                vec![project_id.into(), start.into(), end.into()],
-            ))
-            .all(self.db.as_ref())
-            .await?
-        };
+                        AND ($4::int IS NULL OR environment_id = $4)
+                )
+                SELECT error_group_id FROM own
+                UNION
+                SELECT g.merged_into_group_id
+                FROM own JOIN error_groups g ON g.id = own.error_group_id
+                WHERE g.merged_into_group_id IS NOT NULL
+            "#,
+            [
+                project_id.into(),
+                start.into(),
+                end.into(),
+                environment_id.into(),
+            ],
+        ))
+        .all(self.db.as_ref())
+        .await?;
 
         Ok(rows.into_iter().map(|r| r.error_group_id).collect())
     }
@@ -614,6 +611,32 @@ impl ErrorCRUDService {
                 .and_where(Expr::col((events.clone(), Alias::new("environment_id"))).eq(env_id));
         }
 
+        // An event counts for its own group and for the one that group was
+        // merged into. The list query keeps whichever of them it shows.
+        let own = Alias::new("own_counts");
+        let source = Alias::new("source");
+        let rolled = Alias::new("rolled_counts");
+        let mut roll_query = Query::select();
+        roll_query
+            .expr_as(
+                Expr::cust("unnest(ARRAY[source.id, source.merged_into_group_id])"),
+                group_id.clone(),
+            )
+            .column((own.clone(), event_count.clone()))
+            .from_subquery(count_query, own.clone())
+            .join_as(
+                JoinType::InnerJoin,
+                error_groups::Entity,
+                source.clone(),
+                Expr::col((source, error_groups::Column::Id)).equals((own, group_id.clone())),
+            );
+        let mut count_query = Query::select();
+        count_query
+            .column((rolled.clone(), group_id.clone()))
+            .expr_as(Expr::cust("SUM(event_count)"), event_count.clone())
+            .from_subquery(roll_query, rolled.clone())
+            .group_by_col((rolled, group_id.clone()));
+
         let offset = page.saturating_sub(1).saturating_mul(page_size);
         let order = if sort_order == Some("asc") {
             Order::Asc
@@ -645,7 +668,8 @@ impl ErrorCRUDService {
     }
 
     /// Compute `events_in_range` and `affected_users` for a specific set of group IDs within
-    /// the given time window.  Runs a single aggregation query — not N+1 per group.
+    /// the given time window.  Runs a single aggregation query — not N+1 per group.  Like a
+    /// group's total, both include the events of the groups merged into it.
     ///
     /// `COUNT(DISTINCT visitor_id)` inherently skips NULLs in PostgreSQL.
     async fn compute_range_aggregates(
@@ -660,56 +684,32 @@ impl ErrorCRUDService {
             return Ok(vec![]);
         }
 
-        // Build individual placeholders starting at $4 for group IDs.
-        // Page size is capped at 100, so this list is always bounded.
-        let id_placeholders: String = group_ids
-            .iter()
-            .enumerate()
-            .map(|(i, _)| format!("${}", i + 4))
-            .collect::<Vec<_>>()
-            .join(", ");
-
-        let mut params: Vec<sea_orm::Value> = vec![project_id.into(), start.into(), end.into()];
-        for id in group_ids {
-            params.push((*id).into());
-        }
-
-        let sql = if let Some(env_id) = environment_id {
-            let env_placeholder = format!("${}", group_ids.len() + 4);
-            params.push(env_id.into());
-            format!(
-                r#"
-                    SELECT
-                        error_group_id,
-                        COUNT(*) AS events_in_range,
-                        COUNT(DISTINCT visitor_id) AS affected_users
-                    FROM error_events
-                    WHERE project_id = $1
-                        AND timestamp >= $2
-                        AND timestamp <= $3
-                        AND error_group_id IN ({})
-                        AND environment_id = {}
-                    GROUP BY error_group_id
-                "#,
-                id_placeholders, env_placeholder
-            )
-        } else {
-            format!(
-                r#"
-                    SELECT
-                        error_group_id,
-                        COUNT(*) AS events_in_range,
-                        COUNT(DISTINCT visitor_id) AS affected_users
-                    FROM error_events
-                    WHERE project_id = $1
-                        AND timestamp >= $2
-                        AND timestamp <= $3
-                        AND error_group_id IN ({})
-                    GROUP BY error_group_id
-                "#,
-                id_placeholders
-            )
-        };
+        // Page size is capped at 100, so the list of IDs is bounded.
+        let sql = r#"
+            SELECT
+                counted.survivor AS error_group_id,
+                COUNT(*) AS events_in_range,
+                COUNT(DISTINCT e.visitor_id) AS affected_users
+            FROM (
+                SELECT id AS source, id AS survivor FROM error_groups WHERE id = ANY($4::int[])
+                UNION ALL
+                SELECT id, merged_into_group_id FROM error_groups
+                WHERE merged_into_group_id = ANY($4::int[])
+            ) counted
+            JOIN error_events e ON e.error_group_id = counted.source
+            WHERE e.project_id = $1
+                AND e.timestamp >= $2
+                AND e.timestamp <= $3
+                AND ($5::int IS NULL OR e.environment_id = $5)
+            GROUP BY counted.survivor
+        "#;
+        let params: Vec<sea_orm::Value> = vec![
+            project_id.into(),
+            start.into(),
+            end.into(),
+            group_ids.to_vec().into(),
+            environment_id.into(),
+        ];
 
         ErrorGroupRangeAggregate::find_by_statement(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,

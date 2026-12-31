@@ -80,6 +80,9 @@ fn later_in_batch<'a>(
                     after.visitor_events += 1;
                     after.visitor_event_ids.extend(outcome.event_id);
                 }
+                if facts.has_user_context {
+                    after.user_event_ids.extend(outcome.event_id);
+                }
                 this
             };
             Later {

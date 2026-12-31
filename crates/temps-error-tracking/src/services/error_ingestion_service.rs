@@ -491,6 +491,7 @@ impl ErrorIngestionService {
         let reached = super::group_environments::record(
             &tx,
             [(group_id, error_data.environment_id, event_time)],
+            &[event_id],
         )
         .await?;
         let current_status = super::group_workflow::count_event::count_event_in_group(

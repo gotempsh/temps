@@ -471,6 +471,9 @@ pub(crate) struct LaterInBatch {
     /// count of distinct users: a user only a later event brings is not one
     /// yet. Bounded by the batch size.
     pub visitor_event_ids: Vec<i64>,
+    /// Row IDs of the later events that name a user in any way. Bounded by
+    /// the batch size.
+    pub user_event_ids: Vec<i64>,
 }
 
 impl LaterInBatch {
@@ -640,13 +643,14 @@ fn alert_environment(rule: &error_alert_rules::Model, group: &error_groups::Mode
     rule.environment_filter.or(group.environment_id)
 }
 
-/// The group's events a rule counts: those of its environment, or all.
+/// The events of `group_ids` ([`ErrorAlertService::rule_groups`]) a rule
+/// counts: those of its environment, or all.
 fn rule_events(
     rule: &error_alert_rules::Model,
-    group: &error_groups::Model,
+    group_ids: Vec<i32>,
 ) -> sea_orm::Select<error_events::Entity> {
     let events =
-        error_events::Entity::find().filter(error_events::Column::ErrorGroupId.eq(group.id));
+        error_events::Entity::find().filter(error_events::Column::ErrorGroupId.is_in(group_ids));
     match rule.environment_filter {
         Some(environment_id) => {
             events.filter(error_events::Column::EnvironmentId.eq(environment_id))
@@ -1922,7 +1926,7 @@ impl ErrorAlertService {
             return false;
         };
 
-        let count = rule_events(rule, group)
+        let count = rule_events(rule, self.rule_groups(rule, group).await)
             .filter(error_events::Column::CreatedAt.gte(window_start))
             .count(self.db.as_ref())
             .await
@@ -1937,9 +1941,14 @@ impl ErrorAlertService {
         group: &error_groups::Model,
         later: &LaterInBatch,
     ) -> bool {
+        if let Some(environment_id) = rule.environment_filter {
+            return self
+                .is_first_user_in(rule, group, environment_id, later)
+                .await;
+        }
         // Check if this is the first event with user context in this group
         // by counting events that have visitor_id set
-        let user_event_count = rule_events(rule, group)
+        let user_event_count = rule_events(rule, vec![group.id])
             .filter(error_events::Column::VisitorId.is_not_null())
             .count(self.db.as_ref())
             .await
@@ -1947,6 +1956,78 @@ impl ErrorAlertService {
 
         // Fire only when first user event (count == 1 means we just added the first one)
         user_event_count as i64 - later.visitor_events == 1
+    }
+
+    /// Whether the evaluated event, which names a user, is the group's first
+    /// one in the environment that does. The user counts however the SDK named
+    /// them, as when the group is created: a server SDK sends an ID or an
+    /// email and no visitor.
+    async fn is_first_user_in(
+        &self,
+        rule: &error_alert_rules::Model,
+        group: &error_groups::Model,
+        environment_id: i32,
+        later: &LaterInBatch,
+    ) -> bool {
+        // The newest two are enough to tell, and leave the payloads of the
+        // others unread.
+        let named = self
+            .db
+            .query_all(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT id FROM error_events \
+                 WHERE error_group_id = ANY($1::int[]) AND environment_id = $2 \
+                   AND id <> ALL($3::bigint[]) \
+                   AND (visitor_id IS NOT NULL OR data #>> '{user,user_id}' IS NOT NULL \
+                        OR data #>> '{user,email}' IS NOT NULL) \
+                 ORDER BY timestamp DESC LIMIT 2",
+                [
+                    self.rule_groups(rule, group).await.into(),
+                    environment_id.into(),
+                    later.user_event_ids.clone().into(),
+                ],
+            ))
+            .await;
+        match named {
+            Ok(events) => events.len() == 1,
+            Err(e) => {
+                error!(
+                    "Failed to read the users of error group {} in environment {} for rule {}: {}",
+                    group.id, environment_id, rule.id, e
+                );
+                false
+            }
+        }
+    }
+
+    /// The groups whose events a rule counts for `group`. For a rule limited
+    /// to an environment these include the ones merged into it, as they do
+    /// for the environments it was seen in. A rule for every environment
+    /// counts only the group's own, as it always did.
+    async fn rule_groups(
+        &self,
+        rule: &error_alert_rules::Model,
+        group: &error_groups::Model,
+    ) -> Vec<i32> {
+        let mut ids = vec![group.id];
+        if rule.environment_filter.is_none() {
+            return ids;
+        }
+        match error_groups::Entity::find()
+            .select_only()
+            .column(error_groups::Column::Id)
+            .filter(error_groups::Column::MergedIntoGroupId.eq(group.id))
+            .into_tuple::<i32>()
+            .all(self.db.as_ref())
+            .await
+        {
+            Ok(merged) => ids.extend(merged),
+            Err(e) => error!(
+                "Failed to read the groups merged into error group {} for rule {}: {}",
+                group.id, rule.id, e
+            ),
+        }
+        ids
     }
 
     /// The group's distinct users, as of the evaluated event, reach the
@@ -1972,10 +2053,11 @@ impl ErrorAlertService {
             sea_orm::FromQueryResult::find_by_statement(sea_orm::Statement::from_sql_and_values(
                 sea_orm::DatabaseBackend::Postgres,
                 "SELECT COUNT(DISTINCT visitor_id) as count FROM error_events \
-                 WHERE error_group_id = $1 AND visitor_id IS NOT NULL AND id <> ALL($2::bigint[]) \
+                 WHERE error_group_id = ANY($1::int[]) AND visitor_id IS NOT NULL \
+                   AND id <> ALL($2::bigint[]) \
                    AND ($3::int IS NULL OR environment_id = $3)",
                 vec![
-                    group.id.into(),
+                    self.rule_groups(rule, group).await.into(),
                     later.visitor_event_ids.clone().into(),
                     rule.environment_filter.into(),
                 ],

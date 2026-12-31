@@ -102,9 +102,12 @@ impl BulkGroupAction {
 pub struct BulkGroupFilter {
     /// Only groups currently in this status.
     pub status: Option<String>,
-    /// Only groups seen in this environment, first or later.
+    /// Only groups seen in this environment, first or later, themselves or
+    /// through a group merged into them. A group split from another one counts
+    /// as seen where that one was, also before it has events of its own.
     pub environment_id: Option<i32>,
-    /// With `end_date`: only groups with at least one event in the window.
+    /// With `end_date`: only groups with at least one event in the window,
+    /// their own or of a group merged into them.
     pub start_date: Option<DateTime<Utc>>,
     pub end_date: Option<DateTime<Utc>>,
     /// Case-insensitive substring of the title, error type or message.
@@ -148,6 +151,11 @@ struct FilterSql {
 }
 
 impl GroupWorkflowService {
+    /// See [`super::group_environments::reconcile`].
+    pub(crate) async fn reconcile_environments(&self) -> Result<Option<u64>, ErrorTrackingError> {
+        super::group_environments::reconcile(self.db.as_ref()).await
+    }
+
     pub fn new(db: Arc<DatabaseConnection>) -> Self {
         Self { db }
     }
@@ -490,7 +498,9 @@ fn filter_sql(
                 .unwrap_or_default();
             // Always time-bounded: error_events is a hypertable.
             conditions.push(format!(
-                "EXISTS (SELECT 1 FROM error_events e WHERE e.error_group_id = g.id \
+                "EXISTS (SELECT 1 FROM error_events e WHERE e.error_group_id = ANY(ARRAY( \
+                   SELECT m.id FROM error_groups m \
+                   WHERE m.id = g.id OR m.merged_into_group_id = g.id)) \
                  AND e.project_id = g.project_id AND e.timestamp >= ${start_index} \
                  AND e.timestamp <= ${end_index}{environment})"
             ));

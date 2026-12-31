@@ -499,6 +499,7 @@ impl ErrorIngestionService {
             &tx,
             rows.iter()
                 .map(|(index, group_id, at)| (*group_id, events[*index].data.environment_id, *at)),
+            &event_ids,
         )
         .await?;
 

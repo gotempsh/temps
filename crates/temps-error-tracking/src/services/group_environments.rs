@@ -21,6 +21,21 @@ use serde_json::json;
 
 use super::types::ErrorTrackingError;
 
+/// The migration that began to record environments, by its name in
+/// `seaql_migrations`.
+const RECORDING_BEGAN: &str = "m20261231_000001_create_error_group_environments";
+
+/// How long after that migration a server of the earlier release may still
+/// store events. It runs until the upgrade restarts it, and records nothing.
+const EARLIER_SERVER_DAYS: i32 = 7;
+
+/// How often [`reconcile`] runs while an earlier server may be writing.
+pub(crate) const RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// When [`reconcile`] first runs after a start, so that a server that hands
+/// over to this one has stopped.
+pub(crate) const RECONCILE_DELAY: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// SQL condition: the group `group_id` (a column) was seen in the
 /// environment bound as `$environment`, itself or through a group merged
 /// into it.
@@ -45,7 +60,7 @@ pub(crate) fn seen_in(environment_id: i32) -> SimpleExpr {
 /// Record that the groups had events in the environments, for `(group,
 /// environment, time)` of each event, and return the pairs that are new: no
 /// earlier event of the group, or of a group merged into it, was in that
-/// environment.
+/// environment. `event_ids` are the rows of those same events.
 ///
 /// Runs in the ingest transaction with the group rows locked, so of two
 /// concurrent first events exactly one sees the pair as new. A known pair is
@@ -54,6 +69,7 @@ pub(crate) fn seen_in(environment_id: i32) -> SimpleExpr {
 pub(crate) async fn record<C: ConnectionTrait>(
     tx: &C,
     events: impl IntoIterator<Item = (i32, Option<i32>, DateTime<Utc>)>,
+    event_ids: &[i64],
 ) -> Result<HashSet<(i32, i32)>, ErrorTrackingError> {
     let mut pairs: HashMap<(i32, i32), DateTime<Utc>> = HashMap::new();
     for (group_id, environment_id, at) in events {
@@ -88,7 +104,99 @@ pub(crate) async fn record<C: ConnectionTrait>(
             [serde_json::Value::Array(pairs).into()],
         ))
         .await?;
-    rows.into_iter().map(pair).collect()
+    let mut added = rows.into_iter().map(pair).collect::<Result<_, _>>()?;
+    forget_known(tx, &mut added, event_ids).await?;
+    Ok(added)
+}
+
+/// Take out of `added` the pairs an earlier server stored an event of after
+/// the migration, and mark them as known: it was not recorded, but it was the
+/// group's first event there. Costs a query only when a pair is new, and
+/// reads events only while an earlier server may have been writing.
+async fn forget_known<C: ConnectionTrait>(
+    tx: &C,
+    added: &mut HashSet<(i32, i32)>,
+    event_ids: &[i64],
+) -> Result<(), ErrorTrackingError> {
+    if added.is_empty() {
+        return Ok(());
+    }
+    let (groups, environments): (Vec<i32>, Vec<i32>) = added.iter().copied().unzip();
+    let known = tx
+        .query_all(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE error_group_environments seen SET backfilled = TRUE \
+             FROM unnest($1::int[], $2::int[]) AS added(g, e), \
+                  (SELECT to_timestamp(applied_at) AS at FROM seaql_migrations \
+                   WHERE version = $4 \
+                     AND to_timestamp(applied_at) > NOW() - make_interval(days => $5)) began \
+             WHERE seen.error_group_id = added.g AND seen.environment_id = added.e \
+               AND EXISTS (SELECT 1 FROM error_events ev \
+                 WHERE ev.error_group_id = added.g AND ev.environment_id = added.e \
+                   AND ev.timestamp >= began.at - INTERVAL '1 day' \
+                   AND ev.id <> ALL($3::bigint[])) \
+             RETURNING seen.error_group_id, seen.environment_id",
+            [
+                groups.into(),
+                environments.into(),
+                event_ids.to_vec().into(),
+                RECORDING_BEGAN.into(),
+                EARLIER_SERVER_DAYS.into(),
+            ],
+        ))
+        .await?;
+    for row in known {
+        added.remove(&pair(row)?);
+    }
+    Ok(())
+}
+
+/// Record, as already known, the pairs of the events an earlier server stored
+/// between the migration and its own restart. Returns how many there were, or
+/// `None` once no earlier server can be writing any more.
+///
+/// An event and its pair are committed together by this server, so whatever
+/// has no pair here is an earlier server's.
+pub(crate) async fn reconcile<C: ConnectionTrait>(
+    db: &C,
+) -> Result<Option<u64>, ErrorTrackingError> {
+    let began: Option<DateTime<Utc>> = db
+        .query_one(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT to_timestamp(applied_at) AS at FROM seaql_migrations \
+             WHERE version = $1 AND to_timestamp(applied_at) > NOW() - make_interval(days => $2)",
+            [RECORDING_BEGAN.into(), EARLIER_SERVER_DAYS.into()],
+        ))
+        .await?
+        .map(|row| row.try_get("", "at"))
+        .transpose()?;
+    let Some(began) = began else {
+        return Ok(None);
+    };
+    let added = db
+        .execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO error_group_environments \
+               (error_group_id, environment_id, first_seen, backfilled) \
+             SELECT s.error_group_id, s.environment_id, s.first_seen, TRUE \
+             FROM (SELECT project_id, error_group_id, environment_id, \
+                          MIN(timestamp) AS first_seen \
+                   FROM error_events \
+                   WHERE timestamp >= $1 AND environment_id IS NOT NULL \
+                   GROUP BY project_id, error_group_id, environment_id) s \
+             JOIN error_groups g ON g.id = s.error_group_id AND g.project_id = s.project_id \
+             JOIN environments e ON e.id = s.environment_id AND e.project_id = s.project_id \
+             WHERE NOT EXISTS (SELECT 1 FROM error_group_environments seen \
+               WHERE seen.error_group_id = s.error_group_id \
+                 AND seen.environment_id = s.environment_id) \
+             ORDER BY s.error_group_id, s.environment_id \
+             ON CONFLICT DO NOTHING",
+            // An event keeps the time its application gave it.
+            [(began - chrono::Duration::days(1)).into()],
+        ))
+        .await?
+        .rows_affected();
+    Ok(Some(added))
 }
 
 /// Which of the groups were seen in which of the environments, themselves or
@@ -114,8 +222,9 @@ pub(crate) async fn seen_pairs<C: ConnectionTrait>(
     rows.into_iter().map(pair).collect()
 }
 
-/// Whether the group was already seen in the environment when Temps began to
-/// record it, so that its arrival there is no news.
+/// Whether the group's arrival in the environment is no news: it was already
+/// there when Temps began to record it, or the group was split from one that
+/// was announced there.
 pub(crate) async fn known_before_recording<C: ConnectionTrait>(
     db: &C,
     group_id: i32,
@@ -137,7 +246,9 @@ pub(crate) async fn known_before_recording<C: ConnectionTrait>(
 /// Give a group split out of another one that group's environments.
 ///
 /// The errors it receives from now on were already happening there, so their
-/// next event is not a new issue in any of them.
+/// next event is not a new issue in any of them. Where the original was known
+/// or announced before, the new group counts as known, or a rule that waits
+/// for a minimum number of events would announce the same errors again.
 pub(crate) async fn copy_to_split<C: ConnectionTrait>(
     tx: &C,
     group_id: i32,
@@ -145,9 +256,14 @@ pub(crate) async fn copy_to_split<C: ConnectionTrait>(
 ) -> Result<(), ErrorTrackingError> {
     tx.execute(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
-        "INSERT INTO error_group_environments (error_group_id, environment_id, first_seen) \
-         SELECT $2, environment_id, first_seen FROM error_group_environments \
-         WHERE error_group_id = $1",
+        "INSERT INTO error_group_environments \
+           (error_group_id, environment_id, first_seen, backfilled) \
+         SELECT $2, seen.environment_id, seen.first_seen, seen.backfilled OR EXISTS ( \
+             SELECT 1 FROM error_alert_fires fired \
+             JOIN error_alert_rules rule ON rule.id = fired.rule_id \
+             WHERE fired.error_group_id = $1 AND rule.trigger_type = 'new_issue' \
+               AND rule.environment_filter = seen.environment_id) \
+         FROM error_group_environments seen WHERE seen.error_group_id = $1",
         [group_id.into(), new_group_id.into()],
     ))
     .await?;

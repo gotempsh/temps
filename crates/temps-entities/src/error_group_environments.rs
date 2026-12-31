@@ -16,7 +16,8 @@ pub struct Model {
     pub environment_id: i32,
     pub first_seen: DBDateTime,
     /// The pair was seen before Temps recorded them, so its first event was
-    /// never announced and a `new_issue` rule must not announce it now.
+    /// never announced and a `new_issue` rule must not announce it now. Also
+    /// set for a group split from one that was announced there.
     pub backfilled: bool,
 }
 
