@@ -183,7 +183,7 @@ test.each([
   expect(markup).toContain('orders-db')
 })
 
-test('a restore into a new service names that service and its source', () => {
+test('a restore into a new service names it and does not guess where the backup came from', () => {
   const markup = renderToStaticMarkup(
     <table>
       <tbody>
@@ -193,14 +193,17 @@ test('a restore into a new service names that service and its source', () => {
           operation_type="EXTERNAL_SERVICE_RESTORE_RUN"
           data={{
             status: 'started',
-            source_service_name: 'original',
+            source_service_name: 'reports-db',
             target_service_name: 'new-db',
+            backup_origin_service_ids: [7],
+            cross_service: true,
           }}
         />
       </tbody>
     </table>
   )
   expect(markup).toContain(
-    'Started restoring external service &quot;new-db&quot; from a backup of &quot;original&quot;'
+    'Started restoring external service &quot;new-db&quot; from a backup'
   )
+  expect(markup).not.toContain('reports-db')
 })

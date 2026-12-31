@@ -342,13 +342,11 @@ function describe(
           : status === 'failed'
             ? 'Failed to restore'
             : 'Started restoring'
-      const target = get<string>(data, 'target_service_name')
-      const from =
-        target && sourceServiceName
-          ? `a backup of "${sourceServiceName}"`
-          : 'a backup'
-      const restored = target ?? sourceServiceName
-      return `${verb} external service${restored ? ` "${restored}"` : ''} from ${from}`
+      // `source_service_name` is the service the restore was started on. The
+      // backup may come from another one, so its origin is not named here.
+      const restored =
+        get<string>(data, 'target_service_name') ?? sourceServiceName
+      return `${verb} external service${restored ? ` "${restored}"` : ''} from a backup`
     }
     case 'EXTERNAL_SERVICE_PROJECT_LINKED':
       return projectSlug ? (
