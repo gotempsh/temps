@@ -3454,7 +3454,7 @@ mod tests {
         let created = create_git_provider(db, &encryption, "SECRET-token", "octocat", admin.id)
             .await
             .unwrap();
-        let stored = git_providers::Entity::find_by_id(created.provider_id)
+        let stored = temps_entities::git_providers::Entity::find_by_id(created.provider_id)
             .one(db)
             .await
             .unwrap()

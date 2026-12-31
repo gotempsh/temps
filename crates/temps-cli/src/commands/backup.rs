@@ -2694,6 +2694,7 @@ mod tests {
             service_model: &service,
             database: test_db.db.as_ref(),
             decrypted_config: r#"{"password":"service-password-value"}"#,
+            records: temps_providers::services::RestoreRecords::Live,
         })
         .await
         .unwrap_err()

@@ -430,16 +430,16 @@ mod tests {
 
         let refused = create_audited_key(&test_db.db, &service, owner.id, expiring(31))
             .await
-            .err()
-            .expect("longer than the limit allows");
+            .expect_err("longer than the limit allows");
         assert!(refused.to_string().contains("30"), "{refused}");
         assert!(host_rows(test_db.db.as_ref(), "temps api-key")
             .await
             .is_empty());
 
-        create_audited_key(&test_db.db, &service, owner.id, expiring(20))
+        let (_, audited) = create_audited_key(&test_db.db, &service, owner.id, expiring(20))
             .await
             .unwrap();
+        audited.report_on_stderr();
         assert_eq!(
             host_rows(test_db.db.as_ref(), "temps api-key").await.len(),
             1

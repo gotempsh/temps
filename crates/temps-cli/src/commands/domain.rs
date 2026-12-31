@@ -15,6 +15,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+use temps_entities::domains;
 use temps_schema::establish_connection;
 use x509_parser::prelude::*;
 
