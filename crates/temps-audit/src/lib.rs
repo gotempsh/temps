@@ -4,6 +4,7 @@
 // Re-export audit traits from core for convenience
 pub use temps_core::{AuditContext, AuditEvent, AuditOperation};
 
+pub mod chain;
 pub mod handlers;
 pub mod services;
 

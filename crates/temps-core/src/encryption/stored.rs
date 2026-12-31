@@ -154,6 +154,7 @@ pub const ENCRYPTED_COLUMNS: &[EncryptedColumn] = &[
     whole("analytics_identity_salts", "salt"),
     whole("approval_requests", "request_body_encrypted"),
     whole("approval_requests", "sealed_details_encrypted"),
+    whole("audit_chain_state", "signing_key_encrypted"),
     whole("ci_build_executor", "config_encrypted"),
     whole("ci_builds", "executor_encrypted"),
     whole("ci_builds", "spec_encrypted"),
