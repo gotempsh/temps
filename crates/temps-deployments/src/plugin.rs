@@ -365,6 +365,10 @@ impl TempsPlugin for DeploymentsPlugin {
                 .require_service::<temps_registry_logins::RegistryLoginService>()
                 as Arc<dyn temps_registry_logins::RegistryCredentialSource>;
 
+            // Required: without it, stopping the server would leave the
+            // shells of open container terminals running.
+            let exit = context.require_service::<temps_core::HandoffGates>();
+
             // Create DeploymentService
             let workload_sources = context
                 .require_service::<temps_core::WorkloadSources>()
@@ -384,7 +388,8 @@ impl TempsPlugin for DeploymentsPlugin {
                     host_policy.clone(),
                     registry_logins.clone(),
                 )
-                .with_workload_sources(workload_sources.clone()),
+                .with_workload_sources(workload_sources.clone())
+                .with_exit(exit.as_ref().clone()),
             );
             // Wire telemetry for deploy-funnel events (rollback_triggered).
             deployment_service.set_telemetry(telemetry.clone());

@@ -87,6 +87,7 @@ temps-sandbox-providers = { path = "../temps-sandbox-providers" }
 temps-agent-core = { path = "../temps-agent-core" }
 base64 = { workspace = true }
 tempfile = { workspace = true }
+tokio-tungstenite = { workspace = true }
 
 [dev-dependencies]
 # The real engines behind the service runtime, for the workload tests.
@@ -98,6 +99,8 @@ temps-entities = { path = "../temps-entities" }
 # The control plane's side of a change to a service on a worker.
 temps-dns = { path = "../temps-dns" }
 temps-test-utils = { path = "../temps-test-utils" }
+temps-test-containers = { path = "../temps-test-containers" }
+testcontainers = { workspace = true }
 sea-orm = { workspace = true }
 # Lists the bucket of the worker WAL-G proof.
 aws-sdk-s3 = { workspace = true }

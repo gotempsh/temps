@@ -103,6 +103,9 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // environment's setting says (ADR-135), EnvironmentsRead: a boolean and
     // the reason, no machine list and no secrets.
     "get_container_exec_availability",
+    // Whether the caller can open a terminal on a container, and if not why
+    // (permission, host policy, setting): it opens none and holds no secrets.
+    "get_container_terminal_capability",
     "get_environment_domains",
     "get_environment_crons",
     // Where a Compose stack lives, drift and a pending move: node ids
