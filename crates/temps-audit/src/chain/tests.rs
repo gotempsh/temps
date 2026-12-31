@@ -1183,6 +1183,7 @@ async fn an_export_continues_across_a_collapse() {
     assert_eq!(rest[1]["seq"], 302);
     assert_eq!(rest[1]["prev_hash"], rest[0]["hash"]);
     assert_eq!(rest[2]["head_seq"], 302);
+    assert_eq!(rest[2]["ends_at_sealed_head"], true);
     fixture.done().await;
 }
 
@@ -1249,6 +1250,34 @@ async fn an_export_of_a_log_cut_short_says_so() {
         )
         .await;
     assert_eq!(said(&fixture.export().await), false);
+    fixture.done().await;
+}
+
+/// The entries at the end are removed while an export runs, and its sealed head
+/// is left alone. The lines join, so the trailer has to say the end is missing.
+#[tokio::test]
+async fn an_export_whose_end_is_removed_while_it_runs_says_so() {
+    let Some(fixture) = Fixture::with_rows(EXPORT_ROWS).await else {
+        return;
+    };
+    let mut stream = Box::pin(fixture.chain.clone().export().await.unwrap());
+    // The header, then the first batch of entries.
+    let mut bytes = stream.try_next().await.unwrap().unwrap().to_vec();
+    bytes.extend_from_slice(&stream.try_next().await.unwrap().unwrap());
+    fixture
+        .sql(&format!(
+            "DELETE FROM audit_chain_links WHERE seq > {}",
+            EXPORT_ROWS - 10
+        ))
+        .await;
+    while let Some(batch) = stream.try_next().await.unwrap() {
+        bytes.extend_from_slice(&batch);
+    }
+    let trailer: serde_json::Value =
+        serde_json::from_str(std::str::from_utf8(&bytes).unwrap().lines().last().unwrap()).unwrap();
+    assert_eq!(trailer["type"], "trailer");
+    assert_eq!(trailer["head_seq"], EXPORT_ROWS - 10);
+    assert_eq!(trailer["ends_at_sealed_head"], false);
     fixture.done().await;
 }
 
@@ -1319,6 +1348,7 @@ async fn an_export_ends_after_a_run_that_grew_past_its_end() {
     assert_eq!(run["seq"], EXPORT_ROWS + 1);
     assert_eq!(run["last_seq"], EXPORT_ROWS + 5);
     assert_eq!(trailer["head_seq"], EXPORT_ROWS + 5);
+    assert_eq!(trailer["ends_at_sealed_head"], true);
     assert_eq!(trailer["head_hash"], run["hash"]);
     fixture.done().await;
 }

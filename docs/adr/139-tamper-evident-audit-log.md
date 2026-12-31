@@ -134,8 +134,9 @@ entry, every entry with its row, and a trailer with the last position and hash.
 A file without a trailer was cut short. The export ends at the entry that was
 last when it began, so a slow client does not follow a busy log for ever; rows
 written meanwhile are in the next export. The trailer says how many rows were
-still waiting to be linked, and whether the chain ended at its sealed head:
-without that, an export of a log cut short would look like a good copy. Batches
+still waiting to be linked, and whether the chain ended at its sealed head and
+the export reached that end: without that, an export of a log cut short, before
+the export or while it ran, would look like a good copy. Batches
 are bounded by rows (200) and payload (4 MB), no database connection is held
 between them, and two exports may run at once. An export is itself audited; as
 elsewhere, a failure to store that row is logged and does not stop the export.

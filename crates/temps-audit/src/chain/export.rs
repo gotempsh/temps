@@ -93,9 +93,10 @@ enum Line<'a> {
         lines: u64,
         head_seq: i64,
         head_hash: String,
-        /// Whether the chain ended at its sealed head when the export began.
-        /// `false` when entries were removed from its end, which the lines
-        /// above cannot show.
+        /// Whether the chain ended at its sealed head when the export began,
+        /// and the lines above reach that end. `false` when entries were
+        /// removed from its end, before the export or while it ran, which the
+        /// lines above cannot show.
         ends_at_sealed_head: bool,
         /// Rows written and not linked when the export began. They are not in
         /// this file, like any row written later; the next export has them.
@@ -165,6 +166,8 @@ struct End {
     state: audit_chain_state::Model,
     /// The last link.
     seq: i64,
+    /// The last entry it covers.
+    last_seq: i64,
     /// The last audit row.
     row_id: i32,
     at_sealed_head: bool,
@@ -268,12 +271,16 @@ impl ChainService {
                 yield lines.take();
             }
 
+            // Links are read again for each batch, so those at the end can be
+            // removed after the end was fixed. Retention never ends a run
+            // earlier than the entries it merged.
+            let reached_end = head.0 >= end.last_seq;
             let written = lines.written;
             lines.push(&Line::Trailer {
                 lines: written,
                 head_seq: head.0,
                 head_hash: head.1,
-                ends_at_sealed_head: end.at_sealed_head,
+                ends_at_sealed_head: end.at_sealed_head && reached_end,
                 pending: end.pending,
             })?;
             yield lines.take();
@@ -314,7 +321,8 @@ impl ChainService {
         Ok(End {
             at_sealed_head,
             state,
-            seq: last.map_or(0, |link| link.seq),
+            seq: last.as_ref().map_or(0, |link| link.seq),
+            last_seq: last.as_ref().map_or(0, |link| link.last_seq),
             row_id: newest.unwrap_or(0),
             pending: pending_rows(&txn).await?.count,
         })
