@@ -336,11 +336,17 @@ impl WorkflowTask for PullExternalImageJob {
 
         let mut pull_succeeded = false;
         let mut pulled_digest: Option<String> = None;
+        // What the stream's last message said was downloaded.
+        let mut last_downloaded: Option<String> = None;
         let mut last_error: Option<String> = None;
 
         while let Some(result) = stream.next().await {
             match result {
                 Ok(info) => {
+                    last_downloaded = (info.status.as_deref() == Some("Download complete"))
+                        .then(|| info.id.clone())
+                        .flatten();
+
                     // Log progress
                     if let Some(status) = &info.status {
                         let progress = info
@@ -388,6 +394,17 @@ impl WorkflowTask for PullExternalImageJob {
                     last_error = Some(error_msg);
                 }
             }
+        }
+
+        // Podman sends neither line. It ends a pull with the ID of the image it
+        // stored, so the pull is confirmed when the reference names that image.
+        if let (false, None, Some(downloaded)) = (pull_succeeded, &last_error, &last_downloaded) {
+            pull_succeeded = docker
+                .inspect_image(&pull_reference)
+                .await
+                .ok()
+                .and_then(|image| image.id)
+                .is_some_and(|image_id| is_short_id_of(downloaded, &image_id));
         }
 
         if !pull_succeeded {
@@ -494,6 +511,16 @@ impl WorkflowTask for PullExternalImageJob {
     }
 }
 
+/// Whether `short` is `image_id` (`sha256:<hex>`) cut to at least the 12
+/// characters engines print.
+fn is_short_id_of(short: &str, image_id: &str) -> bool {
+    short.len() >= 12
+        && image_id
+            .strip_prefix("sha256:")
+            .unwrap_or(image_id)
+            .starts_with(short)
+}
+
 #[cfg(test)]
 mod registry_tests;
 
@@ -506,6 +533,120 @@ mod tests {
             temps_core::PROFILE_CONTROL_PLANE,
             temps_core::CONTROL_PLANE_DOCKER_REASON,
         ))
+    }
+
+    const STORED: &str = "eb84fdc6f2a3a064445bb2a2fbc89c515666c428d6c96b6ab68a4cd218819688";
+
+    /// Run the job against an engine whose pull answers with `stream` and that
+    /// holds the image `stored`.
+    async fn pull_from_engine(stream: &'static str, stored: Option<&'static str>) -> JobResult {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+
+        let app = axum::Router::new().fallback(move |request: axum::extract::Request| async move {
+            if request.uri().path().ends_with("/images/create") {
+                return stream.into_response();
+            }
+            match stored {
+                Some(id) => {
+                    axum::Json(serde_json::json!({ "Id": format!("sha256:{id}"), "Size": 7 }))
+                        .into_response()
+                }
+                None => (
+                    StatusCode::NOT_FOUND,
+                    axum::Json(serde_json::json!({ "message": "no such image" })),
+                )
+                    .into_response(),
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let docker = bollard::Docker::connect_with_http(
+            &format!("http://{address}"),
+            5,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .unwrap();
+        PullExternalImageJob::new(
+            "pull_external_image".to_string(),
+            "traefik/whoami:v1.10".to_string(),
+            None,
+            Arc::new(DockerHandle::available(Arc::new(docker))),
+        )
+        .execute(crate::test_utils::create_test_context(
+            "run-engine".into(),
+            1,
+            1,
+            1,
+        ))
+        .await
+        .expect("the job reports a failed pull as its result")
+    }
+
+    /// Podman's pull has no `Digest:` or `Status:` line: it ends with the ID
+    /// of the image it stored.
+    #[tokio::test]
+    async fn a_podman_pull_is_confirmed_by_the_stored_image() {
+        let stream = concat!(
+            r#"{"status":"Pulling fs layer","progressDetail":{},"id":"58dee6a49ef1"}"#,
+            "\n",
+            r#"{"status":"Download complete","progressDetail":{},"id":"58dee6a49ef1"}"#,
+            "\n",
+            r#"{"status":"Download complete","progressDetail":{},"id":"eb84fdc6f2a3"}"#,
+            "\n",
+        );
+        let result = pull_from_engine(stream, Some(STORED)).await;
+        assert_eq!(
+            result.status,
+            crate::workflow::JobStatus::Success,
+            "{:?}",
+            result.message
+        );
+    }
+
+    /// A stream that ends early never passes off a cached copy as pulled.
+    #[tokio::test]
+    async fn a_pull_that_stops_midway_is_not_confirmed_by_a_cached_image() {
+        let layer_only = concat!(
+            r#"{"status":"Download complete","progressDetail":{},"id":"58dee6a49ef1"}"#,
+            "\n",
+        );
+        let still_pulling = concat!(
+            r#"{"status":"Download complete","progressDetail":{},"id":"eb84fdc6f2a3"}"#,
+            "\n",
+            r#"{"status":"Pulling fs layer","progressDetail":{},"id":"58dee6a49ef1"}"#,
+            "\n",
+        );
+        for (stream, stored) in [
+            (layer_only, Some(STORED)),
+            (still_pulling, Some(STORED)),
+            (layer_only, None),
+            ("", Some(STORED)),
+        ] {
+            let result = pull_from_engine(stream, stored).await;
+            assert_eq!(
+                result.status,
+                crate::workflow::JobStatus::Failure,
+                "{stream}"
+            );
+            let message = result.message.unwrap_or_default();
+            assert!(
+                message.contains("without confirming a downloaded image"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_short_id_matches_only_its_own_image() {
+        let id = format!("sha256:{STORED}");
+        assert!(is_short_id_of("eb84fdc6f2a3", &id));
+        assert!(is_short_id_of("eb84fdc6f2a3", STORED));
+        assert!(!is_short_id_of("58dee6a49ef1", &id));
+        // Too short to identify an image, down to nothing at all.
+        assert!(!is_short_id_of("eb84", &id));
+        assert!(!is_short_id_of("", &id));
     }
 
     /// A registry deploy on a process with no daemon is valid: the worker node

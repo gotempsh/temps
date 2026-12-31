@@ -528,7 +528,8 @@ impl DockerRuntime {
         let labels = image_labels(&request);
 
         let docker = self.require_docker_for_build()?;
-        let extrahosts = build_extra_hosts(&docker, &request.image_name, &build_args).await;
+        let api = BuildApi::of(&docker).await;
+        let extrahosts = build_extra_hosts(&docker, api, &request.image_name, &build_args).await;
         let build_options = bollard::query_parameters::BuildImageOptions {
             dockerfile: request
                 .dockerfile_path
@@ -555,7 +556,7 @@ impl DockerRuntime {
             memory: Some(memory_i32),
             cpuquota: Some(cpu_quota_us),
             cpuperiod: Some(cpu_period_us),
-            version: if self.use_buildkit {
+            version: if self.use_buildkit && api != BuildApi::Kiri {
                 BuilderVersion::BuilderBuildKit
             } else {
                 BuilderVersion::BuilderV1
@@ -1088,6 +1089,46 @@ mod tests;
 /// the host gateway here, as it is for deployed containers.
 const BUILD_EXTRA_HOSTS: &str = "host.docker.internal:host-gateway";
 
+/// How the engine behind the Docker API takes `POST /build`, where that
+/// differs from Docker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuildApi {
+    Docker,
+    /// Refuses `version=2` and runs a `version=1` request in BuildKit.
+    Kiri,
+    /// Reads `extrahosts` as a JSON array.
+    Podman,
+}
+
+impl BuildApi {
+    /// Kiri and Podman name themselves among the components of `/version`.
+    /// Anything else, or no answer, is treated as Docker.
+    async fn of(docker: &Docker) -> Self {
+        let components = match docker.version().await {
+            Ok(version) => version.components.unwrap_or_default(),
+            Err(error) => {
+                debug!(error = %error, "Could not ask the container engine for its version");
+                return Self::Docker;
+            }
+        };
+        let named = |name: &str| components.iter().any(|component| component.name == name);
+        if named("Kiri") {
+            Self::Kiri
+        } else if named("Podman Engine") {
+            Self::Podman
+        } else {
+            Self::Docker
+        }
+    }
+
+    fn extra_hosts(self) -> String {
+        match self {
+            Self::Docker | Self::Kiri => BUILD_EXTRA_HOSTS.to_string(),
+            Self::Podman => format!("[\"{BUILD_EXTRA_HOSTS}\"]"),
+        }
+    }
+}
+
 /// Whether a build's arguments name this node's PostgreSQL HA primary
 /// endpoint. A build cannot resolve that name: the build API takes a single
 /// extra host and it is [`BUILD_EXTRA_HOSTS`], which a Dockerfile may use
@@ -1104,6 +1145,7 @@ pub(super) fn names_node_endpoint(build_args: &HashMap<String, String>) -> bool 
 /// cannot resolve the host gateway: BuildKit fails the whole build there.
 async fn build_extra_hosts(
     docker: &Docker,
+    api: BuildApi,
     image_name: &str,
     build_args: &HashMap<String, String>,
 ) -> Option<String> {
@@ -1116,7 +1158,7 @@ async fn build_extra_hosts(
         );
     }
     if temps_workload_docker::host_gateway_resolves(docker).await {
-        return Some(BUILD_EXTRA_HOSTS.to_string());
+        return Some(api.extra_hosts());
     }
     warn!(
         image = %image_name,

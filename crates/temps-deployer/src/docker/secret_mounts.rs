@@ -513,7 +513,9 @@ impl DockerRuntime {
         if !self.use_buildkit {
             return Err(BuilderError::Other(format!(
                 "Cannot build image '{}': its Dockerfile uses RUN --mount=type=secret, which \
-                 needs BuildKit, and this server builds with the legacy builder.",
+                 needs BuildKit, and this server's container engine builds without it (Podman uses \
+                 Buildah; Docker has BuildKit since 18.09). Run Temps with Docker Engine or \
+                 another engine that has BuildKit, or deploy an image built elsewhere.",
                 request.image_name
             )));
         }
