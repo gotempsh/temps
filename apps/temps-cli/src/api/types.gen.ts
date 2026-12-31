@@ -124608,6 +124608,10 @@ export type GetPublicStatusPageErrors = {
      * Rate limited
      */
     429: unknown;
+    /**
+     * The server has just started and has not loaded its status pages yet; retry
+     */
+    503: unknown;
 };
 
 export type GetPublicStatusPageResponses = {
@@ -124638,6 +124642,10 @@ export type StatusPageConfirmFormErrors = {
      * Unknown page or malformed link
      */
     404: unknown;
+    /**
+     * The server has just started and has not loaded its status pages yet; retry
+     */
+    503: unknown;
 };
 
 export type StatusPageConfirmFormResponses = {
@@ -124672,6 +124680,10 @@ export type StatusPageConfirmErrors = {
      * Rate limited
      */
     429: unknown;
+    /**
+     * The server has just started and has not loaded its status pages yet; retry
+     */
+    503: unknown;
 };
 
 export type StatusPageConfirmResponses = {
@@ -124702,6 +124714,10 @@ export type GetPublicStatusPageFeedErrors = {
      * Rate limited
      */
     429: unknown;
+    /**
+     * The server has just started and has not loaded its status pages yet; retry
+     */
+    503: unknown;
 };
 
 export type GetPublicStatusPageFeedResponses = {
@@ -124744,7 +124760,7 @@ export type StatusPageSubscribeErrors = {
      */
     429: unknown;
     /**
-     * The page cannot take more subscriptions
+     * The page cannot take more subscriptions, or the status pages are not loaded yet; retry
      */
     503: unknown;
 };
@@ -124781,6 +124797,10 @@ export type GetPublicStatusPageJsonErrors = {
      * Rate limited
      */
     429: unknown;
+    /**
+     * The server has just started and has not loaded its status pages yet; retry
+     */
+    503: unknown;
 };
 
 export type GetPublicStatusPageJsonResponses = {
@@ -124821,7 +124841,7 @@ export type UnlockPublicStatusPageErrors = {
      */
     429: unknown;
     /**
-     * Too many unlocks at once; retry
+     * Too many unlocks at once, or the status pages are not loaded yet; retry
      */
     503: unknown;
 };
@@ -124847,6 +124867,10 @@ export type StatusPageUnsubscribeFormErrors = {
      * Unknown page or malformed link
      */
     404: unknown;
+    /**
+     * The server has just started and has not loaded its status pages yet; retry
+     */
+    503: unknown;
 };
 
 export type StatusPageUnsubscribeFormResponses = {
@@ -124881,6 +124905,10 @@ export type StatusPageUnsubscribeErrors = {
      * Rate limited
      */
     429: unknown;
+    /**
+     * The server has just started and has not loaded its status pages yet; retry
+     */
+    503: unknown;
 };
 
 export type StatusPageUnsubscribeResponses = {

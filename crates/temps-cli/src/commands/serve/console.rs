@@ -9,7 +9,6 @@ use axum::response::{IntoResponse, Response};
 use axum::Router;
 use chrono;
 use colored::Colorize;
-use futures::FutureExt;
 use include_dir::{include_dir, Dir};
 use rand::RngExt;
 use sea_orm::{ActiveModelTrait, EntityTrait, Set};
@@ -39,7 +38,9 @@ use temps_core::plugin::{PluginManager, TempsPlugin};
 use temps_product_telemetry::TelemetryPlugin;
 // `TempsPlugin` is used both directly (extra_plugins field) and through
 // `dyn TempsPlugin` in `ConsoleApiParams`.
+use super::exit_signal::ExitSignal;
 use super::static_files::StaticFilesPlugin;
+use server::{ConsoleListener, ConsoleServer, ExitBounds};
 use temps_core::{CookieCrypto, EncryptionService};
 use temps_database::DbConnection;
 use temps_deployer::plugin::DeployerPlugin;
@@ -2244,27 +2245,60 @@ pub struct ConsoleApiParams {
     /// back until its predecessor has done exactly that. Neither fires on a
     /// process that is not part of a handoff.
     pub handoff_gates: temps_core::HandoffGates,
+    /// When this process should finish its requests and exit.
+    pub(crate) exit: ExitSignal,
 }
 
 /// The backlog `TcpListener::bind` uses, so a reserved port behaves the same.
 const RESERVED_LISTENER_BACKLOG: u32 = 1024;
 
 /// Bind a console listener, naming the address in the error so the startup
-/// status page can tell the operator which address is taken. A port the server
-/// picked for itself is already held, and starts listening here.
+/// status page can tell the operator which address is taken.
+///
+/// A socket the service manager passed for this address comes first (see
+/// [`crate::inherited_sockets`]), then a port the server picked for itself,
+/// which is already held and starts listening here.
 async fn bind_console_listener(
     address: &str,
-) -> Result<TcpListener, super::startup_failure::ConsoleStartupError> {
+) -> Result<ConsoleListener, super::startup_failure::ConsoleStartupError> {
+    use crate::inherited_sockets;
+
+    let named = |source| super::startup_failure::ConsoleStartupError::ListenerBind {
+        address: address.to_string(),
+        source,
+    };
+    let resolved = inherited_sockets::resolve(address).await;
+    if let Some(inherited) = inherited_sockets::take(&resolved) {
+        info!("Using the inherited listening socket for {address}");
+        return inherited
+            .and_then(TcpListener::from_std)
+            .map(ConsoleListener::from)
+            .map_err(named);
+    }
     let bound = match temps_config::loopback_reservation::take_reserved_socket(address) {
         Some(socket) => socket.listen(RESERVED_LISTENER_BACKLOG),
         None => TcpListener::bind(address).await,
     };
-    bound.map_err(
-        |source| super::startup_failure::ConsoleStartupError::ListenerBind {
-            address: address.to_string(),
-            source,
-        },
-    )
+    let error = match bound {
+        Ok(listener) => return Ok(listener.into()),
+        Err(error) => error,
+    };
+    // The unit passes a socket that is not quite this address but occupies
+    // it, so nothing else can bind it either. Serving on it beats not starting.
+    if error.kind() == std::io::ErrorKind::AddrInUse {
+        if let Some((inherited, on)) = inherited_sockets::take_overlapping(&resolved) {
+            warn!(
+                "The inherited listening socket is on {on}, but the console is configured for \
+                 {address}. Serving only connections made to {address} on it. Make ListenStream= \
+                 in the .socket unit equal to the console address flag"
+            );
+            return inherited
+                .and_then(TcpListener::from_std)
+                .map(|listener| ConsoleListener::overlapping(listener, &resolved))
+                .map_err(named);
+        }
+    }
+    Err(named(error))
 }
 
 /// Storage backend selection error for the log aggregator. Owned by
@@ -2432,10 +2466,13 @@ mod ai_secret_fields;
 
 mod api_docs;
 
+mod server;
+
 mod startup;
 
 mod usage_inventory;
 pub use startup::start_console_api;
+pub(in crate::commands::serve) use startup::LISTENERS_RELEASED_WITHIN;
 
 /// Test-only: the allowlists in `temps_ai_api_tools::allowlists` checked
 /// against the real API documents this binary serves.
@@ -2481,26 +2518,6 @@ async fn public_only_problem_details(req: Request, next: axum::middleware::Next)
         return next.run(req).await;
     }
     temps_core::api_problems::problem_details_for_unhandled(req, next).await
-}
-
-/// Serve the public-only app until shutdown. Resolves immediately when this
-/// process has no such listener (a split console started without
-/// `--console-ingress-address`), so callers can join it unconditionally.
-async fn serve_public_only(
-    ingress: Option<(TcpListener, Router)>,
-    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
-) -> std::io::Result<()> {
-    match ingress {
-        Some((listener, app)) => {
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .with_graceful_shutdown(shutdown)
-            .await
-        }
-        None => Ok(()),
-    }
 }
 
 /// 404 for everything that is not a public route. A browser gets the same

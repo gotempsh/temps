@@ -12,7 +12,7 @@ use temps_proxy::on_demand::{ContainerLifecycle, OnDemandError, OnDemandManager}
 use temps_proxy::ProxyShutdownSignal;
 use tracing::{info, warn};
 
-use super::shutdown::CtrlCShutdownSignal;
+use super::shutdown::ServeShutdownSignal;
 
 #[derive(Debug, thiserror::Error)]
 enum ProxyDnsBootstrapError {
@@ -148,6 +148,8 @@ pub struct ProxyHandoff {
     /// 80/443: container DNS on the bridge and the internal proxy on the same
     /// gateway.
     pub gates: temps_core::HandoffGates,
+    /// When this process exits, shared with the console and the updater.
+    pub(crate) exit: super::exit_signal::ExitSignal,
 }
 
 /// Reload the route table once, so the deployment DNS publisher runs and
@@ -836,12 +838,13 @@ pub fn start_proxy_server(
         warn!("HTTPS redirect is disabled - HTTP requests will NOT be redirected to HTTPS");
     }
 
-    let shutdown_signal = Box::new(CtrlCShutdownSignal::new(
+    let shutdown_signal = Box::new(ServeShutdownSignal::new(
         Duration::from_secs(30),
         db.clone(),
         config.data_dir.clone(),
         handoff.hand_over_public_listeners,
         handoff.gates.drain.clone(),
+        handoff.exit,
     )) as Box<dyn ProxyShutdownSignal>;
     let stateless_instance_id = rt.block_on(temps_config::stateless_instance_id(db.as_ref()))?;
     let stateless_storage = temps_file_store::s3_config::resolve_stateless_storage_for(

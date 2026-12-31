@@ -39,7 +39,7 @@
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::Duration;
 
@@ -88,6 +88,13 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Total budget for best-effort stream-end notices during teardown.
 const STREAM_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long requests in progress may take to finish on a shutdown. With the
+/// notices that follow, the worker's owner waits a few seconds in all.
+const REQUEST_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How often a shutdown looks whether requests are still in progress.
+const REQUEST_DRAIN_POLL: Duration = Duration::from_millis(20);
 
 /// Spawned connection drivers must not outlive a cancelled stream or worker.
 struct TaskAbortGuard(AbortHandle);
@@ -400,6 +407,7 @@ async fn connection_cycle(
     let shared = Arc::new(ConnectionShared {
         console_host: StdRwLock::new(None),
         streams: StdMutex::new(HashMap::new()),
+        draining: AtomicBool::new(false),
         outbound: outbound_tx.clone(),
         dispatch: dispatch.clone(),
     });
@@ -616,6 +624,9 @@ struct StreamEntry {
     /// Upgrade requests have no HTTP body channel. Their request EOF must
     /// never close the sender later installed for WebSocket relay bytes.
     upgrade_requested: bool,
+    /// Its response is an event stream or a WebSocket, which ends only when
+    /// someone closes it: a shutdown does not wait for it.
+    open_ended: bool,
     /// Where the next inbound data frame's payload goes: the request body
     /// channel before a response is sent, or the WebSocket relay-write
     /// channel afterward (swapped exactly once, on a successful upgrade).
@@ -644,11 +655,23 @@ struct ConnectionShared {
     /// state ADR-045 §3 requires.
     console_host: StdRwLock<Option<String>>,
     streams: StdMutex<HashMap<Uuid, StreamEntry>>,
+    /// The worker is shutting down: requests in progress finish, new ones end
+    /// with `GoingAway`.
+    draining: AtomicBool,
     outbound: mpsc::Sender<Message>,
     dispatch: ConsoleDispatchSlot,
 }
 
 impl ConnectionShared {
+    /// Whether a request that will end by itself is in progress.
+    fn has_request(&self) -> bool {
+        self.streams
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .any(|entry| !entry.open_ended)
+    }
+
     async fn send_message(&self, message: Message) -> Result<(), ConsoleProxyError> {
         self.outbound
             .send(message)
@@ -760,61 +783,96 @@ async fn read_loop(
     enabled: &mut watch::Receiver<bool>,
     cancel: &mut watch::Receiver<bool>,
 ) -> CycleOutcome {
+    let (is_enabled, is_cancelled) = (enabled.clone(), cancel.clone());
+    let ended = stop_requested(shared, enabled, cancel);
+    tokio::pin!(ended);
+    // A connection lost while requests finish must not be dialled again.
+    let lost = || match *is_cancelled.borrow() {
+        true => CycleOutcome::Cancelled,
+        false => CycleOutcome::Disconnected,
+    };
     loop {
-        tokio::select! {
+        let message = tokio::select! {
             biased;
-            changed = cancel.changed() => {
-                if changed.is_err() || *cancel.borrow() {
-                    return CycleOutcome::Cancelled;
+            outcome = &mut ended => return outcome,
+            message = read.next() => message,
+        };
+        match message {
+            Some(Ok(message)) if is_close(&message) => {
+                tracing::debug!("Cloud console-proxy connection closed by the backend");
+                return lost();
+            }
+            Some(Ok(message)) => {
+                let is_enabled = *is_enabled.borrow();
+                // Body backpressure or provisioning must never prevent an
+                // operator from closing this connection.
+                tokio::select! {
+                    biased;
+                    outcome = &mut ended => return outcome,
+                    () = handle_message(shared, message, oidc_sink, is_enabled) => {}
                 }
             }
-            changed = enabled.changed() => {
-                if changed.is_err() || !*enabled.borrow() {
-                    tracing::info!("Cloud console access disabled; closing the console-proxy connection");
-                    return CycleOutcome::Disconnected;
-                }
+            Some(Err(error)) => {
+                tracing::debug!(%error, "Cloud console-proxy connection error");
+                return lost();
             }
-            message = read.next() => {
-                match message {
-                    Some(Ok(message)) if is_close(&message) => {
-                        tracing::debug!("Cloud console-proxy connection closed by the backend");
-                        return CycleOutcome::Disconnected;
-                    }
-                    Some(Ok(message)) => {
-                        let is_enabled = *enabled.borrow();
-                        let handling = handle_message(shared, message, oidc_sink, is_enabled);
-                        tokio::pin!(handling);
-                        // Body backpressure or provisioning must never prevent an
-                        // operator from closing this connection. Keep the same
-                        // future across unrelated watch notifications.
-                        loop {
-                            tokio::select! {
-                                biased;
-                                changed = cancel.changed() => {
-                                    if changed.is_err() || *cancel.borrow() {
-                                        return CycleOutcome::Cancelled;
-                                    }
-                                }
-                                changed = enabled.changed() => {
-                                    if changed.is_err() || !*enabled.borrow() {
-                                        return CycleOutcome::Disconnected;
-                                    }
-                                }
-                                _ = &mut handling => break,
-                            }
-                        }
-                    }
-                    Some(Err(error)) => {
-                        tracing::debug!(%error, "Cloud console-proxy connection error; will reconnect");
-                        return CycleOutcome::Disconnected;
-                    }
-                    None => {
-                        tracing::debug!("Cloud console-proxy connection closed");
-                        return CycleOutcome::Disconnected;
-                    }
-                }
+            None => {
+                tracing::debug!("Cloud console-proxy connection closed");
+                return lost();
             }
         }
+    }
+}
+
+/// Wait until this connection has to end. Turning console access off ends it
+/// at once. On a shutdown the requests in progress may finish first, for at
+/// most [`REQUEST_DRAIN_TIMEOUT`]: a change can be stored already when its
+/// answer is still on the way.
+async fn stop_requested(
+    shared: &ConnectionShared,
+    enabled: &mut watch::Receiver<bool>,
+    cancel: &mut watch::Receiver<bool>,
+) -> CycleOutcome {
+    let is_cancelled = cancel.clone();
+    let disabled = async {
+        while enabled.changed().await.is_ok() {
+            if !*enabled.borrow() {
+                break;
+            }
+        }
+        tracing::info!("Cloud console access disabled; closing the console-proxy connection");
+    };
+    let shut_down = async {
+        while cancel.changed().await.is_ok() {
+            if *cancel.borrow() {
+                break;
+            }
+        }
+        shared.draining.store(true, Ordering::Release);
+        let finished = async {
+            while shared.has_request() {
+                tokio::time::sleep(REQUEST_DRAIN_POLL).await;
+            }
+        };
+        if tokio::time::timeout(REQUEST_DRAIN_TIMEOUT, finished)
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                timeout_secs = REQUEST_DRAIN_TIMEOUT.as_secs(),
+                "Console requests from Cloud are still in progress; cutting them"
+            );
+        }
+    };
+    tokio::select! {
+        biased;
+        // During a shutdown it cuts the requests, but the worker still ends:
+        // the shutdown is announced only once.
+        () = disabled => match *is_cancelled.borrow() {
+            true => CycleOutcome::Cancelled,
+            false => CycleOutcome::Disconnected,
+        },
+        () = shut_down => CycleOutcome::Cancelled,
     }
 }
 
@@ -1030,6 +1088,15 @@ async fn route_data_frame(shared: &Arc<ConnectionShared>, frame: ConsoleDataFram
 async fn handle_stream_open(shared: Arc<ConnectionShared>, open: ConsoleStreamOpen, enabled: bool) {
     let stream_id = open.stream_id;
 
+    if shared.draining.load(Ordering::Acquire) {
+        let end = ConsoleStreamEnd {
+            stream_id,
+            reason: ConsoleStreamEndReason::GoingAway,
+        };
+        // Without a table entry, `end_stream` would do nothing.
+        let _ = shared.send_envelope(ConsoleStreamEnd::KIND, &end).await;
+        return;
+    }
     if !enabled {
         refuse_stream(&shared, stream_id, ConsoleRefusalReason::Disabled).await;
         return;
@@ -1156,6 +1223,7 @@ async fn handle_stream_open(shared: Arc<ConnectionShared>, open: ConsoleStreamOp
             stream_id,
             StreamEntry {
                 upgrade_requested,
+                open_ended: upgrade_requested,
                 inbound,
                 remaining_inbound_bytes,
                 outbound_credit,
@@ -1420,6 +1488,16 @@ async fn stream_response(
                 .map(|v| (name.to_string(), v.to_string()))
         })
         .collect();
+    let is_event_stream = response
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .is_some_and(|value| value.as_bytes().starts_with(b"text/event-stream"));
+    if is_event_stream {
+        let mut table = shared.streams.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = table.get_mut(&stream_id) {
+            entry.open_ended = true;
+        }
+    }
     let head = ConsoleResponseHead {
         stream_id,
         status: status.as_u16(),
@@ -2810,6 +2888,7 @@ mod tests {
         let shared = ConnectionShared {
             console_host: StdRwLock::new(Some(PINNED_HOST.into())),
             streams: StdMutex::new(HashMap::new()),
+            draining: AtomicBool::new(false),
             outbound: tx,
             dispatch: ConsoleDispatchSlot::new(),
         };
@@ -2820,6 +2899,7 @@ mod tests {
                 Uuid::new_v4(),
                 StreamEntry {
                     upgrade_requested: false,
+                    open_ended: false,
                     inbound: Arc::new(StdMutex::new(None)),
                     remaining_inbound_bytes: Arc::new(AtomicI64::new(-1)),
                     outbound_credit: Arc::new(tokio::sync::Semaphore::new(0)),
@@ -3417,6 +3497,158 @@ mod tests {
 
         harness.cancel_tx.send(true).expect("cancel must send");
         let _ = tokio::time::timeout(Duration::from_secs(5), harness.join).await;
+    }
+
+    /// The change a request made may be stored already: its answer still gets
+    /// through, while a stream that would never end does not hold up the exit.
+    #[tokio::test]
+    async fn shutdown_answers_requests_in_progress_and_takes_no_new_ones() {
+        let Some((backend_url, mut server_rx)) = fake_cloud_server().await else {
+            return;
+        };
+        let harness = Harness::start(&backend_url).await;
+        harness
+            .set_router(
+                axum::Router::new()
+                    .route(
+                        "/save",
+                        axum::routing::post(|body: String| async move {
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                            format!("saved {body}")
+                        }),
+                    )
+                    .route(
+                        "/events",
+                        get(|| async {
+                            (
+                                [("content-type", "text/event-stream")],
+                                Body::from_stream(futures_util::stream::pending::<
+                                    Result<Bytes, std::convert::Infallible>,
+                                >()),
+                            )
+                        }),
+                    ),
+            )
+            .await;
+        let mut cloud = server_rx.recv().await.expect("worker must connect");
+        cloud_handshake(&mut cloud).await;
+        send_oidc_config(&mut cloud).await;
+
+        let (events, saving, late) = (test_uuid(20), test_uuid(21), test_uuid(22));
+        send_control(
+            &mut cloud,
+            ConsoleStreamOpen::KIND,
+            &open_request(events, "GET", "/events"),
+        )
+        .await;
+        let head = recv_control(&mut cloud).await;
+        assert_eq!(head.kind, ConsoleResponseHead::KIND);
+        send_control(
+            &mut cloud,
+            ConsoleStreamOpen::KIND,
+            &open_request(saving, "POST", "/save"),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let stopping = Instant::now();
+        harness.cancel_tx.send(true).expect("cancel must send");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        send_control(
+            &mut cloud,
+            ConsoleStreamOpen::KIND,
+            &open_request(late, "POST", "/save"),
+        )
+        .await;
+        // The rest of a request that began before is still read.
+        let body = ConsoleDataFrame::new(
+            ConsoleFrameKind::RequestBodyChunk,
+            saving,
+            Bytes::from_static(b"it"),
+        )
+        .expect("frame");
+        cloud
+            .send(AxumMessage::Binary(body.encode()))
+            .await
+            .expect("body must send");
+        send_control(
+            &mut cloud,
+            ConsoleStreamEnd::KIND,
+            &ConsoleStreamEnd {
+                stream_id: saving,
+                reason: ConsoleStreamEndReason::Complete,
+            },
+        )
+        .await;
+
+        let mut answer = Vec::new();
+        let mut ends = Vec::new();
+        while ends.len() < 3 {
+            match recv_wire_frame(&mut cloud).await.expect("frame") {
+                WireFrame::Data(frame) => {
+                    assert_eq!(frame.stream_id, saving);
+                    answer.extend_from_slice(frame.payload());
+                }
+                WireFrame::Control(envelope) => {
+                    if let Some(end) = envelope.decode::<ConsoleStreamEnd>(ConsoleStreamEnd::KIND) {
+                        ends.push((end.stream_id, end.reason));
+                    }
+                }
+            }
+        }
+        assert_eq!(answer, b"saved it");
+        for end in [
+            (late, ConsoleStreamEndReason::GoingAway),
+            (saving, ConsoleStreamEndReason::Complete),
+            (events, ConsoleStreamEndReason::GoingAway),
+        ] {
+            assert!(ends.contains(&end), "{end:?} is missing in {ends:?}");
+        }
+        assert!(stopping.elapsed() < REQUEST_DRAIN_TIMEOUT);
+        tokio::time::timeout(Duration::from_secs(5), harness.join)
+            .await
+            .expect("the worker must stop")
+            .expect("worker");
+    }
+
+    /// Turning access off while a shutdown waits for a request cuts that
+    /// request, and the worker still ends.
+    #[tokio::test]
+    async fn access_turned_off_during_a_shutdown_ends_the_worker_at_once() {
+        let Some((backend_url, mut server_rx)) = fake_cloud_server().await else {
+            return;
+        };
+        let harness = Harness::start(&backend_url).await;
+        harness
+            .set_router(axum::Router::new().route(
+                "/hang",
+                get(|| async {
+                    std::future::pending::<()>().await;
+                    "never"
+                }),
+            ))
+            .await;
+        let mut cloud = server_rx.recv().await.expect("worker must connect");
+        cloud_handshake(&mut cloud).await;
+        send_oidc_config(&mut cloud).await;
+        send_control(
+            &mut cloud,
+            ConsoleStreamOpen::KIND,
+            &open_request(test_uuid(23), "GET", "/hang"),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        harness.cancel_tx.send(true).expect("cancel must send");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!harness.join.is_finished(), "it waits for the request");
+        harness.enabled_tx.send(false).expect("disable must send");
+
+        // Well before the request's time is up.
+        tokio::time::timeout(REQUEST_DRAIN_TIMEOUT / 2, harness.join)
+            .await
+            .expect("the worker must stop")
+            .expect("worker");
     }
 
     #[tokio::test]

@@ -36,6 +36,19 @@ pub(super) fn control_plane_process(role: ServeRole, config: &ServerConfig) -> C
     }
 }
 
+/// Every address the console listens on, as configured.
+pub(super) fn console_listener_addresses(config: &ServerConfig) -> Vec<&str> {
+    std::iter::once(config.console_address.as_str())
+        .chain(config.public_surface_address())
+        .chain(
+            config
+                .console_admin_address
+                .as_deref()
+                .filter(|address| !address.is_empty()),
+        )
+        .collect()
+}
+
 fn key_material_source(source: &SecretSource) -> KeyMaterialSource {
     match source {
         SecretSource::Environment { .. } => KeyMaterialSource::Environment,
